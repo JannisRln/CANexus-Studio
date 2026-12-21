@@ -19,12 +19,12 @@ Install the Windows x64 or Ubuntu 24.04 amd64 package from that build. The previ
 ## Demo vehicle: Trace decoding and XCP
 
 On the start screen choose **Open demo project**. Studio writes a small project
-(DBC, Cortex-M4 demo ELF, one XCP ECU object and two prepared pages) to the
-per-user state folder (`~/.local/state/canexus-studio/demo-project` or
-`%LOCALAPPDATA%\CANexus Studio\demo-project`), opens it and selects the capture
-source **Virtual vehicle (demo DBC + XCP ECU)**. Existing files there are never
-overwritten; delete the folder to restore the bundled state. All data is
-synthetic.
+(DBC, TriCore-layout demo ELF, one XCP ECU object and two prepared pages) to the
+per-user state folder (`~/.local/state/canexus-studio/demo-project-v2` or
+`%LOCALAPPDATA%\CANexus Studio\demo-project-v2`), opens it and selects the
+capture source **Virtual vehicle (demo DBC + XCP ECU)**. Existing files there
+are never overwritten; delete the folder to restore the bundled state. All data
+is synthetic.
 
 - **Main** page, **Start**: the Trace shows the simulated powertrain bus
   (Classic CAN, `can1_powertrain`) and chassis bus (CAN FD with BRS,
@@ -33,10 +33,32 @@ synthetic.
 - **XCP Workspace** page: the simulated ECU answers on CAN 1, master `7F0`,
   slave `7F1`. In **XCP Session Manager** press **Simulated ECU route**, then
   **Use simulated ECU settings**, **Validate dynamic DAQ mapping**, confirm both
-  checkboxes and start. The session checks the ECU build ID against the ELF,
-  configures a dynamic DAQ list from the symbols selected in **Symbol
-  Explorer** and streams live values. The bus signals and the XCP values come
-  from the same engine model.
+  checkboxes and start. The session reads the ECU's EPK and compares it with
+  the ELF, configures a dynamic DAQ list from the symbols selected in **Symbol
+  Explorer** and streams live values into **XCP Live Plot** and **XCP Values**.
+  The bus signals and the XCP values come from the same engine model.
+
+### Real ECU: Vector interface and TriCore ELF
+
+1. Create a project and add the firmware ELF (HighTec or Tasking, DWARF 2 or
+   later; a GNU build ID is not required). Add the XCP ECU (**Add ECU…**) with
+   its CAN route.
+2. Measurement configuration: select the Vector channel as the only channel,
+   enable transmission for it and start the capture.
+3. **Symbol Explorer**: inspect the ELF and select static scalar measurements.
+4. **XCP Session Manager**: enter the route, choose **Dynamic DAQ** and the
+   event channel. Enter the read-only RAM ranges (for TC3xx typically DSPR at
+   `70000000`, LMU at `90000000`; leave ECU start empty for identity mapping).
+5. ECU identity: **EPK in flash** uses the ELF symbol containing `epk` or the
+   A2L `ADDR_EPK`; the ECU must hold exactly the ELF's flash bytes there.
+   **No check** measures without identity proof after an explicit
+   acknowledgement.
+6. **Validate dynamic DAQ mapping**, confirm both checkboxes and start. Drag
+   signals from **Signal Explorer** (XCP DAQ measurements) into Graphics or
+   Numeric Display.
+
+Physical XCP needs an exclusive bench and hardware TX echo; it has not yet
+been qualified against a physical TriCore ECU.
 
 The plain **Virtual CAN / CAN FD (demo)** source keeps its fixed fixture
 traffic and also hosts the simulated XCP ECU on channel 0.

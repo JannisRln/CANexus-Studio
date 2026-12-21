@@ -1,10 +1,10 @@
-//! Lexical resolution of literal project-local resource paths.
+//! Lexical resolution of literal project-relative resource paths.
 //!
 //! The opened project file determines the base directory. No filesystem
 //! access, current-directory lookup, variable expansion or Git dependency
-//! occurs during resolution. These paths are not authorization tokens:
-//! symlinks, reparse points, existence and permissions must be checked by the
-//! eventual resource-opening service.
+//! occurs during resolution. Paths stay relative to the project file but may
+//! leave its directory with `..` (DEV-DEC-052); existence, type and
+//! permissions are checked by the resource-opening service.
 
 use std::path::{Path, PathBuf};
 
@@ -19,10 +19,10 @@ pub enum ProjectPathError {
     ProjectFileHasParentComponents,
     /// The resource is rooted rather than project-relative.
     ResourceNotRelative,
-    /// The literal does not identify a resource below the project directory.
+    /// The literal names no file (for example `.` or `data/..`).
     EmptyResource,
-    /// Normalization would leave the opened project directory.
-    EscapesProject,
+    /// Parent components climb above the filesystem root.
+    AboveFilesystemRoot,
     /// A workspace expression needs the future expression-resolution layer.
     UnsupportedExpression,
     /// A component contains an ambiguous or nonportable path character.
@@ -89,17 +89,18 @@ impl ProjectPathContext {
         &self.project_dir
     }
 
-    /// Resolves a literal slash-separated path below this project directory.
+    /// Resolves a literal slash-separated path relative to this project
+    /// directory.
     ///
     /// Repeated separators and dot components are normalized. Parent
-    /// components may cancel earlier components but must not escape the
-    /// project directory. Absolute paths, Windows drive/stream syntax,
+    /// components cancel earlier components and may then leave the project
+    /// directory, for example `../build/ecu.elf` next to the checkout
+    /// (DEV-DEC-052). Absolute paths, Windows drive/stream syntax,
     /// backslashes, trailing component dots/spaces and workspace expressions
     /// are rejected rather than reinterpreted differently on another host.
     ///
-    /// This is lexical resolution only, not a filesystem containment check.
-    /// The returned path may not exist and must not be used to bypass access
-    /// checks. No external-resource policy or saved schema is decided here.
+    /// This is lexical resolution only. The returned path may not exist and
+    /// symlinks are resolved by the operating system when it is opened.
     pub fn resolve_literal(&self, resource: &str) -> Result<PathBuf, ProjectPathError> {
         if resource.starts_with('/') || resource.starts_with('\\') {
             return Err(ProjectPathError::ResourceNotRelative);
@@ -109,12 +110,13 @@ impl ProjectPathContext {
         }
 
         let mut relative = PathBuf::new();
+        let mut ups = 0usize;
         for component in resource.split('/') {
             match component {
                 "" | "." => {}
                 ".." => {
                     if !relative.pop() {
-                        return Err(ProjectPathError::EscapesProject);
+                        ups += 1;
                     }
                 }
                 _ => {
@@ -139,7 +141,13 @@ impl ProjectPathContext {
         if relative.as_os_str().is_empty() {
             return Err(ProjectPathError::EmptyResource);
         }
-        Ok(self.project_dir.join(relative))
+        let mut base = self.project_dir.clone();
+        for _ in 0..ups {
+            if !base.pop() {
+                return Err(ProjectPathError::AboveFilesystemRoot);
+            }
+        }
+        Ok(base.join(relative))
     }
 }
 
@@ -207,12 +215,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_escape_even_if_later_components_would_return_inside() {
+    fn parent_components_may_leave_the_project_directory() {
         let context = context("ecu");
-        for resource in ["../other.dbc", "a/../../other.dbc", "../ecu/engine.dbc"] {
+        let parent = context.project_dir().parent().unwrap();
+        assert_eq!(
+            context.resolve_literal("../build/ecu.elf").unwrap(),
+            parent.join("build").join("ecu.elf")
+        );
+        assert_eq!(
+            context.resolve_literal("a/../../other.dbc").unwrap(),
+            parent.join("other.dbc")
+        );
+        assert_eq!(
+            context.resolve_literal("../ecu/engine.dbc").unwrap(),
+            context.project_dir().join("engine.dbc")
+        );
+        let deep = "../".repeat(64) + "engine.dbc";
+        assert_eq!(
+            context.resolve_literal(&deep),
+            Err(ProjectPathError::AboveFilesystemRoot)
+        );
+        for resource in ["..", "../..", "a/../.."] {
             assert_eq!(
                 context.resolve_literal(resource),
-                Err(ProjectPathError::EscapesProject)
+                Err(ProjectPathError::EmptyResource)
             );
         }
     }

@@ -163,6 +163,14 @@ pub enum IdentityContract {
     /// GET_ID of the explicitly configured vendor type (128–255) returns
     /// the build ID of the loaded ELF. The type is never guessed.
     VendorGetIdBuildId { get_id_type: u8 },
+    /// The EPK string at `address` (ECU and ELF address, A2L `ADDR_EPK`)
+    /// of `length` bytes (1–128) must equal the ELF's read-only bytes.
+    /// Read with SHORT_UPLOAD before dynamic DAQ; needs no build ID.
+    Epk {
+        address: u32,
+        extension: u8,
+        length: u8,
+    },
 }
 
 impl IdentityContract {
@@ -181,7 +189,7 @@ impl IdentityContract {
     #[must_use]
     pub fn build_id_contract(self) -> Option<BuildIdContract> {
         match self {
-            Self::None => None,
+            Self::None | Self::Epk { .. } => None,
             Self::VendorGetIdBuildId { get_id_type } => BuildIdContract::new(get_id_type),
         }
     }
@@ -421,6 +429,27 @@ fn parse_identity(table: &Table, err: ErrFn) -> Result<IdentityContract, EcuErro
                 _ => Err(err("identity.get_id_type", EcuErrorReason::OutOfRange)),
             }
         }
+        Some("epk") => {
+            reject_unknown(table, S, &["kind", "address", "length", "extension"], err)?;
+            let address = integer(table, S, "address", err)?
+                .ok_or_else(|| err("identity.address", EcuErrorReason::Missing))?;
+            let address = u32::try_from(address)
+                .map_err(|_| err("identity.address", EcuErrorReason::OutOfRange))?;
+            let length = integer(table, S, "length", err)?
+                .ok_or_else(|| err("identity.length", EcuErrorReason::Missing))?;
+            let length = u8::try_from(length)
+                .ok()
+                .filter(|length| (1..=128).contains(length))
+                .ok_or_else(|| err("identity.length", EcuErrorReason::OutOfRange))?;
+            let extension = integer(table, S, "extension", err)?.unwrap_or(0);
+            let extension = u8::try_from(extension)
+                .map_err(|_| err("identity.extension", EcuErrorReason::OutOfRange))?;
+            Ok(IdentityContract::Epk {
+                address,
+                extension,
+                length,
+            })
+        }
         Some(_) => Err(err("identity.kind", EcuErrorReason::InvalidValue)),
     }
 }
@@ -629,7 +658,37 @@ mode = "automatic"
                 .identity,
             IdentityContract::None
         );
+        let epk = parse_ecu(
+            "motor",
+            &identity("kind = \"epk\"\naddress = 0x80000014\nlength = 32"),
+        )
+        .unwrap()
+        .identity;
+        assert_eq!(
+            epk,
+            IdentityContract::Epk {
+                address: 0x8000_0014,
+                extension: 0,
+                length: 32
+            }
+        );
+        assert_eq!(epk.build_id_contract(), None);
         for (body, field, expected) in [
+            (
+                "kind = \"epk\"\nlength = 4",
+                "identity.address",
+                EcuErrorReason::Missing,
+            ),
+            (
+                "kind = \"epk\"\naddress = 1\nlength = 129",
+                "identity.length",
+                EcuErrorReason::OutOfRange,
+            ),
+            (
+                "kind = \"epk\"\naddress = 0x100000000\nlength = 4",
+                "identity.address",
+                EcuErrorReason::OutOfRange,
+            ),
             ("", "identity.kind", EcuErrorReason::Missing),
             (
                 "kind = \"vendor_get_id_build_id\"",

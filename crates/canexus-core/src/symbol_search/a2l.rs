@@ -1,182 +1,164 @@
-//! A2L display text only. No path expansion, binding, address or access facts.
+//! A2L (ASAM MCD-2 MC) display text and ECU identity, parsed with `a2lfile`.
+//!
+//! Only long identifiers and the `MOD_PAR` EPK are extracted. A2L addresses
+//! are never a binding source: symbols are always resolved from the ELF.
 
-pub const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 100_000;
-const MAX_DEPTH: usize = 64;
+use std::path::Path;
+
+use a2lfile::A2lObjectName;
+
+/// Largest accepted A2L file (including resolved `/include` files are not
+/// counted separately; the parser reads them itself).
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 250_000;
 const MAX_NAME: usize = 512;
 const MAX_DESCRIPTION: usize = 4096;
 
-/// Extract identifier and long identifier pairs in source order. Retain
-/// duplicates across modules. Validate block balance and supported headers,
-/// leaving all other ASAP2 fields opaque. Only UTF-8 inputs are supported.
-pub fn descriptions(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
-    if bytes.len() > MAX_BYTES {
-        return Err("A2L exceeds 16 MiB".into());
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8 A2L")?;
-    if text.contains('\0') {
-        return Err("NUL in A2L".into());
-    }
-    let mut lexer = Lexer(text.trim_start_matches('\u{feff}'));
-    let mut blocks = Vec::new();
-    let mut result = Vec::new();
-    while let Some(token) = lexer.next()? {
-        match token {
-            "/begin" => {
-                if blocks.len() >= MAX_DEPTH {
-                    return Err("A2L block nesting limit exceeded".into());
-                }
-                let kind = lexer.name()?;
-                blocks.push(kind);
-                if matches!(kind, "MEASUREMENT" | "CHARACTERISTIC" | "AXIS_PTS") {
-                    if result.len() >= MAX_ENTRIES {
-                        return Err("A2L entry limit exceeded".into());
-                    }
-                    let name = lexer.name()?;
-                    let quoted = lexer
-                        .next()?
-                        .filter(|s| s.starts_with('"'))
-                        .ok_or("Missing quoted A2L description")?;
-                    let raw = &quoted[1..quoted.len() - 1];
-                    if raw.len() > MAX_DESCRIPTION {
-                        return Err("A2L description limit exceeded".into());
-                    }
-                    let mut description = String::new();
-                    let mut chars = raw.chars().peekable();
-                    while let Some(c) = chars.next() {
-                        match c {
-                            '"' if chars.next_if_eq(&'"').is_some() => description.push('"'),
-                            '\\' if matches!(chars.peek(), Some('"' | '\\')) => {
-                                description.push(chars.next().unwrap_or_default())
-                            }
-                            _ => description.push(c),
-                        }
-                    }
-                    result.push((name.into(), description));
-                }
-            }
-            "/end" => {
-                let kind = lexer.name()?;
-                if blocks.pop() != Some(kind) {
-                    return Err("Unmatched A2L /end".into());
-                }
-            }
-            "/include" => return Err("A2L includes are unsupported".into()),
-            _ => {}
-        }
-    }
-    if !blocks.is_empty() {
-        return Err("Unclosed A2L block".into());
-    }
-    Ok(result)
+/// EPK declared in `MOD_PAR` (`ADDR_EPK` and `EPK`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Epk {
+    /// First `ADDR_EPK` address, if declared.
+    pub address: Option<u32>,
+    /// The `EPK` string, if declared.
+    pub text: Option<String>,
 }
 
-struct Lexer<'a>(&'a str);
-impl<'a> Lexer<'a> {
-    fn name(&mut self) -> Result<&'a str, String> {
-        self.next()?
-            .filter(|word| !word.starts_with(['/', '"']) && word.len() <= MAX_NAME)
-            .ok_or_else(|| "Invalid or missing A2L identifier".into())
-    }
+/// Facts the Studio takes from one A2L file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A2l {
+    /// Identifier and long identifier of every MEASUREMENT, CHARACTERISTIC
+    /// and AXIS_PTS of every module, in module order.
+    pub descriptions: Vec<(String, String)>,
+    /// EPK of the first module that declares one.
+    pub epk: Option<Epk>,
+}
 
-    fn next(&mut self) -> Result<Option<&'a str>, String> {
-        loop {
-            self.0 = self.0.trim_start();
-            if let Some(comment) = self.0.strip_prefix("/*") {
-                self.0 = comment.split_once("*/").ok_or("Unclosed A2L comment")?.1;
-            } else if let Some(comment) = self.0.strip_prefix("//") {
-                self.0 = comment
-                    .split_once(['\r', '\n'])
-                    .map_or("", |(_, rest)| rest);
-            } else {
-                break;
-            }
-        }
-        let bytes = self.0.as_bytes();
-        let Some(&first) = bytes.first() else {
-            return Ok(None);
-        };
-        let mut i = 0;
-        if first == b'"' {
-            i += 1;
-            loop {
-                match bytes.get(i) {
-                    None => return Err("Unclosed A2L string".into()),
-                    Some(b'\\') => i += 2,
-                    Some(b'"') if bytes.get(i + 1) == Some(&b'"') => i += 2,
-                    Some(b'"') => {
-                        i += 1;
-                        break;
-                    }
-                    _ => i += 1,
-                }
-            }
-        } else {
-            while let Some(b) = bytes.get(i) {
-                if b.is_ascii_whitespace()
-                    || *b == b'"'
-                    || (*b == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')))
-                {
-                    break;
-                }
-                i += 1;
-            }
-        }
-        let (token, rest) = self.0.split_at(i);
-        self.0 = rest;
-        Ok(Some(token))
+/// Loads an A2L file. The parser detects UTF-8/16/32 and ISO 8859-1 and
+/// resolves `/include` relative to the file. Parsing is lenient: warnings
+/// are ignored, structural errors fail the whole file.
+pub fn load(path: &Path) -> Result<A2l, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_BYTES {
+        return Err(format!("A2L exceeds {} MiB", MAX_BYTES >> 20));
     }
+    let (file, _warnings) = a2lfile::load(path, None, false).map_err(|e| e.to_string())?;
+    extract(&file)
+}
+
+/// Parses A2L text. `/include` directives are resolved against the process
+/// directory, so use [`load`] for files.
+pub fn parse(text: &str) -> Result<A2l, String> {
+    if text.len() as u64 > MAX_BYTES {
+        return Err(format!("A2L exceeds {} MiB", MAX_BYTES >> 20));
+    }
+    let (file, _warnings) =
+        a2lfile::load_from_string(text, None, false).map_err(|e| e.to_string())?;
+    extract(&file)
+}
+
+fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
+    let mut result = A2l::default();
+    for module in &file.project.module {
+        let entries = module
+            .measurement
+            .iter()
+            .map(|m| (m.get_name(), m.long_identifier.as_str()))
+            .chain(
+                module
+                    .characteristic
+                    .iter()
+                    .map(|c| (c.get_name(), c.long_identifier.as_str())),
+            )
+            .chain(
+                module
+                    .axis_pts
+                    .iter()
+                    .map(|a| (a.get_name(), a.long_identifier.as_str())),
+            );
+        for (name, description) in entries {
+            if result.descriptions.len() >= MAX_ENTRIES {
+                return Err("A2L entry limit exceeded".into());
+            }
+            if name.len() > MAX_NAME || description.len() > MAX_DESCRIPTION {
+                return Err(format!("A2L name or description too long: {name:.64}"));
+            }
+            result
+                .descriptions
+                .push((name.to_owned(), description.to_owned()));
+        }
+        if result.epk.is_none() {
+            if let Some(mod_par) = &module.mod_par {
+                let address = mod_par.addr_epk.first().map(|a| a.address);
+                let text = mod_par.epk.as_ref().map(|e| e.identifier.clone());
+                if address.is_some() || text.is_some() {
+                    result.epk = Some(Epk { address, text });
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MODULE: &str = r#"ASAP2_VERSION 1 71
+/begin PROJECT p ""
+  /begin MODULE m ""
+    /begin MOD_PAR ""
+      ADDR_EPK 0x80800228
+      EPK "54/1/DEMO//V01///"
+    /end MOD_PAR
+    /* /begin MEASUREMENT fake "no" */
+    /begin MEASUREMENT Engine.rpm "Drehzahl \"Soll\" // Δ" UWORD NO_COMPU_METHOD 0 0 0 8000
+    /end MEASUREMENT
+    /begin CHARACTERISTIC power "power max" VALUE 0x1000 RL 0 NO_COMPU_METHOD 0 100
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#;
+
     #[test]
-    fn comments_and_quoted_directives_are_inert() {
-        let text = r#"/begin MODULE X "/end MODULE"
-        /* /begin MEASUREMENT fake "no" */
-        // /include "ignored"
-        /begin MEASUREMENT/*comment*/ Engine.rpm "Drehzahl ""Soll"" // Δ" UWORD
-        /end MEASUREMENT
-        /begin AXIS_PTS axis "K" /end AXIS_PTS
-        /begin CHARACTERISTIC power "power \"max\"" /end CHARACTERISTIC
-        /end MODULE"#;
+    fn descriptions_and_epk_come_from_the_parsed_module() {
+        let a2l = parse(MODULE).unwrap();
         assert_eq!(
-            descriptions(text.as_bytes()).unwrap(),
+            a2l.descriptions,
             vec![
                 ("Engine.rpm".into(), "Drehzahl \"Soll\" // Δ".into()),
-                ("axis".into(), "K".into()),
-                ("power".into(), "power \"max\"".into())
+                ("power".into(), "power max".into()),
             ]
         );
-    }
-
-    #[test]
-    fn malformed_and_external_inputs_return_no_partial_catalog() {
-        for text in [
-            "/*",
-            "/begin MODULE",
-            "/begin X /end Y",
-            "/begin MEASUREMENT rpm missing /end MEASUREMENT",
-            "/begin AXIS_PTS rpm \"unterminated",
-            "/include \"other.a2l\"",
-            "/end X",
-            "/begin",
-        ] {
-            assert!(descriptions(text.as_bytes()).is_err(), "{text}");
-        }
-        assert!(descriptions(&[0xff]).is_err());
-    }
-
-    #[test]
-    fn bounds_checked_before_return() {
-        assert!(descriptions(&vec![0; MAX_BYTES + 1]).is_err());
-        let deep = "/begin X ".repeat(MAX_DEPTH + 1) + &"/end X ".repeat(MAX_DEPTH + 1);
-        assert!(descriptions(deep.as_bytes()).is_err());
-        let long = format!(
-            "/begin MEASUREMENT x \"{}\" /end MEASUREMENT",
-            "a".repeat(MAX_DESCRIPTION + 1)
+        assert_eq!(
+            a2l.epk,
+            Some(Epk {
+                address: Some(0x8080_0228),
+                text: Some("54/1/DEMO//V01///".into()),
+            })
         );
-        assert!(descriptions(long.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn malformed_input_returns_no_partial_catalog() {
+        for text in [
+            "",
+            "/begin PROJECT p \"\"",
+            "ASAP2_VERSION 1 71\n/begin PROJECT p \"\" /begin MODULE m \"\" /end PROJECT",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn latin1_files_are_decoded() {
+        let dir = std::env::temp_dir().join(format!("canexus-a2l-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("latin1.a2l");
+        let text = MODULE.replace("Drehzahl \\\"Soll\\\" // Δ", "Drehzahl f\u{fc}r Motor");
+        let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let a2l = load(&path).unwrap();
+        assert_eq!(a2l.descriptions[0].1, "Drehzahl f\u{fc}r Motor");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

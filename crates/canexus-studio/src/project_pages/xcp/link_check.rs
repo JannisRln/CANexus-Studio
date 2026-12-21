@@ -24,6 +24,31 @@ enum Intent {
     Dynamic,
 }
 
+/// How dynamic DAQ proves that the ECU runs the inspected ELF.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityChoice {
+    /// Compare the EPK string in flash with the ELF (no build ID needed).
+    #[default]
+    Epk,
+    /// Vendor GET_ID returning the GNU build ID.
+    BuildId,
+    /// Explicitly accepted measurement without identity proof.
+    Unverified,
+}
+
+/// Identity facts of the inspected ELF shown in the link check.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Firmware<'a> {
+    pub build: Option<&'a [u8]>,
+    pub epk: Option<&'a canexus_core::xcp::identity::EpkCandidate>,
+}
+
+/// Printable EPK text: trailing NUL padding removed, other bytes escaped.
+fn epk_text(bytes: &[u8]) -> String {
+    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    bytes[..end].escape_ascii().to_string()
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Check {
     live: super::trend::Preview,
@@ -34,6 +59,11 @@ pub(super) struct Check {
     stop_error: Option<(Probe, String)>,
     intent: Intent,
     verify: bool,
+    identity: IdentityChoice,
+    epk_address: String,
+    epk_length: String,
+    epk_extension: String,
+    accept_unverified: bool,
     kind: String,
     list: String,
     event: String,
@@ -86,9 +116,10 @@ impl Check {
         view: &XcpView,
         generation: u64,
         tx: Option<&TxLink>,
-        build: Option<&[u8]>,
+        firmware: Firmware<'_>,
         project: &super::ProjectUi,
     ) -> Option<u8> {
+        let build = firmware.build;
         let Some(link) = tx else {
             self.clear_confirmation();
             components::empty_state(ui, "Start a live measurement: a single physical Classic CAN channel, or Virtual CAN with its simulated XCP ECU on CAN 1.");
@@ -113,7 +144,7 @@ impl Check {
                 crate::virtual_xcp::SLAVE_ID,
             ));
             if components::button(ui, ButtonKind::Secondary, "Use simulated ECU settings", true)
-                .on_hover_text("Dynamic DAQ on event 0 with timestamps, GET_ID type 128 and the demo firmware's RAM mapping")
+                .on_hover_text("Dynamic DAQ on event 0 with timestamps, the demo firmware's EPK and its DSPR RAM mapping")
                 .clicked()
             {
                 self.apply_simulated_preset();
@@ -154,7 +185,7 @@ impl Check {
             }
         };
         if dynamic {
-            ui.label("An exact build ID match is required before FREE_DAQ.");
+            self.identity_controls(ui, firmware);
         } else {
             components::checkbox(
                 ui,
@@ -162,7 +193,7 @@ impl Check {
                 "Compare ECU identity with inspected ELF build ID",
             );
         }
-        if self.verify || dynamic {
+        if self.verify && !dynamic {
             components::text_field(
                 ui,
                 "GET_ID type (128–255)",
@@ -296,6 +327,97 @@ impl Check {
         });
     }
 
+    /// Identity selector of dynamic DAQ. EPK is preferred because HighTec and
+    /// Tasking builds rarely carry a GNU build ID.
+    fn identity_controls(&mut self, ui: &mut egui::Ui, firmware: Firmware<'_>) {
+        ui.strong("ECU identity check · before FREE_DAQ");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.identity, IdentityChoice::Epk, "EPK in flash")
+                .on_hover_text("Read the EPK string from the ECU with SHORT_UPLOAD and compare it byte for byte with the ELF");
+            ui.selectable_value(&mut self.identity, IdentityChoice::BuildId, "GET_ID build ID")
+                .on_hover_text("Vendor GET_ID type that returns the GNU build ID as ASCII hex");
+            ui.selectable_value(&mut self.identity, IdentityChoice::Unverified, "No check");
+        });
+        match self.identity {
+            IdentityChoice::Epk => {
+                if let Some(candidate) = firmware.epk {
+                    if self.epk_address.is_empty() && self.epk_length.is_empty() {
+                        self.use_epk(candidate);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "ELF symbol {} · {:08X} · {} bytes · \"{}\"",
+                            candidate.name,
+                            candidate.address,
+                            candidate.bytes.len(),
+                            epk_text(&candidate.bytes)
+                        ));
+                        if ui.small_button("Use").clicked() {
+                            self.use_epk(candidate);
+                        }
+                    });
+                } else {
+                    ui.small("No EPK symbol found in the ELF. Enter ADDR_EPK from the A2L file.");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (name, value, width) in [
+                        ("EPK address (hex)", &mut self.epk_address, 90.0),
+                        ("Length (bytes)", &mut self.epk_length, 50.0),
+                        ("Extension (hex)", &mut self.epk_extension, 40.0),
+                    ] {
+                        components::text_field(
+                            ui,
+                            name,
+                            egui::TextEdit::singleline(value)
+                                .desired_width(width)
+                                .char_limit(10),
+                            false,
+                        );
+                    }
+                });
+                ui.small("The ECU must hold exactly the ELF's flash bytes at this address.");
+            }
+            IdentityChoice::BuildId => {
+                components::text_field(
+                    ui,
+                    "GET_ID type (128–255)",
+                    egui::TextEdit::singleline(&mut self.kind)
+                        .desired_width(65.0)
+                        .char_limit(8),
+                    false,
+                );
+                match firmware.build {
+                    Some(bytes) => {
+                        ui.monospace(crate::diagnostics::hex(bytes));
+                    }
+                    None => {
+                        ui.small("This ELF has no GNU build ID. Use the EPK check instead.");
+                    }
+                }
+            }
+            IdentityChoice::Unverified => {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Without an identity check, values are wrong if the ECU runs other firmware.",
+                );
+                components::checkbox(
+                    ui,
+                    &mut self.accept_unverified,
+                    "I accept measuring without ECU identity proof (read-only DAQ)",
+                );
+            }
+        }
+    }
+
+    fn use_epk(&mut self, candidate: &canexus_core::xcp::identity::EpkCandidate) {
+        self.epk_address = format!("{:08X}", candidate.address);
+        self.epk_length = candidate.bytes.len().to_string();
+        if self.epk_extension.is_empty() {
+            self.epk_extension = "00".into();
+        }
+    }
+
     /// Fills the list, identity and mapping settings that match the simulated
     /// ECU of the virtual capture. Consent stays explicit.
     fn apply_simulated_preset(&mut self) {
@@ -303,7 +425,10 @@ impl Check {
         self.event = "0".into();
         self.prescaler = 1;
         self.timestamp = true;
-        self.kind = crate::virtual_xcp::GET_ID_TYPE.to_string();
+        self.identity = IdentityChoice::Epk;
+        self.epk_address = format!("{:08X}", crate::virtual_xcp::EPK_ADDRESS);
+        self.epk_length = crate::virtual_xcp::EPK_LENGTH.to_string();
+        self.epk_extension = "00".into();
         self.dynamic.apply_simulated_preset();
         self.clear_confirmation();
     }
@@ -328,21 +453,54 @@ impl Check {
                 timestamp: self.timestamp,
             }),
         };
-        route.identity = if self.verify || self.intent == Intent::Dynamic {
+        let build_id = || -> Result<Expected, &'static str> {
             let bytes =
                 build.ok_or("Inspect a firmware ELF with a build ID in DAQ setup first.")?;
-            Some(
-                self.kind
-                    .parse::<u8>()
-                    .ok()
-                    .and_then(|kind| Expected::new(kind, bytes))
-                    .ok_or("Use GET_ID type 128–255 and a build ID of 1–64 bytes.")?,
-            )
+            self.kind
+                .parse::<u8>()
+                .ok()
+                .and_then(|kind| Expected::new(kind, bytes))
+                .ok_or("Use GET_ID type 128–255 and a build ID of 1–64 bytes.")
+        };
+        route.identity = if self.intent == Intent::Dynamic {
+            Some(match self.identity {
+                IdentityChoice::BuildId => build_id()?,
+                IdentityChoice::Epk => self.epk()?,
+                IdentityChoice::Unverified if self.accept_unverified => Expected::Unverified,
+                IdentityChoice::Unverified => {
+                    return Err("Confirm measuring without ECU identity proof.")
+                }
+            })
+        } else if self.verify {
+            Some(build_id()?)
         } else {
             None
         };
         Ok(route)
     }
+
+    fn epk(&self) -> Result<Expected, &'static str> {
+        let address = u32::from_str_radix(self.epk_address.trim(), 16)
+            .map_err(|_| "Enter the EPK address in hex (ADDR_EPK).")?;
+        let length = self
+            .epk_length
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Enter the EPK length in bytes (1–128).")?;
+        let extension = u8::from_str_radix(self.epk_extension.trim(), 16)
+            .map_err(|_| "Enter the EPK address extension in hex (00–FF).")?;
+        Expected::epk(address, extension, length).ok_or("The EPK length must be 1–128 bytes.")
+    }
+}
+
+/// Compact live value: integers stay exact, other values keep at most three
+/// decimals without trailing zeros.
+fn live_value(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{value:.0}");
+    }
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn limits(ui: &mut egui::Ui, info: &ConnectionInfo) {
@@ -378,36 +536,58 @@ fn session(
             if spec.timestamp { "on" } else { "off" }
         ));
     }
-    if let Some(id) = target.identity {
-        ui.small("Comparison uses the submitted immutable build ID snapshot only. It grants no project or write permissions.");
-        ui.monospace(format!(
-            "GET_ID {} · {}",
-            id.kind,
-            crate::diagnostics::hex(id.bytes())
-        ));
-        if build != Some(id.bytes()) {
-            ui.label("Comparison applies to the submitted build ID. The current ELF differs or is unavailable.");
+    let (subject, mismatch) = match target.identity {
+        Some(Expected::BuildId { kind, len, id }) => {
+            ui.small("Comparison uses the submitted immutable build ID snapshot only. It grants no project or write permissions.");
+            let id = &id[..len];
+            ui.monospace(format!("GET_ID {kind} · {}", crate::diagnostics::hex(id)));
+            if build != Some(id) {
+                ui.label("Comparison applies to the submitted build ID. The current ELF differs or is unavailable.");
+            }
+            (Some("build ID"), "Build IDs differ")
         }
+        Some(Expected::Epk {
+            address,
+            extension,
+            length,
+        }) => {
+            ui.monospace(format!(
+                "EPK · {address:08X} · extension {extension:02X} · {length} bytes"
+            ));
+            (Some("ELF EPK"), "EPK differs: the ECU runs other firmware")
+        }
+        Some(Expected::Unverified) => {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "No ECU identity proof · accepted by the operator",
+            );
+            (None, "")
+        }
+        None => {
+            ui.small("No identity comparison requested.");
+            (None, "")
+        }
+    };
+    if let Some(subject) = subject {
         match status.compatibility {
             Some(Compatibility::Match) => {
                 components::status(
                     ui,
                     StatusKind::Success,
-                    "ECU matches the submitted build ID snapshot",
+                    &format!("ECU matches the {subject}"),
                 );
             }
             Some(Compatibility::Mismatch) => {
-                components::status(ui, StatusKind::Warning, "Build IDs differ");
+                components::status(ui, StatusKind::Warning, mismatch);
             }
             Some(Compatibility::Unknown(reason)) => {
                 ui.label(format!("Identity inconclusive: {reason:?}"));
             }
             None => {
-                ui.label("Build ID unverified");
+                ui.label("ECU identity not yet verified");
             }
         }
-    } else {
-        ui.small("No build ID comparison requested.");
     }
     ui.separator();
     if let Some(reason) = status.reason {
@@ -456,9 +636,7 @@ fn session(
                             .show(ui, |ui| {
                                 for (name, value) in status.signals.iter() {
                                     ui.label(name);
-                                    ui.monospace(
-                                        value.map_or_else(|| "—".into(), |v| v.to_string()),
-                                    );
+                                    ui.monospace(value.map_or_else(|| "—".into(), live_value));
                                     ui.end_row();
                                 }
                             });
@@ -590,6 +768,14 @@ mod tests {
     }
 
     #[test]
+    fn live_values_are_compact() {
+        assert_eq!(live_value(1594.0), "1594");
+        assert_eq!(live_value(19.724_550_247), "19.725");
+        assert_eq!(live_value(14.1), "14.1");
+        assert_eq!(live_value(-0.5), "-0.5");
+    }
+
+    #[test]
     fn active_daq_renders_without_dispatching_a_stop() {
         let view = XcpView {
             request_id: "600".into(),
@@ -646,9 +832,41 @@ mod tests {
             kind: "128".into(),
             ..Default::default()
         };
+        // EPK is the default identity and needs an explicit location.
+        assert!(check.configure(route, Some(&[1, 2])).is_err());
+        check.epk_address = "80000014".into();
+        check.epk_length = "129".into();
+        check.epk_extension = "00".into();
+        assert!(check.configure(route, None).is_err());
+        check.epk_length = "32".into();
+        let epk = check.configure(route, None).unwrap();
+        assert_eq!(epk.identity, Expected::epk(0x8000_0014, 0, 32));
+        // A build ID check needs the inspected build ID.
+        check.identity = IdentityChoice::BuildId;
         assert!(check.configure(route, None).is_err());
         let candidate = check.configure(route, Some(&[1, 2])).unwrap();
-        assert!(candidate.identity.is_some());
+        assert!(candidate
+            .identity
+            .is_some_and(|id| id.build_id() == Some(&[1, 2][..])));
+        // Measuring without proof needs its own explicit acceptance.
+        check.identity = IdentityChoice::Unverified;
+        assert!(check.configure(route, None).is_err());
+        check.accept_unverified = true;
+        let unverified = check.configure(route, None).unwrap();
+        assert_eq!(unverified.identity, Some(Expected::Unverified));
+        // EPK and unverified identities never apply outside dynamic DAQ.
+        assert!(!Probe {
+            mode: Mode::Session,
+            exclusive_confirmed: true,
+            ..unverified
+        }
+        .valid());
+        assert!(!Probe {
+            mode: Mode::Session,
+            exclusive_confirmed: true,
+            ..epk
+        }
+        .valid());
         assert!(matches!(candidate.mode,Mode::Daq(spec) if spec.list==0));
         check.destroy = Some(candidate);
         check.confirmed = Some(candidate);

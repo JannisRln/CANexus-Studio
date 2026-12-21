@@ -373,6 +373,62 @@ fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
 }
 
 impl XcpView {
+    /// The measurement list: symbols added for DAQ, shared with DAQ
+    /// Configuration and the plots on this page. Shown as its own section so
+    /// added symbols stay visible next to the search results.
+    fn measurement_list(&mut self, ui: &mut egui::Ui) {
+        let mut remove = None;
+        let title = format!(
+            "Measurement list ({}/{MAX_SELECTIONS})",
+            self.selected.len()
+        );
+        pane(ui, &title, |ui| {
+            if self.selected.is_empty() {
+                ui.label("No signals yet. Tick search results and choose Add to measurement.");
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("xcp-measurement-list")
+                .max_height(180.)
+                .show(ui, |ui| {
+                    egui::Grid::new("xcp-measurement-list-grid")
+                        .num_columns(4)
+                        .spacing([18., 4.])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for heading in ["Measurement", "ECU", "Source file", ""] {
+                                components::table_header(ui, heading);
+                            }
+                            ui.end_row();
+                            for (index, selection) in self.selected.iter().enumerate() {
+                                let file = selection
+                                    .unit
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or(&selection.unit);
+                                ui.label(selection.label());
+                                ui.label(selection.ecu.as_deref().unwrap_or("Unassigned"));
+                                ui.label(file).on_hover_text(&selection.unit);
+                                ui.push_id(index, |ui| {
+                                    if ui
+                                        .small_button("Remove")
+                                        .on_hover_text("Remove from the measurement list")
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            ui.small("Events, validation and start: DAQ Configuration.");
+        });
+        if let Some(index) = remove {
+            self.selected.remove(index);
+        }
+    }
+
     fn add_symbols(
         &mut self,
         page: &Page,
@@ -697,13 +753,26 @@ impl XcpView {
                     .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
             ));
             if let Some(error) = index.build_identity_error {
-                components::status(
-                    ui,
-                    StatusKind::Warning,
-                    &format!(
-                        "ELF build identity: {error:?} · Offline symbols available; operations requiring verified build identity are unavailable."
+                // A malformed note only rules out the build-ID contract; EPK
+                // and confirmed unverified sessions remain available.
+                let (kind, text) = match &page.epk {
+                    Some(epk) => (
+                        StatusKind::Info,
+                        format!(
+                            "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
+                            epk.name,
+                            epk.address,
+                            epk.bytes.len()
+                        ),
                     ),
-                );
+                    None => (
+                        StatusKind::Warning,
+                        format!(
+                            "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
+                        ),
+                    ),
+                };
+                components::status(ui, kind, &text);
             }
             if let Some(warning) = &index.a2l_warning {
                 components::status(ui, StatusKind::Warning, warning);
@@ -761,7 +830,7 @@ impl XcpView {
                         match self.add_symbols(page, explorer.marked.iter().copied()) {
                             Ok(()) => {
                                 explorer.marked.clear();
-                                explorer.notice = Some("Added to measurement draft".into())
+                                explorer.notice = Some("Added to the measurement list".into())
                             }
                             Err(e) => explorer.notice = Some(e),
                         }
@@ -775,6 +844,7 @@ impl XcpView {
                     });
                 }
                 ui.small("Arrays use [*] definitions. Choose array indices to select a concrete element.");
+                self.measurement_list(ui);
                 let mut actions = Actions::default();
                 explorer.panels(ui, page, state.tab, &mut actions);
                 if actions.refresh {
@@ -782,7 +852,7 @@ impl XcpView {
                 }
                 if let Some(id) = actions.add {
                     explorer.notice = Some(match self.add_symbols(page, [id]) {
-                        Ok(()) => "Added to measurement draft".into(),
+                        Ok(()) => "Added to the measurement list".into(),
                         Err(e) => e,
                     });
                 }

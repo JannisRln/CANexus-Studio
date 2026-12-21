@@ -174,22 +174,27 @@ fn directory_in_place_of_file_is_reported() {
 }
 
 #[test]
-fn traversal_escape_fails_only_that_resource() {
-    // REQ-PATH-007 (lexical), REQ-PATH-012, acceptance scenario 8.
-    let (_dir, result) = project_with(
+fn parent_paths_resolve_outside_the_project_folder() {
+    // DEV-DEC-052 supersedes the lexical part of REQ-PATH-007.
+    let (dir, result) = project_with(
         "schema_version = 1\n[project]\nname = \"p\"\n[resources]\n\
-         dbc = [\"../../other/file.dbc\", \"ok.dbc\", \"${workspaceFolder}/../x.dbc\"]\n",
+         dbc = [\"../shared/file.dbc\", \"${workspaceFolder}/../x.dbc\"]\n",
     );
     let project = result.unwrap();
+    let parent = dir.path().parent().unwrap();
+    assert_eq!(project.resources.len(), 2);
+    assert_eq!(
+        project.resources[0].path,
+        parent.join("shared").join("file.dbc")
+    );
+    assert_eq!(project.resources[1].path, parent.join("x.dbc"));
     assert_eq!(
         codes(&project),
         vec![
-            ("resources.dbc[0]".into(), DiagnosticCode::EscapesProject),
+            ("resources.dbc[0]".into(), DiagnosticCode::MissingResource),
             ("resources.dbc[1]".into(), DiagnosticCode::MissingResource),
-            ("resources.dbc[2]".into(), DiagnosticCode::EscapesProject),
         ]
     );
-    assert_eq!(project.resources.len(), 1);
 }
 
 #[test]

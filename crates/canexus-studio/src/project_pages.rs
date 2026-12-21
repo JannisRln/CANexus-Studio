@@ -5035,3 +5035,34 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod demo_page_tests {
+    use super::*;
+
+    /// Every bundled demo widget configuration decodes, including the XCP
+    /// plot and numeric display bound to the dynamic DAQ signals.
+    #[test]
+    fn bundled_demo_pages_decode_every_widget() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = crate::demo_project::materialize(dir.path()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let workspace = project.definition.workspace.as_ref().unwrap();
+        let mut xcp_bindings = 0;
+        for page in workspace.pages() {
+            for widget in &page.widgets {
+                let slot = candidate(&widget.kind, &HashSet::new());
+                let view = read_view(widget, dir.path(), slot)
+                    .unwrap_or_else(|error| panic!("{}: {error}", widget.kind));
+                if let View::Plot(preferences) | View::Numeric(preferences) = view {
+                    xcp_bindings += preferences
+                        .bindings
+                        .iter()
+                        .filter(|binding| matches!(binding, crate::plot::SignalBinding::Xcp(_)))
+                        .count();
+                }
+            }
+        }
+        assert_eq!(xcp_bindings, 8);
+    }
+}

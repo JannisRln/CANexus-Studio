@@ -4,9 +4,11 @@
 //! transmit engine sends to [`MASTER_ID`] are answered on [`SLAVE_ID`], and a
 //! started dynamic DAQ list produces DTOs every event period. The ECU memory
 //! follows the bundled demo firmware image `assets/demo-firmware/demo_ecu.elf`
-//! (Cortex-M4, DWARF 4), so the regular XCP workflow resolves its symbols,
-//! verifies the build ID through GET_ID type [`GET_ID_TYPE`] and configures
-//! DAQ exactly as it would on a physical ECU. A deterministic engine model
+//! (TriCore TC3xx layout: data in DSPR0 at 0x7000_0000, constants and the
+//! EPK in cached PFLASH at 0x8000_0000, DWARF 2, no GNU build ID, like a
+//! HighTec GCC build), so the regular XCP workflow resolves its symbols,
+//! verifies the EPK at [`EPK_ADDRESS`] with SHORT_UPLOAD and configures DAQ
+//! exactly as it would on a physical ECU. A deterministic engine model
 //! updates the measurement variables from the virtual time.
 //!
 //! Only the in-process virtual bus reaches this simulator. It never opens a
@@ -19,7 +21,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     event::ChannelId,
     xcp::{
-        identity::elf_build_id,
+        identity::elf_read_only_bytes,
         sim_ecu::{SimConfig, SimEcu, SimRegion},
         ByteOrder,
     },
@@ -33,34 +35,36 @@ pub(crate) const CHANNEL: ChannelId = ChannelId::new(0);
 pub(crate) const MASTER_ID: u16 = 0x7f0;
 /// XCP response and DTO identifier (slave to master), 11 bit.
 pub(crate) const SLAVE_ID: u16 = 0x7f1;
-/// Vendor GET_ID type that returns the ELF GNU build ID as ASCII hex.
-pub(crate) const GET_ID_TYPE: u8 = 0x80;
+/// EPK string (`epk`) of the demo firmware in PFLASH (A2L `ADDR_EPK`).
+pub(crate) const EPK_ADDRESS: u32 = 0x8000_0014;
+/// Size of the `epk` object in bytes (NUL padded).
+pub(crate) const EPK_LENGTH: usize = 32;
 /// DAQ event channel 0 period.
 const EVENT_PERIOD_MS: u8 = 10;
 /// Most DAQ event periods served per worker pass after a stall.
 const MAX_EVENTS_PER_PASS: usize = 4;
 
-/// Data RAM of the demo firmware (`.data` and `.bss`).
-const RAM_BASE: u32 = 0x2000_0000;
-const RAM_LEN: usize = 0x20;
-/// Flash with the read-only calibration constant `cal_idle_rpm`.
-const FLASH_BASE: u32 = 0x0800_0000;
-const FLASH_LEN: usize = 0x14;
+/// Data scratchpad RAM (DSPR0) of the demo firmware (`.data` and `.bss`).
+pub(crate) const RAM_BASE: u32 = 0x7000_0000;
+pub(crate) const RAM_LEN: usize = 0x20;
+/// Program flash with code, `cal_idle_rpm` and the EPK.
+const FLASH_BASE: u32 = 0x8000_0000;
+const FLASH_LEN: usize = 0x34;
 
 // Addresses of the demo firmware symbols; `symbols_match_the_demo_elf`
 // checks them against the bundled image.
-const ENGINE_SPEED_RPM: u32 = 0x2000_0000;
-const COOLANT_TEMP_DC: u32 = 0x2000_0002;
-const THROTTLE_PCT: u32 = 0x2000_0004;
-const GEAR: u32 = 0x2000_0005;
-const BATTERY_VOLTAGE_V: u32 = 0x2000_0008;
-const LAMBDA_PPM: u32 = 0x2000_000c;
+const ENGINE_SPEED_RPM: u32 = 0x7000_0000;
+const COOLANT_TEMP_DC: u32 = 0x7000_0002;
+const THROTTLE_PCT: u32 = 0x7000_0004;
+const GEAR: u32 = 0x7000_0005;
+const BATTERY_VOLTAGE_V: u32 = 0x7000_0008;
+const LAMBDA_PPM: u32 = 0x7000_000c;
 pub(crate) const DEFAULT_FAN_ON_C: f64 = 95.0;
-const CAL_FAN_ON_TEMP_C: u32 = 0x2000_0010;
-const VEHICLE_SPEED_KMH: u32 = 0x2000_0014;
-const TASK_COUNTER_10MS: u32 = 0x2000_0018;
-const FAN_ACTIVE: u32 = 0x2000_001c;
-const CAL_IDLE_RPM: u32 = 0x0800_0010;
+const CAL_FAN_ON_TEMP_C: u32 = 0x7000_0010;
+const VEHICLE_SPEED_KMH: u32 = 0x7000_0014;
+const TASK_COUNTER_10MS: u32 = 0x7000_0018;
+const FAN_ACTIVE: u32 = 0x7000_001c;
+const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
 /// One simulated ECU and its CAN route.
 #[derive(Debug)]
@@ -73,13 +77,15 @@ pub(crate) struct VirtualXcpEcu {
 impl VirtualXcpEcu {
     /// Builds the simulator from the bundled firmware image.
     pub(crate) fn new() -> Result<Self, String> {
-        let build_id = elf_build_id(DEMO_ELF)
-            .map_err(|error| format!("Demo firmware: {error:?}"))?
-            .ok_or("Demo firmware has no build ID")?;
-        let identity: String = build_id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut flash = vec![0; FLASH_LEN];
-        let offset = (CAL_IDLE_RPM - FLASH_BASE) as usize;
-        flash[offset..offset + 2].copy_from_slice(&800_u16.to_le_bytes());
+        // Flash holds exactly the ELF's read-only bytes, so the EPK and
+        // `cal_idle_rpm` the ECU reports match the bundled image.
+        let mut flash = Vec::with_capacity(FLASH_LEN);
+        for (address, length) in [(FLASH_BASE, 0x10), (CAL_IDLE_RPM, FLASH_LEN - 0x10)] {
+            let bytes = elf_read_only_bytes(DEMO_ELF, u64::from(address), length)
+                .map_err(|error| format!("Demo firmware: {error:?}"))?
+                .ok_or("Demo firmware flash layout changed")?;
+            flash.extend_from_slice(bytes);
+        }
         let sim = SimEcu::new(
             SimConfig {
                 byte_order: ByteOrder::LittleEndian,
@@ -102,7 +108,6 @@ impl VirtualXcpEcu {
                 },
             ],
         )
-        .and_then(|sim| sim.with_identity(GET_ID_TYPE, identity.as_bytes()))
         .map_err(|error| format!("Virtual XCP ECU: {error:?}"))?;
         let mut ecu = Self {
             sim,
@@ -325,6 +330,15 @@ mod tests {
             .unwrap();
         assert_eq!(connect.id().raw(), u32::from(SLAVE_ID));
         assert_eq!(connect.data()[..2], [0xff, 0x05]);
+        // SHORT_UPLOAD of the EPK returns the ELF's flash bytes.
+        let epk = ecu
+            .on_tx(
+                CHANNEL,
+                &request(&[0xf4, 7, 0, 0, 0x14, 0x00, 0x00, 0x80]),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(epk.data(), b"\xffCANEXUS");
         // engine.engine_speed_rpm (u16) through one dynamic list.
         for step in [
             &[0xd6][..],
@@ -332,7 +346,7 @@ mod tests {
             &[0xd4, 0, 0, 0, 1],
             &[0xd3, 0, 0, 0, 0, 1],
             &[0xe2, 0, 0, 0, 0, 0],
-            &[0xe1, 0xff, 2, 0, 0x00, 0x00, 0x00, 0x20],
+            &[0xe1, 0xff, 2, 0, 0x00, 0x00, 0x00, 0x70],
             &[0xe0, 0, 0, 0, 0, 0, 1, 0],
             &[0xde, 1, 0, 0],
         ] {
@@ -348,21 +362,28 @@ mod tests {
     }
 
     /// Full product path without hardware: a virtual capture hosts the
-    /// simulated ECU, the authorized dynamic DAQ workflow verifies the build
-    /// ID of the demo ELF, configures DAQ for two ELF symbols and decodes the
+    /// simulated ECU, the authorized dynamic DAQ workflow verifies the EPK
+    /// of the demo ELF with SHORT_UPLOAD, configures DAQ for two ELF symbols and decodes the
     /// streamed DTOs into measurement samples.
     #[test]
     fn virtual_capture_runs_dynamic_daq_against_the_demo_elf() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual);
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true);
+    }
+
+    /// The explicitly accepted unverified mode measures without reading the
+    /// EPK and never reports a compatibility result.
+    #[test]
+    fn unverified_dynamic_daq_measures_without_identity_evidence() {
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, false);
     }
 
     /// The busy demo vehicle bus must not hold the drain barrier open.
     #[test]
     fn virtual_vehicle_capture_runs_dynamic_daq_against_the_demo_elf() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::VirtualVehicle);
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::VirtualVehicle, true);
     }
 
-    fn dynamic_daq_against_the_demo_elf(source: crate::capture::CaptureSource) {
+    fn dynamic_daq_against_the_demo_elf(source: crate::capture::CaptureSource, epk: bool) {
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
             recording_ui::RecordingUi,
@@ -378,7 +399,7 @@ mod tests {
                 calibration::{CalibrationSession, Config, MemoryMap},
                 daq::ListSpec,
                 dynamic_daq::Signal,
-                identity::BuildIdContract,
+                identity::DaqIdentity,
                 metadata::{Definitions, Step, SymbolKey, SymbolRef},
                 scalar::ElementMap,
                 AddressGranularity, Padding,
@@ -445,7 +466,7 @@ mod tests {
             Config {
                 endpoint: generation,
                 maps: &maps,
-                identity_contract: BuildIdContract::new(GET_ID_TYPE),
+                identity_contract: None,
                 max_cto: 8,
                 max_dto: 8,
                 padding: Padding::AllowTrailing,
@@ -484,8 +505,21 @@ mod tests {
                 symbol,
             })
             .collect();
-        let prepared = session.prepare_daq(&signals).unwrap();
-        let build_id = elf_build_id(DEMO_ELF).unwrap().unwrap();
+        let prepared = session
+            .prepare_daq_with(
+                &signals,
+                if epk {
+                    DaqIdentity::Epk {
+                        address: EPK_ADDRESS,
+                        extension: 0,
+                        length: EPK_LENGTH as u8,
+                    }
+                } else {
+                    DaqIdentity::Unverified
+                },
+                artifact.bytes(),
+            )
+            .unwrap();
         let spec = ListSpec {
             list: 0,
             event: 0,
@@ -494,7 +528,11 @@ mod tests {
         };
         let route = Probe {
             mode: Mode::Daq(spec),
-            identity: Expected::new(GET_ID_TYPE, build_id),
+            identity: if epk {
+                Expected::epk(EPK_ADDRESS, 0, EPK_LENGTH)
+            } else {
+                Some(Expected::Unverified)
+            },
             generation,
             source: crate::capture::SOURCE,
             channel: CHANNEL,
@@ -544,7 +582,7 @@ mod tests {
         let (_, status) = link.probe_status();
         assert_eq!(
             status.compatibility,
-            Some(canexus_core::xcp::identity::Compatibility::Match)
+            epk.then_some(canexus_core::xcp::identity::Compatibility::Match)
         );
         let rpm = status.signals[0].1.unwrap();
         assert!((800.0..=6500.0).contains(&rpm), "{rpm}");

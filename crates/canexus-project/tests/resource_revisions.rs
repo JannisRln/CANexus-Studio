@@ -112,7 +112,7 @@ fn atomic_same_size_replacement_is_detected_by_file_identity() {
 
 #[cfg(unix)]
 #[test]
-fn linked_replacement_is_reported_without_reading_foreign_file() {
+fn linked_replacement_is_reported_as_a_change() {
     let dir = tempfile::tempdir().unwrap();
     let foreign = tempfile::tempdir().unwrap();
     let path = project(dir.path());
@@ -124,5 +124,6 @@ fn linked_replacement_is_reported_without_reading_foreign_file() {
     let changes = watch.scan();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ResourceKind::Elf);
-    assert_eq!(changes[0].current.status(), ResourceStatus::LinkedPath);
+    // Links are followed (DEV-DEC-052): the new target is a changed revision.
+    assert_eq!(changes[0].current.status(), ResourceStatus::Present);
 }

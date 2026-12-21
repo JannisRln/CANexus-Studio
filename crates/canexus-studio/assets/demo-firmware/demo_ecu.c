@@ -1,4 +1,23 @@
-/* CANexus Studio demo ECU firmware image (measurement symbols only). */
+/*
+ * CANexus Studio demo ECU firmware image (measurement symbols only).
+ *
+ * The layout follows a TriCore TC3xx application built with HighTec GCC:
+ * measurement variables in DSPR0 (0x70000000), constants and the EPK string
+ * in cached PFLASH (0x80000000), DWARF 2 debug information and no GNU build
+ * ID note. The image is compiled for a 32-bit little-endian target and its
+ * ELF header is marked EM_TRICORE (44); it contains no executable TriCore
+ * code and serves only symbol, type and address resolution.
+ *
+ * Rebuild (clang/lld), then set e_machine to 44 and e_flags to 0:
+ *   clang --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mfloat-abi=hard \
+ *     -g -gdwarf-2 -O1 -ffreestanding -nostdlib -fuse-ld=lld \
+ *     -Wl,--build-id=none -Wl,-T,demo_ecu.ld -Wl,-z,max-page-size=16 \
+ *     demo_ecu.c -o demo_ecu.elf
+ *   python3 -c "import struct;p='demo_ecu.elf';b=bytearray(open(p,'rb').read());\
+ *     b[18:20]=struct.pack('<H',44);b[36:40]=bytes(4);open(p,'wb').write(b)"
+ * Symbol addresses are checked by `symbols_match_the_demo_elf` and the
+ * `tricore_layout` tests.
+ */
 #include <stdint.h>
 
 typedef struct {
@@ -10,17 +29,21 @@ typedef struct {
 } engine_state_t;
 
 volatile engine_state_t engine = {800, 200, 0, 0, 0};
-volatile float vehicle_speed_kmh = 0.0f;
 volatile float battery_voltage_v = 12.6f;
-volatile uint32_t task_counter_10ms = 0;
 volatile int32_t lambda_ppm = 1000000;
+/* Calibration parameter in RAM (working page). */
+volatile float cal_fan_on_temp_c = 95.0f;
+volatile float vehicle_speed_kmh = 0.0f;
+volatile uint32_t task_counter_10ms = 0;
 volatile uint8_t fan_active = 0;
 
-/* Calibration parameters */
+/* Calibration parameter in flash (reference page). */
 volatile const uint16_t cal_idle_rpm = 800;
-volatile float cal_fan_on_temp_c = 95.0f;
 
-void Reset_Handler(void) {
+/* ECU program identifier (EPK), as referenced by A2L MOD_PAR ADDR_EPK. */
+__attribute__((used, aligned(4))) const char epk[32] = "CANEXUS-DEMO-TC3XX 1.0.0";
+
+void _start(void) {
     for (;;) {
         task_counter_10ms++;
     }

@@ -117,7 +117,7 @@ A dedicated `canexus-paths` crate is proposed; `canexus-project` owns loading, s
 | REQ-PATH-004 | P0 | Accepted | Project loading and use require no installed Git or Git metadata. |
 | REQ-PATH-005 | P0 | Accepted | Loading/saving never persists the absolute project-instance location in shared configuration. |
 | REQ-PATH-006 | P0 | Accepted | Unknown or malformed variables produce structured, actionable diagnostics. |
-| REQ-PATH-007 | P0 | Accepted | Project-bound input resources cannot escape the allowed root through traversal, symlinks or platform-specific links without explicit external-resource authorization. |
+| REQ-PATH-007 | P0 | Accepted (superseded for input resources by DEV-DEC-052) | Project-bound input resources cannot escape the allowed root through traversal, symlinks or platform-specific links without explicit external-resource authorization. Since DEV-DEC-052 (owner, 2026-12-21), input paths may leave the project folder with `..` and links are followed; absolute paths stay rejected. |
 | REQ-PATH-008 | P1 | Accepted | Explicit external-resource fields may use permitted variables and are marked non-portable. |
 | REQ-PATH-009 | P1 | Accepted | UI offers original expression, resolved path and validation status. |
 | REQ-PATH-010 | P1 | Accepted | Unchanged project configurations serialize deterministically and remain byte-identical on no-op save. |

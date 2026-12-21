@@ -4,7 +4,9 @@
 //! proof of the complete running firmware. The ECU must implement an agreed
 //! vendor-specific GET_ID contract to expose the same identifier.
 
-pub use canexus_firmware_debug::elf::{elf_build_id, ElfIdentityError, MAX_BUILD_ID_BYTES};
+pub use canexus_firmware_debug::elf::{
+    elf_build_id, elf_read_only_bytes, ElfIdentityError, MAX_BUILD_ID_BYTES,
+};
 
 use super::MAX_IDENTITY_BYTES;
 
@@ -113,4 +115,142 @@ pub enum UnknownReason {
     MissingEcuIdentity,
     DifferentIdentityKind,
     MalformedEcuIdentity,
+}
+
+/// Longest EPK compared byte for byte. Bosch/ETAS memory-layout EPK objects
+/// (`MemLay_EpkCode`) are 100 bytes; ASAM EPK strings are usually shorter.
+pub const MAX_EPK_BYTES: usize = 128;
+
+/// How a dynamic DAQ plan establishes that the ECU runs the inspected ELF.
+///
+/// Every mode is explicit; none is inferred from the artifact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaqIdentity {
+    /// GET_ID of a vendor type returns the GNU build ID of the ELF.
+    BuildId(BuildIdContract),
+    /// The ECU program identifier (EPK) read with SHORT_UPLOAD at `address`
+    /// equals the ELF's read-only (flash) content at the same address. The
+    /// address is both the ELF and the XCP address (identity mapping, as on
+    /// TriCore and most 32-bit MCUs with a flat address space).
+    Epk {
+        address: u32,
+        extension: u8,
+        length: u8,
+    },
+    /// No identity proof. The operator explicitly accepted that measured
+    /// values may be wrong when the ECU runs another build. Measurement only.
+    Unverified,
+}
+
+/// Identity evidence received from the ECU on the current session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityEvidence<'a> {
+    GetId(CompleteIdentity<'a>),
+    /// Bytes read from the ECU at the configured EPK address.
+    Epk(&'a [u8]),
+    /// The operator acknowledged measurement without identity proof.
+    UnverifiedAcknowledged,
+}
+
+/// Byte-exact EPK comparison; empty or oversized values are inconclusive.
+#[must_use]
+pub fn compare_epk(elf: Option<&[u8]>, ecu: Option<&[u8]>) -> Compatibility {
+    let Some(elf) = elf.filter(|epk| !epk.is_empty() && epk.len() <= MAX_EPK_BYTES) else {
+        return Compatibility::Unknown(UnknownReason::MissingArtifactIdentity);
+    };
+    let Some(ecu) = ecu else {
+        return Compatibility::Unknown(UnknownReason::MissingEcuIdentity);
+    };
+    if ecu.len() != elf.len() {
+        return Compatibility::Unknown(UnknownReason::MalformedEcuIdentity);
+    }
+    if ecu == elf {
+        Compatibility::Match
+    } else {
+        Compatibility::Mismatch
+    }
+}
+
+/// An EPK-like read-only data object found in the ELF symbol table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpkCandidate {
+    pub name: String,
+    pub address: u32,
+    /// The bytes the ELF holds at `address` (1..=[`MAX_EPK_BYTES`]).
+    pub bytes: Vec<u8>,
+}
+
+/// Suggests an EPK location: a sized data object whose name contains "epk"
+/// (case-insensitive) and that lies wholly inside read-only ELF memory
+/// (see [`elf_read_only_bytes`](canexus_firmware_debug::elf::elf_read_only_bytes)).
+///
+/// This is only a proposal for the operator; the comparison still requires
+/// an explicit choice. Shorter names win, then lower addresses, so `epk`
+/// is preferred over `epk_backup`. Malformed symbol tables yield `None`.
+#[must_use]
+pub fn find_epk_candidate(elf: &[u8]) -> Option<EpkCandidate> {
+    use canexus_firmware_debug::symbols::{Catalog, Limits, Location, SymbolKind};
+    let catalog = Catalog::parse(
+        elf,
+        Limits {
+            max_entries: 1 << 20,
+            max_name_bytes: 256,
+            max_total_name_bytes: 64 << 20,
+        },
+    )
+    .ok()?;
+    catalog
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Object)
+        .filter_map(|symbol| {
+            let name = std::str::from_utf8(symbol.name).ok()?;
+            if !name.to_ascii_lowercase().contains("epk") {
+                return None;
+            }
+            let Location::StaticObject { address, size } = symbol.location else {
+                return None;
+            };
+            let length = usize::try_from(size).ok()?;
+            if !(1..=MAX_EPK_BYTES).contains(&length) {
+                return None;
+            }
+            let bytes = elf_read_only_bytes(elf, address, length).ok()??;
+            Some(EpkCandidate {
+                name: name.to_owned(),
+                address: u32::try_from(address).ok()?,
+                bytes: bytes.to_vec(),
+            })
+        })
+        .min_by_key(|candidate| (candidate.name.len(), candidate.address))
+}
+
+#[cfg(test)]
+mod epk_tests {
+    use super::*;
+
+    #[test]
+    fn epk_comparison_is_exact_and_bounded() {
+        assert_eq!(compare_epk(Some(b"V1"), Some(b"V1")), Compatibility::Match);
+        assert_eq!(
+            compare_epk(Some(b"V1"), Some(b"V2")),
+            Compatibility::Mismatch
+        );
+        assert!(matches!(
+            compare_epk(Some(b"V1"), Some(b"V10")),
+            Compatibility::Unknown(UnknownReason::MalformedEcuIdentity)
+        ));
+        assert!(matches!(
+            compare_epk(Some(b""), Some(b"")),
+            Compatibility::Unknown(UnknownReason::MissingArtifactIdentity)
+        ));
+        assert!(matches!(
+            compare_epk(Some(&[0; 129]), Some(&[0; 129])),
+            Compatibility::Unknown(UnknownReason::MissingArtifactIdentity)
+        ));
+        assert!(matches!(
+            compare_epk(Some(b"V1"), None),
+            Compatibility::Unknown(UnknownReason::MissingEcuIdentity)
+        ));
+    }
 }

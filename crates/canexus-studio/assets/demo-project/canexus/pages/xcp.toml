@@ -56,33 +56,60 @@ title = "Virtual ECU"
 configuration_version = 1
 configuration = ""
 
+[[page.widgets]]
+id = "0b7f4d2e-5a61-4c1e-9b8f-3d2a6e9c1f40"
+type = "builtin.graphics"
+title = "XCP Live Plot"
+configuration_version = 1
+configuration = "{\"lanes\":\"lanes\",\"follow\":true,\"follow_window\":20.0,\"bindings\":[{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"engine\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"steps\":[{\"kind\":\"member\",\"name\":\"engine_speed_rpm\"}]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"engine\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"steps\":[{\"kind\":\"member\",\"name\":\"coolant_temp_dc\"}]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"vehicle_speed_kmh\",\"unit\":\"demo_ecu.c\",\"scope\":[]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"battery_voltage_v\",\"unit\":\"demo_ecu.c\",\"scope\":[]}]}"
+
+[[page.widgets]]
+id = "7c3e9a15-2f84-4d6b-a0e7-58b1c4d29f63"
+type = "builtin.numeric"
+title = "XCP Values"
+configuration_version = 1
+configuration = "{\"lanes\":\"overlay\",\"follow\":true,\"follow_window\":20.0,\"numeric_precision\":1,\"bindings\":[{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"engine\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"steps\":[{\"kind\":\"member\",\"name\":\"engine_speed_rpm\"}]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"engine\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"steps\":[{\"kind\":\"member\",\"name\":\"coolant_temp_dc\"}]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"vehicle_speed_kmh\",\"unit\":\"demo_ecu.c\",\"scope\":[]},{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"battery_voltage_v\",\"unit\":\"demo_ecu.c\",\"scope\":[]}]}"
+
 [[page.nodes]]
 id = "root"
 kind = "split"
 axis = "horizontal"
-ratio_per_mille = 300
+ratio_per_mille = 260
 first = "explorer"
 second = "work"
 
 [[page.nodes]]
 id = "explorer"
 kind = "tabs"
-widgets = ["5149205b-6f90-42a8-b11a-d4ca7ebfca1a"]
+widgets = ["5149205b-6f90-42a8-b11a-d4ca7ebfca1a", "2f8b1ed9-a2a8-41bf-9310-6aeb204c82cd", "8f96d54b-53aa-4b1e-97c8-56aea2749341"]
 
 [[page.nodes]]
 id = "work"
 kind = "split"
-axis = "vertical"
-ratio_per_mille = 580
-first = "configuration"
-second = "runtime"
-
-[[page.nodes]]
-id = "configuration"
-kind = "tabs"
-widgets = ["2f8b1ed9-a2a8-41bf-9310-6aeb204c82cd", "8f96d54b-53aa-4b1e-97c8-56aea2749341"]
+axis = "horizontal"
+ratio_per_mille = 450
+first = "runtime"
+second = "measurement"
 
 [[page.nodes]]
 id = "runtime"
 kind = "tabs"
 widgets = ["8832049d-46a7-4d2b-9a72-ff3507c17e4e", "6ad88df4-25cf-40bb-8fa5-c6cd408459e5", "1ca6b0e0-2fd8-4522-9251-1abef0e7ed09", "37e81e80-1010-4625-aabb-07dec07d1dec"]
+
+[[page.nodes]]
+id = "measurement"
+kind = "split"
+axis = "vertical"
+ratio_per_mille = 680
+first = "plot"
+second = "values"
+
+[[page.nodes]]
+id = "plot"
+kind = "tabs"
+widgets = ["0b7f4d2e-5a61-4c1e-9b8f-3d2a6e9c1f40"]
+
+[[page.nodes]]
+id = "values"
+kind = "tabs"
+widgets = ["7c3e9a15-2f84-4d6b-a0e7-58b1c4d29f63"]

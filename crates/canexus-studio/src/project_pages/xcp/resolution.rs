@@ -394,9 +394,9 @@ pub(super) fn distance(path: &str, row: &Row) -> usize {
 
 /// Only read the selected ECU's explicit, revision-pinned A2L input.
 /// Long identifiers are searchable display text, never an address source.
+/// The file must keep its load-time revision while the parser reads it.
 fn descriptions(project: &LoadedProject, path: &str) -> Result<Vec<(String, String)>, String> {
     use canexus_core::symbol_search::a2l;
-    use std::io::Read;
     let resource = project
         .resources
         .iter()
@@ -408,20 +408,17 @@ fn descriptions(project: &LoadedProject, path: &str) -> Result<Vec<(String, Stri
         .map_err(|_| "Invalid A2L path")?
         .at_revision(resource.revision)
         .ok_or("Unavailable A2L revision")?;
-    let mut file = input.open().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(a2l::MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let file = input.open().map_err(|e| e.to_string())?;
+    let parsed = a2l::load(input.path())?;
     input.verify(&file).map_err(|e| e.to_string())?;
-    a2l::descriptions(&bytes)
+    Ok(parsed.descriptions)
 }
 
 impl Owners {
     pub fn a2l(&mut self, project: &LoadedProject) -> Result<Vec<(String, String)>, String> {
         let mut names = BTreeSet::new();
-        let mut budget = canexus_core::symbol_search::a2l::MAX_BYTES;
+        let mut budget =
+            usize::try_from(canexus_core::symbol_search::a2l::MAX_BYTES).unwrap_or(usize::MAX);
         for ecu in &self.ecus {
             let table = read(&project.objects, &ObjectId(Kind::Ecus, ecu.clone()))?;
             let Some(path) = table.get("a2l").and_then(toml::Value::as_str) else {

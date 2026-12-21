@@ -1,4 +1,4 @@
-//! REQ-PATH-007/011/012: scoped project inputs and linked-path rejection.
+//! REQ-PATH-011/012: project inputs; parent paths and links are followed (DEV-DEC-052).
 
 use std::{
     fs,
@@ -44,9 +44,18 @@ fn scoped_regular_file_is_read_only_and_missing_or_directory_fails() {
     let mut contents = String::new();
     file.read_to_string(&mut contents).unwrap();
     assert_eq!(contents, "local data");
+    // Parent paths are allowed (DEV-DEC-052); only the root is a limit.
+    assert!(project.instance.input("../other.dbc").is_ok());
     assert_eq!(
-        project.instance.input("../other.dbc"),
-        Err(DiagnosticCode::EscapesProject)
+        project.instance.input(&"../".repeat(64)).map(|_| ()),
+        Err(DiagnosticCode::InvalidPath)
+    );
+    assert_eq!(
+        project
+            .instance
+            .input(&("../".repeat(64) + "x.dbc"))
+            .map(|_| ()),
+        Err(DiagnosticCode::AboveFilesystemRoot)
     );
     assert_eq!(
         project
@@ -72,7 +81,7 @@ fn scoped_regular_file_is_read_only_and_missing_or_directory_fails() {
 
 #[cfg(unix)]
 #[test]
-fn rejects_file_links_including_internal_and_broken_targets() {
+fn file_links_are_followed_and_broken_links_are_missing() {
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
@@ -91,30 +100,28 @@ fn rejects_file_links_including_internal_and_broken_targets() {
         "\"foreign.dbc\", \"internal.dbc\", \"broken.dbc\", \"ok.dbc\"",
     );
     let project = load(&project_file).unwrap();
-    assert_eq!(project.diagnostics.len(), 3);
-    for (index, resource) in project.resources.iter().take(3).enumerate() {
-        assert_eq!(resource.status, ResourceStatus::LinkedPath);
-        assert_eq!(
-            project.diagnostics[index].code,
-            DiagnosticCode::LinkedResource
-        );
-        assert_eq!(
-            project.diagnostics[index].key_path,
-            format!("resources.dbc[{index}]")
-        );
-        assert_eq!(
-            project
-                .instance
-                .input(&resource.expression)
-                .unwrap()
-                .open()
-                .unwrap_err()
-                .kind(),
-            ErrorKind::PermissionDenied
-        );
-    }
-    assert_eq!(project.resources[3].status, ResourceStatus::Present);
-    assert!(project.instance.input("ok.dbc").unwrap().open().is_ok());
+    let statuses: Vec<_> = project.resources.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            ResourceStatus::Present,
+            ResourceStatus::Present,
+            ResourceStatus::Missing,
+            ResourceStatus::Present,
+        ]
+    );
+    assert_eq!(project.diagnostics.len(), 1);
+    assert_eq!(project.diagnostics[0].key_path, "resources.dbc[2]");
+    let mut contents = String::new();
+    project
+        .instance
+        .input("foreign.dbc")
+        .unwrap()
+        .open()
+        .unwrap()
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert_eq!(contents, "other checkout");
 }
 
 #[cfg(unix)]
@@ -159,48 +166,32 @@ fn directory_link(target: &Path, link: &Path) {
 }
 
 #[test]
-fn directory_link_never_loads_from_another_checkout() {
+fn directory_links_and_parent_paths_reach_shared_files() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    fs::write(other.path().join("network.dbc"), "other checkout").unwrap();
-    fs::write(dir.path().join("ok.dbc"), "local").unwrap();
+    fs::write(other.path().join("network.dbc"), "shared").unwrap();
     directory_link(other.path(), &dir.path().join("alias"));
-    let file = manifest(dir.path(), "\"alias/network.dbc\", \"ok.dbc\"");
+    let project_dir = dir.path().join("ecu");
+    fs::create_dir(&project_dir).unwrap();
+    fs::write(dir.path().join("sibling.dbc"), "sibling").unwrap();
+    let file = manifest(&project_dir, "\"../alias/network.dbc\", \"../sibling.dbc\"");
     let project = load(&file).unwrap();
-    assert_eq!(project.resources[0].status, ResourceStatus::LinkedPath);
-    assert_eq!(project.resources[1].status, ResourceStatus::Present);
-    assert_eq!(project.diagnostics.len(), 1);
-    assert_eq!(project.diagnostics[0].code, DiagnosticCode::LinkedResource);
-    assert_eq!(
+    assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+    for (expression, expected) in [
+        ("../alias/network.dbc", "shared"),
+        ("../sibling.dbc", "sibling"),
+    ] {
+        let mut contents = String::new();
         project
             .instance
-            .input("alias/network.dbc")
+            .input(expression)
             .unwrap()
             .open()
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
-}
-
-#[test]
-fn resource_replacement_after_discovery_is_rejected_at_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("data")).unwrap();
-    fs::write(dir.path().join("data/network.dbc"), "local").unwrap();
-    fs::write(other.path().join("network.dbc"), "other checkout").unwrap();
-    let file = manifest(dir.path(), "\"data/network.dbc\"");
-    let project = load(&file).unwrap();
-    assert_eq!(project.resources[0].status, ResourceStatus::Present);
-    let input = project.instance.input("data/network.dbc").unwrap();
-    fs::remove_dir_all(dir.path().join("data")).unwrap();
-    directory_link(other.path(), &dir.path().join("data"));
-    assert_eq!(input.status(), ResourceStatus::LinkedPath);
-    assert_eq!(
-        input.open().unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, expected);
+    }
 }
 
 #[test]

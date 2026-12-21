@@ -1193,7 +1193,7 @@ impl ScriptUi {
                 let project_dir = self.context.as_ref().map(|c| c.project_dir().to_path_buf());
                 self.file_picker.open(
                     ui,
-                    "Choose a Python file inside the project",
+                    "Choose a Python file",
                     PYTHON_FILTER,
                     &self.new_reference,
                     project_dir.as_deref(),

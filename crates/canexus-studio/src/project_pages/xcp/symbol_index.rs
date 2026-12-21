@@ -125,6 +125,8 @@ pub(super) struct Index {
     pub impact: BTreeMap<String, Impact>,
     pub a2l_warning: Option<String>,
     build_id: Option<Vec<u8>>,
+    /// Suggested EPK location from the symbol table (operator confirms it).
+    epk: Option<canexus_core::xcp::identity::EpkCandidate>,
     pub build_identity_error: Option<ElfIdentityError>,
     monitor: canexus_project::ElfRevisionMonitor,
 }
@@ -363,6 +365,7 @@ impl Index {
             Ok(id) => (id.map(<[u8]>::to_vec), None),
             Err(error) => (None, Some(error)),
         };
+        let epk = canexus_core::xcp::identity::find_epk_candidate(artifact.bytes());
         let mut owners = Owners::load(project, path)?;
         let (names, a2l_warning) = match owners.a2l(project) {
             Ok(names) => (names, None),
@@ -452,6 +455,7 @@ impl Index {
             impact: BTreeMap::new(),
             owners,
             build_id,
+            epk,
             build_identity_error,
             monitor: artifact.monitor(),
         };
@@ -505,6 +509,7 @@ pub(super) struct Page {
     pub request: Request,
     pub index: Arc<Index>,
     pub build_id: Option<Vec<u8>>,
+    pub epk: Option<canexus_core::xcp::identity::EpkCandidate>,
     pub total: usize,
     pub candidates: Vec<Candidate>,
     pub filtered_tree: Vec<usize>,
@@ -731,6 +736,7 @@ pub(super) fn inspect(
     Ok(Page {
         request,
         build_id: index.build_id.clone(),
+        epk: index.epk.clone(),
         index,
         total: usize::try_from(total).unwrap_or(usize::MAX),
         candidates,

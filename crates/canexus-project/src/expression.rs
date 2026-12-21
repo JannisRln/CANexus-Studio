@@ -69,9 +69,9 @@ pub(crate) fn resolve(
     }
     context.resolve_literal(rest).map_err(|source| {
         let (code, text) = match source {
-            ProjectPathError::EscapesProject => (
-                DiagnosticCode::EscapesProject,
-                "path escapes the project directory",
+            ProjectPathError::AboveFilesystemRoot => (
+                DiagnosticCode::AboveFilesystemRoot,
+                "`..` components climb above the filesystem root",
             ),
             ProjectPathError::EmptyResource => {
                 (DiagnosticCode::InvalidPath, "path names no resource")

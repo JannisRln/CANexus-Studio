@@ -439,3 +439,14 @@ fn identity_loss_cannot_be_resumed_after_recovery() {
         })
     );
 }
+
+#[test]
+fn epk_candidate_is_found_in_read_only_flash_of_the_tricore_demo_elf() {
+    let elf = include_bytes!("../../canexus-studio/assets/demo-firmware/demo_ecu.elf");
+    let candidate = canexus_core::xcp::identity::find_epk_candidate(elf).expect("EPK symbol");
+    assert_eq!(candidate.name, "epk");
+    assert_eq!(candidate.address, 0x8000_0014);
+    assert_eq!(candidate.bytes.len(), 32);
+    assert!(candidate.bytes.starts_with(b"CANEXUS-DEMO-TC3XX 1.0.0"));
+    assert!(canexus_core::xcp::identity::find_epk_candidate(b"not an elf").is_none());
+}
