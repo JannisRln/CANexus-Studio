@@ -549,7 +549,11 @@ fn preview_chart(
     let x = |i: usize| rect.left() + rect.width() * i as f32 / last.max(1) as f32;
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-    painter.vline(x(*slot), rect.y_range(), ui.visuals().text_color());
+    painter.vline(
+        x(*slot),
+        rect.y_range(),
+        egui::Stroke::new(1.0, ui.visuals().text_color()),
+    );
     let stroke = egui::Stroke::new(1.5, ui.visuals().hyperlink_color);
     if low == high {
         painter.hline(rect.x_range(), rect.center().y, stroke);
