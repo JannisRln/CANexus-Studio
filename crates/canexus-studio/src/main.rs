@@ -6697,7 +6697,18 @@ impl App {
                                 );
                                 ui.separator();
                             }
-                            ui.vertical(|ui| {
+                            // A fixed area: content that is too wide is clipped
+                            // here instead of growing the dialog off screen.
+                            let area = ui.available_rect_before_wrap();
+                            ui.advance_cursor_after_rect(area);
+                            let mut content = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(area)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            content.shrink_clip_rect(area);
+                            {
+                                let ui = &mut content;
                                 ui.label(
                                     egui::RichText::new(section.action())
                                         .font(design_system::TypographyRole::HeadlineMd.font())
@@ -6728,7 +6739,7 @@ impl App {
                                             );
                                         });
                                     });
-                            });
+                            }
                         },
                     );
                     ui.separator();
@@ -9987,9 +9998,29 @@ mod tests {
             }
         }
         let snapshot = Snapshot::default();
-        for size in [[420.0, 420.0], [740.0, 420.0], [1260.0, 760.0]] {
+        let demo = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/demo-project/canexus.toml"
+        );
+        for (size, project) in [
+            ([420.0, 420.0], None),
+            ([740.0, 420.0], None),
+            ([1260.0, 760.0], None),
+            ([420.0, 420.0], Some(demo)),
+            ([740.0, 420.0], Some(demo)),
+        ] {
             for section in SetupSection::ALL {
                 let mut app = App::new(false, None);
+                if let Some(path) = project {
+                    app.project = project_ui::ProjectUi::with_store_path(None);
+                    app.project.request_open(path);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while app.project.open_project().is_none() {
+                        app.project.poll();
+                        assert!(Instant::now() < deadline, "{:?}", app.project.error());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 let ctx = egui::Context::default();
                 configure_theme(&ctx);
                 app.set_setup_section(Some(section));

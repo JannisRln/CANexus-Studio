@@ -717,7 +717,7 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, channels: &[String], directory: &
                     );
                 };
             for (index, range) in form.ranges.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.small("ELF start");
                     field(ui, &mut range.elf_start, 96.0, 16, "70000000");
                     ui.small("bytes");
