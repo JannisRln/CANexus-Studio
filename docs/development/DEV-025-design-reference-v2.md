@@ -159,7 +159,15 @@ The native overview uses wrapped egui controls, a named search field, shared sec
 
 The Trace funnel opens a resizable editor. Fields and Pass / Stop share the same placement. The four split-pane icons select left, right, top or bottom. Project Trace widgets retain the preferred edge. Below 740 logical points, a side editor temporarily moves above the table. The requested placement extends the compact Trace reference. The native showcase includes the new icons.
 
-Use Fields for column expressions. In Pass / Stop, drag frames or signals onto a group, or select source rows and choose Add selection. Turn on the starter Pass group to restrict the view. Stop takes precedence. Bypass suspends both kinds without deleting rules or clearing field expressions. The group menu offers move, duplicate and delete. The display filter never changes recording.
+Use Fields for column expressions. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active field, an error colour an invalid one, and × resets it.
+
+Pass / Stop follows the layout of established bus analyzers: a Pass and a Stop band, below each its groups with a rule table (ID, Name, Channel). Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
+
+- drag and drop, or Add selection after selecting source rows,
+- the entry field: hex ID (`123`, `18FEF100x`), message or `Message.Signal`, comma-separated, with DBC name suggestions; an unresolved entry adds nothing,
+- Add to Pass filter / Add to Stop filter in the Trace row menu, for the clicked row or the whole selection. This uses the first enabled group of that type, else an empty one, else a new one, and enables it. A disabled group with rules is never switched on.
+
+The starter Pass group is off until enabled. Stop takes precedence. Bypass suspends both kinds without deleting rules or clearing field expressions; the text beside it states the current effect. The group menu changes the type, duplicates, moves rules or deletes. The rule menu moves or removes. The display filter never changes recording.
 
 ### Icon-led action buttons (2026-12-16)
 

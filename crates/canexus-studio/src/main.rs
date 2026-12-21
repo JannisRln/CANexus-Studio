@@ -2289,75 +2289,49 @@ impl Panels<'_> {
         let dbc = preset_ui.dbc;
         if trace.filters_open && !trace.filter_ui.groups_open {
             let controls = trace.controls.get_mut(mode);
+            let width = trace_filter_cell_width(ui.available_width(), ui.spacing().item_spacing.x);
             ui.horizontal_wrapped(|ui| {
-                for (label, value, hint) in [
-                    ("CAN ID", &mut controls.id, "123..1FF"),
-                    (
-                        "Sequence filter",
-                        &mut controls.sequence,
-                        "1..10",
-                    ),
-                    (
-                        "Time (ms) filter",
-                        &mut controls.time_ms,
-                        "1..10",
-                    ),
-                    ("Channel filter", &mut controls.channel, "1,2"),
+                let mut field = |ui: &mut egui::Ui, column| {
+                    let comparison = *panel == Panel::ComparisonTrace;
+                    trace_filter_field(ui, controls, column, width, comparison);
+                };
+                for column in [
+                    Column::Id,
+                    Column::Sequence,
+                    Column::Time,
+                    Column::Channel,
+                    Column::Data,
                 ] {
-                    if *panel == Panel::ComparisonTrace && label == "CAN ID" {
-                        trace_filter_field_with_accessible_name(
-                            ui,
-                            label,
-                            value,
-                            hint,
-                            "Comparison CAN ID",
-                        );
-                    } else {
-                        trace_filter_field(ui, label, value, hint);
-                    }
+                    field(ui, column);
                 }
-                trace_filter_field(ui, "Data filter", &mut controls.data, "A5 ??");
-                trace_filter_row(ui, |ui| {
-                    ui.label("Format").on_hover_text("Frame format");
-                    ui.selectable_value(&mut controls.format, None, "All");
-                    ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-                    ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                });
+                let choices = [
+                    ("All", None),
+                    ("Classic", Some(CanFormat::Classic)),
+                    ("FD", Some(CanFormat::Fd)),
+                ];
+                trace_filter_choice(ui, width, "Format", &mut controls.format, &choices);
+                let mut field = |ui: &mut egui::Ui, column| {
+                    trace_filter_field(ui, controls, column, width, false);
+                };
                 // Filters of optional columns appear with their column, so the
                 // default filter row (and its keyboard order) is unchanged.
-                if trace.columns.visible(Column::Dlc) {
-                    trace_filter_field(ui, "DLC filter", &mut controls.dlc, "1..10");
-                }
-                if trace.columns.visible(Column::Name) {
-                    trace_filter_row(ui, |ui| {
-                    ui.label("Name contains").on_hover_text(
-                        "Case-insensitive part of the DBC message name; needs a loaded DBC.",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut controls.name)
-                            .char_limit(trace_controls::NAME_FILTER_MAX)
-                            .hint_text("DBC name")
-                            .desired_width(110.0),
-                    )
-                    .accessible_name("Name contains");
-                    });
+                for column in [Column::Dlc, Column::Name] {
+                    if trace.columns.visible(column) {
+                        field(ui, column);
+                    }
                 }
                 if trace.columns.visible(Column::Dir) {
-                    trace_filter_row(ui, |ui| {
-                    ui.label("Dir");
-                    ui.selectable_value(&mut controls.dir, None, "All");
-                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
-                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
-                    });
+                    let choices = [
+                        ("All", None),
+                        ("Rx", Some(EventDirection::Rx)),
+                        ("Tx", Some(EventDirection::Tx)),
+                    ];
+                    trace_filter_choice(ui, width, "Dir", &mut controls.dir, &choices);
                 }
                 if mode == TraceMode::Fixed {
-                    trace_filter_field(ui, "Count filter", &mut controls.count, "1..10");
-                    trace_filter_field(
-                        ui,
-                        "Cycle (ms) filter",
-                        &mut controls.cycle_ms,
-                        "1..10",
-                    );
+                    for column in [Column::Count, Column::Cycle] {
+                        trace_filter_field(ui, controls, column, width, false);
+                    }
                 }
                 let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
@@ -2371,24 +2345,33 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                // Last in the row and only with a DBC (or a saved filter), so
-                // the default cell order, Tab counts and accessible names stay
-                // as they were. The scope keeps later auto-ids stable whether
-                // or not the widgets (and the error label) exist.
-                ui.scope(|ui| {
+            });
+            // On its own line: a full-width cell nested in the wrapped flow
+            // would start beside Follow and widen the side editor. Last, and
+            // only with a DBC (or a saved filter), so the default cell order,
+            // Tab counts and accessible names stay as they were. The scope
+            // keeps later auto-ids stable whether or not the widgets exist.
+            ui.scope(|ui| {
                     if dbc.is_empty() && !controls.signal_filter_active() {
                         return;
                     }
-                    let label = ui.label("Signal filter").on_hover_text(
-                        "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut controls.signal)
-                            .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
-                            .hint_text("Signal > value")
-                            .desired_width(180.0),
-                    )
-                    .labelled_by(label.id);
+                    let error = controls.signal_filter_error(dbc);
+                    trace_filter_row(ui, width, |ui| {
+                        trace_filter_caption(
+                            ui,
+                            "Signal",
+                            controls.signal_filter_active(),
+                            error.is_some(),
+                            "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut controls.signal)
+                                .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
+                                .hint_text("Signal > value")
+                                .desired_width(ui.available_width()),
+                        )
+                        .accessible_name("Signal filter");
+                    });
                     if let Some(error) = controls.signal_filter_error(dbc) {
                         let color = ui.visuals().error_fg_color;
                         ui.label(
@@ -2400,7 +2383,6 @@ impl Panels<'_> {
                         ui.label(egui::RichText::new(note).small());
                     }
                 });
-            });
         } else if trace.filters_open {
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
@@ -3193,6 +3175,50 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 ui.separator();
+                                for (kind, icon, label, help) in [
+                                    (
+                                        trace_filter_groups::FilterKind::Pass,
+                                        ToolbarIcon::Filter,
+                                        "Add to Pass filter",
+                                        "Show only messages of the Pass filter, including this one",
+                                    ),
+                                    (
+                                        trace_filter_groups::FilterKind::Stop,
+                                        ToolbarIcon::Stop,
+                                        "Add to Stop filter",
+                                        "Hide this message in this view",
+                                    ),
+                                ] {
+                                    if ui.add(icon_button(icon, label)).on_hover_text(help).clicked() {
+                                        // A row of the selection stands for all selected rows.
+                                        let selection = &trace.tools.selection;
+let in_selection = selection.contains(row.first_sequence);
+let mut targets = Vec::new();
+for candidate in rows.iter().filter(|candidate| {
+    if in_selection {
+        selection.contains(candidate.first_sequence)
+    } else {
+        candidate.first_sequence == row.first_sequence
+    }
+}) {
+    let target = trace_filter_groups::Target::frame(candidate.event);
+    if !targets.contains(&target) {
+        targets.push(target);
+    }
+}
+                                        let mut groups = trace.controls.get(mode).groups.clone();
+                                        let result = groups.add_to_kind(kind, &targets);
+                                        if result.is_ok() {
+                                            trace.controls.set_groups(groups);
+                                        } else {
+                                            trace.open_filters(true);
+                                        }
+                                        trace.filter_ui.report(result);
+                                        ui.ctx().request_repaint();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
                                 if ui.add(icon_button(ToolbarIcon::Copy, "Copy cell")).clicked() {
                                     ui.ctx().copy_text(cell.clone());
                                     ui.close();
@@ -3855,50 +3881,163 @@ fn trace_row_tsv(
 const CAN_ID_FILTER_HELP: &str =
     "Hex ID, range 100..1FF, mask 120/7F0, list 123,456. Prefix ! to exclude.";
 
+/// Width of one caption/control cell. A side editor stacks full-width cells; a
+/// wide top or bottom editor arranges equal cells in columns.
+fn trace_filter_cell_width(available: f32, gap: f32) -> f32 {
+    const MIN_CELL: f32 = 230.0;
+    let columns = ((available + gap) / (MIN_CELL + gap)).floor().max(1.0);
+    // Rounding down keeps the last cell of a row from wrapping.
+    ((available - gap * (columns - 1.0)) / columns).floor()
+}
+
 /// Keep the caption and its control together when the editor wraps.
-fn trace_filter_row(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    let width = ui.available_width().min(210.0);
+fn trace_filter_row(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
-        egui::vec2(width, ui.spacing().interact_size.y),
+        size,
         egui::Layout::left_to_right(egui::Align::Center),
-        contents,
+        |ui| {
+            ui.set_min_width(width);
+            contents(ui);
+        },
     );
 }
 
-fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    trace_filter_field_with_accessible_name(ui, label, value, hint, label);
+/// Left-aligned caption column. An active filter is marked by a bar and strong
+/// text, an invalid one by the error colour next to its field.
+fn trace_filter_caption(ui: &mut egui::Ui, text: &str, active: bool, invalid: bool, help: &str) {
+    const CAPTION: f32 = 72.0;
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(CAPTION, height), egui::Sense::hover());
+    let visuals = ui.visuals();
+    let color = if invalid {
+        visuals.error_fg_color
+    } else if active {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    if active || invalid {
+        let bar = if invalid {
+            visuals.error_fg_color
+        } else {
+            design_system::theme_for(visuals).primary
+        };
+        let bar_rect = egui::Rect::from_min_size(
+            rect.min + egui::vec2(0.0, 3.0),
+            egui::vec2(3.0, (height - 6.0).max(0.0)),
+        );
+        ui.painter().rect_filled(bar_rect, 0.0, bar);
+    }
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        CAPTION - 8.0,
+        egui::TextStyle::Body,
+    );
+    let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    response.on_hover_text(help);
 }
 
-fn trace_filter_field_with_accessible_name(
+/// Text filter of one column with its caption, validation and reset action.
+fn trace_filter_field(
     ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    hint: &str,
-    accessible_name: &str,
+    controls: &mut ModeControls,
+    column: Column,
+    width: f32,
+    comparison: bool,
 ) {
-    let help = match label {
-        "CAN ID" => CAN_ID_FILTER_HELP,
-        "Data filter" => "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
-        "Time (ms) filter" => {
-            "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes."
-        }
-        _ => "Number, range 1..10, list 1,2, ! excludes.",
+    const NUMBER: &str = "Number, range 1..10, list 1,2, ! excludes.";
+    let (label, name, hint, help) = match column {
+        Column::Id if comparison => (
+            "CAN ID",
+            "Comparison CAN ID",
+            "123..1FF",
+            CAN_ID_FILTER_HELP,
+        ),
+        Column::Id => ("CAN ID", "CAN ID", "123..1FF", CAN_ID_FILTER_HELP),
+        Column::Sequence => ("Sequence", "Sequence filter", "1..10", NUMBER),
+        Column::Time => (
+            "Time (ms)",
+            "Time (ms) filter",
+            "1..10",
+            "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes.",
+        ),
+        Column::Channel => ("Channel", "Channel filter", "1,2", NUMBER),
+        Column::Data => (
+            "Data",
+            "Data filter",
+            "A5 ??",
+            "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
+        ),
+        Column::Dlc => ("DLC", "DLC filter", "1..10", NUMBER),
+        Column::Name => (
+            "Name",
+            "Name contains",
+            "Part of DBC name",
+            "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+        ),
+        Column::Count => ("Count", "Count filter", "1..10", NUMBER),
+        Column::Cycle => ("Cycle (ms)", "Cycle (ms) filter", "1..10", NUMBER),
+        _ => return,
     };
-    trace_filter_row(ui, |ui| {
-        let short = label.strip_suffix(" filter").unwrap_or(label);
-        ui.add_sized(
-            [72.0, ui.spacing().interact_size.y],
-            egui::Label::new(short).halign(egui::Align::Min),
-        )
-        .on_hover_text(help);
+    let error = controls.column_filter_error(column);
+    let active = controls.column_filter_active(column);
+    let mut clear = false;
+    trace_filter_row(ui, width, |ui| {
+        let help = error.unwrap_or(help);
+        trace_filter_caption(ui, label, active, error.is_some(), help);
+        let Some(value) = controls.column_filter_text_mut(column) else {
+            return;
+        };
+        // The reset action is reserved from the field, so typing never shifts it.
+        let reset =
+            canexus_studio::toolbar_icons::compact_icon_width(ui) + ui.spacing().item_spacing.x;
         ui.add(
             egui::TextEdit::singleline(value)
                 .font(egui::TextStyle::Monospace)
+                .char_limit(if column == Column::Name {
+                    trace_controls::NAME_FILTER_MAX
+                } else {
+                    usize::MAX
+                })
                 .hint_text(hint)
-                .desired_width(ui.available_width()),
+                .desired_width((ui.available_width() - reset).max(48.0)),
         )
-        .accessible_name(accessible_name)
+        .accessible_name(name)
         .on_hover_text(help);
+        if active {
+            clear = canexus_studio::toolbar_icons::compact_icon(
+                ui,
+                ToolbarIcon::Close,
+                &format!("Reset {label}"),
+                "Remove this filter",
+            )
+            .clicked();
+        }
+    });
+    if clear {
+        controls.clear_column_filter(column);
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Exclusive choice in the same caption/control geometry as the text filters.
+fn trace_filter_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &mut Option<T>,
+    choices: &[(&str, Option<T>)],
+) {
+    trace_filter_row(ui, width, |ui| {
+        trace_filter_caption(ui, label, value.is_some(), false, "Show only this value");
+        for &(text, choice) in choices {
+            ui.selectable_value(value, choice, text);
+        }
     });
 }
 
@@ -11159,6 +11298,16 @@ mod tests {
             .is_empty());
         let fixed = collapsed.controls.get(TraceMode::Fixed);
         assert!(active_filter_columns(fixed, TraceMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn filter_cells_fill_a_side_editor_and_never_overflow_a_row() {
+        assert_eq!(trace_filter_cell_width(300.0, 8.0), 300.0);
+        for available in [120.0, 264.0, 476.0, 740.0, 1094.0] {
+            let width = trace_filter_cell_width(available, 8.0);
+            let columns = ((available + 8.0) / (width + 8.0)).floor();
+            assert!(columns >= 1.0 && width * columns + 8.0 * (columns - 1.0) <= available);
+        }
     }
 
     #[test]
