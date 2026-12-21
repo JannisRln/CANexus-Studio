@@ -37,6 +37,9 @@ pub(crate) enum DragPayload {
         owner: egui::Id,
         rules: Vec<u64>,
     },
+    /// Offline-validated measurement bindings (ELF variables of a project
+    /// ECU). Only plots and value displays accept them.
+    Bindings(Vec<SignalBinding>),
 }
 
 #[derive(Clone, Default)]
@@ -95,7 +98,7 @@ pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
 fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
     let count = match &payload {
         DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
-        DragPayload::Measurement { .. } | DragPayload::Move { .. } => 0,
+        DragPayload::Measurement { .. } | DragPayload::Move { .. } | DragPayload::Bindings(_) => 0,
     };
     ui.ctx().data_mut(|data| {
         if count == 0 || count > MAX_RULES {
@@ -371,7 +374,9 @@ impl GroupEditor<'_> {
                         DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => {
                             targets.len()
                         }
-                        DragPayload::Measurement { .. } | DragPayload::Move { .. } => 0,
+                        DragPayload::Measurement { .. }
+                        | DragPayload::Move { .. }
+                        | DragPayload::Bindings(_) => 0,
                     };
                     if toolbar_labeled(
                         ui,
@@ -657,7 +662,7 @@ pub(crate) fn show(
                     rules,
                 },
             ) if source == owner => groups.move_rules(destination, &rules),
-            Action::Drop(_, DragPayload::Measurement { .. }) => {
+            Action::Drop(_, DragPayload::Measurement { .. } | DragPayload::Bindings(_)) => {
                 Err("Measurement bindings are not Trace filters")
             }
             Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),

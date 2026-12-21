@@ -3,11 +3,12 @@
 //!
 //! Interprets the candidate provider fields `[transport]` (`kind =
 //! "xcp_can"`), `[identity]` and `[connection]` of the storage contract.
-//! The result is
+//! `[daq]` holds the dynamic DAQ defaults (event, prescaler, start mode and
+//! the read-only address map). The result is
 //! configuration only: it never grants TX permission, opens a device or
 //! changes the file. A logical transport channel must still be mapped to a
 //! physical channel by the local mapping and authorized at runtime. Tables
-//! this version does not interpret (for example `[daq]`) are
+//! this version does not interpret are
 //! reported as uninterpreted and stay offline. Unknown keys inside an
 //! interpreted table make the definition invalid rather than guessed.
 
@@ -195,6 +196,59 @@ impl IdentityContract {
     }
 }
 
+/// Most read-only ranges of one ECU (TriCore: DSPRs of several cores, LMU).
+pub const MAX_DAQ_RANGES: usize = 8;
+
+/// When the measurement of an ECU starts. Neither mode stores a TX grant:
+/// the first start in an application session is always confirmed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DaqStart {
+    /// The user starts DAQ explicitly.
+    #[default]
+    Manual,
+    /// DAQ starts with the measurement and is retried while the ECU does not
+    /// answer, once the session's confirmation was given.
+    WithMeasurement,
+}
+
+/// One read-only ELF range readable on the ECU (byte addressing).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaqRange {
+    pub elf_start: u64,
+    pub length: u64,
+    pub extension: u8,
+    /// ECU address of `elf_start`; `None` means the ECU uses the ELF address.
+    pub ecu_start: Option<u32>,
+}
+
+/// Dynamic DAQ defaults of an ECU (`[daq]`). Signals are not stored here:
+/// they follow from the plots and value displays that show the ECU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaqSettings {
+    /// ECU event channel; `None` until configured (never guessed).
+    pub event: Option<u16>,
+    pub prescaler: u8,
+    pub start: DaqStart,
+    /// The target uses IEEE-754 floats and 0/1 booleans.
+    pub ieee754: bool,
+    /// Request ECU timestamps in DAQ packets.
+    pub timestamp: bool,
+    pub ranges: Vec<DaqRange>,
+}
+
+impl Default for DaqSettings {
+    fn default() -> Self {
+        Self {
+            event: None,
+            prescaler: 1,
+            start: DaqStart::Manual,
+            ieee754: false,
+            timestamp: false,
+            ranges: Vec::new(),
+        }
+    }
+}
+
 /// Typed ECU object. Paths are project-relative expressions as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EcuDefinition {
@@ -205,6 +259,7 @@ pub struct EcuDefinition {
     pub transport: Option<XcpCanTransport>,
     pub identity: IdentityContract,
     pub connection: ConnectionSettings,
+    pub daq: DaqSettings,
     /// Top-level tables kept offline because this version does not
     /// interpret them, in sorted order.
     pub uninterpreted: Vec<String>,
@@ -230,7 +285,7 @@ pub enum EcuErrorReason {
     InvalidValue,
 }
 
-const TOP_LEVEL: [&str; 8] = [
+const TOP_LEVEL: [&str; 9] = [
     "schema_version",
     "id",
     "name",
@@ -239,6 +294,7 @@ const TOP_LEVEL: [&str; 8] = [
     "transport",
     "identity",
     "connection",
+    "daq",
 ];
 
 /// Parses one ECU fragment. The catalog has already validated schema
@@ -272,6 +328,11 @@ pub fn parse_ecu(id: &str, text: &str) -> Result<EcuDefinition, EcuError> {
         Some(Value::Table(t)) => parse_connection(t, &err)?,
         Some(_) => return Err(err("connection", EcuErrorReason::WrongType)),
     };
+    let daq = match table.get("daq") {
+        None => DaqSettings::default(),
+        Some(Value::Table(t)) => parse_daq(t, &err)?,
+        Some(_) => return Err(err("daq", EcuErrorReason::WrongType)),
+    };
     let uninterpreted = table
         .keys()
         .filter(|key| !TOP_LEVEL.contains(&key.as_str()))
@@ -285,6 +346,7 @@ pub fn parse_ecu(id: &str, text: &str) -> Result<EcuDefinition, EcuError> {
         transport,
         identity,
         connection,
+        daq,
         uninterpreted,
     })
 }
@@ -509,6 +571,89 @@ fn parse_connection(table: &Table, err: ErrFn) -> Result<ConnectionSettings, Ecu
     })
 }
 
+fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
+    const S: &str = "daq";
+    reject_unknown(
+        table,
+        S,
+        &[
+            "event",
+            "prescaler",
+            "start",
+            "ieee754",
+            "timestamp",
+            "ranges",
+        ],
+        err,
+    )?;
+    let event = integer(table, S, "event", err)?
+        .map(|event| u16::try_from(event).map_err(|_| err("daq.event", EcuErrorReason::OutOfRange)))
+        .transpose()?;
+    let prescaler = integer(table, S, "prescaler", err)?.unwrap_or(1);
+    let prescaler = u8::try_from(bounded(prescaler, 255, "daq.prescaler", err)?)
+        .map_err(|_| err("daq.prescaler", EcuErrorReason::OutOfRange))?;
+    let start = match text(table, S, "start", err)? {
+        None | Some("manual") => DaqStart::Manual,
+        Some("with_measurement") => DaqStart::WithMeasurement,
+        Some(_) => return Err(err("daq.start", EcuErrorReason::InvalidValue)),
+    };
+    let ranges = match table.get("ranges") {
+        None => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= MAX_DAQ_RANGES => items
+            .iter()
+            .map(|item| match item {
+                Value::Table(range) => parse_range(range, err),
+                _ => Err(err("daq.ranges", EcuErrorReason::WrongType)),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(Value::Array(_)) => return Err(err("daq.ranges", EcuErrorReason::OutOfRange)),
+        Some(_) => return Err(err("daq.ranges", EcuErrorReason::WrongType)),
+    };
+    Ok(DaqSettings {
+        event,
+        prescaler,
+        start,
+        ieee754: boolean(table, S, "ieee754", err)?.unwrap_or(false),
+        timestamp: boolean(table, S, "timestamp", err)?.unwrap_or(false),
+        ranges,
+    })
+}
+
+fn parse_range(table: &Table, err: ErrFn) -> Result<DaqRange, EcuError> {
+    const S: &str = "daq.ranges";
+    reject_unknown(
+        table,
+        S,
+        &["elf_start", "length", "extension", "ecu_start"],
+        err,
+    )?;
+    let elf_start = integer(table, S, "elf_start", err)?
+        .ok_or_else(|| err("daq.ranges.elf_start", EcuErrorReason::Missing))?;
+    let length = integer(table, S, "length", err)?
+        .filter(|length| *length > 0)
+        .ok_or_else(|| err("daq.ranges.length", EcuErrorReason::Missing))?;
+    if elf_start.checked_add(length).is_none() {
+        return Err(err("daq.ranges.length", EcuErrorReason::OutOfRange));
+    }
+    let extension = u8::try_from(integer(table, S, "extension", err)?.unwrap_or(0))
+        .map_err(|_| err("daq.ranges.extension", EcuErrorReason::OutOfRange))?;
+    let ecu_start = integer(table, S, "ecu_start", err)?
+        .map(|start| {
+            u32::try_from(start)
+                .map_err(|_| err("daq.ranges.ecu_start", EcuErrorReason::OutOfRange))
+        })
+        .transpose()?;
+    if ecu_start.is_none() && u32::try_from(elf_start).is_err() {
+        return Err(err("daq.ranges.ecu_start", EcuErrorReason::Missing));
+    }
+    Ok(DaqRange {
+        elf_start,
+        length,
+        extension,
+        ecu_start,
+    })
+}
+
 /// All discovered ECU objects in identity order; each parses independently,
 /// so one invalid file never hides the others.
 pub fn ecu_definitions(catalog: &Catalog) -> Vec<Result<EcuDefinition, EcuError>> {
@@ -547,6 +692,20 @@ retry_initial_ms = 500
 retry_max_ms = 8000
 health_check = false
 [daq]
+event = 2
+prescaler = 4
+start = "with_measurement"
+ieee754 = true
+timestamp = true
+[[daq.ranges]]
+elf_start = 0x70000000
+length = 0x18000
+[[daq.ranges]]
+elf_start = 0xB0000000
+length = 256
+extension = 1
+ecu_start = 0x60000000
+[future]
 mode = "automatic"
 "#;
 
@@ -578,7 +737,31 @@ mode = "automatic"
             }
         );
         assert_eq!(transport.timeouts().response, Duration::from_millis(250));
-        assert_eq!(ecu.uninterpreted, ["daq"]);
+        assert_eq!(ecu.uninterpreted, ["future"]);
+        assert_eq!(
+            ecu.daq,
+            DaqSettings {
+                event: Some(2),
+                prescaler: 4,
+                start: DaqStart::WithMeasurement,
+                ieee754: true,
+                timestamp: true,
+                ranges: vec![
+                    DaqRange {
+                        elf_start: 0x7000_0000,
+                        length: 0x18000,
+                        extension: 0,
+                        ecu_start: None,
+                    },
+                    DaqRange {
+                        elf_start: 0xB000_0000,
+                        length: 256,
+                        extension: 1,
+                        ecu_start: Some(0x6000_0000),
+                    },
+                ],
+            }
+        );
         assert_eq!(
             ecu.identity,
             IdentityContract::VendorGetIdBuildId { get_id_type: 200 }
@@ -840,6 +1023,42 @@ mode = "automatic"
             reason(&with(ROUTE, "grant_tx = true")),
             ("connection.grant_tx".into(), EcuErrorReason::UnknownField),
             "no stored authorization field"
+        );
+    }
+
+    #[test]
+    fn daq_defaults_are_manual_without_event_and_invalid_values_are_rejected() {
+        let base = "schema_version = 1\nid = \"motor\"\n";
+        let ecu = parse_ecu("motor", base).unwrap();
+        assert_eq!(ecu.daq, DaqSettings::default());
+        assert_eq!(ecu.daq.start, DaqStart::Manual);
+        for (daq, field) in [
+            ("[daq]\nevent = 70000", "daq.event"),
+            ("[daq]\nprescaler = 0", "daq.prescaler"),
+            ("[daq]\nstart = \"always\"", "daq.start"),
+            ("[daq]\nmode = \"automatic\"", "daq.mode"),
+            (
+                "[[daq.ranges]]\nelf_start = 0\nlength = 0",
+                "daq.ranges.length",
+            ),
+            (
+                "[[daq.ranges]]\nelf_start = 0x100000000\nlength = 4",
+                "daq.ranges.ecu_start",
+            ),
+            (
+                "[[daq.ranges]]\nelf_start = 0\nlength = 4\nextension = 256",
+                "daq.ranges.extension",
+            ),
+        ] {
+            let error = parse_ecu("motor", &format!("{base}{daq}\n")).unwrap_err();
+            assert_eq!(error.field, field, "{daq}");
+        }
+        let many = "[[daq.ranges]]\nelf_start = 0\nlength = 4\n".repeat(MAX_DAQ_RANGES + 1);
+        assert_eq!(
+            parse_ecu("motor", &format!("{base}{many}"))
+                .unwrap_err()
+                .field,
+            "daq.ranges"
         );
     }
 }

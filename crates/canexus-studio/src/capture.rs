@@ -2170,7 +2170,10 @@ impl CaptureRuntime {
     ) {
         match command {
             TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
-                if engine.probe_status().probe.is_some() {
+                // One session at a time. A finished session (verified or
+                // failed) allows a new, separately authorized attempt in the
+                // same capture (opted-in retry, xcp-session-lifecycle.md).
+                if engine.probe_status().busy() {
                     return;
                 }
                 let mut service = self.service.lock();

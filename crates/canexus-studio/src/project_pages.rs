@@ -276,8 +276,11 @@ impl Default for MonitorView {
 }
 
 mod xcp;
-pub(crate) use xcp::release_idle_indices;
 use xcp::XcpView;
+pub(crate) use xcp::{
+    release_idle_indices, set_graphics_targets, take_graphics_additions, EcuMeasurements, EcuSetup,
+    MeasureInputs, MeasureRequest,
+};
 
 #[derive(Clone)]
 enum View {
@@ -1068,12 +1071,13 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
         widgets.push(instance);
         Ok(id)
     };
+    // Pages hold what is looked at: variables, plots and values. ECU
+    // setup lives in the Measurement setup dialog, the DAQ list follows the
+    // plots, and session, packet and DAQ widgets are optional expert tools
+    // from the widget catalog (DEV-DEC-056).
     let symbols = add("builtin.xcp.symbols")?;
-    let daq = add("builtin.xcp.daq")?;
-    let session = add("builtin.xcp.session")?;
-    let packets = add("builtin.xcp.packets")?;
-    let preview = add("builtin.xcp.preview")?;
-    let virtual_ecu = add("builtin.xcp.virtual_ecu")?;
+    let plot = add("builtin.graphics")?;
+    let values = add("builtin.numeric")?;
     let group = |id: &str, widgets: Vec<String>| DockNode::Tabs {
         id: id.into(),
         widgets,
@@ -1086,20 +1090,20 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
             DockNode::Split {
                 id: "root".into(),
                 axis: DockAxis::Horizontal,
-                ratio_per_mille: 300,
+                ratio_per_mille: 280,
                 first: "explorer".into(),
-                second: "work".into(),
+                second: "measurement".into(),
             },
             group("explorer", vec![symbols]),
             DockNode::Split {
-                id: "work".into(),
+                id: "measurement".into(),
                 axis: DockAxis::Vertical,
-                ratio_per_mille: 580,
-                first: "configuration".into(),
-                second: "runtime".into(),
+                ratio_per_mille: 680,
+                first: "plot".into(),
+                second: "values".into(),
             },
-            group("configuration", vec![daq]),
-            group("runtime", vec![session, packets, preview, virtual_ecu]),
+            group("plot", vec![plot]),
+            group("values", vec![values]),
         ],
         ..empty_page(id, "XCP Workspace")
     })
@@ -3557,23 +3561,24 @@ mod tests {
         let model = WorkspaceDefinition::new("xcp".into(), vec![page.clone()]).unwrap();
         assert_eq!(model.pages()[0].name, "XCP Workspace");
         let kinds: Vec<_> = page.widgets.iter().map(|w| w.kind.as_str()).collect();
-        let grouped: Vec<_> = CATALOG
-            .iter()
-            .filter(|entry| entry.group == Some(XCP_GROUP))
-            .map(|entry| entry.kind)
-            .collect();
-        assert_eq!(kinds.len(), grouped.len());
-        assert!(grouped.iter().all(|kind| kinds.contains(kind)));
+        // Variables, a plot and values only; expert XCP widgets stay in the
+        // catalog (DEV-DEC-056).
+        assert_eq!(
+            kinds,
+            ["builtin.xcp.symbols", "builtin.graphics", "builtin.numeric"]
+        );
+        assert!(kinds.iter().all(|kind| builtin(kind).is_some()));
         let ids: HashSet<_> = page.widgets.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids.len(), page.widgets.len());
         for instance in &page.widgets {
             assert!(widget_room(instance, &page), "{}", instance.kind);
-            assert!(matches!(
-                read_view(instance, Path::new("."), None),
-                Ok(View::Xcp(_))
-            ));
+            assert!(read_view(instance, Path::new("."), None).is_ok());
             assert_ne!(widget_icon(&instance.kind), ToolbarIcon::Plugin);
         }
+        assert!(matches!(
+            read_view(&page.widgets[0], Path::new("."), None),
+            Ok(View::Xcp(_))
+        ));
     }
 
     #[test]

@@ -1197,9 +1197,46 @@ mod tests {
             matches!(f.engine.probe_status().phase, XcpPhase::Verified(info) if info.max_cto == 8)
         );
         assert_eq!(f.engine.snapshot().totals.pending, 0);
+        // A finished session allows a new, separately requested attempt in
+        // the same capture; it again waits for quiet and fresh drain evidence.
         f.engine.begin_probe(probe(), ms(261));
+        assert!(
+            f.engine.probe_status().busy(),
+            "{:?}",
+            f.engine.probe_status()
+        );
         f.tick(600);
         assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(601);
+        assert_eq!(f.accept(602).data(), &[0xff, 0]);
+        // While it runs, a further request is not admitted.
+        let mut other = probe();
+        other.master = CanId::standard(0x610).unwrap();
+        f.engine.begin_probe(other, ms(603));
+        assert_eq!(f.engine.probe_status().probe, Some(probe()));
+    }
+
+    #[test]
+    fn xcp_new_session_after_foreign_tx_is_refused() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        let mut f = probe_fixture();
+        f.accept(251);
+        f.tick(2251);
+        f.bridge.reconcile(&mut f.engine, ms(2300));
+        assert!(matches!(f.engine.probe_status().phase, XcpPhase::Failed(_)));
+        // Another transmission on the adapter after the failed session.
+        f.health.tx_accepted += 1;
+        f.engine.begin_probe(probe(), ms(2400));
+        f.empty_poll();
+        f.tick(2700);
+        f.empty_poll();
+        f.tick(2701);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        assert_eq!(
+            f.engine.probe_status().phase,
+            XcpPhase::Failed("Previous TX detected".into())
+        );
     }
 
     #[test]

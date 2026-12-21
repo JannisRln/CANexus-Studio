@@ -706,6 +706,80 @@ impl ProjectUi {
         Ok(())
     }
 
+    /// ECU definitions as raw tables, including unsaved edits, sorted by ID.
+    pub(crate) fn xcp_ecu_tables(&self) -> Vec<(String, Result<toml::Table, String>)> {
+        self.symbol_catalog()
+            .map(|catalog| {
+                catalog
+                    .files()
+                    .iter()
+                    .filter(|(ObjectId(kind, _), _)| *kind == ObjectKind::Ecus)
+                    .map(|(ObjectId(_, id), fragment)| {
+                        (
+                            id.clone(),
+                            fragment
+                                .text
+                                .trim_start_matches('\u{feff}')
+                                .parse::<toml::Table>()
+                                .map_err(|error| error.to_string()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Stage a changed ECU definition in memory; Save Project publishes it.
+    /// Staging the saved content again discards the draft.
+    pub(crate) fn stage_xcp_ecu_edit(
+        &mut self,
+        id: String,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation before editing an ECU".into());
+        }
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        let text = toml::to_string(&table).map_err(|error| error.to_string())?;
+        let ecu = canexus_project::xcp_ecu::parse_ecu(&id, &text)
+            .map_err(|error| format!("{}: {:?}", error.field, error.reason))?;
+        if let Some(route) = &ecu.transport {
+            if !project.definition.channels.contains_key(&route.channel) {
+                return Err("Select a saved logical project channel".into());
+            }
+        }
+        let key = ObjectId(ObjectKind::Ecus, id);
+        let mut edit = self.symbol_draft.as_ref().map_or_else(
+            || ObjectEdit::from_open_project(project),
+            |(edit, _)| edit.clone(),
+        );
+        let original = edit
+            .baseline()
+            .files()
+            .get(&key)
+            .map(|file| {
+                file.text
+                    .trim_start_matches('\u{feff}')
+                    .parse::<toml::Table>()
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if original.is_none() && !edit.drafts().contains_key(&key) {
+            return Err("This ECU is not in the project".into());
+        }
+        if original.as_ref() == Some(&table) {
+            edit.discard(&key);
+        } else {
+            edit.stage(key, Some(table)).map_err(|e| e.to_string())?;
+        }
+        let view = edit
+            .staged_catalog(&project.definition)
+            .map_err(|e| e.to_string())?;
+        self.symbol_draft = (!edit.drafts().is_empty()).then_some((edit, view));
+        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        Ok(())
+    }
+
     /// Stage a new shared ECU without publishing files or enabling runtime access.
     pub(crate) fn stage_new_xcp_ecu(
         &mut self,

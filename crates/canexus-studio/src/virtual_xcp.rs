@@ -475,7 +475,15 @@ mod tests {
             },
         )
         .unwrap();
+        // A float first: it does not fit next to the timestamp in the first
+        // 8-byte DTO, so the packer must lead with the 16-bit value.
         let keys = [
+            SymbolKey {
+                root: "vehicle_speed_kmh".into(),
+                unit: Some("demo_ecu.c".into()),
+                scope: Some(vec![]),
+                steps: vec![],
+            },
             SymbolKey {
                 root: "engine".into(),
                 unit: Some("demo_ecu.c".into()),
@@ -483,12 +491,6 @@ mod tests {
                 steps: vec![Step::Member {
                     name: "engine_speed_rpm".into(),
                 }],
-            },
-            SymbolKey {
-                root: "vehicle_speed_kmh".into(),
-                unit: Some("demo_ecu.c".into()),
-                scope: Some(vec![]),
-                steps: vec![],
             },
         ];
         let symbols: Vec<_> = keys
@@ -584,7 +586,7 @@ mod tests {
             status.compatibility,
             epk.then_some(canexus_core::xcp::identity::Compatibility::Match)
         );
-        let rpm = status.signals[0].1.unwrap();
+        let rpm = status.signals[1].1.unwrap();
         assert!((800.0..=6500.0).contains(&rpm), "{rpm}");
         // DTOs are ordinary virtual frames on the slave ID in the Trace.
         let rows = snapshot.lock().unwrap().rows.clone();

@@ -20,3 +20,17 @@ length = 32
 
 [connection]
 mode = "manual"
+
+# Dynamic DAQ: the measured signals follow from the plots and value displays.
+# The simulated ECU answers on event 0; its DSPR RAM is read at the ELF
+# addresses. DAQ starts with the measurement after one confirmation.
+[daq]
+event = 0
+prescaler = 1
+start = "with_measurement"
+ieee754 = true
+timestamp = true
+
+[[daq.ranges]]
+elf_start = 0x70000000
+length = 32

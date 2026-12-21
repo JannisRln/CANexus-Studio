@@ -4,9 +4,11 @@
 
 mod dynamic;
 mod ecu_create;
+mod ecu_setup;
 mod explorer;
 mod link;
 mod link_check;
+mod measure;
 mod resolution;
 mod simulation;
 mod symbol_index;
@@ -44,6 +46,9 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::{capture::Snapshot, project_ui::ProjectUi};
+
+pub(crate) use ecu_setup::EcuSetup;
+pub(crate) use measure::{EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest};
 
 const PAGE_SIZE: usize = 64;
 const MAX_SELECTIONS: usize = 32;
@@ -283,6 +288,56 @@ fn ecu_transport(
         .and_then(|definition| definition.transport)
 }
 
+/// Measurement binding of an ELF variable for plots and value displays:
+/// the ECU's firmware, logical channel position and XCP route.
+fn plot_binding(
+    project: &LoadedProject,
+    artifact: &str,
+    selection: &Selection,
+) -> Result<crate::plot::SignalBinding, String> {
+    use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey};
+    let ecu = selection
+        .ecu
+        .as_deref()
+        .ok_or("Choose the ECU of this firmware first.")?;
+    let definition = canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|definition| definition.id == ecu)
+        .ok_or_else(|| format!("ECU {ecu} is not in the project."))?;
+    if definition.elf.as_deref() != Some(artifact) {
+        return Err(format!("ECU {ecu} uses another firmware."));
+    }
+    let transport = definition
+        .transport
+        .ok_or_else(|| format!("Set the XCP route of {ecu} in the ECU setup."))?;
+    let channel = project
+        .definition
+        .channels
+        .keys()
+        .position(|name| *name == transport.channel)
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or("The ECU route uses a channel that is not in the project.")?;
+    let id = |raw: u32| {
+        if transport.extended {
+            CanId::extended(raw)
+        } else {
+            u16::try_from(raw).ok().and_then(CanId::standard)
+        }
+    };
+    let ecu_key = canexus_core::xcp::sessions::EcuKey::new(ecu).map_err(|_| "Invalid ECU ID")?;
+    let key = XcpSignalKey::new(
+        artifact.to_owned(),
+        Some(ecu_key),
+        ChannelId::new(channel),
+        id(transport.master_id).ok_or("Invalid master CAN ID")?,
+        id(transport.slave_id).ok_or("Invalid slave CAN ID")?,
+        selection.key(),
+    )
+    .ok_or("Invalid measurement object")?;
+    Ok(crate::plot::SignalBinding::Xcp(key.binding()))
+}
+
 /// ECU column text: the binding's own ECU, never the current context.
 fn binding_ecu_label(
     selection: &Selection,
@@ -337,6 +392,8 @@ struct Runtime {
     message: Option<String>,
     focus: Option<usize>,
     ecu_create: Option<ecu_create::Draft>,
+    /// Plot or value display that receives added signals (Symbol Explorer).
+    destination: Option<crate::Panel>,
 }
 
 /// Portable, backwards-compatible configuration of the existing XCP widget.
@@ -446,10 +503,29 @@ impl Default for WorkingSet {
     }
 }
 
+/// A plot or value display of the open project: panel, title, numeric.
+pub(crate) type GraphicsTarget = (crate::Panel, String, bool);
+
 thread_local! {
+    /// Plots and value displays of the open project, set by the host before
+    /// widgets render, so the Symbol Explorer can offer them as destinations.
+    static GRAPHICS: RefCell<Vec<GraphicsTarget>> = const { RefCell::new(Vec::new()) };
+    /// Bindings the Symbol Explorer asked to add; drained by the host.
+    static GRAPHICS_ADD: RefCell<Vec<(crate::Panel, Vec<crate::plot::SignalBinding>)>> =
+        const { RefCell::new(Vec::new()) };
     static LINKS: RefCell<link::Registry<WorkingSet, Runtime>> =
         RefCell::new(link::Registry::default());
     static INDEX_USERS: RefCell<Vec<Weak<RefCell<Runtime>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Publishes the project's plots and value displays for this frame.
+pub(crate) fn set_graphics_targets(targets: Vec<GraphicsTarget>) {
+    GRAPHICS.set(targets);
+}
+
+/// Bindings to add to plots and value displays since the last call.
+pub(crate) fn take_graphics_additions() -> Vec<(crate::Panel, Vec<crate::plot::SignalBinding>)> {
+    GRAPHICS_ADD.take()
 }
 
 const INDEX_IDLE: Duration = Duration::from_secs(60);
@@ -1206,14 +1282,19 @@ impl XcpView {
         let mut dynamic_active = false;
         // The virtual capture hosts a simulated ECU; nothing leaves the host.
         let simulated = tx.is_some_and(|link| !link.target().is_physical());
+        let session = tx
+            .map(|link| (link, link.probe_status().1))
+            .filter(|(_, status)| status.busy());
+        if let Some((_, status)) = &session {
+            dynamic_active = status
+                .probe
+                .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
+        }
+        // The variable browser shows no session controls: the status bar
+        // owns starting and stopping the measurement.
+        let session = session.filter(|_| state.tab != Tab::Symbols);
         components::toolbar_group(ui, |ui| {
-            if let Some((link, status)) = tx
-                .map(|link| (link, link.probe_status().1))
-                .filter(|(_, status)| status.busy())
-            {
-                dynamic_active = status
-                    .probe
-                    .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
+            if let Some((link, status)) = session {
                 components::status_chip(
                     ui,
                     if simulated {
@@ -1252,7 +1333,9 @@ impl XcpView {
                 );
             }
         });
-        self.context_line(ui, project);
+        if state.tab != Tab::Symbols {
+            self.context_line(ui, project);
+        }
         let adopt = self.link_status(ui, &state);
         if adopt {
             drop(state);
@@ -1295,10 +1378,13 @@ impl XcpView {
             Tab::Setup | Tab::Symbols => {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
-                        if dynamic_active {
+                        // Browsing and adding signals stays possible while
+                        // DAQ runs: the measurement follows the plots.
+                        let locked = dynamic_active && state.tab == Tab::Setup;
+                        if locked {
                             ui.label("Stop DAQ and disconnect before changing firmware or symbols. Closing the widget can leave the ECU transmitting.");
                         }
-                        ui.add_enabled_ui(!dynamic_active, |ui| self.setup(ui, &mut state, project));
+                        ui.add_enabled_ui(!locked, |ui| self.setup(ui, &mut state, project));
                     })
                     .inner
             }
@@ -1669,6 +1755,91 @@ impl XcpView {
         }
     }
 
+    /// One compact line choosing the ECU whose variables are browsed: its
+    /// firmware and route come from the ECU setup, not from this page.
+    fn ecu_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut Runtime,
+        project: &mut ProjectUi,
+        ecus: &[canexus_project::xcp_ecu::EcuDefinition],
+    ) -> (bool, Option<FileRevision>) {
+        let selected = match self.effective_context() {
+            Effective::Single { ecu, .. } => ecus.iter().position(|e| e.id == ecu),
+            _ => None,
+        }
+        .filter(|&index| ecus[index].elf == self.artifact);
+        let label = |ecu: &canexus_project::xcp_ecu::EcuDefinition| {
+            ecu.name.clone().unwrap_or_else(|| ecu.id.clone())
+        };
+        let mut chosen = selected;
+        ui.horizontal(|ui| {
+            ui.label("ECU");
+            egui::ComboBox::from_id_salt("xcp-symbol-ecu")
+                .selected_text(
+                    chosen.map_or_else(|| "Choose an ECU".to_owned(), |i| label(&ecus[i])),
+                )
+                .show_ui(ui, |ui| {
+                    for (index, ecu) in ecus.iter().enumerate() {
+                        ui.selectable_value(&mut chosen, Some(index), label(ecu));
+                    }
+                });
+            if let Some(index) = chosen {
+                let elf = ecus[index].elf.as_deref().unwrap_or_default();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(elf.rsplit(['/', '\\']).next().unwrap_or(elf))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!("Firmware {elf} · change it in the ECU setup"));
+            }
+        });
+        if chosen.is_none() && ecus.len() == 1 {
+            chosen = Some(0);
+        }
+        if chosen != selected {
+            if let Some(index) = chosen {
+                let old = (
+                    self.artifact.clone(),
+                    self.context_mode,
+                    self.context_ecu.clone(),
+                    self.context_ecus.clone(),
+                );
+                self.artifact.clone_from(&ecus[index].elf);
+                self.set_context(ContextMode::Explicit(ecus[index].id.clone()));
+                if !self.valid() {
+                    (
+                        self.artifact,
+                        self.context_mode,
+                        self.context_ecu,
+                        self.context_ecus,
+                    ) = old;
+                    state.message = Some("Project widget configuration limit reached.".into());
+                } else if self.artifact != old.0 {
+                    state.page = None;
+                    state.job = None;
+                    state.checked.clear();
+                    state.explorer = Default::default();
+                    state.message = None;
+                }
+            }
+        }
+        let revision = self
+            .current_artifact(project)
+            .and_then(|index| project.elf_revision(index));
+        if self.artifact.is_some() && revision.is_none() {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "Firmware unavailable or changed. Reload the project or fix the ECU setup.",
+            );
+        }
+        (revision.is_some(), revision)
+    }
+
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &mut ProjectUi) {
         if project.open_project().is_none() {
             components::empty_state_with_icon(
@@ -1680,24 +1851,37 @@ impl XcpView {
             return;
         }
         let device = state.tab == Tab::Setup;
-        let (current, revision) = components::section(
-            ui,
-            device.then_some(1),
-            ToolbarIcon::Plugin,
-            if device {
-                "Device and firmware"
-            } else {
-                "Firmware"
-            },
-            None,
-            |ui| {
-                let Some(opened) = project.open_project() else {
-                    return (false, None);
-                };
-                if state.tab == Tab::Setup {
-                    self.context_controls(ui, opened);
-                    let old_channel = self.logical_channel.clone();
-                    ui.horizontal_wrapped(|ui| {
+        let ecus: Vec<_> = project
+            .open_project()
+            .map(|opened| {
+                canexus_project::xcp_ecu::ecu_definitions(&opened.objects)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|ecu| ecu.elf.is_some())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (current, revision) = if !device && !ecus.is_empty() {
+            self.ecu_picker(ui, state, project, &ecus)
+        } else {
+            components::section(
+                ui,
+                device.then_some(1),
+                ToolbarIcon::Plugin,
+                if device {
+                    "Device and firmware"
+                } else {
+                    "Firmware"
+                },
+                None,
+                |ui| {
+                    let Some(opened) = project.open_project() else {
+                        return (false, None);
+                    };
+                    if state.tab == Tab::Setup {
+                        self.context_controls(ui, opened);
+                        let old_channel = self.logical_channel.clone();
+                        ui.horizontal_wrapped(|ui| {
                         ui.label("Project logical channel").on_hover_text(
                             "Portable draft reference. The observed route is not a verified mapping.",
                         );
@@ -1727,69 +1911,82 @@ impl XcpView {
                             ui.label("Saved logical channel is missing");
                         }
                     });
-                    if old_channel != self.logical_channel && !self.valid() {
-                        self.logical_channel = old_channel;
-                        state.message = Some(
-                            "Logical channel exceeds the portable configuration limit.".into(),
-                        );
+                        if old_channel != self.logical_channel && !self.valid() {
+                            self.logical_channel = old_channel;
+                            state.message = Some(
+                                "Logical channel exceeds the portable configuration limit.".into(),
+                            );
+                        }
                     }
-                }
-                let has_elf = opened
-                    .resources
-                    .iter()
-                    .any(|resource| resource.kind == ResourceKind::Elf);
-                if !has_elf {
-                    components::note(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
-                }
-                let before = self.artifact.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Firmware");
-                    egui::ComboBox::from_id_salt("xcp-elf")
-                        .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.artifact, None, "Select a project ELF");
-                            for resource in &opened.resources {
-                                if resource.kind == ResourceKind::Elf {
-                                    ui.selectable_value(
-                                        &mut self.artifact,
-                                        Some(resource.expression.clone()),
-                                        format!("{} ({:?})", resource.expression, resource.status),
-                                    );
+                    let has_elf = opened
+                        .resources
+                        .iter()
+                        .any(|resource| resource.kind == ResourceKind::Elf);
+                    if !has_elf {
+                        components::note(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
+                    }
+                    let before = self.artifact.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Firmware");
+                        egui::ComboBox::from_id_salt("xcp-elf")
+                            .selected_text(
+                                self.artifact.as_deref().unwrap_or("Select a project ELF"),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.artifact,
+                                    None,
+                                    "Select a project ELF",
+                                );
+                                for resource in &opened.resources {
+                                    if resource.kind == ResourceKind::Elf {
+                                        ui.selectable_value(
+                                            &mut self.artifact,
+                                            Some(resource.expression.clone()),
+                                            format!(
+                                                "{} ({:?})",
+                                                resource.expression, resource.status
+                                            ),
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                    let mut auto_reload = project.auto_reload_elf();
-                    if ui
-                        .checkbox(&mut auto_reload, "Auto-reload")
-                        .on_hover_text("Reload the ELF automatically when the file changes on disk")
-                        .changed()
-                    {
-                        project.set_auto_reload_elf(auto_reload);
+                            });
+                        let mut auto_reload = project.auto_reload_elf();
+                        if ui
+                            .checkbox(&mut auto_reload, "Auto-reload")
+                            .on_hover_text(
+                                "Reload the ELF automatically when the file changes on disk",
+                            )
+                            .changed()
+                        {
+                            project.set_auto_reload_elf(auto_reload);
+                        }
+                    });
+                    if before != self.artifact {
+                        if !self.valid() {
+                            self.artifact = before;
+                            state.message =
+                                Some("Project widget configuration limit reached.".into());
+                        } else {
+                            state.page = None;
+                            state.job = None;
+                            state.checked.clear();
+                            state.explorer = Default::default();
+                            state.message = None;
+                        }
                     }
-                });
-                if before != self.artifact {
-                    if !self.valid() {
-                        self.artifact = before;
-                        state.message = Some("Project widget configuration limit reached.".into());
-                    } else {
-                        state.page = None;
-                        state.job = None;
-                        state.checked.clear();
-                        state.explorer = Default::default();
-                        state.message = None;
+                    let revision = self
+                        .current_artifact(project)
+                        .and_then(|index| project.elf_revision(index));
+                    let current = revision.is_some();
+                    if has_elf && self.artifact.is_some() && !current {
+                        components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
                     }
-                }
-                let revision = self
-                    .current_artifact(project)
-                    .and_then(|index| project.elf_revision(index));
-                let current = revision.is_some();
-                if has_elf && self.artifact.is_some() && !current {
-                    components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
-                }
 
-                (current, revision)
-            },
-        );
+                    (current, revision)
+                },
+            )
+        };
         if state.tab != Tab::Setup
             && current
             && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
