@@ -2797,6 +2797,12 @@ mod tests {
         }
         drop(decoder_paused);
         assert!(feed.drain(Duration::from_secs(30)));
+        // An empty queue only means that the last batch was taken; the decoder
+        // may still be working on it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hub.counters().decoded_samples < BATCHES as u64 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         let counters = hub.counters();
         assert_eq!(counters.decoded_samples, BATCHES as u64, "{counters:?}");
         assert_eq!(counters.queue_dropped_frames, 0);
