@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-032 — Plot legend beside the traces and B/F keys (2026-12-21)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/friendly-mayer-pd1mvf`; base `cb52c05f`. Owned scope: Studio `plot.rs` and the `PlotPreferences` fixture in `workspace_layout.rs`; REQ-PLOT-001 partial.
+- Implemented: the legend is a resizable column left (default) or right of the traces, saved per widget as `legend`; each signal takes exactly one line (owner request) with colour key (click hides/shows), name, value at the cursor, a warning icon for stale or non-valid data, and Y scale, Inspect sample and Remove in its "…" menu; Y range and provenance are in the tooltip. Clicking a name or a trace selects the active signal (first shown one by default): its trace is emphasised and the Y axis carries its round ticks, name and unit in its colour (owner request); in lanes every signal has its own labelled axis. `B` arranges all signals in fitted lanes, `F` overlays them fitted to the full height; both discard manual Y ranges and keep the time range. Keys apply to the plot under the pointer or with keyboard focus and never while another widget has focus.
+- Tests: `legend_sits_beside_the_plot_on_either_side`, `b_and_f_keys_arrange_signals_only_in_the_plot_under_the_pointer`, `legend_side_round_trips_and_defaults_to_the_left`, `legend_entries_take_one_line_whatever_they_report`, `y_ticks_are_round_inside_the_range_and_never_empty`, `y_axis_follows_the_selected_signal_and_skips_hidden_ones`. Manual (Linux, Xvfb, software GL, simulated demo ECU): legend on both sides, B, F and the legend menu. Local Linux: Clippy (workspace, `-D warnings`) and formatting pass; Studio tests on the final source 1206 passed, 0 failed; full workspace run before the one-line legend and Y-axis increments 2832 passed, 0 failed.
+- Remaining: owner confirmation that B/F match the intended CANape behaviour (no public Vector source found for these keys, including the Vector Support articles); legend width and active signal are not saved; Windows and native desktop qualification.
+
 ## DEV-014 — Signal Generator lifecycle (In Progress)
 
 Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Native acceptance and integration pending.

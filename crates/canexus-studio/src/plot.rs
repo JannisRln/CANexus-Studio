@@ -6,7 +6,7 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::toolbar_icons::{small_icon_button, ToolbarIcon};
+use crate::toolbar_icons::{compact_icon, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -33,13 +33,17 @@ use crate::signal_store::{Freshness, Sample, Series, SignalHub, StoreState};
 const MIN_SPAN_S: f64 = 1e-3;
 const MAX_SPAN_S: f64 = 1e6;
 const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
-const LEFT_MARGIN: f32 = 58.0;
-/// Overlay-mode cue drawn vertically in the Y-axis gutter.
-const OVERLAY_Y_CUE: &str = "independent Y scales";
-/// Fallback cue when the plot is too short for [`OVERLAY_Y_CUE`].
-const OVERLAY_Y_CUE_SHORT: &str = "indep. Y";
+/// Gutter for the Y-axis title and tick labels.
+const LEFT_MARGIN: f32 = 76.0;
+/// Largest pointer distance at which a click selects a trace.
+const TRACE_HIT_DISTANCE: f32 = 8.0;
 const BOTTOM_MARGIN: f32 = 20.0;
-const MIN_PLOT_HEIGHT: f32 = 120.0;
+/// Legend column beside the traces: initial, smallest and largest share.
+const LEGEND_WIDTH: f32 = 220.0;
+const MIN_LEGEND_WIDTH: f32 = 96.0;
+const MAX_LEGEND_FRACTION: f32 = 0.45;
+/// Draggable strip between the legend and the plot.
+const SPLITTER_WIDTH: f32 = 6.0;
 
 /// One point of a decimated trace.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +223,58 @@ pub enum LaneMode {
     Lanes,
 }
 
+/// Side of the plot area that holds the legend.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegendSide {
+    /// Left of the traces.
+    #[default]
+    Left,
+    /// Right of the traces.
+    Right,
+}
+
+impl LegendSide {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Widget area below the toolbar, split into legend, splitter and plot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BodyLayout {
+    legend: Rect,
+    splitter: Rect,
+    plot: Rect,
+}
+
+/// Places the legend beside the plot. The legend never takes more than
+/// [`MAX_LEGEND_FRACTION`] of the width, so narrow widgets keep their traces.
+fn body_layout(body: Rect, side: LegendSide, wanted: f32) -> BodyLayout {
+    let width = legend_width(body.width(), wanted);
+    let column = |left: f32, right: f32| {
+        Rect::from_min_max(Pos2::new(left, body.top()), Pos2::new(right, body.bottom()))
+    };
+    let (l, r) = (body.left(), body.right());
+    match side {
+        LegendSide::Left => BodyLayout {
+            legend: column(l, l + width),
+            splitter: column(l + width, l + width + SPLITTER_WIDTH),
+            plot: column(l + width + SPLITTER_WIDTH, r),
+        },
+        LegendSide::Right => BodyLayout {
+            legend: column(r - width, r),
+            splitter: column(r - width - SPLITTER_WIDTH, r - width),
+            plot: column(l, r - width - SPLITTER_WIDTH),
+        },
+    }
+}
+
+fn legend_width(available: f32, wanted: f32) -> f32 {
+    let max = (available * MAX_LEGEND_FRACTION).max(0.0);
+    wanted.clamp(MIN_LEGEND_WIDTH.min(max), max)
+}
+
 /// Stable signal binding, independent of the catalog's runtime import ID.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +382,8 @@ pub(crate) struct PlotPreferences {
     pub(crate) lanes: LaneMode,
     pub(crate) follow: bool,
     pub(crate) follow_window: f64,
+    #[serde(default, skip_serializing_if = "LegendSide::is_default")]
+    pub(crate) legend: LegendSide,
     /// Decimal precision for Numeric Display; absent means automatic formatting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) numeric_precision: Option<usize>,
@@ -341,6 +399,7 @@ impl Default for PlotPreferences {
             lanes: LaneMode::Overlay,
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            legend: LegendSide::default(),
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),
@@ -384,6 +443,11 @@ pub struct PlotState {
     pub follow: bool,
     /// Visible span while following, in seconds.
     pub follow_window: f64,
+    /// Side of the traces that shows the legend.
+    pub legend: LegendSide,
+    legend_width: f32,
+    /// Signal chosen by the user; see [`PlotState::active_index`].
+    active: Option<SignalKey>,
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
@@ -405,6 +469,9 @@ impl Default for PlotState {
             lanes: LaneMode::Overlay,
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            legend: LegendSide::default(),
+            legend_width: LEGEND_WIDTH,
+            active: None,
             view: None,
             cursor_t: None,
             measurement: None,
@@ -493,6 +560,7 @@ impl PlotState {
             lanes: self.lanes,
             follow: self.follow,
             follow_window: self.follow_window,
+            legend: self.legend,
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),
@@ -506,6 +574,7 @@ impl PlotState {
         self.lanes = preferences.lanes;
         self.follow = preferences.follow;
         self.follow_window = preferences.follow_window;
+        self.legend = preferences.legend;
     }
 
     fn sync_generation(&mut self, generation: u64) {
@@ -565,6 +634,49 @@ impl PlotState {
     pub fn fit(&mut self) {
         self.follow = false;
         self.view = None;
+    }
+
+    /// `B`: gives every signal its own band, scaled to its values, so no two
+    /// traces overlap. The time range is unchanged.
+    pub fn arrange_in_bands(&mut self) {
+        self.lanes = LaneMode::Lanes;
+        self.manual_y.clear();
+    }
+
+    /// `F`: scales every signal to the full plot height. The time range is
+    /// unchanged.
+    pub fn fit_signals(&mut self) {
+        self.lanes = LaneMode::Overlay;
+        self.manual_y.clear();
+    }
+
+    /// Handles the plain `B` and `F` keys for the plot under the pointer, or
+    /// the one with keyboard focus. Any other focused widget, such as a text
+    /// field, keeps its keys.
+    fn handle_keys(&mut self, ui: &egui::Ui, body: Rect, plot: egui::Id) {
+        let active = match ui.memory(|memory| memory.focused()) {
+            Some(focused) => focused == plot,
+            None => ui.rect_contains_pointer(body),
+        };
+        if !active {
+            return;
+        }
+        let (bands, fit) = ui.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::B),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::F),
+            )
+        });
+        if bands {
+            self.arrange_in_bands();
+        }
+        if fit {
+            self.fit_signals();
+        }
+        if bands || fit {
+            // This frame is already painted with the previous arrangement.
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Visible time range for the given data extent.
@@ -1025,13 +1137,13 @@ impl PlotState {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if ds::toggle_button(ui, self.lanes == LaneMode::Overlay, "Overlay", true)
-                    .on_hover_text("Independent signal scales; no shared physical Y axis")
+                    .on_hover_text("Independent signal scales; no shared physical Y axis. F: overlay all signals, each fitted to the full height")
                     .clicked()
                 {
                     self.lanes = LaneMode::Overlay;
                 }
                 if ds::toggle_button(ui, self.lanes == LaneMode::Lanes, "Lanes", true)
-                    .on_hover_text("One independent physical scale per signal and bus")
+                    .on_hover_text("One independent physical scale per signal and bus. B: arrange all signals in fitted lanes")
                     .clicked()
                 {
                     self.lanes = LaneMode::Lanes;
@@ -1046,6 +1158,21 @@ impl PlotState {
             }
             if ds::button(ui, ButtonKind::Quiet, "Reset view", true).clicked() {
                 self.reset_view();
+            }
+            let (icon, name, side) = match self.legend {
+                LegendSide::Left => (
+                    ToolbarIcon::DockRight,
+                    "Move legend to the right",
+                    LegendSide::Right,
+                ),
+                LegendSide::Right => (
+                    ToolbarIcon::DockLeft,
+                    "Move legend to the left",
+                    LegendSide::Left,
+                ),
+            };
+            if compact_icon(ui, icon, name, name).clicked() {
+                self.legend = side;
             }
             if ds::button(ui, ButtonKind::Secondary, "Measure visible range", true).clicked() {
                 measure_visible = true;
@@ -1070,7 +1197,9 @@ impl PlotState {
                 }
             });
         });
-        let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
+        let available = ui.available_width();
+        let legend = legend_width(available, self.legend_width);
+        let width = (available - legend - SPLITTER_WIDTH - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Cursor A");
@@ -1116,129 +1245,6 @@ impl PlotState {
             show_empty_bindings(ui);
             return removed;
         }
-        // The plot keeps most of the height; the legend scrolls instead.
-        let available = ui.available_height();
-        let legend_height = (available * 0.3)
-            .min(available - MIN_PLOT_HEIGHT)
-            .clamp(24.0, 160.0);
-        egui::ScrollArea::vertical()
-            .id_salt("plot-legend")
-            .max_height(legend_height)
-            .show(ui, |ui| {
-                for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
-                    ui.horizontal_wrapped(|ui| {
-                        let mut visible = !self.hidden.contains(&entry.key);
-                        if ds::checkbox(ui, &mut visible, "Show").changed() {
-                            if visible {
-                                self.hidden.remove(&entry.key);
-                            } else {
-                                self.hidden.insert(entry.key.clone());
-                            }
-                        }
-                        let (swatch, _) =
-                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            swatch,
-                            2.0,
-                            palette(entry.color, ui.visuals().dark_mode),
-                        );
-                        ui.label(&entry.title);
-                        let marker =
-                            crate::design_system::signal_style_for(entry.color, ui.visuals())
-                                .marker;
-                        if !marker.label().is_empty() {
-                            ui.weak(marker.label());
-                        }
-                        ui.monospace(&entry.readout)
-                            .on_hover_text(format!("{} samples retained", entry.samples));
-                        if let Some((timestamp, time)) = entry.timestamp {
-                            ui.weak(format!(
-                                "sample {} s · clock {} · {:?}",
-                                format_value(time),
-                                timestamp.domain.get(),
-                                timestamp.quality
-                            ))
-                            .on_hover_text(clock_text(timestamp));
-                        }
-                        if let Some((id, _)) = entry.sample {
-                            if ui
-                                .add(small_icon_button(ToolbarIcon::Search, "Inspect sample"))
-                                .clicked()
-                            {
-                                self.inspection =
-                                    self.data_generation.map(|generation| (generation, id));
-                            }
-                        }
-                        if entry.freshness == Freshness::Stale {
-                            ds::status(ui, StatusKind::Warning, "Stale");
-                        } else if entry.freshness == Freshness::Unavailable
-                            && !entry.readout.eq_ignore_ascii_case("unavailable")
-                        {
-                            // The readout already says so; never repeat it.
-                            ds::status(ui, StatusKind::Warning, "Unavailable");
-                        } else if entry.freshness == Freshness::NoData
-                            && !entry.readout.eq_ignore_ascii_case("no data")
-                        {
-                            ds::status(ui, StatusKind::Neutral, "No data");
-                        }
-                        if let Some((lo, hi)) = self
-                            .manual_y
-                            .get(&entry.key)
-                            .copied()
-                            .or_else(|| trace.y.and_then(padded_y_range))
-                        {
-                            ui.monospace(format!(
-                                "Y: {} … {} {}",
-                                format_value(lo),
-                                format_value(hi),
-                                entry.unit
-                            ));
-                        }
-                        ds::menu(ui, "Y scale", |ui| {
-                            let mut auto = !self.manual_y.contains_key(&entry.key);
-                            ds::checkbox(ui, &mut auto, "Automatic");
-                            if auto {
-                                self.manual_y.remove(&entry.key);
-                            } else {
-                                let previous = self
-                                    .manual_y
-                                    .get(&entry.key)
-                                    .copied()
-                                    .or_else(|| trace.y.and_then(padded_y_range))
-                                    .unwrap_or((0.0, 1.0));
-                                let (mut lo, mut hi) = previous;
-                                ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
-                                ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
-                                if valid_y_range(lo, hi) {
-                                    self.manual_y.insert(entry.key.clone(), (lo, hi));
-                                } else {
-                                    self.manual_y.insert(entry.key.clone(), previous);
-                                    ds::status(
-                                        ui,
-                                        StatusKind::Error,
-                                        "Minimum must be below maximum",
-                                    );
-                                }
-                                ui.weak(&entry.unit);
-                            }
-                        });
-                        if entry.invalid > 0 {
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                format!("{} non-valid readings", entry.invalid),
-                            );
-                        }
-                        if entry.evicted > 0 {
-                            ui.weak(format!("{} older samples evicted", entry.evicted));
-                        }
-                        if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
-                            self.hidden.remove(&entry.key);
-                            self.manual_y.remove(&entry.key);
-                            removed.push(entry.key.clone());
-                        }
-                    });
-                }
-            });
         if let Some((a, b)) = self.measurement {
             ui.label(format!(
                 "A: {} s · B: {} s · Δt (B − A): {} s",
@@ -1305,7 +1311,60 @@ impl PlotState {
             ui.available_width().max(1.0),
             ui.available_height().max(1.0),
         );
-        let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let (body, _) = ui.allocate_exact_size(size, Sense::hover());
+        let mut layout = body_layout(body, self.legend, self.legend_width);
+        let splitter = ui
+            .interact(
+                layout.splitter,
+                ui.scope_id().with("plot-legend-splitter"),
+                Sense::drag(),
+            )
+            .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+        if let Some(pointer) = splitter
+            .interact_pointer_pos()
+            .filter(|_| splitter.dragged())
+        {
+            let wanted = match self.legend {
+                LegendSide::Left => pointer.x - body.left(),
+                LegendSide::Right => body.right() - pointer.x,
+            };
+            self.legend_width = legend_width(body.width(), wanted - SPLITTER_WIDTH / 2.0);
+            layout = body_layout(body, self.legend, self.legend_width);
+        }
+        let tokens = design_system::theme_for(ui.visuals());
+        ui.painter().vline(
+            layout.splitter.center().x,
+            body.y_range(),
+            if splitter.hovered() || splitter.dragged() {
+                Stroke::new(2.0, ui.visuals().selection.stroke.color)
+            } else {
+                Stroke::new(1.0, tokens.outline_variant)
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("plot-legend-column")
+                .max_rect(layout.legend)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(layout.legend));
+                self.show_legend(ui, &frame, &mut removed);
+            },
+        );
+        let outer = layout.plot;
+        let response = ui.interact(
+            outer,
+            ui.scope_id().with("plot-area"),
+            Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Canvas,
+                true,
+                "Signal plot. B: arrange signals in lanes. F: fit all signals.",
+            )
+        });
+        self.handle_keys(ui, body, response.id);
         let plot = Rect::from_min_max(
             Pos2::new(
                 outer.left() + LEFT_MARGIN.min(outer.width() * 0.35),
@@ -1317,6 +1376,14 @@ impl PlotState {
             return removed;
         }
         self.interact(ui, &response, plot, frame.view);
+        if let Some(pos) = response
+            .interact_pointer_pos()
+            .filter(|pos| response.clicked() && plot.contains(*pos))
+        {
+            if let Some(key) = self.signal_at(&frame, plot, pos) {
+                self.active = Some(key);
+            }
+        }
         paint(
             ui,
             plot,
@@ -1346,6 +1413,241 @@ impl PlotState {
             }
         }
         removed
+    }
+
+    /// One line per signal: colour key, name, value at the cursor and menu.
+    fn show_legend(&mut self, ui: &mut egui::Ui, frame: &Frame, removed: &mut Vec<SignalKey>) {
+        egui::ScrollArea::vertical()
+            .id_salt("plot-legend")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let active = self.active_index(&frame.legend);
+                for (index, (entry, trace)) in frame.legend.iter().zip(&frame.traces).enumerate() {
+                    ui.push_id(&entry.key, |ui| {
+                        self.show_legend_entry(ui, entry, trace, active == Some(index), removed);
+                    });
+                }
+            });
+    }
+
+    fn show_legend_entry(
+        &mut self,
+        ui: &mut egui::Ui,
+        entry: &LegendEntry,
+        trace: &Trace,
+        active: bool,
+        removed: &mut Vec<SignalKey>,
+    ) {
+        let color = palette(entry.color, ui.visuals().dark_mode);
+        let name = entry.key.name();
+        let mut visible = !self.hidden.contains(&entry.key);
+        let range = self.y_range(entry, trace);
+        let manual = self.manual_y.contains_key(&entry.key);
+        let details = |ui: &mut egui::Ui| {
+            ui.label(&entry.title);
+            ui.monospace(&entry.readout);
+            if let Some((lo, hi)) = range {
+                ui.label(format!(
+                    "Y: {} … {} {}{}",
+                    format_value(lo),
+                    format_value(hi),
+                    entry.unit,
+                    if manual { " (manual)" } else { "" }
+                ));
+            }
+            ui.weak(format!("{} samples retained", entry.samples));
+            if let Some((timestamp, time)) = entry.timestamp {
+                ui.weak(format!("Sample {} s", format_value(time)));
+                ui.weak(clock_text(timestamp));
+            }
+            if entry.evicted > 0 {
+                ui.weak(format!("{} older samples evicted", entry.evicted));
+            }
+        };
+        let warning = legend_warning(entry);
+        if active {
+            let row = Rect::from_min_size(
+                ui.available_rect_before_wrap().min,
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            );
+            let fill = design_system::theme_for(ui.visuals()).surface_container_highest;
+            ui.painter().rect_filled(row, 3.0, fill);
+        }
+        // Everything stays on one line; long texts are cut and shown on hover.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if color_key(ui, color, visible, name).clicked() {
+                visible = !visible;
+                if visible {
+                    self.hidden.remove(&entry.key);
+                } else {
+                    self.hidden.insert(entry.key.clone());
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let menu_name = format!("Y scale and actions for {name}");
+                let menu = ds::form_menu(ui, egui::RichText::new("…").small(), |ui| {
+                    self.legend_menu(ui, entry, trace, removed);
+                });
+                menu.response.clone().accessible_name(menu_name.clone());
+                menu.response.on_hover_text(menu_name);
+                if let Some(warning) = &warning {
+                    warning_icon(ui, warning);
+                }
+                let marker =
+                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                if !marker.label().is_empty() {
+                    ui.weak(marker.label());
+                }
+                if visible {
+                    // The value yields to the name when the column is narrow.
+                    let value = egui::vec2(ui.available_width() * 0.6, ui.available_height());
+                    ui.allocate_ui_with_layout(
+                        value,
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let text = egui::RichText::new(&entry.readout).monospace();
+                            ui.add(egui::Label::new(text).truncate())
+                                .on_hover_ui(details);
+                        },
+                    );
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let mut text = egui::RichText::new(name);
+                    if !visible {
+                        text = text.weak();
+                    } else if active {
+                        text = text.strong();
+                    }
+                    let label = egui::Label::new(text).truncate().sense(Sense::click());
+                    let response = ui.add(label);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::RadioButton,
+                            true,
+                            active,
+                            format!("Y axis for {name}"),
+                        )
+                    });
+                    if response.has_focus() {
+                        let stroke = ui.visuals().selection.stroke;
+                        ui.painter().rect_stroke(
+                            response.rect.expand(1.0),
+                            2.0,
+                            stroke,
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if response.on_hover_ui(details).clicked() {
+                        self.active = Some(entry.key.clone());
+                    }
+                });
+            });
+        });
+    }
+
+    fn legend_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        entry: &LegendEntry,
+        trace: &Trace,
+        removed: &mut Vec<SignalKey>,
+    ) {
+        ui.strong("Y scale");
+        let mut auto = !self.manual_y.contains_key(&entry.key);
+        ds::checkbox(ui, &mut auto, "Automatic");
+        if auto {
+            self.manual_y.remove(&entry.key);
+        } else {
+            let previous = self.y_range(entry, trace).unwrap_or((0.0, 1.0));
+            let (mut lo, mut hi) = previous;
+            ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
+            ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
+            if valid_y_range(lo, hi) {
+                self.manual_y.insert(entry.key.clone(), (lo, hi));
+            } else {
+                self.manual_y.insert(entry.key.clone(), previous);
+                ds::status(ui, StatusKind::Error, "Minimum must be below maximum");
+            }
+            ui.weak(&entry.unit);
+        }
+        ui.separator();
+        if let Some((id, _)) = entry.sample {
+            if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true).clicked() {
+                self.inspection = self.data_generation.map(|generation| (generation, id));
+                ui.close();
+            }
+        }
+        if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
+            self.hidden.remove(&entry.key);
+            self.manual_y.remove(&entry.key);
+            removed.push(entry.key.clone());
+            ui.close();
+        }
+    }
+
+    /// Signal under a click: the lane's signal, or in overlay mode the nearest
+    /// trace within [`TRACE_HIT_DISTANCE`].
+    fn signal_at(&self, frame: &Frame, plot: Rect, pos: Pos2) -> Option<SignalKey> {
+        let shown: Vec<_> = frame
+            .traces
+            .iter()
+            .zip(&frame.legend)
+            .filter(|(_, entry)| !self.hidden.contains(&entry.key))
+            .collect();
+        if self.lanes == LaneMode::Lanes {
+            let index = (0..shown.len())
+                .find(|index| signal_area(plot, self.lanes, *index, shown.len()).contains(pos))?;
+            return Some(shown[index].1.key.clone());
+        }
+        let inner = value_area(plot);
+        let (t0, t1) = frame.view;
+        let mut best: Option<(f32, &SignalKey)> = None;
+        for (trace, entry) in shown {
+            let Some((lo, hi)) = self.y_range(entry, trace) else {
+                continue;
+            };
+            let place = |point: &Point| {
+                Pos2::new(
+                    plot.left() + ((point.t - t0) / (t1 - t0)) as f32 * plot.width(),
+                    inner.bottom() - axis_fraction(point.v, lo, hi) * inner.height(),
+                )
+            };
+            for segment in trace.points.split(is_gap) {
+                // A lone sample is its own, zero-length line.
+                let last = segment.len().saturating_sub(1);
+                for (index, point) in segment.iter().enumerate() {
+                    if index == last && index > 0 {
+                        break;
+                    }
+                    let next = &segment[(index + 1).min(last)];
+                    let distance = segment_distance(place(point), place(next), pos);
+                    if distance <= TRACE_HIT_DISTANCE && best.is_none_or(|(d, _)| distance < d) {
+                        best = Some((distance, &entry.key));
+                    }
+                }
+            }
+        }
+        best.map(|(_, key)| key.clone())
+    }
+
+    /// Index of the signal whose scale labels the Y axis: the selected one, or
+    /// the first shown signal while none is selected or it is hidden.
+    fn active_index(&self, legend: &[LegendEntry]) -> Option<usize> {
+        let shown = |entry: &LegendEntry| !self.hidden.contains(&entry.key);
+        legend
+            .iter()
+            .position(|entry| self.active.as_ref() == Some(&entry.key) && shown(entry))
+            .or_else(|| legend.iter().position(shown))
+    }
+
+    /// Manual range of a signal, otherwise the range of its visible samples.
+    fn y_range(&self, entry: &LegendEntry, trace: &Trace) -> Option<(f64, f64)> {
+        self.manual_y
+            .get(&entry.key)
+            .copied()
+            .or_else(|| trace.y.and_then(padded_y_range))
     }
 
     fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, plot: Rect, view: (f64, f64)) {
@@ -1385,6 +1687,66 @@ impl PlotState {
     }
 }
 
+/// Reasons to distrust a legend value, or `None` for fresh valid data. States
+/// that the readout already spells out are not repeated.
+fn legend_warning(entry: &LegendEntry) -> Option<String> {
+    let mut reasons = Vec::new();
+    match entry.freshness {
+        Freshness::Stale => reasons.push("Stale".to_owned()),
+        Freshness::Unavailable if !entry.readout.eq_ignore_ascii_case("unavailable") => {
+            reasons.push("Unavailable".to_owned());
+        }
+        _ => {}
+    }
+    if entry.invalid > 0 {
+        reasons.push(format!("{} non-valid readings", entry.invalid));
+    }
+    (!reasons.is_empty()).then(|| reasons.join(" · "))
+}
+
+fn warning_icon(ui: &mut egui::Ui, text: &str) {
+    let size = crate::toolbar_icons::SMALL_BUTTON_ICON_SIZE;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    crate::toolbar_icons::paint_icon(
+        ui.painter(),
+        ToolbarIcon::Warning,
+        rect.center(),
+        size / 16.0,
+        Stroke::new(1.5, StatusKind::Warning.foreground(ui.visuals())),
+    );
+    response.on_hover_text(text);
+}
+
+/// Legend colour key that also toggles its trace: filled while shown,
+/// outlined while hidden.
+fn color_key(ui: &mut egui::Ui, color: Color32, visible: bool, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, true, visible, format!("Show {name}"))
+    });
+    let swatch = rect.shrink(2.0);
+    if visible {
+        ui.painter().rect_filled(swatch, 2.0, color);
+    } else {
+        ui.painter().rect_stroke(
+            swatch,
+            2.0,
+            Stroke::new(1.5, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            3.0,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(if visible { "Hide trace" } else { "Show trace" })
+}
+
 /// Checks a physical axis without accepting non-finite or overflowing spans.
 fn valid_y_range(lo: f64, hi: f64) -> bool {
     lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
@@ -1403,6 +1765,107 @@ fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
 /// Bounds off-screen coordinates before conversion to the native painter's f32.
 fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
     ((value - lo) / (hi - lo)).clamp(-4096.0, 4096.0) as f32
+}
+
+/// Distance from `pos` to the line between `a` and `b`, which may coincide.
+fn segment_distance(a: Pos2, b: Pos2, pos: Pos2) -> f32 {
+    let line = b - a;
+    let along = ((pos - a).dot(line) / line.length_sq().max(f32::EPSILON)).clamp(0.0, 1.0);
+    (a + line * along).distance(pos)
+}
+
+/// Area of the `index`th of `count` shown signals.
+fn signal_area(plot: Rect, lanes: LaneMode, index: usize, count: usize) -> Rect {
+    if lanes == LaneMode::Overlay {
+        return plot;
+    }
+    let count = count.max(1) as f32;
+    let gap = lane_gap(plot, count);
+    let height = (plot.height() - gap * (count - 1.0)) / count;
+    Rect::from_min_size(
+        Pos2::new(plot.left(), plot.top() + index as f32 * (height + gap)),
+        egui::vec2(plot.width(), height),
+    )
+}
+
+fn lane_gap(plot: Rect, count: f32) -> f32 {
+    3.0_f32.min(plot.height() / (2.0 * count))
+}
+
+/// Part of a signal area that its value range spans.
+fn value_area(area: Rect) -> Rect {
+    area.shrink2(egui::vec2(0.0, area.height() * 0.05))
+}
+
+/// Tick values with labels for one Y scale: round steps about `spacing` points
+/// apart, or both ends when the scale is too short for a round step.
+fn y_ticks(lo: f64, hi: f64, height: f32, spacing: f32) -> Vec<(f64, String)> {
+    let step = nice_step((hi - lo) / f64::from(height / spacing).max(1.0));
+    let first = (lo / step).ceil();
+    let last = (hi / step).floor();
+    let count = last - first + 1.0;
+    // Neighbouring steps collapse once the range nears f64 precision.
+    if !(2.0..=100.0).contains(&count) || first + 1.0 == first {
+        return vec![(lo, format_value(lo)), (hi, format_value(hi))];
+    }
+    let decimals = (-step.log10().floor()).max(0.0) as usize;
+    (0..count as usize)
+        .map(|index| {
+            // Adding zero turns -0 into 0.
+            let value = (first + index as f64) * step + 0.0;
+            let text = if decimals > 6 || value.abs() >= 1e7 {
+                format!("{value:.3e}")
+            } else {
+                format!("{value:.decimals$}")
+            };
+            (value, text)
+        })
+        .collect()
+}
+
+/// Draws title, tick labels and grid lines of one signal's Y scale.
+fn paint_y_axis(
+    painter: &egui::Painter,
+    outer: Rect,
+    area: Rect,
+    (lo, hi): (f64, f64),
+    entry: &LegendEntry,
+    (color, grid): (Color32, Stroke),
+) {
+    let font = TypographyRole::MonoSm.font();
+    let inner = value_area(area);
+    for (value, text) in y_ticks(lo, hi, inner.height(), 32.0) {
+        let y = inner.bottom() - axis_fraction(value, lo, hi) * inner.height();
+        painter.hline(area.x_range(), y, grid);
+        painter.hline(area.left() - 4.0..=area.left(), y, Stroke::new(1.0, color));
+        let galley = painter.layout_no_wrap(text, font.clone(), color);
+        let half = galley.size().y / 2.0;
+        // Keep edge labels inside their own lane.
+        let center = y.max(area.top() + half).min(area.bottom() - half);
+        painter.galley(
+            Pos2::new(area.left() - 6.0 - galley.size().x, center - half),
+            galley,
+            color,
+        );
+    }
+    // The longest title that fits runs vertically along the outer edge.
+    let name = entry.key.name();
+    let titles = if entry.unit.is_empty() {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("{name} [{}]", entry.unit), entry.unit.clone()]
+    };
+    let title = titles
+        .into_iter()
+        .map(|text| painter.layout_no_wrap(text, font.clone(), color))
+        .find(|galley| galley.size().x <= area.height());
+    if let Some(title) = title {
+        let pos = Pos2::new(outer.left() + 2.0, area.center().y + title.size().x / 2.0);
+        painter.add(
+            egui::epaint::TextShape::new(pos, title, color)
+                .with_angle(-std::f32::consts::FRAC_PI_2),
+        );
+    }
 }
 
 fn paint(
@@ -1457,64 +1920,32 @@ fn paint(
             .zip(&frame.legend)
             .filter(|(_, entry)| !state.hidden.contains(&entry.key))
     };
-    let count = visible().count().max(1);
-    let gap = 3.0_f32.min(plot.height() / (2.0 * count as f32));
-    let lane_height = (plot.height() - gap * (count as f32 - 1.0)) / count as f32;
-    for (index, (trace, entry)) in visible().enumerate() {
-        let area = match state.lanes {
-            LaneMode::Overlay => plot,
-            LaneMode::Lanes => {
-                let top = plot.top() + index as f32 * (lane_height + gap);
-                let lane = Rect::from_min_size(
-                    Pos2::new(plot.left(), top),
-                    egui::vec2(plot.width(), lane_height),
-                );
-                if index > 0 {
-                    painter.line_segment(
-                        [
-                            Pos2::new(lane.left(), top - gap / 2.0),
-                            Pos2::new(lane.right(), top - gap / 2.0),
-                        ],
-                        grid,
-                    );
-                }
-                lane
-            }
-        };
-        let Some((lo, hi)) = state
-            .manual_y
-            .get(&entry.key)
-            .copied()
-            .or_else(|| trace.y.and_then(padded_y_range))
-        else {
+    let count = visible().count();
+    let active = state
+        .active_index(&frame.legend)
+        .map(|index| &frame.legend[index].key);
+    if state.lanes == LaneMode::Lanes {
+        for index in 1..count {
+            let y = signal_area(plot, state.lanes, index, count).top()
+                - lane_gap(plot, count as f32) / 2.0;
+            painter.hline(plot.x_range(), y, grid);
+        }
+    }
+    // The active signal comes last so that no other trace covers it.
+    let mut order: Vec<_> = visible().enumerate().collect();
+    order.sort_by_key(|(_, (_, entry))| active == Some(&entry.key));
+    for (index, (trace, entry)) in order {
+        let area = signal_area(plot, state.lanes, index, count);
+        let Some((lo, hi)) = state.y_range(entry, trace) else {
             continue;
         };
-        let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
+        let is_active = active == Some(&entry.key);
+        let width = if is_active && count > 1 { 2.5 } else { 1.5 };
+        let inner = value_area(area);
         let y_of = |v: f64| inner.bottom() - axis_fraction(v, lo, hi) * inner.height();
         let color = palette(trace.color, visuals.dark_mode);
-        if state.lanes == LaneMode::Lanes {
-            let middle = inner.center().y;
-            painter.line_segment(
-                [
-                    Pos2::new(inner.left(), middle),
-                    Pos2::new(inner.right(), middle),
-                ],
-                grid,
-            );
-            painter.text(
-                Pos2::new(outer.left() + 2.0, inner.top()),
-                Align2::LEFT_TOP,
-                format!("{} {}", format_value(hi), entry.unit),
-                font.clone(),
-                text_color,
-            );
-            painter.text(
-                Pos2::new(outer.left() + 2.0, inner.bottom()),
-                Align2::LEFT_BOTTOM,
-                format!("{} {}", format_value(lo), entry.unit),
-                font.clone(),
-                text_color,
-            );
+        if is_active || state.lanes == LaneMode::Lanes {
+            paint_y_axis(&painter, outer, area, (lo, hi), entry, (color, grid));
         }
         let clipped = painter.with_clip_rect(inner.intersect(plot));
         // Gap markers split the polyline into segments.
@@ -1548,25 +1979,9 @@ fn paint(
                             }
                         }
                     }
-                    clipped.add(Shape::line(points, Stroke::new(1.5, color)));
+                    clipped.add(Shape::line(points, Stroke::new(width, color)));
                 }
             }
-        }
-    }
-    if state.lanes == LaneMode::Overlay {
-        // The gutter is narrower than the cue, so it runs vertically along the
-        // Y axis and falls back to a short form when the plot is short.
-        let galley = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), text_color);
-        let mut cue = galley(OVERLAY_Y_CUE);
-        if cue.size().x > plot.height() {
-            cue = galley(OVERLAY_Y_CUE_SHORT);
-        }
-        if cue.size().x <= plot.height() {
-            let pos = Pos2::new(outer.left() + 2.0, plot.center().y + cue.size().x / 2.0);
-            painter.add(
-                egui::epaint::TextShape::new(pos, cue, text_color)
-                    .with_angle(-std::f32::consts::FRAC_PI_2),
-            );
         }
     }
     if let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) {
@@ -1635,6 +2050,248 @@ mod tests {
                 assert!(removed.unwrap().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn legend_sits_beside_the_plot_on_either_side() {
+        for width in [200.0, 300.0, 1200.0] {
+            let body = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(width, 200.0));
+            let left = body_layout(body, LegendSide::Left, LEGEND_WIDTH);
+            assert_eq!(left.legend.left(), body.left());
+            assert!(left.legend.right() < left.plot.left());
+            assert_eq!(left.plot.right(), body.right());
+            let right = body_layout(body, LegendSide::Right, LEGEND_WIDTH);
+            assert_eq!(right.plot.left(), body.left());
+            assert!(right.plot.right() < right.legend.left());
+            assert_eq!(right.legend.right(), body.right());
+            for layout in [left, right] {
+                assert!(layout.legend.width() <= width * MAX_LEGEND_FRACTION + 0.01);
+                assert!(layout.plot.width() > layout.legend.width());
+                assert_eq!(layout.plot.height(), body.height());
+            }
+        }
+        assert_eq!(legend_width(1200.0, 1.0), MIN_LEGEND_WIDTH);
+        assert_eq!(legend_width(1000.0, 1e6), 450.0);
+    }
+
+    /// Hub with two selected demo signals and decoded samples.
+    fn demo_hub() -> (SignalHub, Vec<SignalKey>) {
+        use crate::dbc_library::{import_text, ChannelScope, DbcLibrary, DEMO_DBC};
+        use crate::signal_store::{test_support::virtual_frames, Decoder, SeriesMeta};
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let slots = library.snapshot();
+        let hub = SignalHub::with_capacity(4096).unwrap();
+        let keys = hub.with_state(|state| {
+            state.set_dbc(slots.clone());
+            let can_id = CanId::standard(0x123).unwrap();
+            let message = slots[0].entry.message(can_id).unwrap();
+            for index in 0..2 {
+                state
+                    .select(SeriesMeta::new(
+                        id.get(),
+                        can_id,
+                        &message.message,
+                        &message.message.signals[index],
+                    ))
+                    .unwrap();
+            }
+            Decoder::default().process(state, &virtual_frames(500));
+            state
+                .selection()
+                .iter()
+                .map(|meta| meta.key.clone())
+                .collect()
+        });
+        (hub, keys)
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn b_and_f_keys_arrange_signals_only_in_the_plot_under_the_pointer() {
+        let (hub, keys) = demo_hub();
+        let mut plot = PlotState::default();
+        let ctx = egui::Context::default();
+        crate::design_system::legacy_host::configure_theme(&ctx);
+        let mut text = String::new();
+        let mut run = |plot: &mut PlotState, focus_text: bool, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let field = ui.text_edit_singleline(&mut text);
+                if focus_text {
+                    field.request_focus();
+                } else {
+                    field.surrender_focus();
+                }
+                assert!(plot.show(ui, &hub).is_empty());
+            });
+            output.textures_delta.clear();
+        };
+        let none = egui::Modifiers::NONE;
+        let press = |key| vec![key_event(key, none)];
+        let view = (0.1, 0.2);
+        plot.follow = false;
+        plot.view = Some(view);
+        plot.manual_y.insert(keys[0].clone(), (-5.0, 5.0));
+
+        // Pointer outside: the key belongs to something else.
+        run(&mut plot, false, Vec::new());
+        run(&mut plot, false, press(egui::Key::B));
+        assert_eq!(plot.lanes, LaneMode::Overlay);
+
+        let over = vec![egui::Event::PointerMoved(Pos2::new(600.0, 300.0))];
+        run(&mut plot, false, over);
+        run(&mut plot, false, Vec::new());
+        // Ctrl+B is the bookmark shortcut, and a text field keeps its letters.
+        let command = vec![key_event(egui::Key::B, egui::Modifiers::COMMAND)];
+        run(&mut plot, false, command);
+        assert_eq!(plot.lanes, LaneMode::Overlay);
+        run(&mut plot, true, Vec::new());
+        run(&mut plot, true, press(egui::Key::B));
+        assert_eq!(plot.lanes, LaneMode::Overlay);
+        assert!(plot.manual_y.contains_key(&keys[0]));
+
+        run(&mut plot, false, Vec::new());
+        run(&mut plot, false, press(egui::Key::B));
+        assert_eq!(plot.lanes, LaneMode::Lanes);
+        assert!(plot.manual_y.is_empty());
+        plot.manual_y.insert(keys[0].clone(), (-5.0, 5.0));
+        run(&mut plot, false, press(egui::Key::F));
+        assert_eq!(plot.lanes, LaneMode::Overlay);
+        assert!(plot.manual_y.is_empty());
+        // Only the vertical arrangement changes.
+        assert_eq!(plot.view, Some(view));
+        assert!(!plot.follow);
+    }
+
+    #[test]
+    fn legend_entries_take_one_line_whatever_they_report() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState::default();
+        let mut frame = hub.with_state(|state| build_frame(state, &plot, 50, None));
+        let noisy = &mut frame.legend[0];
+        noisy.freshness = Freshness::Stale;
+        noisy.invalid = 3;
+        noisy.readout = "123456789.1234 km/h (a very long value label)".to_owned();
+        assert_eq!(
+            legend_warning(noisy).as_deref(),
+            Some("Stale · 3 non-valid readings")
+        );
+        plot.hidden.insert(frame.legend[1].key.clone());
+        let ctx = egui::Context::default();
+        crate::design_system::legacy_host::configure_theme(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [MIN_LEGEND_WIDTH, LEGEND_WIDTH] {
+                ui.set_max_width(width);
+                for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
+                    let height = ui
+                        .push_id((&entry.key, width as u32), |ui| {
+                            plot.show_legend_entry(ui, entry, trace, true, &mut Vec::new());
+                        })
+                        .response
+                        .rect
+                        .height();
+                    let line = ui.spacing().interact_size.y;
+                    assert!(height <= line * 1.5, "{height} > one line of {line}");
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn y_ticks_are_round_inside_the_range_and_never_empty() {
+        let values = |lo, hi| {
+            y_ticks(lo, hi, 320.0, 32.0)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(-1.0, 1.0).first().unwrap(), "-1.0");
+        assert!(values(-1.0, 1.0).contains(&"0.0".to_owned()));
+        assert_eq!(values(14.05, 14.15)[0], "14.05");
+        for (lo, hi) in [
+            (0.0, 1e-9),
+            (1577.0, 2283.0),
+            (-1e12, 1e12),
+            (1e15, 1e15 + 1.0),
+            (-1e300, 1e300),
+        ] {
+            for height in [1.0, 40.0, 900.0] {
+                let ticks = y_ticks(lo, hi, height, 32.0);
+                assert!((2..=100).contains(&ticks.len()), "{lo} {hi} {height}");
+                let margin = (hi - lo) * 1e-6;
+                assert!(ticks
+                    .iter()
+                    .all(|(v, _)| *v >= lo - margin && *v <= hi + margin));
+            }
+        }
+    }
+
+    #[test]
+    fn y_axis_follows_the_selected_signal_and_skips_hidden_ones() {
+        let (hub, keys) = demo_hub();
+        let mut plot = PlotState::default();
+        plot.fit();
+        let frame = hub.with_state(|state| build_frame(state, &plot, 50, None));
+        let index = |key: &SignalKey| frame.legend.iter().position(|e| &e.key == key).unwrap();
+        assert_eq!(plot.active_index(&frame.legend), Some(0));
+        plot.active = Some(frame.legend[1].key.clone());
+        assert_eq!(plot.active_index(&frame.legend), Some(1));
+        plot.hidden.insert(frame.legend[1].key.clone());
+        assert_eq!(plot.active_index(&frame.legend), Some(0));
+        plot.hidden.extend(keys.iter().cloned());
+        assert_eq!(plot.active_index(&frame.legend), None);
+        plot.hidden.clear();
+
+        // Lanes select by area, overlay by distance to a trace.
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 200.0));
+        plot.lanes = LaneMode::Lanes;
+        let hit = |plot: &PlotState, y| plot.signal_at(&frame, area, Pos2::new(200.0, y));
+        assert_eq!(index(&hit(&plot, 20.0).unwrap()), 0);
+        assert_eq!(index(&hit(&plot, 180.0).unwrap()), 1);
+        plot.lanes = LaneMode::Overlay;
+        // Constant traces: the first at mid height, the second near the bottom.
+        let (_, value) = frame.traces[1].y.unwrap();
+        plot.manual_y
+            .insert(frame.legend[1].key.clone(), (value, value + 1.0));
+        assert_eq!(index(&hit(&plot, 100.0).unwrap()), 0);
+        assert_eq!(index(&hit(&plot, 188.0).unwrap()), 1);
+        assert_eq!(hit(&plot, 30.0), None);
+    }
+
+    #[test]
+    fn legend_side_round_trips_and_defaults_to_the_left() {
+        let old = r#"{"lanes":"overlay","follow":true,"follow_window":30.0}"#;
+        let mut preferences: PlotPreferences = serde_json::from_str(old).unwrap();
+        assert_eq!(preferences.legend, LegendSide::Left);
+        assert!(!serde_json::to_string(&preferences)
+            .unwrap()
+            .contains("legend"));
+        preferences.legend = LegendSide::Right;
+        let encoded = serde_json::to_string(&preferences).unwrap();
+        let mut plot = PlotState::default();
+        plot.restore_preferences(&serde_json::from_str(&encoded).unwrap());
+        assert_eq!(plot.preferences(), preferences);
     }
 
     fn ring(values: impl Iterator<Item = (f64, f64)>) -> Vec<Sample> {
@@ -2051,6 +2708,7 @@ mod tests {
             lanes: LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            legend: LegendSide::Right,
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),

@@ -1609,6 +1609,7 @@ mod tests {
             lanes: crate::plot::LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            legend: crate::plot::LegendSide::Right,
             numeric_precision: Some(4),
             binding_display: vec![crate::plot::BindingDisplay {
                 binding_index: 0,
