@@ -2961,6 +2961,14 @@ def start():
         let fixture = Fixture::new();
         fixture.write("syntax.py", "def broken(:\n");
         fixture.write(
+            "async_start.py",
+            "from canexus import measurement\n@measurement.on_start\nasync def start(): pass\n",
+        );
+        fixture.write(
+            "deferred.py",
+            "from canexus import measurement\n@measurement.on_prepare\ndef prepare(): return iter_work()\ndef iter_work(): yield 1\n",
+        );
+        fixture.write(
             "dependency.py",
             "import canexus_missing_fixture_dependency\n",
         );
@@ -2998,6 +3006,8 @@ def start():
         for (id, name, expected) in [
             (1, "syntax.py", "SyntaxError"),
             (2, "dependency.py", "ModuleNotFoundError"),
+            (4, "async_start.py", "synchronous"),
+            (5, "deferred.py", "deferred execution"),
         ] {
             engine
                 .prepare(
