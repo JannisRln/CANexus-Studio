@@ -2078,14 +2078,18 @@ def verify_missing_monitor_recovery(app, root_window, restart=False):
     click("Stop")
     find("Stopped", "label")
     click("Trace", "page tab")
-    sequence = poll(
+    # The saved layout uses the default columns without Sequence, so the first
+    # visible column selects a row and is named "Frame <sequence>: <text>".
+    row = poll(
         lambda nodes: next(
-            (name for role, name, _ in nodes if role == "toggle button" and name.isdigit()),
+            (match for role, name, _ in nodes
+             if role == "toggle button" and (match := re.match(r"Frame (\d+): ", name))),
             None,
         ),
         "Trace rows unavailable after recovery and redock",
     )
-    click(sequence, "toggle button")
+    sequence = row[1]
+    click(row.string, "toggle button")
     click("Inspector", "page tab")
     find("Following Trace", "label")
     poll(
