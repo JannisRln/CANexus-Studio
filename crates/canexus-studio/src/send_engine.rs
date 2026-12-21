@@ -337,6 +337,10 @@ pub enum TxCommand {
     },
     /// Stops the job of one row.
     Stop(RowId),
+    /// Pause a specific generator run (row and scheduler job number).
+    PauseGenerator(RowId, u64),
+    /// Resume that same run after endpoint authorization.
+    ResumeGenerator(RowId, u64),
     /// Central stop (REQ-TX-007).
     StopAll,
     /// Atomically replaces the active signal set of a running DBC row.
@@ -424,6 +428,10 @@ pub struct RowStatus {
 /// One running job as listed in the Send panel (REQ-TX-007).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveRow {
+    /// Scheduler job number within the measurement.
+    pub id: u64,
+    /// The generator retains its phase and owns the row while paused.
+    pub paused: bool,
     /// Owning row.
     pub row: RowId,
     /// Job category.
@@ -511,6 +519,7 @@ struct DbcRun {
 }
 
 struct Running {
+    channel: ChannelId,
     job: JobId,
     dbc: Option<DbcRun>,
 }
@@ -860,6 +869,7 @@ impl TxEngine {
                     | TxCommand::XcpEnd(_)
                     | TxCommand::StopAll
                     | TxCommand::Stop(_)
+                    | TxCommand::PauseGenerator(..)
                     | TxCommand::SeqStop(_)
             )
         {
@@ -894,6 +904,8 @@ impl TxEngine {
             }
             TxCommand::StopAll => self.stop_every_job(),
             TxCommand::Stop(row) => self.stop_row(row),
+            TxCommand::PauseGenerator(row, id) => self.set_generator_paused(row, id, true),
+            TxCommand::ResumeGenerator(row, id) => self.set_generator_paused(row, id, false),
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values),
             TxCommand::Interactive(request) => self.apply_interactive(*request, self.now),
@@ -1121,6 +1133,8 @@ impl TxEngine {
             .filter_map(|job| {
                 let row = *self.job_rows.get(&job.id)?;
                 Some(ActiveRow {
+                    id: job.id.get(),
+                    paused: self.scheduler.is_generator_paused(job.id),
                     row,
                     kind: job.kind,
                     generator: self.scheduler.is_generator(job.id),
@@ -1205,7 +1219,7 @@ impl TxEngine {
         };
         match admitted {
             Ok((job, dbc)) => {
-                self.bind(row, job, dbc);
+                self.bind(row, job, channel, dbc);
                 let status = self.status_mut(row);
                 *status = RowStatus {
                     state: RowState::Running,
@@ -1216,8 +1230,8 @@ impl TxEngine {
         }
     }
 
-    fn bind(&mut self, row: RowId, job: JobId, dbc: Option<DbcRun>) {
-        self.running.insert(row, Running { job, dbc });
+    fn bind(&mut self, row: RowId, job: JobId, channel: ChannelId, dbc: Option<DbcRun>) {
+        self.running.insert(row, Running { job, channel, dbc });
         self.job_rows.insert(job, row);
         // Forget the oldest mappings of jobs that are no longer running.
         while self.job_rows.len() > JOB_MAP_LIMIT {
@@ -1245,6 +1259,47 @@ impl TxEngine {
             Some(row),
             format!("rejected: {message}"),
         );
+    }
+
+    /// Resolve the original generator endpoint, ignoring stale UI commands.
+    pub fn generator_channel(&self, row: RowId, id: u64) -> Option<ChannelId> {
+        self.running
+            .get(&row)
+            .filter(|run| run.job.get() == id && self.scheduler.is_generator(run.job))
+            .map(|run| run.channel)
+    }
+
+    fn set_generator_paused(&mut self, row: RowId, id: u64, paused: bool) {
+        let Some(channel) = self.generator_channel(row, id) else {
+            return;
+        };
+        let job = self.running[&row].job;
+        if self.scheduler.is_generator_paused(job) == paused {
+            return;
+        }
+        let result = if paused {
+            self.scheduler.pause_generator(job, self.now)
+        } else {
+            if !self.is_armed() || self.physical || self.canopen.busy() {
+                self.note("Generator resume requires available, armed Virtual CAN");
+                return;
+            }
+            self.scheduler
+                .resume_generator(job, &TxAuthorization::new([channel]), self.now)
+        };
+        let message = match result {
+            Ok(()) if paused => {
+                self.purge_cancelled();
+                format!("generator #{id} paused")
+            }
+            Ok(()) => format!("generator #{id} resumed"),
+            Err(error) => {
+                let message = format!("generator #{id} command refused: {error:?}");
+                self.status_mut(row).error = Some(message.clone());
+                message
+            }
+        };
+        self.push_log(self.now, TxTimestampKind::Report, Some(row), message);
     }
 
     fn stop_row(&mut self, row: RowId) {
@@ -1389,6 +1444,7 @@ impl TxEngine {
                 channel,
                 late,
                 request,
+                generator_slot,
                 ..
             } => {
                 let row = row_of(self, *job);
@@ -1399,17 +1455,17 @@ impl TxEngine {
                         status.late += 1;
                     }
                 }
-                self.push_log(
-                    at,
-                    stamp,
-                    row,
-                    format!(
-                        "request #{} on CAN {} (late {:.2} ms)",
-                        request.get(),
-                        u64::from(channel.get()) + 1,
-                        late.as_secs_f64() * 1e3
-                    ),
+                let mut text = format!(
+                    "request #{} on CAN {} (late {:.2} ms)",
+                    request.get(),
+                    u64::from(channel.get()) + 1,
+                    late.as_secs_f64() * 1e3
                 );
+                if let Some(slot) = generator_slot {
+                    use std::fmt::Write as _;
+                    let _ = write!(text, " generator #{} slot {slot}", job.get());
+                }
+                self.push_log(at, stamp, row, text);
             }
             TxEventKind::Confirmed {
                 job,
@@ -1791,8 +1847,30 @@ mod tests {
         for (index, emission) in emitted.iter().enumerate() {
             assert_eq!(emission.frame.data(), &[(index + 1) as u8]);
         }
-        engine.apply(TxCommand::Arm(false), at(26));
-        assert!(engine.step(at(50), 16).is_empty());
+        let id = engine.snapshot().active[0].id;
+        // Commands from an older UI snapshot must not affect this run.
+        engine.apply(TxCommand::PauseGenerator(1, id + 1), at(26));
+        assert!(!engine.snapshot().active[0].paused);
+        engine.apply(TxCommand::PauseGenerator(1, id), at(26));
+        assert!(engine.snapshot().active[0].paused);
+        assert!(engine.step(at(100), 16).is_empty());
+        engine.apply(TxCommand::ResumeGenerator(1, id + 1), at(100));
+        assert!(engine.snapshot().active[0].paused);
+        engine.apply(TxCommand::ResumeGenerator(1, id), at(100));
+        assert!(!engine.snapshot().active[0].paused);
+        let resumed = run(&mut engine, 100, 105);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].frame.data(), &[1]);
+        assert!(engine
+            .snapshot()
+            .log
+            .iter()
+            .any(|entry| entry.text.ends_with(&format!("generator #{id} slot 3"))));
+        assert_eq!(engine.snapshot().rows[&1].missed, 0);
+        engine.apply(TxCommand::PauseGenerator(1, id), at(106));
+        engine.apply(TxCommand::Arm(false), at(107));
+        engine.apply(TxCommand::ResumeGenerator(1, id), at(108));
+        assert!(engine.step(at(150), 16).is_empty());
         assert_eq!(engine.snapshot().rows[&1].state, RowState::Stopped);
 
         let mut physical = TxEngine::with_target(&TxTarget::Physical {

@@ -2243,6 +2243,19 @@ impl CaptureRuntime {
                     },
                 }
             }
+            TxCommand::ResumeGenerator(row, id) => {
+                if let Some(channel) = engine.generator_channel(row, id) {
+                    match self
+                        .gate
+                        .check_start(&self.service.lock(), &[channel.get()])
+                    {
+                        Ok(()) => {
+                            apply_command(hw, engine, TxCommand::ResumeGenerator(row, id), now)
+                        }
+                        Err(reason) => engine.note(&reason),
+                    }
+                }
+            }
             // Live edits retain their job but still require current endpoint approval.
             TxCommand::Interactive(request) => {
                 let serial = request.serial;

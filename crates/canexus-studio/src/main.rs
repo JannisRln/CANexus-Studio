@@ -11855,7 +11855,7 @@ mod tests {
         let none = ViewContext::default();
         assert_eq!(trace_cell(&rows[0], Column::Name, &none), "");
         // Semantic: the identifier names an undefined frame, and the
-        // interpretation says why it is not decoded.
+        // interpretation shows its payload without a DBC notice.
         let semantic = ViewContext {
             profile: trace_profile::TraceProfile::Semantic,
             ..ViewContext::default()
@@ -11864,8 +11864,7 @@ mod tests {
             trace_cell(&rows[0], Column::Name, &semantic),
             semantic.id_cell(rows[0].event.value.id())
         );
-        assert!(trace_cell(&rows[0], Column::Interpretation, &semantic)
-            .starts_with("No DBC definition"));
+        assert!(trace_cell(&rows[0], Column::Interpretation, &semantic).starts_with("Data "));
         let decoded = ViewContext {
             profile: trace_profile::TraceProfile::Semantic,
             ..view

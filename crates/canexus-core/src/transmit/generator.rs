@@ -7,6 +7,9 @@
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
+mod output;
+pub use output::{OutputTarget, WaveformCycle};
+
 use super::TxError;
 use crate::{
     can::{CanFrame, CanFrameFlags, CanId},
@@ -244,12 +247,7 @@ impl CompiledGenerator {
         slots: u32,
         waveforms: &[SignalWaveform],
     ) -> Result<Self, GeneratorError> {
-        if slots == 0 || slots > MAX_GENERATOR_SLOTS {
-            return Err(GeneratorError::InvalidSlotCount);
-        }
-        if waveforms.is_empty() || waveforms.len() > MAX_GENERATOR_SIGNALS {
-            return Err(GeneratorError::InvalidSignalCount);
-        }
+        let cycle = WaveformCycle::new(waveforms, slots)?;
         if period.is_zero() || period.as_nanos() * u128::from(slots) > u128::from(u64::MAX) {
             return Err(GeneratorError::InvalidTiming);
         }
@@ -258,22 +256,13 @@ impl CompiledGenerator {
         }
         let mut definitions = Vec::with_capacity(waveforms.len());
         let mut signals = Vec::with_capacity(waveforms.len());
-        for (index, wave) in waveforms.iter().enumerate() {
-            if waveforms[..index]
-                .iter()
-                .any(|other| other.name == wave.name)
-            {
-                return Err(GeneratorError::DuplicateSignal(wave.name.clone()));
-            }
+        for wave in waveforms {
             let definition = target
                 .message
                 .signals
                 .iter()
                 .find(|signal| signal.name == wave.name)
                 .ok_or_else(|| GeneratorError::UnknownSignal(wave.name.clone()))?;
-            if !wave.waveform.valid(slots) || wave.phase_slots >= slots {
-                return Err(GeneratorError::InvalidWaveform(wave.name.clone()));
-            }
             signals.push(GeneratorSignal {
                 name: wave.name.clone(),
                 unit: definition.unit.clone(),
@@ -285,25 +274,19 @@ impl CompiledGenerator {
         let mut values = Vec::with_capacity(slots as usize * waveforms.len());
         let mut inputs = Vec::with_capacity(waveforms.len());
         for slot in 0..slots {
-            inputs.clear();
-            for (wave, definition) in waveforms.iter().zip(&definitions) {
-                let phase = (slot + wave.phase_slots) % slots;
-                let value = wave.waveform.sample(phase, slots);
+            cycle.sample(slot, &mut inputs)?;
+            for (&(name, value), definition) in inputs.iter().zip(&definitions) {
                 let unspecified = definition.minimum == 0.0 && definition.maximum == 0.0;
-                if !value.is_finite()
-                    || (!unspecified && !(definition.minimum..=definition.maximum).contains(&value))
-                {
+                if !unspecified && !(definition.minimum..=definition.maximum).contains(&value) {
                     return Err(GeneratorError::OutOfRange {
                         slot,
-                        signal: wave.name.clone(),
+                        signal: name.to_owned(),
                     });
                 }
-                inputs.push((wave.name.as_str(), value));
                 values.push(value);
             }
             let frame = target
-                .message
-                .encode_frame(target.id, target.flags, &inputs)
+                .prepare(&inputs)
                 .map_err(|error| GeneratorError::Encode { slot, error })?;
             frames.push(frame);
         }
@@ -606,6 +589,71 @@ mod tests {
             .poll(Duration::from_millis(100))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn pause_freezes_phase_withdraws_requests_and_rechecks_authorization() {
+        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Virtual)
+            .unwrap();
+        let auth = TxAuthorization::new([CHANNEL]);
+        let ms = Duration::from_millis;
+        let run = GeneratorRun {
+            cycles: NonZeroU32::new(1),
+            initial_delay: ms(0),
+        };
+        let job = scheduler
+            .start_generator(ramp(), run, &auth, ms(0))
+            .unwrap();
+        let first = scheduler.poll(ms(0)).unwrap()[0];
+        scheduler.pause_generator(job, ms(4)).unwrap();
+        scheduler.pause_generator(job, ms(5)).unwrap();
+        assert_eq!(scheduler.drain_cancelled(), [first.request]);
+        assert!(scheduler.validate_dispatch(&first, &auth).is_err());
+        assert_eq!(scheduler.next_due(), None);
+        assert_eq!(scheduler.job_next_due(job), None);
+        assert!(scheduler.poll(ms(100)).unwrap().is_empty());
+        assert_eq!(
+            scheduler.resume_generator(job, &TxAuthorization::new([]), ms(100)),
+            Err(TxError::Denied(TxDenial::ChannelNotAuthorized(CHANNEL)))
+        );
+        assert!(scheduler.is_generator_paused(job));
+        scheduler.resume_generator(job, &auth, ms(100)).unwrap();
+        assert_eq!(scheduler.next_due(), Some(ms(106)));
+        assert!(scheduler.poll(ms(105)).unwrap().is_empty());
+        for (t, value) in [(106, 0), (116, 2), (126, 4)] {
+            let requests = scheduler.poll(ms(t)).unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].frame.data(), &[value, 42]);
+            assert_eq!(requests[0].scheduled, ms(t));
+        }
+        assert_eq!(scheduler.stats().missed_slots, 0);
+        assert!(scheduler.active_jobs().is_empty());
+    }
+
+    #[test]
+    fn paused_generator_rejects_time_overflow_and_cannot_resume_after_stop() {
+        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Virtual)
+            .unwrap();
+        let auth = TxAuthorization::new([CHANNEL]);
+        let job = scheduler
+            .start_generator(ramp(), GeneratorRun::default(), &auth, Duration::ZERO)
+            .unwrap();
+        scheduler.pause_generator(job, Duration::ZERO).unwrap();
+        let end = Duration::from_nanos(u64::MAX);
+        assert_eq!(
+            scheduler.resume_generator(job, &auth, end),
+            Err(TxError::GeneratorTimeOverflow(job))
+        );
+        assert!(scheduler.poll(end).unwrap().is_empty());
+        assert_eq!(scheduler.stop_all(), 1);
+        assert_eq!(
+            scheduler.resume_generator(job, &auth, end),
+            Err(TxError::UnknownJob(job))
+        );
     }
 
     #[test]

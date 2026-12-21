@@ -1074,11 +1074,15 @@ impl SendPanel {
                 TxJobKind::Sequence => "sequence",
                 TxJobKind::SignalDriven => "signal-driven",
             };
+            let timing = if job.paused {
+                "paused".to_owned()
+            } else {
+                format!("next in {:.0} ms", job.next_due.as_secs_f64() * 1e3)
+            };
             ui.label(format!(
-                "{} · {kind} · {} frames · next in {:.0} ms{}",
+                "{} · {kind} · {} frames · {timing}{}",
                 names.get(&job.row).map_or("?", String::as_str),
                 job.frames_requested,
-                job.next_due.as_secs_f64() * 1e3,
                 row.map_or_else(String::new, |row| format!(
                     " · late {} · missed {} · failed {}",
                     row.late, row.missed, row.failed
@@ -1705,6 +1709,8 @@ mod tests {
             row: panel.rows[0].id,
             kind: TxJobKind::Cyclic,
             generator: false,
+            id: 1,
+            paused: false,
             frames_requested: 1,
             next_due: std::time::Duration::ZERO,
         });

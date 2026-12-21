@@ -59,6 +59,9 @@ pub enum TxEventKind {
     },
     /// A frame transmission was requested from the adapter.
     Requested {
+        /// Zero-based waveform slot across cycles, including skipped slots.
+        /// Absent for manual, ordinary cyclic and sequence requests.
+        generator_slot: Option<u64>,
         /// Request id.
         request: RequestId,
         /// Owning job.
