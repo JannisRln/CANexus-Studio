@@ -860,6 +860,29 @@ mod calibration_tests {
     }
 
     #[test]
+    fn malformed_notes_only_fail_sessions_with_a_build_id_contract() {
+        // A compiler version note that is not a valid ELF note (seen in
+        // TriCore images): the descriptor overruns its PT_NOTE segment.
+        let mut bytes = firmware([1, 2, 3, 4], false);
+        let note = bytes.len() - 20;
+        bytes[note + 4] = 0x40;
+        assert!(matches!(
+            canexus_firmware_debug::elf::elf_build_id(&bytes),
+            Err(canexus_firmware_debug::elf::ElfIdentityError::InvalidNote)
+        ));
+        let maps = [];
+        assert!(matches!(
+            CalibrationSession::new(&bytes, Definitions::default(), config(&maps, 1)),
+            Err(Error::Identity(_))
+        ));
+        let epk_or_unverified = Config {
+            identity_contract: None,
+            ..config(&maps, 1)
+        };
+        assert!(CalibrationSession::new(&bytes, Definitions::default(), epk_or_unverified).is_ok());
+    }
+
+    #[test]
     fn prepared_catalog_must_match_exact_firmware_and_parser_policy() {
         let bytes = firmware([1, 2, 3, 4], false);
         let other = bytes.clone();

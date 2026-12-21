@@ -82,8 +82,8 @@ Dynamic DAQ now requires one explicit identity mode before FREE_DAQ
 
 - **EPK in flash** (default): the host reads the EPK with bounded
   SHORT_UPLOAD chunks (≤ MAX_CTO − 1 bytes, byte granularity only) and compares
-  it byte for byte with the ELF's read-only `PT_LOAD` bytes at the same address
-  (`elf_read_only_bytes`, `compare_epk`, 1–64 bytes). No GNU build ID is
+  it byte for byte with the ELF's read-only bytes at the same address
+  (`elf_read_only_bytes`, `compare_epk`, 1–128 bytes). No GNU build ID is
   needed, which fits HighTec and Tasking TriCore builds. The link check
   proposes a sized data object whose name contains `epk` from the symbol table
   (`find_epk_candidate`); the address and length can also come from A2L
@@ -95,7 +95,7 @@ Dynamic DAQ now requires one explicit identity mode before FREE_DAQ
 `PreparedDaq` stores the identity captured from the ELF when the plan is
 prepared (`prepare_daq_with`); `begin` accepts only evidence of the same kind.
 EPK and unverified identities are invalid outside dynamic DAQ. The ECU project
-schema accepts `[identity] kind = "epk"` with `address`, `length` (1–64) and
+schema accepts `[identity] kind = "epk"` with `address`, `length` (1–128) and
 optional `extension`.
 
 The read-only address map accepts up to eight ranges (for example DSPR of
@@ -109,6 +109,35 @@ The bundled demo firmware now uses a TriCore TC3xx layout: data in DSPR0 at
 target; machine type patched). The simulated ECU serves the ELF's flash bytes,
 so the EPK it reports matches the ELF. This is not a HighTec-compiled image.
 Qualification with a physical TriCore ECU and Vector hardware is still open.
+
+## Real TriCore image findings (2026-12-21)
+
+A production HighTec TriCore image (191 MB ELF, DWARF 2, 108 sections, not
+part of the repository) exposed three gaps that are now fixed:
+
+- **Read-only memory by section flags.** TriCore linkers merge flash constants
+  into `PT_LOAD` segments flagged RW or RWE, so segment flags cannot tell
+  flash from RAM. `elf_read_only_bytes` now requires one `SHT_PROGBITS`
+  section with `SHF_ALLOC` set and `SHF_WRITE` clear; segment flags are only
+  the fallback for images without section headers.
+- **EPK length.** Bosch MemLay EPK objects (`MemLay_EpkCode`,
+  `MemLay_EpkData`) are 100 bytes, so `MAX_EPK_BYTES` is 128.
+- **Malformed notes.** A compiler version note that is not a valid ELF note
+  made `elf_build_id` fail and blocked every session. It now only fails
+  sessions with a build-ID contract; EPK and unverified sessions proceed, and
+  the Symbol Explorer states which EPK it proposes.
+
+Selecting an ECU context in the XCP Session Manager now offers **Use ECU
+route**, which copies the ECU object's master/slave CAN IDs into the explicit
+route (channel and capture source stay operator choices).
+
+`canexus-core/tests/real_elf.rs` holds two ignored tests that run against a
+local image (`CANEXUS_REAL_ELF`, optional `CANEXUS_REAL_ELF_SYMBOLS`): build-ID
+and EPK discovery, catalog timing, and a dynamic DAQ plan with EPK identity
+for symbols resolved in their defining compilation unit. With the image above
+(release build) the catalog parsed in about 2.3 s; the debug Studio indexed
+623 137 templates / 95.5 M logical entries in under 75 s and reloads from the
+SSD cache.
 
 ## Remaining scope
 

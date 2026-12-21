@@ -697,13 +697,26 @@ impl XcpView {
                     .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
             ));
             if let Some(error) = index.build_identity_error {
-                components::status(
-                    ui,
-                    StatusKind::Warning,
-                    &format!(
-                        "ELF build identity: {error:?} · Offline symbols available; operations requiring verified build identity are unavailable."
+                // A malformed note only rules out the build-ID contract; EPK
+                // and confirmed unverified sessions remain available.
+                let (kind, text) = match &page.epk {
+                    Some(epk) => (
+                        StatusKind::Info,
+                        format!(
+                            "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
+                            epk.name,
+                            epk.address,
+                            epk.bytes.len()
+                        ),
                     ),
-                );
+                    None => (
+                        StatusKind::Warning,
+                        format!(
+                            "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
+                        ),
+                    ),
+                };
+                components::status(ui, kind, &text);
             }
             if let Some(warning) = &index.a2l_warning {
                 components::status(ui, StatusKind::Warning, warning);

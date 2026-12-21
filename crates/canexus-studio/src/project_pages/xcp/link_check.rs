@@ -486,10 +486,10 @@ impl Check {
             .epk_length
             .trim()
             .parse::<usize>()
-            .map_err(|_| "Enter the EPK length in bytes (1–64).")?;
+            .map_err(|_| "Enter the EPK length in bytes (1–128).")?;
         let extension = u8::from_str_radix(self.epk_extension.trim(), 16)
             .map_err(|_| "Enter the EPK address extension in hex (00–FF).")?;
-        Expected::epk(address, extension, length).ok_or("The EPK length must be 1–64 bytes.")
+        Expected::epk(address, extension, length).ok_or("The EPK length must be 1–128 bytes.")
     }
 }
 
@@ -835,7 +835,7 @@ mod tests {
         // EPK is the default identity and needs an explicit location.
         assert!(check.configure(route, Some(&[1, 2])).is_err());
         check.epk_address = "80000014".into();
-        check.epk_length = "65".into();
+        check.epk_length = "129".into();
         check.epk_extension = "00".into();
         assert!(check.configure(route, None).is_err());
         check.epk_length = "32".into();

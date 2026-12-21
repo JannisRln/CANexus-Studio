@@ -164,7 +164,7 @@ pub enum IdentityContract {
     /// the build ID of the loaded ELF. The type is never guessed.
     VendorGetIdBuildId { get_id_type: u8 },
     /// The EPK string at `address` (ECU and ELF address, A2L `ADDR_EPK`)
-    /// of `length` bytes (1–64) must equal the ELF's read-only bytes.
+    /// of `length` bytes (1–128) must equal the ELF's read-only bytes.
     /// Read with SHORT_UPLOAD before dynamic DAQ; needs no build ID.
     Epk {
         address: u32,
@@ -439,7 +439,7 @@ fn parse_identity(table: &Table, err: ErrFn) -> Result<IdentityContract, EcuErro
                 .ok_or_else(|| err("identity.length", EcuErrorReason::Missing))?;
             let length = u8::try_from(length)
                 .ok()
-                .filter(|length| (1..=64).contains(length))
+                .filter(|length| (1..=128).contains(length))
                 .ok_or_else(|| err("identity.length", EcuErrorReason::OutOfRange))?;
             let extension = integer(table, S, "extension", err)?.unwrap_or(0);
             let extension = u8::try_from(extension)
@@ -680,7 +680,7 @@ mode = "automatic"
                 EcuErrorReason::Missing,
             ),
             (
-                "kind = \"epk\"\naddress = 1\nlength = 65",
+                "kind = \"epk\"\naddress = 1\nlength = 129",
                 "identity.length",
                 EcuErrorReason::OutOfRange,
             ),

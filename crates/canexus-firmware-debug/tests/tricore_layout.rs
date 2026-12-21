@@ -36,3 +36,50 @@ fn epk_is_read_from_read_only_flash_only() {
     assert_eq!(elf_read_only_bytes(ELF, 0x8000_0030, 64), Ok(None));
     assert_eq!(elf_read_only_bytes(ELF, 0x8000_0014, 0), Ok(None));
 }
+
+fn u16_at(image: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([image[at], image[at + 1]]))
+}
+
+fn u32_at(image: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize
+}
+
+/// Sets `PF_W` on every `PT_LOAD` segment, as TriCore linkers do when they
+/// merge flash constants into RW/RWE segments.
+fn mark_every_load_segment_writable(image: &mut [u8]) {
+    let (offset, size, count) = (u32_at(image, 28), u16_at(image, 42), u16_at(image, 44));
+    for index in 0..count {
+        let entry = offset + index * size;
+        if u32_at(image, entry) == 1 {
+            image[entry + 24] |= 2;
+        }
+    }
+}
+
+#[test]
+fn section_flags_decide_read_only_memory_when_segments_are_writable() {
+    let mut image = ELF.to_vec();
+    mark_every_load_segment_writable(&mut image);
+    // The EPK section is SHF_ALLOC without SHF_WRITE: still an identity source.
+    let epk = elf_read_only_bytes(&image, 0x8000_0014, 24)
+        .unwrap()
+        .unwrap();
+    assert_eq!(epk, b"CANEXUS-DEMO-TC3XX 1.0.0");
+    // RAM sections are SHF_WRITE and stay excluded.
+    assert_eq!(elf_read_only_bytes(&image, 0x7000_0000, 4), Ok(None));
+}
+
+#[test]
+fn segment_flags_are_the_fallback_without_section_headers() {
+    let mut image = ELF.to_vec();
+    image[32..36].copy_from_slice(&0u32.to_le_bytes()); // e_shoff = 0
+    image[48..50].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
+    image[50..52].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+    let epk = elf_read_only_bytes(&image, 0x8000_0014, 24)
+        .unwrap()
+        .unwrap();
+    assert_eq!(epk, b"CANEXUS-DEMO-TC3XX 1.0.0");
+    mark_every_load_segment_writable(&mut image);
+    assert_eq!(elf_read_only_bytes(&image, 0x8000_0014, 24), Ok(None));
+}

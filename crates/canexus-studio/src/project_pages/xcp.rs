@@ -270,6 +270,18 @@ fn project_ecus(project: Option<&LoadedProject>) -> std::collections::BTreeSet<S
         .unwrap_or_default()
 }
 
+/// The XCP-on-CAN transport configured for one project ECU, if valid.
+fn ecu_transport(
+    project: &LoadedProject,
+    ecu: &str,
+) -> Option<canexus_project::xcp_ecu::XcpCanTransport> {
+    canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|definition| definition.id == ecu)
+        .and_then(|definition| definition.transport)
+}
+
 /// ECU column text: the binding's own ECU, never the current context.
 fn binding_ecu_label(
     selection: &Selection,
@@ -855,6 +867,22 @@ impl XcpView {
         );
     }
 
+    /// Whether the explicit route already uses the ECU's configured IDs.
+    fn uses_transport(&self, transport: &canexus_project::xcp_ecu::XcpCanTransport) -> bool {
+        let parse = |text: &str| u32::from_str_radix(text.trim(), 16).ok();
+        parse(&self.request_id) == Some(transport.master_id)
+            && parse(&self.response_id) == Some(transport.slave_id)
+            && self.extended == transport.extended
+    }
+
+    /// Copies only the CAN IDs; the logical project channel is resolved to
+    /// hardware by the local channel map, so channel and source stay as set.
+    fn apply_transport(&mut self, transport: &canexus_project::xcp_ecu::XcpCanTransport) {
+        self.request_id = format!("{:X}", transport.master_id);
+        self.response_id = format!("{:X}", transport.slave_id);
+        self.extended = transport.extended;
+    }
+
     fn route_controls(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Reject an over-budget edit without destroying the previous portable configuration.
         let before = (
@@ -1374,6 +1402,38 @@ impl XcpView {
                     ui,
                     "ECU context is a logical project reference. The physical session uses the explicit CAN route below.",
                 );
+                if let Some(ContextMode::Explicit(ecu)) = self.context() {
+                    if let Some(transport) = ecu_transport(opened, &ecu) {
+                        if !self.uses_transport(&transport) {
+                            let ids = format!(
+                                "master {:X} / slave {:X}{}",
+                                transport.master_id,
+                                transport.slave_id,
+                                if transport.extended { " (29-bit)" } else { "" }
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if components::button(
+                                    ui,
+                                    ButtonKind::Secondary,
+                                    "Use ECU route",
+                                    true,
+                                )
+                                .on_hover_text(format!(
+                                    "Copy the CAN IDs configured for {ecu} ({ids}) into the explicit route. Channel and capture source stay unchanged."
+                                ))
+                                .clicked()
+                                {
+                                    self.apply_transport(&transport);
+                                }
+                                components::status(
+                                    ui,
+                                    StatusKind::Info,
+                                    &format!("{ecu} is configured with {ids}"),
+                                );
+                            });
+                        }
+                    }
+                }
             }
         }
         if state
@@ -2192,6 +2252,37 @@ mod tests {
     use super::*;
 
     use crate::xcp_fixture as fixture;
+
+    #[test]
+    fn ecu_route_copies_only_can_ids_from_the_ecu_transport() {
+        let transport = canexus_project::xcp_ecu::XcpCanTransport {
+            channel: "can1".into(),
+            master_id: 0x7fd,
+            slave_id: 0x7fe,
+            extended: false,
+            timeout_ms: 250,
+        };
+        let mut view = XcpView {
+            channel: 3,
+            request_id: "7F0".into(),
+            response_id: "7F1".into(),
+            source: "17".into(),
+            ..XcpView::default()
+        };
+        assert!(!view.uses_transport(&transport));
+        view.apply_transport(&transport);
+        assert!(view.uses_transport(&transport));
+        assert_eq!(
+            (view.request_id.as_str(), view.response_id.as_str()),
+            ("7FD", "7FE")
+        );
+        // Hardware channel and capture source remain operator choices.
+        assert_eq!((view.channel, view.source.as_str()), (3, "17"));
+        assert!(view.valid());
+        view.extended = true;
+        assert!(!view.uses_transport(&transport));
+    }
+
     #[test]
     fn manager_repairs_only_confirmed_alias_and_rejects_ambiguous_targets() {
         use std::{

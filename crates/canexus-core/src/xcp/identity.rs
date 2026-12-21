@@ -117,8 +117,9 @@ pub enum UnknownReason {
     MalformedEcuIdentity,
 }
 
-/// Longest EPK compared byte for byte (ASAM EPK strings are short labels).
-pub const MAX_EPK_BYTES: usize = 64;
+/// Longest EPK compared byte for byte. Bosch/ETAS memory-layout EPK objects
+/// (`MemLay_EpkCode`) are 100 bytes; ASAM EPK strings are usually shorter.
+pub const MAX_EPK_BYTES: usize = 128;
 
 /// How a dynamic DAQ plan establishes that the ECU runs the inspected ELF.
 ///
@@ -180,7 +181,8 @@ pub struct EpkCandidate {
 }
 
 /// Suggests an EPK location: a sized data object whose name contains "epk"
-/// (case-insensitive) and that lies wholly inside a read-only ELF segment.
+/// (case-insensitive) and that lies wholly inside read-only ELF memory
+/// (see [`elf_read_only_bytes`](canexus_firmware_debug::elf::elf_read_only_bytes)).
 ///
 /// This is only a proposal for the operator; the comparison still requires
 /// an explicit choice. Shorter names win, then lower addresses, so `epk`
@@ -243,7 +245,7 @@ mod epk_tests {
             Compatibility::Unknown(UnknownReason::MissingArtifactIdentity)
         ));
         assert!(matches!(
-            compare_epk(Some(&[0; 65]), Some(&[0; 65])),
+            compare_epk(Some(&[0; 129]), Some(&[0; 129])),
             Compatibility::Unknown(UnknownReason::MissingArtifactIdentity)
         ));
         assert!(matches!(

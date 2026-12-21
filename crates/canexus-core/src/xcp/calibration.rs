@@ -373,7 +373,7 @@ impl<'a> CalibrationSession<'a> {
         config: Config<'a>,
     ) -> Result<Self, Error> {
         Self::validate_maps(&config)?;
-        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
+        let artifact_id = Self::artifact_id(artifact, &config)?;
         let catalog = Catalog::parse(artifact, config.dwarf_limits).map_err(Error::Dwarf)?;
         Self::from_catalog(
             artifact_id,
@@ -381,6 +381,17 @@ impl<'a> CalibrationSession<'a> {
             definitions,
             config,
         )
+    }
+
+    /// The ELF build ID. A malformed note (for example a compiler version
+    /// note that is not a valid ELF note) only fails sessions that configure
+    /// a build-ID contract; EPK and unverified sessions do not use it.
+    fn artifact_id(artifact: &'a [u8], config: &Config<'a>) -> Result<Option<&'a [u8]>, Error> {
+        match identity::elf_build_id(artifact) {
+            Ok(id) => Ok(id),
+            Err(error) if config.identity_contract.is_some() => Err(Error::Identity(error)),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Reuse a prepared catalog without copying or reparsing it. The catalog
@@ -395,7 +406,7 @@ impl<'a> CalibrationSession<'a> {
         if !catalog.matches_source(artifact, config.dwarf_limits) {
             return Err(Error::PreparedCatalogMismatch);
         }
-        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
+        let artifact_id = Self::artifact_id(artifact, &config)?;
         Self::from_catalog(
             artifact_id,
             CatalogStorage::Borrowed(catalog),

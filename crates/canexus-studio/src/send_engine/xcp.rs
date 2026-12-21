@@ -182,7 +182,7 @@ impl Expected {
         })
     }
 
-    /// An EPK comparison of 1–64 bytes at an ECU address.
+    /// An EPK comparison of 1–128 bytes at an ECU address.
     pub(crate) fn epk(address: u32, extension: u8, length: usize) -> Option<Self> {
         if !(1..=MAX_EPK_BYTES).contains(&length) {
             return None;

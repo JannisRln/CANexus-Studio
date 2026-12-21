@@ -296,13 +296,18 @@ pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
     Ok(result)
 }
 
-/// Returns the initialized file bytes of a read-only loadable segment at
-/// the runtime (virtual) address `address`, for example an EPK string in
-/// flash. Writable segments are never consulted: their file content is only
-/// an initial value and does not describe what a running ECU holds.
+/// Returns the file bytes of read-only, initialized memory at the runtime
+/// (virtual) address `address`, for example an EPK string in flash.
 ///
-/// `Ok(None)` means no single read-only `PT_LOAD` segment contains the whole
-/// range in its file image.
+/// When the ELF has section headers, the range must lie inside one
+/// `SHT_PROGBITS` section with `SHF_ALLOC` set and `SHF_WRITE` clear. This is
+/// the reliable criterion: TriCore linkers (HighTec, Tasking) often merge
+/// flash constants into `PT_LOAD` segments flagged RW or RWE. Without
+/// section headers, one `PT_LOAD` segment without `PF_W` must contain the
+/// range in its file image. Writable memory is never consulted: its file
+/// content is only an initial value, not what a running ECU holds.
+///
+/// `Ok(None)` means no such section (or segment) contains the whole range.
 pub fn elf_read_only_bytes(
     bytes: &[u8],
     address: u64,
@@ -310,11 +315,17 @@ pub fn elf_read_only_bytes(
 ) -> Result<Option<&[u8]>, ElfIdentityError> {
     const PT_LOAD: u32 = 1;
     const PF_W: u32 = 2;
+    const SHT_PROGBITS: u32 = 1;
+    const SHF_WRITE: u64 = 1;
+    const SHF_ALLOC: u64 = 2;
     let ElfHeader {
         reader,
         ph_offset,
         ph_size,
         ph_count,
+        sh_offset,
+        sh_size,
+        sh_count,
         ..
     } = parse_elf(bytes)?;
     let length = u64::try_from(length).map_err(|_| ElfIdentityError::InvalidTable)?;
@@ -324,6 +335,43 @@ pub fn elf_read_only_bytes(
     let end = address
         .checked_add(length)
         .ok_or(ElfIdentityError::InvalidTable)?;
+    let inside = |offset: u64, base: u64, size: u64| -> Result<Option<u64>, ElfIdentityError> {
+        let limit = base
+            .checked_add(size)
+            .ok_or(ElfIdentityError::InvalidTable)?;
+        if address >= base && end <= limit {
+            return offset
+                .checked_add(address - base)
+                .map(Some)
+                .ok_or(ElfIdentityError::InvalidTable);
+        }
+        Ok(None)
+    };
+    if sh_count > 0 {
+        // (flags, addr, offset, size) field offsets per class.
+        let (flags_at, addr_at, offset_at, size_at) = match reader.class {
+            Class::Elf32 => (8, 12, 16, 20),
+            Class::Elf64 => (8, 16, 24, 32),
+        };
+        for index in 0..sh_count {
+            let entry = sh_offset + index * sh_size;
+            let flags = reader.word(entry + flags_at)?;
+            if reader.u32(entry + 4)? != SHT_PROGBITS
+                || flags & SHF_ALLOC == 0
+                || flags & SHF_WRITE != 0
+            {
+                continue;
+            }
+            if let Some(start) = inside(
+                reader.word(entry + offset_at)?,
+                reader.word(entry + addr_at)?,
+                reader.word(entry + size_at)?,
+            )? {
+                return reader.range(start, length).map(Some);
+            }
+        }
+        return Ok(None);
+    }
     // (offset, vaddr, filesz, flags) field offsets per class.
     let (offset_at, vaddr_at, filesz_at, flags_at) = match reader.class {
         Class::Elf32 => (4, 8, 16, 24),
@@ -334,16 +382,11 @@ pub fn elf_read_only_bytes(
         if reader.u32(entry)? != PT_LOAD || reader.u32(entry + flags_at)? & PF_W != 0 {
             continue;
         }
-        let offset = reader.word(entry + offset_at)?;
-        let vaddr = reader.word(entry + vaddr_at)?;
-        let filesz = reader.word(entry + filesz_at)?;
-        let segment_end = vaddr
-            .checked_add(filesz)
-            .ok_or(ElfIdentityError::InvalidTable)?;
-        if address >= vaddr && end <= segment_end {
-            let start = offset
-                .checked_add(address - vaddr)
-                .ok_or(ElfIdentityError::InvalidTable)?;
+        if let Some(start) = inside(
+            reader.word(entry + offset_at)?,
+            reader.word(entry + vaddr_at)?,
+            reader.word(entry + filesz_at)?,
+        )? {
             return reader.range(start, length).map(Some);
         }
     }
