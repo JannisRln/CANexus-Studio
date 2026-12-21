@@ -3,6 +3,28 @@
 version = 4
 
 [[package]]
+name = "a2lfile"
+version = "3.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6f613cd2d7f6a17cb9c41a8617818c02018406e6203e90b4bfa1a70269e7c94"
+dependencies = [
+ "a2lmacros",
+ "fnv",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "a2lmacros"
+version = "3.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4672bcf4b190e9a8878884b47723160bc2dae38afc39daa8c450560b7923a0f3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
 name = "accesskit"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -650,6 +672,7 @@ dependencies = [
 name = "canexus-core"
 version = "0.1.0"
 dependencies = [
+ "a2lfile",
  "canexus-firmware-debug",
  "canexus-signal-engine",
  "miniz_oxide 0.9.1",
@@ -1609,7 +1632,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2066,6 +2089,12 @@ name = "float-cmp"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"

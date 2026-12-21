@@ -144,13 +144,14 @@ fn real_a2l_descriptions() {
     let Ok(path) = std::env::var("CANEXUS_REAL_A2L") else {
         return;
     };
-    let bytes = std::fs::read(path).unwrap();
     let started = std::time::Instant::now();
-    let entries = canexus_core::symbol_search::a2l::descriptions(&bytes).unwrap();
+    let a2l = canexus_core::symbol_search::a2l::load(std::path::Path::new(&path)).unwrap();
     println!(
-        "A2L: {} descriptions in {:?}",
-        entries.len(),
+        "A2L: {} descriptions, EPK {:?} in {:?}",
+        a2l.descriptions.len(),
+        a2l.epk,
         started.elapsed()
     );
+    let entries = a2l.descriptions;
     assert!(!entries.is_empty());
 }
