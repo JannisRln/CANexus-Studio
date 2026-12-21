@@ -1299,6 +1299,9 @@ struct DecodeQueue {
     ready: Condvar,
     space: Condvar,
     limit: AtomicUsize,
+    /// The decoder still works on the entry it took last. Changed only while
+    /// `items` is locked, so an empty queue is not mistaken for a decoded one.
+    decoding: AtomicBool,
 }
 
 impl DecodeQueue {
@@ -1308,6 +1311,7 @@ impl DecodeQueue {
             ready: Condvar::new(),
             space: Condvar::new(),
             limit: AtomicUsize::new(limit.max(1)),
+            decoding: AtomicBool::new(false),
         }
     }
 
@@ -1339,8 +1343,13 @@ impl DecodeQueue {
         true
     }
 
+    /// Takes the next entry. Asking for it also reports the previous one as
+    /// decoded; the hub has a single decoder thread.
     fn pop_timeout(&self, timeout: Duration) -> Option<Chunk> {
         let mut items = lock(&self.items);
+        if self.decoding.swap(false, Ordering::SeqCst) && items.is_empty() {
+            self.space.notify_all();
+        }
         if items.is_empty() {
             items = self
                 .ready
@@ -1353,15 +1362,16 @@ impl DecodeQueue {
             items.shrink_to(IDLE_QUEUE_CAPACITY);
         }
         if chunk.is_some() {
+            self.decoding.store(true, Ordering::SeqCst);
             self.space.notify_all();
         }
         chunk
     }
 
-    /// Waits until the queue is empty while `keep_waiting` holds.
+    /// Waits until every entry is decoded while `keep_waiting` holds.
     fn wait_empty(&self, keep_waiting: impl Fn() -> bool) -> bool {
         let mut items = lock(&self.items);
-        while !items.is_empty() {
+        while !items.is_empty() || self.decoding.load(Ordering::SeqCst) {
             if !keep_waiting() {
                 return false;
             }
@@ -1513,7 +1523,7 @@ impl SignalFeed {
         self.push(producer, epoch, input, batch.len() as u64);
     }
 
-    /// Waits up to `timeout` until the decoder has taken every queued entry,
+    /// Waits up to `timeout` until the decoder has processed every queued entry,
     /// for example before a stopping capture releases its retained history.
     /// Returns false on timeout or hub shutdown; never call it on a path
     /// that must keep receiving.
@@ -2739,6 +2749,12 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [FRAMES_PER_CHUNK, 3]);
+        assert!(
+            !feed.drain(Duration::from_millis(30)),
+            "the second chunk is taken, not yet decoded"
+        );
+        // Like the decoder thread, report it by asking for the next entry.
+        assert!(shared.queue.pop_timeout(Duration::ZERO).is_none());
         assert!(feed.drain(Duration::from_secs(1)), "empty queue drains");
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
         // A fenced replay owner stops waiting.
@@ -2753,6 +2769,30 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(shared.queue.len(), 1);
+    }
+
+    /// A stopping capture releases its history after `drain`: the entry the
+    /// decoder already took must be decoded by then, not merely dequeued.
+    #[test]
+    fn drain_waits_for_the_entry_being_decoded() {
+        let hub = SignalHub::with_capacity(64).unwrap();
+        let (_, _, dbc) = demo_state(64);
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&dbc));
+            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle");
+        });
+        let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+        let decoder_paused = lock(&hub.shared.state);
+        feed.submit(&virtual_frames(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hub.shared.queue.len() != 0 {
+            assert!(Instant::now() < deadline, "decoder took no entry");
+            std::thread::yield_now();
+        }
+        assert!(!feed.drain(Duration::from_millis(30)));
+        drop(decoder_paused);
+        assert!(feed.drain(Duration::from_secs(10)));
+        assert_eq!(hub.counters().decoded_samples, 1);
     }
 
     /// DEV-DEC-050: with the queue sized from retention, a decoder stalled
