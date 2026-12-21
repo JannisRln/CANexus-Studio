@@ -227,6 +227,8 @@ impl TxJobSpec {
 /// Result of advancing a job by one action.
 #[derive(Debug, Default)]
 pub(crate) struct StepOutcome {
+    /// Absolute waveform slot, including skipped slots and previous cycles.
+    pub generator_slot: Option<u64>,
     /// Frame to request: channel, frame, scheduled time (ns).
     pub frame: Option<(ChannelId, CanFrame, u64)>,
     /// Cyclic slots skipped before this action.
@@ -375,6 +377,18 @@ impl Runtime {
 
     pub(crate) fn is_generator(&self) -> bool {
         matches!(self, Self::Periodic(p) if p.pattern.is_some())
+    }
+
+    /// Freeze the generator's timeline across a pause, preserving any
+    /// pre-existing lateness for the normal catch-up policy.
+    pub(crate) fn shift_generator(&mut self, elapsed: u64) -> Option<()> {
+        let Self::Periodic(p) = self else { return None };
+        debug_assert!(p.pattern.is_some());
+        let next_due = p.next_due.checked_add(elapsed)?;
+        let remaining = p.slots.map_or(1, |total| total - p.slot);
+        next_due.checked_add(remaining.checked_mul(p.period)?)?;
+        p.next_due = next_due;
+        Some(())
     }
 
     /// Converts a newly admitted literal cyclic job into an idle change job.
@@ -559,6 +573,7 @@ impl Periodic {
                 out.skipped = skip;
             }
         }
+        out.generator_slot = self.pattern.as_ref().map(|_| self.slot);
         let frame = match &self.pattern {
             Some(frames) => frames[(self.slot % frames.len() as u64) as usize],
             None => self.frame,
