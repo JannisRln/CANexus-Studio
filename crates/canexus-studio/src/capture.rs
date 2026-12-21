@@ -1226,12 +1226,16 @@ impl VirtualEvidence {
 }
 
 /// Submits one frame of the simulated XCP ECU as a virtual Rx observation.
+/// Only command responses gate the drain barrier: periodic DTOs keep
+/// streaming while later lists are configured or stopped, like background
+/// traffic, and a hardware worker also polls empty between them.
 fn submit_virtual_rx(
     input: &TypedCaptureInput<CanFrame>,
     evidence: &mut VirtualEvidence,
     sequence: &mut u64,
     tick: u64,
     frame: CanFrame,
+    response: bool,
 ) -> Result<(), String> {
     let fixture = VirtualCanFixture {
         at_tick: tick,
@@ -1242,7 +1246,7 @@ fn submit_virtual_rx(
     let event = virtual_event(fixture, *sequence)?;
     match input.submit(input.generation(), event) {
         Ok(()) => {
-            evidence.submitted(crate::virtual_xcp::CHANNEL, *sequence, true);
+            evidence.submitted(crate::virtual_xcp::CHANNEL, *sequence, response);
             *sequence = sequence
                 .checked_add(1)
                 .ok_or("Virtual sequence exhausted")?;
@@ -2787,6 +2791,7 @@ fn run(
                             &mut sequence,
                             last_tick,
                             frame,
+                            true,
                         )?;
                     }
                 }
@@ -2808,6 +2813,7 @@ fn run(
                         &mut sequence,
                         last_tick,
                         frame,
+                        false,
                     )?;
                 }
                 publish_at.get_or_insert(now + PUBLISH_DELAY);

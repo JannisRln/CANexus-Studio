@@ -39,8 +39,9 @@ pub(crate) const SLAVE_ID: u16 = 0x7f1;
 pub(crate) const EPK_ADDRESS: u32 = 0x8000_0014;
 /// Size of the `epk` object in bytes (NUL padded).
 pub(crate) const EPK_LENGTH: usize = 32;
-/// DAQ event channel 0 period.
-const EVENT_PERIOD_MS: u8 = 10;
+/// DAQ event channels of the demo ECU: 0 = 10 ms task, 1 = 100 ms task,
+/// 2 = 1 ms task (A2L EVENT order of the demo project).
+pub(crate) const EVENT_PERIODS_MS: &[u8] = &[10, 100, 1];
 /// Most DAQ event periods served per worker pass after a stall.
 const MAX_EVENTS_PER_PASS: usize = 4;
 
@@ -91,7 +92,7 @@ impl VirtualXcpEcu {
                 byte_order: ByteOrder::LittleEndian,
                 max_cto: 8,
                 max_dto: 8,
-                event_period_ms: EVENT_PERIOD_MS,
+                event_periods_ms: EVENT_PERIODS_MS,
             },
             vec![
                 SimRegion {
@@ -367,23 +368,39 @@ mod tests {
     /// streamed DTOs into measurement samples.
     #[test]
     fn virtual_capture_runs_dynamic_daq_against_the_demo_elf() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true);
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true, false);
     }
 
     /// The explicitly accepted unverified mode measures without reading the
     /// EPK and never reports a compatibility result.
     #[test]
     fn unverified_dynamic_daq_measures_without_identity_evidence() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, false);
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, false, false);
     }
 
     /// The busy demo vehicle bus must not hold the drain barrier open.
     #[test]
     fn virtual_vehicle_capture_runs_dynamic_daq_against_the_demo_elf() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::VirtualVehicle, true);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::VirtualVehicle,
+            true,
+            false,
+        );
     }
 
-    fn dynamic_daq_against_the_demo_elf(source: crate::capture::CaptureSource, epk: bool) {
+    /// One DAQ list per rate: the float on the 10 ms event (alone it cannot
+    /// carry the 4-byte timestamp in an 8-byte DTO, so its list runs
+    /// without one) and the engine speed on the 100 ms event.
+    #[test]
+    fn dynamic_daq_measures_each_rate_in_its_own_list() {
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true, true);
+    }
+
+    fn dynamic_daq_against_the_demo_elf(
+        source: crate::capture::CaptureSource,
+        epk: bool,
+        split: bool,
+    ) {
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
             recording_ui::RecordingUi,
@@ -398,7 +415,7 @@ mod tests {
             xcp::{
                 calibration::{CalibrationSession, Config, MemoryMap},
                 daq::ListSpec,
-                dynamic_daq::Signal,
+                dynamic_daq::{ListRequest, Signal},
                 identity::DaqIdentity,
                 metadata::{Definitions, Step, SymbolKey, SymbolRef},
                 scalar::ElementMap,
@@ -558,7 +575,25 @@ mod tests {
                 unit: String::new(),
             })
             .collect();
-        let plan = DynamicPlan::new(route, prepared, artifact.monitor(), descriptors);
+        let plan = if split {
+            let lists = vec![
+                ListRequest {
+                    spec,
+                    signals: vec![1],
+                },
+                ListRequest {
+                    spec: ListSpec {
+                        list: 1,
+                        event: 1,
+                        ..spec
+                    },
+                    signals: vec![2],
+                },
+            ];
+            DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
+        } else {
+            DynamicPlan::new(route, prepared, artifact.monitor(), descriptors)
+        };
         let target = Probe {
             mode: Mode::Dynamic(spec, plan.id),
             exclusive_confirmed: true,
@@ -593,6 +628,14 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.channel == CHANNEL && row.value.id().raw() == u32::from(SLAVE_ID)));
+        if split {
+            // List 1 follows the single ODT of list 0 with absolute PID 1.
+            assert!(rows
+                .iter()
+                .any(|row| row.value.id().raw() == u32::from(SLAVE_ID)
+                    && row.value.data().first() == Some(&1)
+                    && row.value.data().len() == 7));
+        }
         link.send(TxCommand::XcpEnd(target)).unwrap();
         wait(
             "verified stop and disconnect",

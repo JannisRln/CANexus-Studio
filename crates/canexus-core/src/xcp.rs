@@ -358,7 +358,8 @@ pub struct Session {
     daq_processor: Option<daq::ProcessorInfo>,
     daq_mode: Option<daq::ListMode>,
     daq_resolution: Option<daq::ResolutionInfo>,
-    daq_event: Option<dynamic_daq::EventInfo>,
+    /// GET_DAQ_EVENT_INFO facts received since GET_DAQ_PROCESSOR_INFO.
+    daq_events: Vec<dynamic_daq::EventInfo>,
     daq_status: Option<Status>,
     dynamic_daq: Option<dynamic_daq::Transaction>,
     transport_max_cto: u8,
@@ -383,7 +384,7 @@ impl Session {
             daq_processor: None,
             daq_mode: None,
             daq_resolution: None,
-            daq_event: None,
+            daq_events: Vec::new(),
             daq_status: None,
             dynamic_daq: None,
             transport_max_cto: max_cto,
@@ -436,8 +437,9 @@ impl Session {
         if let daq::Control::StartList(spec) = control {
             let supported = if let Some(dynamic) = &self.dynamic_daq {
                 dynamic.pending_step().is_none()
-                    && !dynamic.started
-                    && dynamic.spec == spec
+                    && dynamic
+                        .list(spec.list)
+                        .is_some_and(|(index, list)| !dynamic.started[index] && list.spec == spec)
                     && self.daq_mode.is_some_and(|mode| {
                         mode.flags == if spec.timestamp { 0x10 } else { 0 } && mode.priority == 0
                     })
@@ -450,7 +452,7 @@ impl Session {
             }
         }
         if let Some(dynamic) = &self.dynamic_daq {
-            if matches!(control, daq::Control::StopList(list) if list != dynamic.spec.list || !dynamic.running)
+            if matches!(control, daq::Control::StopList(list) if !dynamic.list(list).is_some_and(|(index, _)| dynamic.running[index]))
                 || matches!(
                     control,
                     daq::Control::ProcessorInfo
@@ -465,10 +467,10 @@ impl Session {
             daq::Control::ProcessorInfo => {
                 self.daq_processor = None;
                 self.daq_resolution = None;
-                self.daq_event = None;
+                self.daq_events.clear();
             }
             daq::Control::ResolutionInfo => self.daq_resolution = None,
-            daq::Control::EventInfo(_) => self.daq_event = None,
+            daq::Control::EventInfo(event) => self.daq_events.retain(|info| info.event != event),
             _ => {}
         }
         let (bytes, len) = control.request(info.byte_order);
@@ -479,7 +481,7 @@ impl Session {
     /// preceding response and show no running/resume DAQ or DAQ protection.
     fn begin_dynamic_daq(
         &mut self,
-        spec: daq::ListSpec,
+        lists: &[dynamic_daq::ListRequest],
         targets: &[dynamic_daq::Target],
     ) -> Result<Command, Error> {
         self.ensure_idle()?;
@@ -497,8 +499,8 @@ impl Session {
                 .ok_or(Error::DaqConfigurationUnverified)?,
             self.daq_resolution
                 .ok_or(Error::DaqConfigurationUnverified)?,
-            self.daq_event.ok_or(Error::DaqConfigurationUnverified)?,
-            spec,
+            &self.daq_events,
+            lists,
             targets,
         )
         .map_err(Error::DynamicDaq)?;
@@ -671,7 +673,11 @@ impl Session {
     pub fn disconnect(&mut self) -> Result<Command, Error> {
         self.ensure_idle()?;
         self.connection()?;
-        if self.dynamic_daq.as_ref().is_some_and(|plan| plan.running) {
+        if self
+            .dynamic_daq
+            .as_ref()
+            .is_some_and(dynamic_daq::Transaction::any_running)
+        {
             return Err(Error::DaqConfigurationUnverified);
         }
         Ok(self.start(Pending::Disconnect, [0xfe, 0, 0, 0, 0, 0, 0, 0], 1))
@@ -686,7 +692,7 @@ impl Session {
         self.daq_processor = None;
         self.daq_mode = None;
         self.daq_resolution = None;
-        self.daq_event = None;
+        self.daq_events.clear();
         self.daq_status = None;
         self.dynamic_daq = None;
         self.state = State::RecoveryRequired;
@@ -720,7 +726,7 @@ impl Session {
                         self.daq_processor = None;
                         self.daq_mode = None;
                         self.daq_resolution = None;
-                        self.daq_event = None;
+                        self.daq_events.clear();
                         self.dynamic_daq = None;
                     }
                     Response::Disconnected => {
@@ -728,14 +734,17 @@ impl Session {
                         self.daq_processor = None;
                         self.daq_mode = None;
                         self.daq_resolution = None;
-                        self.daq_event = None;
+                        self.daq_events.clear();
                         self.dynamic_daq = None;
                     }
                     Response::Status(status) => self.daq_status = Some(*status),
                     Response::Daq(daq::Reply::Resolution(info)) => {
                         self.daq_resolution = Some(*info)
                     }
-                    Response::Daq(daq::Reply::Event(info)) => self.daq_event = Some(*info),
+                    Response::Daq(daq::Reply::Event(info)) => {
+                        self.daq_events.retain(|known| known.event != info.event);
+                        self.daq_events.push(*info);
+                    }
                     Response::Daq(daq::Reply::Configured(step)) => {
                         if !self
                             .dynamic_daq
@@ -746,15 +755,19 @@ impl Session {
                             return Err(Error::UnexpectedResponse);
                         }
                     }
-                    Response::Daq(daq::Reply::Started { .. }) => {
+                    Response::Daq(daq::Reply::Started { spec, .. }) => {
                         if let Some(plan) = &mut self.dynamic_daq {
-                            plan.started = true;
-                            plan.running = true;
+                            if let Some((index, _)) = plan.list(spec.list) {
+                                plan.started[index] = true;
+                                plan.running[index] = true;
+                            }
                         }
                     }
-                    Response::Daq(daq::Reply::Stopped { .. }) => {
+                    Response::Daq(daq::Reply::Stopped { list }) => {
                         if let Some(plan) = &mut self.dynamic_daq {
-                            plan.running = false;
+                            if let Some((index, _)) = plan.list(*list) {
+                                plan.running[index] = false;
+                            }
                         }
                     }
                     Response::Rejected {
@@ -967,13 +980,14 @@ impl Session {
             Pending::Daq(control) => {
                 self.check_response_length(packet, control.response_len(), maximum)?;
                 let reply = control.reply(packet, self.connection()?.byte_order);
-                if let daq::Reply::Started { first_pid, .. } = reply {
+                if let daq::Reply::Started { first_pid, spec } = reply {
                     if !self.daq_processor.is_some_and(|processor| {
                         usize::from(first_pid)
                             + self
                                 .dynamic_daq
                                 .as_ref()
-                                .map_or(1, |plan| plan.entries.len())
+                                .and_then(|plan| plan.list(spec.list))
+                                .map_or(1, |(_, list)| list.entries.len())
                             <= usize::from(processor.max_pid()) + 1
                     }) {
                         return Err(Error::UnexpectedResponse);
