@@ -4164,6 +4164,8 @@ struct App {
     dock_focus_pending: bool,
     workspace_panels_open: bool,
     setup_section: Option<SetupSection>,
+    /// Whether the ECU tree in the setup dialog is expanded.
+    setup_ecus_open: bool,
     setup_focus_pending: bool,
     setup_restore_focus: Option<SetupSection>,
     about_open: bool,
@@ -4273,8 +4275,8 @@ impl SourceChoice {
 /// First-open size of the setup dialog; smaller screens clamp it.
 const SETUP_DEFAULT_SIZE: [f32; 2] = [880.0, 560.0];
 /// Width of the section list, and the dialog width below which it becomes tabs.
-const SETUP_NAV_WIDTH: f32 = 176.0;
-const SETUP_NAV_MIN_WIDTH: f32 = 620.0;
+const SETUP_NAV_WIDTH: f32 = 200.0;
+const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
 const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
@@ -4815,6 +4817,7 @@ impl App {
             dock_focus_pending: false,
             workspace_panels_open: false,
             setup_section: None,
+            setup_ecus_open: true,
             setup_focus_pending: false,
             setup_restore_focus: None,
             about_open: false,
@@ -6679,22 +6682,17 @@ impl App {
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
                                         ui.set_width(SETUP_NAV_WIDTH);
-                                        for tab in SetupSection::ALL {
-                                            let detail = self.setup_detail(tab, project_dirty);
-                                            let response = ds::nav_item(
-                                                ui,
-                                                section == tab,
-                                                tab.icon(),
-                                                tab.tab(),
-                                                &detail,
-                                            );
-                                            if response.clicked() {
-                                                section = tab;
-                                            }
-                                            if focus_tab && section == tab {
-                                                response.request_focus();
-                                            }
-                                        }
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("setup-navigation")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                self.setup_navigation(
+                                                    ui,
+                                                    &mut section,
+                                                    project_dirty,
+                                                    focus_tab,
+                                                );
+                                            });
                                     },
                                 );
                                 ui.separator();
@@ -6713,6 +6711,14 @@ impl App {
                                     .id_salt(("setup-section", section.tab()))
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
+                                        if !wide && section == SetupSection::Ecus {
+                                            ui.horizontal(|ui| {
+                                                ui.strong("ECUs");
+                                                self.add_ecu_button(ui);
+                                            });
+                                            self.ecu_setup.tree(ui, &self.project, true);
+                                            ui.add_space(gap);
+                                        }
                                         ui.push_id(section.tab(), |ui| {
                                             self.setup_contents(
                                                 ui,
@@ -6770,6 +6776,87 @@ impl App {
             self.set_setup_section(next);
             ctx.request_repaint();
         }
+    }
+
+    /// Section list of the setup dialog; the project's ECUs hang below ECUs.
+    fn setup_navigation(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: &mut SetupSection,
+        project_dirty: bool,
+        focus_tab: bool,
+    ) {
+        for tab in SetupSection::ALL {
+            let detail = self.setup_detail(tab, project_dirty);
+            let ecus = tab == SetupSection::Ecus;
+            let has_children = ecus && self.project.xcp_ecu_count() > 0;
+            // The child row carries the selection while the tree is open.
+            let selected = *section == tab && !(has_children && self.setup_ecus_open);
+            let response = if ecus {
+                let height = ui.spacing().interact_size.y;
+                let gap = ui.spacing().item_spacing.x;
+                let row = egui::vec2(ui.available_width(), ds::nav_item_height(ui));
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
+                    let actions = if has_children { 2.0 } else { 1.0 };
+                    let width = row.x - actions * (height + gap);
+                    let response = ui
+                        .allocate_ui(egui::vec2(width, row.y), |ui| {
+                            ds::nav_item(ui, selected, tab.icon(), tab.tab(), &detail)
+                        })
+                        .inner;
+                    if has_children {
+                        let (icon, name) = if self.setup_ecus_open {
+                            (ToolbarIcon::Collapse, "Collapse ECUs")
+                        } else {
+                            (ToolbarIcon::Expand, "Expand ECUs")
+                        };
+                        if toolbar_icons::toolbar_icon(ui, icon, name, name, None, true).clicked() {
+                            self.setup_ecus_open = !self.setup_ecus_open;
+                        }
+                    }
+                    if self.add_ecu_button(ui) {
+                        *section = SetupSection::Ecus;
+                    }
+                    response
+                })
+                .inner
+            } else {
+                ds::nav_item(ui, selected, tab.icon(), tab.tab(), &detail)
+            };
+            if response.clicked() {
+                *section = tab;
+            }
+            if focus_tab && *section == tab {
+                response.request_focus();
+            }
+            if has_children
+                && self.setup_ecus_open
+                && self
+                    .ecu_setup
+                    .tree(ui, &self.project, *section == SetupSection::Ecus)
+            {
+                *section = SetupSection::Ecus;
+            }
+        }
+    }
+
+    /// The + of the ECU tree. Returns true when the Add ECU dialog was requested.
+    fn add_ecu_button(&mut self, ui: &mut egui::Ui) -> bool {
+        let available = self.project.open_project().is_some() && !self.project.workspace_busy();
+        let clicked = toolbar_icons::toolbar_icon(
+            ui,
+            ToolbarIcon::Add,
+            "Add ECU…",
+            "Add an ECU to the project",
+            None,
+            available,
+        )
+        .clicked();
+        if clicked {
+            self.ecu_setup.begin_create(&self.project);
+        }
+        clicked
     }
 
     fn setup_contents(

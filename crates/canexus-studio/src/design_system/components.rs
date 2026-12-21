@@ -880,6 +880,11 @@ pub fn icon_page_tab(
     .inner
 }
 
+/// Height of a [`nav_item`], for rows that place actions beside it.
+pub fn nav_item_height(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y + 18.0
+}
+
 /// One entry of a vertical section list: icon, label and a muted second line
 /// with the current state. The accessible name is the label alone, so the
 /// changing detail never renames the control.
@@ -894,7 +899,7 @@ pub fn nav_item(
     let title_font = TypographyRole::LabelMd.font();
     let detail_font = TypographyRole::LabelSm.font();
     let pad = Spacing::GutterMd.points();
-    let height = ui.spacing().interact_size.y + 18.0;
+    let height = nav_item_height(ui);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -956,6 +961,62 @@ pub fn nav_item(
         let detail_pos = egui::pos2(left, top + title.size().y);
         painter.galley(egui::pos2(left, top), title, t.on_surface);
         painter.galley(detail_pos, detail, t.on_surface_variant);
+    }
+    response
+}
+
+/// One child of a [`nav_item`], joined to it by tree lines. `last` ends the
+/// vertical line at this row.
+pub fn nav_child(ui: &mut egui::Ui, selected: bool, label: &str, last: bool) -> egui::Response {
+    let t = theme_for(ui.visuals());
+    let pad = Spacing::GutterMd.points();
+    let height = ui.spacing().interact_size.y;
+    let gap = ui.spacing().item_spacing.y;
+    let (full, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    // The line starts below the parent's icon centre.
+    let line_x = full.left() + pad + 10.0;
+    let rect = egui::Rect::from_min_max(egui::pos2(line_x + pad, full.top()), full.max);
+    let response = ui.interact(rect, ui.next_auto_id(), egui::Sense::click());
+    ui.skip_ahead_auto_ids(1);
+    let enabled = ui.is_enabled();
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+    if ui.is_rect_visible(full) {
+        let line = egui::Stroke::new(1.0, t.outline);
+        let bottom = if last { full.center().y } else { full.bottom() };
+        ui.painter()
+            .vline(line_x, (full.top() - gap)..=bottom, line);
+        ui.painter()
+            .hline(line_x..=rect.left(), full.center().y, line);
+        let painter = ui.painter_at(rect);
+        let radius = Radius::Default.corner();
+        if selected {
+            painter.rect_filled(rect, radius, t.surface_container_highest);
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, height));
+            painter.rect_filled(bar, 0.0, t.primary);
+        } else if response.hovered() {
+            painter.rect_filled(rect, radius, t.surface_container);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(2.0, t.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text = egui::RichText::new(label).font(TypographyRole::LabelMd.font());
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (rect.width() - 2.0 * pad).max(0.0),
+            egui::FontSelection::Default,
+        );
+        let pos = egui::pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+        painter.galley(pos, galley, t.on_surface);
     }
     response
 }
