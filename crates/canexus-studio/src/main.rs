@@ -289,6 +289,11 @@ struct Trace {
     provider_catalogs: Rc<[trace_view::Catalog]>,
     /// Requested plugin context action: provider, view and action IDs.
     provider_request: Option<(String, String, String)>,
+    /// Graphics and Numeric widgets on screen, refreshed by the application
+    /// each frame.
+    measurement_widgets: Rc<trace_signals::MeasurementWidgets>,
+    /// Signals the user asked to add to one of them.
+    add_to_widget: Option<trace_signals::AddRequest>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -324,6 +329,8 @@ impl Default for Trace {
             bookmarks: trace_bookmarks::BookmarkStore::shared(),
             provider_catalogs: Rc::from(Vec::new()),
             provider_request: None,
+            measurement_widgets: Rc::from(Vec::new()),
+            add_to_widget: None,
             provider_reply: None,
             provider_pending: None,
         }
@@ -2942,8 +2949,13 @@ impl Panels<'_> {
                 || row_columns
                     .iter()
                     .any(|(column, _, _)| *column == Column::Change);
-            let signals_width = trace_signals::DISCLOSURE_WIDTH
-                + row_columns.iter().map(|(_, _, width)| width).sum::<f32>();
+            let measurement_widgets = Rc::clone(&trace.measurement_widgets);
+            let signal_table = trace_signals::SignalTable {
+                width: trace_signals::DISCLOSURE_WIDTH
+                    + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
+                compare: compare_signals,
+                widgets: &measurement_widgets,
+            };
             let layout = trace_signals::build_layout(
                 &trace.expansion, &rows, &merged, dbc,
             );
@@ -2999,8 +3011,11 @@ impl Panels<'_> {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let child = trace_signals::draw_children(
-                                ui, item_lines, row, dbc, &mut trace.expansion, signals_width, compare_signals,
+                                ui, item_lines, row, dbc, &mut trace.expansion, &signal_table,
                             );
+                            if child.add.is_some() {
+                                trace.add_to_widget = child.add;
+                            }
                             if child.signal_selected {
                                 trace.select(*row.event);
                                 *inspector_source = *panel;
@@ -3280,6 +3295,12 @@ impl Panels<'_> {
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
                                 }
+                                if let Some(request) = trace_signals::add_message_menu(
+                                    ui, &measurement_widgets, event, dbc,
+                                ) {
+                                    trace.add_to_widget = Some(request);
+                                    ui.close();
+                                }
                                 // Per-message summary signals (Selected policy).
                                 if profile.is_semantic() {
                                     if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
@@ -3401,9 +3422,12 @@ impl Panels<'_> {
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let child = trace_signals::draw_children(
-                        ui, item_lines, row, dbc, &mut trace.expansion, signals_width, compare_signals,
+                        ui, item_lines, row, dbc, &mut trace.expansion, &signal_table,
                     );
-                    if child.signal_selected {
+                    if child.add.is_some() {
+                                trace.add_to_widget = child.add;
+                            }
+                            if child.signal_selected {
                         trace.select(*event);
                         *inspector_source = *panel;
                     }
@@ -7104,6 +7128,32 @@ impl App {
         )
     }
 
+    /// Shares the Graphics and Numeric widgets on screen with every Trace and
+    /// applies each view's request to add signals to one of them. The widget
+    /// reports the result like that of a drop.
+    fn sync_trace_measurements(&mut self) {
+        let live = self.signals.measurement_widgets();
+        let current = &self.trace.measurement_widgets;
+        let shared = if **current == *live {
+            Rc::clone(current)
+        } else {
+            Rc::from(live)
+        };
+        for trace in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            )
+        {
+            trace.measurement_widgets = Rc::clone(&shared);
+            if let Some((panel, targets)) = trace.add_to_widget.take() {
+                self.signals.add_from_trace(panel, targets);
+            }
+        }
+    }
+
     /// Shares the active plugins' Trace View descriptors with every Trace
     /// and carries each view's explicit context-action request and reply
     /// (REQ-TRACE-067). Rebuilds the shared list only when it changed.
@@ -8053,6 +8103,7 @@ impl eframe::App for App {
         }
         self.plugins.poll(ui.ctx());
         self.sync_trace_providers();
+        self.sync_trace_measurements();
         let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));

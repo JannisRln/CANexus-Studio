@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use eframe::egui;
 
 use crate::{trace_bus_events::Merged, trace_projection::TraceRow};
+use crate::{trace_filter_groups::Target, Panel};
 use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
@@ -732,6 +733,103 @@ fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
 pub(crate) struct ChildResponse {
     pub(crate) layout_changed: bool,
     pub(crate) signal_selected: bool,
+    /// Signals to add to a Graphics or Numeric widget, chosen in the menu.
+    pub(crate) add: Option<AddRequest>,
+}
+
+/// Graphics and Numeric widgets on screen: panel, title and whether it is a
+/// Numeric widget.
+pub(crate) type MeasurementWidgets = [(Panel, String, bool)];
+
+/// Presentation of the expanded signals of one Trace.
+pub(crate) struct SignalTable<'a> {
+    /// Width of the frame row.
+    pub(crate) width: f32,
+    /// Show previous value and delta instead of only the value.
+    pub(crate) compare: bool,
+    /// Possible destinations of the signals.
+    pub(crate) widgets: &'a MeasurementWidgets,
+}
+
+/// Signals to bind to one Graphics or Numeric widget.
+pub(crate) type AddRequest = (Panel, Vec<Target>);
+
+/// "Add to Graphics/Numeric" submenu: one entry per widget on screen. `pick`
+/// draws the content of an entry and returns the chosen signals.
+fn widget_menu(
+    ui: &mut egui::Ui,
+    widgets: &MeasurementWidgets,
+    mut pick: impl FnMut(&mut egui::Ui, &str) -> Option<Vec<Target>>,
+) -> Option<AddRequest> {
+    const LABEL: &str = "Add to Graphics/Numeric";
+    let mut request = None;
+    if widgets.is_empty() {
+        ui.add_enabled(false, egui::Button::new(LABEL))
+            .on_disabled_hover_text("Open a Graphics or Numeric widget on this page first");
+        return None;
+    }
+    ui.menu_button(LABEL, |ui| {
+        for (panel, title, numeric) in widgets {
+            let kind = if *numeric { "Numeric" } else { "Graphics" };
+            let label = if title.contains(kind) {
+                title.clone()
+            } else {
+                format!("{title} ({kind})")
+            };
+            ui.push_id(panel, |ui| {
+                if let Some(targets) = pick(ui, &label).filter(|targets| !targets.is_empty()) {
+                    request = Some((*panel, targets));
+                    ui.close();
+                }
+            });
+        }
+    });
+    request
+}
+
+/// Menu of a frame row: choose a widget, then one signal or all of them.
+pub(crate) fn add_message_menu(
+    ui: &mut egui::Ui,
+    widgets: &MeasurementWidgets,
+    event: &Observed<CanFrame>,
+    slots: &[DbcSlot],
+) -> Option<AddRequest> {
+    let (_, found) = find_message(slots, event.channel, event.value.id())?;
+    let names: Vec<&str> = found
+        .message
+        .signals
+        .iter()
+        .map(|signal| signal.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    widget_menu(ui, widgets, |ui, label| {
+        let mut chosen = None;
+        ui.menu_button(label, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for name in &names {
+                        if ui.button(*name).clicked() {
+                            chosen = Some(signal_target(event, slots, name).into_iter().collect());
+                        }
+                    }
+                });
+            if names.len() > 1 {
+                ui.separator();
+                if ui.button(format!("All {} signals", names.len())).clicked() {
+                    chosen = Some(
+                        names
+                            .iter()
+                            .filter_map(|name| signal_target(event, slots, name))
+                            .collect(),
+                    );
+                }
+            }
+        });
+        chosen
+    })
 }
 
 /// Physical value with its unit, or symbolic value-table text with the
@@ -917,9 +1015,13 @@ pub(crate) fn draw_children(
     row: &TraceRow<'_>,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
-    width: f32,
-    compare: bool,
+    table: &SignalTable<'_>,
 ) -> ChildResponse {
+    let SignalTable {
+        width,
+        compare,
+        widgets,
+    } = *table;
     let event = row.event;
     let key = (event.id.source, row.first_sequence);
     let mut result = ChildResponse::default();
@@ -991,17 +1093,18 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
+                let selected = selection.revision == revision && selection.contains(index);
                 let response = ui
                     .add_sized(
                         [columns[0].1, height],
                         egui::Button::selectable(
-                            selection.revision == revision && selection.contains(index),
+                            selected,
                             egui::RichText::new(&entry.name).monospace(),
                         )
                         // An empty trailing part pushes the name to the left.
                         .right_text("")
                         .truncate()
-                        .frame_when_inactive(false)
+                        .frame_when_inactive(selected)
                         .sense(egui::Sense::click_and_drag()),
                     )
                     .on_hover_text(
@@ -1012,6 +1115,21 @@ pub(crate) fn draw_children(
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);
                 }
+                response.context_menu(|ui| {
+                    // A click inside the multi-selection adds all of it.
+                    let request = widget_menu(ui, widgets, |ui, label| {
+                        ui.button(label).clicked().then(|| {
+                            if selection.revision == revision && selection.contains(index) {
+                                selection.targets(target)
+                            } else {
+                                target(index).into_iter().collect()
+                            }
+                        })
+                    });
+                    if request.is_some() {
+                        result.add = request;
+                    }
+                });
                 if response.clicked() {
                     if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
                         expansion.focused_signal = Some(focus);
@@ -1075,13 +1193,9 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
     hasher.finish()
 }
 
-fn signal_target(
-    event: &Observed<CanFrame>,
-    slots: &[DbcSlot],
-    name: &str,
-) -> Option<crate::trace_filter_groups::Target> {
+fn signal_target(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Target> {
     let (slot, _) = find_message(slots, event.channel, event.value.id())?;
-    crate::trace_filter_groups::Target::from_dbc(
+    Target::from_dbc(
         slot,
         event.value.id(),
         Some(name),

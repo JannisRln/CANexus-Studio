@@ -209,7 +209,7 @@ Remaining: positional upstream loss and reference history-gap fencing, DBC revis
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
-2. Remaining row context actions (Compare, Add to Graphics/Numeric); pin quality/timing (REQ-TRACE-063/065).
+2. Remaining row context actions (Compare); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
 
@@ -267,3 +267,12 @@ Remaining: bounded Chronological predecessors across history and plain page boun
 - Expanded signals use a compact, left-aligned table so Delta stays on screen; unchanged deltas and previous values are muted.
 - Combined shows Time, Channel, CAN ID, Name, Dir, (Fixed: Cycle,) DLC and Data by default (DEV-DEC-061); the other columns are opt-in per mode, and Change is opt-in in every profile. The Summary selector appears only with the Interpretation column. Rows have no vertical grid lines.
 - Expanded rows are a table with Signal, Value, Raw (exact signal bits in hexadecimal, two's complement for negative values) and Bits (`start|length` in DBC notation). Hovering shows the decimal raw value and byte order. Fixed rows, and chronological rows while Change is shown, replace Value with Previous, Current and Delta.
+
+## Add signals from the context menu (2026-12-21)
+
+- **Add to Graphics/Numeric** lists the measurement widgets docked on the current page. On a message row it then offers each DBC signal or all of them; on an expanded signal it adds that signal, or the whole Ctrl/Shift selection when the click is inside it. The entry is disabled with a reason when the page has no such widget.
+- The request uses the same `drop_bindings` validation, limits and result notice as a drag from Trace. It changes only the bindings of the chosen widget.
+- Selected signal lines keep their highlight when the pointer leaves them.
+- Manual check on Linux/X11 with the demo project: one signal to Graphics, two selected signals to Numeric, values shown while measuring.
+
+Not yet: dragging a whole message or a pinned signal row onto Graphics/Numeric; native drag walkthrough.

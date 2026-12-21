@@ -3,6 +3,7 @@
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
 - In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
+- Row and signal context menus add DBC signals to a Graphics or Numeric widget of the page (REQ-TRACE-072, partial).
 - Expanded rows also show the raw hexadecimal value and bit position of each signal; `DbcSignalLayout` gained `start_bit()` and `byte_order()`.
 - Local Linux (1.100.0): workspace Clippy with `-D warnings` and tests (2832 passed, 61 ignored), project-state check. X11 `--trace-filters` passed (one earlier run failed without captured events while the workspace build ran in parallel; two runs without load passed). The `--trace-columns`, `--trace-preferences` and default X11 workflows fail in this container on unchanged main as well; `--trace-columns` passed in a reduced copy without one width drag and the live capture step.
 - Remaining: native Linux/Windows CI, manual keyboard/screen-reader check of the new selection cell, light theme and comfortable density review.
