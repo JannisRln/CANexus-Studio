@@ -53,7 +53,7 @@ pub struct ActiveJob {
     pub physical: bool,
     /// Start time.
     pub started_at: Duration,
-    /// Next time the job needs attention; an idle change job uses u64::MAX ns.
+    /// Next time the job needs attention; idle or paused jobs use u64::MAX ns.
     pub next_due: Duration,
     /// Frames requested so far.
     pub frames_requested: u64,
@@ -88,8 +88,15 @@ struct JobEntry {
     runtime: Runtime,
     kind: TxJobKind,
     started_at: u64,
+    paused_at: Option<u64>,
     frames: u64,
     physical: bool,
+}
+
+impl JobEntry {
+    fn idle(&self) -> bool {
+        self.paused_at.is_some() || self.runtime.is_waiting_for_change()
+    }
 }
 
 struct Pending {
@@ -293,6 +300,7 @@ impl TxScheduler {
                 runtime,
                 kind,
                 started_at: self.now,
+                paused_at: None,
                 frames: 0,
                 physical,
             },
@@ -324,7 +332,7 @@ impl TxScheduler {
         while out.len() < self.config.max_batch {
             let mut best: Option<(u64, JobId)> = None;
             for (id, entry) in &self.jobs {
-                if entry.runtime.is_waiting_for_change() {
+                if entry.idle() {
                     continue;
                 }
                 let due = entry.runtime.next_due();
@@ -404,6 +412,7 @@ impl TxScheduler {
                 TxTimestampKind::Request,
                 now_ns,
                 TxEventKind::Requested {
+                    generator_slot: outcome.generator_slot,
                     request,
                     job: id,
                     channel,
@@ -549,6 +558,11 @@ impl TxScheduler {
                 reason: StopReason::User,
             },
         );
+        self.cancel_pending_for(job);
+        Ok(())
+    }
+
+    fn cancel_pending_for(&mut self, job: JobId) {
         let ids: Vec<RequestId> = self
             .pending
             .iter()
@@ -556,7 +570,6 @@ impl TxScheduler {
             .map(|(id, _)| *id)
             .collect();
         self.cancel(&ids);
-        Ok(())
     }
 
     /// Central stop: ends every job and returns how many were running.
@@ -808,18 +821,22 @@ impl TxScheduler {
                 channels: e.runtime.channels(),
                 physical: e.physical,
                 started_at: Duration::from_nanos(e.started_at),
-                next_due: Duration::from_nanos(e.runtime.next_due()),
+                next_due: Duration::from_nanos(if e.idle() {
+                    u64::MAX
+                } else {
+                    e.runtime.next_due()
+                }),
                 frames_requested: e.frames,
             })
             .collect()
     }
 
-    /// Next deadline of one active job; idle change jobs have no deadline.
+    /// Next deadline of one active job; idle and paused jobs have no deadline.
     #[must_use]
     pub fn job_next_due(&self, job: JobId) -> Option<Duration> {
         self.jobs
             .get(&job)
-            .filter(|entry| !entry.runtime.is_waiting_for_change())
+            .filter(|entry| !entry.idle())
             .map(|entry| Duration::from_nanos(entry.runtime.next_due()))
     }
 
@@ -828,7 +845,7 @@ impl TxScheduler {
     pub fn next_due(&self) -> Option<Duration> {
         self.jobs
             .values()
-            .filter(|e| !e.runtime.is_waiting_for_change())
+            .filter(|e| !e.idle())
             .map(|e| e.runtime.next_due())
             .min()
             .map(Duration::from_nanos)
@@ -840,6 +857,54 @@ impl TxScheduler {
         self.jobs
             .get(&job)
             .is_some_and(|entry| entry.runtime.is_on_change())
+    }
+
+    /// Freeze a generator at its next unissued slot. Already requested slots
+    /// are consumed. As for stop, the host must discard withdrawn requests.
+    /// Repeated pauses leave the original pause time intact.
+    pub fn pause_generator(&mut self, job: JobId, now: Duration) -> Result<(), TxError> {
+        self.advance(now)?;
+        let entry = self.jobs.get_mut(&job).ok_or(TxError::UnknownJob(job))?;
+        if !entry.runtime.is_generator() {
+            return Err(TxError::NotGenerator(job));
+        }
+        entry.paused_at.get_or_insert(self.now);
+        self.cancel_pending_for(job);
+        Ok(())
+    }
+
+    /// Resume on the original timeline shifted by the paused interval.
+    /// Recheck live authority before restoring any deadline. A failed
+    /// authorization or timing check leaves the generator paused.
+    pub fn resume_generator(
+        &mut self,
+        job: JobId,
+        auth: &TxAuthorization,
+        now: Duration,
+    ) -> Result<(), TxError> {
+        self.advance(now)?;
+        let entry = self.jobs.get(&job).ok_or(TxError::UnknownJob(job))?;
+        if !entry.runtime.is_generator() {
+            return Err(TxError::NotGenerator(job));
+        }
+        for channel in entry.runtime.channels() {
+            self.authorize_channel(channel, auth)?;
+        }
+        if let Some(paused_at) = entry.paused_at {
+            let entry = self.jobs.get_mut(&job).ok_or(TxError::UnknownJob(job))?;
+            entry
+                .runtime
+                .shift_generator(self.now - paused_at)
+                .ok_or(TxError::GeneratorTimeOverflow(job))?;
+            entry.paused_at = None;
+        }
+        Ok(())
+    }
+
+    /// Whether a generator is active with its timeline frozen.
+    #[must_use]
+    pub fn is_generator_paused(&self, job: JobId) -> bool {
+        self.jobs.get(&job).is_some_and(|e| e.paused_at.is_some())
     }
 
     /// Whether an active cyclic job owns a compiled generator pattern.

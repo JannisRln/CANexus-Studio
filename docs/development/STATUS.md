@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-014 — Signal Generator lifecycle (In Progress)
+
+Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Native acceptance and integration pending.
+Linux isolated core workspace (same sources and locked dependency versions), Rust 1.100.0. `cargo test --offline -p canexus-core --lib --test transmit_scheduler` passed 330 unit and 28 integration tests, 22 ignored. Clippy with `-D warnings` passed for these targets. See [generator guide](DEV-014-signal-generator.md) for behavior and remaining gates.
+
+
 ## DEV-044 / DEV-025 — TriCore ECU identity (EPK) and live XCP plotting (2026-12-21)
 
 - In Progress; owner/session: Claude Code session (autonomous prototype mandate: Vector hardware + TriCore ELF with plots); branch `claude/beautiful-faraday-mgem9c`; base `9f1ff2b6` (main after PR #522). Owned scope: `canexus-core/src/xcp/{identity,calibration}.rs`, `canexus-firmware-debug/src/elf.rs`, `canexus-project/src/xcp_ecu.rs` (identity schema), Studio `send_engine/xcp.rs`, `project_pages/xcp/{link_check,dynamic,symbol_index}.rs`, `virtual_xcp.rs`, `demo_project.rs`, demo firmware/project assets, `design_system/components.rs` (toolbar wrapping), `plot.rs` (legend height). Decision DEV-DEC-051.

@@ -219,6 +219,7 @@ pub(super) struct GeneratorPanel {
     revision: u64,
     pending: Option<(u64, mpsc::Receiver<PreviewResult>)>,
     preview: Option<CompiledGenerator>,
+    preview_signal: usize,
     preview_slot: usize,
     error: Option<String>,
 }
@@ -236,6 +237,7 @@ impl Default for GeneratorPanel {
             revision: 0,
             pending: None,
             preview: None,
+            preview_signal: 0,
             preview_slot: 0,
             error: None,
         }
@@ -246,6 +248,7 @@ impl GeneratorPanel {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.preview = None;
+        self.preview_signal = 0;
         self.preview_slot = 0;
         self.error = None;
     }
@@ -361,7 +364,9 @@ impl GeneratorPanel {
             let row = rows.iter().find(|row| Some(row.id) == self.selected && row.dbc.is_some());
             self.bind(row);
             let Some(row) = row else {
-                ui.label("Add a DBC message to the Send list first.");
+                if !rows.iter().any(|row| row.dbc.is_some()) {
+                    ui.label("Add a DBC message to the Send list first.");
+                }
                 return None;
             };
             let current = binding_current(row, library);
@@ -378,6 +383,11 @@ impl GeneratorPanel {
                 ui.label("Initial delay");
                 ui.add(egui::DragValue::new(&mut self.delay_ms).range(0..=MAX_DELAY_MS).suffix(" ms"));
             });
+            let timing = run_summary(self.period_ms, self.slots, self.cycles, self.delay_ms);
+            match &timing {
+                Ok(summary) => { ui.monospace(summary.as_str()); }
+                Err(reason) => { ui.colored_label(ui.visuals().error_fg_color, *reason); }
+            }
             for (index, wave) in self.waves.iter_mut().enumerate() {
                 ui.push_id(index, |ui| {
                     changed |= wave.show(ui, self.slots);
@@ -414,6 +424,7 @@ impl GeneratorPanel {
                     ui.label("Preview slot");
                     ui.add(egui::DragValue::new(&mut self.preview_slot).range(0..=program.len()-1));
                 });
+                preview_chart(ui, program, &mut self.preview_signal, &mut self.preview_slot);
                 if let Some(sample) = program.sample(self.preview_slot) {
                     ui.label(format!("Offset {:.3} ms · DLC {} · {} bytes", sample.offset.as_secs_f64()*1000.0, sample.frame.dlc(), sample.frame.data_len()));
                     ui.monospace(hex(sample.frame.data()));
@@ -423,10 +434,19 @@ impl GeneratorPanel {
                 }
             }
             let running = status.rows.get(&row.id).is_some_and(|s| s.state == RowState::Running);
-            let startable = armed && row.enabled && current && !running && self.preview.is_some()
+            let active = status.active.iter().find(|job| job.row == row.id && job.generator);
+            let ready = armed && row.enabled && current
                 && link.is_some_and(|link| !link.target().is_physical() && link.target().channel_problem(row.channel).is_none());
+            let startable = ready && !running && active.is_none() && self.preview.is_some() && timing.is_ok();
+            if let Some(job) = active {
+                let state = if job.paused { "Paused" } else { "Running" };
+                ui.strong(format!("{state} · generator #{}", job.id));
+                ui.label("Edits apply on the next start. Resume continues the original pattern.");
+            } else if self.preview.is_some() && !ready {
+                ui.label("To start, enable the row and run a Virtual CAN measurement on its channel.");
+            }
             let mut command = None;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(startable, icon_button(ToolbarIcon::Start, "Start generator")).clicked() {
                     if let Some(program) = &self.preview {
                         command = Some(TxCommand::Start {
@@ -441,16 +461,112 @@ impl GeneratorPanel {
                         });
                     }
                 }
+                if let Some(job) = active {
+                    if job.paused {
+                        if ui.add_enabled(ready, icon_button(ToolbarIcon::Resume, "Resume generator")).clicked() {
+                            command = Some(TxCommand::ResumeGenerator(row.id, job.id));
+                        }
+                    } else if ui.add_enabled(link.is_some(), icon_button(ToolbarIcon::Freeze, "Pause generator")).clicked() {
+                        command = Some(TxCommand::PauseGenerator(row.id, job.id));
+                    }
+                }
                 if ui.add_enabled(link.is_some(), icon_button(ToolbarIcon::Stop, "Stop row")).clicked() {
                     command = Some(TxCommand::Stop(row.id));
                 }
             });
             if let Some(status) = status.rows.get(&row.id) {
-                ui.label(format!("{:?}: requested {} · confirmed {} · skipped {} · failed {}", status.state, status.requested, status.confirmed, status.missed, status.failed));
+                if active.is_none() {
+                    ui.label(format!("Row {:?}", status.state));
+                }
+                ui.monospace(format!("Requested {} · confirmed {} · late {} · skipped {} · failed {}", status.requested, status.confirmed, status.late, status.missed, status.failed));
+                if let Some(error) = &status.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
             }
             command
         }).body_returned.flatten()
     }
+}
+
+/// A finite run includes the final sample's hold interval. The scheduler
+/// separately validates the deadline against the current measurement clock.
+fn run_summary(
+    period_ms: u64,
+    slots: u32,
+    cycles: u32,
+    delay_ms: u64,
+) -> Result<String, &'static str> {
+    let cycle_ms = period_ms * u64::from(slots);
+    if cycles == 0 {
+        return Ok(format!("{cycle_ms} ms/cycle · continuous"));
+    }
+    let count = slots
+        .checked_mul(cycles)
+        .ok_or("Too many samples. Reduce cycles or samples per cycle.")?;
+    let duration_ms = period_ms * u64::from(count);
+    if duration_ms + delay_ms > u64::MAX / 1_000_000 {
+        return Err("Run exceeds the scheduler clock range. Reduce the interval or cycles.");
+    }
+    Ok(format!(
+        "{cycle_ms} ms/cycle · {count} samples · {duration_ms} ms plus delay"
+    ))
+}
+
+/// Plot one requested column from the validated cycle, never live TX results.
+/// The keyboard-editable slot field and the chart share one cursor.
+fn preview_chart(
+    ui: &mut egui::Ui,
+    program: &CompiledGenerator,
+    column: &mut usize,
+    slot: &mut usize,
+) {
+    let signals = program.signals();
+    egui::ComboBox::from_id_salt("preview-signal")
+        .selected_text(&signals[*column].name)
+        .show_ui(ui, |ui| {
+            for (i, signal) in signals.iter().enumerate() {
+                ui.selectable_value(column, i, &signal.name);
+            }
+        });
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), 80.0),
+        egui::Sense::click_and_drag(),
+    );
+    let last = program.len() - 1;
+    if let Some(pos) = response.interact_pointer_pos() {
+        let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        *slot = (fraction * last as f32).round() as usize;
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let values = (0..program.len()).filter_map(|i| program.sample(i).map(|s| s.values[*column]));
+    let (low, high) = values
+        .clone()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), value| {
+            (lo.min(value), hi.max(value))
+        });
+    let x = |i: usize| rect.left() + rect.width() * i as f32 / last.max(1) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    painter.vline(x(*slot), rect.y_range(), ui.visuals().text_color());
+    let stroke = egui::Stroke::new(1.5, ui.visuals().hyperlink_color);
+    if low == high {
+        painter.hline(rect.x_range(), rect.center().y, stroke);
+    } else if (high - low).is_finite() {
+        let points = values
+            .enumerate()
+            .map(|(i, value)| {
+                let frac = ((value - low) / (high - low)) as f32;
+                egui::pos2(x(i), rect.bottom() - 2.0 - frac * (rect.height() - 4.0))
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, stroke));
+    }
+    ui.monospace(format!(
+        "Requested range {low} … {high} {}",
+        signals[*column].unit
+    ));
 }
 
 fn binding_current(row: &SendRow, library: &DbcLibrary) -> bool {
@@ -474,6 +590,27 @@ mod tests {
         dbc_library::{import_text, ChannelScope, DEMO_DBC},
         send_model::DbcBinding,
     };
+
+    #[test]
+    fn run_summary_handles_continuous_and_rejects_counter_or_clock_overflow() {
+        assert!(run_summary(10, 100, 0, 0).unwrap().contains("continuous"));
+        assert!(run_summary(10, 100, 3, 5).unwrap().contains("3000 ms"));
+        assert!(run_summary(1, 2, u32::MAX, 0).is_err());
+        assert!(run_summary(MAX_PERIOD_MS, 1, u32::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn invalidation_discards_a_late_worker_result() {
+        let mut panel = GeneratorPanel::default();
+        let (send, receive) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.revision, receive));
+        panel.invalidate();
+        send.send(Err("obsolete error".to_owned())).unwrap();
+        panel.poll_preview();
+        assert!(panel.pending.is_none());
+        assert!(panel.preview.is_none());
+        assert!(panel.error.is_none());
+    }
 
     #[test]
     fn sampled_input_is_parsed_and_invalid_text_is_reported() {
