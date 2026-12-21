@@ -1299,6 +1299,9 @@ struct DecodeQueue {
     ready: Condvar,
     space: Condvar,
     limit: AtomicUsize,
+    /// Chunks taken by the decoder whose processing has not finished yet.
+    /// Changed only while `items` is locked, so `wait_empty` sees both.
+    in_flight: AtomicUsize,
 }
 
 impl DecodeQueue {
@@ -1308,6 +1311,7 @@ impl DecodeQueue {
             ready: Condvar::new(),
             space: Condvar::new(),
             limit: AtomicUsize::new(limit.max(1)),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -1353,15 +1357,25 @@ impl DecodeQueue {
             items.shrink_to(IDLE_QUEUE_CAPACITY);
         }
         if chunk.is_some() {
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
             self.space.notify_all();
         }
         chunk
     }
 
-    /// Waits until the queue is empty while `keep_waiting` holds.
+    /// Marks a chunk returned by [`pop_timeout`](Self::pop_timeout) as fully
+    /// processed and wakes `wait_empty`.
+    fn finish(&self) {
+        let _items = lock(&self.items);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.space.notify_all();
+    }
+
+    /// Waits until the queue is empty and no taken chunk is still being
+    /// processed, while `keep_waiting` holds.
     fn wait_empty(&self, keep_waiting: impl Fn() -> bool) -> bool {
         let mut items = lock(&self.items);
-        while !items.is_empty() {
+        while !items.is_empty() || self.in_flight.load(Ordering::SeqCst) != 0 {
             if !keep_waiting() {
                 return false;
             }
@@ -1513,7 +1527,7 @@ impl SignalFeed {
         self.push(producer, epoch, input, batch.len() as u64);
     }
 
-    /// Waits up to `timeout` until the decoder has taken every queued entry,
+    /// Waits up to `timeout` until the decoder has processed every queued entry,
     /// for example before a stopping capture releases its retained history.
     /// Returns false on timeout or hub shutdown; never call it on a path
     /// that must keep receiving.
@@ -1815,6 +1829,15 @@ impl Drop for SignalHub {
     }
 }
 
+/// Calls [`DecodeQueue::finish`] when a taken chunk leaves scope.
+struct Finished<'a>(&'a DecodeQueue);
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 fn run_worker(shared: &Shared) {
     let mut decoder = Decoder::default();
     let mut continuity = Continuity::default();
@@ -1822,6 +1845,9 @@ fn run_worker(shared: &Shared) {
         let Some(chunk) = shared.queue.pop_timeout(Duration::from_millis(50)) else {
             continue;
         };
+        // Declared before `state`, so it is dropped after the state lock is
+        // released: `drain` returns only once this chunk is accounted for.
+        let _finished = Finished(&shared.queue);
         let mut state = lock(&shared.state);
         if shared.shutdown.load(Ordering::SeqCst)
             || chunk.epoch != shared.epoch.load(Ordering::SeqCst)
@@ -2739,6 +2765,10 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [FRAMES_PER_CHUNK, 3]);
+        // Taken chunks still count until the decoder finished them.
+        assert!(!feed.drain(Duration::from_millis(30)), "chunks in flight");
+        shared.queue.finish();
+        shared.queue.finish();
         assert!(feed.drain(Duration::from_secs(1)), "empty queue drains");
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
         // A fenced replay owner stops waiting.
