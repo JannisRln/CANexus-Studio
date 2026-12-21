@@ -909,7 +909,10 @@ mod tests {
         let text = interpretation(&slots, &short, SummaryPolicy::Selected, &[]);
         assert!(text.contains("unavailable"), "{text}");
         // Without a DBC every frame shows only its payload.
-        assert_eq!(interpretation(&[], &short, SummaryPolicy::All, &[]), "Data 01");
+        assert_eq!(
+            interpretation(&[], &short, SummaryPolicy::All, &[]),
+            "Data 01"
+        );
     }
 
     #[test]
