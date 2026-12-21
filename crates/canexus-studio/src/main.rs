@@ -182,8 +182,7 @@ fn visible_columns(
         .order
         .iter()
         .filter_map(|&column| {
-            if column != Column::Sequence && (!columns.visible(column) || !column.applies_in(mode))
-            {
+            if !columns.visible(column) || !column.applies_in(mode) {
                 return None;
             }
             let (_, label, _) = COLUMNS
@@ -204,7 +203,16 @@ fn profile_columns(
     layouts: &[trace_profile::ProfileLayout],
 ) -> Vec<(Column, &'static str, f32)> {
     let Some(shown) = trace_profile::shown_columns(layouts, profile, mode) else {
-        return visible_columns(mode, columns);
+        let mut visible = visible_columns(mode, columns);
+        if visible.is_empty() {
+            // Rows need one cell to stay visible and selectable.
+            visible.push((
+                Column::Sequence,
+                column_label(Column::Sequence),
+                columns.width(Column::Sequence),
+            ));
+        }
+        return visible;
     };
     shown
         .into_iter()
@@ -371,6 +379,16 @@ impl Trace {
         columns
     }
 
+    /// Whether the current view draws the Delta column. Profiles and plugin
+    /// views define their own columns, so the Classic layout alone does not
+    /// decide it.
+    fn delta_drawn(&self) -> bool {
+        let provider = self.provider_view().and_then(Result::ok);
+        self.drawn_columns(provider.as_ref(), self.mode)
+            .iter()
+            .any(|(column, _, _)| *column == Column::Delta)
+    }
+
     /// Profile whose row semantics apply: a plugin view uses the semantic
     /// name fallback and Age reference; its summary comes from the view.
     fn effective_display(
@@ -397,9 +415,21 @@ impl Trace {
     /// Applies a header sort. Manual chronological sorting pauses only this
     /// Trace's live following; Fixed row ordering remains independent.
     fn set_sort(&mut self, column: Column) {
+        let sequence_drawn = {
+            let provider = self.provider_view().and_then(Result::ok);
+            self.drawn_columns(provider.as_ref(), self.mode)
+                .iter()
+                .any(|(column, _, _)| *column == Column::Sequence)
+        };
         let controls = self.controls.get_mut(self.mode);
-        controls.descending = controls.sort == column && !controls.descending;
-        controls.sort = column;
+        if controls.sort == column && controls.descending && !sequence_drawn {
+            // Without a Sequence header the third click restores its order.
+            controls.sort = Column::Sequence;
+            controls.descending = false;
+        } else {
+            controls.descending = controls.sort == column && !controls.descending;
+            controls.sort = column;
+        }
         if self.mode == TraceMode::Chronological {
             controls.follow = false;
         }
@@ -498,7 +528,7 @@ impl Trace {
             trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
         }
         if self.mode == TraceMode::Chronological
-            && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
+            && (self.delta_drawn() || controls.sort == Column::Delta)
         {
             trace_projection::annotate_same_id_deltas(
                 &mut rows,
@@ -1950,7 +1980,11 @@ impl Panels<'_> {
             return;
         };
         let layouts = &mut trace.controls.layouts;
-        let hidden = trace_profile::hidden_columns(layouts, profile, mode).len();
+        // Opt-in columns are off by default and not worth a hint.
+        let hidden = trace_profile::hidden_columns(layouts, profile, mode)
+            .iter()
+            .filter(|column| !trace_profile::OPT_IN_COLUMNS.contains(column))
+            .count();
         let text = if hidden == 0 {
             "Columns".to_owned()
         } else {
@@ -1959,7 +1993,7 @@ impl Panels<'_> {
         egui::ComboBox::from_id_salt((*panel, "trace-profile-columns"))
             .selected_text(text)
             .show_ui(ui, |ui| {
-                for &column in columns.iter().filter(|column| **column != Column::Sequence) {
+                for &column in columns {
                     let mut shown =
                         !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
                     if ui.checkbox(&mut shown, column_label(column)).changed() {
@@ -1969,17 +2003,17 @@ impl Panels<'_> {
                 }
                 ui.separator();
                 if ui
-                    .add(icon_button(ToolbarIcon::Columns, "Show all columns"))
+                    .add(icon_button(ToolbarIcon::Reset, "Default columns"))
                     .clicked()
                 {
-                    trace_profile::show_all_columns(layouts, profile, mode);
+                    trace_profile::reset_columns(layouts, profile, mode);
                 }
             })
             .response
             .accessible_name(format!("{prefix}{} columns", profile.label()))
             .on_hover_text(format!(
                 "Columns of the {} profile in this mode, saved with this view. \
-                 Sequence always leads; one more column stays shown.",
+                 Sequence and Delta are off by default.",
                 profile.label()
             ));
     }
@@ -2546,8 +2580,8 @@ impl Panels<'_> {
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Visible columns")
-                        .on_hover_text("Sequence stays selectable and can be moved.");
-                    for &(column, label, _) in &OPTIONAL_COLUMNS {
+                        .on_hover_text("Rows are selected in the Sequence cell, or in the first column while Sequence is hidden.");
+                    for &(column, label, _) in COLUMNS.iter().chain(&OPTIONAL_COLUMNS) {
                         if !column.applies_in(mode) {
                             continue;
                         }
@@ -2630,7 +2664,7 @@ impl Panels<'_> {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
                 let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
-                stretch_last_column(&mut header_columns, viewport);
+                stretch_columns(&mut header_columns, viewport);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -2660,7 +2694,6 @@ impl Panels<'_> {
                         ui,
                         (*panel, trace_scroll_id_salt(mode), column),
                         [width, line_height],
-                        &label,
                     )
                     .accessible_name(accessible_label);
                     // Keyboard and accessibility focus must reveal a column
@@ -2669,6 +2702,7 @@ impl Panels<'_> {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
                     paint_trace_header(ui, &header, background, sorted, descending, active_filter);
+                    paint_trace_header_label(ui, header.rect, &label, column, sorted);
                     header.clone().on_hover_text(if column.sortable() {
                         format!(
                             "{}Click to sort; right-click or Shift+F10 to filter",
@@ -2840,7 +2874,8 @@ impl Panels<'_> {
             }
             trace.tools.selection.sync_mode(mode);
             let mut row_columns = trace.drawn_columns(provider.as_ref(), mode);
-            stretch_last_column(&mut row_columns, viewport);
+            stretch_columns(&mut row_columns, viewport);
+            let anchor = anchor_column(&row_columns);
             let search_scroll = trace.tools.frame(
                 ui,
                 &trace_tools::FrameInput {
@@ -3053,7 +3088,8 @@ impl Panels<'_> {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
                         }
-                        for &(column, _, width) in &row_columns {
+                        for (index, &(column, _, width)) in row_columns.iter().enumerate() {
+                            let is_anchor = index == anchor;
                             let cell = trace_cell(row, column, &view);
                             // A frame without payload shows a muted marker
                             // instead of a blank cell; copy, filters and export
@@ -3062,6 +3098,8 @@ impl Panels<'_> {
                             let text = if empty_data {
                                 egui::RichText::new(empty_data_marker(&event.value))
                                     .color(ui.visuals().weak_text_color())
+                            } else if quiet_cell(column, &cell) {
+                                egui::RichText::new(&cell).color(ui.visuals().weak_text_color())
                             } else {
                                 egui::RichText::new(&cell)
                             };
@@ -3094,14 +3132,12 @@ impl Panels<'_> {
                             } else {
                                 text
                             };
-                            let response = if column == Column::Sequence {
-                                let response = ui.add_sized(
+                            let response = if is_anchor {
+                                let response = anchor_cell(
+                                    ui,
                                     [width, line_height],
-                                    egui::Button::selectable(selected, text)
-                                        .truncate()
-                                        .corner_radius(0)
-                                        .frame_when_inactive(false)
-                                        .sense(egui::Sense::click_and_drag()),
+                                    (selected, column, &format!("Frame {}", row.first_sequence)),
+                                    text,
                                 );
                                 if response.drag_started() {
                                     let targets = if trace.tools.selection.contains(row.first_sequence) {
@@ -3123,24 +3159,16 @@ impl Panels<'_> {
                                     trace_bookmarks::paint_marker(ui, response.rect);
                                 }
                                 response
-                            } else if matches!(
-                                column,
-                                Column::Data | Column::Name | Column::Interpretation
-                            ) {
-                                // Byte and name columns read left to right, so
-                                // short and truncated values share one edge.
-                                left_aligned_cell(ui, width, line_height, text)
                             } else {
-                                ui.add_sized(
-                                    [width, line_height],
-                                    egui::Label::new(text)
-                                        .truncate()
-                                        .sense(egui::Sense::CLICK),
-                                )
+                                aligned_cell(ui, width, line_height, text, column_align(column))
                             };
                             let response = if matches!(
                                 column,
-                                Column::Data | Column::Name | Column::Interpretation
+                                Column::Data
+                                    | Column::Name
+                                    | Column::Interpretation
+                                    | Column::Change
+                                    | Column::Reference
                             ) {
                                 response.on_hover_text(&cell)
                             } else if column == Column::Time
@@ -3425,22 +3453,50 @@ fn trace_header_button(
     ui: &mut egui::Ui,
     identity: (Panel, &'static str, Column),
     size: [f32; 2],
-    label: &str,
 ) -> egui::Response {
     let scope = ui.make_persistent_id(("trace-header", identity));
     ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
         ui.add_sized(
             size,
-            egui::Button::new(
-                egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
-            )
-            .truncate()
-            .corner_radius(0)
-            .frame_when_inactive(false)
-            .sense(egui::Sense::click_and_drag()),
+            // The label is painted separately, aligned like the column's cells.
+            egui::Button::new("")
+                .corner_radius(0)
+                .frame_when_inactive(false)
+                .sense(egui::Sense::click_and_drag()),
         )
     })
     .inner
+}
+
+/// Paints a header label with the alignment of its column's cells, clear of
+/// the sort indicator at the right edge.
+fn paint_trace_header_label(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    label: &str,
+    column: Column,
+    sorted: bool,
+) {
+    const SORT_INDICATOR_WIDTH: f32 = 12.0;
+    let mut area = rect;
+    if sorted {
+        area.max.x -= SORT_INDICATOR_WIDTH;
+    }
+    let inset = design_system::Spacing::GutterXs.points();
+    let galley = egui::WidgetText::from(
+        egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (area.width() - 2.0 * inset).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let pos = egui::pos2(
+        aligned_text_x(area, galley.size().x, inset, column_align(column)),
+        area.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, ui.visuals().text_color());
 }
 
 fn paint_trace_header(
@@ -3788,17 +3844,31 @@ fn empty_data_marker(frame: &canexus_core::can::CanFrame) -> &'static str {
     }
 }
 
-/// Widens the last visible column so the table fills the pane.
+/// Widens columns so the table fills the pane: the semantic text columns,
+/// which are otherwise truncated first, or the last column without them.
 ///
 /// Presentation only: the stored width is unchanged and wins whenever the
 /// columns are wider than the pane (then the table scrolls horizontally).
-fn stretch_last_column(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
+fn stretch_columns(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
     let used =
         trace_signals::DISCLOSURE_WIDTH + columns.iter().map(|&(_, _, width)| width).sum::<f32>();
-    if let Some(last) = columns.last_mut() {
-        if viewport.is_finite() {
-            last.2 += (viewport - used).max(0.0);
+    let surplus = viewport - used;
+    if !viewport.is_finite() || surplus <= 0.0 {
+        return;
+    }
+    // The interpretation lists several signals and gets the larger share.
+    let share = |column| match column {
+        Column::Interpretation => 3.0,
+        Column::Change => 2.0,
+        _ => 0.0,
+    };
+    let total: f32 = columns.iter().map(|&(column, _, _)| share(column)).sum();
+    if total > 0.0 {
+        for (column, _, width) in columns {
+            *width += surplus * share(*column) / total;
         }
+    } else if let Some(last) = columns.last_mut() {
+        last.2 += surplus;
     }
 }
 
@@ -3811,32 +3881,129 @@ fn inline_editor_limit(available: f32) -> f32 {
     (available * 0.5).min(available - MIN_TABLE_HEIGHT).max(0.0)
 }
 
-/// A clickable, truncated cell whose text starts at the left edge.
+/// Horizontal alignment shared by the header and the cells of `column`:
+/// quantities line up by digit, text starts at the left edge and short
+/// categories stay centered.
+fn column_align(column: Column) -> egui::Align {
+    match column {
+        Column::Time
+        | Column::Delta
+        | Column::Age
+        | Column::Id
+        | Column::Dlc
+        | Column::Length
+        | Column::Count
+        | Column::Cycle => egui::Align::Max,
+        Column::Name
+        | Column::Interpretation
+        | Column::Change
+        | Column::Reference
+        | Column::Data => egui::Align::Min,
+        Column::Sequence
+        | Column::Channel
+        | Column::Dir
+        | Column::Format
+        | Column::Flags
+        | Column::Status => egui::Align::Center,
+    }
+}
+
+/// Whether a cell reports the absence of information, which is drawn muted
+/// so that actual values and changes stand out.
+fn quiet_cell(column: Column, text: &str) -> bool {
+    text == "\u{2014}"
+        || match column {
+            Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
+            Column::Reference => text == "Unchanged" || text == "Other message",
+            _ => false,
+        }
+}
+
+/// Left edge of text `text_width` wide inside `rect`, keeping `inset` free.
+fn aligned_text_x(rect: egui::Rect, text_width: f32, inset: f32, align: egui::Align) -> f32 {
+    match align {
+        egui::Align::Min => rect.left() + inset,
+        egui::Align::Center => rect.center().x - text_width / 2.0,
+        egui::Align::Max => rect.right() - inset - text_width,
+    }
+}
+
+/// Index of the column whose cell selects a row by keyboard, starts a drag
+/// and carries the bookmark marker: Sequence, or the first column while
+/// Sequence is hidden.
+fn anchor_column(columns: &[(Column, &str, f32)]) -> usize {
+    columns
+        .iter()
+        .position(|(column, _, _)| *column == Column::Sequence)
+        .unwrap_or(0)
+}
+
+/// The focusable, draggable selection cell of a row (see [`anchor_column`]).
+fn anchor_cell(
+    ui: &mut egui::Ui,
+    size: [f32; 2],
+    (selected, column, name): (bool, Column, &str),
+    text: egui::RichText,
+) -> egui::Response {
+    let button = |text: egui::RichText| {
+        egui::Button::selectable(selected, text)
+            .truncate()
+            .corner_radius(0)
+            .frame_when_inactive(false)
+            .sense(egui::Sense::click_and_drag())
+    };
+    if column == Column::Sequence {
+        return ui.add_sized(size, button(text));
+    }
+    let response = ui
+        .add_sized(size, button(egui::RichText::new("")))
+        .accessible_name(format!("{name}: {}", text.text()));
+    paint_cell_text(ui, response.rect, text, column_align(column));
+    response
+}
+
+/// Paints truncated `text` into `rect` and returns the unshortened text.
+fn paint_cell_text(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    text: egui::RichText,
+    align: egui::Align,
+) -> String {
+    let inset = design_system::Spacing::GutterXs
+        .points()
+        .min(rect.width() / 4.0);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (rect.width() - 2.0 * inset).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let full = galley.text().to_owned();
+    if ui.is_rect_visible(rect) {
+        let pos = egui::pos2(
+            aligned_text_x(rect, galley.size().x, inset, align),
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, ui.visuals().text_color());
+    }
+    full
+}
+
+/// A clickable, truncated cell with an explicit text alignment.
 ///
 /// `add_sized` centers a label's text-sized rect inside the cell, which made
 /// short payloads float in the middle of the column while long ones started
 /// at the edge.
-fn left_aligned_cell(
+fn aligned_cell(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
     text: egui::RichText,
+    align: egui::Align,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::CLICK);
-    let inset = design_system::Spacing::GutterXs.points().min(width / 4.0);
-    let galley = egui::WidgetText::from(text).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        (width - inset).max(0.0),
-        egui::TextStyle::Body,
-    );
-    let accessible = galley.text().to_owned();
+    let accessible = paint_cell_text(ui, rect, text, align);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &accessible));
-    if ui.is_rect_visible(rect) {
-        let pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y / 2.0);
-        let color = ui.style().interact(&response).text_color();
-        ui.painter().galley(pos, galley, color);
-    }
     response
 }
 
@@ -4638,6 +4805,11 @@ impl App {
         } else {
             workspace_layout::default_path()
         };
+        let default_columns = if project_first {
+            workspace_layout::TraceColumns::default()
+        } else {
+            workspace_layout::TraceColumns::fixture()
+        };
         let (
             layout,
             trace_columns,
@@ -4660,8 +4832,8 @@ impl App {
             ),
             Some(Err(error)) => (
                 default_layout(),
-                workspace_layout::TraceColumns::default(),
-                workspace_layout::TraceColumns::default(),
+                default_columns.clone(),
+                default_columns,
                 Vec::new(),
                 None,
                 None,
@@ -4670,8 +4842,8 @@ impl App {
             ),
             _ => (
                 default_layout(),
-                workspace_layout::TraceColumns::default(),
-                workspace_layout::TraceColumns::default(),
+                default_columns.clone(),
+                default_columns,
                 Vec::new(),
                 None,
                 None,
@@ -8091,7 +8263,7 @@ impl eframe::App for App {
             let input = trace_query_view::SyncInput {
                 controls,
                 mode,
-                delta_visible: trace.columns.visible(Column::Delta),
+                delta_visible: trace.delta_drawn(),
                 dbc: dbc_slots,
                 follow_tail: mode == TraceMode::Chronological
                     && controls.follow
@@ -9301,19 +9473,14 @@ mod tests {
                     let size = [100.0, 20.0];
                     if step > 0 {
                         ui.label("Additional status");
-                        trace_header_button(ui, (Panel::Trace, mode, Column::Time), size, "Time");
+                        trace_header_button(ui, (Panel::Trace, mode, Column::Time), size);
                     }
-                    let primary = trace_header_button(
-                        ui,
-                        (Panel::Trace, mode, Column::Sequence),
-                        size,
-                        "Sequence",
-                    );
+                    let primary =
+                        trace_header_button(ui, (Panel::Trace, mode, Column::Sequence), size);
                     let comparison = trace_header_button(
                         ui,
                         (Panel::ComparisonTrace, mode, Column::Sequence),
                         size,
-                        "Sequence",
                     );
                     assert_ne!(primary.id, comparison.id);
                     let ids = (primary.id, comparison.id);
@@ -9334,18 +9501,18 @@ mod tests {
             (Column::Sequence, "Sequence", 100.0),
             (Column::Data, "Data", 82.0),
         ];
-        stretch_last_column(&mut columns, base + 400.0);
+        stretch_columns(&mut columns, base + 400.0);
         assert_eq!(columns[0].2, 100.0);
         assert_eq!(columns[1].2, 300.0);
         let mut wide = vec![
             (Column::Sequence, "Sequence", 100.0),
             (Column::Data, "Data", 500.0),
         ];
-        stretch_last_column(&mut wide, base + 300.0);
+        stretch_columns(&mut wide, base + 300.0);
         assert_eq!(wide[1].2, 500.0);
         let mut empty: Vec<(Column, &'static str, f32)> = Vec::new();
-        stretch_last_column(&mut empty, 800.0);
-        stretch_last_column(&mut wide, f32::INFINITY);
+        stretch_columns(&mut empty, 800.0);
+        stretch_columns(&mut wide, f32::INFINITY);
         assert_eq!(wide[1].2, 500.0);
     }
 
@@ -9363,8 +9530,13 @@ mod tests {
         let mut cells = Vec::new();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             for text in ["12 34", "A5 A5 F7 AF 10 00 CF A5 A5 A5 A5 A5 A5 A5 A5"] {
-                let response =
-                    left_aligned_cell(ui, 120.0, 20.0, egui::RichText::new(text).monospace());
+                let response = aligned_cell(
+                    ui,
+                    120.0,
+                    20.0,
+                    egui::RichText::new(text).monospace(),
+                    egui::Align::Min,
+                );
                 cells.push(response.rect);
             }
         });
@@ -10921,7 +11093,7 @@ mod tests {
         let row = &rows[0];
         let columns = [
             (Column::Data, "Data", 82.0),
-            (Column::Sequence, "Sequence", 112.0),
+            (Column::Sequence, "Sequence", SEQUENCE_WIDTH),
             (Column::Count, "Count", 72.0),
         ];
         assert_eq!(
@@ -10938,6 +11110,7 @@ mod tests {
     #[test]
     fn column_projection_keeps_sequence_and_fixed_columns_mode_specific() {
         let columns = workspace_layout::TraceColumns {
+            sequence: true,
             time: false,
             count: false,
             delta: false,
@@ -11274,7 +11447,7 @@ mod tests {
         assert!(primary.columns.visible(Column::Data));
         assert!(!comparison.columns.visible(Column::Data));
         assert!(comparison.columns.visible(Column::Count));
-        assert!(primary.columns.visible(Column::Sequence));
+        assert!(!primary.columns.visible(Column::Sequence), "opt-in");
         assert_eq!(primary.mode, TraceMode::Fixed);
         assert_eq!(comparison.mode, TraceMode::Chronological);
         assert_eq!(primary.controls.get(TraceMode::Fixed).sort, Column::Count);
@@ -12318,11 +12491,10 @@ mod tests {
             .into_iter()
             .map(|(column, _, _)| column)
             .collect();
-        // Sequence stays the host's anchor; fixed-only fields are omitted.
+        // Sequence appears only when declared; fixed-only fields are omitted.
         assert_eq!(
             fixed,
             [
-                Column::Sequence,
                 Column::Name,
                 Column::Interpretation,
                 Column::Age,
@@ -12331,12 +12503,7 @@ mod tests {
         );
         assert_eq!(
             chronological,
-            [
-                Column::Sequence,
-                Column::Name,
-                Column::Interpretation,
-                Column::Id
-            ]
+            [Column::Name, Column::Interpretation, Column::Id]
         );
         assert_eq!(provider.title(Column::Name), Some("Message"));
         assert_eq!(
@@ -12528,7 +12695,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Sequence",
                 "Name",
                 "Interpretation",
                 "Cycle (ms)",
@@ -12664,6 +12830,100 @@ mod tests {
                 Some("FdSensorBlock")
             ]
         );
+    }
+
+    #[test]
+    fn delta_column_is_filled_in_every_profile_that_draws_it() {
+        let mut snapshot = captured_fixture();
+        let mut rows: Vec<_> = snapshot.rows.to_vec();
+        let mut again = rows[0];
+        again.id.sequence = 100;
+        again.timestamp.ticks += 40;
+        rows.push(again);
+        snapshot.rows = rows.into();
+        let view = ViewContext::default();
+        for profile in [
+            trace_profile::TraceProfile::Semantic,
+            trace_profile::TraceProfile::Combined,
+        ] {
+            let mut trace = Trace::default();
+            trace.controls.display.profile = profile;
+            // The Classic layout hides Delta by default and must not matter.
+            assert!(!trace.columns.visible(Column::Delta));
+            assert!(!trace.delta_drawn(), "opt-in");
+            assert!(trace_profile::set_hidden(
+                &mut trace.controls.layouts,
+                profile,
+                TraceMode::Chronological,
+                Column::Delta,
+                false,
+            ));
+            assert!(trace.delta_drawn());
+            let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
+            assert_eq!(
+                trace_cell(rows.last().unwrap(), Column::Delta, &view),
+                "0.040"
+            );
+            trace.mode = TraceMode::Fixed;
+            assert!(!trace.delta_drawn());
+        }
+        let mut raw = Trace::default();
+        raw.controls.display.profile = trace_profile::TraceProfile::Raw;
+        assert!(!raw.delta_drawn());
+    }
+
+    #[test]
+    fn semantic_text_columns_share_the_spare_pane_width() {
+        let base = trace_signals::DISCLOSURE_WIDTH;
+        let mut columns = vec![
+            (Column::Interpretation, "Interpretation", 300.0),
+            (Column::Change, "Change", 200.0),
+            (Column::Id, "CAN ID", 100.0),
+        ];
+        stretch_columns(&mut columns, base + 700.0);
+        assert_eq!(columns[0].2, 360.0);
+        assert_eq!(columns[1].2, 240.0);
+        assert_eq!(columns[2].2, 100.0);
+    }
+
+    #[test]
+    fn sequence_is_opt_in_and_rows_keep_a_selection_cell() {
+        let mut trace = Trace::default();
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns[0].0, Column::Time);
+        assert_eq!(anchor_column(&columns), 0);
+        // The third click on a header restores the hidden Sequence order.
+        trace.set_sort(Column::Time);
+        trace.set_sort(Column::Time);
+        assert!(trace.controls.get(trace.mode).descending);
+        trace.set_sort(Column::Time);
+        let controls = trace.controls.get(trace.mode);
+        assert_eq!(controls.sort, Column::Sequence);
+        assert!(!controls.descending);
+        // A shown Sequence stays the anchor wherever it is moved.
+        trace.columns.sequence = true;
+        trace.columns.move_column(Column::Sequence, Column::Time);
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns[anchor_column(&columns)].0, Column::Sequence);
+        assert_ne!(anchor_column(&columns), 0);
+        // Hiding every Classic column still leaves one selectable cell.
+        for (column, _, _) in OPTIONAL_COLUMNS {
+            *trace.columns.visible_mut(column).unwrap() = false;
+        }
+        trace.columns.sequence = false;
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns.len(), 1);
+        // The standalone fixture keeps its sequence numbers.
+        assert!(workspace_layout::TraceColumns::fixture().visible(Column::Sequence));
+    }
+
+    #[test]
+    fn quiet_cells_never_hide_values_or_changes() {
+        assert!(quiet_cell(Column::Delta, "—"));
+        assert!(quiet_cell(Column::Change, "Unchanged"));
+        assert!(!quiet_cell(Column::Change, "EngineSpeed 1→2 rpm (Δ+1)"));
+        assert!(!quiet_cell(Column::Name, "Unchanged"));
+        assert!(!quiet_cell(Column::Status, "Timeout"));
     }
 
     #[test]

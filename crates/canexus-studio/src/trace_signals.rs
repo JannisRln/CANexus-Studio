@@ -678,13 +678,32 @@ pub(crate) fn disclosure(
         return false;
     }
     let response = response.on_hover_text("Show decoded signals");
-    egui::collapsing_header::paint_default_icon(ui, if expanded { 1.0 } else { 0.0 }, &response);
+    paint_disclosure(ui, &response, expanded);
     response.clone().accessible_name(if expanded {
         format!("Collapse signals of frame {sequence}")
     } else {
         format!("Expand signals of frame {sequence}")
     });
     response.clicked()
+}
+
+/// A quiet chevron: one per row must not outweigh the row's values.
+fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
+    let center = response.rect.center();
+    let points = if expanded {
+        [[-4.0, -2.0], [0.0, 2.0], [4.0, -2.0]]
+    } else {
+        [[-2.0, -4.0], [2.0, 0.0], [-2.0, 4.0]]
+    };
+    let color = if expanded || response.hovered() || response.has_focus() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    ui.painter().add(egui::Shape::line(
+        points.map(|[x, y]| center + egui::vec2(x, y)).to_vec(),
+        egui::Stroke::new(1.5, color),
+    ));
 }
 
 /// Result of rendering the visible decoded children of one frame.
@@ -789,19 +808,31 @@ fn comparison_cells(current: &SignalEntry, previous: Result<&[SignalEntry], &str
     ]
 }
 
+/// Column widths of the signal comparison. The upper bound keeps the values
+/// next to their names and the delta on screen in wide tables.
 fn comparison_widths(width: f32) -> [f32; 4] {
-    let width = (width - DISCLOSURE_WIDTH * 2.0).max(480.0);
+    let width = (width - DISCLOSURE_WIDTH * 2.0).clamp(480.0, 800.0);
     [width * 0.3, width * 0.225, width * 0.225, width * 0.25]
 }
 
-fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, header: bool) {
-    let text_style = if header {
-        egui::RichText::new(text).strong()
-    } else {
-        egui::RichText::new(text).monospace()
+/// Emphasis of one comparison cell.
+#[derive(Clone, Copy, PartialEq)]
+enum CellStyle {
+    Header,
+    Value,
+    /// Nothing changed; muted so changed signals stand out.
+    Quiet,
+}
+
+fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, style: CellStyle) {
+    let rich = match style {
+        CellStyle::Header => egui::RichText::new(text).color(ui.visuals().weak_text_color()),
+        CellStyle::Value => egui::RichText::new(text).monospace(),
+        CellStyle::Quiet => egui::RichText::new(text)
+            .monospace()
+            .color(ui.visuals().weak_text_color()),
     };
-    ui.add_sized([width, height], egui::Label::new(text_style).truncate())
-        .on_hover_text(text);
+    crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(text);
 }
 
 /// Draws the visible child lines belonging to one merged item. The frame
@@ -876,7 +907,7 @@ pub(crate) fn draw_children(
                         .into_iter()
                         .zip(["Signal", "Previous", "Current", "Delta"])
                     {
-                        comparison_cell(ui, width, height, label, true);
+                        comparison_cell(ui, width, height, label, CellStyle::Header);
                     }
                 });
                 continue;
@@ -902,6 +933,8 @@ pub(crate) fn draw_children(
                             selection.revision == revision && selection.contains(index),
                             egui::RichText::new(name).monospace(),
                         )
+                        // An empty trailing part pushes the name to the left.
+                        .right_text("")
                         .truncate()
                         .frame_when_inactive(false)
                         .sense(egui::Sense::click_and_drag()),
@@ -921,14 +954,26 @@ pub(crate) fn draw_children(
                 }
                 if let Some(widths) = widths {
                     let cells = comparison_cells(entry, previous_entries);
-                    for (width, text) in widths[1..].iter().copied().zip(&cells) {
-                        comparison_cell(ui, width, height, text, false);
+                    let unchanged = cells[0] == cells[1] && !cells[2].contains("raw changed");
+                    for (index, (width, text)) in
+                        widths[1..].iter().copied().zip(&cells).enumerate()
+                    {
+                        // The current value always stays fully readable.
+                        let style = if index == 0 || (index == 2 && unchanged) {
+                            CellStyle::Quiet
+                        } else {
+                            CellStyle::Value
+                        };
+                        comparison_cell(ui, width, height, text, style);
                     }
                 }
             } else {
-                ui.add_sized(
-                    [width, height],
-                    egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
+                crate::aligned_cell(
+                    ui,
+                    width,
+                    height,
+                    egui::RichText::new(line).monospace(),
+                    egui::Align::Min,
                 );
             }
         });

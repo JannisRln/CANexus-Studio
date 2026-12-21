@@ -877,68 +877,46 @@ pub(crate) fn draw_row(
     };
     let mut clicked = false;
     let mut described = false;
-    for &(column, _, width) in columns {
-        let response = match column {
-            Column::Sequence => ui.add_sized(
-                [width, height],
-                egui::Button::selectable(selected, text(format!("Bus{}", placement.marker())))
-                    .truncate()
-                    .corner_radius(0)
-                    .frame_when_inactive(false),
-            ),
-            Column::Time => ui.add_sized(
-                [width, height],
-                egui::Label::new(
-                    text(match view.time_mode {
-                        // Delta is defined between frame rows only.
-                        TimeMode::Delta => "—".to_owned(),
-                        _ => {
-                            let timestamp = if placement == Placement::Correlated {
-                                projected_time.as_ref().unwrap_or(&event.timestamp)
-                            } else {
-                                &event.timestamp
-                            };
-                            format!("{}{}", view.time_cell(timestamp), placement.marker())
-                        }
-                    })
-                    .monospace(),
-                )
-                .truncate()
-                .sense(egui::Sense::CLICK),
-            ),
-            Column::Channel => ui.add_sized(
-                [width, height],
-                egui::Label::new(text(channel_text(event)))
-                    .truncate()
-                    .sense(egui::Sense::CLICK),
-            ),
-            Column::Dir => ui.add_sized(
-                [width, height],
-                egui::Label::new(text(direction_name(event.direction).to_owned()))
-                    .truncate()
-                    .sense(egui::Sense::CLICK),
-            ),
-            Column::Count if count.is_some() => ui.add_sized(
-                [width, height],
-                egui::Label::new(text(count.unwrap_or_default().to_string()))
-                    .truncate()
-                    .sense(egui::Sense::CLICK),
-            ),
+    let anchor = super::anchor_column(columns);
+    for (index, &(column, _, width)) in columns.iter().enumerate() {
+        let value = match column {
+            Column::Sequence => text(format!("Bus{}", placement.marker())),
+            Column::Time => text(match view.time_mode {
+                // Delta is defined between frame rows only.
+                TimeMode::Delta => "—".to_owned(),
+                _ => {
+                    let timestamp = if placement == Placement::Correlated {
+                        projected_time.as_ref().unwrap_or(&event.timestamp)
+                    } else {
+                        &event.timestamp
+                    };
+                    format!("{}{}", view.time_cell(timestamp), placement.marker())
+                }
+            })
+            .monospace(),
+            Column::Channel => text(channel_text(event)),
+            Column::Dir => text(direction_name(event.direction).to_owned()),
+            Column::Count if count.is_some() => text(count.unwrap_or_default().to_string()),
             Column::Data | Column::Interpretation | Column::Name if !described => {
                 described = true;
-                ui.add_sized(
-                    [width, height],
-                    egui::Label::new(text(description.clone()))
-                        .truncate()
-                        .sense(egui::Sense::CLICK),
-                )
+                text(description.clone())
             }
-            _ => ui.add_sized(
+            _ => text("—".into()),
+        };
+        // Bus events line up with the frame rows of the same table.
+        let response = if index == anchor {
+            super::anchor_cell(
+                ui,
                 [width, height],
-                egui::Label::new(text("—".into()))
-                    .truncate()
-                    .sense(egui::Sense::CLICK),
-            ),
+                (
+                    selected,
+                    column,
+                    &format!("Bus event {}", event.id.sequence),
+                ),
+                value,
+            )
+        } else {
+            super::aligned_cell(ui, width, height, value, super::column_align(column))
         };
         super::paint_trace_cell_divider(ui, response.rect);
         let response = response.on_hover_text(placement.explanation());
