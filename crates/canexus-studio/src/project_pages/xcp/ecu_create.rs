@@ -13,13 +13,13 @@ use crate::{
 };
 
 #[derive(Default)]
-struct ResourceField {
-    value: String,
-    picker: FilePicker,
+pub(super) struct ResourceField {
+    pub(super) value: String,
+    pub(super) picker: FilePicker,
 }
 
 impl ResourceField {
-    fn show(
+    pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         directory: &std::path::Path,

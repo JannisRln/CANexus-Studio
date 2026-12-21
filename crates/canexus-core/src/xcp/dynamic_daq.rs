@@ -243,11 +243,25 @@ impl Transaction {
         let mut entries: Vec<Vec<Entry>> = vec![Vec::new()];
         let mut mapped: Vec<Vec<MappedScalar>> = vec![Vec::new()];
         let mut used = 1 + timestamp;
-        for (i, target) in targets.iter().enumerate() {
+        // Only the first ODT carries the timestamp. Pack first a signal that
+        // fits next to it; the others keep their order. Entries carry their
+        // signal ID, so decoding does not depend on this order.
+        let lead = targets
+            .iter()
+            .position(|target| used + target.mapped.codec().kind().bytes() <= capacity)
+            .unwrap_or(0);
+        if targets
+            .iter()
+            .enumerate()
+            .any(|(i, target)| targets[..i].iter().any(|other| other.id == target.id))
+        {
+            return Err(daq::Error::InvalidEntry);
+        }
+        let order = std::iter::once(lead).chain((0..targets.len()).filter(|&i| i != lead));
+        for target in order.map(|i| &targets[i]) {
             let codec = target.mapped.codec();
             let bytes = codec.kind().bytes();
-            if targets[..i].iter().any(|other| other.id == target.id)
-                || bytes > usize::from(resolution.max_entry_size)
+            if bytes > usize::from(resolution.max_entry_size)
                 || !bytes.is_multiple_of(usize::from(resolution.daq_granularity))
                 || !(super::metadata::Metadata {
                     conversion: target.conversion,

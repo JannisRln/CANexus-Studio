@@ -77,8 +77,14 @@ retry_initial_ms = 1000
 retry_max_ms = 10000
 health_check = true
 [daq]
-mode = "automatic"
-start_when_ready = true
+event = 2
+prescaler = 1
+start = "with_measurement"
+ieee754 = true
+timestamp = true
+[[daq.ranges]]
+elf_start = 0x70000000
+length = 0x18000
 ```
 
 Transport requires stable logical channel, explicit direction/identifier format, bounded timeout, actual provider capability; Ethernet endpoint only when supported. Identity contract specifies actual configured GET_ID semantics, never assumes arbitrary vendor ID is a build ID. Event IDs/periods from configured metadata/A2L/ECU capabilities; no guessed events. Connection policy defaults and guards: [lifecycle contract](xcp-session-lifecycle.md). Store authorization nowhere in shared or personal configuration.
@@ -137,3 +143,7 @@ An unsupported or unvalidated extension is offline-only; never convert it into T
 ## Firmware provider configuration extension (2026-12-16)
 
 REQ-FW-014/015 in [firmware providers](firmware-providers.md) define optional per-ECU/artifact toolchain/provider selection and semantic options, provenance and generation invalidation. Reuse the current typed modular project store, root-only compatibility, conflict/no-op semantics and local installation/trust state. Exact versioned field encoding is a DEV-029/043 implementation contract; no new supported TOML keys are claimed here.
+
+## Dynamic DAQ defaults per ECU (2026-12-21, [DEV-DEC-056](../development/DECISIONS.md))
+
+The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (ECU event channel, required before dynamic DAQ starts; never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Variables outside every range are not measured. The measured signal list is not stored here: it follows the XCP signals shown in the project's plots and value displays. Consent, FREE_DAQ authorization and TX gates remain runtime-only and are never stored.

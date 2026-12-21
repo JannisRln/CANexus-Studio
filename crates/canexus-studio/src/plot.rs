@@ -262,7 +262,7 @@ pub(crate) enum SignalBinding {
 }
 
 impl SignalBinding {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         match self {
             Self::Dbc(binding) => binding.valid(),
             Self::Xcp(binding) => binding.resolve().is_some(),

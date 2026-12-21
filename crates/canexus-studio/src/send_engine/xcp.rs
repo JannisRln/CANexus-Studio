@@ -286,6 +286,7 @@ impl Status {
 
 struct Pending {
     probe: Probe,
+    released: Released,
     dynamic: Option<Dynamic>,
     end: bool,
     closing: Option<(Duration, u64)>,
@@ -315,7 +316,18 @@ struct Pending {
 pub(super) struct Controller {
     pub(super) status: Status,
     pending: Option<Pending>,
-    used: bool,
+    /// TX evidence at the end of the last XCP session of this capture. A new
+    /// session requires that nothing else was sent since then.
+    released: Released,
+}
+
+/// Scheduler requests and adapter TX counters consumed by finished XCP
+/// sessions (all zero on a fresh capture).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Released {
+    requested: u64,
+    accepted: u64,
+    failed: u64,
 }
 
 impl TxEngine {
@@ -376,11 +388,25 @@ impl TxEngine {
         Some(context)
     }
 
+    /// Records the TX evidence a finished session leaves behind.
+    fn release(&mut self) {
+        let (accepted, failed) = self.canopen.capture_evidence().map_or(
+            (self.xcp.released.accepted, self.xcp.released.failed),
+            |(context, ..)| (context.health.tx_accepted, context.health.tx_failed),
+        );
+        self.xcp.released = Released {
+            requested: self.scheduler.stats().requested,
+            accepted,
+            failed,
+        };
+    }
+
     pub(crate) fn cancel_probe(&mut self, reason: &str) {
         if let Some(mut pending) = self.xcp.pending.take() {
             if let Some(job) = pending.job.take() {
                 self.scheduler.withdraw_job(job);
             }
+            self.release();
             self.xcp.status.phase = Phase::Failed(reason.into());
             self.dirty = true;
         }
@@ -458,7 +484,7 @@ impl TxEngine {
         if !probe.valid()
             || !self.is_armed()
             || !(self.physical || context.virtual_bus)
-            || self.xcp.used
+            || self.xcp.pending.is_some()
             || context.channel != probe.channel
             || context.source != probe.source
             || context.generation != probe.generation
@@ -466,7 +492,7 @@ impl TxEngine {
             || self.canopen.busy()
             || self.nmt.status().busy()
             || self.sequences.has_active()
-            || !idle(&self.scheduler)
+            || !idle(&self.scheduler, self.xcp.released.requested)
         {
             self.refuse_probe(
                 probe,
@@ -492,7 +518,6 @@ impl TxEngine {
             self.refuse_probe(probe, "Invalid XCP capacity");
             return;
         };
-        self.xcp.used = true;
         self.xcp.status = Status {
             probe: Some(probe),
             phase: Phase::Quiet,
@@ -500,6 +525,7 @@ impl TxEngine {
         };
         self.xcp.pending = Some(Pending {
             probe,
+            released: self.xcp.released,
             dynamic,
             end: false,
             closing: None,
@@ -567,6 +593,7 @@ impl TxEngine {
             Ok(Some(phase)) => {
                 if matches!(phase, Phase::Verified(_)) {
                     self.xcp.pending = None;
+                    self.release();
                 }
                 self.dirty |= previous != phase;
                 self.xcp.status.phase = phase;
@@ -576,8 +603,9 @@ impl TxEngine {
     }
 }
 
-fn idle(scheduler: &TxScheduler) -> bool {
-    scheduler.stats().requested == 0
+/// Nothing but earlier XCP sessions was ever sent and nothing is pending.
+fn idle(scheduler: &TxScheduler, released: u64) -> bool {
+    scheduler.stats().requested == released
         && scheduler.pending_requests() == 0
         && scheduler.active_jobs().is_empty()
 }
@@ -829,7 +857,9 @@ impl Pending {
         // the drain barrier only after the worker refreshes it for this check.
         let poll = *self.poll.get_or_insert(context.health.rx_drain.empty_polls);
         if self.job.is_none() {
-            if !idle(scheduler) || context.health.tx_accepted != 0 || context.health.tx_failed != 0
+            if !idle(scheduler, self.released.requested)
+                || context.health.tx_accepted != self.released.accepted
+                || context.health.tx_failed != self.released.failed
             {
                 return Err("Previous TX detected");
             }

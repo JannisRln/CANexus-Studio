@@ -4132,6 +4132,9 @@ struct App {
     project_first: bool,
     active_project_file: Option<PathBuf>,
     project_pages: Option<project_pages::ProjectPages>,
+    /// DAQ of project ECUs, derived from the shown signals (DEV-DEC-056).
+    ecu_measure: project_pages::EcuMeasurements,
+    ecu_setup: project_pages::EcuSetup,
     standalone_workspace: Option<(Layout<Panel>, project_pages::Views)>,
     workspace_exit_pending: bool,
     workspace_allow_close: bool,
@@ -4173,17 +4176,25 @@ struct App {
 enum SetupSection {
     Device,
     Project,
+    Ecus,
     Recording,
     History,
 }
 
 impl SetupSection {
-    const ALL: [Self; 4] = [Self::Device, Self::Project, Self::Recording, Self::History];
+    const ALL: [Self; 5] = [
+        Self::Device,
+        Self::Project,
+        Self::Ecus,
+        Self::Recording,
+        Self::History,
+    ];
 
     fn tab(self) -> &'static str {
         match self {
             Self::Device => "Device",
             Self::Project => "Project",
+            Self::Ecus => "ECUs",
             Self::Recording => "Recording",
             Self::History => "Disk history",
         }
@@ -4193,6 +4204,7 @@ impl SetupSection {
         match self {
             Self::Device => "Device setup",
             Self::Project => "Project setup",
+            Self::Ecus => "ECU setup",
             Self::Recording => "Recording setup",
             Self::History => "Disk history setup",
         }
@@ -4504,6 +4516,11 @@ const COMMANDS: &[Command] = &[
         keywords: "open project file channel mappings",
     },
     Command {
+        id: CommandId::OpenSetup(SetupSection::Ecus),
+        label: "ECU setup",
+        keywords: "xcp ecu firmware elf a2l daq epk route",
+    },
+    Command {
         id: CommandId::OpenSetup(SetupSection::Recording),
         label: "Recording setup",
         keywords: "open recording logging replay import",
@@ -4718,6 +4735,8 @@ impl App {
             project_first,
             active_project_file: None,
             project_pages: None,
+            ecu_measure: project_pages::EcuMeasurements::default(),
+            ecu_setup: project_pages::EcuSetup::default(),
             standalone_workspace: None,
             workspace_exit_pending: false,
             workspace_allow_close: false,
@@ -5631,6 +5650,54 @@ impl App {
         }
     }
 
+    /// Starts, retries and stops ECU DAQ for the signals shown in the
+    /// project's plots and value displays, and shows its confirmation.
+    fn update_ecu_measurements(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        // Signals added from the Symbol Explorer last frame land in their
+        // plot or value display; then publish this frame's destinations.
+        for (panel, bindings) in project_pages::take_graphics_additions() {
+            if let Err(error) = self.signals.add_project_bindings(panel, &bindings) {
+                self.layout_message = Some(format!("Signals not added: {error}"));
+            }
+        }
+        project_pages::set_graphics_targets(
+            self.project_pages
+                .as_ref()
+                .map(|pages| pages.graphics_panels().collect())
+                .unwrap_or_default(),
+        );
+        let shown = self
+            .signals
+            .project_graphics_preferences()
+            .into_iter()
+            .flat_map(|(_, preferences)| preferences.bindings)
+            .filter_map(|binding| match binding {
+                plot::SignalBinding::Xcp(binding) => binding.resolve(),
+                plot::SignalBinding::Dbc(_) => None,
+            })
+            .collect();
+        let running = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping());
+        let tx = running.map(Capture::tx);
+        self.ecu_measure.update(
+            ctx,
+            project_pages::MeasureInputs {
+                project: &self.project,
+                shown,
+                tx: tx.as_ref(),
+                generation: if tx.is_some() { snapshot.epoch } else { 0 },
+            },
+        );
+        self.ecu_measure
+            .dialogs(ctx, tx.as_ref().is_some_and(|tx| tx.target().is_physical()));
+        if let Some(project_pages::MeasureRequest::Setup(ecu)) = self.ecu_measure.take_request() {
+            self.ecu_setup.select(ecu);
+            self.set_setup_section(Some(SetupSection::Ecus));
+        }
+    }
+
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
     fn measurement_status(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Measurement counters must not wrap and move every docked panel.
@@ -5742,6 +5809,11 @@ impl App {
                 } else {
                     ui.label(line);
                 }
+            }
+            {
+                let tx = self.capture.as_ref().map(Capture::tx);
+                let generation = if tx.is_some() { snapshot.epoch } else { 0 };
+                self.ecu_measure.status(ui, tx.as_ref(), generation);
             }
             match &self.resource_manager {
                 Ok(_) if self.project_first => {}
@@ -6540,6 +6612,10 @@ impl App {
                         if locked {
                             ui.label("Stop measurement and recording, and close replay before switching projects.");
                         }
+                    }
+                    SetupSection::Ecus => {
+                        let measuring = self.capture.is_some();
+                        self.ecu_setup.ui(ui, &mut self.project, measuring);
                     }
                     SetupSection::Recording => self.recording.setup(ui),
                     SetupSection::History => {
@@ -8230,6 +8306,7 @@ impl eframe::App for App {
             self.apply_page_command(command);
         }
         self.plugins.window(ui.ctx());
+        self.update_ecu_measurements(ui.ctx(), &snapshot);
         self.setup_window(ui.ctx(), &snapshot);
         self.recording.dialogs(ui.ctx());
         self.developer_diagnostics_window(ui.ctx(), &snapshot);

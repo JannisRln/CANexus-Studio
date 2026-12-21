@@ -142,15 +142,51 @@ impl Mapping {
     }
 }
 
+/// Everything a dynamic DAQ plan depends on; a change rebuilds the plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Key {
-    generation: u64,
-    revision: FileRevision,
-    artifact: String,
-    selected: Vec<Selection>,
-    route: Probe,
-    mapping: Vec<ElementMap>,
-    ieee: bool,
+pub(super) struct Key {
+    pub(super) generation: u64,
+    pub(super) revision: FileRevision,
+    pub(super) artifact: String,
+    pub(super) selected: Vec<Selection>,
+    pub(super) route: Probe,
+    pub(super) mapping: Vec<ElementMap>,
+    pub(super) ieee: bool,
+}
+
+/// Read-only address map of an ECU definition (`[daq] ranges`).
+pub(super) fn ecu_ranges(
+    ranges: &[canexus_project::xcp_ecu::DaqRange],
+) -> Result<Vec<ElementMap>, &'static str> {
+    if ranges.is_empty() {
+        return Err("Add the readable address ranges of this ECU in its setup.");
+    }
+    ranges
+        .iter()
+        .map(|range| {
+            let address = match range.ecu_start {
+                Some(address) => address,
+                None => u32::try_from(range.elf_start)
+                    .map_err(|_| "An ELF range above 4 GiB needs an explicit ECU start.")?,
+            };
+            ElementMap::new(
+                range.elf_start,
+                range.length,
+                range.extension,
+                address,
+                AddressGranularity::Byte,
+            )
+            .map_err(|_| "A range is empty or overflows the address space.")
+        })
+        .collect()
+}
+
+/// Progress of an off-thread plan preparation.
+#[derive(Debug)]
+pub(super) enum Build {
+    Working,
+    Ready(Arc<DynamicPlan>),
+    Failed(String),
 }
 
 impl Key {
@@ -366,6 +402,43 @@ impl Setup {
         );
         self.plan = Some(plan);
         Ok(())
+    }
+
+    /// The key of the current or last preparation.
+    pub(super) fn key(&self) -> Option<&Key> {
+        self.key.as_ref()
+    }
+
+    /// Prepares the plan of `key` off the GUI thread. A failure stays until
+    /// the key changes or [`Self::clear`] is called.
+    pub(super) fn ensure(&mut self, key: Key, project: &ProjectUi, ctx: &egui::Context) -> Build {
+        if self.plan.as_ref().is_some_and(|plan| !plan.current()) || self.key.as_ref() != Some(&key)
+        {
+            self.clear();
+            self.key = Some(key);
+        }
+        if let Err(message) = self.poll(project) {
+            self.message = Some(message);
+        }
+        if let Some(plan) = self.plan.as_ref().filter(|plan| plan.current()) {
+            return Build::Ready(Arc::clone(plan));
+        }
+        if self.pending.is_some() {
+            return Build::Working;
+        }
+        if let Some(message) = &self.message {
+            return Build::Failed(message.clone());
+        }
+        let Some(opened) = project.open_project() else {
+            return Build::Failed("No project is open.".into());
+        };
+        match self.start(opened.clone(), ctx.clone()) {
+            Ok(()) => Build::Working,
+            Err(message) => {
+                self.message = Some(message.clone());
+                Build::Failed(message)
+            }
+        }
     }
 
     /// Read-only identity map of the demo firmware DSPR RAM served by the

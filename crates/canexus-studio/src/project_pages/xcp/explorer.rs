@@ -61,6 +61,8 @@ pub(super) struct Explorer {
     browse_offset: usize,
     pending: Option<f64>,
     show_all: bool,
+    /// Text of the add action: plot destination or measurement draft.
+    add_label: String,
 }
 
 /// Collapse state of the Symbol Explorer inside the XCP widget
@@ -459,6 +461,54 @@ impl XcpView {
         if let Some(index) = remove {
             self.selected.remove(index);
         }
+    }
+
+    /// Plot bindings of result rows: the row's ECU, or the context ECU.
+    fn plot_bindings(
+        &self,
+        page: &Page,
+        ids: &[usize],
+        project: &ProjectUi,
+    ) -> Result<Vec<crate::plot::SignalBinding>, String> {
+        let opened = project.open_project().ok_or("No project is open.")?;
+        let artifact = self.artifact.as_deref().ok_or("Choose the ECU first.")?;
+        let target = self
+            .effective_context()
+            .target_for_new_binding()
+            .map(str::to_owned);
+        ids.iter()
+            .take(MAX_SELECTIONS)
+            .map(|&id| {
+                let mut selection = chosen(page, id)?;
+                if selection.ecu.is_none() {
+                    selection.ecu.clone_from(&target);
+                }
+                super::plot_binding(opened, artifact, &selection)
+            })
+            .collect()
+    }
+
+    /// Queues result rows for the chosen plot or value display.
+    fn add_to_plot(
+        &self,
+        page: &Page,
+        ids: &[usize],
+        destination: Option<crate::Panel>,
+        project: &ProjectUi,
+    ) -> Result<String, String> {
+        let (panel, title) = super::GRAPHICS
+            .with_borrow(|targets| {
+                targets
+                    .iter()
+                    .find(|(panel, ..)| Some(*panel) == destination)
+                    .or(targets.first())
+                    .map(|(panel, title, _)| (*panel, title.clone()))
+            })
+            .ok_or("Add a plot or value display to a page first.")?;
+        let bindings = self.plot_bindings(page, ids, project)?;
+        let count = bindings.len();
+        super::GRAPHICS_ADD.with_borrow_mut(|queue| queue.push((panel, bindings)));
+        Ok(format!("Added {count} to {title}"))
     }
 
     fn add_symbols(
@@ -862,20 +912,38 @@ impl XcpView {
                     {
                         go = Some(offset + PAGE_SIZE);
                     }
+                    let plots = state.tab == Tab::Symbols;
                     if !explorer.marked.is_empty()
                         && ui
-                            .button(format!("Add {} to measurement", explorer.marked.len()))
+                            .button(if plots {
+                                format!("Add {} to plot", explorer.marked.len())
+                            } else {
+                                format!("Add {} to measurement", explorer.marked.len())
+                            })
                             .clicked()
                     {
-                        match self.add_symbols(page, explorer.marked.iter().copied()) {
-                            Ok(()) => {
+                        let ids: Vec<_> = explorer.marked.iter().copied().collect();
+                        let result = if plots {
+                            self.add_to_plot(page, &ids, state.destination, project)
+                        } else {
+                            self.add_symbols(page, ids)
+                                .map(|()| "Added to the measurement list".into())
+                        };
+                        match result {
+                            Ok(notice) => {
                                 explorer.marked.clear();
-                                explorer.notice = Some("Added to the measurement list".into())
+                                explorer.notice = Some(notice);
                             }
                             Err(e) => explorer.notice = Some(e),
                         }
                     }
                 });
+                if state.tab == Tab::Symbols {
+                    explorer.add_label =
+                        destination_controls(ui, &mut state.destination).unwrap_or_default();
+                } else {
+                    explorer.add_label = "Add to Measurement".into();
+                }
                 if page.total == 0 {
                     ui.label(if index.complete {
                         "No matches. Check the search mode and filters."
@@ -883,17 +951,31 @@ impl XcpView {
                         "No matches in the discoverable hierarchy. Check the qualified path and array indices."
                     });
                 }
-                self.measurement_list(ui);
+                if state.tab == Tab::Setup {
+                    self.measurement_list(ui);
+                }
                 let mut actions = Actions::default();
                 explorer.panels(ui, page, state.tab, &mut actions);
                 if actions.refresh {
                     go = Some(offset);
                 }
                 if let Some(id) = actions.add {
-                    explorer.notice = Some(match self.add_symbols(page, [id]) {
-                        Ok(()) => "Added to the measurement list".into(),
-                        Err(e) => e,
-                    });
+                    let result = if state.tab == Tab::Symbols {
+                        self.add_to_plot(page, &[id], state.destination, project)
+                    } else {
+                        self.add_symbols(page, [id])
+                            .map(|()| "Added to the measurement list".into())
+                    };
+                    explorer.notice = Some(result.unwrap_or_else(|e| e));
+                }
+                if let Some(id) = actions.drag {
+                    match self.plot_bindings(page, &[id], project) {
+                        Ok(bindings) => egui::DragAndDrop::set_payload(
+                            ui.ctx(),
+                            crate::trace_filter_ui::DragPayload::Bindings(bindings),
+                        ),
+                        Err(e) => explorer.notice = Some(e),
+                    }
                 }
                 if let Some(path) = actions.choose {
                     state.search = path;
@@ -929,9 +1011,47 @@ impl XcpView {
 #[derive(Default)]
 struct Actions {
     add: Option<usize>,
+    /// A result row started a drag (to a plot or value display).
+    drag: Option<usize>,
     reveal: Option<usize>,
     choose: Option<String>,
     refresh: bool,
+}
+
+/// Destination of added signals; returns the add action's text, or None
+/// when the project has no plot or value display.
+fn destination_controls(
+    ui: &mut egui::Ui,
+    destination: &mut Option<crate::Panel>,
+) -> Option<String> {
+    super::GRAPHICS.with_borrow(|targets| {
+        if targets.is_empty() {
+            ui.weak("Add a plot or value display to a page to show signals.");
+            return None;
+        }
+        if !targets.iter().any(|(panel, ..)| Some(*panel) == *destination) {
+            *destination = targets.first().map(|(panel, ..)| *panel);
+        }
+        let current = targets
+            .iter()
+            .find(|(panel, ..)| Some(*panel) == *destination)
+            .map(|(_, title, _)| title.clone())
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Add to").on_hover_text(
+                "Signals added here or dragged onto a plot are measured automatically while the measurement runs.",
+            );
+            egui::ComboBox::from_id_salt("xcp-plot-destination")
+                .selected_text(&current)
+                .show_ui(ui, |ui| {
+                    for (panel, title, numeric) in targets {
+                        let kind = if *numeric { "values" } else { "plot" };
+                        ui.selectable_value(destination, Some(*panel), format!("{title} · {kind}"));
+                    }
+                });
+        });
+        Some(format!("Add to {current}"))
+    })
 }
 
 fn pane(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -1109,7 +1229,8 @@ impl Explorer {
                                 self.focus == Some(id),
                                 highlighted(ui, c, &row.leaf, tree && row.depth > 0),
                             )
-                            .truncate(),
+                            .truncate()
+                            .sense(egui::Sense::click_and_drag()),
                         )
                         .on_hover_text(format!(
                             "{}\n{} · {}\n{}",
@@ -1117,6 +1238,9 @@ impl Explorer {
                         ));
                     if response.clicked() {
                         self.focus = Some(id);
+                    }
+                    if response.drag_started() && c.facts.is_ok() {
+                        actions.drag = Some(id);
                     }
                     if self.scroll_target == Some(id) {
                         response.scroll_to_me(None);
@@ -1151,7 +1275,7 @@ impl Explorer {
                         if ui
                             .add_enabled(
                                 c.facts.is_ok(),
-                                icon_button(ToolbarIcon::Add, "Add to Measurement"),
+                                icon_button(ToolbarIcon::Add, &self.add_label),
                             )
                             .clicked()
                         {
@@ -1234,7 +1358,7 @@ impl Explorer {
                 if resolving {
                     "Preview change"
                 } else {
-                    "Add to Measurement"
+                    &self.add_label
                 },
                 row.facts.is_ok(),
             )

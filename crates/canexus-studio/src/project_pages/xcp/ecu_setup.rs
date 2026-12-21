@@ -1,0 +1,760 @@
+//! ECU setup in the Measurement setup dialog: firmware, route, identity and
+//! DAQ defaults of the project's XCP ECUs. These are set once per project,
+//! so they live here instead of on a page. Edits are staged as a project
+//! draft; Save Project publishes them. No ECU communication is started.
+
+use canexus_project::{xcp_ecu, MAX_NAME_LEN};
+use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
+use eframe::egui;
+use toml::{Table, Value};
+
+use super::ecu_create::{self, ResourceField};
+use crate::{project_ui::ProjectUi, toolbar_icons::ToolbarIcon};
+
+/// The ECUs tab of the Measurement setup dialog.
+#[derive(Default)]
+pub(crate) struct EcuSetup {
+    /// ECU shown in the editor.
+    selected: Option<String>,
+    form: Option<Form>,
+    create: Option<ecu_create::Draft>,
+    message: Option<(StatusKind, String)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Identity {
+    None,
+    Epk,
+    /// GET_ID build ID; kept as configured, not editable here.
+    BuildId,
+}
+
+#[derive(Default)]
+struct Range {
+    elf_start: String,
+    length: String,
+    extension: String,
+    ecu_start: String,
+}
+
+/// Editable copy of one ECU definition. Fields not shown here stay as they
+/// are in the original table.
+struct Form {
+    id: String,
+    original: Table,
+    name: String,
+    elf: ResourceField,
+    a2l: ResourceField,
+    can: bool,
+    channel: String,
+    master: String,
+    slave: String,
+    extended: bool,
+    timeout_ms: u64,
+    identity: Identity,
+    epk_address: String,
+    epk_length: u8,
+    epk_extension: String,
+    retry_initial_ms: u64,
+    retry_max_ms: u64,
+    event: String,
+    prescaler: u8,
+    with_measurement: bool,
+    ieee754: bool,
+    timestamp: bool,
+    ranges: Vec<Range>,
+    error: Option<String>,
+}
+
+fn hex(value: impl Into<u64>) -> String {
+    format!("{:X}", value.into())
+}
+
+fn parse_hex(field: &str, value: &str) -> Result<i64, String> {
+    let value = value.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    i64::from_str_radix(digits, 16).map_err(|_| format!("{field}: enter a hexadecimal number"))
+}
+
+impl Form {
+    fn new(id: &str, original: Table, ecu: &xcp_ecu::EcuDefinition) -> Self {
+        let transport = ecu.transport.as_ref();
+        let (identity, epk_address, epk_length, epk_extension) = match ecu.identity {
+            xcp_ecu::IdentityContract::None => (Identity::None, String::new(), 32, "0".into()),
+            xcp_ecu::IdentityContract::Epk {
+                address,
+                extension,
+                length,
+            } => (Identity::Epk, hex(address), length, hex(extension)),
+            xcp_ecu::IdentityContract::VendorGetIdBuildId { .. } => {
+                (Identity::BuildId, String::new(), 32, "0".into())
+            }
+        };
+        Self {
+            id: id.to_owned(),
+            original,
+            name: ecu.name.clone().unwrap_or_default(),
+            elf: ResourceField {
+                value: ecu.elf.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+            a2l: ResourceField {
+                value: ecu.a2l.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+            can: transport.is_some(),
+            channel: transport.map(|t| t.channel.clone()).unwrap_or_default(),
+            master: transport.map(|t| hex(t.master_id)).unwrap_or_default(),
+            slave: transport.map(|t| hex(t.slave_id)).unwrap_or_default(),
+            extended: transport.is_some_and(|t| t.extended),
+            timeout_ms: transport.map_or(1_000, |t| t.timeout_ms),
+            identity,
+            epk_address,
+            epk_length,
+            epk_extension,
+            retry_initial_ms: ecu.connection.retry_initial_ms,
+            retry_max_ms: ecu.connection.retry_max_ms,
+            event: ecu.daq.event.map(|e| e.to_string()).unwrap_or_default(),
+            prescaler: ecu.daq.prescaler,
+            with_measurement: ecu.daq.start == xcp_ecu::DaqStart::WithMeasurement,
+            ieee754: ecu.daq.ieee754,
+            timestamp: ecu.daq.timestamp,
+            ranges: ecu
+                .daq
+                .ranges
+                .iter()
+                .map(|range| Range {
+                    elf_start: hex(range.elf_start),
+                    length: range.length.to_string(),
+                    extension: hex(range.extension),
+                    ecu_start: range.ecu_start.map(hex).unwrap_or_default(),
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
+    /// The original table with the edited fields replaced, validated.
+    fn table(&self) -> Result<Table, String> {
+        let mut table = self.original.clone();
+        for (key, value) in [
+            ("name", self.name.trim()),
+            ("elf", self.elf.value.trim()),
+            ("a2l", self.a2l.value.trim()),
+        ] {
+            if value.is_empty() {
+                table.remove(key);
+            } else {
+                table.insert(key.into(), Value::String(value.into()));
+            }
+        }
+        if self.can {
+            let mut route = match table.remove("transport") {
+                Some(Value::Table(route)) => route,
+                _ => Table::new(),
+            };
+            route.insert("kind".into(), Value::String("xcp_can".into()));
+            route.insert("channel".into(), Value::String(self.channel.clone()));
+            route.insert(
+                "master_id".into(),
+                Value::Integer(parse_hex("Master CAN ID", &self.master)?),
+            );
+            route.insert(
+                "slave_id".into(),
+                Value::Integer(parse_hex("Slave CAN ID", &self.slave)?),
+            );
+            route.insert("extended".into(), Value::Boolean(self.extended));
+            route.insert("timeout_ms".into(), Value::Integer(self.timeout_ms as i64));
+            table.insert("transport".into(), Value::Table(route));
+        } else {
+            table.remove("transport");
+        }
+        match self.identity {
+            Identity::None => {
+                table.remove("identity");
+            }
+            Identity::Epk => {
+                let mut identity = Table::new();
+                identity.insert("kind".into(), Value::String("epk".into()));
+                identity.insert(
+                    "address".into(),
+                    Value::Integer(parse_hex("EPK address", &self.epk_address)?),
+                );
+                identity.insert("length".into(), Value::Integer(self.epk_length.into()));
+                let extension = parse_hex("EPK extension", &self.epk_extension)?;
+                if extension != 0 {
+                    identity.insert("extension".into(), Value::Integer(extension));
+                }
+                table.insert("identity".into(), Value::Table(identity));
+            }
+            Identity::BuildId => {}
+        }
+        let mut connection = match table.remove("connection") {
+            Some(Value::Table(connection)) => connection,
+            _ => Table::new(),
+        };
+        // Defaults stay implicit so an untouched definition is unchanged.
+        let defaults = xcp_ecu::ConnectionSettings::default();
+        for (key, value, default) in [
+            (
+                "retry_initial_ms",
+                self.retry_initial_ms,
+                defaults.retry_initial_ms,
+            ),
+            ("retry_max_ms", self.retry_max_ms, defaults.retry_max_ms),
+        ] {
+            if value != default || connection.contains_key(key) {
+                connection.insert(key.into(), Value::Integer(value as i64));
+            }
+        }
+        if !connection.is_empty() {
+            table.insert("connection".into(), Value::Table(connection));
+        }
+        let mut daq = Table::new();
+        if !self.event.trim().is_empty() {
+            let event = self
+                .event
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "DAQ event: enter a channel number (0–65535)")?;
+            daq.insert("event".into(), Value::Integer(event.into()));
+        }
+        daq.insert("prescaler".into(), Value::Integer(self.prescaler.into()));
+        daq.insert(
+            "start".into(),
+            Value::String(
+                if self.with_measurement {
+                    "with_measurement"
+                } else {
+                    "manual"
+                }
+                .into(),
+            ),
+        );
+        daq.insert("ieee754".into(), Value::Boolean(self.ieee754));
+        daq.insert("timestamp".into(), Value::Boolean(self.timestamp));
+        let ranges = self
+            .ranges
+            .iter()
+            .map(|range| {
+                let mut entry = Table::new();
+                entry.insert(
+                    "elf_start".into(),
+                    Value::Integer(parse_hex("ELF start", &range.elf_start)?),
+                );
+                let length = range
+                    .length
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| "Range length: enter a byte count".to_owned())?;
+                entry.insert("length".into(), Value::Integer(length));
+                if !range.extension.trim().is_empty() {
+                    let extension = parse_hex("Extension", &range.extension)?;
+                    if extension != 0 {
+                        entry.insert("extension".into(), Value::Integer(extension));
+                    }
+                }
+                if !range.ecu_start.trim().is_empty() {
+                    entry.insert(
+                        "ecu_start".into(),
+                        Value::Integer(parse_hex("ECU start", &range.ecu_start)?),
+                    );
+                }
+                Ok(Value::Table(entry))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if !ranges.is_empty() {
+            daq.insert("ranges".into(), Value::Array(ranges));
+        }
+        table.insert("daq".into(), Value::Table(daq));
+        let text = toml::to_string(&table).map_err(|error| error.to_string())?;
+        xcp_ecu::parse_ecu(&self.id, &text).map_err(|error| {
+            format!(
+                "{} is {}",
+                error.field,
+                match error.reason {
+                    xcp_ecu::EcuErrorReason::Missing => "missing".to_owned(),
+                    xcp_ecu::EcuErrorReason::OutOfRange => "out of range".to_owned(),
+                    other => format!("invalid ({other:?})"),
+                }
+            )
+        })?;
+        Ok(table)
+    }
+}
+
+impl EcuSetup {
+    /// Shows `ecu` the next time the tab is drawn.
+    pub(crate) fn select(&mut self, ecu: String) {
+        if self.selected.as_ref() != Some(&ecu) {
+            self.selected = Some(ecu);
+            self.form = None;
+            self.message = None;
+        }
+    }
+
+    /// Shows the ECU list and the editor of the selected ECU.
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui, project: &mut ProjectUi, measuring: bool) {
+        let Some(opened) = project.open_project() else {
+            ui.label("Open a project to configure its ECUs.");
+            return;
+        };
+        let channels: Vec<String> = opened.definition.channels.keys().cloned().collect();
+        let directory = opened.instance.context().project_dir().to_owned();
+        let tables = project.xcp_ecu_tables();
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|id| !tables.iter().any(|(other, _)| other == id))
+        {
+            self.selected = tables.first().map(|(id, _)| id.clone());
+            self.form = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("ECU");
+            let label = |id: &str| {
+                tables
+                    .iter()
+                    .find(|(other, _)| other == id)
+                    .and_then(|(_, table)| table.as_ref().ok())
+                    .and_then(|table| table.get("name"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| id.to_owned(), |name| format!("{name} ({id})"))
+            };
+            let before = self.selected.clone();
+            egui::ComboBox::from_id_salt("ecu-setup-select")
+                .selected_text(
+                    self.selected
+                        .as_deref()
+                        .map_or_else(|| "No ECU".to_owned(), label),
+                )
+                .show_ui(ui, |ui| {
+                    for (id, _) in &tables {
+                        ui.selectable_value(&mut self.selected, Some(id.clone()), label(id));
+                    }
+                });
+            if before != self.selected {
+                self.form = None;
+                self.message = None;
+            }
+            if ui
+                .add(crate::toolbar_icons::icon_button(
+                    ToolbarIcon::Add,
+                    "Add ECU…",
+                ))
+                .clicked()
+            {
+                if let Some(opened) = project.open_project() {
+                    self.create = Some(ecu_create::Draft::new(opened));
+                }
+            }
+            let mut auto_reload = project.auto_reload_elf();
+            if ui
+                .checkbox(&mut auto_reload, "Auto-reload firmware")
+                .on_hover_text("Reload ELF files automatically when they change on disk")
+                .changed()
+            {
+                project.set_auto_reload_elf(auto_reload);
+            }
+        });
+        if let Some(draft) = &mut self.create {
+            if draft.show(ui, project) {
+                self.create = None;
+                self.selected = None;
+            }
+        }
+        if tables.is_empty() {
+            components::note(
+                ui,
+                "No ECU yet. Add one with its firmware ELF and XCP route; pages then only need plots and value displays.",
+            );
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let table = match tables
+            .iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, t)| t)
+        {
+            Some(Ok(table)) => table.clone(),
+            Some(Err(error)) => {
+                components::status(
+                    ui,
+                    StatusKind::Error,
+                    &format!("Unreadable definition: {error}"),
+                );
+                return;
+            }
+            None => return,
+        };
+        if self.form.as_ref().is_none_or(|form| form.id != id) {
+            let text = toml::to_string(&table).unwrap_or_default();
+            match xcp_ecu::parse_ecu(&id, &text) {
+                Ok(ecu) => self.form = Some(Form::new(&id, table.clone(), &ecu)),
+                Err(error) => {
+                    components::status(
+                        ui,
+                        StatusKind::Error,
+                        &format!("Invalid definition: {} {:?}", error.field, error.reason),
+                    );
+                    return;
+                }
+            }
+        }
+        let form = self.form.as_mut().expect("set above");
+        if measuring {
+            components::note(
+                ui,
+                "Changes apply to the next measurement after Save Project; a running DAQ keeps its configuration.",
+            );
+        }
+        form_ui(ui, form, &channels, &directory);
+        // Compare meaning, not formatting: key order and implicit defaults
+        // are no change.
+        let parsed = |table: &Table| {
+            toml::to_string(table)
+                .ok()
+                .and_then(|text| xcp_ecu::parse_ecu(&id, &text).ok())
+        };
+        let changed = form
+            .table()
+            .ok()
+            .is_some_and(|edited| parsed(&edited) != parsed(&table));
+        ui.add_space(4.0);
+        let busy = project.workspace_busy();
+        let (apply, revert) = ui
+            .horizontal(|ui| {
+                (
+                    components::button(ui, ButtonKind::Primary, "Apply", changed && !busy)
+                        .on_hover_text("Stage the change; Save Project writes the ECU file")
+                        .clicked(),
+                    components::button(ui, ButtonKind::Secondary, "Revert", changed).clicked(),
+                )
+            })
+            .inner;
+        if apply {
+            match form.table().and_then(|edited| {
+                project
+                    .stage_xcp_ecu_edit(id.clone(), edited.clone())
+                    .map(|()| edited)
+            }) {
+                Ok(edited) => {
+                    form.original = edited;
+                    form.error = None;
+                    self.message = Some((
+                        StatusKind::Success,
+                        "Staged. Save Project to use it for the next measurement.".into(),
+                    ));
+                }
+                Err(error) => form.error = Some(error),
+            }
+        }
+        if revert {
+            self.form = None;
+            self.message = None;
+        }
+        if let Some(form) = &self.form {
+            if let Some(error) = &form.error {
+                components::status(ui, StatusKind::Error, error);
+            } else if let Err(error) = form.table() {
+                components::status(ui, StatusKind::Warning, &error);
+            }
+        }
+        if let Some((kind, message)) = &self.message {
+            components::status(ui, *kind, message);
+        }
+    }
+}
+
+fn form_ui(ui: &mut egui::Ui, form: &mut Form, channels: &[String], directory: &std::path::Path) {
+    components::section(ui, None, ToolbarIcon::Plugin, "Firmware", None, |ui| {
+        components::text_field(
+            ui,
+            "Display name",
+            egui::TextEdit::singleline(&mut form.name).char_limit(MAX_NAME_LEN),
+            false,
+        );
+        if let Err(error) = form.elf.show(
+            ui,
+            directory,
+            "ELF / DWARF",
+            "Choose firmware ELF",
+            &["elf", "axf", "out"],
+        ) {
+            form.error = Some(error);
+        }
+        if let Err(error) = form.a2l.show(ui, directory, "A2L", "Choose A2L", &["a2l"]) {
+            form.error = Some(error);
+        }
+    });
+    ui.add_space(4.0);
+    components::section(
+        ui,
+        None,
+        ToolbarIcon::Connect,
+        "XCP route and identity",
+        None,
+        |ui| {
+            components::checkbox(ui, &mut form.can, "XCP on Classic CAN");
+            if form.can {
+                egui::Grid::new("ecu-setup-route")
+                    .num_columns(4)
+                    .show(ui, |ui| {
+                        ui.label("Logical channel");
+                        egui::ComboBox::from_id_salt("ecu-setup-channel")
+                            .selected_text(if form.channel.is_empty() {
+                                "Select"
+                            } else {
+                                form.channel.as_str()
+                            })
+                            .show_ui(ui, |ui| {
+                                for channel in channels {
+                                    ui.selectable_value(
+                                        &mut form.channel,
+                                        channel.clone(),
+                                        channel,
+                                    );
+                                }
+                            });
+                        ui.label("Timeout (ms)");
+                        ui.add(
+                            egui::DragValue::new(&mut form.timeout_ms)
+                                .range(1..=xcp_ecu::MAX_TIMEOUT_MS),
+                        );
+                        ui.end_row();
+                        ui.label("Master ID (hex)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.master)
+                                .char_limit(10)
+                                .desired_width(80.0),
+                        );
+                        ui.label("Slave ID (hex)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.slave)
+                                .char_limit(10)
+                                .desired_width(80.0),
+                        );
+                        ui.end_row();
+                    });
+                components::checkbox(ui, &mut form.extended, "Extended CAN IDs (29-bit)");
+            }
+            ui.horizontal_wrapped(|ui| {
+            ui.label("Identity check").on_hover_text(
+                "Proves before DAQ that the ECU runs the loaded firmware. Without it, each measurement start asks for confirmation once per session.",
+            );
+            egui::ComboBox::from_id_salt("ecu-setup-identity")
+                .selected_text(match form.identity {
+                    Identity::None => "None",
+                    Identity::Epk => "EPK (A2L ADDR_EPK)",
+                    Identity::BuildId => "GET_ID build ID",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.identity, Identity::None, "None");
+                    ui.selectable_value(&mut form.identity, Identity::Epk, "EPK (A2L ADDR_EPK)");
+                });
+        });
+            match form.identity {
+                Identity::Epk => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Address (hex)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.epk_address)
+                                .char_limit(10)
+                                .desired_width(110.0),
+                        );
+                        ui.label("Length");
+                        ui.add(egui::DragValue::new(&mut form.epk_length).range(1..=128));
+                        ui.label("Extension (hex)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.epk_extension)
+                                .char_limit(2)
+                                .desired_width(28.0),
+                        );
+                    });
+                }
+                Identity::BuildId => {
+                    components::note(
+                        ui,
+                        "Build-ID ECUs measure from the XCP Session Manager expert widget.",
+                    );
+                }
+                Identity::None => {}
+            }
+        },
+    );
+    ui.add_space(4.0);
+    components::section(
+        ui,
+        None,
+        ToolbarIcon::Gauge,
+        "Measurement (dynamic DAQ)",
+        None,
+        |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "The DAQ list follows the XCP signals shown in plots and value displays.",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal_wrapped(|ui| {
+            ui.label("Start");
+            egui::ComboBox::from_id_salt("ecu-setup-start")
+                .selected_text(if form.with_measurement { "With the measurement" } else { "Manually" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.with_measurement, true, "With the measurement");
+                    ui.selectable_value(&mut form.with_measurement, false, "Manually");
+                });
+        })
+        .response
+        .on_hover_text(
+            "With the measurement: DAQ starts when the measurement starts and retries while the ECU does not answer. Manually: start it from the ECU chip in the status bar.",
+        );
+            egui::Grid::new("ecu-setup-daq")
+                .num_columns(4)
+                .show(ui, |ui| {
+                    ui.label("Event channel");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.event)
+                            .char_limit(5)
+                            .desired_width(60.0)
+                            .hint_text("e.g. 0"),
+                    );
+                    ui.label("Prescaler");
+                    ui.add(egui::DragValue::new(&mut form.prescaler).range(1..=255));
+                    ui.end_row();
+                    ui.label("Retry from (ms)");
+                    ui.add(
+                        egui::DragValue::new(&mut form.retry_initial_ms)
+                            .range(1..=xcp_ecu::MAX_RETRY_MS),
+                    );
+                    ui.label("up to (ms)");
+                    ui.add(
+                        egui::DragValue::new(&mut form.retry_max_ms)
+                            .range(1..=xcp_ecu::MAX_RETRY_MS),
+                    );
+                    ui.end_row();
+                });
+            ui.horizontal_wrapped(|ui| {
+                components::checkbox(ui, &mut form.timestamp, "ECU timestamps");
+                components::checkbox(ui, &mut form.ieee754, "IEEE-754 floats and 0/1 booleans");
+            });
+            ui.label("Readable address ranges").on_hover_text(
+            "Only variables inside these ranges are measured. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
+        );
+            let mut remove = None;
+            let field =
+                |ui: &mut egui::Ui, value: &mut String, width: f32, limit: usize, hint: &str| {
+                    ui.add_sized(
+                        [width, ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(value)
+                            .char_limit(limit)
+                            .hint_text(hint),
+                    );
+                };
+            for (index, range) in form.ranges.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.small("ELF start");
+                    field(ui, &mut range.elf_start, 96.0, 16, "70000000");
+                    ui.small("bytes");
+                    field(ui, &mut range.length, 72.0, 10, "4096");
+                    ui.small("ext");
+                    field(ui, &mut range.extension, 28.0, 2, "0");
+                    ui.small("ECU start");
+                    field(ui, &mut range.ecu_start, 96.0, 8, "same");
+                    if ui
+                        .add(crate::toolbar_icons::icon_button(
+                            ToolbarIcon::Close,
+                            "Remove",
+                        ))
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                form.ranges.remove(index);
+            }
+            if form.ranges.len() < xcp_ecu::MAX_DAQ_RANGES
+                && ui
+                    .add(crate::toolbar_icons::icon_button(
+                        ToolbarIcon::Add,
+                        "Add range",
+                    ))
+                    .clicked()
+            {
+                form.ranges.push(Range::default());
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEMO: &str = include_str!("../../../assets/demo-project/canexus/ecus/demo_ecu.toml");
+
+    fn form() -> Form {
+        let table: Table = DEMO.parse().unwrap();
+        let ecu = xcp_ecu::parse_ecu("demo_ecu", DEMO).unwrap();
+        Form::new("demo_ecu", table, &ecu)
+    }
+
+    #[test]
+    fn unchanged_form_reproduces_the_definition() {
+        let form = form();
+        let edited = form.table().unwrap();
+        let text = toml::to_string(&edited).unwrap();
+        let before = xcp_ecu::parse_ecu("demo_ecu", DEMO).unwrap();
+        let after = xcp_ecu::parse_ecu("demo_ecu", &text).unwrap();
+        assert_eq!(before, after);
+        let original: Table = DEMO.parse().unwrap();
+        assert_eq!(edited, original, "an untouched form must not add keys");
+    }
+
+    #[test]
+    fn edits_replace_only_their_fields_and_are_validated() {
+        let mut form = form();
+        form.with_measurement = false;
+        form.event = "3".into();
+        form.ranges.push(Range {
+            elf_start: "0xD0000000".into(),
+            length: "64".into(),
+            ..Default::default()
+        });
+        let edited = form.table().unwrap();
+        let ecu = xcp_ecu::parse_ecu("demo_ecu", &toml::to_string(&edited).unwrap()).unwrap();
+        assert_eq!(ecu.daq.start, xcp_ecu::DaqStart::Manual);
+        assert_eq!(ecu.daq.event, Some(3));
+        assert_eq!(ecu.daq.ranges.len(), 2);
+        assert!(matches!(
+            ecu.identity,
+            xcp_ecu::IdentityContract::Epk {
+                address: 0x8000_0014,
+                ..
+            }
+        ));
+        assert_eq!(ecu.connection.mode, xcp_ecu::ConnectionMode::Manual);
+
+        form.ranges[1].length = "0".into();
+        assert!(form.table().is_err(), "zero-length range must be rejected");
+        form.ranges[1].length = "64".into();
+        form.master = "xyz".into();
+        assert!(form.table().unwrap_err().contains("Master CAN ID"));
+    }
+
+    #[test]
+    fn identity_none_removes_the_identity_table() {
+        let mut form = form();
+        form.identity = Identity::None;
+        let edited = form.table().unwrap();
+        assert!(!edited.contains_key("identity"));
+    }
+}

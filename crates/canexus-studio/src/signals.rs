@@ -1816,6 +1816,46 @@ impl SignalWorkspace {
             .drop_catalog_binding(panel, binding, self.library.slots(), &catalog)
     }
 
+    /// The bindings of `panel` with `new` appended (duplicates skipped).
+    fn appended_bindings(
+        &self,
+        panel: Panel,
+        new: &[SignalBinding],
+    ) -> Result<Vec<SignalBinding>, &'static str> {
+        let view = self
+            .project_graphics
+            .as_ref()
+            .ok_or("Project measurement widgets are unavailable.")?
+            .instances
+            .iter()
+            .find(|view| view.panel == panel)
+            .ok_or("Destination widget is no longer available.")?;
+        let mut bindings = view.bindings.clone();
+        for binding in new {
+            if !binding.valid() {
+                return Err("Invalid signal binding.");
+            }
+            if !bindings.contains(binding) {
+                bindings.push(binding.clone());
+            }
+        }
+        if bindings.len() > MAX_SELECTED {
+            return Err("Signal binding limit reached.");
+        }
+        Ok(bindings)
+    }
+
+    /// Adds measurement bindings to a project plot or value display, for
+    /// example ELF variables chosen in the Symbol Explorer.
+    pub(crate) fn add_project_bindings(
+        &mut self,
+        panel: Panel,
+        new: &[SignalBinding],
+    ) -> Result<(), &'static str> {
+        let bindings = self.appended_bindings(panel, new)?;
+        self.install_graphics_bindings(panel, bindings)
+    }
+
     fn install_graphics_bindings(
         &mut self,
         panel: Panel,
@@ -1905,6 +1945,9 @@ impl SignalWorkspace {
                             *data_generation,
                         )
                         .map(|_| ()),
+                    DragPayload::Bindings(bindings) => {
+                        self.appended_bindings(panel, bindings).map(|_| ())
+                    }
                     _ => Err("Incompatible or stale selection"),
                 };
                 match result {
@@ -1936,6 +1979,9 @@ impl SignalWorkspace {
                         *revision,
                         *data_generation,
                     )
+                    .and_then(|bindings| self.install_graphics_bindings(panel, bindings)),
+                DragPayload::Bindings(bindings) => self
+                    .appended_bindings(panel, bindings)
                     .and_then(|bindings| self.install_graphics_bindings(panel, bindings)),
                 DragPayload::Move { .. } => {
                     Err("Drop measurement signals from the Signal Explorer or a Trace signal line.")
