@@ -161,6 +161,10 @@ pub enum TxError {
     Disposed,
     /// No active job has this id.
     UnknownJob(JobId),
+    /// Only active signal generators support pause and resume.
+    NotGenerator(JobId),
+    /// Resuming would exceed the scheduler's nanosecond time base.
+    GeneratorTimeOverflow(JobId),
     /// The job is not signal-driven.
     NotSignalDriven(JobId),
     /// No pending request has this id.

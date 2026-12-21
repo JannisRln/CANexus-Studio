@@ -807,3 +807,75 @@ fn huge_durations_saturate_instead_of_overflowing() {
     s.start(seq, &auth(), ms(2_000_000)).unwrap();
     assert!(s.poll(ms(2_000_001)).unwrap().is_empty());
 }
+
+#[test]
+fn generator_shares_due_order_and_preserves_request_identity_after_completion() {
+    use canexus_core::{
+        dbc::import::parse_dbc_source,
+        transmit::generator::{
+            CompiledGenerator, GeneratorRun, GeneratorTarget, SignalWaveform, Waveform,
+        },
+    };
+    let source = parse_dbc_source(
+        DbcSourceId::new(1),
+        true,
+        "BO_ 123 Test: 1 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+    )
+    .unwrap();
+    let id = CanId::standard(123).unwrap();
+    let program = CompiledGenerator::compile(
+        GeneratorTarget {
+            channel: CH0,
+            id,
+            flags: CanFrameFlags::CLASSIC,
+            message: source.message(id).unwrap(),
+        },
+        ms(10),
+        1,
+        &[SignalWaveform {
+            name: "A".into(),
+            waveform: Waveform::Constant(3.0),
+            phase_slots: 0,
+        }],
+    )
+    .unwrap();
+    let mut s = scheduler();
+    let cyclic_job = s.start(cyclic(123, 0, 10, None), &auth(), ms(0)).unwrap();
+    let generated = s
+        .start_generator(
+            program,
+            GeneratorRun {
+                initial_delay: ms(0),
+                cycles: std::num::NonZeroU32::new(2),
+            },
+            &auth(),
+            ms(0),
+        )
+        .unwrap();
+    let manual = s.start(oneshot(123), &auth(), ms(0)).unwrap();
+    let first = s.poll(ms(0)).unwrap();
+    assert_eq!(
+        first.iter().map(|r| r.job).collect::<Vec<_>>(),
+        [cyclic_job, generated, manual]
+    );
+    assert_eq!(
+        first.iter().map(|r| r.frame.data()[0]).collect::<Vec<_>>(),
+        [2, 3, 1]
+    );
+    let second = s.poll(ms(10)).unwrap();
+    assert_eq!(second.len(), 2);
+    let last = second[1];
+    assert_eq!(last.job, generated);
+    assert!(!s.is_generator(generated));
+    s.fail(last.request, TxFailure::Rejected).unwrap();
+    let events = kinds(&mut s);
+    let slots: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TxEventKind::Requested { generator_slot, .. } => Some(*generator_slot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slots, [None, Some(0), None, None, Some(1)]);
+    assert!(events.iter().any(|e| matches!(e, TxEventKind::Failed {job, request, ..} if *job == generated && *request == last.request)));
+}
