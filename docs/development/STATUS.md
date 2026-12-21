@@ -7,9 +7,13 @@
 - Tests: `legend_sits_beside_the_plot_on_either_side`, `b_and_f_keys_arrange_signals_only_in_the_plot_under_the_pointer`, `legend_side_round_trips_and_defaults_to_the_left`, `legend_entries_take_one_line_whatever_they_report`, `y_ticks_are_round_inside_the_range_and_never_empty`, `y_axis_follows_the_selected_signal_and_skips_hidden_ones`, `legend_columns_follow_the_choice_and_the_measurement`, `overview_*`, `value_zoom_*`, `area_zoom_*`, `the_same_signal_on_two_buses_*`. Manual (Linux, Xvfb, software GL, simulated demo ECU): legend on both sides, B, F and the legend menu. Local Linux: Clippy (workspace, `-D warnings`) and formatting pass; Studio tests 1212 passed, 0 failed; full workspace run before the one-line legend and later increments 2832 passed, 0 failed.
 - Owner confirmed the B/F behaviour. Remaining: the overview covers only the retained ring (16384 samples per signal by default), not evicted data; legend width and active signal are not saved; Windows and native desktop qualification.
 
+## DEV-014 — Hardware signal generator (In Progress)
+
+Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Physical bench acceptance remains open.
+
 ## DEV-014 — Signal Generator lifecycle (In Progress)
 
-Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Native acceptance and integration pending.
+Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Merged in #528 at `febd43bb`. Windows and Linux CI and native workflows passed on the PR and main.
 Linux isolated core workspace (same sources and locked dependency versions), Rust 1.100.0. `cargo test --offline -p canexus-core --lib --test transmit_scheduler` passed 330 unit and 28 integration tests, 22 ignored. Clippy with `-D warnings` passed for these targets. See [generator guide](DEV-014-signal-generator.md) for behavior and remaining gates.
 
 

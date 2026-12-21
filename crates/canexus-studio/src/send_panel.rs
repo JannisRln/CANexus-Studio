@@ -1706,6 +1706,7 @@ mod tests {
         panel.save_list(&path);
         panel.rows[0].name = "Changed".into();
         panel.status.active.push(crate::send_engine::ActiveRow {
+            channel: 0,
             row: panel.rows[0].id,
             kind: TxJobKind::Cyclic,
             generator: false,

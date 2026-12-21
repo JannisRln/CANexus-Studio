@@ -129,7 +129,7 @@ pub enum InteractiveAction {
 }
 
 impl InteractiveAction {
-    /// The desktop retains its virtual-only waveform qualification gate.
+    /// Whether a single or grouped start contains a compiled waveform.
     #[must_use]
     pub fn contains_waveform(&self) -> bool {
         match self {

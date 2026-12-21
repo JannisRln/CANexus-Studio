@@ -80,7 +80,7 @@ Starts and live updates check the exact endpoint grants at worker dispatch,
 and scheduler admission checks channel authorization again. No configuration
 load, widget creation, enable toggle or readiness transition transmits.
 The existing protected CANopen ownership restrictions remain in force.
-Physical waveform use remains gated to Virtual CAN until qualification.
+Compiled waveforms use the same authorized TX endpoints as other jobs (DEV-014). Physical bench qualification remains open.
 
 Central Stop All withdraws work across producers without revoking readiness.
 Disarm, session disposal, project change, adapter loss and bus-off use the
