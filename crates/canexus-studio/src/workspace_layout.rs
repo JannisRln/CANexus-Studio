@@ -1610,6 +1610,7 @@ mod tests {
             follow: false,
             follow_window: 12.5,
             legend: crate::plot::LegendSide::Right,
+            legend_columns: vec![crate::plot::LegendColumn::Mean],
             overview: false,
             numeric_precision: Some(4),
             binding_display: vec![crate::plot::BindingDisplay {

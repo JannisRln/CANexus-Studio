@@ -6,7 +6,7 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::toolbar_icons::{compact_icon, ToolbarIcon};
+use crate::toolbar_icons::ToolbarIcon;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -56,6 +56,15 @@ const BOTTOM_MARGIN: f32 = 20.0;
 const LEGEND_WIDTH: f32 = 220.0;
 const MIN_LEGEND_WIDTH: f32 = 96.0;
 const MAX_LEGEND_FRACTION: f32 = 0.45;
+/// Largest share while the legend also shows measurement columns.
+const MAX_WIDE_LEGEND_FRACTION: f32 = 0.6;
+const LEGEND_COLUMN_WIDTH: f32 = 70.0;
+const LEGEND_COLUMN_GAP: f32 = 4.0;
+/// Row menu and warning icon.
+const LEGEND_ACTIONS_WIDTH: f32 = 42.0;
+/// Colour key, name, value and row actions of a legend with columns; a
+/// narrower legend scrolls sideways.
+const LEGEND_FIXED_WIDTH: f32 = 150.0;
 /// Draggable strip between the legend and the plot.
 const SPLITTER_WIDTH: f32 = 6.0;
 
@@ -254,6 +263,88 @@ impl LegendSide {
     }
 }
 
+/// Optional legend column with a measurement of each signal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegendColumn {
+    /// Value at measurement cursor A.
+    CursorA,
+    /// Value at measurement cursor B.
+    CursorB,
+    /// Smallest sample.
+    Minimum,
+    /// Largest sample.
+    Maximum,
+    /// Arithmetic sample mean.
+    Mean,
+    /// Last minus first sample.
+    Difference,
+    /// Number of valid samples.
+    Count,
+}
+
+impl LegendColumn {
+    /// Every column in display order.
+    const ALL: [Self; 7] = [
+        Self::CursorA,
+        Self::CursorB,
+        Self::Minimum,
+        Self::Maximum,
+        Self::Mean,
+        Self::Difference,
+        Self::Count,
+    ];
+    /// Shown while measuring if the user chose no column.
+    const MEASURING: [Self; 4] = [Self::Minimum, Self::Maximum, Self::Mean, Self::Difference];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::CursorA => "A",
+            Self::CursorB => "B",
+            Self::Minimum => "Min",
+            Self::Maximum => "Max",
+            Self::Mean => "Mean",
+            Self::Difference => "Δ",
+            Self::Count => "n",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::CursorA => "Value at cursor A",
+            Self::CursorB => "Value at cursor B",
+            Self::Minimum => "Minimum",
+            Self::Maximum => "Maximum",
+            Self::Mean => "Arithmetic sample mean",
+            Self::Difference => "Difference, last − first sample",
+            Self::Count => "Number of valid samples",
+        }
+    }
+
+    fn needs_cursors(self) -> bool {
+        matches!(self, Self::CursorA | Self::CursorB)
+    }
+
+    fn text(self, result: &RangeSummary) -> String {
+        let missing = || "–".to_owned();
+        let value = |value: Option<f64>| value.map_or_else(missing, format_value);
+        let stats = result.statistics;
+        match self {
+            Self::CursorA => value(result.ends[0]),
+            Self::CursorB => value(result.ends[1]),
+            Self::Minimum => value(stats.map(|stats| stats.minimum)),
+            Self::Maximum => value(stats.map(|stats| stats.maximum)),
+            Self::Mean => value(stats.map(|stats| stats.mean)),
+            Self::Difference => stats.map_or_else(missing, |stats| {
+                stats
+                    .endpoint_difference
+                    .map_or_else(|| "overflow".to_owned(), format_value)
+            }),
+            Self::Count => stats.map_or(0, |stats| stats.count).to_string(),
+        }
+    }
+}
+
 /// Widget area below the toolbar, split into legend, splitter and plot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BodyLayout {
@@ -264,8 +355,8 @@ struct BodyLayout {
 
 /// Places the legend beside the plot. The legend never takes more than
 /// [`MAX_LEGEND_FRACTION`] of the width, so narrow widgets keep their traces.
-fn body_layout(body: Rect, side: LegendSide, wanted: f32) -> BodyLayout {
-    let width = legend_width(body.width(), wanted);
+fn body_layout(body: Rect, side: LegendSide, wanted: f32, columns: usize) -> BodyLayout {
+    let width = legend_width(body.width(), wanted, columns);
     let column = |left: f32, right: f32| {
         Rect::from_min_max(Pos2::new(left, body.top()), Pos2::new(right, body.bottom()))
     };
@@ -284,9 +375,24 @@ fn body_layout(body: Rect, side: LegendSide, wanted: f32) -> BodyLayout {
     }
 }
 
-fn legend_width(available: f32, wanted: f32) -> f32 {
-    let max = (available * MAX_LEGEND_FRACTION).max(0.0);
-    wanted.clamp(MIN_LEGEND_WIDTH.min(max), max)
+/// Extra legend width for the measurement columns, including the space that
+/// their fixed value and action cells take from the name.
+fn columns_width(columns: usize) -> f32 {
+    if columns == 0 {
+        return 0.0;
+    }
+    50.0 + columns as f32 * (LEGEND_COLUMN_WIDTH + LEGEND_COLUMN_GAP)
+}
+
+/// Legend width for `wanted` points of name and value plus the columns.
+fn legend_width(available: f32, wanted: f32, columns: usize) -> f32 {
+    let fraction = if columns == 0 {
+        MAX_LEGEND_FRACTION
+    } else {
+        MAX_WIDE_LEGEND_FRACTION
+    };
+    let max = (available * fraction).max(0.0);
+    (wanted + columns_width(columns)).clamp(MIN_LEGEND_WIDTH.min(max), max)
 }
 
 /// Stable signal binding, independent of the catalog's runtime import ID.
@@ -407,6 +513,9 @@ pub(crate) struct PlotPreferences {
     pub(crate) follow_window: f64,
     #[serde(default, skip_serializing_if = "LegendSide::is_default")]
     pub(crate) legend: LegendSide,
+    /// Chosen measurement columns of the legend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) legend_columns: Vec<LegendColumn>,
     /// Shows the strip with the complete retained time range.
     #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
     pub(crate) overview: bool,
@@ -426,6 +535,7 @@ impl Default for PlotPreferences {
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             legend: LegendSide::default(),
+            legend_columns: Vec::new(),
             overview: true,
             numeric_precision: None,
             bindings: Vec::new(),
@@ -438,6 +548,8 @@ impl PlotPreferences {
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
             && self.numeric_precision.is_none_or(|digits| digits <= 9)
+            && (1..self.legend_columns.len())
+                .all(|end| !self.legend_columns[..end].contains(&self.legend_columns[end]))
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
             && self.binding_display.len() <= self.bindings.len()
@@ -527,6 +639,8 @@ pub struct PlotState {
     pub follow_window: f64,
     /// Side of the traces that shows the legend.
     pub legend: LegendSide,
+    /// Chosen legend columns; see [`PlotState::columns`].
+    legend_columns: Vec<LegendColumn>,
     legend_width: f32,
     /// Signal chosen by the user; see [`PlotState::active_index`].
     active: Option<SeriesId>,
@@ -557,6 +671,7 @@ impl Default for PlotState {
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             legend: LegendSide::default(),
+            legend_columns: Vec::new(),
             legend_width: LEGEND_WIDTH,
             active: None,
             drag: None,
@@ -652,6 +767,7 @@ impl PlotState {
             follow: self.follow,
             follow_window: self.follow_window,
             legend: self.legend,
+            legend_columns: self.legend_columns.clone(),
             overview: self.show_overview,
             numeric_precision: None,
             bindings: Vec::new(),
@@ -667,6 +783,7 @@ impl PlotState {
         self.follow = preferences.follow;
         self.follow_window = preferences.follow_window;
         self.legend = preferences.legend;
+        self.legend_columns.clone_from(&preferences.legend_columns);
         self.show_overview = preferences.overview;
     }
 
@@ -959,6 +1076,8 @@ struct RangeSamples {
     values: Vec<f64>,
     invalid: usize,
     outside_extent: bool,
+    /// Values at the start and end of the range as given (cursors A and B).
+    ends: [Option<f64>; 2],
 }
 
 #[derive(Debug)]
@@ -966,6 +1085,8 @@ struct RangeSummary {
     statistics: Option<SampleStatistics>,
     invalid: usize,
     outside_extent: bool,
+    /// Values at the start and end of the range as given (cursors A and B).
+    ends: [Option<f64>; 2],
 }
 
 impl RangeSamples {
@@ -974,6 +1095,7 @@ impl RangeSamples {
             statistics: summarize(&self.values).ok(),
             invalid: self.invalid,
             outside_extent: self.outside_extent,
+            ends: self.ends,
         }
     }
 }
@@ -999,6 +1121,7 @@ fn range_samples(samples: &VecDeque<Sample>, range: (f64, f64)) -> RangeSamples 
         values,
         invalid,
         outside_extent,
+        ends: [None; 2],
     }
 }
 
@@ -1035,6 +1158,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
     let mut windows = Vec::new();
     let mut legend = Vec::new();
     let mut measurements = Vec::new();
+    let statistics = plot.statistics_range(view);
     let xcp = state.xcp_catalog();
     for series in state
         .series()
@@ -1042,8 +1166,15 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         .filter(|series| plot.includes(&series.meta.key))
     {
         let samples = series.samples();
-        if let Some(range) = plot.measurement {
-            measurements.push(range_samples(samples, range));
+        if let Some(range) = statistics {
+            let mut result = range_samples(samples, range);
+            result.ends = [range.0, range.1].map(|t| {
+                series
+                    .sample_at(t)
+                    .filter(|sample| plottable(sample))
+                    .map(Sample::value)
+            });
+            measurements.push(result);
         }
         let first = samples.partition_point(|sample| sample.t < view.0);
         let last = samples.partition_point(|sample| sample.t <= view.1);
@@ -1117,11 +1248,12 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             continue;
         }
         windows.push((meta.color, Vec::new()));
-        if plot.measurement.is_some() {
+        if statistics.is_some() {
             measurements.push(RangeSamples {
                 values: Vec::new(),
                 invalid: 0,
                 outside_extent: true,
+                ends: [None; 2],
             });
         }
         legend.push(LegendEntry {
@@ -1291,21 +1423,9 @@ impl PlotState {
             if ds::button(ui, ButtonKind::Quiet, "Reset view", true).clicked() {
                 self.reset_view();
             }
-            let (icon, name, side) = match self.legend {
-                LegendSide::Left => (
-                    ToolbarIcon::DockRight,
-                    "Move legend to the right",
-                    LegendSide::Right,
-                ),
-                LegendSide::Right => (
-                    ToolbarIcon::DockLeft,
-                    "Move legend to the left",
-                    LegendSide::Left,
-                ),
-            };
-            if compact_icon(ui, icon, name, name).clicked() {
-                self.legend = side;
-            }
+            ds::form_menu(ui, "Legend", |ui| self.legend_settings(ui))
+                .response
+                .on_hover_text("Side and measurement columns of the legend");
             if ds::toggle_button(ui, self.show_overview, "Overview", true)
                 .on_hover_text("Show all retained data below the plot")
                 .clicked()
@@ -1341,7 +1461,7 @@ impl PlotState {
             });
         });
         let available = ui.available_width();
-        let legend = legend_width(available, self.legend_width);
+        let legend = legend_width(available, self.legend_width, self.columns().len());
         let width = (available - legend - SPLITTER_WIDTH - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
             ui.horizontal_wrapped(|ui| {
@@ -1393,9 +1513,6 @@ impl PlotState {
             show_empty_bindings(ui);
             return removed;
         }
-        if self.measurement.is_some() {
-            show_measurements(ui, &frame);
-        }
         if frame.mixed_clock_domains {
             ui.weak("Multiple source clocks · displayed timeline is not proof of synchronization.");
         }
@@ -1419,7 +1536,8 @@ impl PlotState {
             ui.available_height().max(1.0),
         );
         let (body, _) = ui.allocate_exact_size(size, Sense::hover());
-        let mut layout = body_layout(body, self.legend, self.legend_width);
+        let columns = self.columns().len();
+        let mut layout = body_layout(body, self.legend, self.legend_width, columns);
         let splitter = ui
             .interact(
                 layout.splitter,
@@ -1435,8 +1553,11 @@ impl PlotState {
                 LegendSide::Left => pointer.x - body.left(),
                 LegendSide::Right => body.right() - pointer.x,
             };
-            self.legend_width = legend_width(body.width(), wanted - SPLITTER_WIDTH / 2.0);
-            layout = body_layout(body, self.legend, self.legend_width);
+            let wanted = wanted - SPLITTER_WIDTH / 2.0 - columns_width(columns);
+            self.legend_width = (legend_width(body.width(), wanted, columns)
+                - columns_width(columns))
+            .max(MIN_LEGEND_WIDTH);
+            layout = body_layout(body, self.legend, self.legend_width, columns);
         }
         let tokens = design_system::theme_for(ui.visuals());
         ui.painter().vline(
@@ -1554,28 +1675,99 @@ impl PlotState {
 
     /// One line per signal: colour key, name, value at the cursor and menu.
     fn show_legend(&mut self, ui: &mut egui::Ui, frame: &Frame, removed: &mut Vec<SignalKey>) {
-        egui::ScrollArea::vertical()
+        // A frame captured before a toolbar change may lack the statistics.
+        let columns = if frame.measurements.is_empty() {
+            Vec::new()
+        } else {
+            self.columns()
+        };
+        egui::ScrollArea::new([!columns.is_empty(), true])
             .id_salt("plot-legend")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if !columns.is_empty() {
+                    let needed = LEGEND_FIXED_WIDTH + columns_width(columns.len());
+                    ui.set_width(ui.available_width().max(needed));
+                    self.show_legend_header(ui, &columns);
+                }
                 let active = self.active_index(&frame.legend);
                 for (index, (entry, trace)) in frame.legend.iter().zip(&frame.traces).enumerate() {
+                    let row = LegendRow {
+                        entry,
+                        trace,
+                        active: active == Some(index),
+                        columns: &columns,
+                        result: frame.measurements.get(index),
+                    };
                     ui.push_id((&entry.key, index), |ui| {
-                        self.show_legend_entry(ui, entry, trace, active == Some(index), removed);
+                        self.show_legend_entry(ui, &row, removed);
                     });
                 }
             });
     }
 
+    fn show_legend_header(&self, ui: &mut egui::Ui, columns: &[LegendColumn]) {
+        let (title, range) = if self.measurement.is_some() {
+            ("A … B", "between cursors A and B")
+        } else {
+            ("Visible range", "in the visible time range")
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = LEGEND_COLUMN_GAP;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                legend_cell(ui, LEGEND_ACTIONS_WIDTH, |_| {});
+                for column in columns.iter().rev() {
+                    legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
+                        ui.weak(column.title()).on_hover_text(format!(
+                            "{} {range}, from retained samples",
+                            column.description()
+                        ));
+                    });
+                }
+                legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
+                    ui.weak("Value")
+                        .on_hover_text("At the pointer or pinned cursor, otherwise the latest");
+                });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(title).weak()).truncate())
+                        .on_hover_text(format!("Statistics {range}"));
+                });
+            });
+        });
+    }
+
+    fn legend_settings(&mut self, ui: &mut egui::Ui) {
+        ds::radio(ui, &mut self.legend, LegendSide::Left, "Left of the plot");
+        ds::radio(ui, &mut self.legend, LegendSide::Right, "Right of the plot");
+        ui.separator();
+        ui.strong("Columns")
+            .on_hover_text("Between cursors A and B while measuring, otherwise the visible range");
+        for column in LegendColumn::ALL {
+            let mut shown = self.legend_columns.contains(&column);
+            let label = format!("{} · {}", column.title(), column.description());
+            if ds::checkbox(ui, &mut shown, &label).changed() {
+                self.legend_columns.retain(|other| *other != column);
+                if shown {
+                    self.legend_columns.push(column);
+                }
+            }
+        }
+    }
+
     fn show_legend_entry(
         &mut self,
         ui: &mut egui::Ui,
-        entry: &LegendEntry,
-        trace: &Trace,
-        active: bool,
+        row: &LegendRow<'_>,
         removed: &mut Vec<SignalKey>,
     ) {
+        let LegendRow {
+            entry,
+            trace,
+            active,
+            columns,
+            result,
+        } = *row;
         let color = palette(entry.color, ui.visuals().dark_mode);
         let name = entry.label.as_str();
         let mut visible = !self.hidden.contains(&entry.key);
@@ -1601,6 +1793,17 @@ impl PlotState {
             if entry.evicted > 0 {
                 ui.weak(format!("{} older samples evicted", entry.evicted));
             }
+            if let Some(result) = result.filter(|_| !columns.is_empty()) {
+                if result.invalid > 0 {
+                    ui.weak(format!(
+                        "Statistics: {} non-plottable samples excluded",
+                        result.invalid
+                    ));
+                }
+                if result.outside_extent {
+                    ui.weak("Statistics: range extends beyond retained samples");
+                }
+            }
         };
         let warning = legend_warning(entry);
         if active {
@@ -1613,7 +1816,7 @@ impl PlotState {
         }
         // Everything stays on one line; long texts are cut and shown on hover.
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = LEGEND_COLUMN_GAP;
             if color_key(ui, color, visible, name).clicked() {
                 visible = !visible;
                 if visible {
@@ -1624,34 +1827,71 @@ impl PlotState {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let menu_name = format!("Y scale and actions for {name}");
-                let menu = ds::form_menu(ui, egui::RichText::new("…").small(), |ui| {
-                    self.legend_menu(ui, entry, trace, removed);
-                });
-                menu.response.clone().accessible_name(menu_name.clone());
-                menu.response.on_hover_text(menu_name);
-                if let Some(warning) = &warning {
-                    warning_icon(ui, warning);
+                let mut actions = |ui: &mut egui::Ui| {
+                    let menu = ds::form_menu(ui, egui::RichText::new("…").small(), |ui| {
+                        self.legend_menu(ui, entry, trace, removed);
+                    });
+                    menu.response.clone().accessible_name(menu_name.clone());
+                    menu.response.on_hover_text(menu_name.as_str());
+                    if let Some(warning) = &warning {
+                        warning_icon(ui, warning);
+                    }
+                };
+                if columns.is_empty() {
+                    actions(ui);
+                } else {
+                    // Fixed cells keep the numbers of all rows aligned.
+                    legend_cell(ui, LEGEND_ACTIONS_WIDTH, actions);
                 }
-                let marker =
-                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
-                if !marker.label().is_empty() {
-                    ui.weak(marker.label());
+                let number = |ui: &mut egui::Ui, text: &str| {
+                    let text = egui::RichText::new(text).monospace();
+                    ui.add(egui::Label::new(text).truncate())
+                };
+                if let Some(result) = result.filter(|_| visible) {
+                    for column in columns.iter().rev() {
+                        legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
+                            let text = column.text(result);
+                            number(ui, &text).on_hover_text(format!(
+                                "{}: {text} {}",
+                                column.description(),
+                                entry.unit
+                            ));
+                        });
+                    }
                 }
                 if visible {
-                    // The value yields to the name when the column is narrow.
-                    let value = egui::vec2(ui.available_width() * 0.6, ui.available_height());
-                    ui.allocate_ui_with_layout(
-                        value,
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let text = egui::RichText::new(&entry.readout).monospace();
-                            ui.add(egui::Label::new(text).truncate())
-                                .on_hover_ui(details);
-                        },
-                    );
+                    // The value yields to the name when the legend is narrow.
+                    let width = if columns.is_empty() {
+                        ui.available_width() * 0.6
+                    } else {
+                        LEGEND_COLUMN_WIDTH
+                    };
+                    let value = |ui: &mut egui::Ui| {
+                        number(ui, &entry.readout).on_hover_ui(details);
+                    };
+                    if columns.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, ui.available_height()),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            value,
+                        );
+                    } else {
+                        legend_cell(ui, width, value);
+                    }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let mut text = egui::RichText::new(name);
+                    // A cut path keeps its telling end: `speed` of `engine.speed`.
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let full = ui
+                        .painter()
+                        .layout_no_wrap(name.to_owned(), font, Color32::PLACEHOLDER)
+                        .size()
+                        .x;
+                    let shown = match name.rsplit_once('.') {
+                        Some((_, end)) if full > ui.available_width() => end,
+                        _ => name,
+                    };
+                    let mut text = egui::RichText::new(shown);
                     if !visible {
                         text = text.weak();
                     } else if active {
@@ -1667,6 +1907,11 @@ impl PlotState {
                             format!("Y axis for {name}"),
                         )
                     });
+                    let marker =
+                        crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                    if !marker.label().is_empty() {
+                        ui.weak(marker.label());
+                    }
                     if response.has_focus() {
                         let stroke = ui.visuals().selection.stroke;
                         ui.painter().rect_stroke(
@@ -1767,6 +2012,27 @@ impl PlotState {
             }
         }
         best.map(|(_, entry)| entry.id())
+    }
+
+    /// Legend columns to show now. Measuring without a chosen column shows the
+    /// basic statistics; cursor columns need the measurement cursors.
+    fn columns(&self) -> Vec<LegendColumn> {
+        let measuring = self.measurement.is_some();
+        if measuring && self.legend_columns.is_empty() {
+            return LegendColumn::MEASURING.to_vec();
+        }
+        LegendColumn::ALL
+            .into_iter()
+            .filter(|column| self.legend_columns.contains(column))
+            .filter(|column| measuring || !column.needs_cursors())
+            .collect()
+    }
+
+    /// Range of the statistics: between the cursors, otherwise the visible
+    /// range if a column shows it.
+    fn statistics_range(&self, view: (f64, f64)) -> Option<(f64, f64)> {
+        self.measurement
+            .or_else(|| (!self.columns().is_empty()).then_some(view))
     }
 
     /// Index of the signal whose scale labels the Y axis: the selected one, or
@@ -2150,62 +2416,6 @@ impl PlotState {
     }
 }
 
-/// Statistics between the measurement cursors, one line per signal. The table
-/// scrolls so that the plot keeps most of the height.
-fn show_measurements(ui: &mut egui::Ui, frame: &Frame) {
-    let height = (ui.available_height() * 0.3).clamp(40.0, 140.0);
-    egui::ScrollArea::both()
-        .id_salt("plot-measurements")
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            egui::Grid::new("plot-measurement-table")
-                .striped(true)
-                .spacing(egui::vec2(16.0, 1.0))
-                .min_row_height(0.0)
-                .show(ui, |ui| {
-                    ui.weak("Signal").on_hover_text(
-                        "Retained samples between A and B only; arithmetic sample mean; \
-                         Δ = last − first",
-                    );
-                    for title in ["n", "Min", "Max", "Mean", "Δ", "Unit", ""] {
-                        ui.weak(title);
-                    }
-                    ui.end_row();
-                    for (entry, result) in frame.legend.iter().zip(&frame.measurements) {
-                        ui.label(&entry.label).on_hover_text(&entry.title);
-                        if let Some(stats) = result.statistics {
-                            ui.monospace(stats.count.to_string());
-                            for value in [stats.minimum, stats.maximum, stats.mean] {
-                                ui.monospace(format_value(value));
-                            }
-                            ui.monospace(
-                                stats
-                                    .endpoint_difference
-                                    .map_or_else(|| "overflow".to_owned(), format_value),
-                            );
-                        } else {
-                            ui.monospace("0");
-                            for _ in 0..4 {
-                                ui.monospace("–");
-                            }
-                        }
-                        ui.label(&entry.unit);
-                        let mut notes = Vec::new();
-                        if result.invalid > 0 {
-                            notes
-                                .push(format!("{} non-plottable samples excluded", result.invalid));
-                        }
-                        if result.outside_extent {
-                            notes.push("Range extends beyond retained samples".to_owned());
-                        }
-                        ui.weak(notes.join(" · "));
-                        ui.end_row();
-                    }
-                });
-        });
-}
-
 /// Horizontal position of time `t` when `view` spans `area`.
 fn time_to_x(t: f64, view: (f64, f64), area: Rect) -> f32 {
     area.left() + axis_fraction(t, view.0, view.1) * area.width()
@@ -2225,6 +2435,28 @@ fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f
     let range = (at - span * anchor, at + span * (1.0 - anchor));
     let resolvable = span > 1e-12 * lo.abs().max(hi.abs());
     (resolvable && valid_y_range(range.0, range.1)).then_some(range)
+}
+
+/// Everything one legend line shows.
+#[derive(Clone, Copy)]
+struct LegendRow<'a> {
+    entry: &'a LegendEntry,
+    trace: &'a Trace,
+    active: bool,
+    columns: &'a [LegendColumn],
+    result: Option<&'a RangeSummary>,
+}
+
+/// Right-aligned legend cell of fixed width.
+fn legend_cell(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.available_height()),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            contents(ui);
+        },
+    );
 }
 
 /// Reasons to distrust a legend value, or `None` for fresh valid data. States
@@ -2597,11 +2829,11 @@ mod tests {
     fn legend_sits_beside_the_plot_on_either_side() {
         for width in [200.0, 300.0, 1200.0] {
             let body = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(width, 200.0));
-            let left = body_layout(body, LegendSide::Left, LEGEND_WIDTH);
+            let left = body_layout(body, LegendSide::Left, LEGEND_WIDTH, 0);
             assert_eq!(left.legend.left(), body.left());
             assert!(left.legend.right() < left.plot.left());
             assert_eq!(left.plot.right(), body.right());
-            let right = body_layout(body, LegendSide::Right, LEGEND_WIDTH);
+            let right = body_layout(body, LegendSide::Right, LEGEND_WIDTH, 0);
             assert_eq!(right.plot.left(), body.left());
             assert!(right.plot.right() < right.legend.left());
             assert_eq!(right.legend.right(), body.right());
@@ -2611,8 +2843,10 @@ mod tests {
                 assert_eq!(layout.plot.height(), body.height());
             }
         }
-        assert_eq!(legend_width(1200.0, 1.0), MIN_LEGEND_WIDTH);
-        assert_eq!(legend_width(1000.0, 1e6), 450.0);
+        assert_eq!(legend_width(1200.0, 1.0, 0), MIN_LEGEND_WIDTH);
+        assert_eq!(legend_width(1000.0, 1e6, 0), 450.0);
+        assert_eq!(legend_width(1000.0, 200.0, 2), 200.0 + columns_width(2));
+        assert_eq!(legend_width(1000.0, 200.0, 7), 600.0);
     }
 
     /// Hub with two selected demo signals and decoded samples.
@@ -2738,15 +2972,28 @@ mod tests {
             Some("Stale · 3 non-valid readings")
         );
         plot.hidden.insert(frame.legend[1].key.clone());
+        let result = range_samples(&VecDeque::new(), (0.0, 1.0)).summarize();
         let ctx = egui::Context::default();
         crate::design_system::legacy_host::configure_theme(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for width in [MIN_LEGEND_WIDTH, LEGEND_WIDTH] {
+            let measuring = LegendColumn::MEASURING;
+            for (width, columns) in [
+                (MIN_LEGEND_WIDTH, &measuring[..0]),
+                (LEGEND_WIDTH, &measuring[..0]),
+                (LEGEND_FIXED_WIDTH + columns_width(4), &measuring[..]),
+            ] {
                 ui.set_max_width(width);
                 for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
                     let height = ui
                         .push_id((&entry.key, width as u32), |ui| {
-                            plot.show_legend_entry(ui, entry, trace, true, &mut Vec::new());
+                            let row = LegendRow {
+                                entry,
+                                trace,
+                                active: true,
+                                columns,
+                                result: Some(&result),
+                            };
+                            plot.show_legend_entry(ui, &row, &mut Vec::new());
                         })
                         .response
                         .rect
@@ -2929,6 +3176,42 @@ mod tests {
         assert_eq!(plot.active_index(&frame.legend), Some(1));
         plot.active = Some(frame.legend[0].id());
         assert_eq!(plot.active_index(&frame.legend), Some(0));
+    }
+
+    #[test]
+    fn legend_columns_follow_the_choice_and_the_measurement() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState::default();
+        plot.fit();
+        let frame = |plot: &PlotState| hub.with_state(|state| build_frame(state, plot, 50, None));
+        assert!(plot.columns().is_empty());
+        assert!(frame(&plot).measurements.is_empty());
+        // A measurement shows the basic statistics without any setup.
+        plot.measurement = Some((0.1, 0.3));
+        assert_eq!(plot.columns(), LegendColumn::MEASURING);
+        // A choice wins and keeps the fixed order.
+        plot.legend_columns = vec![LegendColumn::Count, LegendColumn::CursorA];
+        assert_eq!(plot.columns(), [LegendColumn::CursorA, LegendColumn::Count]);
+        let measured = frame(&plot);
+        assert_eq!(LegendColumn::CursorA.text(&measured.measurements[0]), "9");
+        let count = |frame: &Frame| frame.measurements[0].statistics.unwrap().count;
+        // Without cursors the visible range counts and cursor columns vanish.
+        plot.measurement = None;
+        assert_eq!(plot.columns(), [LegendColumn::Count]);
+        assert!(count(&frame(&plot)) > count(&measured));
+
+        let preferences = plot.preferences();
+        assert!(preferences.valid());
+        let encoded = serde_json::to_string(&preferences).unwrap();
+        let decoded: PlotPreferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, preferences);
+        let mut repeated = preferences;
+        repeated.legend_columns = vec![LegendColumn::Mean; 2];
+        assert!(!repeated.valid());
+
+        let empty = range_samples(&VecDeque::new(), (0.0, 1.0)).summarize();
+        assert_eq!(LegendColumn::Mean.text(&empty), "–");
+        assert_eq!(LegendColumn::Count.text(&empty), "0");
     }
 
     #[test]
@@ -3361,6 +3644,7 @@ mod tests {
             follow: false,
             follow_window: 12.5,
             legend: LegendSide::Right,
+            legend_columns: vec![LegendColumn::Mean],
             overview: false,
             numeric_precision: None,
             bindings: Vec::new(),
