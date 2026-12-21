@@ -4200,6 +4200,38 @@ impl SetupSection {
         }
     }
 
+    fn icon(self) -> ToolbarIcon {
+        match self {
+            Self::Device => ToolbarIcon::Connect,
+            Self::Project => ToolbarIcon::OpenProject,
+            Self::Ecus => ToolbarIcon::Network,
+            Self::Recording => ToolbarIcon::Record,
+            Self::History => ToolbarIcon::Table,
+        }
+    }
+
+    /// One line that says what the section configures.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Device => "Frame source and hardware channels of the next measurement.",
+            Self::Project => "Open, create, reload or close the ECU project.",
+            Self::Ecus => "Firmware, XCP route, identity and DAQ defaults of each ECU.",
+            Self::Recording => "Where and how measurements are recorded, and opening recordings.",
+            Self::History => "Temporary cache that keeps older Trace events reachable.",
+        }
+    }
+
+    /// When a change in the section takes effect, shown in the dialog footer.
+    fn scope_note(self) -> &'static str {
+        match self {
+            Self::Device => "Applies to the next measurement.",
+            Self::Project => "Opening a project never starts a measurement.",
+            Self::Ecus => "Apply stages a change; Save Project writes it.",
+            Self::Recording => "Applies to the next recording.",
+            Self::History => "Saved automatically for this user.",
+        }
+    }
+
     fn action(self) -> &'static str {
         match self {
             Self::Device => "Device setup",
@@ -4222,6 +4254,27 @@ enum SourceChoice {
     /// Vector XL hardware channel.
     Vector,
 }
+
+impl SourceChoice {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Virtual, "Virtual CAN / CAN FD (demo)"),
+        (Self::VirtualVehicle, "Virtual vehicle (demo DBC + XCP ECU)"),
+        (Self::Vector, "Vector (XL)"),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(choice, _)| *choice == self)
+            .map_or("", |(_, label)| label)
+    }
+}
+
+/// First-open size of the setup dialog; smaller screens clamp it.
+const SETUP_DEFAULT_SIZE: [f32; 2] = [880.0, 560.0];
+/// Width of the section list, and the dialog width below which it becomes tabs.
+const SETUP_NAV_WIDTH: f32 = 176.0;
+const SETUP_NAV_MIN_WIDTH: f32 = 620.0;
 
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
 const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
@@ -5284,36 +5337,29 @@ impl App {
     fn source_control(&mut self, ui: &mut egui::Ui, in_menu: bool) {
         let selectable = self.capture.is_none();
         let before = self.source_choice;
-        const CHOICES: [(SourceChoice, &str); 3] = [
-            (SourceChoice::Virtual, "Virtual CAN / CAN FD (demo)"),
-            (
-                SourceChoice::VirtualVehicle,
-                "Virtual vehicle (demo DBC + XCP ECU)",
-            ),
-            (SourceChoice::Vector, "Vector (XL)"),
-        ];
         ui.add_enabled_ui(selectable, |ui| {
             if in_menu {
                 ui.weak("Frame source of the next capture");
-                for (choice, label) in CHOICES {
+                for (choice, label) in SourceChoice::ALL {
                     ui.selectable_value(&mut self.source_choice, choice, label);
                 }
                 return;
             }
             egui::ComboBox::from_id_salt("capture-source")
-                .selected_text(match self.source_choice {
-                    SourceChoice::Virtual => CHOICES[0].1,
-                    SourceChoice::VirtualVehicle => CHOICES[1].1,
-                    SourceChoice::Vector => CHOICES[2].1,
-                })
+                .selected_text(self.source_choice.label())
                 .show_ui(ui, |ui| {
-                    for (choice, label) in CHOICES {
+                    for (choice, label) in SourceChoice::ALL {
                         ui.selectable_value(&mut self.source_choice, choice, label);
                     }
                 })
                 .response
                 .on_hover_text("Frame source of the next capture");
         });
+        self.source_changed(before);
+    }
+
+    /// Shared effects of a source selection in the toolbar, menu or setup.
+    fn source_changed(&mut self, before: SourceChoice) {
         if before != self.source_choice {
             self.hardware.clear_project_modes();
             if self.source_choice == SourceChoice::Vector {
@@ -6549,79 +6595,174 @@ impl App {
         self.setup_section = section;
     }
 
+    /// Current state of a section, shown below its name in the section list.
+    fn setup_detail(&self, section: SetupSection, project_dirty: bool) -> String {
+        match section {
+            SetupSection::Device => match self.source_choice {
+                SourceChoice::Virtual => "Virtual CAN".into(),
+                SourceChoice::VirtualVehicle => "Virtual vehicle".into(),
+                SourceChoice::Vector => "Vector (XL)".into(),
+            },
+            SetupSection::Project => match self.project.open_project() {
+                Some(project) if project_dirty => format!("{} *", project.definition.name),
+                Some(project) => project.definition.name.clone(),
+                None => "No project".into(),
+            },
+            SetupSection::Ecus => match self.project.xcp_ecu_count() {
+                0 => "None".into(),
+                1 => "1 ECU".into(),
+                count => format!("{count} ECUs"),
+            },
+            SetupSection::Recording => self.recording.format_label().into(),
+            SetupSection::History => self.spill.summary(),
+        }
+    }
+
     fn setup_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        if self.recording.take_settings_alert() {
+            self.set_setup_section(Some(SetupSection::Recording));
+        }
         let Some(mut section) = self.setup_section else {
             return;
         };
         let mut open = true;
         let mut close_requested = false;
         let focus_tab = std::mem::take(&mut self.setup_focus_pending);
+        let project_dirty = self.project.open_project().is_some() && self.project_workspace_dirty();
+        let screen = ctx.content_rect().size();
+        let style = ctx.global_style();
+        let surface = design_system::theme_for(&style.visuals).surface;
         egui::Window::new("Measurement setup")
             .id(egui::Id::unique("measurement-setup"))
             .open(&mut open)
             .collapsible(false)
-            .default_width(620.0)
-            .default_height(320.0)
-            .vscroll(true)
+            .frame(egui::Frame::window(&style).fill(surface))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .default_size([
+                SETUP_DEFAULT_SIZE[0].min(screen.x - 32.0),
+                SETUP_DEFAULT_SIZE[1].min(screen.y - 96.0),
+            ])
+            .min_size([320.0, 240.0])
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for tab in SetupSection::ALL {
-                        let response = ui.selectable_value(&mut section, tab, tab.tab());
-                        if focus_tab && section == tab {
-                            response.request_focus();
-                        }
-                    }
-                    ui.separator();
-                    close_requested = ui.add(icon_button(ToolbarIcon::Close, "Close setup")).clicked();
-                });
-                ui.separator();
-                ui.push_id(section.tab(), |ui| match section {
-                    SetupSection::Device => self.device_setup(ui),
-                    SetupSection::Project => {
-                        let locked = self.capture.is_some()
-                            && (self.project_first || self.source_choice == SourceChoice::Vector)
-                            || self.project_first
-                                && (self.recording.is_active() || self.recording.is_offline_open());
-                        ui.add_enabled_ui(!locked, |ui| {
-                            let dirty = self.project_workspace_dirty();
-                            if dirty && self.project_first {
-                                ui.horizontal_wrapped(|ui| {
-                                    let busy = self.project.workspace_busy();
-                                    if ui
-                                        .add_enabled(!busy, icon_button(ToolbarIcon::Save, "Save Project"))
-                                        .clicked()
-                                    {
-                                        self.save_project_workspace();
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, icon_button(ToolbarIcon::Reset, "Discard Project Changes"))
-                                        .clicked()
-                                    {
-                                        self.restore_project_workspace();
-                                    }
-                                });
+                design_system::native_scope(ui, |ui| {
+                    let gap = ui.spacing().item_spacing.y;
+                    let footer = ui.spacing().interact_size.y + 3.0 * gap + 4.0;
+                    let wide = ui.available_width() >= SETUP_NAV_MIN_WIDTH;
+                    if !wide {
+                        ui.horizontal_wrapped(|ui| {
+                            for tab in SetupSection::ALL {
+                                let response =
+                                    ds::icon_page_tab(ui, section == tab, tab.icon(), tab.tab());
+                                if response.clicked() {
+                                    section = tab;
+                                }
+                                if focus_tab && section == tab {
+                                    response.request_focus();
+                                }
                             }
-                            self.project.setup(
-                                ui,
-                                self.signals.project_notes(),
-                                self.hardware.discovered_channels(),
-                                dirty,
-                                !self.project_first,
+                        });
+                        ui.separator();
+                    }
+                    let body = egui::vec2(
+                        ui.available_width(),
+                        (ui.available_height() - footer).max(120.0),
+                    );
+                    ui.allocate_ui_with_layout(
+                        body,
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(body);
+                            if wide {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(SETUP_NAV_WIDTH, body.y),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(SETUP_NAV_WIDTH);
+                                        for tab in SetupSection::ALL {
+                                            let detail = self.setup_detail(tab, project_dirty);
+                                            let response = ds::nav_item(
+                                                ui,
+                                                section == tab,
+                                                tab.icon(),
+                                                tab.tab(),
+                                                &detail,
+                                            );
+                                            if response.clicked() {
+                                                section = tab;
+                                            }
+                                            if focus_tab && section == tab {
+                                                response.request_focus();
+                                            }
+                                        }
+                                    },
+                                );
+                                ui.separator();
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(section.action())
+                                        .font(design_system::TypographyRole::HeadlineMd.font())
+                                        .strong(),
+                                );
+                                ui.weak(section.description());
+                                ui.add_space(gap);
+                                // Only the section scrolls; navigation and
+                                // the footer actions stay reachable.
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("setup-section", section.tab()))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.push_id(section.tab(), |ui| {
+                                            self.setup_contents(
+                                                ui,
+                                                section,
+                                                project_dirty,
+                                                snapshot,
+                                            );
+                                        });
+                                    });
+                            });
+                        },
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        // Trailing actions first; the note keeps the rest.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close_requested = ds::button(ui, ButtonKind::Secondary, "Close", true)
+                                .accessible_name("Close setup")
+                                .clicked();
+                            if project_dirty && self.project_first {
+                                let unavailable = self.command_availability(CommandId::SaveLayout);
+                                let save = ds::button(
+                                    ui,
+                                    ButtonKind::Primary,
+                                    "Save Project",
+                                    unavailable.is_none(),
+                                );
+                                if let Some(reason) = unavailable {
+                                    save.on_disabled_hover_text(reason);
+                                } else if save.clicked() {
+                                    self.save_project_workspace();
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let (kind, note) = if project_dirty && self.project_first {
+                                        (StatusKind::Warning, "Unsaved project changes")
+                                    } else {
+                                        (StatusKind::Neutral, section.scope_note())
+                                    };
+                                    let color = kind.foreground(ui.visuals());
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(note).color(color))
+                                            .truncate(),
+                                    );
+                                },
                             );
                         });
-                        if locked {
-                            ui.label("Stop measurement and recording, and close replay before switching projects.");
-                        }
-                    }
-                    SetupSection::Ecus => {
-                        let measuring = self.capture.is_some();
-                        self.ecu_setup.ui(ui, &mut self.project, measuring);
-                    }
-                    SetupSection::Recording => self.recording.setup(ui),
-                    SetupSection::History => {
-                        self.spill
-                            .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
-                    }
+                    });
                 });
             });
         let next = (open && !close_requested).then_some(section);
@@ -6631,12 +6772,108 @@ impl App {
         }
     }
 
+    fn setup_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: SetupSection,
+        project_dirty: bool,
+        snapshot: &Snapshot,
+    ) {
+        match section {
+            SetupSection::Device => self.device_setup(ui),
+            SetupSection::Project => {
+                let locked = self.capture.is_some()
+                    && (self.project_first || self.source_choice == SourceChoice::Vector)
+                    || self.project_first
+                        && (self.recording.is_active() || self.recording.is_offline_open());
+                if locked {
+                    ds::notification(ui, StatusKind::Info, "Project is locked", |ui| {
+                        ui.label(
+                            "Stop measurement and recording, and close replay before switching projects.",
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_enabled_ui(!locked, |ui| {
+                    if project_dirty && self.project_first {
+                        ds::notification(ui, StatusKind::Warning, "Unsaved changes", |ui| {
+                            ui.label(
+                                "Save or discard the project changes before opening, reloading or closing a project.",
+                            );
+                            let busy = self.project.workspace_busy();
+                            if ds::button(
+                                ui,
+                                ButtonKind::Destructive,
+                                "Discard Project Changes",
+                                !busy,
+                            )
+                            .clicked()
+                            {
+                                self.restore_project_workspace();
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    self.project.setup(
+                        ui,
+                        self.signals.project_notes(),
+                        self.hardware.discovered_channels(),
+                        project_dirty,
+                        !self.project_first,
+                    );
+                });
+            }
+            SetupSection::Ecus => {
+                let measuring = self.capture.is_some();
+                self.ecu_setup.ui(ui, &mut self.project, measuring);
+            }
+            SetupSection::Recording => self.recording.setup(ui),
+            SetupSection::History => {
+                self.spill
+                    .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
+            }
+        }
+    }
+
     fn device_setup(&mut self, ui: &mut egui::Ui) {
+        let measuring = self.capture.is_some();
+        ds::section(ui, None, ToolbarIcon::Pulse, "Frame source", None, |ui| {
+            let before = self.source_choice;
+            ui.add_enabled_ui(!measuring, |ui| {
+                for (choice, label) in SourceChoice::ALL {
+                    ds::radio(ui, &mut self.source_choice, choice, label);
+                }
+            });
+            self.source_changed(before);
+            if measuring {
+                ds::note(ui, "Stop the measurement to change the source.");
+            } else {
+                match self.source_choice {
+                    SourceChoice::Virtual => {
+                        ui.weak("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
+                    }
+                    SourceChoice::VirtualVehicle => {
+                        ui.weak("The simulated vehicle needs no physical channel setup.");
+                    }
+                    SourceChoice::Vector => {}
+                }
+            }
+        });
         if self.source_choice != SourceChoice::Vector {
-            ui.label("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
-            ui.label("Select Vector (XL) in the source selector to configure hardware.");
             return;
         }
+        ui.add_space(6.0);
+        ds::section(
+            ui,
+            None,
+            ToolbarIcon::Connect,
+            "Vector channels",
+            None,
+            |ui| self.vector_setup(ui),
+        );
+    }
+
+    fn vector_setup(&mut self, ui: &mut egui::Ui) {
         match self.project.hardware_setup() {
             Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
             setup => {
@@ -6653,7 +6890,7 @@ impl App {
                         ),
                         Err(error) => {
                             self.hardware.clear_project_modes();
-                            ui.label(error);
+                            ds::status(ui, StatusKind::Warning, &error);
                         }
                         Ok(None) => {}
                     }
@@ -9649,6 +9886,52 @@ mod tests {
         assert!(app.about_focus_pending);
         assert!(app.capture.is_none());
         assert_eq!(app.layout, before);
+    }
+
+    #[test]
+    fn setup_dialog_keeps_actions_on_screen_in_every_section_and_size() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let snapshot = Snapshot::default();
+        for size in [[420.0, 420.0], [740.0, 420.0], [1260.0, 760.0]] {
+            for section in SetupSection::ALL {
+                let mut app = App::new(false, None);
+                let ctx = egui::Context::default();
+                configure_theme(&ctx);
+                app.set_setup_section(Some(section));
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let mut painted = Vec::new();
+                for _ in 0..5 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| app.setup_window(ui.ctx(), &snapshot));
+                    output.textures_delta.clear();
+                    painted.clear();
+                    for clipped in &output.shapes {
+                        texts(&clipped.shape, &mut painted);
+                    }
+                }
+                assert_eq!(app.setup_section, Some(section));
+                let labels = SetupSection::ALL.map(SetupSection::tab);
+                for label in labels.into_iter().chain(["Close", section.action()]) {
+                    assert!(
+                        painted
+                            .iter()
+                            .any(|(text, rect)| text == label && screen.contains_rect(*rect)),
+                        "{label} is not visible in {section:?} at {size:?}: {painted:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -197,6 +197,16 @@ pub fn slider(ui: &mut egui::Ui, enabled: bool, slider: egui::Slider<'_>) -> egu
     .inner
 }
 
+/// Outlines the following editors of this scope as invalid. Pair it with a
+/// text message; the colour alone does not state the problem.
+pub fn mark_invalid(ui: &mut egui::Ui) {
+    let error = egui::Stroke::new(1.0, theme_for(ui.visuals()).error);
+    let v = ui.visuals_mut();
+    v.widgets.inactive.bg_stroke = error;
+    v.widgets.hovered.bg_stroke = error;
+    v.widgets.active.bg_stroke = error;
+}
+
 /// A visible field label linked to its native accessibility node.
 pub fn text_field(
     ui: &mut egui::Ui,
@@ -207,11 +217,7 @@ pub fn text_field(
     let label = ui.label(label);
     ui.scope(|ui| {
         if invalid {
-            let error = theme_for(ui.visuals()).error;
-            let v = ui.visuals_mut();
-            v.widgets.inactive.bg_stroke.color = error;
-            v.widgets.hovered.bg_stroke.color = error;
-            v.widgets.active.bg_stroke.color = error;
+            mark_invalid(ui);
         }
         ui.add(edit).labelled_by(label.id)
     })
@@ -872,6 +878,129 @@ pub fn icon_page_tab(
         )
     })
     .inner
+}
+
+/// One entry of a vertical section list: icon, label and a muted second line
+/// with the current state. The accessible name is the label alone, so the
+/// changing detail never renames the control.
+pub fn nav_item(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: ToolbarIcon,
+    label: &str,
+    detail: &str,
+) -> egui::Response {
+    let t = theme_for(ui.visuals());
+    let title_font = TypographyRole::LabelMd.font();
+    let detail_font = TypographyRole::LabelSm.font();
+    let pad = Spacing::GutterMd.points();
+    let height = ui.spacing().interact_size.y + 18.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let enabled = ui.is_enabled();
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            t.surface_container_highest
+        } else if response.hovered() {
+            t.surface_container
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, Radius::Default.corner(), fill);
+        if selected {
+            // A shape cue besides the fill, so selection is not colour-only.
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, height));
+            painter.rect_filled(bar, 0.0, t.primary);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                Radius::Default.corner(),
+                egui::Stroke::new(2.0, t.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_center = egui::pos2(rect.left() + pad + 10.0, rect.center().y);
+        crate::toolbar_icons::paint_icon(
+            &painter,
+            icon,
+            icon_center,
+            1.0,
+            egui::Stroke::new(
+                1.5,
+                if selected {
+                    t.primary
+                } else {
+                    t.on_surface_variant
+                },
+            ),
+        );
+        let left = icon_center.x + 10.0 + pad;
+        let width = (rect.right() - pad - left).max(0.0);
+        let line = |text: &str, font: egui::FontId, color: egui::Color32| {
+            egui::WidgetText::from(egui::RichText::new(text).font(font).color(color)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                width,
+                egui::FontSelection::Default,
+            )
+        };
+        let title = line(label, title_font, t.on_surface);
+        let detail = line(detail, detail_font, t.on_surface_variant);
+        let top = rect.center().y - (title.size().y + detail.size().y) / 2.0;
+        let detail_pos = egui::pos2(left, top + title.size().y);
+        painter.galley(egui::pos2(left, top), title, t.on_surface);
+        painter.galley(detail_pos, detail, t.on_surface_variant);
+    }
+    response
+}
+
+/// Width of the label column shared by all [`form_row`]s, so fields align.
+const FORM_LABEL_WIDTH: f32 = 128.0;
+
+/// One labelled settings row: a fixed label column followed by the controls.
+/// Narrow containers put the controls below the label. `contents` receives the
+/// label's id for `labelled_by`, which keeps the field's accessible name.
+pub fn form_row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
+) -> R {
+    let text = egui::RichText::new(label).color(theme_for(ui.visuals()).on_surface_variant);
+    if ui.available_width() < FORM_LABEL_WIDTH * 2.5 {
+        let id = ui.label(text).id;
+        return ui.horizontal_wrapped(|ui| contents(ui, id)).inner;
+    }
+    ui.horizontal(|ui| {
+        let height = ui.spacing().interact_size.y;
+        let id = ui
+            .allocate_ui_with_layout(
+                egui::vec2(FORM_LABEL_WIDTH, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(FORM_LABEL_WIDTH);
+                    ui.label(text).id
+                },
+            )
+            .inner;
+        ui.horizontal_wrapped(|ui| {
+            // Separate neighbouring choices, so each label reads with its own mark.
+            ui.spacing_mut().item_spacing.x = Spacing::GutterMd.points();
+            contents(ui, id)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Editor width that leaves room for a trailing "Browse…" action in the row.
+pub fn path_field_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - 96.0).clamp(120.0, 440.0)
 }
 
 /// A persistent inline notification; the host owns dismissal and lifetime.

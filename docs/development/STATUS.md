@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-025 — Measurement setup dialog layout (2026-12-21)
+
+- In Progress; owner/session: Claude Code session (owner request: improve the setup dialog and its tabs); branch `claude/jolly-babbage-i7gqwp`; base `bbec13c`. Owned scope: `main.rs` setup window and Device section, `project_ui.rs` setup, `recording_ui.rs` setup, `spill_ui.rs` setup, `hardware_source.rs` setup views, new `design_system/components.rs` helpers (`nav_item`, `form_row`, `mark_invalid`). The ECU section body (`ecu_setup.rs`) is unchanged because open PR #527 edits it.
+- Implemented: section list with current state, fixed footer (Save Project while the project is dirty, Close), only the section body scrolls, centred first open; frame source selectable in Device; Vector mappings as a table; current project card with reload/close; recording settings inline instead of a second window; labelled disk-history rows with visible validation and lock reasons. Accessible names used by the native workflows (`Close setup`, `Record to`, `Project file`, `Temporary disk history`, section names) are kept.
+- Tests: `setup_dialog_keeps_actions_on_screen_in_every_section_and_size`, `zero_settings_read_and_parse_as_off`, `unreadable_saved_settings_raise_one_alert`; Linux, Rust 1.100.0, Studio package tests and Clippy with `-D warnings`.
+- Manual (Xvfb, software GL, Linux, demo project): all five sections at 1260×760, Device at 740×420, ECUs and Project also in the light theme, staged ECU edit saved from the footer. Open: AT-SPI/Windows native workflows, comfortable density by eye, Vector mapping table with real hardware.
+
 ## DEV-014 — Hardware signal generator (In Progress)
 
 Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Physical bench acceptance remains open.
