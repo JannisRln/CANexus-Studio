@@ -581,9 +581,9 @@ fn fallback(event: &Observed<CanFrame>) -> String {
         bytes.push_str(" …");
     }
     if bytes.is_empty() {
-        "No DBC definition; no payload".to_owned()
+        String::new()
     } else {
-        format!("No DBC definition; data {bytes}")
+        format!("Data {bytes}")
     }
 }
 
@@ -884,17 +884,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_empty_and_undecodable_frames_say_why() {
+    fn unknown_frames_show_payload_without_dbc_notice() {
         let slots = slots();
         let unknown = frame(0x7FF, &[1, 2, 3, 4, 5, 6, 7, 8], CanFrameFlags::CLASSIC);
         assert_eq!(
             interpretation(&slots, &unknown, SummaryPolicy::Selected, &[]),
-            "No DBC definition; data 01 02 03 04 05 06 07 08"
+            "Data 01 02 03 04 05 06 07 08"
         );
         let empty = frame(0x7FF, &[], CanFrameFlags::CLASSIC);
         assert_eq!(
             interpretation(&slots, &empty, SummaryPolicy::Selected, &[]),
-            "No DBC definition; no payload"
+            ""
         );
         assert_eq!(
             interpretation(
@@ -908,10 +908,8 @@ mod tests {
         let short = frame(256, &[1], CanFrameFlags::CLASSIC);
         let text = interpretation(&slots, &short, SummaryPolicy::Selected, &[]);
         assert!(text.contains("unavailable"), "{text}");
-        // Without a DBC every frame falls back.
-        assert!(
-            interpretation(&[], &short, SummaryPolicy::All, &[]).starts_with("No DBC definition")
-        );
+        // Without a DBC every frame shows only its payload.
+        assert_eq!(interpretation(&[], &short, SummaryPolicy::All, &[]), "Data 01");
     }
 
     #[test]
@@ -919,7 +917,7 @@ mod tests {
         let data = [0xAB; 64];
         let fd = frame(0x7FF, &data, CanFrameFlags::FD);
         let text = interpretation(&[], &fd, SummaryPolicy::Selected, &[]);
-        assert_eq!(text, "No DBC definition; data AB AB AB AB AB AB AB AB …");
+        assert_eq!(text, "Data AB AB AB AB AB AB AB AB …");
         assert!(text.chars().count() <= MAX_SUMMARY_CHARS);
     }
 
