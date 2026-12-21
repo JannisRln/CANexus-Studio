@@ -3,7 +3,7 @@ use super::{
     artifact_index, components, egui, ButtonKind, ElfArtifact, LoadedProject, ProjectUi, Selection,
     StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
 };
-use crate::send_engine::xcp::{DynamicPlan, Expected, Probe};
+use crate::send_engine::xcp::{DynamicPlan, Expected, Mode, Probe};
 use canexus_core::measurement::xcp::{XcpSignalDescriptor, XcpSignalKey};
 use canexus_core::xcp::{
     calibration::{CalibrationSession, Config, MemoryMap},
@@ -152,6 +152,40 @@ pub(super) struct Key {
     pub(super) route: Probe,
     pub(super) mapping: Vec<ElementMap>,
     pub(super) ieee: bool,
+    /// Event channel per selection (measurement rate); empty measures every
+    /// selection in one list on the route's event. The route's spec must
+    /// use the lowest of these events: it becomes list 0.
+    pub(super) events: Vec<u16>,
+}
+
+/// One DAQ list per distinct event in ascending event order, numbered from
+/// 0; signal IDs are the one-based selection positions.
+pub(super) fn group_lists(
+    base: canexus_core::xcp::daq::ListSpec,
+    events: &[u16],
+) -> Vec<canexus_core::xcp::dynamic_daq::ListRequest> {
+    let mut distinct: Vec<u16> = events.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    distinct
+        .iter()
+        .enumerate()
+        .map(
+            |(list, &event)| canexus_core::xcp::dynamic_daq::ListRequest {
+                spec: canexus_core::xcp::daq::ListSpec {
+                    list: list as u16,
+                    event,
+                    ..base
+                },
+                signals: events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &other)| other == event)
+                    .map(|(index, _)| index as u64 + 1)
+                    .collect(),
+            },
+        )
+        .collect()
 }
 
 /// Read-only address map of an ECU definition (`[daq] ranges`).
@@ -304,11 +338,26 @@ impl Key {
             .collect::<Result<Vec<_>, _>>()?;
         elf.verify_contents()
             .map_err(|e| format!("ELF verification: {e:?}"))?;
-        Ok(DynamicPlan::new(
+        if self.events.is_empty() {
+            return Ok(DynamicPlan::new(
+                self.route,
+                prepared,
+                elf.monitor(),
+                descriptors,
+            ));
+        }
+        let Mode::Daq(base) = self.route.mode else {
+            return Err("Invalid DAQ route".into());
+        };
+        if self.events.len() != self.selected.len() {
+            return Err("Every signal needs a rate".into());
+        }
+        Ok(DynamicPlan::grouped(
             self.route,
             prepared,
             elf.monitor(),
             descriptors,
+            group_lists(base, &self.events),
         ))
     }
 }
@@ -404,11 +453,6 @@ impl Setup {
         Ok(())
     }
 
-    /// The key of the current or last preparation.
-    pub(super) fn key(&self) -> Option<&Key> {
-        self.key.as_ref()
-    }
-
     /// Prepares the plan of `key` off the GUI thread. A failure stays until
     /// the key changes or [`Self::clear`] is called.
     pub(super) fn ensure(&mut self, key: Key, project: &ProjectUi, ctx: &egui::Context) -> Build {
@@ -498,6 +542,7 @@ impl Setup {
             route,
             mapping,
             ieee: self.mapping.ieee,
+            events: Vec::new(),
         };
         if self.key.as_ref() != Some(&key) {
             self.clear();
@@ -606,8 +651,29 @@ mod tests {
         assert!(wide.parse().is_err());
     }
     #[test]
+    fn signals_are_grouped_into_one_list_per_event() {
+        let base = canexus_core::xcp::daq::ListSpec {
+            list: 0,
+            event: 0,
+            prescaler: 2,
+            timestamp: true,
+        };
+        let lists = group_lists(base, &[5, 1, 5, 9]);
+        let summary: Vec<_> = lists
+            .iter()
+            .map(|list| (list.spec.list, list.spec.event, list.signals.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            [(0, 1, vec![2]), (1, 5, vec![1, 3]), (2, 9, vec![4])]
+        );
+        assert!(lists
+            .iter()
+            .all(|list| list.spec.prescaler == 2 && list.spec.timestamp));
+    }
+
+    #[test]
     fn preparation_checks_build_and_mapping_and_revokes_on_owner_drop() {
-        use crate::send_engine::xcp::Mode;
         use canexus_core::{can::CanId, event::ChannelId, xcp::daq::ListSpec};
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
@@ -648,6 +714,7 @@ mod tests {
             }],
             mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
             ieee: false,
+            events: Vec::new(),
         };
         let plan = key.prepare(&project).unwrap();
         assert!(plan.current());
