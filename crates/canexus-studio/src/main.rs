@@ -5666,9 +5666,11 @@ impl App {
                 .map(|pages| pages.graphics_panels().collect())
                 .unwrap_or_default(),
         );
-        let shown = self
-            .signals
-            .project_graphics_preferences()
+        // Every page counts, not only the visible one: open views give their
+        // live signals, all other plots and value displays their saved ones.
+        let live = self.signals.project_graphics_preferences();
+        let panels: Vec<Panel> = live.iter().map(|(panel, _)| *panel).collect();
+        let mut shown: Vec<_> = live
             .into_iter()
             .flat_map(|(_, preferences)| preferences.bindings)
             .filter_map(|binding| match binding {
@@ -5676,6 +5678,9 @@ impl App {
                 plot::SignalBinding::Dbc(_) => None,
             })
             .collect();
+        if let Some(pages) = &self.project_pages {
+            shown.extend(pages.xcp_signals_outside(&panels));
+        }
         let running = self
             .capture
             .as_ref()
@@ -5690,8 +5695,6 @@ impl App {
                 generation: if tx.is_some() { snapshot.epoch } else { 0 },
             },
         );
-        self.ecu_measure
-            .dialogs(ctx, tx.as_ref().is_some_and(|tx| tx.target().is_physical()));
         if let Some(project_pages::MeasureRequest::Setup(ecu)) = self.ecu_measure.take_request() {
             self.ecu_setup.select(ecu);
             self.set_setup_section(Some(SetupSection::Ecus));

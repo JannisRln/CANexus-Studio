@@ -2498,6 +2498,35 @@ impl ProjectPages {
             .filter_map(|binding| matches!(binding.view, View::Trace(_)).then_some(binding.panel))
     }
 
+    /// XCP signals of the plots and value displays on every page of the
+    /// project, as saved in the page model, except widgets shown in one of
+    /// the `live` panels: their current signals come from the open views.
+    pub(crate) fn xcp_signals_outside(
+        &self,
+        live: &[Panel],
+    ) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
+        let shown: HashSet<&str> = self
+            .bindings
+            .iter()
+            .chain(self.detached.iter().flat_map(|page| &page.bindings))
+            .filter(|binding| live.contains(&binding.panel))
+            .map(|binding| binding.instance.id.as_str())
+            .collect();
+        self.model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|widget| !shown.contains(widget.id.as_str()))
+            .filter(|widget| matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric"))
+            .filter_map(|widget| decode_plot(&widget.configuration, &self.directory).ok())
+            .flat_map(|preferences| preferences.bindings)
+            .filter_map(|binding| match binding {
+                crate::plot::SignalBinding::Xcp(binding) => binding.resolve(),
+                crate::plot::SignalBinding::Dbc(_) => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
         self.bindings
             .iter()

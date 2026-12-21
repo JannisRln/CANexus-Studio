@@ -404,11 +404,6 @@ impl Setup {
         Ok(())
     }
 
-    /// The key of the current or last preparation.
-    pub(super) fn key(&self) -> Option<&Key> {
-        self.key.as_ref()
-    }
-
     /// Prepares the plan of `key` off the GUI thread. A failure stays until
     /// the key changes or [`Self::clear`] is called.
     pub(super) fn ensure(&mut self, key: Key, project: &ProjectUi, ctx: &egui::Context) -> Build {

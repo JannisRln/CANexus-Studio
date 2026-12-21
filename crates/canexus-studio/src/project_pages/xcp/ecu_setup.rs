@@ -545,7 +545,7 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, channels: &[String], directory: &
             }
             ui.horizontal_wrapped(|ui| {
             ui.label("Identity check").on_hover_text(
-                "Proves before DAQ that the ECU runs the loaded firmware. Without it, each measurement start asks for confirmation once per session.",
+                "Proves before DAQ that the ECU runs the loaded firmware. Without it, values are measured but marked 'identity unchecked'.",
             );
             egui::ComboBox::from_id_salt("ecu-setup-identity")
                 .selected_text(match form.identity {
