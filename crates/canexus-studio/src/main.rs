@@ -2650,10 +2650,12 @@ impl Panels<'_> {
                     if header.gained_focus() {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
-                    paint_trace_header(ui, &header, background, sorted, descending, active_filter);
+                    paint_trace_header(ui, &header, background, sorted, descending);
+                    let filter_clicked = column.filterable()
+                        && trace_header_filter(ui, &header, &label, active_filter);
                     header.clone().on_hover_text(if column.sortable() {
                         format!(
-                            "{}Click to sort; right-click or Shift+F10 to filter",
+                            "{}Click to sort; funnel, right-click or Shift+F10 to filter",
                             column_tooltip(column)
                         )
                     } else {
@@ -2702,16 +2704,19 @@ impl Panels<'_> {
                                 egui::Event::Key { key: egui::Key::Menu, pressed: true, .. }
                             ))
                         });
-                    if shortcut_pressed {
+                    // The click that closes an open editor must not reopen it.
+                    let open_editor = shortcut_pressed
+                        || (filter_clicked && !egui::Popup::is_id_open(ui.ctx(), popup_id));
+                    if open_editor {
                         ui.ctx().data_mut(|data| {
                             data.insert_temp(keyboard_open_id, true);
                             data.insert_temp(focus_editor_id, true);
                         });
                     }
-                    let keyboard_open = keyboard_open || shortcut_pressed;
+                    let keyboard_open = keyboard_open || open_editor;
                     if keyboard_open {
                         let popup = egui::Popup::menu(&header)
-                            .open_memory(if shortcut_pressed {
+                            .open_memory(if open_editor {
                                 Some(egui::SetOpenCommand::Bool(true))
                             } else {
                                 None
@@ -3475,7 +3480,6 @@ fn paint_trace_header(
     background: egui::layers::ShapeIdx,
     sorted: bool,
     descending: bool,
-    filtered: bool,
 ) {
     let visuals = ui.visuals();
     let theme = design_system::theme_for(visuals);
@@ -3507,10 +3511,49 @@ fn paint_trace_header(
             egui::Stroke::NONE,
         ));
     }
-    if filtered {
-        ui.painter()
-            .circle_filled(egui::pos2(rect.left() + 5.0, rect.top() + 5.0), 2.5, ink);
+}
+
+/// Funnel at the left edge of a filterable header; returns whether it was
+/// clicked. It is a pointer target only: the header itself stays the single
+/// keyboard stop and opens the same editor with Shift+F10. A narrow column
+/// shows an idle funnel on hover only, so it never covers the title.
+fn trace_header_filter(ui: &egui::Ui, header: &egui::Response, label: &str, active: bool) -> bool {
+    const TARGET: f32 = 16.0;
+    const ALWAYS_SHOWN_FROM: f32 = 72.0;
+    let rect = header
+        .rect
+        .with_max_x(header.rect.left() + TARGET.min(header.rect.width() / 2.0));
+    let response = ui.interact(rect, header.id.with("filter"), egui::Sense::CLICK);
+    let visuals = ui.visuals();
+    let hovered = response.contains_pointer();
+    if active
+        || hovered
+        || header.contains_pointer()
+        || header.has_focus()
+        || header.rect.width() >= ALWAYS_SHOWN_FROM
+    {
+        let theme = design_system::theme_for(visuals);
+        if hovered {
+            ui.painter()
+                .rect_filled(rect.shrink(1.0), 2.0, theme.surface_container_highest);
+        }
+        let (icon, color) = match (active, hovered) {
+            (true, _) => (ToolbarIcon::ActiveFilter, visuals.selection.stroke.color),
+            (false, true) => (ToolbarIcon::Filter, visuals.strong_text_color()),
+            (false, false) => (
+                ToolbarIcon::Filter,
+                theme.on_surface_variant.gamma_multiply(0.7),
+            ),
+        };
+        canexus_studio::toolbar_icons::paint_icon(
+            ui.painter(),
+            icon,
+            rect.center(),
+            0.7,
+            egui::Stroke::new(1.25, color),
+        );
     }
+    response.on_hover_text(format!("Filter {label}")).clicked()
 }
 
 fn paint_trace_cell_divider(ui: &egui::Ui, rect: egui::Rect) {
@@ -3658,6 +3701,9 @@ fn column_filter_menu(
             .accessible_name("Column filter expression");
         if focus_editor {
             response.request_focus();
+        }
+        if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            ui.close();
         }
         if let Some(error) = controls.column_filter_error(column) {
             let error_color = ui.visuals().error_fg_color;

@@ -159,7 +159,7 @@ The native overview uses wrapped egui controls, a named search field, shared sec
 
 The Trace funnel opens a resizable editor. Fields and Pass / Stop share the same placement. The four split-pane icons select left, right, top or bottom. Project Trace widgets retain the preferred edge. Below 740 logical points, a side editor temporarily moves above the table. The requested placement extends the compact Trace reference. The native showcase includes the new icons.
 
-Use Fields for column expressions. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active field, an error colour an invalid one, and × resets it.
+Filter a visible column from the funnel in its header (or right-click, Shift+F10); an active funnel is highlighted. Fields lists all column expressions, including hidden columns, and the signal filter. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active field, an error colour an invalid one, and × resets it.
 
 Pass / Stop follows the layout of established bus analyzers: a Pass and a Stop band, below each its groups with a rule table (ID, Name, Channel). Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
 

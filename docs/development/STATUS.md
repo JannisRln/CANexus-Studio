@@ -2,7 +2,7 @@
 
 ## DEV-025 — Trace filter editor layout (In Progress, 2026-12-21)
 
-Claude Code on `claude/amazing-bell-ayp7ta`, base `24c84ba`, owns `trace_filter_ui.rs`, `trace_filter_groups.rs` and the field-filter part of `main.rs` for REQ-TRACE-059/060 and REQ-UX-025 (statuses unchanged). Owner request: a Pass/Stop editor closer to established bus analyzers. Pass and Stop bands with rule tables, typed ID/message/signal entry, row-menu Add to Pass/Stop filter, group type change, aligned field cells. Filter semantics and the project format are unchanged. See the [V2 register](DEV-025-design-reference-v2.md#trace-filter-editor-req-trace-059060-req-ux-025). Windows, drag and drop, DPI and screen-reader qualification remain open.
+Claude Code on `claude/amazing-bell-ayp7ta`, base `24c84ba`, owns `trace_filter_ui.rs`, `trace_filter_groups.rs` and the field-filter part of `main.rs` for REQ-TRACE-059/060 and REQ-UX-025 (statuses unchanged). Owner request: a Pass/Stop editor closer to established bus analyzers. Pass and Stop bands with rule tables, typed ID/message/signal entry, row-menu Add to Pass/Stop filter, group type change, aligned field cells, a filter funnel in each column header. Filter semantics and the project format are unchanged. See the [V2 register](DEV-025-design-reference-v2.md#trace-filter-editor-req-trace-059060-req-ux-025). Windows, drag and drop, DPI and screen-reader qualification remain open.
 
 ## DEV-014 — Hardware signal generator (In Progress)
 
