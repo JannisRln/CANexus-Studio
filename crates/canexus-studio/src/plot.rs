@@ -349,6 +349,17 @@ impl Default for PlotPreferences {
 }
 
 impl PlotPreferences {
+    /// ECU signals among the bindings, in display order.
+    pub(crate) fn xcp_signals(&self) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match binding {
+                SignalBinding::Xcp(binding) => binding.resolve(),
+                SignalBinding::Dbc(_) => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
             && self.numeric_precision.is_none_or(|digits| digits <= 9)

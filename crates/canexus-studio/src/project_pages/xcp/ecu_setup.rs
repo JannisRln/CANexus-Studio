@@ -166,6 +166,31 @@ impl Form {
         }
     }
 
+    /// Follows a definition changed outside this form, for example a rate
+    /// chosen in the Symbol Explorer. Without edits here the whole definition
+    /// is taken; otherwise the rates are, and the other edits stay.
+    fn adopt(&mut self, table: &Table) {
+        if self.original == *table {
+            return;
+        }
+        let parse = |table: &Table| {
+            let text = toml::to_string(table).ok()?;
+            xcp_ecu::parse_ecu(&self.id, &text).ok()
+        };
+        let Some(current) = parse(table) else {
+            return;
+        };
+        let untouched = self
+            .table()
+            .is_ok_and(|edited| parse(&edited) == parse(&self.original));
+        if untouched {
+            *self = Self::new(&self.id.clone(), table.clone(), &current);
+        } else {
+            self.rates = current.daq.rates;
+            self.original = table.clone();
+        }
+    }
+
     /// The original table with the edited fields replaced, validated.
     fn table(&self) -> Result<Table, String> {
         let mut table = self.original.clone();
@@ -463,10 +488,11 @@ impl EcuSetup {
             }
         }
         let form = self.form.as_mut().expect("set above");
+        form.adopt(&table);
         if measuring {
             components::note(
                 ui,
-                "Changes apply to the next measurement after Save Project; a running DAQ keeps its configuration.",
+                "Applied signal rates restart a running DAQ; other changes apply to the next measurement after Save Project.",
             );
         }
         let shown = measurements.shown_paths(&id);
@@ -1064,6 +1090,26 @@ mod tests {
         let edited = form.table().unwrap();
         let daq = edited["daq"].as_table().unwrap();
         assert!(!daq.contains_key("events") && !daq.contains_key("rates"));
+    }
+
+    #[test]
+    fn a_rate_chosen_elsewhere_is_not_overwritten_by_the_form() {
+        let mut changed: Table = DEMO.parse().unwrap();
+        changed["daq"]["rates"]
+            .as_table_mut()
+            .unwrap()
+            .insert("vehicle_speed_kmh".into(), Value::Integer(1));
+        let rate = |form: &Form| form.rates.get("vehicle_speed_kmh").copied();
+        let mut untouched = form();
+        untouched.adopt(&changed);
+        assert_eq!(rate(&untouched), Some(1));
+        assert_eq!(untouched.table().unwrap(), changed);
+        // Unapplied edits of other fields stay.
+        let mut edited = form();
+        edited.name = "Renamed".into();
+        edited.adopt(&changed);
+        assert_eq!(rate(&edited), Some(1));
+        assert_eq!(edited.name, "Renamed");
     }
 
     #[test]
