@@ -144,10 +144,11 @@ pub(crate) fn xcp_context(
     serde_json::from_value(serde_json::json!({
         "version": canexus_core::measurement::xcp_replay::CONTEXT_VERSION,
         "source": 1, "channel": 1, "master": 0x600, "slave": 0x601,
-        "extended": false, "from_sequence": from_sequence, "list": 0, "event": 2,
-        "first_pid": 4, "timestamp": null,
-        "odts": [[{"signal": 1, "scalar": "u16", "byte_order": "little",
-                   "conversion": {"kind": "linear", "scale": 0.5, "offset": 10.0}}]],
+        "extended": false, "from_sequence": from_sequence, "timestamp": null,
+        "lists": [{"list": 0, "event": 2, "first_pid": 4, "timestamped": false,
+                   "odts": [[{"signal": 1, "scalar": "u16", "byte_order": "little",
+                              "conversion": {"kind": "linear", "scale": 0.5,
+                                             "offset": 10.0}}]]}],
         "signals": [{"binding": binding, "unit": "rpm"}],
         "build_identity": null
     }))

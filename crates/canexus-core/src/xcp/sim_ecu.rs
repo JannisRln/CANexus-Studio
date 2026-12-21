@@ -4,9 +4,12 @@
 //! this simulator owns its memory so a host model can change measurement
 //! values over time, and it implements the dynamic DAQ profile used by
 //! [`super::dynamic_daq`]: FREE_DAQ, ALLOC_DAQ/ODT/ODT_ENTRY, SET_DAQ_PTR,
-//! WRITE_DAQ, SET/GET_DAQ_LIST_MODE and START_STOP_DAQ_LIST. Started lists
-//! sample their entries from memory on every event period and produce DTOs
-//! with absolute PIDs and an optional 32-bit microsecond timestamp.
+//! WRITE_DAQ, SET/GET_DAQ_LIST_MODE and START_STOP_DAQ_LIST, for up to
+//! [`MAX_LISTS`] lists on up to [`MAX_EVENTS`] cyclic event channels. Event
+//! channel `n` fires at every multiple of its period on the ECU clock, so
+//! lists on the same channel sample together. Started lists sample their
+//! entries from memory and produce DTOs with absolute PIDs (consecutive over
+//! all lists) and an optional 32-bit microsecond timestamp of the ECU clock.
 //!
 //! The simulator is a deterministic bench fixture. It never reads host memory,
 //! never models seed/key, STIM, programming or block mode, and has no
@@ -32,6 +35,10 @@ const MAX_ODTS: usize = 64;
 const MAX_ODT_ENTRIES: usize = 63;
 const MAX_ENTRY_SIZE: u8 = 8;
 const MAX_IDENTITY: usize = 128;
+/// Most dynamic DAQ lists one ALLOC_DAQ may request.
+pub const MAX_LISTS: usize = 8;
+/// Most cyclic event channels of one simulated ECU.
+pub const MAX_EVENTS: usize = 8;
 
 /// One owned, byte-addressed memory region.
 #[derive(Clone, Debug)]
@@ -50,8 +57,9 @@ pub struct SimConfig {
     pub byte_order: ByteOrder,
     pub max_cto: u8,
     pub max_dto: u8,
-    /// Period of the single DAQ event channel 0 in milliseconds (1–255).
-    pub event_period_ms: u8,
+    /// Periods of the DAQ event channels 0, 1, … in milliseconds (1–255);
+    /// between one and [`MAX_EVENTS`] channels.
+    pub event_periods_ms: &'static [u8],
 }
 
 impl Default for SimConfig {
@@ -60,7 +68,7 @@ impl Default for SimConfig {
             byte_order: ByteOrder::LittleEndian,
             max_cto: 8,
             max_dto: 8,
-            event_period_ms: 10,
+            event_periods_ms: &[10],
         }
     }
 }
@@ -93,9 +101,11 @@ struct List {
     running: bool,
     /// Event cycles counted since start, used for the prescaler.
     cycles: u64,
+    /// ECU time of the next event of this list's channel while running.
+    next_us: u64,
 }
 
-/// A simulated XCP slave with owned memory and one dynamic DAQ list.
+/// A simulated XCP slave with owned memory and dynamic DAQ lists.
 #[derive(Debug)]
 pub struct SimEcu {
     config: SimConfig,
@@ -104,10 +114,10 @@ pub struct SimEcu {
     connected: bool,
     upload: Option<Upload>,
     mta: Option<(u8, u32)>,
-    list: Option<List>,
-    pointer: Option<(usize, usize)>,
-    next_event_us: u64,
-    started_at_us: u64,
+    /// Allocated lists; `None` before ALLOC_DAQ.
+    lists: Option<Vec<List>>,
+    /// List, ODT and entry of the next WRITE_DAQ.
+    pointer: Option<(usize, usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +137,10 @@ impl SimEcu {
         if config.max_cto < 8 || config.max_dto < 8 {
             return Err(SimError::InvalidPacketLimits);
         }
-        if config.event_period_ms == 0 {
+        if config.event_periods_ms.is_empty()
+            || config.event_periods_ms.len() > MAX_EVENTS
+            || config.event_periods_ms.contains(&0)
+        {
             return Err(SimError::InvalidEventPeriod);
         }
         if regions.len() > MAX_REGIONS {
@@ -157,10 +170,8 @@ impl SimEcu {
             connected: false,
             upload: None,
             mta: None,
-            list: None,
+            lists: None,
             pointer: None,
-            next_event_us: 0,
-            started_at_us: 0,
         })
     }
 
@@ -185,10 +196,18 @@ impl SimEcu {
         self.connected
     }
 
-    /// Whether the dynamic list is started.
+    /// Whether any dynamic list is started.
     #[must_use]
     pub fn daq_running(&self) -> bool {
-        self.list.as_ref().is_some_and(|list| list.running)
+        self.running().next().is_some()
+    }
+
+    fn running(&self) -> impl Iterator<Item = &List> {
+        self.lists.iter().flatten().filter(|list| list.running)
+    }
+
+    fn period_us(&self, event: u16) -> u64 {
+        u64::from(self.config.event_periods_ms[usize::from(event)]) * 1000
     }
 
     /// Reads simulated memory, for tests and host models.
@@ -215,7 +234,7 @@ impl SimEcu {
         self.upload = None;
         self.mta = None;
         self.pointer = None;
-        if let Some(list) = &mut self.list {
+        for list in self.lists.iter_mut().flatten() {
             list.running = false;
         }
     }
@@ -261,7 +280,7 @@ impl SimEcu {
             0xd9 => self.resolution_info(),
             0xd7 if length(4) => self.event_info(self.word(request, 2)),
             0xd6 => {
-                self.list = None;
+                self.lists = None;
                 self.pointer = None;
                 vec![0xff]
             }
@@ -283,39 +302,47 @@ impl SimEcu {
     /// Time of the next DAQ event while a list runs.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
-        self.daq_running().then_some(self.next_event_us)
+        self.running().map(|list| list.next_us).min()
     }
 
     /// Produces the DTOs of every event period that elapsed up to `now_us`,
-    /// sampling memory at call time. At most `max_events` periods are
-    /// emitted per call; older missed periods are skipped, as an ECU drops
-    /// events it could not serve.
+    /// sampling memory at call time, in time order and by list number for
+    /// equal times. At most `max_events` periods per list are emitted per
+    /// call; older missed periods are skipped, as an ECU drops events it
+    /// could not serve.
     pub fn tick(&mut self, now_us: u64, max_events: usize, mut emit: impl FnMut(&[u8])) {
-        let period = u64::from(self.config.event_period_ms) * 1000;
-        if !self.daq_running() || now_us < self.next_event_us {
+        let Some(lists) = self.lists.as_ref() else {
             return;
-        }
-        let missed = (now_us - self.next_event_us) / period;
-        let emitted = (missed + 1).min(max_events as u64);
-        let skipped = missed + 1 - emitted;
-        self.next_event_us += skipped * period;
-        let mut dto = [0_u8; 255];
-        for _ in 0..emitted {
-            let at = self.next_event_us;
-            self.next_event_us += period;
-            let Some(list) = self.list.as_mut() else {
-                return;
-            };
-            list.cycles += 1;
-            if list.cycles % u64::from(list.prescaler.max(1)) != 0 {
+        };
+        let mut due = Vec::new();
+        for (index, list) in lists.iter().enumerate() {
+            if !list.running || now_us < list.next_us {
                 continue;
             }
-            let timestamp = at.wrapping_sub(self.started_at_us) as u32;
-            let list = self.list.as_ref().expect("running list");
+            let period = self.period_us(list.event);
+            let missed = (now_us - list.next_us) / period;
+            let emitted = (missed + 1).min(max_events as u64);
+            let first = list.next_us + (missed + 1 - emitted) * period;
+            due.extend((0..emitted).map(|n| (first + n * period, index)));
+        }
+        due.sort_unstable();
+        let mut dto = [0_u8; 255];
+        for (at, index) in due {
+            let period = self.period_us(self.lists.as_ref().expect("lists")[index].event);
+            let list = &mut self.lists.as_mut().expect("lists")[index];
+            list.next_us = at + period;
+            list.cycles += 1;
+            if !list.cycles.is_multiple_of(u64::from(list.prescaler.max(1))) {
+                continue;
+            }
+            let lists = self.lists.as_ref().expect("lists");
+            let first_pid: usize = lists[..index].iter().map(|list| list.odts.len()).sum();
+            let list = &lists[index];
             for (odt, entries) in list.odts.iter().enumerate() {
-                dto[0] = odt as u8;
+                dto[0] = (first_pid + odt) as u8;
                 let mut used = 1;
                 if odt == 0 && list.timestamp {
+                    let timestamp = at as u32;
                     let bytes = match self.config.byte_order {
                         ByteOrder::LittleEndian => timestamp.to_le_bytes(),
                         ByteOrder::BigEndian => timestamp.to_be_bytes(),
@@ -504,8 +531,8 @@ impl SimEcu {
     fn processor_info(&self) -> Vec<u8> {
         // Dynamic configuration, prescaler and timestamps supported, no
         // resume, STIM, PID_OFF or overload indication. MIN_DAQ 0.
-        let max_daq = self.put_word(1);
-        let max_event = self.put_word(1);
+        let max_daq = self.put_word(MAX_LISTS as u16);
+        let max_event = self.put_word(self.config.event_periods_ms.len() as u16);
         vec![
             0xff,
             0x13,
@@ -525,46 +552,58 @@ impl SimEcu {
     }
 
     fn event_info(&self, event: u16) -> Vec<u8> {
-        if event != 0 {
+        let Some(&period) = self.config.event_periods_ms.get(usize::from(event)) else {
             return vec![0xfe, ERR_OUT_OF_RANGE];
-        }
-        // DAQ direction, one list, unnamed, cycle in 1 ms units (code 6).
-        vec![0xff, 0x04, 1, 0, self.config.event_period_ms, 6, 0]
+        };
+        // DAQ direction, up to MAX_LISTS lists, unnamed, cycle in 1 ms
+        // units (code 6).
+        vec![0xff, 0x04, MAX_LISTS as u8, 0, period, 6, 0]
     }
 
     fn alloc_daq(&mut self, count: u16) -> Vec<u8> {
-        if self.list.is_some() {
+        if self.lists.is_some() {
             return vec![0xfe, ERR_SEQUENCE];
         }
-        if count != 1 {
+        if count == 0 || usize::from(count) > MAX_LISTS {
             return vec![0xfe, ERR_MEMORY_OVERFLOW];
         }
-        self.list = Some(List::default());
+        self.lists = Some(vec![List::default(); usize::from(count)]);
         vec![0xff]
     }
 
+    /// The allocated list `list`, if any.
+    fn list_mut(&mut self, list: u16) -> Option<&mut List> {
+        self.lists.as_mut()?.get_mut(usize::from(list))
+    }
+
     fn alloc_odt(&mut self, list: u16, count: u8) -> Vec<u8> {
-        let Some(daq) = self.list.as_mut().filter(|daq| daq.odts.is_empty()) else {
+        let Some(lists) = self.lists.as_mut() else {
             return vec![0xfe, ERR_SEQUENCE];
         };
-        if list != 0 {
+        let index = usize::from(list);
+        if index >= lists.len() {
             return vec![0xfe, ERR_OUT_OF_RANGE];
         }
-        if count == 0 || usize::from(count) > MAX_ODTS {
+        // ODTs follow list order and are allocated once per list.
+        if !lists[index].odts.is_empty() || lists[..index].iter().any(|l| l.odts.is_empty()) {
+            return vec![0xfe, ERR_SEQUENCE];
+        }
+        let total: usize = lists.iter().map(|list| list.odts.len()).sum();
+        if count == 0 || total + usize::from(count) > MAX_ODTS {
             return vec![0xfe, ERR_MEMORY_OVERFLOW];
         }
-        daq.odts = vec![Vec::new(); usize::from(count)];
+        lists[index].odts = vec![Vec::new(); usize::from(count)];
         vec![0xff]
     }
 
     fn alloc_entries(&mut self, list: u16, odt: u8, count: u8) -> Vec<u8> {
-        let Some(daq) = self.list.as_mut() else {
+        if self.lists.is_none() {
             return vec![0xfe, ERR_SEQUENCE];
-        };
-        if list != 0 {
-            return vec![0xfe, ERR_OUT_OF_RANGE];
         }
-        let Some(entries) = daq.odts.get_mut(usize::from(odt)) else {
+        let Some(entries) = self
+            .list_mut(list)
+            .and_then(|daq| daq.odts.get_mut(usize::from(odt)))
+        else {
             return vec![0xfe, ERR_OUT_OF_RANGE];
         };
         if !entries.is_empty() {
@@ -578,19 +617,18 @@ impl SimEcu {
     }
 
     fn set_pointer(&mut self, list: u16, odt: u8, entry: u8) -> Vec<u8> {
-        let valid = list == 0
-            && self.list.as_ref().is_some_and(|daq| {
-                !daq.running
-                    && daq
-                        .odts
-                        .get(usize::from(odt))
-                        .is_some_and(|entries| usize::from(entry) < entries.len())
-            });
+        let valid = self.list_mut(list).is_some_and(|daq| {
+            !daq.running
+                && daq
+                    .odts
+                    .get(usize::from(odt))
+                    .is_some_and(|entries| usize::from(entry) < entries.len())
+        });
         if !valid {
             self.pointer = None;
             return vec![0xfe, ERR_OUT_OF_RANGE];
         }
-        self.pointer = Some((usize::from(odt), usize::from(entry)));
+        self.pointer = Some((usize::from(list), usize::from(odt), usize::from(entry)));
         vec![0xff]
     }
 
@@ -604,11 +642,11 @@ impl SimEcu {
         if self.span(extension, address, usize::from(size)).is_none() {
             return vec![0xfe, ERR_ACCESS_DENIED];
         }
-        let Some((odt, entry)) = self.pointer else {
+        let Some((list, odt, entry)) = self.pointer else {
             return vec![0xfe, ERR_SEQUENCE];
         };
         let max_dto = usize::from(self.config.max_dto);
-        let Some(daq) = self.list.as_mut() else {
+        let Some(daq) = self.lists.as_mut().and_then(|lists| lists.get_mut(list)) else {
             return vec![0xfe, ERR_SEQUENCE];
         };
         let entries = &mut daq.odts[odt];
@@ -624,7 +662,7 @@ impl SimEcu {
             entries[entry] = None;
             return vec![0xfe, ERR_MEMORY_OVERFLOW];
         }
-        self.pointer = (entry + 1 < entries.len()).then_some((odt, entry + 1));
+        self.pointer = (entry + 1 < entries.len()).then_some((list, odt, entry + 1));
         vec![0xff]
     }
 
@@ -633,14 +671,18 @@ impl SimEcu {
         let list = self.word(request, 2);
         let event = self.word(request, 4);
         let prescaler = request[6];
-        let Some(daq) = self.list.as_mut().filter(|daq| !daq.running) else {
-            return vec![0xfe, ERR_SEQUENCE];
+        let events = self.config.event_periods_ms.len();
+        let max_dto = usize::from(self.config.max_dto);
+        let Some(daq) = self.list_mut(list) else {
+            return vec![0xfe, ERR_OUT_OF_RANGE];
         };
+        if daq.running {
+            return vec![0xfe, ERR_SEQUENCE];
+        }
         // Only DAQ direction, optional timestamp, PID on.
-        if list != 0 || event != 0 || prescaler == 0 || mode & !0x10 != 0 {
+        if usize::from(event) >= events || prescaler == 0 || mode & !0x10 != 0 {
             return vec![0xfe, ERR_OUT_OF_RANGE];
         }
-        let max_dto = usize::from(self.config.max_dto);
         let timestamp = mode & 0x10 != 0;
         let first: usize = daq
             .odts
@@ -657,7 +699,11 @@ impl SimEcu {
     }
 
     fn list_mode(&self, list: u16) -> Vec<u8> {
-        let Some(daq) = self.list.as_ref().filter(|_| list == 0) else {
+        let Some(daq) = self
+            .lists
+            .as_ref()
+            .and_then(|lists| lists.get(usize::from(list)))
+        else {
             return vec![0xfe, ERR_OUT_OF_RANGE];
         };
         let flags = if daq.timestamp { 0x10 } else { 0 } | if daq.running { 0x40 } else { 0 };
@@ -666,14 +712,20 @@ impl SimEcu {
     }
 
     fn start_stop(&mut self, mode: u8, list: u16, now_us: u64) -> Vec<u8> {
-        let period = u64::from(self.config.event_period_ms) * 1000;
-        let Some(daq) = self.list.as_mut().filter(|_| list == 0) else {
+        let Some(lists) = self.lists.as_ref() else {
             return vec![0xfe, ERR_OUT_OF_RANGE];
         };
+        let index = usize::from(list);
+        let Some(daq) = lists.get(index) else {
+            return vec![0xfe, ERR_OUT_OF_RANGE];
+        };
+        let first_pid: usize = lists[..index].iter().map(|list| list.odts.len()).sum();
+        let period = self.period_us(daq.event);
+        let daq = &mut self.lists.as_mut().expect("lists")[index];
         match mode {
             0 => {
                 daq.running = false;
-                vec![0xff, 0]
+                vec![0xff, first_pid as u8]
             }
             1 => {
                 let complete = daq.mode_set
@@ -687,9 +739,9 @@ impl SimEcu {
                 }
                 daq.running = true;
                 daq.cycles = 0;
-                self.started_at_us = now_us;
-                self.next_event_us = now_us + period;
-                vec![0xff, 0]
+                // The channel fires at every multiple of its period.
+                daq.next_us = (now_us / period + 1) * period;
+                vec![0xff, first_pid as u8]
             }
             _ => vec![0xfe, ERR_OUT_OF_RANGE],
         }
@@ -741,7 +793,7 @@ mod tests {
         assert_eq!(
             SimEcu::new(
                 SimConfig {
-                    event_period_ms: 0,
+                    event_periods_ms: &[10, 0],
                     ..config
                 },
                 vec![]
@@ -834,11 +886,66 @@ mod tests {
         dtos.clear();
         ecu.tick(1_000_000, 2, |dto| dtos.push(dto.to_vec()));
         assert_eq!(dtos.len(), 2);
-        assert_eq!(ecu.next_event(), Some(1_001_000));
+        assert_eq!(ecu.next_event(), Some(1_010_000));
         assert_eq!(ok(&mut ecu, &[0xde, 0, 0, 0]), [0xff, 0]);
         dtos.clear();
         ecu.tick(2_000_000, 8, |dto| dtos.push(dto.to_vec()));
         assert!(dtos.is_empty());
+    }
+
+    #[test]
+    fn lists_on_separate_events_use_consecutive_pids() {
+        let mut ecu = SimEcu::new(
+            SimConfig {
+                event_periods_ms: &[1, 10],
+                ..SimConfig::default()
+            },
+            vec![SimRegion {
+                extension: 0,
+                base: 0x2000_0000,
+                data: vec![0; 32],
+                writable: true,
+            }],
+        )
+        .unwrap();
+        ok(&mut ecu, &[0xff, 0]);
+        assert_eq!(ok(&mut ecu, &[0xda])[2..6], [8, 0, 2, 0]);
+        assert_eq!(ok(&mut ecu, &[0xd7, 0, 1, 0])[4], 10);
+        ok(&mut ecu, &[0xd6]);
+        ok(&mut ecu, &[0xd5, 0, 2, 0]);
+        // ODTs follow list order.
+        assert_eq!(
+            ecu.process(&[0xd4, 0, 1, 0, 1], 0).unwrap(),
+            [0xfe, ERR_SEQUENCE]
+        );
+        ok(&mut ecu, &[0xd4, 0, 0, 0, 1]);
+        ok(&mut ecu, &[0xd4, 0, 1, 0, 1]);
+        ok(&mut ecu, &[0xd3, 0, 0, 0, 0, 1]);
+        ok(&mut ecu, &[0xd3, 0, 1, 0, 0, 1]);
+        ok(&mut ecu, &[0xe2, 0, 0, 0, 0, 0]);
+        ok(&mut ecu, &[0xe1, 0xff, 1, 0, 0x00, 0, 0, 0x20]);
+        ok(&mut ecu, &[0xe2, 0, 1, 0, 0, 0]);
+        ok(&mut ecu, &[0xe1, 0xff, 1, 0, 0x01, 0, 0, 0x20]);
+        ok(&mut ecu, &[0xe0, 0, 0, 0, 0, 0, 1, 0]);
+        ok(&mut ecu, &[0xe0, 0, 1, 0, 1, 0, 1, 0]);
+        assert_eq!(
+            ecu.process(&[0xe0, 0, 1, 0, 2, 0, 1, 0], 0).unwrap(),
+            [0xfe, ERR_OUT_OF_RANGE]
+        );
+        ecu.write(0, 0x2000_0000, &[7, 9]);
+        assert_eq!(ecu.process(&[0xde, 1, 0, 0], 500), Some(vec![0xff, 0]));
+        assert_eq!(ecu.process(&[0xde, 1, 1, 0], 500), Some(vec![0xff, 1]));
+        assert_eq!(ecu.next_event(), Some(1_000));
+        let mut dtos = Vec::new();
+        ecu.tick(10_000, 16, |dto| dtos.push(dto.to_vec()));
+        // Ten 1 ms events of list 0 and one 10 ms event of list 1, which
+        // follows list 0 at the shared 10 ms instant.
+        assert_eq!(dtos.len(), 11);
+        assert!(dtos[..10].iter().all(|dto| dto == &[0, 7]));
+        assert_eq!(dtos[10], [1, 9]);
+        assert_eq!(ok(&mut ecu, &[0xde, 0, 0, 0]), [0xff, 0]);
+        assert!(ecu.daq_running());
+        assert_eq!(ecu.next_event(), Some(20_000));
     }
 
     #[test]
