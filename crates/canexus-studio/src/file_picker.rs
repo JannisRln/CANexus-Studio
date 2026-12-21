@@ -393,11 +393,26 @@ mod tests {
             project_relative(&project, &parent.join("build").join("ecu.elf")).unwrap(),
             "../build/ecu.elf"
         );
-        let depth = project.components().count() - 1;
-        assert_eq!(
-            project_relative(&project, Path::new("/elsewhere/t.py")).unwrap(),
-            "../".repeat(depth) + "elsewhere/t.py"
-        );
+        #[cfg(unix)]
+        {
+            let depth = project.components().count() - 1;
+            assert_eq!(
+                project_relative(&project, Path::new("/elsewhere/t.py")).unwrap(),
+                "../".repeat(depth) + "elsewhere/t.py"
+            );
+        }
+        // No relative path exists to another drive.
+        #[cfg(windows)]
+        {
+            let drive = crate::project_start::display_path(project.to_str().unwrap())
+                .chars()
+                .next()
+                .unwrap()
+                .to_ascii_uppercase();
+            let other = if drive == 'Z' { 'Y' } else { 'Z' };
+            let path = std::path::PathBuf::from(format!("{other}:\\elsewhere\\t.py"));
+            assert!(project_relative(&project, &path).is_err());
+        }
         assert!(project_relative(&project, &project).is_err());
         assert!(project_relative(&project, &project.join("bad:name.py")).is_err());
     }
