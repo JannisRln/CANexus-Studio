@@ -375,21 +375,54 @@ impl Owners {
 /// Rank evidence only, never choose a target. Prefer equal leaves and paths
 /// with more common namespace components over unrelated suggestions.
 pub(super) fn distance(path: &str, row: &Row) -> usize {
+    name_distance(path, &row.name, &row.leaf) + if row.facts.is_err() { 1000 } else { 0 }
+}
+
+/// Cost added to candidates whose leaf does not even contain the saved leaf.
+/// They rank behind every evaluated candidate without decoding their layout.
+pub(super) const UNRELATED: usize = 10_000;
+
+/// Allocation-free part of [`distance`] from the catalog's path and leaf.
+/// It is a lower bound of the full score, so it can rank the millions of
+/// unrelated entries of a large ELF without materializing their rows.
+pub(super) fn name_distance(path: &str, name: &str, leaf_name: &str) -> usize {
     let leaf = path.rsplit(['.', ':']).next().unwrap_or(path);
     let common = path
         .bytes()
-        .zip(row.name.bytes())
+        .zip(name.bytes())
         .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
         .count();
     let mut cost = path.len().saturating_sub(common).min(256);
-    if !leaf.eq_ignore_ascii_case(&row.leaf) {
-        cost += if row.leaf.to_lowercase().contains(&leaf.to_lowercase()) {
+    if !leaf.eq_ignore_ascii_case(leaf_name) {
+        cost += if contains_ignore_case(leaf_name, leaf) {
             300
         } else {
             600
         };
     }
-    cost + if row.facts.is_err() { 1000 } else { 0 }
+    cost
+}
+
+/// Whether `needle` occurs in `haystack`, ignoring ASCII case.
+pub(super) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+impl Evidence {
+    /// Secondary search score for one catalog entry. Entries whose leaf is
+    /// unrelated are ranked by their name alone; only plausible candidates
+    /// pay for full row facts (type, layout and compilation-unit checks).
+    pub fn quick_score(&self, path: &str, leaf: &str, full: impl FnOnce() -> usize) -> usize {
+        let leaf_saved = self.path.rsplit(['.', ':']).next().unwrap_or(&self.path);
+        if !contains_ignore_case(leaf, leaf_saved) {
+            return UNRELATED + name_distance(&self.path, path, leaf);
+        }
+        full()
+    }
 }
 
 /// Only read the selected ECU's explicit, revision-pinned A2L input.
@@ -440,5 +473,40 @@ impl Owners {
             }
         }
         Ok(names.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(path: &str) -> Evidence {
+        Evidence {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unrelated_leaves_skip_row_evaluation_and_rank_last() {
+        let saved = evidence("engine.engine_speed_rpm");
+        let unrelated = saved.quick_score("EnvT_t_Sq", "EnvT_t_Sq", || {
+            panic!("an unrelated entry must not materialize its row")
+        });
+        assert!(unrelated >= UNRELATED);
+        // Candidates whose leaf contains the saved leaf, case-insensitively,
+        // are evaluated with full facts and rank ahead of unrelated ones.
+        let related = saved.quick_score("Eng.Engine_Speed_RPM", "Engine_Speed_RPM", || 42);
+        assert_eq!(related, 42);
+        assert!(related < unrelated);
+    }
+
+    #[test]
+    fn name_distance_matches_the_row_distance_without_facts() {
+        assert_eq!(name_distance("a.speed", "a.speed", "speed"), 0);
+        assert_eq!(name_distance("a.speed", "a.speed_raw", "speed_raw"), 300);
+        assert_eq!(name_distance("a.speed", "b.load", "load"), 7 + 600);
+        assert!(contains_ignore_case("Speed_RAW", "speed"));
+        assert!(!contains_ignore_case("load", "speed"));
     }
 }

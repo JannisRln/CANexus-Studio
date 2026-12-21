@@ -1,6 +1,6 @@
-# DEV-025/029 · Symbol Explorer and Symbol Resolution Manager
+# DEV-025/029 · Symbol Explorer and reference repair
 
-Use **Widgets → XCP → Symbol Explorer** or **Symbol Resolution Manager**, or create **Widgets → XCP → XCP Workspace**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
+Use **Widgets → XCP → Symbol Explorer**, or create **Widgets → XCP → XCP Workspace**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
 
 ## Search and identity
 
@@ -19,6 +19,8 @@ On wide surfaces, the ranked results, virtualized filtered tree and actions with
 
 ## Repair
 
+Repair is part of the Symbol Explorer ([DEV-DEC-054](DECISIONS.md)); there is no separate resolution widget. After **Inspect ELF**, the explorer checks the saved measurements and the shared owners of the selected ECU in the background. A **Reference check** section appears above the search when references exist, with the number to repair. **Include compatible** also lists compatible references. Selecting a reference switches the results to **Possible replacements**. Ranking evaluates full type and layout facts only for entries whose leaf contains the saved leaf, so the search stays fast on images with tens of millions of entries.
+
 For an ECU with `elf = "motor.elf"`, a shared symbol group can contain the following.
 
 ```toml
@@ -30,7 +32,7 @@ ecu = "motor"
 temperature = "engine.temperature"
 ```
 
-In a measurement profile for the same ECU, `"alias:temperature" = 50` under `[signals]` explicitly consumes the alias. Direct qualified keys remain independent. Calibration values support the same reference convention. The manager checks available string fields `type`, `unit`, `conversion_id` and `compile_unit` in keyed `[contracts]` or measurement `[signal_contracts]`.
+In a measurement profile for the same ECU, `"alias:temperature" = 50` under `[signals]` explicitly consumes the alias. Direct qualified keys remain independent. Calibration values support the same reference convention. The check compares available string fields `type`, `unit`, `conversion_id` and `compile_unit` in keyed `[contracts]` or measurement `[signal_contracts]`.
 
 Select a reference to inspect affected owners and suggestions. Check candidate type, unit and compilation unit. **Keep unresolved** or **Cancel preview** preserves the files. Confirm a single widget binding, a profile/dataset key change or a shared alias update. Only **Save Project** publishes the draft. An alias update rechecks dependent contracts and leaves consumer files untouched. No suggestion automatically changes a binding or starts acquisition.
 
