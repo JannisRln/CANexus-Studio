@@ -569,19 +569,22 @@ pub(super) fn inspect(
         let Some(evidence) = view.suggest.as_ref() else {
             return 0;
         };
-        let row = index.row(input.ordinal as usize).unwrap_or_else(|| Row {
-            name: input.path.to_owned(),
-            concrete_path: None,
-            leaf: input.leaf.to_owned(),
-            ty: input.type_name.to_owned(),
-            address: String::new(),
-            selection: None,
-            facts: Err(String::new()),
-            depth: input.depth,
-            expandable: false,
+        let cost = evidence.quick_score(input.path, input.leaf, || {
+            let row = index.row(input.ordinal as usize).unwrap_or_else(|| Row {
+                name: input.path.to_owned(),
+                concrete_path: None,
+                leaf: input.leaf.to_owned(),
+                ty: input.type_name.to_owned(),
+                address: String::new(),
+                selection: None,
+                facts: Err(String::new()),
+                depth: input.depth,
+                expandable: false,
+            });
+            let extra = index.owners.fields(view.ecu.as_deref(), &row.name);
+            evidence.score(&row, extra)
         });
-        let extra = index.owners.fields(view.ecu.as_deref(), &row.name);
-        u32::try_from(evidence.score(&row, extra)).unwrap_or(u32::MAX)
+        u32::try_from(cost).unwrap_or(u32::MAX)
     };
     let mut search = SearchQuery::new(&request.filter, &view.options);
     search.access = view.access.into();

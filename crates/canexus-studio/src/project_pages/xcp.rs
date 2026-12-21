@@ -301,7 +301,6 @@ fn binding_ecu_label(
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Tab {
     Symbols,
-    Resolution,
     #[default]
     Setup,
     Packets,
@@ -499,7 +498,6 @@ fn use_index(runtime: &Rc<RefCell<Runtime>>, ctx: &egui::Context) {
 fn tool_for_kind(kind: &str) -> Option<Tab> {
     match kind {
         "builtin.xcp.symbols" => Some(Tab::Symbols),
-        "builtin.xcp.resolution" => Some(Tab::Resolution),
         "builtin.xcp.daq" => Some(Tab::Setup),
         "builtin.xcp.session" => Some(Tab::Link),
         "builtin.xcp.packets" => Some(Tab::Packets),
@@ -1029,7 +1027,7 @@ impl XcpView {
         tx: Option<&crate::capture::TxLink>,
     ) {
         self.link_before(page);
-        if matches!(self.runtime.borrow().tab, Tab::Symbols | Tab::Resolution) {
+        if matches!(self.runtime.borrow().tab, Tab::Symbols) {
             use_index(&self.runtime, ui.ctx());
         }
         design_system::native_scope(ui, |ui| self.show_contents(ui, page, snapshot, project, tx));
@@ -1130,12 +1128,12 @@ impl XcpView {
         if state.tab != Tab::Link {
             state.check.clear_confirmation();
         }
-        if !matches!(state.tab, Tab::Simulation | Tab::Symbols | Tab::Resolution) {
+        if !matches!(state.tab, Tab::Simulation | Tab::Symbols) {
             self.route_controls(ui, snapshot);
             ui.add_space(components_gap());
         }
         match state.tab {
-            Tab::Setup | Tab::Symbols | Tab::Resolution => {
+            Tab::Setup | Tab::Symbols => {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
                         if dynamic_active {
@@ -2402,6 +2400,14 @@ mod tests {
                 view.show(ui, "page", &snapshot, project, None);
             });
             output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
         render(&mut view, &mut project, &ctx);
         project.request_open(&manifest.display().to_string());
@@ -2435,10 +2441,16 @@ mod tests {
                 design_system::Density::Comfortable,
             ] {
                 design_system::configure_density(&ctx, density);
-                for tab in [Tab::Symbols, Tab::Resolution] {
-                    view.runtime.borrow_mut().tab = tab;
-                    render(&mut view, &mut project, &ctx);
-                }
+                view.runtime.borrow_mut().tab = Tab::Symbols;
+                let texts = render(&mut view, &mut project, &ctx);
+                // The reference check runs inside the Symbol Explorer once the
+                // ELF is inspected; there is no separate resolution widget.
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.starts_with("Reference check · all 1 compatible")),
+                    "{texts:?}"
+                );
                 view.runtime.borrow_mut().tab = Tab::Setup;
                 render(&mut view, &mut project, &ctx);
                 view.request_id = "600".into();
@@ -2454,6 +2466,26 @@ mod tests {
             }
         }
         assert_eq!(view.selected.len(), 1);
+        // A saved reference that no longer exists in the ELF is offered for
+        // repair in the same section, without a separate widget.
+        view.selected.push(Selection {
+            root: "renamed_away".into(),
+            unit: "motor.c".into(),
+            scope: Vec::new(),
+            ..Default::default()
+        });
+        view.runtime.borrow_mut().tab = Tab::Symbols;
+        let texts = render(&mut view, &mut project, &ctx);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Reference check · 1 of 2 to repair"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("renamed_away")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -2611,7 +2643,6 @@ mod tests {
         for (kind, tab) in [
             ("builtin.xcp.daq", Tab::Setup),
             ("builtin.xcp.symbols", Tab::Symbols),
-            ("builtin.xcp.resolution", Tab::Resolution),
             ("builtin.xcp.session", Tab::Link),
             ("builtin.xcp.packets", Tab::Packets),
             ("builtin.xcp.preview", Tab::Trend),

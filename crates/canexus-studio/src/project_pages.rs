@@ -88,7 +88,6 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.packets", "XCP Packet Monitor").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
@@ -119,7 +118,6 @@ fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.canopen.monitor" => ToolbarIcon::Reveal,
         "builtin.canopen" => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
-        "builtin.xcp.resolution" => ToolbarIcon::Connect,
         "builtin.diagnostics" => ToolbarIcon::Pulse,
         "builtin.send" => ToolbarIcon::Send,
         "builtin.trigger" => ToolbarIcon::Bolt,
@@ -1057,7 +1055,7 @@ fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage
 const XCP_PAGE_ID: &str = "xcp";
 
 /// Editable XCP page template: Symbol Explorer on the left, DAQ Configuration
-/// and Resolution Manager in the centre, session and monitoring tools below.
+/// in the centre, session and monitoring tools below.
 /// Every widget is an ordinary catalog instance with fresh IDs; the page is
 /// saved like any other page and nothing connects or transmits on creation.
 fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
@@ -1072,7 +1070,6 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
     };
     let symbols = add("builtin.xcp.symbols")?;
     let daq = add("builtin.xcp.daq")?;
-    let resolution = add("builtin.xcp.resolution")?;
     let session = add("builtin.xcp.session")?;
     let packets = add("builtin.xcp.packets")?;
     let preview = add("builtin.xcp.preview")?;
@@ -1101,7 +1098,7 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
                 first: "configuration".into(),
                 second: "runtime".into(),
             },
-            group("configuration", vec![daq, resolution]),
+            group("configuration", vec![daq]),
             group("runtime", vec![session, packets, preview, virtual_ecu]),
         ],
         ..empty_page(id, "XCP Workspace")
@@ -1258,7 +1255,6 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.numeric"
         | "builtin.canopen.monitor"
         | "builtin.xcp.symbols"
-        | "builtin.xcp.resolution"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
         | "builtin.xcp.packets"
@@ -3340,7 +3336,7 @@ fn xcp_template_button(ui: &mut egui::Ui, model: &WorkspaceDefinition, total: us
         XCP_TEMPLATE_LABEL,
         room,
     )
-    .on_hover_text("New page with Symbol Explorer, DAQ Configuration, Resolution Manager, Session Manager, Packet Monitor, Signal Preview and Virtual ECU. Edit it like any page; nothing connects automatically.")
+    .on_hover_text("New page with Symbol Explorer, DAQ Configuration, Session Manager, Packet Monitor, Signal Preview and Virtual ECU. Edit it like any page; nothing connects automatically.")
     .on_disabled_hover_text("Page or widget limit reached.")
     .clicked()
 }

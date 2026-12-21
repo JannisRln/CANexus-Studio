@@ -196,7 +196,10 @@ impl Explorer {
         self.view.suggest = None;
         self.preview = None;
     }
-    fn manager(&mut self, ui: &mut egui::Ui, page: &Page, selected: &[Selection]) -> bool {
+    /// Background reference check, shown inside the Symbol Explorer: compares
+    /// saved bindings with the inspected ELF and drives the replacement search.
+    /// Returns `true` when the search must restart for a new repair target.
+    fn reference_check(&mut self, ui: &mut egui::Ui, page: &Page, selected: &[Selection]) -> bool {
         let index = &page.index;
         let mut count = 0;
         let mut issues = Vec::new();
@@ -222,95 +225,111 @@ impl Explorer {
                 }
             })
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Firmware impact");
-            ui.label(format!("{count} compatible · {} to review", total - count));
-            ui.checkbox(&mut self.show_all, "Include compatible");
-        });
         if total == 0 {
-            ui.small("No bindings for this ECU. Inspect a project with an alias, profile or dataset, or add a measurement.");
+            // Nothing saved refers to this ELF yet: the check stays silent.
+            return false;
         }
+        let review = total - count;
+        let title = if review == 0 {
+            format!("Reference check · all {total} compatible with this ELF")
+        } else {
+            format!("Reference check · {review} of {total} to repair")
+        };
         let mut changed = false;
-        egui::ScrollArea::vertical()
-            .id_salt("symbol-uses")
-            .max_height(130.0)
-            .show_rows(
-                ui,
-                ui.spacing().interact_size.y,
-                issues.len() + shared.len(),
-                |ui, range| {
-                    for i in range {
-                        let item;
-                        let (target, problem) = if let Some(local) = issues.get(i) {
-                            local
-                        } else {
-                            let (id, problem) = &shared[i - issues.len()];
-                            item = (
-                                Target::Shared(index.owners.bindings[*id].clone()),
-                                problem.clone(),
-                            );
-                            &item
-                        };
-                        let path = target.path();
-                        let label = format!(
-                            "{} · {} · {}",
-                            path,
-                            problem.as_deref().unwrap_or("Compatible"),
-                            target.owner()
-                        );
-                        if ui
-                            .selectable_label(
-                                self.target.as_ref().is_some_and(|t| t == target),
-                                egui::RichText::new(label).monospace(),
-                            )
-                            .clicked()
-                        {
-                            self.target = Some(target.clone());
-                            self.view.suggest = Some(target.evidence());
-                            self.view.tree = Some(false);
-                            self.view.reveal = None;
-                            self.preview = None;
-                            self.notice = None;
-                            changed = true;
-                        }
-                    }
-                },
-            );
-        if let Some(target) = &self.target {
-            ui.strong(format!("Affected uses · {}", target.owner()));
-            if let Target::Shared(b) = target {
-                if b.alias {
-                    ui.label(format!("{} · alias {} → {}", b.ecu, b.key, b.path));
-                }
-                if !b.uses.is_empty() {
-                    ui.label(format!("{} dependent uses", b.uses.len()));
-                    egui::ScrollArea::vertical()
-                        .id_salt("symbol-dependents")
-                        .max_height(90.0)
-                        .show_rows(
-                            ui,
-                            ui.text_style_height(&egui::TextStyle::Small),
-                            b.uses.len(),
-                            |ui, range| {
-                                for i in range {
-                                    ui.small(format!("Revalidate · {}", b.uses[i].file));
-                                }
-                            },
-                        );
-                }
-            }
+        pane(ui, &title, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Possible replacements");
-                if ui
-                    .add(icon_button(ToolbarIcon::Pin, "Keep unresolved"))
-                    .clicked()
-                {
-                    self.clear_target();
-                    changed = true;
-                }
+                ui.small("Saved measurements, aliases, profiles and datasets are checked against the inspected ELF automatically.");
+                ui.checkbox(&mut self.show_all, "Include compatible");
             });
-            ui.small("Similarity is not semantic proof. Check the type, unit and compilation unit before rebinding.");
-        }
+            if review > 0 && self.target.is_none() {
+                ui.small("Select a reference to search for possible replacements.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("symbol-uses")
+                .max_height(130.0)
+                .show_rows(
+                    ui,
+                    ui.spacing().interact_size.y,
+                    issues.len() + shared.len(),
+                    |ui, range| {
+                        for i in range {
+                            let item;
+                            let (target, problem) = if let Some(local) = issues.get(i) {
+                                local
+                            } else {
+                                let (id, problem) = &shared[i - issues.len()];
+                                item = (
+                                    Target::Shared(index.owners.bindings[*id].clone()),
+                                    problem.clone(),
+                                );
+                                &item
+                            };
+                            let path = target.path();
+                            let label = format!(
+                                "{} · {} · {}",
+                                path,
+                                problem.as_deref().unwrap_or("Compatible"),
+                                target.owner()
+                            );
+                            let selected = self.target.as_ref().is_some_and(|t| t == target);
+                            if ui
+                                .add(
+                                    egui::Button::selectable(
+                                        selected,
+                                        egui::RichText::new(&label).monospace(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&label)
+                                .clicked()
+                            {
+                                self.target = Some(target.clone());
+                                self.view.suggest = Some(target.evidence());
+                                self.view.tree = Some(false);
+                                self.view.reveal = None;
+                                self.preview = None;
+                                self.notice = None;
+                                changed = true;
+                            }
+                        }
+                    },
+                );
+            if let Some(target) = &self.target {
+                ui.strong(format!("Affected uses · {}", target.owner()));
+                if let Target::Shared(b) = target {
+                    if b.alias {
+                        ui.label(format!("{} · alias {} → {}", b.ecu, b.key, b.path));
+                    }
+                    if !b.uses.is_empty() {
+                        ui.label(format!("{} dependent uses", b.uses.len()));
+                        egui::ScrollArea::vertical()
+                            .id_salt("symbol-dependents")
+                            .max_height(90.0)
+                            .show_rows(
+                                ui,
+                                ui.text_style_height(&egui::TextStyle::Small),
+                                b.uses.len(),
+                                |ui, range| {
+                                    for i in range {
+                                        ui.small(format!("Revalidate · {}", b.uses[i].file));
+                                    }
+                                },
+                            );
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Possible replacements");
+                    if ui
+                        .add(icon_button(ToolbarIcon::Pin, "Keep unresolved"))
+                        .clicked()
+                    {
+                        self.clear_target();
+                        changed = true;
+                    }
+                });
+                ui.small("Similarity is not semantic proof. Check the type, unit and compilation unit before rebinding.");
+            }
+        });
         changed
     }
 }
@@ -601,18 +620,12 @@ impl XcpView {
                 return;
             }
         }
-        if state.tab == Tab::Resolution && state.page.is_none() {
-            ui.label("Inspect the ELF to compare saved references and review replacements.");
-            for saved in &self.selected {
-                ui.monospace(format!("{} · {} · Unverified", saved.label(), saved.unit));
-            }
-        }
         if let Some(page) = &state.page {
-            if state.tab == Tab::Resolution && explorer.manager(ui, page, &self.selected) {
+            if state.tab == Tab::Symbols && explorer.reference_check(ui, page, &self.selected) {
                 state.search.clear();
                 go = Some(0)
             }
-            if state.tab != Tab::Resolution && explorer.target.is_some() {
+            if state.tab != Tab::Symbols && explorer.target.is_some() {
                 explorer.clear_target();
                 go = Some(0)
             }
