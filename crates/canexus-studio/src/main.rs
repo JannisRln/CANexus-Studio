@@ -2063,21 +2063,19 @@ impl Panels<'_> {
                 *freeze_toggle = Some(*panel);
             }
             let mode = trace.mode;
-            if !trace.filters_open {
-                // The filter row is hidden, so keep Follow reachable here.
-                let controls = trace.controls.get_mut(mode);
-                let response = ui.add_enabled(
-                    mode == TraceMode::Chronological,
-                    egui::Checkbox::new(&mut controls.follow, "Follow"),
+            // Always here: inside a short filter editor it could scroll away.
+            let controls = trace.controls.get_mut(mode);
+            let response = ui.add_enabled(
+                mode == TraceMode::Chronological,
+                egui::Checkbox::new(&mut controls.follow, "Follow"),
+            );
+            if response.changed() {
+                trace.jump_to_live_pending = should_queue_follow_scroll(
+                    mode,
+                    controls.follow,
+                    controls.sort,
+                    controls.descending,
                 );
-                if response.changed() {
-                    trace.jump_to_live_pending = should_queue_follow_scroll(
-                        mode,
-                        controls.follow,
-                        controls.sort,
-                        controls.descending,
-                    );
-                }
             }
             let controls = trace.controls.get_mut(mode);
             let active = FilterSummary::new(controls, mode).total();
@@ -2333,21 +2331,9 @@ impl Panels<'_> {
                         trace_filter_field(ui, controls, column, width, false);
                     }
                 }
-                let response = ui.add_enabled(
-                    mode == TraceMode::Chronological,
-                    egui::Checkbox::new(&mut controls.follow, "Follow"),
-                );
-                if response.changed() {
-                    trace.jump_to_live_pending = should_queue_follow_scroll(
-                        mode,
-                        controls.follow,
-                        controls.sort,
-                        controls.descending,
-                    );
-                }
             });
             // On its own line: a full-width cell nested in the wrapped flow
-            // would start beside Follow and widen the side editor. Last, and
+            // would start beside the last cell and widen the side editor. Last, and
             // only with a DBC (or a saved filter), so the default cell order,
             // Tab counts and accessible names stay as they were. The scope
             // keeps later auto-ids stable whether or not the widgets exist.
