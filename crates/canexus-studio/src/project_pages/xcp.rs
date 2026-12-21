@@ -11,6 +11,7 @@ mod resolution;
 mod simulation;
 mod symbol_index;
 mod trend;
+mod workflow;
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
@@ -494,6 +495,22 @@ fn use_index(runtime: &Rc<RefCell<Runtime>>, ctx: &egui::Context) {
     ctx.request_repaint_after(INDEX_IDLE);
 }
 
+/// Secondary explanation on demand: a small info marker with hover text, so
+/// widgets do not show permanent paragraphs.
+fn hint(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let size = crate::toolbar_icons::SMALL_BUTTON_ICON_SIZE;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    crate::toolbar_icons::paint_icon(
+        ui.painter(),
+        ToolbarIcon::Info,
+        rect.center(),
+        size / 16.0,
+        egui::Stroke::new(1.2, ui.visuals().weak_text_color()),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    response.on_hover_text(text)
+}
+
 /// Fixed tool of an XCP widget kind; `None` for an unknown kind.
 fn tool_for_kind(kind: &str) -> Option<Tab> {
     match kind {
@@ -809,12 +826,8 @@ impl XcpView {
         };
         let members = LINKS.with_borrow_mut(|links| links.members(key));
         if state.link.linked {
-            if members > 1 {
-                components::note(
-                    ui,
-                    "Linked: route, firmware and measurement draft are shared with the XCP widgets on this page and ECU context.",
-                );
-            }
+            // Sharing is the normal case; the context line explains it on hover.
+            let _ = members;
             return false;
         }
         let mut adopt = false;
@@ -836,7 +849,7 @@ impl XcpView {
 
     fn context_line(&self, ui: &mut egui::Ui, project: &ProjectUi) {
         let ecu = match self.context().unwrap_or_default() {
-            ContextMode::Inherited => "ECU inherited (unassigned)".to_owned(),
+            ContextMode::Inherited => "No ECU context".to_owned(),
             ContextMode::Explicit(ecu) => format!("ECU {ecu}"),
             ContextMode::Multiple(ecus) => format!("{} ECUs", ecus.len()),
         };
@@ -845,24 +858,158 @@ impl XcpView {
             |name| format!("Channel {name}"),
         );
         let route = match self.route() {
-            Ok((master, slave, _)) => format!("CAN {} · M {master:X} / S {slave:X}", self.channel),
+            Ok((master, slave, _)) => format!(
+                "{} · {master:X} → {slave:X}",
+                workflow::can_name(self.channel)
+            ),
             Err(_) => "No CAN route".to_owned(),
         };
         let firmware = match self.artifact.as_deref() {
-            Some(artifact) if project.open_project().is_some() => {
-                let name = artifact.rsplit(['/', '\\']).next().unwrap_or(artifact);
-                format!("{name} · identity unverified")
-            }
+            Some(artifact) if project.open_project().is_some() => artifact
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(artifact)
+                .to_owned(),
             _ => "No firmware".to_owned(),
         };
         ui.add(
             egui::Label::new(
-                egui::RichText::new(format!("{ecu}  |  {channel}  ·  {route}  ·  {firmware}"))
+                egui::RichText::new(format!("{ecu}  ·  {firmware}  ·  {route}"))
                     .small()
                     .color(ui.visuals().weak_text_color()),
             )
             .truncate(),
+        )
+        .on_hover_text(format!(
+            "{ecu} · {channel} · {route} · {firmware}\n\
+             Route, firmware and measurement list are shared with the other XCP widgets on this page. \
+             The ECU identity is verified only when DAQ starts."
+        ));
+    }
+
+    /// Facts of the guided workflow (firmware, signals, measurement, route,
+    /// session). Reads state only; it never connects or transmits.
+    fn workflow_facts(
+        &self,
+        project: &ProjectUi,
+        generation: u64,
+        tx: Option<&crate::capture::TxLink>,
+    ) -> workflow::Facts {
+        use workflow::{Capture, Session};
+        let firmware = self
+            .artifact
+            .as_deref()
+            .filter(|_| project.open_project().is_some())
+            .map(|a| a.rsplit(['/', '\\']).next().unwrap_or(a).to_owned());
+        // A current, loaded ELF snapshot counts; the browser index itself may
+        // be released while the session runs.
+        let inspected = firmware.is_some() && self.current_artifact(project).is_some();
+        let (capture, session) = match tx {
+            None => (Capture::Stopped, Session::Idle),
+            Some(link) => {
+                let (armed, status) = link.probe_status();
+                let target = link.target();
+                let session = match (&status.probe, &status.phase) {
+                    (Some(_), crate::send_engine::xcp::Phase::Measuring { .. }) => {
+                        Session::Measuring
+                    }
+                    (Some(_), _) if status.busy() => Session::Busy,
+                    _ => Session::Idle,
+                };
+                let capture = if !armed {
+                    Capture::NotArmed
+                } else if !target.is_physical() {
+                    Capture::Ready {
+                        channel: crate::virtual_xcp::CHANNEL.get(),
+                        simulated: true,
+                    }
+                } else {
+                    match (
+                        target.transmit_channels().as_slice(),
+                        target.channels().len(),
+                    ) {
+                        ([channel], 1) => Capture::Ready {
+                            channel: *channel,
+                            simulated: false,
+                        },
+                        _ => Capture::AmbiguousChannel,
+                    }
+                };
+                (capture, session)
+            }
+        };
+        let route_ready = match &capture {
+            Capture::Ready { channel, .. } => link_check::proposal(self, generation)
+                .is_some_and(|probe| probe.channel.get() == *channel),
+            _ => false,
+        };
+        let configured = self
+            .route()
+            .ok()
+            .map(|(master, slave, _)| (master, slave, self.extended));
+        let ecu = match self.effective_context() {
+            Effective::Single { ecu, .. } => Some(ecu),
+            _ => {
+                let mut ecus = self.selected.iter().filter_map(|s| s.ecu.clone());
+                let first = ecus.next();
+                first.filter(|first| ecus.all(|other| &other == first))
+            }
+        };
+        let defined = ecu
+            .zip(project.open_project())
+            .and_then(|(ecu, opened)| ecu_transport(opened, &ecu))
+            .map(|t| (t.master_id, t.slave_id, t.extended));
+        let simulated = matches!(
+            capture,
+            Capture::Ready {
+                simulated: true,
+                ..
+            }
+        )
+        .then_some((
+            u32::from(crate::virtual_xcp::MASTER_ID),
+            u32::from(crate::virtual_xcp::SLAVE_ID),
+            false,
+        ));
+        let known_ids = if route_ready {
+            configured
+        } else {
+            simulated.or(defined).or(configured)
+        };
+        workflow::Facts {
+            firmware,
+            inspected,
+            signals: self.selected.len(),
+            capture,
+            route_ready,
+            known_ids,
+            session,
+        }
+    }
+
+    /// Applies a route the user chose in the workflow. Nothing is sent.
+    fn use_route(&mut self, route: &workflow::Route) {
+        let before = (
+            self.channel,
+            self.request_id.clone(),
+            self.response_id.clone(),
+            self.extended,
+            self.source.clone(),
         );
+        self.channel = route.channel;
+        self.request_id = format!("{:X}", route.master);
+        self.response_id = format!("{:X}", route.slave);
+        self.extended = route.extended;
+        self.source = crate::capture::SOURCE.get().to_string();
+        if !self.valid() {
+            (
+                self.channel,
+                self.request_id,
+                self.response_id,
+                self.extended,
+                self.source,
+            ) = before;
+        }
     }
 
     /// Whether the explicit route already uses the ECU's configured IDs.
@@ -898,19 +1045,32 @@ impl XcpView {
             }
             Err(_) => (StatusKind::Warning, "Incomplete"),
         };
-        components::section(
-            ui,
-            None,
-            ToolbarIcon::Network,
-            "CAN route",
-            Some(route_state),
-            |ui| {
+        // The route is set once per ECU; keep it folded unless it needs input.
+        let summary = match self.route() {
+            Ok((master, slave, source)) => format!(
+                "{} · {master:X} → {slave:X} · {}",
+                workflow::can_name(self.channel),
+                source.map_or_else(|| "monitor only".to_owned(), |s| format!("source {s}"))
+            ),
+            Err(_) => route_state.1.to_owned(),
+        };
+        let header = egui::RichText::new(format!("CAN route · {summary}"))
+            .color(route_state.0.foreground(ui.visuals()));
+        egui::CollapsingHeader::new(header)
+            .id_salt("xcp-can-route")
+            .default_open(self.route().is_err())
+            .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    // Desktop channels are shown 1-based (CAN 1 = id 0).
+                    let mut shown = self.channel.saturating_add(1);
                     components::numeric_field(
                         ui,
                         "Channel",
-                        egui::DragValue::new(&mut self.channel),
+                        egui::DragValue::new(&mut shown)
+                            .range(1..=crate::send_engine::MAX_DESKTOP_CHANNELS)
+                            .prefix("CAN "),
                     );
+                    self.channel = shown.saturating_sub(1);
                     components::text_field(
                         ui,
                         "Master CAN ID (hex)",
@@ -956,7 +1116,7 @@ impl XcpView {
                                 let route = (row.id.source.get(), row.channel.get());
                                 if routes.insert(route) {
                                     if ui
-                                        .button(format!("Source {} / channel {}", route.0, route.1))
+                                        .button(format!("Source {} · {}", route.0, workflow::can_name(route.1)))
                                         .clicked()
                                     {
                                         self.source = route.0.to_string();
@@ -996,8 +1156,7 @@ impl XcpView {
                         components::status(ui, kind, message);
                     }
                 });
-            },
-        );
+            });
         if (
             self.channel,
             &self.request_id,
@@ -1077,7 +1236,7 @@ impl XcpView {
                     ToolbarIcon::Network,
                     "Virtual CAN · simulated ECU",
                 );
-            } else if state.tab == Tab::Link {
+            } else if state.tab == Tab::Link && tx.is_some() {
                 components::status_chip(
                     ui,
                     StatusKind::Warning,
@@ -1091,23 +1250,23 @@ impl XcpView {
                     ToolbarIcon::Gauge,
                     state.simulation.label(),
                 );
-            } else if state.tab != Tab::Simulation {
-                components::status_chip(
-                    ui,
-                    StatusKind::Info,
-                    ToolbarIcon::Reveal,
-                    "Offline draft / passive only",
-                );
             }
         });
         self.context_line(ui, project);
         let adopt = self.link_status(ui, &state);
-        ui.separator();
         if adopt {
             drop(state);
             self.link_adopt();
             state = runtime.borrow_mut();
         }
+        if state.tab == Tab::Link {
+            let facts = self.workflow_facts(project, snapshot.epoch, tx);
+            ui.add_space(4.0);
+            if let Some(route) = workflow::show(ui, &facts) {
+                self.use_route(&route);
+            }
+        }
+        ui.separator();
         if matches!(state.tab, Tab::Setup | Tab::Link) {
             self.ecu_creation_controls(ui, &mut state, project);
         }
@@ -1396,10 +1555,6 @@ impl XcpView {
             });
             if state.tab == Tab::Link {
                 self.context_controls(ui, opened);
-                components::note(
-                    ui,
-                    "ECU context is a logical project reference. The physical session uses the explicit CAN route below.",
-                );
                 if let Some(ContextMode::Explicit(ecu)) = self.context() {
                     if let Some(transport) = ecu_transport(opened, &ecu) {
                         if !self.uses_transport(&transport) {
@@ -1417,17 +1572,13 @@ impl XcpView {
                                     true,
                                 )
                                 .on_hover_text(format!(
-                                    "Copy the CAN IDs configured for {ecu} ({ids}) into the explicit route. Channel and capture source stay unchanged."
+                                    "{ecu} is configured with {ids}. Copy these CAN IDs into the route; channel and capture source stay unchanged."
                                 ))
                                 .clicked()
                                 {
                                     self.apply_transport(&transport);
                                 }
-                                components::status(
-                                    ui,
-                                    StatusKind::Info,
-                                    &format!("{ecu} is configured with {ids}"),
-                                );
+                                ui.weak(format!("{ecu}: {ids}"));
                             });
                         }
                     }
@@ -1455,7 +1606,9 @@ impl XcpView {
         };
         let mut next = current.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label("ECU context");
+            ui.label("ECU context").on_hover_text(
+                "Logical project ECU for new measurements. Existing measurements keep their ECU; the live session uses the CAN route.",
+            );
             egui::ComboBox::from_id_salt("xcp-ecu-context")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
@@ -1496,9 +1649,7 @@ impl XcpView {
                 );
             }
             match self.effective_context() {
-                Effective::Unassigned => {
-                    ui.small("New measurements stay unassigned until an ECU is chosen.");
-                }
+                Effective::Unassigned => {}
                 Effective::Multiple(_) => {
                     ui.small("New measurements need an explicit ECU; existing ones keep theirs.");
                 }
@@ -1547,7 +1698,9 @@ impl XcpView {
                     self.context_controls(ui, opened);
                     let old_channel = self.logical_channel.clone();
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Project logical channel");
+                        ui.label("Project logical channel").on_hover_text(
+                            "Portable draft reference. The observed route is not a verified mapping.",
+                        );
                         egui::ComboBox::from_id_salt("xcp-logical-channel")
                             .selected_text(
                                 self.logical_channel.as_deref().unwrap_or("Not assigned"),
@@ -1580,7 +1733,6 @@ impl XcpView {
                             "Logical channel exceeds the portable configuration limit.".into(),
                         );
                     }
-                    components::note(ui, "Logical channel is a portable draft reference. The observed route is not a verified mapping.");
                 }
                 let has_elf = opened
                     .resources
@@ -1606,7 +1758,14 @@ impl XcpView {
                                 }
                             }
                         });
-                    ui.weak("ELF / DWARF · offline inspection · ECU identity unverified");
+                    let mut auto_reload = project.auto_reload_elf();
+                    if ui
+                        .checkbox(&mut auto_reload, "Auto-reload")
+                        .on_hover_text("Reload the ELF automatically when the file changes on disk")
+                        .changed()
+                    {
+                        project.set_auto_reload_elf(auto_reload);
+                    }
                 });
                 if before != self.artifact {
                     if !self.valid() {
@@ -1620,9 +1779,6 @@ impl XcpView {
                         state.message = None;
                     }
                 }
-                let mut auto_reload = project.auto_reload_elf();
-                components::checkbox(ui, &mut auto_reload, "Automatically reload changed ELF");
-                project.set_auto_reload_elf(auto_reload);
                 let revision = self
                     .current_artifact(project)
                     .and_then(|index| project.elf_revision(index));
@@ -1684,7 +1840,6 @@ impl XcpView {
                     "Measurement draft",
                     Some(draft_state),
                     |ui| {
-                        components::note(ui, "Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
                         let old_assumptions = (
                             self.event.clone(),
                             self.list.clone(),
@@ -1693,7 +1848,9 @@ impl XcpView {
                             self.timestamp_bytes,
                         );
                         ui.horizontal_wrapped(|ui| {
-                            let event = ui.label("Event channel");
+                            let event = ui.label("Event channel").on_hover_text(
+                                "Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.",
+                            );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.event)
                                     .char_limit(5)
@@ -1714,7 +1871,9 @@ impl XcpView {
                                 .labelled_by(prescaler.id);
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Assumed MAX_DTO");
+                            ui.label("Assumed MAX_DTO").on_hover_text(
+                                "Packing preview: absolute PID, 1-byte header, packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.",
+                            );
                             egui::ComboBox::from_id_salt("xcp-max-dto")
                                 .selected_text(if self.max_dto == 8 {
                                     "8 B (Classic / FD)".into()
@@ -1768,7 +1927,6 @@ impl XcpView {
                                 "Draft edit exceeds the portable configuration or input limit.",
                             );
                         }
-                        components::note(ui, "Absolute PID, 1-byte header; packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.");
                         let facts: Vec<_> = self
                             .selected
                             .iter()
@@ -2048,9 +2206,8 @@ impl XcpView {
                             "not specified"
                         },
                     );
-                    components::note(ui, "The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
-                    components::note(ui, "Connect with an XCP Session Manager widget; practise with a Virtual ECU widget. Both are in Widgets > XCP.");
-                    components::note(ui, "Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
+                    hint(ui, "The offline draft does not configure the ECU: connect and start DAQ in the XCP Session Manager. \
+                        Save Project stores the portable draft only; capture source IDs, target addresses, permissions and values are never saved.");
                 },
             );
         });
@@ -2069,7 +2226,7 @@ impl XcpView {
             "Passive CAN / CAN FD packet monitor",
             Some(summary),
             |ui| {
-                components::note(ui, "Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
+                hint(ui, "Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
                 if route.is_ok() {
                     components::property_rows(
                         ui,

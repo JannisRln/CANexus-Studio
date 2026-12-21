@@ -2281,12 +2281,15 @@ fn show_numeric(
                                 Freshness::Stale => {
                                     ds::status(ui, StatusKind::Warning, "Stale");
                                 }
-                                Freshness::NoData => {
+                                // The value text already says "no data" or
+                                // "unavailable"; never repeat it.
+                                Freshness::NoData if row.value != "no data" => {
                                     ds::status(ui, StatusKind::Neutral, "No data");
                                 }
-                                Freshness::Unavailable => {
+                                Freshness::Unavailable if row.value != "unavailable" => {
                                     ds::status(ui, StatusKind::Warning, "Unavailable");
                                 }
+                                Freshness::NoData | Freshness::Unavailable => {}
                             }
                         });
                         ui.horizontal_wrapped(|ui| {

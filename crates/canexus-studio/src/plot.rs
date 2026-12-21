@@ -1171,9 +1171,14 @@ impl PlotState {
                         }
                         if entry.freshness == Freshness::Stale {
                             ds::status(ui, StatusKind::Warning, "Stale");
-                        } else if entry.freshness == Freshness::Unavailable {
+                        } else if entry.freshness == Freshness::Unavailable
+                            && !entry.readout.eq_ignore_ascii_case("unavailable")
+                        {
+                            // The readout already says so; never repeat it.
                             ds::status(ui, StatusKind::Warning, "Unavailable");
-                        } else if entry.freshness == Freshness::NoData {
+                        } else if entry.freshness == Freshness::NoData
+                            && !entry.readout.eq_ignore_ascii_case("no data")
+                        {
                             ds::status(ui, StatusKind::Neutral, "No data");
                         }
                         if let Some((lo, hi)) = self

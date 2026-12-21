@@ -180,7 +180,7 @@ impl Preview {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &XcpView, snapshot: &Snapshot) {
-        components::note(ui, "Current page · raw values. Use a known absolute PID layout. Offset 0 is the PID. Account for timestamps and padding yourself.");
+        super::hint(ui, "Current page · raw values. Use a known absolute PID layout. Offset 0 is the PID. Account for timestamps and padding yourself.");
         ui.horizontal_wrapped(|ui| {
             components::text_field(
                 ui,

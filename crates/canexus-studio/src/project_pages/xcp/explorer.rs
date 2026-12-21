@@ -230,12 +230,25 @@ impl Explorer {
             return false;
         }
         let review = total - count;
+        let mut changed = false;
+        if review == 0 && !self.show_all && self.target.is_none() {
+            // Nothing to repair: one quiet line, details on demand.
+            ui.horizontal_wrapped(|ui| {
+                components::status(
+                    ui,
+                    StatusKind::Success,
+                    &format!("Reference check · all {total} compatible with this ELF"),
+                )
+                .on_hover_text("Saved measurements, aliases, profiles and datasets are checked against the inspected ELF automatically.");
+                ui.checkbox(&mut self.show_all, "List all");
+            });
+            return false;
+        }
         let title = if review == 0 {
             format!("Reference check · all {total} compatible with this ELF")
         } else {
             format!("Reference check · {review} of {total} to repair")
         };
-        let mut changed = false;
         pane(ui, &title, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.small("Saved measurements, aliases, profiles and datasets are checked against the inspected ELF automatically.");
@@ -441,7 +454,7 @@ impl XcpView {
                             }
                         });
                 });
-            ui.small("Events, validation and start: DAQ Configuration.");
+            ui.small("Next: connect and start DAQ in the XCP Session Manager.");
         });
         if let Some(index) = remove {
             self.selected.remove(index);
@@ -751,52 +764,65 @@ impl XcpView {
                 && page.request.filter == state.search
                 && page.request.view == explorer.view;
             let index = &page.index;
-            ui.small(format!(
-                "{} templates · {} logical entries · {} · generation {} · build {}",
-                index.templates,
-                index.scanned,
-                if index.disk_cached {
-                    "SSD cache"
-                } else {
-                    "Built index"
-                },
-                state.elf_generation,
-                page.build_id
-                    .as_deref()
-                    .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
-            ));
-            if let Some(error) = index.build_identity_error {
-                // A malformed note only rules out the build-ID contract; EPK
-                // and confirmed unverified sessions remain available.
-                let (kind, text) = match &page.epk {
-                    Some(epk) => (
-                        StatusKind::Info,
-                        format!(
-                            "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
-                            epk.name,
-                            epk.address,
-                            epk.bytes.len()
-                        ),
+            // Index facts and identity notes are on demand; only problems
+            // that change what the search can prove stay visible.
+            let identity = index.build_identity_error.map(|error| match &page.epk {
+                Some(epk) => (
+                    StatusKind::Info,
+                    format!(
+                        "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
+                        epk.name,
+                        epk.address,
+                        epk.bytes.len()
                     ),
-                    None => (
-                        StatusKind::Warning,
-                        format!(
-                            "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
-                        ),
+                ),
+                None => (
+                    StatusKind::Warning,
+                    format!(
+                        "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
                     ),
-                };
-                components::status(ui, kind, &text);
+                ),
+            });
+            if let Some((StatusKind::Warning, text)) = &identity {
+                components::status(ui, StatusKind::Warning, text);
             }
             if let Some(warning) = &index.a2l_warning {
                 components::status(ui, StatusKind::Warning, warning);
             }
-            if !index.complete {
-                components::status(
-                    ui,
-                    StatusKind::Warning,
-                    "Incomplete hierarchy · unsupported layouts omitted. Exact selected symbols are checked independently.",
-                );
-            }
+            ui.horizontal_wrapped(|ui| {
+                if !index.complete {
+                    components::status(ui, StatusKind::Warning, "Incomplete hierarchy")
+                        .on_hover_text("Unsupported layouts are omitted. Exact selected symbols are checked independently.");
+                }
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(format!(
+                        "ELF details · {} entries",
+                        index.scanned
+                    ))
+                    .small(),
+                )
+                .id_salt("xcp-elf-details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small(format!(
+                        "{} templates · {} logical entries · {} · generation {} · build {}",
+                        index.templates,
+                        index.scanned,
+                        if index.disk_cached {
+                            "SSD cache"
+                        } else {
+                            "Built index"
+                        },
+                        state.elf_generation,
+                        page.build_id
+                            .as_deref()
+                            .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
+                    ));
+                    if let Some((kind, text)) = &identity {
+                        components::status(ui, *kind, text);
+                    }
+                });
+            });
             if applied && explorer.preview.is_some() {
                 match self.preview_change(ui, project, page, explorer) {
                     Ok(true) => {
@@ -825,7 +851,8 @@ impl XcpView {
                         (offset + 1).min(page.total),
                         offset + page.candidates.len(),
                         page.total
-                    ));
+                    ))
+                    .on_hover_text("Arrays use [*] definitions. Choose array indices to select a concrete element.");
                     if ui
                         .add_enabled(
                             offset + PAGE_SIZE < page.total,
@@ -856,7 +883,6 @@ impl XcpView {
                         "No matches in the discoverable hierarchy. Check the qualified path and array indices."
                     });
                 }
-                ui.small("Arrays use [*] definitions. Choose array indices to select a concrete element.");
                 self.measurement_list(ui);
                 let mut actions = Actions::default();
                 explorer.panels(ui, page, state.tab, &mut actions);
