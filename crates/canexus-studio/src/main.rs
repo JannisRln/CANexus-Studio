@@ -6945,16 +6945,15 @@ impl App {
             self.source_changed(before);
             if measuring {
                 ds::note(ui, "Stop the measurement to change the source.");
-            } else {
-                match self.source_choice {
-                    SourceChoice::Virtual => {
-                        ui.weak("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
-                    }
-                    SourceChoice::VirtualVehicle => {
-                        ui.weak("The simulated vehicle needs no physical channel setup.");
-                    }
-                    SourceChoice::Vector => {}
+            }
+            match self.source_choice {
+                SourceChoice::Virtual => {
+                    ui.weak("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
                 }
+                SourceChoice::VirtualVehicle => {
+                    ui.weak("The simulated vehicle needs no physical channel setup.");
+                }
+                SourceChoice::Vector => {}
             }
         });
         if self.source_choice != SourceChoice::Vector {
