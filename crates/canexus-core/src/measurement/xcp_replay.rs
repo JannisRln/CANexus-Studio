@@ -12,9 +12,10 @@
 //! the same route takes over. Recordings keep original sequences (PCAPNG
 //! comments, MDF4 provenance companion), so no time mapping is involved.
 //!
-//! The decoder repeats the live decoding rule exactly: absolute ODT PIDs,
-//! the optional ECU timestamp on the first ODT, and fields in acknowledged
-//! entry order. Unexpected or truncated packets are counted and skipped,
+//! The decoder repeats the live decoding rule exactly: absolute ODT PIDs
+//! over all lists of the acquisition (one list per event channel), the
+//! optional ECU timestamp on the first ODT of a list, and fields in
+//! acknowledged entry order. Unexpected or truncated packets are counted and skipped,
 //! never decoded with a guessed layout.
 
 use std::{
@@ -46,7 +47,7 @@ use crate::{
 };
 
 /// Version of the serialized context.
-pub const CONTEXT_VERSION: u32 = 1;
+pub const CONTEXT_VERSION: u32 = 2;
 /// Companion file name inside a recording run directory.
 pub const CONTEXT_FILE: &str = "xcp-daq-contexts.jsonl";
 /// Most contexts kept for one recording.
@@ -58,6 +59,8 @@ pub const MAX_CONTEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Most decoded samples held per context before they are counted as dropped.
 pub const MAX_PENDING_SAMPLES: usize = 4096;
 const MAX_ODTS: usize = 0xfc;
+/// Most DAQ lists of one acquisition.
+pub const MAX_LISTS: usize = 8;
 const MAX_IDENTITY_HEX: usize = 128;
 
 /// Byte order of a recorded field or timestamp.
@@ -250,22 +253,32 @@ pub struct XcpDaqDecodeContext {
     pub extended: bool,
     /// Original capture sequence of the slave START response.
     pub from_sequence: u64,
+    /// Negotiated ECU timestamp format, present when any list carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<ContextTimestamp>,
+    /// Started lists in START order, with disjoint PID ranges.
+    pub lists: Vec<ContextList>,
+    /// Signals referenced by one-based entry index.
+    pub signals: Vec<ContextSignal>,
+    /// Verified firmware build identity as lowercase hex, if checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_identity: Option<String>,
+}
+
+/// One started DAQ list of a context.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextList {
     /// DAQ list number.
     pub list: u16,
     /// ECU event channel.
     pub event: u16,
     /// First absolute ODT PID acknowledged by START.
     pub first_pid: u8,
-    /// Negotiated ECU timestamp, if enabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<ContextTimestamp>,
+    /// Whether the first ODT carries the ECU timestamp.
+    pub timestamped: bool,
     /// Acknowledged entries per ODT in PID order.
     pub odts: Vec<Vec<ContextEntry>>,
-    /// Signals referenced by one-based entry index.
-    pub signals: Vec<ContextSignal>,
-    /// Verified firmware build identity as lowercase hex, if checked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_identity: Option<String>,
 }
 
 /// Why a context cannot be used.
@@ -292,13 +305,34 @@ pub struct LiveDaq<'a> {
     pub master: CanId,
     pub slave: CanId,
     pub from_sequence: u64,
-    pub spec: daq::ListSpec,
-    pub first_pid: u8,
+    pub lists: &'a [LiveList<'a>],
     pub byte_order: ByteOrder,
     pub resolution: Option<ResolutionInfo>,
-    pub entries: &'a [Vec<daq::Entry>],
     pub descriptors: &'a [XcpSignalDescriptor],
     pub build_identity: Option<&'a [u8]>,
+}
+
+/// One started list of a live acquisition.
+pub struct LiveList<'a> {
+    pub spec: daq::ListSpec,
+    pub first_pid: u8,
+    pub entries: &'a [Vec<daq::Entry>],
+}
+
+fn context_odts(entries: &[Vec<daq::Entry>]) -> Vec<Vec<ContextEntry>> {
+    entries
+        .iter()
+        .map(|odt| {
+            odt.iter()
+                .map(|entry| ContextEntry {
+                    signal: entry.signal,
+                    scalar: entry.codec.kind().into(),
+                    byte_order: entry.codec.order().into(),
+                    conversion: entry.conversion.into(),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl XcpDaqDecodeContext {
@@ -312,10 +346,7 @@ impl XcpDaqDecodeContext {
             slave: live.slave.raw(),
             extended: live.master.is_extended(),
             from_sequence: live.from_sequence,
-            list: live.spec.list,
-            event: live.spec.event,
-            first_pid: live.first_pid,
-            timestamp: if live.spec.timestamp {
+            timestamp: if live.lists.iter().any(|list| list.spec.timestamp) {
                 let resolution = live.resolution.ok_or(ContextError::Timestamp)?;
                 Some(ContextTimestamp {
                     byte_order: live.byte_order.into(),
@@ -325,18 +356,15 @@ impl XcpDaqDecodeContext {
             } else {
                 None
             },
-            odts: live
-                .entries
+            lists: live
+                .lists
                 .iter()
-                .map(|odt| {
-                    odt.iter()
-                        .map(|entry| ContextEntry {
-                            signal: entry.signal,
-                            scalar: entry.codec.kind().into(),
-                            byte_order: entry.codec.order().into(),
-                            conversion: entry.conversion.into(),
-                        })
-                        .collect()
+                .map(|list| ContextList {
+                    list: list.spec.list,
+                    event: list.spec.event,
+                    first_pid: list.first_pid,
+                    timestamped: list.spec.timestamp,
+                    odts: context_odts(list.entries),
                 })
                 .collect(),
             signals: live
@@ -375,20 +403,45 @@ impl XcpDaqDecodeContext {
             return Err(ContextError::Version);
         }
         let (master, slave) = self.route()?;
-        let entries: usize = self.odts.iter().map(Vec::len).sum();
-        if self.odts.is_empty()
-            || self.odts.len() > MAX_ODTS
-            || usize::from(self.first_pid) + self.odts.len() > MAX_ODTS
-            || entries == 0
+        let entries: usize = self
+            .lists
+            .iter()
+            .flat_map(|list| &list.odts)
+            .map(Vec::len)
+            .sum();
+        let overlapping = self.lists.iter().enumerate().any(|(i, list)| {
+            let end = usize::from(list.first_pid) + list.odts.len();
+            self.lists[..i].iter().any(|other| {
+                other.list == list.list
+                    || (usize::from(list.first_pid)
+                        < usize::from(other.first_pid) + other.odts.len()
+                        && usize::from(other.first_pid) < end)
+            })
+        });
+        if self.lists.is_empty()
+            || self.lists.len() > MAX_LISTS
+            || overlapping
+            || self.lists.iter().any(|list| {
+                list.odts.is_empty()
+                    || list.odts.iter().any(Vec::is_empty)
+                    || usize::from(list.first_pid) + list.odts.len() > MAX_ODTS
+            })
             || entries > MAX_ENTRIES
             || self.signals.is_empty()
             || self.signals.len() > MAX_ENTRIES
-            || self.odts.iter().flatten().any(|entry| {
-                entry.signal == 0
-                    || usize::try_from(entry.signal).map_or(true, |s| s > self.signals.len())
-            })
+            || self
+                .lists
+                .iter()
+                .flat_map(|list| list.odts.iter().flatten())
+                .any(|entry| {
+                    entry.signal == 0
+                        || usize::try_from(entry.signal).map_or(true, |s| s > self.signals.len())
+                })
         {
             return Err(ContextError::Layout);
+        }
+        if self.lists.iter().any(|list| list.timestamped) != self.timestamp.is_some() {
+            return Err(ContextError::Timestamp);
         }
         let mut descriptors = Vec::with_capacity(self.signals.len());
         for signal in &self.signals {
@@ -429,14 +482,21 @@ impl XcpDaqDecodeContext {
             channel: ChannelId::new(self.channel),
             slave,
             from_sequence: self.from_sequence,
-            list: self.list,
-            event: self.event,
-            first_pid: self.first_pid,
             timestamp: self.timestamp,
-            odts: self
-                .odts
+            lists: self
+                .lists
                 .iter()
-                .map(|odt| odt.iter().map(|entry| entry.entry()).collect())
+                .map(|list| PreparedList {
+                    list: list.list,
+                    event: list.event,
+                    first_pid: list.first_pid,
+                    timestamped: list.timestamped,
+                    odts: list
+                        .odts
+                        .iter()
+                        .map(|odt| odt.iter().map(|entry| entry.entry()).collect())
+                        .collect(),
+                })
                 .collect(),
             acquisition: Arc::new(XcpAcquisition::new(
                 NEXT.fetch_add(1, Ordering::Relaxed),
@@ -455,16 +515,21 @@ struct Prepared {
     channel: ChannelId,
     slave: CanId,
     from_sequence: u64,
-    list: u16,
-    event: u16,
-    first_pid: u8,
     timestamp: Option<ContextTimestamp>,
-    odts: Vec<Vec<daq::Entry>>,
+    lists: Vec<PreparedList>,
     acquisition: Arc<XcpAcquisition>,
     pending: Vec<(usize, MeasurementObservation)>,
     timeline: Vec<u64>,
     dropped: u64,
     published: bool,
+}
+
+struct PreparedList {
+    list: u16,
+    event: u16,
+    first_pid: u8,
+    timestamped: bool,
+    odts: Vec<Vec<daq::Entry>>,
 }
 
 impl Drop for Prepared {
@@ -484,15 +549,16 @@ impl Prepared {
     /// Mirrors the live dynamic decoder. Returns false for a rejected packet.
     fn decode(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) -> bool {
         let bytes = frame.value.data();
-        let Some(odt) = bytes[0].checked_sub(self.first_pid).map(usize::from) else {
+        let Some((list, odt)) = self.lists.iter().find_map(|list| {
+            let odt = usize::from(bytes[0].checked_sub(list.first_pid)?);
+            (odt < list.odts.len()).then_some((list, odt))
+        }) else {
             return false;
         };
-        let Some(group) = self.odts.get(odt) else {
-            return false;
-        };
+        let group = &list.odts[odt];
         let first = odt == 0;
         let ecu_timestamp = match self.timestamp {
-            Some(timestamp) if first => {
+            Some(timestamp) if first && list.timestamped => {
                 let width = timestamp.width();
                 let Some(raw) = bytes.get(1..1 + width) else {
                     return false;
@@ -517,9 +583,9 @@ impl Prepared {
             let Some(observation) = daq_observation(
                 frame,
                 XcpDaqOrigin {
-                    list: self.list,
+                    list: list.list,
                     odt,
-                    event: self.event,
+                    event: list.event,
                     signal: entry.signal,
                     ecu_timestamp,
                 },
@@ -734,31 +800,34 @@ mod tests {
             slave: 0x601,
             extended: false,
             from_sequence,
-            list: 0,
-            event: 2,
-            first_pid: 4,
             timestamp: timestamp.then_some(ContextTimestamp {
                 byte_order: ContextByteOrder::Little,
                 timestamp_mode: 0x62, // 2 bytes, unit code 6
                 timestamp_ticks: 1,
             }),
-            odts: vec![
-                vec![ContextEntry {
-                    signal: 1,
-                    scalar: ContextScalar::U16,
-                    byte_order: ContextByteOrder::Little,
-                    conversion: ContextConversion::Linear {
-                        scale: 0.5,
-                        offset: 10.0,
-                    },
-                }],
-                vec![ContextEntry {
-                    signal: 2,
-                    scalar: ContextScalar::I8,
-                    byte_order: ContextByteOrder::Little,
-                    conversion: ContextConversion::Identity,
-                }],
-            ],
+            lists: vec![ContextList {
+                list: 0,
+                event: 2,
+                first_pid: 4,
+                timestamped: timestamp,
+                odts: vec![
+                    vec![ContextEntry {
+                        signal: 1,
+                        scalar: ContextScalar::U16,
+                        byte_order: ContextByteOrder::Little,
+                        conversion: ContextConversion::Linear {
+                            scale: 0.5,
+                            offset: 10.0,
+                        },
+                    }],
+                    vec![ContextEntry {
+                        signal: 2,
+                        scalar: ContextScalar::I8,
+                        byte_order: ContextByteOrder::Little,
+                        conversion: ContextConversion::Identity,
+                    }],
+                ],
+            }],
             signals: vec![
                 ContextSignal {
                     binding: binding("speed"),
@@ -864,6 +933,49 @@ mod tests {
     }
 
     #[test]
+    fn lists_on_separate_events_decode_by_pid_range() {
+        let mut c = context(0, true);
+        c.lists.push(ContextList {
+            list: 1,
+            event: 7,
+            first_pid: 6,
+            timestamped: false,
+            odts: vec![vec![ContextEntry {
+                signal: 2,
+                scalar: ContextScalar::I8,
+                byte_order: ContextByteOrder::Little,
+                conversion: ContextConversion::Identity,
+            }]],
+        });
+        c.lists[0].odts.pop();
+        let mut decoder = XcpReplayDecoder::new(vec![c]).unwrap();
+        decoder.take_batches();
+        decoder.offer(
+            &frame(1, 0x601, &[4, 0x10, 0, 40, 0], EventDirection::Rx),
+            0,
+        );
+        // List 1 has no timestamp: its first ODT starts with the field.
+        decoder.offer(&frame(2, 0x601, &[6, 0xfe], EventDirection::Rx), 0);
+        decoder.offer(&frame(3, 0x601, &[5, 1], EventDirection::Rx), 0); // no list
+        let batches = decoder.take_batches();
+        let origins: Vec<_> = batches
+            .iter()
+            .flat_map(|(batch, _)| batch.samples.iter())
+            .map(|(index, observation)| match observation.provenance {
+                crate::measurement::SampleProvenance::XcpDaq { origin, .. } => (
+                    *index,
+                    origin.list,
+                    origin.event,
+                    origin.ecu_timestamp.is_some(),
+                ),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(origins, [(0, 0, 2, true), (1, 1, 7, false)]);
+        assert_eq!(decoder.counters().rejected_packets, 1);
+    }
+
+    #[test]
     fn unexpected_and_truncated_packets_are_counted_not_guessed() {
         let mut decoder = XcpReplayDecoder::new(vec![context(0, false)]).unwrap();
         decoder.take_batches();
@@ -877,7 +989,7 @@ mod tests {
     #[test]
     fn later_context_takes_over_its_route_from_its_sequence() {
         let mut second = context(100, false);
-        second.odts[0][0].conversion = ContextConversion::Identity;
+        second.lists[0].odts[0][0].conversion = ContextConversion::Identity;
         let mut decoder = XcpReplayDecoder::new(vec![second, context(0, false)]).unwrap();
         // Only the earliest catalog is announced before playback.
         let catalogs = decoder.take_batches();
@@ -901,11 +1013,23 @@ mod tests {
 
     #[test]
     fn invalid_contexts_are_refused() {
-        let cases: [(Mutation, ContextError); 6] = [
-            (|c| c.version = 2, ContextError::Version),
+        let cases: [(Mutation, ContextError); 9] = [
+            (|c| c.version = 1, ContextError::Version),
             (|c| c.slave = c.master, ContextError::Route),
-            (|c| c.odts[0][0].signal = 3, ContextError::Layout),
-            (|c| c.odts.clear(), ContextError::Layout),
+            (|c| c.lists[0].odts[0][0].signal = 3, ContextError::Layout),
+            (|c| c.lists[0].odts.clear(), ContextError::Layout),
+            (|c| c.lists.clear(), ContextError::Layout),
+            // A second list whose PIDs overlap the first one.
+            (
+                |c| {
+                    let mut other = c.lists[0].clone();
+                    other.list = 1;
+                    other.first_pid = 5;
+                    c.lists.push(other);
+                },
+                ContextError::Layout,
+            ),
+            (|c| c.lists[0].timestamped = true, ContextError::Timestamp),
             (|c| c.channel = 2, ContextError::Signal),
             (
                 |c| c.build_identity = Some("XYZ".into()),
