@@ -918,7 +918,6 @@ pub(crate) fn draw_row(
         } else {
             super::aligned_cell(ui, width, height, value, super::column_align(column))
         };
-        super::paint_trace_cell_divider(ui, response.rect);
         let response = response.on_hover_text(placement.explanation());
         clicked |= response.clicked();
     }

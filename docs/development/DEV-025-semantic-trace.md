@@ -265,3 +265,5 @@ Remaining: bounded Chronological predecessors across history and plain page boun
 - Fixed: Delta ID+ch showed only "—" in Semantic and Combined because the calculation was tied to the Classic layout.
 - Quantities are right-aligned, text left-aligned, headers follow their column; bus-event rows use the same alignment. Spare pane width goes to Interpretation and Change. Change and Reference show their full text on hover. Missing and unchanged values are muted.
 - Expanded signals use a compact, left-aligned table so Delta stays on screen; unchanged deltas and previous values are muted.
+- Combined shows Time, Channel, CAN ID, Name, Dir, (Fixed: Cycle,) DLC and Data by default (DEV-DEC-060); the other columns are opt-in per mode, and Change is opt-in in every profile. The Summary selector appears only with the Interpretation column. Rows have no vertical grid lines.
+- Expanded Fixed rows always compare previous and current values; chronological rows list name and value in two columns and compare only while Change is shown.

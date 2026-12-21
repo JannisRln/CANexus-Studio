@@ -59,8 +59,8 @@ impl TraceProfile {
                  definition show their identifier, bytes and the reason."
             }
             Self::Combined => {
-                "Semantic rows with the identifier and data bytes of the source frame \
-                 in separate columns."
+                "Compact message list with identifier, name, DLC and data; expand a \
+                 row for its signals or add interpretation columns."
             }
             Self::Classic => "The frame columns and the column layout of this view.",
             Self::Raw => "Source frames with identifier, type, DLC, length and bytes.",
@@ -68,7 +68,7 @@ impl TraceProfile {
     }
 
     /// Fixed columns of the profile in `mode`, or `None` for Classic, which
-    /// uses the view's own column layout. Includes [`OPT_IN_COLUMNS`], which
+    /// uses the view's own column layout. Includes [`opt_in_columns`], which
     /// stay hidden until switched on.
     pub(crate) fn columns(self, mode: TraceMode) -> Option<&'static [Column]> {
         match (self, mode) {
@@ -97,33 +97,37 @@ impl TraceProfile {
                 Column::Count,
                 Column::Id,
             ]),
+            // The familiar order of bus analyzers; opt-in evidence follows Data.
             (Self::Combined, TraceMode::Chronological) => Some(&[
                 Column::Sequence,
                 Column::Time,
                 Column::Delta,
-                Column::Name,
-                Column::Interpretation,
-                Column::Change,
                 Column::Channel,
-                Column::Dir,
                 Column::Id,
+                Column::Name,
+                Column::Dir,
+                Column::Dlc,
                 Column::Length,
                 Column::Data,
+                Column::Interpretation,
+                Column::Change,
             ]),
             (Self::Combined, TraceMode::Fixed) => Some(&[
                 Column::Sequence,
-                Column::Name,
-                Column::Interpretation,
-                Column::Cycle,
-                Column::Age,
+                Column::Time,
                 Column::Channel,
-                Column::Dir,
-                Column::Status,
-                Column::Change,
-                Column::Count,
                 Column::Id,
+                Column::Name,
+                Column::Dir,
+                Column::Cycle,
+                Column::Dlc,
                 Column::Length,
                 Column::Data,
+                Column::Interpretation,
+                Column::Change,
+                Column::Age,
+                Column::Status,
+                Column::Count,
             ]),
             (Self::Raw, TraceMode::Chronological) => Some(&[
                 Column::Sequence,
@@ -314,15 +318,30 @@ pub(crate) struct ProfileLayout {
     pub(crate) chronological: Vec<Column>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) fixed: Vec<Column>,
-    /// [`OPT_IN_COLUMNS`] switched on per mode.
+    /// [`opt_in_columns`] switched on per mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) shown_chronological: Vec<Column>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) shown_fixed: Vec<Column>,
 }
 
-/// Columns every fixed-column profile offers but hides until switched on.
-pub(crate) const OPT_IN_COLUMNS: [Column; 2] = [Column::Sequence, Column::Delta];
+/// Columns `profile` offers but hides until switched on, so a new view shows
+/// only what identifies and describes a message.
+pub(crate) const fn opt_in_columns(profile: TraceProfile) -> &'static [Column] {
+    match profile {
+        TraceProfile::Combined => &[
+            Column::Sequence,
+            Column::Delta,
+            Column::Length,
+            Column::Interpretation,
+            Column::Change,
+            Column::Age,
+            Column::Status,
+            Column::Count,
+        ],
+        _ => &[Column::Sequence, Column::Delta, Column::Change],
+    }
+}
 
 impl ProfileLayout {
     fn hidden(&self, mode: TraceMode) -> &Vec<Column> {
@@ -374,7 +393,7 @@ pub(crate) fn hidden_columns(
         .iter()
         .copied()
         .filter(|column| {
-            if OPT_IN_COLUMNS.contains(column) {
+            if opt_in_columns(profile).contains(column) {
                 !layout.is_some_and(|layout| layout.opted_in(mode).contains(column))
             } else {
                 layout.is_some_and(|layout| layout.hidden(mode).contains(column))
@@ -416,10 +435,12 @@ pub(crate) fn set_hidden(
     if !columns.contains(&column) || hidden.contains(&column) == hide {
         return false;
     }
-    let opt_in = OPT_IN_COLUMNS.contains(&column);
+    let opt_in = opt_in_columns(profile).contains(&column);
     let remaining = columns
         .iter()
-        .filter(|candidate| !OPT_IN_COLUMNS.contains(candidate) && !hidden.contains(candidate))
+        .filter(|candidate| {
+            !opt_in_columns(profile).contains(candidate) && !hidden.contains(candidate)
+        })
         .count();
     if hide && !opt_in && remaining <= 1 {
         return false;
@@ -480,7 +501,7 @@ pub(crate) fn sanitize_layouts(layouts: Vec<ProfileLayout>) -> Vec<ProfileLayout
                 set_hidden(&mut kept, layout.profile, mode, column, true);
             }
             for &column in layout.opted_in(mode) {
-                if OPT_IN_COLUMNS.contains(&column) {
+                if opt_in_columns(layout.profile).contains(&column) {
                     set_hidden(&mut kept, layout.profile, mode, column, false);
                 }
             }
@@ -1065,8 +1086,17 @@ mod tests {
         reset_columns(&mut layouts, TraceProfile::Combined, fixed);
         assert_eq!(
             shown_columns(&layouts, TraceProfile::Combined, fixed).unwrap(),
-            all[1..],
-            "Sequence is opt-in"
+            [
+                Column::Time,
+                Column::Channel,
+                Column::Id,
+                Column::Name,
+                Column::Dir,
+                Column::Cycle,
+                Column::Dlc,
+                Column::Data
+            ],
+            "compact default"
         );
         assert!(set_hidden(&mut layouts, semantic, fixed, Column::Id, false));
         assert!(layouts.is_empty(), "empty layouts are not kept");
@@ -1074,8 +1104,10 @@ mod tests {
         // Sequence and Delta are opt-in, per mode, and survive a round trip.
         let chronological = TraceMode::Chronological;
         let shown = shown_columns(&layouts, semantic, chronological).unwrap();
-        assert!(OPT_IN_COLUMNS.iter().all(|column| !shown.contains(column)));
-        for column in OPT_IN_COLUMNS {
+        assert!(opt_in_columns(semantic)
+            .iter()
+            .all(|column| !shown.contains(column)));
+        for &column in opt_in_columns(semantic) {
             assert!(set_hidden(
                 &mut layouts,
                 semantic,
@@ -1137,8 +1169,8 @@ mod tests {
         for mode in [TraceMode::Chronological, TraceMode::Fixed] {
             let semantic = TraceProfile::Semantic.columns(mode).unwrap();
             let combined = TraceProfile::Combined.columns(mode).unwrap();
-            // The semantic columns lead, in the same order.
-            assert_eq!(&combined[..semantic.len()], semantic, "{mode:?}");
+            // Every semantic column stays available.
+            assert!(semantic.iter().all(|column| combined.contains(column)));
             // Exact raw evidence in its own columns, never inside the
             // interpretation.
             assert!(combined.contains(&Column::Id) && combined.contains(&Column::Data));

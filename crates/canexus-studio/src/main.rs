@@ -1895,7 +1895,11 @@ impl Panels<'_> {
         }
         let display = &mut trace.controls.display;
         let resolved_plugin = matches!(resolved, Some(Ok(_)));
-        if !resolved_plugin && display.profile.is_semantic() {
+        // The summary policy only affects the Interpretation column.
+        let summarized =
+            trace_profile::shown_columns(&trace.controls.layouts, display.profile, trace.mode)
+                .is_some_and(|columns| columns.contains(&Column::Interpretation));
+        if !resolved_plugin && summarized {
             let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
                 .selected_text(format!("Summary: {}", display.summary.label()))
                 .show_ui(ui, |ui| {
@@ -1983,7 +1987,7 @@ impl Panels<'_> {
         // Opt-in columns are off by default and not worth a hint.
         let hidden = trace_profile::hidden_columns(layouts, profile, mode)
             .iter()
-            .filter(|column| !trace_profile::OPT_IN_COLUMNS.contains(column))
+            .filter(|column| !trace_profile::opt_in_columns(profile).contains(column))
             .count();
         let text = if hidden == 0 {
             "Columns".to_owned()
@@ -2013,7 +2017,7 @@ impl Panels<'_> {
             .accessible_name(format!("{prefix}{} columns", profile.label()))
             .on_hover_text(format!(
                 "Columns of the {} profile in this mode, saved with this view. \
-                 Sequence and Delta are off by default.",
+                 Rarely needed columns are off by default.",
                 profile.label()
             ));
     }
@@ -2932,9 +2936,12 @@ impl Panels<'_> {
             // a manual scroll away from the live end and pause Follow.
             // Expanded frames add fixed-height child lines to the row total; the
             // layout is empty when no frame is expanded.
-            let comparison_width = row_columns
-                .iter()
-                .any(|(column, _, _)| *column == Column::Change)
+            // Fixed rows replace their predecessor, so their signals always show
+            // it; chronological rows only together with the Change column.
+            let comparison_width = (pins_apply
+                || row_columns
+                    .iter()
+                    .any(|(column, _, _)| *column == Column::Change))
                 .then(|| {
                     trace_signals::DISCLOSURE_WIDTH
                         + row_columns.iter().map(|(_, _, width)| width).sum::<f32>()
@@ -3200,7 +3207,6 @@ impl Panels<'_> {
                                     .collect();
                                 trace_filter_ui::stage(ui, targets);
                             }
-                            paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
                                 let can_filter = column.filterable()
@@ -3482,7 +3488,7 @@ fn paint_trace_header_label(
     if sorted {
         area.max.x -= SORT_INDICATOR_WIDTH;
     }
-    let inset = design_system::Spacing::GutterXs.points();
+    let inset = design_system::Spacing::GutterSm.points();
     let galley = egui::WidgetText::from(
         egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
     )
@@ -3969,7 +3975,7 @@ fn paint_cell_text(
     text: egui::RichText,
     align: egui::Align,
 ) -> String {
-    let inset = design_system::Spacing::GutterXs
+    let inset = design_system::Spacing::GutterSm
         .points()
         .min(rect.width() / 4.0);
     let galley = egui::WidgetText::from(text).into_galley(
@@ -12131,6 +12137,13 @@ mod tests {
             trace_profile::TraceProfile::Raw,
         ] {
             trace.controls.display.profile = profile;
+            assert!(trace_profile::set_hidden(
+                &mut trace.controls.layouts,
+                profile,
+                TraceMode::Chronological,
+                Column::Change,
+                false,
+            ));
             let controls = trace.controls.get_mut(TraceMode::Chronological);
             controls.descending = true;
             controls.sequence.clear();
@@ -12290,6 +12303,13 @@ mod tests {
         trace.diff_reference = Some(older);
         assert!(columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
         trace.controls.display.profile = trace_profile::TraceProfile::Semantic;
+        assert!(trace_profile::set_hidden(
+            &mut trace.controls.layouts,
+            trace_profile::TraceProfile::Semantic,
+            TraceMode::Fixed,
+            Column::Change,
+            false,
+        ));
         let fixed = columns(&trace, TraceMode::Fixed);
         let change = fixed.iter().position(|c| *c == Column::Change).unwrap();
         assert_eq!(fixed[change + 1], Column::Reference);
@@ -12366,7 +12386,7 @@ mod tests {
             &mut trace.controls.layouts,
             trace_profile::TraceProfile::Combined,
             TraceMode::Fixed,
-            Column::Length,
+            Column::Dlc,
             true,
         ));
         let drawn: Vec<_> = trace
@@ -12374,11 +12394,11 @@ mod tests {
             .into_iter()
             .map(|(column, _, _)| column)
             .collect();
-        assert!(!drawn.contains(&Column::Length) && drawn.contains(&Column::Data));
+        assert!(!drawn.contains(&Column::Dlc) && drawn.contains(&Column::Data));
         assert!(trace
             .drawn_columns(None, TraceMode::Chronological)
             .iter()
-            .any(|(column, _, _)| *column == Column::Length));
+            .any(|(column, _, _)| *column == Column::Dlc));
         let classic_before = trace.columns.clone();
         trace.controls.display.profile = trace_profile::TraceProfile::Classic;
         assert_eq!(
@@ -12702,7 +12722,6 @@ mod tests {
                 "Channel",
                 "Dir",
                 "Status",
-                "Change",
                 "Count",
                 "CAN ID"
             ]

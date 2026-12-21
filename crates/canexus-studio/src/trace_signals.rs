@@ -835,6 +835,15 @@ fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, style
     crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(text);
 }
 
+/// Signal line with the values of all signals in one column (monospace).
+fn aligned_line(entry: &SignalEntry, line: &str, name_chars: usize) -> String {
+    let value = line
+        .strip_prefix(entry.name.as_str())
+        .and_then(|rest| rest.strip_prefix(" = "))
+        .unwrap_or(line);
+    format!("{:<name_chars$}   {value}", entry.name)
+}
+
 /// Draws the visible child lines belonging to one merged item. The frame
 /// is decoded only when at least one of its child lines is visible.
 pub(crate) fn draw_children(
@@ -887,6 +896,12 @@ pub(crate) fn draw_children(
         } => entries.as_slice(),
         _ => &[],
     };
+    let name_chars = entries
+        .iter()
+        .take(MAX_CHILD_LINES)
+        .map(|entry| entry.name.chars().count())
+        .max()
+        .unwrap_or(0);
     let selection_id = ui.make_persistent_id("trace-child-filter-source");
     let mut selection = ui
         .ctx()
@@ -924,8 +939,10 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
-                let (name, name_width) =
-                    widths.map_or((line, width), |widths| (entry.name.as_str(), widths[0]));
+                let (name, name_width) = match widths {
+                    Some(widths) => (entry.name.clone(), widths[0]),
+                    None => (aligned_line(entry, line, name_chars), width),
+                };
                 let response = ui
                     .add_sized(
                         [name_width, height],
@@ -941,7 +958,12 @@ pub(crate) fn draw_children(
                     )
                     .on_hover_text(
                         "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
-                    );
+                    )
+                    .accessible_name(if widths.is_some() {
+                        entry.name.as_str()
+                    } else {
+                        line
+                    });
                 if response.clicked() || response.drag_started() {
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);

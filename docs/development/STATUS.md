@@ -2,7 +2,7 @@
 
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
-- In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-059.
+- In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-059/060.
 - Local Linux (1.100.0): Studio Clippy with `-D warnings` and tests (1193 passed, 8 ignored), project-state check. X11 `--trace-filters` passed. The `--trace-columns`, `--trace-preferences` and default X11 workflows fail in this container on unchanged main as well; `--trace-columns` passed in a reduced copy without one width drag and the live capture step.
 - Remaining: native Linux/Windows CI, manual keyboard/screen-reader check of the new selection cell, light theme and comfortable density review.
 
