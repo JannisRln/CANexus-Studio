@@ -12,9 +12,11 @@ slave_id = 2033
 extended = false
 timeout_ms = 250
 
+# EPK string in PFLASH (A2L ADDR_EPK); the firmware has no GNU build ID.
 [identity]
-kind = "vendor_get_id_build_id"
-get_id_type = 128
+kind = "epk"
+address = 0x80000014
+length = 32
 
 [connection]
 mode = "manual"

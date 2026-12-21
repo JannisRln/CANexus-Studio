@@ -295,3 +295,57 @@ pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
     }
     Ok(result)
 }
+
+/// Returns the initialized file bytes of a read-only loadable segment at
+/// the runtime (virtual) address `address`, for example an EPK string in
+/// flash. Writable segments are never consulted: their file content is only
+/// an initial value and does not describe what a running ECU holds.
+///
+/// `Ok(None)` means no single read-only `PT_LOAD` segment contains the whole
+/// range in its file image.
+pub fn elf_read_only_bytes(
+    bytes: &[u8],
+    address: u64,
+    length: usize,
+) -> Result<Option<&[u8]>, ElfIdentityError> {
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    let ElfHeader {
+        reader,
+        ph_offset,
+        ph_size,
+        ph_count,
+        ..
+    } = parse_elf(bytes)?;
+    let length = u64::try_from(length).map_err(|_| ElfIdentityError::InvalidTable)?;
+    if length == 0 {
+        return Ok(None);
+    }
+    let end = address
+        .checked_add(length)
+        .ok_or(ElfIdentityError::InvalidTable)?;
+    // (offset, vaddr, filesz, flags) field offsets per class.
+    let (offset_at, vaddr_at, filesz_at, flags_at) = match reader.class {
+        Class::Elf32 => (4, 8, 16, 24),
+        Class::Elf64 => (8, 16, 32, 4),
+    };
+    for index in 0..ph_count {
+        let entry = ph_offset + index * ph_size;
+        if reader.u32(entry)? != PT_LOAD || reader.u32(entry + flags_at)? & PF_W != 0 {
+            continue;
+        }
+        let offset = reader.word(entry + offset_at)?;
+        let vaddr = reader.word(entry + vaddr_at)?;
+        let filesz = reader.word(entry + filesz_at)?;
+        let segment_end = vaddr
+            .checked_add(filesz)
+            .ok_or(ElfIdentityError::InvalidTable)?;
+        if address >= vaddr && end <= segment_end {
+            let start = offset
+                .checked_add(address - vaddr)
+                .ok_or(ElfIdentityError::InvalidTable)?;
+            return reader.range(start, length).map(Some);
+        }
+    }
+    Ok(None)
+}

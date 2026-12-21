@@ -5,7 +5,10 @@
 //! exposes persistent addresses as identities, and does not retry writes.
 
 use super::dwarf::{self, Catalog, Fact, Kind};
-use super::identity::{self, BuildIdContract, Compatibility, CompleteIdentity, UnknownReason};
+use super::identity::{
+    self, BuildIdContract, Compatibility, CompleteIdentity, DaqIdentity, IdentityEvidence,
+    UnknownReason,
+};
 use super::metadata::{ConversionError, Definitions, Metadata, ResolutionError, SymbolRef};
 use super::scalar::{Codec, CodecError, ElementMap, MapError, MappedScalar, RawValue};
 use super::{
@@ -74,6 +77,8 @@ pub enum Error {
     /// ownership and matching firmware identity are mandatory in this profile.
     DynamicDaqConsentRequired,
     DynamicDaqIdentityRequired,
+    /// The EPK range is not initialized read-only data of the ELF.
+    EpkNotInArtifact,
     PhysicalLimit,
     /// An element of a curve or map has conflicting declarations.
     AmbiguousMetadata,
@@ -187,8 +192,7 @@ struct Target {
 /// artifact or mapping changes. This object carries no transmit permission.
 pub struct PreparedDaq {
     endpoint: u64,
-    contract: BuildIdContract,
-    artifact_id: Box<[u8]>,
+    identity: PreparedIdentity,
     targets: Vec<super::dynamic_daq::Target>,
     token: std::sync::Arc<()>,
 }
@@ -202,7 +206,66 @@ impl std::fmt::Debug for PreparedDaq {
     }
 }
 
+/// The expected identity captured from the ELF when the plan was prepared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreparedIdentity {
+    BuildId {
+        contract: BuildIdContract,
+        artifact_id: Box<[u8]>,
+    },
+    Epk {
+        address: u32,
+        extension: u8,
+        expected: Box<[u8]>,
+    },
+    Unverified,
+}
+
 impl PreparedDaq {
+    /// The ECU read the host must perform to obtain EPK evidence, if any:
+    /// `(address, extension, length)`.
+    #[must_use]
+    pub fn epk_request(&self) -> Option<(u32, u8, usize)> {
+        match &self.identity {
+            PreparedIdentity::Epk {
+                address,
+                extension,
+                expected,
+            } => Some((*address, *extension, expected.len())),
+            _ => None,
+        }
+    }
+
+    /// The EPK bytes captured from the ELF, if this plan compares an EPK.
+    #[must_use]
+    pub fn expected_epk(&self) -> Option<&[u8]> {
+        match &self.identity {
+            PreparedIdentity::Epk { expected, .. } => Some(expected),
+            _ => None,
+        }
+    }
+
+    /// Compares session evidence with the identity captured from the ELF.
+    #[must_use]
+    pub fn compare(&self, evidence: IdentityEvidence<'_>) -> Compatibility {
+        match (&self.identity, evidence) {
+            (
+                PreparedIdentity::BuildId {
+                    contract,
+                    artifact_id,
+                },
+                IdentityEvidence::GetId(identity),
+            ) => contract.compare(Some(artifact_id), Some(identity)),
+            (PreparedIdentity::Epk { expected, .. }, IdentityEvidence::Epk(bytes)) => {
+                identity::compare_epk(Some(expected), Some(bytes))
+            }
+            (PreparedIdentity::Unverified, IdentityEvidence::UnverifiedAcknowledged) => {
+                Compatibility::Match
+            }
+            _ => Compatibility::Unknown(UnknownReason::DifferentIdentityKind),
+        }
+    }
+
     /// Verify the worker handoff against the capture generation and ordered UI slots.
     #[must_use]
     pub fn matches_selection(&self, endpoint: u64, count: usize) -> bool {
@@ -221,17 +284,13 @@ impl PreparedDaq {
         &self,
         session: &mut Session,
         spec: super::daq::ListSpec,
-        identity: CompleteIdentity<'_>,
+        identity: IdentityEvidence<'_>,
         exclusive: bool,
     ) -> Result<Command, Error> {
         if !exclusive {
             return Err(Error::DynamicDaqConsentRequired);
         }
-        if self
-            .contract
-            .compare(Some(&self.artifact_id), Some(identity))
-            != Compatibility::Match
-        {
+        if self.compare(identity) != Compatibility::Match {
             return Err(Error::DynamicDaqIdentityRequired);
         }
         for target in &self.targets {
@@ -529,8 +588,62 @@ impl<'a> CalibrationSession<'a> {
         let artifact_id = self.artifact_id.ok_or(Error::DynamicDaqIdentityRequired)?;
         Ok(PreparedDaq {
             endpoint: self.config.endpoint,
-            contract,
-            artifact_id: artifact_id.into(),
+            identity: PreparedIdentity::BuildId {
+                contract,
+                artifact_id: artifact_id.into(),
+            },
+            targets: self.daq_targets(signals, None)?,
+            token: std::sync::Arc::new(()),
+        })
+    }
+
+    /// Like [`Self::prepare_daq`] with an explicit identity mode. `artifact`
+    /// must be the exact bytes this session was created from; an EPK is
+    /// captured from its read-only loadable segments.
+    pub fn prepare_daq_with(
+        &self,
+        signals: &[super::dynamic_daq::Signal<'_>],
+        identity: DaqIdentity,
+        artifact: &[u8],
+    ) -> Result<PreparedDaq, Error> {
+        if !self
+            .catalog
+            .get()
+            .matches_source(artifact, self.config.dwarf_limits)
+        {
+            return Err(Error::PreparedCatalogMismatch);
+        }
+        let identity = match identity {
+            DaqIdentity::BuildId(contract) => PreparedIdentity::BuildId {
+                contract,
+                artifact_id: self
+                    .artifact_id
+                    .ok_or(Error::DynamicDaqIdentityRequired)?
+                    .into(),
+            },
+            DaqIdentity::Epk {
+                address,
+                extension,
+                length,
+            } => {
+                let length = usize::from(length);
+                if length == 0 || length > identity::MAX_EPK_BYTES {
+                    return Err(Error::EpkNotInArtifact);
+                }
+                let expected = identity::elf_read_only_bytes(artifact, u64::from(address), length)
+                    .map_err(Error::Identity)?
+                    .ok_or(Error::EpkNotInArtifact)?;
+                PreparedIdentity::Epk {
+                    address,
+                    extension,
+                    expected: expected.into(),
+                }
+            }
+            DaqIdentity::Unverified => PreparedIdentity::Unverified,
+        };
+        Ok(PreparedDaq {
+            endpoint: self.config.endpoint,
+            identity,
             targets: self.daq_targets(signals, None)?,
             token: std::sync::Arc::new(()),
         })
@@ -888,7 +1001,11 @@ mod prepared_tests {
         prescaler: 1,
         timestamp: false,
     };
-    const ID: CompleteIdentity<'static> = CompleteIdentity {
+    const ID: IdentityEvidence<'static> = IdentityEvidence::GetId(CompleteIdentity {
+        kind: 128,
+        bytes: b"abcd",
+    });
+    const GET_ID: CompleteIdentity<'static> = CompleteIdentity {
         kind: 128,
         bytes: b"abcd",
     };
@@ -898,8 +1015,10 @@ mod prepared_tests {
         let codec = Codec::new(ScalarType::Unsigned(Width::Four), ByteOrder::LittleEndian);
         PreparedDaq {
             endpoint: 4,
-            contract: BuildIdContract::new(128).unwrap(),
-            artifact_id: Box::new([0xab, 0xcd]),
+            identity: PreparedIdentity::BuildId {
+                contract: BuildIdContract::new(128).unwrap(),
+                artifact_id: Box::new([0xab, 0xcd]),
+            },
             targets: vec![super::super::dynamic_daq::Target {
                 id: 8,
                 mapped: map.map(0x1000, codec).unwrap(),
@@ -933,15 +1052,20 @@ mod prepared_tests {
             Error::DynamicDaqConsentRequired
         );
         for id in [
-            CompleteIdentity { kind: 129, ..ID },
-            CompleteIdentity {
+            IdentityEvidence::GetId(CompleteIdentity {
+                kind: 129,
+                ..GET_ID
+            }),
+            IdentityEvidence::GetId(CompleteIdentity {
                 bytes: b"abcd00",
-                ..ID
-            },
-            CompleteIdentity {
+                ..GET_ID
+            }),
+            IdentityEvidence::GetId(CompleteIdentity {
                 bytes: b"zzzz",
-                ..ID
-            },
+                ..GET_ID
+            }),
+            IdentityEvidence::Epk(b"abcd"),
+            IdentityEvidence::UnverifiedAcknowledged,
         ] {
             assert_eq!(
                 plan.begin(&mut session, SPEC, id, true).unwrap_err(),
@@ -950,6 +1074,60 @@ mod prepared_tests {
             assert!(session.pending_command().is_none());
         }
         assert!(plan.advance(&mut session).is_err());
+    }
+
+    #[test]
+    fn epk_and_unverified_plans_accept_only_their_own_evidence() {
+        let mut epk = prepared();
+        epk.identity = PreparedIdentity::Epk {
+            address: 0x8000_0014,
+            extension: 0,
+            expected: Box::new(*b"EPK1"),
+        };
+        assert_eq!(epk.epk_request(), Some((0x8000_0014, 0, 4)));
+        let mut epk_session = session();
+        for wrong in [
+            IdentityEvidence::Epk(b"EPK2"),
+            IdentityEvidence::Epk(b"EPK"),
+            IdentityEvidence::UnverifiedAcknowledged,
+            ID,
+        ] {
+            assert_eq!(
+                epk.begin(&mut epk_session, SPEC, wrong, true).unwrap_err(),
+                Error::DynamicDaqIdentityRequired
+            );
+        }
+        assert!(epk
+            .begin(&mut epk_session, SPEC, IdentityEvidence::Epk(b"EPK1"), true)
+            .is_ok());
+
+        let mut unverified = prepared();
+        unverified.identity = PreparedIdentity::Unverified;
+        assert_eq!(unverified.epk_request(), None);
+        let mut session = session();
+        assert_eq!(
+            unverified
+                .begin(
+                    &mut session,
+                    SPEC,
+                    IdentityEvidence::UnverifiedAcknowledged,
+                    false
+                )
+                .unwrap_err(),
+            Error::DynamicDaqConsentRequired
+        );
+        assert_eq!(
+            unverified.begin(&mut session, SPEC, ID, true).unwrap_err(),
+            Error::DynamicDaqIdentityRequired
+        );
+        assert!(unverified
+            .begin(
+                &mut session,
+                SPEC,
+                IdentityEvidence::UnverifiedAcknowledged,
+                true
+            )
+            .is_ok());
     }
 
     #[test]

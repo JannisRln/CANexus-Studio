@@ -1123,7 +1123,10 @@ impl XcpView {
                     page: elf_page,
                     ..
                 } = &mut *state;
-                let build_id = elf_page.as_ref().and_then(|elf| elf.build_id.as_deref());
+                let firmware = link_check::Firmware {
+                    build: elf_page.as_ref().and_then(|elf| elf.build_id.as_deref()),
+                    epk: elf_page.as_ref().and_then(|elf| elf.epk.as_ref()),
+                };
                 if let Some(pid) = egui::ScrollArea::vertical()
                     .id_salt("xcp-link")
                     .show(ui, |ui| {
@@ -1137,7 +1140,7 @@ impl XcpView {
                                 "Physical ECU · Classic CAN"
                             },
                             None,
-                            |ui| check.show(ui, self, snapshot.epoch, tx, build_id, project),
+                            |ui| check.show(ui, self, snapshot.epoch, tx, firmware, project),
                         )
                     })
                     .inner

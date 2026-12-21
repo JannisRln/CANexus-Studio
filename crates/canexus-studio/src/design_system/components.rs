@@ -31,14 +31,25 @@ pub enum ButtonKind {
 pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -> egui::Response {
     match action_icon(label) {
         Some(icon) => icon_button(ui, kind, icon, label, enabled),
-        None => {
-            ui.scope(|ui| {
-                style_button(ui.visuals_mut(), kind);
-                ui.add_enabled(enabled, egui::Button::new(label))
-            })
-            .inner
-        }
+        None => styled(ui, kind, |ui| {
+            ui.add_enabled(enabled, egui::Button::new(label))
+        }),
     }
+}
+
+/// Adds a widget with button styling without a child scope: in a wrapping
+/// row (toolbars) the widget itself must be placed, so it moves to the next
+/// row instead of being squeezed into the remaining space.
+fn styled(
+    ui: &mut egui::Ui,
+    kind: ButtonKind,
+    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let style = std::sync::Arc::clone(ui.style());
+    style_button(ui.visuals_mut(), kind);
+    let response = add(ui);
+    ui.set_style(style);
+    response
 }
 
 /// [`button`] with an explicit leading icon. The visible label stays the
@@ -50,11 +61,9 @@ pub fn icon_button(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        style_button(ui.visuals_mut(), kind);
+    styled(ui, kind, |ui| {
         ui.add_enabled(enabled, crate::toolbar_icons::icon_button(icon, label))
     })
-    .inner
 }
 
 /// Shared icon for a button label that starts with a common action verb.
@@ -406,7 +415,14 @@ pub fn chrome<R>(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(0.0));
             ui.set_min_height((height - fixed.separator * 2.0).max(0.0));
-            ui.horizontal_wrapped(contents).inner
+            ui.horizontal_wrapped(|ui| {
+                // Controls keep their natural width and flow to the next
+                // row; a squeezed button must never wrap its text into a
+                // tall column that pushes the widget body out of view.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                contents(ui)
+            })
+            .inner
         })
 }
 
@@ -959,6 +975,30 @@ mod tests {
         assert_eq!(action_icon("Overlay"), None);
         assert_eq!(action_icon("Widgets"), None);
         assert_eq!(action_icon(""), None);
+    }
+
+    #[test]
+    fn narrow_toolbars_flow_buttons_to_new_rows_instead_of_wrapping_labels() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        frame_with_click(&ctx, None, |ui| {
+            ui.set_max_width(180.0);
+            let mut heights = Vec::new();
+            let toolbar = chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+                for label in ["Overlay", "Fit all", "Measure visible range", "Reset view"] {
+                    let rect = button(ui, ButtonKind::Quiet, label, true).rect;
+                    assert!(rect.right() <= 181.0, "{label} overflows: {rect:?}");
+                    heights.push(rect.height());
+                }
+            });
+            // Every button stays one line high; the toolbar grows by rows.
+            let single = heights[0];
+            assert!(
+                heights.iter().all(|h| (h - single).abs() < 0.5),
+                "{heights:?}"
+            );
+            assert!(toolbar.response.rect.height() < single * 5.0);
+        });
     }
 
     #[test]

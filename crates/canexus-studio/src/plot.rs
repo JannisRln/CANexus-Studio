@@ -1116,7 +1116,11 @@ impl PlotState {
             show_empty_bindings(ui);
             return removed;
         }
-        let legend_height = (ui.available_height() - MIN_PLOT_HEIGHT).clamp(24.0, 160.0);
+        // The plot keeps most of the height; the legend scrolls instead.
+        let available = ui.available_height();
+        let legend_height = (available * 0.3)
+            .min(available - MIN_PLOT_HEIGHT)
+            .clamp(24.0, 160.0);
         egui::ScrollArea::vertical()
             .id_salt("plot-legend")
             .max_height(legend_height)

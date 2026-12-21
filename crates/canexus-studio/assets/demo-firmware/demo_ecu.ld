@@ -1,10 +1,11 @@
-ENTRY(Reset_Handler)
-MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64K
-         RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 16K }
+/* TC3xx-like memory map: cached PFLASH0 and DSPR0 of CPU0. */
+ENTRY(_start)
+MEMORY { PFLASH (rx) : ORIGIN = 0x80000000, LENGTH = 64K
+         DSPR (rwx)  : ORIGIN = 0x70000000, LENGTH = 16K }
 SECTIONS {
-  .text : { *(.text*) *(.rodata*) } > FLASH
-  .note.gnu.build-id : { *(.note.gnu.build-id) } > FLASH
-  .data : { *(.data*) } > RAM AT > FLASH
-  .bss : { *(.bss*) *(COMMON) } > RAM
-  /DISCARD/ : { *(.ARM.exidx*) }
+  .text : { *(.text*) } > PFLASH
+  .rodata : { *(.rodata*) } > PFLASH
+  .data : { *(.data*) } > DSPR AT > PFLASH
+  .bss : { *(.bss*) *(COMMON) } > DSPR
+  /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.comment) }
 }

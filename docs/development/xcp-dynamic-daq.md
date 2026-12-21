@@ -75,10 +75,44 @@ frames (local transmissions and simulated ECU responses); background bus
 traffic on other IDs never holds the barrier open. Physical-target gates are
 unchanged. The simulation is not physical ECU qualification.
 
+## ECU identity modes and TriCore layout (2026-12-21)
+
+Dynamic DAQ now requires one explicit identity mode before FREE_DAQ
+(DEV-DEC-051):
+
+- **EPK in flash** (default): the host reads the EPK with bounded
+  SHORT_UPLOAD chunks (≤ MAX_CTO − 1 bytes, byte granularity only) and compares
+  it byte for byte with the ELF's read-only `PT_LOAD` bytes at the same address
+  (`elf_read_only_bytes`, `compare_epk`, 1–64 bytes). No GNU build ID is
+  needed, which fits HighTec and Tasking TriCore builds. The link check
+  proposes a sized data object whose name contains `epk` from the symbol table
+  (`find_epk_candidate`); the address and length can also come from A2L
+  `ADDR_EPK`. A mismatch refuses before any allocation.
+- **GET_ID build ID**: unchanged vendor GET_ID contract (type 128–255).
+- **No check**: measurement only, after a separate acknowledgement checkbox.
+  No compatibility is reported and recordings carry no build identity.
+
+`PreparedDaq` stores the identity captured from the ELF when the plan is
+prepared (`prepare_daq_with`); `begin` accepts only evidence of the same kind.
+EPK and unverified identities are invalid outside dynamic DAQ. The ECU project
+schema accepts `[identity] kind = "epk"` with `address`, `length` (1–64) and
+optional `extension`.
+
+The read-only address map accepts up to eight ranges (for example DSPR of
+several cores and LMU). An empty ECU start means identity mapping, and lengths
+accept decimal or `0x` hex.
+
+The bundled demo firmware now uses a TriCore TC3xx layout: data in DSPR0 at
+`0x7000_0000`, `cal_idle_rpm` and the 32-byte EPK
+`CANEXUS-DEMO-TC3XX 1.0.0` in PFLASH at `0x8000_0010`/`0x8000_0014`, DWARF 2,
+`EM_TRICORE` and no build ID (built with clang for a 32-bit little-endian
+target; machine type patched). The simulated ECU serves the ELF's flash bytes,
+so the EPK it reports matches the ELF. This is not a HighTec-compiled image.
+Qualification with a physical TriCore ECU and Vector hardware is still open.
+
 ## Remaining scope
 
 Shared sample publication, persisted per-ECU project configuration
-including maps/identity contract, multi-list and alternate identification
-modes, event name upload, physical ECU
+including maps, A2L-based EPK import, multi-list, event name upload, physical ECU
 qualification, synchronized clock and common recording/Graphics/Numeric
 subscriptions remain open. No requirement promoted.

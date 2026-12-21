@@ -14,7 +14,9 @@ use canexus_core::{
         can_transport::{CanEndpoint, Config, TxPadding},
         daq::{self, Control, ListSpec, Reply},
         dynamic_daq,
-        identity::{BuildIdContract, Compatibility, CompleteIdentity},
+        identity::{
+            BuildIdContract, Compatibility, CompleteIdentity, IdentityEvidence, MAX_EPK_BYTES,
+        },
         AddressGranularity, ConnectionInfo, Identification, Response, Session,
     },
     SourceId,
@@ -146,11 +148,23 @@ pub(crate) enum Mode {
     Dynamic(ListSpec, u64),
 }
 
+/// The ECU identity evidence a probe requires before it may continue.
+///
+/// Build IDs and EPKs are immutable snapshots submitted with the probe.
+/// `Unverified` is only constructed after the user explicitly accepts a
+/// measurement without identity evidence and is only valid for dynamic DAQ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Expected {
-    pub kind: u8,
-    len: usize,
-    id: [u8; 64],
+pub(crate) enum Expected {
+    /// Vendor GET_ID type returning the GNU build ID as ASCII hex.
+    BuildId { kind: u8, len: usize, id: [u8; 64] },
+    /// EPK string read with SHORT_UPLOAD and compared with the ELF bytes.
+    Epk {
+        address: u32,
+        extension: u8,
+        length: u8,
+    },
+    /// Explicitly accepted measurement without identity evidence.
+    Unverified,
 }
 
 impl Expected {
@@ -161,14 +175,42 @@ impl Expected {
         }
         let mut id = [0; 64];
         id.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(Self {
+        Some(Self::BuildId {
             kind,
             len: bytes.len(),
             id,
         })
     }
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.id[..self.len]
+
+    /// An EPK comparison of 1–64 bytes at an ECU address.
+    pub(crate) fn epk(address: u32, extension: u8, length: usize) -> Option<Self> {
+        if !(1..=MAX_EPK_BYTES).contains(&length) {
+            return None;
+        }
+        Some(Self::Epk {
+            address,
+            extension,
+            length: u8::try_from(length).ok()?,
+        })
+    }
+
+    /// The submitted build ID, if this identity is a build ID.
+    pub(crate) fn build_id(&self) -> Option<&[u8]> {
+        match self {
+            Self::BuildId { len, id, .. } => id.get(..*len),
+            _ => None,
+        }
+    }
+
+    fn valid_for(self, mode: Mode) -> bool {
+        match self {
+            Self::BuildId { kind, .. } => BuildIdContract::new(kind).is_some(),
+            Self::Epk { length, .. } => {
+                matches!(mode, Mode::Dynamic(..))
+                    && (1..=MAX_EPK_BYTES).contains(&usize::from(length))
+            }
+            Self::Unverified => matches!(mode, Mode::Dynamic(..)),
+        }
     }
 }
 
@@ -189,9 +231,7 @@ impl Probe {
     pub(crate) fn valid(self) -> bool {
         self.exclusive_confirmed
             && self.allocation_confirmed == matches!(self.mode, Mode::Dynamic(..))
-            && self
-                .identity
-                .is_none_or(|id| BuildIdContract::new(id.kind).is_some())
+            && self.identity.is_none_or(|id| id.valid_for(self.mode))
             && !matches!(self.mode, Mode::Daq(spec) if spec.prescaler == 0)
             && !matches!(self.mode, Mode::Dynamic(spec,id) if id==0 || spec.list!=0 || spec.prescaler==0 || self.identity.is_none())
             && self.source == crate::capture::SOURCE
@@ -328,7 +368,7 @@ impl TxEngine {
                 resolution: pending.resolution,
                 entries: &dynamic.entries,
                 descriptors: &dynamic.plan.descriptors,
-                build_identity: probe.identity.as_ref().map(Expected::bytes),
+                build_identity: probe.identity.as_ref().and_then(Expected::build_id),
             }),
             None => Err(ContextError::Timestamp),
         };
@@ -742,6 +782,8 @@ enum Next {
     Connect,
     Identity(u8),
     Upload,
+    /// Read the next EPK chunk with SHORT_UPLOAD.
+    Epk,
     Status,
     Control(Control),
     Stay,
@@ -838,6 +880,7 @@ impl Pending {
                 self.session.upload_identity_chunk(),
                 Phase::Preparing("Reading ECU build ID"),
             ),
+            Next::Epk => (self.epk_chunk(), Phase::Preparing("Reading ECU EPK")),
             Next::Status => (
                 self.session.get_status(),
                 Phase::Preparing("Checking DAQ status and protection"),
@@ -882,6 +925,32 @@ impl Pending {
 }
 
 impl Pending {
+    /// Builds the next bounded SHORT_UPLOAD for the EPK, continuing after the
+    /// bytes already received. Byte granularity is required.
+    fn epk_chunk(&mut self) -> Result<canexus_core::xcp::Command, canexus_core::xcp::Error> {
+        let Some(Expected::Epk {
+            address,
+            extension,
+            length,
+        }) = self.probe.identity
+        else {
+            return Err(canexus_core::xcp::Error::UnexpectedResponse);
+        };
+        let info = self
+            .info
+            .filter(|info| info.granularity == AddressGranularity::Byte)
+            .ok_or(canexus_core::xcp::Error::UnexpectedResponse)?;
+        let offset = self.identity.len();
+        let remaining = usize::from(length).saturating_sub(offset);
+        let chunk = remaining.min(usize::from(info.max_cto).saturating_sub(1));
+        let address = u32::try_from(offset)
+            .ok()
+            .and_then(|offset| address.checked_add(offset))
+            .ok_or(canexus_core::xcp::Error::UnexpectedResponse)?;
+        self.session
+            .short_upload(address, extension, u8::try_from(chunk).unwrap_or(0))
+    }
+
     fn advance(&mut self, frame: CanFrame, status: &mut Status) -> Result<Next, &'static str> {
         let reply = self
             .session
@@ -890,9 +959,21 @@ impl Pending {
         match reply {
             Response::Connected(info) => {
                 self.info = Some(info);
-                if let Some(expected) = self.probe.identity {
-                    return Ok(Next::Identity(expected.kind));
+                match self.probe.identity {
+                    Some(Expected::BuildId { kind, .. }) => return Ok(Next::Identity(kind)),
+                    Some(Expected::Epk { .. }) => return Ok(Next::Epk),
+                    Some(Expected::Unverified) | None => {}
                 }
+            }
+            Response::Read(data) => {
+                let Some(Expected::Epk { length, .. }) = self.probe.identity else {
+                    return Err("Unexpected protocol response");
+                };
+                self.identity.extend_from_slice(data);
+                if self.identity.len() < usize::from(length) {
+                    return Ok(Next::Epk);
+                }
+                self.identity.truncate(usize::from(length));
             }
             Response::Disconnected => return Ok(Next::Finished),
             Response::Identification { data, .. } => match data {
@@ -944,13 +1025,22 @@ impl Pending {
                 }
                 if let Mode::Dynamic(spec, _) = self.probe.mode {
                     let d = self.dynamic.as_ref().ok_or("Missing ELF plan")?;
-                    let expected = self.probe.identity.ok_or("Missing build contract")?;
-                    if !d.plan.current() || status.compatibility != Some(Compatibility::Match) {
+                    let expected = self.probe.identity.ok_or("Missing identity contract")?;
+                    let unverified = expected == Expected::Unverified;
+                    if !d.plan.current()
+                        || (!unverified && status.compatibility != Some(Compatibility::Match))
+                    {
                         return Err("ELF binding lost before FREE_DAQ");
                     }
-                    let identity = CompleteIdentity {
-                        kind: expected.kind,
-                        bytes: &self.identity,
+                    let identity = match expected {
+                        Expected::BuildId { kind, .. } => {
+                            IdentityEvidence::GetId(CompleteIdentity {
+                                kind,
+                                bytes: &self.identity,
+                            })
+                        }
+                        Expected::Epk { .. } => IdentityEvidence::Epk(&self.identity),
+                        Expected::Unverified => IdentityEvidence::UnverifiedAcknowledged,
                     };
                     let result = d.plan.prepared.begin(
                         &mut self.session,
@@ -971,24 +1061,41 @@ impl Pending {
             Response::Daq(reply) => return self.daq_reply(reply, status),
             _ => return Err("Unexpected protocol response"),
         }
-        if let Some(expected) = self.probe.identity {
-            let comparison = BuildIdContract::new(expected.kind)
-                .ok_or("Invalid GET_ID type")?
-                .compare(
-                    Some(expected.bytes()),
-                    Some(CompleteIdentity {
-                        kind: expected.kind,
-                        bytes: &self.identity,
-                    }),
-                );
+        let comparison = match self.probe.identity {
+            Some(Expected::BuildId { kind, len, id }) => Some(
+                BuildIdContract::new(kind)
+                    .ok_or("Invalid GET_ID type")?
+                    .compare(
+                        id.get(..len),
+                        Some(CompleteIdentity {
+                            kind,
+                            bytes: &self.identity,
+                        }),
+                    ),
+            ),
+            Some(Expected::Epk { .. }) => Some(
+                self.dynamic
+                    .as_ref()
+                    .ok_or("Missing ELF plan")?
+                    .plan
+                    .prepared
+                    .compare(IdentityEvidence::Epk(&self.identity)),
+            ),
+            Some(Expected::Unverified) | None => None,
+        };
+        if let Some(comparison) = comparison {
             status.compatibility = Some(comparison);
             if comparison != Compatibility::Match {
                 return Ok(refuse(
                     status,
-                    if comparison == Compatibility::Mismatch {
-                        "ECU build ID differs from the submitted ID"
-                    } else {
-                        "ECU identity is inconclusive"
+                    match (comparison, self.probe.identity) {
+                        (Compatibility::Mismatch, Some(Expected::Epk { .. })) => {
+                            "ECU EPK differs from the ELF. The ECU runs different firmware."
+                        }
+                        (Compatibility::Mismatch, _) => {
+                            "ECU build ID differs from the submitted ID"
+                        }
+                        _ => "ECU identity is inconclusive",
                     },
                 ));
             }

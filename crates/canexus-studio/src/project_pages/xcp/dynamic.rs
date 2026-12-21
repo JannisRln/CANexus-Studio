@@ -3,13 +3,13 @@ use super::{
     artifact_index, components, egui, ButtonKind, ElfArtifact, LoadedProject, ProjectUi, Selection,
     StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
 };
-use crate::send_engine::xcp::{DynamicPlan, Probe};
+use crate::send_engine::xcp::{DynamicPlan, Expected, Probe};
 use canexus_core::measurement::xcp::{XcpSignalDescriptor, XcpSignalKey};
 use canexus_core::xcp::{
     calibration::{CalibrationSession, Config, MemoryMap},
     dwarf,
     dynamic_daq::Signal,
-    identity::{elf_build_id, BuildIdContract},
+    identity::{elf_build_id, BuildIdContract, DaqIdentity},
     metadata::{Definitions, SymbolRef},
     scalar::ElementMap,
     AddressGranularity, Padding,
@@ -21,35 +21,115 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default, Debug)]
-struct Mapping {
+/// Most read-only ranges of one plan (TriCore: DSPRs of several cores, LMU).
+const MAX_RANGES: usize = 8;
+
+/// One read-only range as typed by the user.
+#[derive(Clone, Default, Debug)]
+struct Range {
     start: String,
     length: String,
     extension: String,
+    /// Empty means the ECU uses the ELF address (identity mapping).
     address: String,
+}
+
+impl Range {
+    fn parse(&self) -> Result<ElementMap, &'static str> {
+        let start = u64::from_str_radix(hex(&self.start), 16)
+            .map_err(|_| "Enter a hexadecimal ELF range start.")?;
+        let length = self.length.trim();
+        let length = match length.strip_prefix("0x").or(length.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => length.parse(),
+        }
+        .map_err(|_| "Enter the byte length of the readable range (decimal or 0x hex).")?;
+        let address = if self.address.trim().is_empty() {
+            u32::try_from(start).map_err(|_| "The ELF start needs an explicit 32-bit ECU start.")?
+        } else {
+            u32::from_str_radix(hex(&self.address), 16)
+                .map_err(|_| "Enter a hexadecimal ECU range start.")?
+        };
+        ElementMap::new(
+            start,
+            length,
+            u8::from_str_radix(hex(&self.extension), 16)
+                .map_err(|_| "Enter the address extension in hex (00–FF).")?,
+            address,
+            AddressGranularity::Byte,
+        )
+        .map_err(|_| "A range is empty or overflows the address space.")
+    }
+}
+
+/// Hex digits without surrounding blanks or a `0x` prefix.
+fn hex(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("0x")
+        .or(text.strip_prefix("0X"))
+        .unwrap_or(text)
+}
+
+#[derive(Debug)]
+struct Mapping {
+    ranges: Vec<Range>,
     ieee: bool,
+}
+
+impl Default for Mapping {
+    fn default() -> Self {
+        Self {
+            ranges: vec![Range::default()],
+            ieee: false,
+        }
+    }
 }
 
 impl Mapping {
     fn show(&mut self, ui: &mut egui::Ui) {
         ui.strong("Read-only address map · byte addressing");
-        ui.horizontal_wrapped(|ui| {
-            for (name, value) in [
-                ("ELF start (hex)", &mut self.start),
-                ("Length (bytes, decimal)", &mut self.length),
-                ("ECU start (hex)", &mut self.address),
-                ("Extension (hex)", &mut self.extension),
-            ] {
-                components::text_field(
-                    ui,
-                    name,
-                    egui::TextEdit::singleline(value)
-                        .desired_width(100.0)
-                        .char_limit(64),
-                    false,
-                );
-            }
-        });
+        ui.small("Leave ECU start empty when the ECU uses the ELF addresses (TriCore, most 32-bit MCUs).");
+        let mut remove = None;
+        let removable = self.ranges.len() > 1;
+        for (index, range) in self.ranges.iter_mut().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, value, width) in [
+                        ("ELF start (hex)", &mut range.start, 90.0),
+                        ("Length (bytes)", &mut range.length, 70.0),
+                        ("ECU start (hex)", &mut range.address, 90.0),
+                        ("Extension (hex)", &mut range.extension, 40.0),
+                    ] {
+                        components::text_field(
+                            ui,
+                            name,
+                            egui::TextEdit::singleline(value)
+                                .desired_width(width)
+                                .char_limit(18),
+                            false,
+                        );
+                    }
+                    if removable
+                        && components::button(ui, ButtonKind::Quiet, "Remove range", true).clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = remove {
+            self.ranges.remove(index);
+        }
+        if self.ranges.len() < MAX_RANGES
+            && components::button(ui, ButtonKind::Quiet, "Add range", true)
+                .on_hover_text("For example DSPR of another core or LMU RAM")
+                .clicked()
+        {
+            self.ranges.push(Range {
+                extension: "00".into(),
+                ..Range::default()
+            });
+        }
         components::checkbox(
             ui,
             &mut self.ieee,
@@ -57,20 +137,8 @@ impl Mapping {
         );
     }
 
-    fn parse(&self) -> Result<ElementMap, &'static str> {
-        ElementMap::new(
-            u64::from_str_radix(&self.start, 16)
-                .map_err(|_| "Enter a hexadecimal ELF range start.")?,
-            self.length
-                .parse()
-                .map_err(|_| "Enter the decimal byte length of the readable range.")?,
-            u8::from_str_radix(&self.extension, 16)
-                .map_err(|_| "Enter the address extension in hex (00–FF).")?,
-            u32::from_str_radix(&self.address, 16)
-                .map_err(|_| "Enter a hexadecimal ECU range start.")?,
-            AddressGranularity::Byte,
-        )
-        .map_err(|_| "The mapping is empty or overflows the address space.")
+    fn parse(&self) -> Result<Vec<ElementMap>, &'static str> {
+        self.ranges.iter().map(Range::parse).collect()
     }
 }
 
@@ -81,24 +149,43 @@ struct Key {
     artifact: String,
     selected: Vec<Selection>,
     route: Probe,
-    mapping: ElementMap,
+    mapping: Vec<ElementMap>,
     ieee: bool,
 }
 
 impl Key {
     fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, String> {
-        let expected = self.route.identity.ok_or("Missing build ID")?;
+        let expected = self.route.identity.ok_or("Choose an ECU identity check")?;
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF load: {e:?}"))?;
         if elf.revision() != self.revision {
             return Err("ELF revision changed. Inspect it again.".into());
         }
-        if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
-            != Some(expected.bytes())
-        {
-            return Err("ELF build changed. Inspect it again.".into());
-        }
+        let (contract, identity) = match expected {
+            Expected::BuildId { kind, .. } => {
+                if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
+                    != expected.build_id()
+                {
+                    return Err("ELF build changed. Inspect it again.".into());
+                }
+                let contract = BuildIdContract::new(kind).ok_or("Invalid GET_ID type")?;
+                (Some(contract), DaqIdentity::BuildId(contract))
+            }
+            Expected::Epk {
+                address,
+                extension,
+                length,
+            } => (
+                None,
+                DaqIdentity::Epk {
+                    address,
+                    extension,
+                    length,
+                },
+            ),
+            Expected::Unverified => (None, DaqIdentity::Unverified),
+        };
         // A saved type contract must also hold when preparing a live plan,
         // even when the offline explorer has never been opened this session.
         let catalog = elf
@@ -108,11 +195,15 @@ impl Key {
             super::scalar_facts(catalog.borrow_dependent(), selection)?;
             super::resolution::check_ecu(project, &self.artifact, selection)?;
         }
-        let maps = [MemoryMap {
-            mapping: self.mapping,
-            readable: true,
-            writable: false,
-        }];
+        let maps: Vec<_> = self
+            .mapping
+            .iter()
+            .map(|&mapping| MemoryMap {
+                mapping,
+                readable: true,
+                writable: false,
+            })
+            .collect();
         let session = CalibrationSession::new_prepared(
             elf.bytes(),
             catalog.borrow_dependent(),
@@ -120,7 +211,7 @@ impl Key {
             Config {
                 endpoint: self.route.generation,
                 maps: &maps,
-                identity_contract: BuildIdContract::new(expected.kind),
+                identity_contract: contract,
                 max_cto: 8,
                 max_dto: 8,
                 padding: Padding::AllowTrailing,
@@ -143,8 +234,13 @@ impl Key {
             })
             .collect();
         let prepared = session
-            .prepare_daq(&signals)
-            .map_err(|e| format!("DAQ mapping: {e:?}"))?;
+            .prepare_daq_with(&signals, identity, elf.bytes())
+            .map_err(|e| match e {
+                canexus_core::xcp::calibration::Error::EpkNotInArtifact => {
+                    "The EPK address and length are not inside a read-only ELF segment.".to_owned()
+                }
+                e => format!("DAQ mapping: {e:?}"),
+            })?;
         let descriptors = self
             .selected
             .iter()
@@ -272,14 +368,16 @@ impl Setup {
         Ok(())
     }
 
-    /// Read-only identity map of the demo firmware RAM served by the
+    /// Read-only identity map of the demo firmware DSPR RAM served by the
     /// simulated ECU of the virtual capture.
     pub(super) fn apply_simulated_preset(&mut self) {
         self.mapping = Mapping {
-            start: "20000000".into(),
-            length: "32".into(),
-            extension: "00".into(),
-            address: "20000000".into(),
+            ranges: vec![Range {
+                start: format!("{:08X}", crate::virtual_xcp::RAM_BASE),
+                length: crate::virtual_xcp::RAM_LEN.to_string(),
+                extension: "00".into(),
+                address: String::new(),
+            }],
             ieee: true,
         };
         self.clear();
@@ -371,7 +469,7 @@ mod tests {
     use super::*;
     #[test]
     fn mapping_requires_explicit_extension_positive_length_and_bounded_target() {
-        let mut map = Mapping {
+        let mut map = Range {
             start: "1000".into(),
             address: "FFFFFFFC".into(),
             length: "4".into(),
@@ -385,9 +483,59 @@ mod tests {
         map.length = "0".into();
         assert!(map.parse().is_err());
     }
+
+    #[test]
+    fn tricore_ranges_default_to_identity_and_accept_hex_lengths() {
+        let dspr = Range {
+            start: "0x70000000".into(),
+            length: "0x1C000".into(),
+            extension: "00".into(),
+            address: String::new(),
+        };
+        let lmu = Range {
+            start: "90000000".into(),
+            length: "65536".into(),
+            extension: "00".into(),
+            address: " ".into(),
+        };
+        let mapping = Mapping {
+            ranges: vec![dspr, lmu],
+            ieee: true,
+        };
+        let maps = mapping.parse().unwrap();
+        assert_eq!(
+            maps,
+            [
+                ElementMap::new(
+                    0x7000_0000,
+                    0x1C000,
+                    0,
+                    0x7000_0000,
+                    AddressGranularity::Byte
+                )
+                .unwrap(),
+                ElementMap::new(
+                    0x9000_0000,
+                    0x10000,
+                    0,
+                    0x9000_0000,
+                    AddressGranularity::Byte
+                )
+                .unwrap()
+            ]
+        );
+        // A 64-bit ELF address has no implicit 32-bit ECU address.
+        let wide = Range {
+            start: "100000000".into(),
+            length: "4".into(),
+            extension: "00".into(),
+            address: String::new(),
+        };
+        assert!(wide.parse().is_err());
+    }
     #[test]
     fn preparation_checks_build_and_mapping_and_revokes_on_owner_drop() {
-        use crate::send_engine::xcp::{Expected, Mode};
+        use crate::send_engine::xcp::Mode;
         use canexus_core::{can::CanId, event::ChannelId, xcp::daq::ListSpec};
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
@@ -426,7 +574,7 @@ mod tests {
                 scope: Vec::new(),
                 ..Default::default()
             }],
-            mapping: ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap(),
+            mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
             ieee: false,
         };
         let plan = key.prepare(&project).unwrap();
@@ -440,7 +588,8 @@ mod tests {
         assert!(plan.current());
         drop(setup);
         assert!(!plan.current());
-        key.mapping = ElementMap::new(0x3000, 64, 2, 0x100, AddressGranularity::Byte).unwrap();
+        key.mapping =
+            vec![ElementMap::new(0x3000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()];
         assert!(key.prepare(&project).is_err());
         key.route.identity = Expected::new(128, &[0]);
         assert!(key.prepare(&project).unwrap_err().contains("build changed"));
