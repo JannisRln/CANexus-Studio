@@ -3086,22 +3086,30 @@ mod calibration_tests {
                 (
                     Operation::ContinueDynamicDaq,
                     &[0xd5, 0, 1, 0][..],
-                    Step::AllocateList,
+                    Step::AllocateLists(1),
                 ),
                 (
                     Operation::ContinueDynamicDaq,
                     &[0xd4, 0, 0, 0, 1][..],
-                    Step::AllocateOdts(1),
+                    Step::AllocateOdts { list: 0, count: 1 },
                 ),
                 (
                     Operation::ContinueDynamicDaq,
                     &[0xd3, 0, 0, 0, 0, 1][..],
-                    Step::AllocateEntries { odt: 0, count: 1 },
+                    Step::AllocateEntries {
+                        list: 0,
+                        odt: 0,
+                        count: 1,
+                    },
                 ),
                 (
                     Operation::ContinueDynamicDaq,
                     &[0xe2, 0, 0, 0, 0, 0][..],
-                    Step::SetPointer { odt: 0, entry: 0 },
+                    Step::SetPointer {
+                        list: 0,
+                        odt: 0,
+                        entry: 0,
+                    },
                 ),
                 (
                     Operation::ContinueDynamicDaq,
@@ -3141,9 +3149,9 @@ mod calibration_tests {
                 }
             }
             let layout = host.configured_dynamic_daq(TX.endpoint).unwrap();
-            assert_eq!(layout.event().cycle, 10);
-            assert_eq!(layout.spec(), spec);
-            let odts = layout.odts();
+            assert_eq!(layout.lists()[0].event.cycle, 10);
+            assert_eq!(layout.lists()[0].spec, spec);
+            let odts = layout.lists()[0].odts();
             let lists = [ListLayout { spec, odts: &odts }];
             let mut decoder = layout.decoder(&lists).unwrap();
             assert!(host
@@ -3325,7 +3333,7 @@ mod calibration_tests {
                     11
                 ),
                 Outcome::Rejected {
-                    command: CommandKind::Daq(Control::Configure(Step::AllocateList)),
+                    command: CommandKind::Daq(Control::Configure(Step::AllocateLists(1))),
                     code: 0x30
                 }
             );

@@ -5,7 +5,7 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
-        xcp_replay::{ContextError, LiveDaq, XcpDaqDecodeContext},
+        xcp_replay::{ContextError, LiveDaq, LiveList as LiveDaqList, XcpDaqDecodeContext},
         MeasurementObservation, MeasurementScalar, XcpDaqOrigin,
     },
     transmit::{JobId, RequestId, TxAuthorization, TxRequest, TxScheduler},
@@ -32,14 +32,34 @@ pub(crate) struct DynamicPlan {
     pub monitor: canexus_project::ElfRevisionMonitor,
     prepared: PreparedDaq,
     descriptors: Arc<[XcpSignalDescriptor]>,
+    /// One DAQ list per event channel; list 0 has the route's spec.
+    lists: Vec<dynamic_daq::ListRequest>,
 }
 
 impl DynamicPlan {
+    /// One list with every signal on the route's event.
     pub(crate) fn new(
         route: Probe,
         prepared: PreparedDaq,
         monitor: canexus_project::ElfRevisionMonitor,
         descriptors: Vec<XcpSignalDescriptor>,
+    ) -> Arc<Self> {
+        let lists = match route.mode {
+            Mode::Daq(spec) | Mode::Dynamic(spec, _) => prepared.single_list(spec),
+            Mode::Check | Mode::Session => Vec::new(),
+        };
+        Self::grouped(route, prepared, monitor, descriptors, lists)
+    }
+
+    /// Several lists, for example one per measurement rate. Admission
+    /// requires list 0 to carry the route's spec and every signal to be
+    /// assigned exactly once (checked again by the Core transaction).
+    pub(crate) fn grouped(
+        route: Probe,
+        prepared: PreparedDaq,
+        monitor: canexus_project::ElfRevisionMonitor,
+        descriptors: Vec<XcpSignalDescriptor>,
+        lists: Vec<dynamic_daq::ListRequest>,
     ) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -49,6 +69,7 @@ impl DynamicPlan {
             monitor,
             prepared,
             descriptors: descriptors.into(),
+            lists,
         })
     }
     pub(crate) fn current(&self) -> bool {
@@ -56,10 +77,16 @@ impl DynamicPlan {
     }
 }
 
+/// Acknowledged layout of one started list.
+struct LiveList {
+    spec: ListSpec,
+    entries: Vec<Vec<daq::Entry>>,
+}
+
 struct Dynamic {
     plan: Arc<DynamicPlan>,
     acquisition: Arc<XcpAcquisition>,
-    entries: Vec<Vec<daq::Entry>>,
+    lists: Vec<LiveList>,
     values: Vec<Option<MeasurementObservation>>,
     pending_samples: Vec<(usize, MeasurementObservation)>,
     dropped_samples: u64,
@@ -77,16 +104,21 @@ impl Dynamic {
     fn decode(
         &mut self,
         frame: &Observed<CanFrame>,
-        spec: ListSpec,
+        list: usize,
         first: u8,
         ecu_timestamp: Option<daq::EcuTimestamp>,
         bytes: &[u8],
     ) -> Result<(), &'static str> {
+        let live = self
+            .lists
+            .get(list)
+            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+        let spec = live.spec;
         let odt = bytes[0]
             .checked_sub(first)
             .map(usize::from)
             .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
-        let group = self
+        let group = live
             .entries
             .get(odt)
             .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
@@ -287,6 +319,14 @@ impl Status {
 struct Pending {
     probe: Probe,
     released: Released,
+    /// Requested lists in configuration and START order (one for
+    /// predefined DAQ).
+    lists: Vec<ListSpec>,
+    /// Distinct event channels of the lists, queried before allocation.
+    events: Vec<u16>,
+    /// Position in `events`, then in `lists` while setting modes and
+    /// starting, then while stopping.
+    cursor: usize,
     dynamic: Option<Dynamic>,
     end: bool,
     closing: Option<(Duration, u64)>,
@@ -363,9 +403,19 @@ impl TxEngine {
         }
         let dynamic = pending.dynamic.as_ref()?;
         let stream = pending.stream.as_ref()?;
-        let Mode::Dynamic(spec, _) = pending.probe.mode else {
+        if !matches!(pending.probe.mode, Mode::Dynamic(..)) {
             return None;
-        };
+        }
+        let lists: Vec<_> = dynamic
+            .lists
+            .iter()
+            .zip(&stream.first_pids)
+            .map(|(list, &first_pid)| LiveDaqList {
+                spec: list.spec,
+                first_pid,
+                entries: &list.entries,
+            })
+            .collect();
         let probe = pending.probe;
         let context = match pending.info {
             Some(info) => XcpDaqDecodeContext::capture(&LiveDaq {
@@ -374,11 +424,9 @@ impl TxEngine {
                 master: probe.master,
                 slave: probe.slave,
                 from_sequence: stream.start_sequence,
-                spec,
-                first_pid: stream.first_pid,
+                lists: &lists,
                 byte_order: info.byte_order,
                 resolution: pending.resolution,
-                entries: &dynamic.entries,
                 descriptors: &dynamic.plan.descriptors,
                 build_identity: probe.identity.as_ref().and_then(Expected::build_id),
             }),
@@ -448,6 +496,7 @@ impl TxEngine {
                         .prepared
                         .matches_selection(probe.generation, plan.descriptors.len())
                     && (1..=32).contains(&plan.descriptors.len())
+                    && plan.lists.first().is_some_and(|list| list.spec == spec)
                     && plan.descriptors.iter().all(|descriptor| {
                         descriptor.key.channel() == probe.channel
                             && descriptor.key.request_id() == probe.master
@@ -460,7 +509,7 @@ impl TxEngine {
                         plan.id,
                         Arc::clone(&plan.descriptors),
                     )),
-                    entries: Vec::new(),
+                    lists: Vec::new(),
                     pending_samples: Vec::new(),
                     dropped_samples: 0,
                     published: false,
@@ -523,9 +572,20 @@ impl TxEngine {
             phase: Phase::Quiet,
             ..Status::default()
         };
+        let lists: Vec<ListSpec> = match (&dynamic, probe.mode) {
+            (Some(d), _) => d.plan.lists.iter().map(|list| list.spec).collect(),
+            (None, Mode::Daq(spec)) => vec![spec],
+            _ => Vec::new(),
+        };
+        let mut events: Vec<u16> = lists.iter().map(|list| list.event).collect();
+        events.sort_unstable();
+        events.dedup();
         self.xcp.pending = Some(Pending {
             probe,
             released: self.xcp.released,
+            lists,
+            events,
+            cursor: 0,
             dynamic,
             end: false,
             closing: None,
@@ -715,31 +775,44 @@ impl Controller {
                         .stream
                         .as_mut()
                         .ok_or("Unexpected DTO outside active acquisition")?;
-                    if p.reply.is_some()
-                        && matches!(
-                            p.session.pending_command(),
-                            Some(canexus_core::xcp::CommandKind::Daq(Control::StopList(_)))
-                        )
-                    {
-                        return Err("DTO after stop acknowledgement");
-                    }
                     if p.processor.is_some_and(|info| info.properties & 0x40 != 0)
                         && bytes[0] & 0x80 != 0
                     {
                         return Err("DAQ overload reported by ECU");
                     }
-                    let first = bytes[0] == stream.first_pid;
-                    if bytes.len() < 1 + p.granularity + if first { p.width } else { 0 } {
+                    let list = match &p.dynamic {
+                        Some(d) => stream.first_pids.iter().enumerate().find_map(|(i, &pid)| {
+                            let odts = d.lists.get(i)?.entries.len();
+                            let odt = usize::from(bytes[0].checked_sub(pid)?);
+                            (odt < odts).then_some(i)
+                        }),
+                        None => Some(0),
+                    }
+                    .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+                    let stopping = p.reply.is_some()
+                        && matches!(
+                            p.session.pending_command(),
+                            Some(canexus_core::xcp::CommandKind::Daq(Control::StopList(l)))
+                                if p.lists.get(list).is_some_and(|spec| spec.list == l)
+                        );
+                    if list < stream.stopped || stopping {
+                        return Err("DTO after stop acknowledgement");
+                    }
+                    let first_pid = stream.first_pids[list];
+                    let first = bytes[0] == first_pid;
+                    let width = if p.lists.get(list).is_some_and(|spec| spec.timestamp) {
+                        p.width
+                    } else {
+                        0
+                    };
+                    if bytes.len() < 1 + p.granularity + if first { width } else { 0 } {
                         return Err("Truncated DAQ payload");
                     }
                     if let Some(d) = &mut p.dynamic {
-                        let Mode::Dynamic(spec, _) = p.probe.mode else {
-                            return Err("Missing dynamic DAQ layout");
-                        };
-                        let ecu_timestamp = if first && p.width != 0 {
+                        let ecu_timestamp = if first && width != 0 {
                             Some(
                                 daq::EcuTimestamp::decode(
-                                    &bytes[1..1 + p.width],
+                                    &bytes[1..1 + width],
                                     p.info.ok_or("Missing DAQ connection")?.byte_order,
                                     p.resolution.ok_or("Missing DAQ resolution")?,
                                 )
@@ -748,9 +821,9 @@ impl Controller {
                         } else {
                             None
                         };
-                        d.decode(event, spec, stream.first_pid, ecu_timestamp, bytes)?;
+                        d.decode(event, list, first_pid, ecu_timestamp, bytes)?;
                     }
-                    if first {
+                    if first && list == 0 {
                         if stream.history.len() == HISTORY {
                             stream.history.pop_front();
                         }
@@ -771,13 +844,18 @@ impl Controller {
                         Some(canexus_core::xcp::CommandKind::Daq(Control::StartList(_)))
                     )
                 {
-                    p.stream = Some(Stream {
-                        history: VecDeque::with_capacity(HISTORY),
-                        start_sequence: event.id.sequence,
-                        first_pid: *bytes.get(1).ok_or("Missing DAQ PID")?,
-                        packets: 0,
-                        latest: None,
-                    });
+                    let first_pid = *bytes.get(1).ok_or("Missing DAQ PID")?;
+                    p.stream
+                        .get_or_insert_with(|| Stream {
+                            history: VecDeque::with_capacity(HISTORY),
+                            start_sequence: event.id.sequence,
+                            first_pids: Vec::new(),
+                            stopped: 0,
+                            packets: 0,
+                            latest: None,
+                        })
+                        .first_pids
+                        .push(first_pid);
                 }
                 p.reply = Some(event.value);
             }
@@ -788,9 +866,12 @@ impl Controller {
 
 struct Stream {
     history: VecDeque<(u64, CanFrame)>,
-    /// Original capture sequence of the slave's START response.
+    /// Original capture sequence of the slave's first START response.
     start_sequence: u64,
-    first_pid: u8,
+    /// First absolute PID of every started list, in START order.
+    first_pids: Vec<u8>,
+    /// Lists whose STOP the ECU acknowledged, in START order.
+    stopped: usize,
     packets: u64,
     latest: Option<CanFrame>,
 }
@@ -798,7 +879,7 @@ struct Stream {
 impl Stream {
     fn phase(&self) -> Phase {
         Phase::Measuring {
-            first_pid: self.first_pid,
+            first_pid: self.first_pids.first().copied().unwrap_or_default(),
             packets: self.packets,
             latest: self.latest,
         }
@@ -842,8 +923,12 @@ impl Pending {
                 return Ok(None);
             }
             let next = match self.probe.mode {
-                Mode::Daq(spec) | Mode::Dynamic(spec, _) => {
-                    Next::Control(Control::StopList(spec.list))
+                Mode::Daq(_) | Mode::Dynamic(..) => {
+                    self.cursor = 0;
+                    match self.lists.first() {
+                        Some(spec) => Next::Control(Control::StopList(spec.list)),
+                        None => Next::Disconnect,
+                    }
                 }
                 _ => Next::Disconnect,
             };
@@ -1053,7 +1138,7 @@ impl Pending {
                         "DAQ already running, in resume mode or protected",
                     ));
                 }
-                if let Mode::Dynamic(spec, _) = self.probe.mode {
+                if let Mode::Dynamic(..) = self.probe.mode {
                     let d = self.dynamic.as_ref().ok_or("Missing ELF plan")?;
                     let expected = self.probe.identity.ok_or("Missing identity contract")?;
                     let unverified = expected == Expected::Unverified;
@@ -1074,7 +1159,7 @@ impl Pending {
                     };
                     let result = d.plan.prepared.begin(
                         &mut self.session,
-                        spec,
+                        &d.plan.lists,
                         identity,
                         self.probe.allocation_confirmed,
                     );
@@ -1152,30 +1237,37 @@ impl Pending {
     }
 
     fn daq_reply(&mut self, reply: Reply, status: &mut Status) -> Result<Next, &'static str> {
-        let (Mode::Daq(spec) | Mode::Dynamic(spec, _)) = self.probe.mode else {
+        if !matches!(self.probe.mode, Mode::Daq(_) | Mode::Dynamic(..)) {
             return Err("No DAQ request");
-        };
+        }
+        let spec = *self.lists.first().ok_or("No DAQ request")?;
+        let current = self.lists.get(self.cursor).copied();
         Ok(match reply {
             Reply::Processor(info)
-                if if self.dynamic.is_some() {
-                    dynamic_daq::supports(info, spec)
-                } else {
-                    info.supports(spec)
-                } =>
+                if self.lists.iter().all(|&spec| {
+                    if self.dynamic.is_some() {
+                        dynamic_daq::supports(info, spec)
+                    } else {
+                        info.supports(spec)
+                    }
+                }) =>
             {
                 self.processor = Some(info);
                 Next::Control(Control::ResolutionInfo)
             }
             Reply::Resolution(info) => {
                 let processor = self.processor.ok_or("Missing DAQ capabilities")?;
-                let timestamp_valid = if spec.timestamp {
+                // Lists request the ECU timestamp together; the Core may
+                // still drop it for a list whose values cannot fit next to it.
+                let timestamped = self.lists.iter().any(|list| list.timestamp);
+                let timestamp_valid = if timestamped {
                     matches!(info.timestamp_mode & 7, 1 | 2 | 4)
                         && info.timestamp_ticks > 0
                         && info.timestamp_mode >> 4 <= 12
                 } else {
                     processor.properties & 0x10 == 0 || info.timestamp_mode & 8 == 0
                 };
-                self.width = if spec.timestamp {
+                self.width = if timestamped {
                     usize::from(info.timestamp_mode & 7)
                 } else {
                     0
@@ -1194,16 +1286,25 @@ impl Pending {
                     ));
                 }
                 self.resolution = Some(info);
+                self.cursor = 0;
                 if self.dynamic.is_some() {
-                    Next::Control(Control::EventInfo(spec.event))
+                    Next::Control(Control::EventInfo(
+                        *self.events.first().ok_or("No DAQ event")?,
+                    ))
                 } else {
                     Next::Control(Control::ListMode(spec.list))
                 }
             }
             Reply::Event(event)
-                if self.dynamic.is_some() && event.event == spec.event && event.supports_daq() =>
+                if self.dynamic.is_some()
+                    && self.events.get(self.cursor) == Some(&event.event)
+                    && event.supports_daq() =>
             {
-                Next::Status
+                self.cursor += 1;
+                match self.events.get(self.cursor) {
+                    Some(&next) => Next::Control(Control::EventInfo(next)),
+                    None => Next::Status,
+                }
             }
             Reply::Configured(_) => {
                 let d = self
@@ -1226,36 +1327,65 @@ impl Pending {
                         .prepared
                         .layout(&self.session, self.endpoint)
                         .ok_or("Missing acknowledged DAQ layout")?;
-                    d.entries = layout
-                        .odts()
+                    if layout.lists().len() != self.lists.len()
+                        || layout.lists().iter().zip(&self.lists).any(|(list, spec)| {
+                            list.spec.list != spec.list
+                                || list.spec.event != spec.event
+                                || list.spec.prescaler != spec.prescaler
+                        })
+                    {
+                        return Err("Acknowledged DAQ layout differs from the plan");
+                    }
+                    // The acknowledged modes, including a dropped timestamp.
+                    self.lists = layout.lists().iter().map(|list| list.spec).collect();
+                    d.lists = layout
+                        .lists()
                         .iter()
-                        .map(|odt| odt.entries.to_vec())
+                        .map(|list| LiveList {
+                            spec: list.spec,
+                            entries: list.odts().iter().map(|odt| odt.entries.to_vec()).collect(),
+                        })
                         .collect();
-                    Next::Control(Control::ListMode(spec.list))
+                    self.cursor = 0;
+                    Next::Control(Control::ListMode(self.lists[0].list))
                 }
             }
             Reply::Mode(mode)
-                if mode.matches(spec)
-                    && (self.dynamic.is_none()
-                        || (mode.priority == 0
-                            && mode.flags == if spec.timestamp { 0x10 } else { 0 })) =>
+                if current.is_some_and(|spec| {
+                    mode.matches(spec)
+                        && (self.dynamic.is_none()
+                            || (mode.priority == 0
+                                && mode.flags == if spec.timestamp { 0x10 } else { 0 }))
+                }) =>
             {
-                Next::Control(Control::StartList(spec))
+                Next::Control(Control::StartList(current.ok_or("No DAQ list")?))
             }
             Reply::Started {
                 first_pid,
                 spec: actual,
-            } if actual == spec
-                && self
-                    .stream
-                    .as_ref()
-                    .is_some_and(|s| s.first_pid == first_pid) =>
+            } if Some(actual) == current
+                && self.stream.as_ref().is_some_and(|s| {
+                    s.first_pids.len() == self.cursor + 1 && s.first_pids.last() == Some(&first_pid)
+                }) =>
             {
-                Next::Stay
+                self.cursor += 1;
+                match self.lists.get(self.cursor) {
+                    Some(next) => Next::Control(Control::ListMode(next.list)),
+                    None => Next::Stay,
+                }
             }
-            Reply::Stopped { list } if list == spec.list => {
-                self.stream = None;
-                Next::Disconnect
+            Reply::Stopped { list } if current.is_some_and(|spec| spec.list == list) => {
+                self.cursor += 1;
+                if let Some(stream) = &mut self.stream {
+                    stream.stopped = self.cursor;
+                }
+                match self.lists.get(self.cursor) {
+                    Some(next) => Next::Control(Control::StopList(next.list)),
+                    None => {
+                        self.stream = None;
+                        Next::Disconnect
+                    }
+                }
             }
             _ => refuse(
                 status,
