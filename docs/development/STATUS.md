@@ -1458,3 +1458,6 @@ Integration candidate: prior combined head `8636376f` failed only the two report
 Codex on `feat/DEV-042-worker-completion` from `94d81db` owns the Python worker changes, regression fixtures and Script engine CI discovery for REQ-SCR-015/028/030/035. Existing IPC remains unchanged. Single-channel and typed batch callbacks now share the synchronous handler checks used by multi-channel delivery. Preparation rejects deferred hooks and reports the script name. Test cases returning coroutines remain errors and release the coroutine.
 
 Linux CPython 3.12.14 passed 18 Python worker tests, 44 core script tests and 6 CLI integration tests. The required NumPy buffer rerun passed with 2.3.5. Pending independent review, Windows/Linux CI on the merge revision and broader DEV-042 desktop, hardware and performance qualification. No requirement promotion.
+
+## DEV-042 offline preflight
+Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python tool, worker bootstrap and regression tests (REQ-SCR-014/028/030). Linux CPython 3.12 passed 22 Python tests including DBC decoding with cantools 46.0.0, 44 core script tests and 6 CLI tests. The offline example decoded 22 and 31 km/h. Pending review and Windows CI. Manual fixture-based CLI only, with no automatic desktop gate or hardware qualification.

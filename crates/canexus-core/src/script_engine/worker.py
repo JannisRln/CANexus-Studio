@@ -21,13 +21,16 @@ _CAN_RECORD_BYTES = 144
 _CAN_MAX_ITEMS = 128
 _CAN_FORMAT = "can_le_v1"
 
+_offline = __name__ == "__canexus_offline__"
+
 # Preserve the protocol pipe, redirect ordinary output (including native writes)
 # to stderr, and keep stdin reserved for replies. This is not a sandbox.
-_wire_out = os.fdopen(os.dup(1), "wb")
-_wire_in = sys.stdin.buffer
-os.dup2(2, 1)
-sys.stdout = sys.stderr
-sys.stdin = open(os.devnull, encoding="utf-8")
+if not _offline:
+    _wire_out = os.fdopen(os.dup(1), "wb")
+    _wire_in = sys.stdin.buffer
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    sys.stdin = open(os.devnull, encoding="utf-8")
 
 
 class ScriptApiError(RuntimeError):
@@ -119,7 +122,8 @@ class _Wire:
             return result
 
 
-_control = _Wire(_wire_in, _wire_out)
+if not _offline:
+    _control = _Wire(_wire_in, _wire_out)
 
 
 def _call(method, params):
@@ -149,7 +153,8 @@ def _open_data():
 
 # Establish the independent stream before loading any project code, including
 # authorized Prepare. A live binding is still mandatory for actual delivery.
-_data_socket, _data, _can_buffer_format, _event_wait_format = _open_data()
+if not _offline:
+    _data_socket, _data, _can_buffer_format, _event_wait_format = _open_data()
 
 
 def transport_info():
@@ -1148,14 +1153,15 @@ sdk.on_signal_change = _events.on_signal_change
 sdk.on_timer = _events.on_timer
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _events.run
-_install_runtime_support(sdk)
-sys.modules["canexus"] = sdk
+if not _offline:
+    _install_runtime_support(sdk)
+    sys.modules["canexus"] = sdk
 
-script = sys.argv[1]
-_managed_mode = len(sys.argv) == 3 and sys.argv[2] in (
-    "--canexus-tests", "--canexus-prepare"
-)
-sys.argv = [script]
-if not _managed_mode:
-    sys.path.insert(0, os.path.dirname(script))
-    runpy.run_path(script, run_name="__main__")
+    script = sys.argv[1]
+    _managed_mode = len(sys.argv) == 3 and sys.argv[2] in (
+        "--canexus-tests", "--canexus-prepare"
+    )
+    sys.argv = [script]
+    if not _managed_mode:
+        sys.path.insert(0, os.path.dirname(script))
+        runpy.run_path(script, run_name="__main__")
