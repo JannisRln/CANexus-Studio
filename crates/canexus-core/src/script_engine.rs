@@ -607,11 +607,12 @@ impl ScriptEngine {
             return Err(ScriptError::InvalidInterpreter);
         }
         let root = project.project_dir().canonicalize()?;
+        // Project-relative, but may live outside the project folder (DEV-DEC-052).
         let source_path = project
             .resolve_literal(script)
             .map_err(ScriptError::ProjectPath)?;
         let path = source_path.canonicalize()?;
-        if !path.starts_with(&root) || !path.is_file() {
+        if !path.is_file() {
             return Err(ScriptError::InvalidScript);
         }
 
@@ -668,12 +669,14 @@ impl ScriptEngine {
                 if !limits.valid() {
                     return Err(ScriptError::InvalidTestLimits);
                 }
-                let relative = path
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .ok_or(ScriptError::InvalidScript)?
-                    .replace(std::path::MAIN_SEPARATOR, "/");
+                // Scripts outside the project folder keep their saved reference.
+                let relative = match path.strip_prefix(&root) {
+                    Ok(inside) => inside
+                        .to_str()
+                        .ok_or(ScriptError::InvalidScript)?
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
+                    Err(_) => script.to_owned(),
+                };
                 let tests = Arc::new(Mutex::new(TestRun::new(relative, limits, selection)));
                 (Some(access), Some(tests))
             }

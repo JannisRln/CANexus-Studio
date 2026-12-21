@@ -25,10 +25,8 @@ pub enum DiagnosticCode {
     MalformedExpression,
     /// The literal path is rooted, empty or contains a non-portable component.
     InvalidPath,
-    /// Lexical normalization would leave the project directory.
-    EscapesProject,
-    /// A symbolic link or Windows reparse point is not an allowed project input.
-    LinkedResource,
+    /// Parent components climb above the filesystem root.
+    AboveFilesystemRoot,
     /// The resolved path does not exist.
     MissingResource,
     /// The resolved path exists but is not a regular file.

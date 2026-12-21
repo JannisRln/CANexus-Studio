@@ -136,3 +136,21 @@ fn real_elf_dynamic_daq_plan_with_epk() {
         plan.epk_request()
     );
 }
+
+/// Parses a local A2L (`CANEXUS_REAL_A2L`) as the Symbol Explorer does.
+#[test]
+#[ignore = "needs a local A2L via CANEXUS_REAL_A2L"]
+fn real_a2l_descriptions() {
+    let Ok(path) = std::env::var("CANEXUS_REAL_A2L") else {
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let started = std::time::Instant::now();
+    let entries = canexus_core::symbol_search::a2l::descriptions(&bytes).unwrap();
+    println!(
+        "A2L: {} descriptions in {:?}",
+        entries.len(),
+        started.elapsed()
+    );
+    assert!(!entries.is_empty());
+}

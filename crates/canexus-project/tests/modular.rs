@@ -377,7 +377,6 @@ fn malformed_or_duplicate_fragments_are_rejected_without_writes() {
     for invalid in [
         "schema_version=2\nid='motor'",
         "schema_version=1\nid='other'",
-        "schema_version=1\nid='motor'\nelf='../escape'",
         "malformed",
     ] {
         fs::write(&file, invalid).unwrap();

@@ -8,12 +8,21 @@ const MAX_DESCRIPTION: usize = 4096;
 
 /// Extract identifier and long identifier pairs in source order. Retain
 /// duplicates across modules. Validate block balance and supported headers,
-/// leaving all other ASAP2 fields opaque. Only UTF-8 inputs are supported.
+/// leaving all other ASAP2 fields opaque. UTF-8 inputs are read as such;
+/// anything else is read as ISO 8859-1 (Latin-1), the usual encoding of A2L
+/// files written by ECU toolchains.
 pub fn descriptions(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
     if bytes.len() > MAX_BYTES {
         return Err("A2L exceeds 16 MiB".into());
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8 A2L")?;
+    let text: std::borrow::Cow<'_, str> = match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => bytes
+            .iter()
+            .map(|&byte| char::from(byte))
+            .collect::<String>()
+            .into(),
+    };
     if text.contains('\0') {
         return Err("NUL in A2L".into());
     }
@@ -165,7 +174,15 @@ mod tests {
         ] {
             assert!(descriptions(text.as_bytes()).is_err(), "{text}");
         }
-        assert!(descriptions(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn latin1_files_are_decoded_byte_for_byte() {
+        let text = b"/begin MEASUREMENT rpm \"Drehzahl f\xfcr Motor\" /end MEASUREMENT";
+        assert_eq!(
+            descriptions(text).unwrap(),
+            vec![("rpm".into(), "Drehzahl f\u{fc}r Motor".into())]
+        );
     }
 
     #[test]

@@ -1,34 +1,30 @@
-//! Filesystem inspection and opening of project-local inputs.
+//! Filesystem inspection and opening of project inputs.
 //!
-//! The selected project directory is the trust root. Links below it are
-//! rejected, even when their target is inside the directory. These checks
-//! protect ordinary project use, not against concurrent adversarial
-//! filesystem mutation: a future sandbox must use handle-relative OS APIs.
+//! Inputs are resolved relative to the project file and may lie outside the
+//! project directory; symbolic links and reparse points are followed
+//! (DEV-DEC-052). Only regular files are opened, so FIFOs and devices never
+//! block a reader.
 
 use std::{
     fs::{self, File, Metadata},
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use crate::{FileRevision, ResourceRevision, ResourceStatus, RevisionedInput};
 
-/// A lexically resolved input scoped to one project directory.
+/// A lexically resolved input of one project.
 ///
 /// Construction is restricted to the project's path resolver. This is not a
 /// general filesystem capability or a sandbox for untrusted scripts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectInput {
-    root: PathBuf,
     path: PathBuf,
 }
 
 impl ProjectInput {
-    pub(crate) fn new(root: &Path, path: PathBuf) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            path,
-        }
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
     }
 
     /// The original absolute, lexically normalized path for display.
@@ -37,8 +33,7 @@ impl ProjectInput {
         &self.path
     }
 
-    /// Inspects the root and every component below it without following links.
-    /// No file contents are opened or read.
+    /// Inspects the file, following links. No file contents are opened or read.
     #[must_use]
     pub fn status(&self) -> ResourceStatus {
         match self.inspect() {
@@ -69,49 +64,11 @@ impl ProjectInput {
     }
 
     fn inspect(&self) -> Result<Metadata, ResourceStatus> {
-        let Ok(relative) = self.path.strip_prefix(&self.root) else {
-            return Err(ResourceStatus::Unreadable);
-        };
-        let mut parts = relative.components().peekable();
-        if parts.peek().is_none() {
-            return Err(ResourceStatus::NotAFile);
+        match fs::metadata(&self.path) {
+            Ok(metadata) if metadata.is_file() => Ok(metadata),
+            Ok(_) => Err(ResourceStatus::NotAFile),
+            Err(error) => Err(error_status(&error)),
         }
-
-        let mut current = self.root.clone();
-        let root_metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) => return Err(error_status(&error)),
-        };
-        if is_link(&root_metadata) {
-            return Err(ResourceStatus::LinkedPath);
-        }
-        if !root_metadata.is_dir() {
-            return Err(ResourceStatus::NotAFile);
-        }
-        while let Some(part) = parts.next() {
-            let Component::Normal(name) = part else {
-                return Err(ResourceStatus::Unreadable);
-            };
-            current.push(name);
-            let metadata = match fs::symlink_metadata(&current) {
-                Ok(metadata) => metadata,
-                Err(error) => return Err(error_status(&error)),
-            };
-            if is_link(&metadata) {
-                return Err(ResourceStatus::LinkedPath);
-            }
-            if parts.peek().is_none() {
-                return if metadata.is_file() {
-                    Ok(metadata)
-                } else {
-                    Err(ResourceStatus::NotAFile)
-                };
-            }
-            if !metadata.is_dir() {
-                return Err(ResourceStatus::NotAFile);
-            }
-        }
-        Err(ResourceStatus::NotAFile)
     }
 
     /// Opens a read-only regular file, rechecking the path immediately before
@@ -167,10 +124,6 @@ fn require_present(status: ResourceStatus) -> io::Result<()> {
         ResourceStatus::Unreadable => (
             io::ErrorKind::PermissionDenied,
             "cannot inspect project input",
-        ),
-        ResourceStatus::LinkedPath => (
-            io::ErrorKind::PermissionDenied,
-            "symbolic links and reparse points are not allowed in project inputs",
         ),
     };
     Err(io::Error::new(kind, message))

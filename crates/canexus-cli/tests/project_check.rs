@@ -207,15 +207,22 @@ fn relative_path_is_resolved_against_the_current_directory() {
 }
 
 #[test]
-fn escaping_resource_is_an_error_with_exit_one() {
+fn parent_resource_outside_the_project_is_resolved() {
+    // DEV-DEC-052: `..` may leave the project folder.
     let dir = Dir::new();
+    fs::create_dir(dir.0.join("ecu")).unwrap();
+    dir.write("shared.dbc", "");
     let file = dir.write(
-        "canexus.toml",
-        "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\ndbc = [\"${workspaceFolder}/../x.dbc\"]\n",
+        "ecu/canexus.toml",
+        "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\ndbc = [\"${workspaceFolder}/../shared.dbc\"]\n",
     );
     let output = check(&file);
-    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
-    assert!(out(&output).contains("error escapes-project resources.dbc[0]"));
+    assert_eq!(output.status.code(), Some(0), "{}", out(&output));
+    assert!(
+        out(&output).contains("shared.dbc [present]"),
+        "{}",
+        out(&output)
+    );
 }
 
 #[test]
@@ -261,7 +268,7 @@ fn symlinked_directory_with_dotdot_checks_the_os_target() {
 
 #[cfg(unix)]
 #[test]
-fn linked_resource_is_a_distinct_error_without_blocking_local_resource() {
+fn linked_resource_is_followed() {
     let dir = Dir::new();
     let other = Dir::new();
     let foreign = other.write("foreign.dbc", "outside");
@@ -272,9 +279,8 @@ fn linked_resource_is_a_distinct_error_without_blocking_local_resource() {
         "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\ndbc = [\"a.dbc\", \"ok.dbc\"]\n",
     );
     let output = check(&file);
-    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", out(&output));
     let text = out(&output);
-    assert!(text.contains("error linked-resource resources.dbc[0]"));
-    assert!(text.contains("a.dbc [linked-path]"));
-    assert!(text.contains("ok.dbc [present]"));
+    assert!(text.contains("a.dbc [present]"), "{text}");
+    assert!(text.contains("ok.dbc [present]"), "{text}");
 }

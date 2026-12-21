@@ -392,7 +392,7 @@ fn invalid_options_missing_resources_and_malformed_elf_fail_cleanly() {
 
 #[cfg(unix)]
 #[test]
-fn linked_elf_is_rejected_without_access_to_external_file() {
+fn linked_elf_is_read_through_the_link() {
     let dir = Dir::new();
     let foreign = Dir::new();
     let path = dir.project(&dwarf_fixture(0x2000));
@@ -400,8 +400,8 @@ fn linked_elf_is_rejected_without_access_to_external_file() {
     fs::remove_file(dir.0.join("firmware.elf")).unwrap();
     std::os::unix::fs::symlink(foreign.0.join("firmware.elf"), dir.0.join("firmware.elf")).unwrap();
     let result = run(&dir.0, &path, "elf-list", &["0"]);
-    assert_eq!(result.status.code(), Some(1));
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.status.code(), Some(0));
+    assert!(!result.stdout.is_empty());
 }
 
 fn compare_run(

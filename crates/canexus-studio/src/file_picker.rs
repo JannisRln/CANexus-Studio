@@ -64,8 +64,9 @@ impl FileFilter {
 }
 
 /// Converts a chosen file into the slash-separated path relative to
-/// `project_dir`. Files outside the project, or with names a project resource
-/// cannot express, are rejected with a user-facing message.
+/// `project_dir`. Files outside the project folder get leading `..`
+/// components (DEV-DEC-052); files on another drive or with names a project
+/// resource cannot express are rejected with a user-facing message.
 pub(crate) fn project_relative(project_dir: &Path, file: &Path) -> Result<String, String> {
     // A native Windows dialog can return a drive or UNC path while the
     // canonical project directory has the extended-length prefix.
@@ -81,17 +82,21 @@ pub(crate) fn project_relative(project_dir: &Path, file: &Path) -> Result<String
     };
     #[cfg(windows)]
     let project_dir = project_dir.as_path();
-    let relative = file.strip_prefix(project_dir).map_err(|_| {
-        "The file must be inside the project folder (next to canexus.toml).".to_owned()
-    })?;
-    let mut parts = Vec::new();
-    for component in relative.components() {
+    let base: Vec<_> = project_dir.components().collect();
+    let target: Vec<_> = file.components().collect();
+    let shared = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    // Different Windows drive or UNC share: no relative path exists.
+    if shared == 0 {
+        return Err("The file must be on the same drive as the project folder.".into());
+    }
+    let mut parts = vec![".."; base.len() - shared];
+    for component in &target[shared..] {
         match component {
             std::path::Component::Normal(part) => parts.push(
                 part.to_str()
                     .ok_or_else(|| "The file name is not valid UTF-8.".to_owned())?,
             ),
-            _ => return Err("The file is not a plain path inside the project folder.".into()),
+            _ => return Err("The file path is not a plain file path.".into()),
         }
     }
     let resource = parts.join("/");
@@ -372,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn project_relative_accepts_inside_and_rejects_outside() {
+    fn project_relative_climbs_out_of_the_project_folder_with_parent_components() {
         let root = tempfile::tempdir().unwrap();
         let project = fs::canonicalize(root.path()).unwrap();
         assert_eq!(
@@ -383,7 +388,16 @@ mod tests {
             project_relative(&project, &project.join("t.py")).unwrap(),
             "t.py"
         );
-        assert!(project_relative(&project, Path::new("/elsewhere/t.py")).is_err());
+        let parent = project.parent().unwrap();
+        assert_eq!(
+            project_relative(&project, &parent.join("build").join("ecu.elf")).unwrap(),
+            "../build/ecu.elf"
+        );
+        let depth = project.components().count() - 1;
+        assert_eq!(
+            project_relative(&project, Path::new("/elsewhere/t.py")).unwrap(),
+            "../".repeat(depth) + "elsewhere/t.py"
+        );
         assert!(project_relative(&project, &project).is_err());
         assert!(project_relative(&project, &project.join("bad:name.py")).is_err());
     }

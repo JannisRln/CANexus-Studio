@@ -79,11 +79,10 @@ impl Loaded {
             Some(ext) if ext.eq_ignore_ascii_case("dcf") => Format::Dcf,
             _ => return Err("Expected an .eds or .dcf file.".into()),
         };
-        // Explicit manual input only. Project-relative references require the
-        // project owner's containment API. Do not follow a final symlink.
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        // Explicit manual input; links are followed (DEV-DEC-052).
+        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
         if !metadata.file_type().is_file() {
-            return Err("Description must be a regular file, not a symlink or device.".into());
+            return Err("Description must be a regular file, not a directory or device.".into());
         }
         let limits = Limits::default();
         if metadata.len() > limits.bytes as u64 {

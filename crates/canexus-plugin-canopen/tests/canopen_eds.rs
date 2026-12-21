@@ -3,7 +3,7 @@
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    project_path::{ProjectPathContext, ProjectPathError},
+    project_path::ProjectPathContext,
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
 };
@@ -496,8 +496,8 @@ fn project_resource_resolution_is_relative_and_independent() {
         resolve_resource(&b, reference).unwrap()
     );
     assert_eq!(
-        resolve_resource(&a, "../device.eds"),
-        Err(ProjectPathError::EscapesProject)
+        resolve_resource(&a, "../device.eds").unwrap(),
+        base.join("device.eds")
     );
 }
 

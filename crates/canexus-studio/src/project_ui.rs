@@ -2820,27 +2820,24 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Portable `/`-separated path of `file` inside `project_dir`, or `None`
-/// when it lies outside (directly or through a different spelling).
-fn project_relative(project_dir: &Path, file: &Path) -> Option<String> {
-    let relative = file
-        .strip_prefix(project_dir)
-        .ok()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            let dir = std::fs::canonicalize(project_dir).ok()?;
-            let file = std::fs::canonicalize(file).ok()?;
-            file.strip_prefix(dir).ok().map(Path::to_path_buf)
-        })?;
-    let parts: Option<Vec<&str>> = relative
-        .components()
-        .map(|part| match part {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
-    let parts = parts?;
-    (!parts.is_empty()).then(|| parts.join("/"))
+/// Portable `/`-separated path of `file` relative to `project_dir`; files
+/// outside the folder get leading `..` (DEV-DEC-052). A file reached through
+/// a different spelling of the project folder (for example a symlinked temp
+/// directory) is related through both canonical paths.
+fn project_relative(project_dir: &Path, file: &Path) -> Result<String, String> {
+    if file.starts_with(project_dir) {
+        return crate::file_picker::project_relative(project_dir, file);
+    }
+    match (
+        std::fs::canonicalize(project_dir),
+        file.parent().map(std::fs::canonicalize),
+    ) {
+        (Ok(dir), Some(Ok(parent))) if parent.starts_with(&dir) => {
+            let name = file.file_name().ok_or("Choose a file.")?;
+            crate::file_picker::project_relative(&dir, &parent.join(name))
+        }
+        _ => crate::file_picker::project_relative(project_dir, file),
+    }
 }
 
 /// A present project DBC and the channels it decodes.
@@ -2924,7 +2921,6 @@ fn status_label(status: ResourceStatus) -> &'static str {
         ResourceStatus::Missing => "missing",
         ResourceStatus::NotAFile => "not a file",
         ResourceStatus::Unreadable => "unreadable",
-        ResourceStatus::LinkedPath => "linked path (rejected)",
     }
 }
 
@@ -3680,20 +3676,21 @@ mod tests {
     }
 
     #[test]
-    fn added_dbcs_must_lie_inside_the_project_folder() {
+    fn added_dbcs_are_relative_to_the_project_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("dbc")).unwrap();
         let inside = dir.path().join("dbc").join("body.dbc");
         fs::write(&inside, "").unwrap();
         assert_eq!(
             project_relative(dir.path(), &inside).as_deref(),
-            Some("dbc/body.dbc")
+            Ok("dbc/body.dbc")
         );
-        let outside = other.path().join("x.dbc");
-        fs::write(&outside, "").unwrap();
-        assert_eq!(project_relative(dir.path(), &outside), None);
-        assert_eq!(project_relative(dir.path(), dir.path()), None);
+        let sibling = dir.path().parent().unwrap().join("shared").join("x.dbc");
+        assert_eq!(
+            project_relative(dir.path(), &sibling).as_deref(),
+            Ok("../shared/x.dbc")
+        );
+        assert!(project_relative(dir.path(), dir.path()).is_err());
     }
 
     #[test]
@@ -4268,7 +4265,8 @@ mod tests {
         assert_eq!(signals.project_dbc_count(), 1);
         assert_eq!(signals.dbc_library().slots()[0].entry.label, "ok.dbc");
         assert_eq!(signals.project_notes().len(), 1);
-        assert!(signals.project_notes()[0].contains("symbolic links"));
+        // The link itself is allowed (DEV-DEC-052); the changed revision is not.
+        assert!(signals.project_notes()[0].contains("changed since opening"));
     }
 
     #[test]

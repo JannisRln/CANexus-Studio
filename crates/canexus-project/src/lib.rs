@@ -191,7 +191,7 @@ impl ProjectInstance {
     /// No filesystem access occurs until inspection or opening.
     pub fn input(&self, expression: &str) -> Result<ProjectInput, DiagnosticCode> {
         let path = expression::resolve(self.context(), expression).map_err(|error| error.code)?;
-        Ok(ProjectInput::new(self.context().project_dir(), path))
+        Ok(ProjectInput::new(path))
     }
 }
 
@@ -206,8 +206,6 @@ pub enum ResourceStatus {
     NotAFile,
     /// The path could not be inspected.
     Unreadable,
-    /// A symbolic link or Windows reparse point was found in the input path.
-    LinkedPath,
 }
 
 /// A resource whose expression resolved inside the project directory.
@@ -268,7 +266,6 @@ impl LoadedProject {
                     DiagnosticCode::MissingResource
                         | DiagnosticCode::NotAFile
                         | DiagnosticCode::Unreadable
-                        | DiagnosticCode::LinkedResource
                 )
         });
         if let Some((code, message)) = resource_status_error(resource.status) {
@@ -338,10 +335,6 @@ fn resource_status_error(status: ResourceStatus) -> Option<(DiagnosticCode, &'st
         ResourceStatus::Missing => Some((DiagnosticCode::MissingResource, "file not found")),
         ResourceStatus::NotAFile => Some((DiagnosticCode::NotAFile, "not a regular file")),
         ResourceStatus::Unreadable => Some((DiagnosticCode::Unreadable, "cannot inspect file")),
-        ResourceStatus::LinkedPath => Some((
-            DiagnosticCode::LinkedResource,
-            "symbolic links and reparse points are not allowed in project inputs",
-        )),
     }
 }
 
@@ -369,8 +362,7 @@ fn resolve_lists(
                     continue;
                 }
             };
-            let revision =
-                ProjectInput::new(instance.context().project_dir(), path.clone()).revision();
+            let revision = ProjectInput::new(path.clone()).revision();
             let status = revision.status();
             if let Some((code, text)) = resource_status_error(status) {
                 diagnostics.push(Diagnostic::new(

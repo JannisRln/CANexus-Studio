@@ -373,6 +373,39 @@ fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
 }
 
 impl XcpView {
+    /// Compact view of the shared measurement draft, so added symbols stay
+    /// visible next to the search even when DAQ Configuration is a hidden tab.
+    fn draft_summary(&mut self, ui: &mut egui::Ui) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let mut remove = None;
+        egui::CollapsingHeader::new(format!(
+            "Measurement draft ({}/{MAX_SELECTIONS})",
+            self.selected.len()
+        ))
+        .id_salt("xcp-explorer-draft")
+        .default_open(true)
+        .show(ui, |ui| {
+            for (index, selection) in self.selected.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Remove")
+                        .on_hover_text("Remove from the measurement draft")
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                    ui.add(egui::Label::new(selection.label()).truncate());
+                });
+            }
+            ui.small("Events, validation and start: DAQ Configuration widget on this page.");
+        });
+        if let Some(index) = remove {
+            self.selected.remove(index);
+        }
+    }
+
     fn add_symbols(
         &mut self,
         page: &Page,
@@ -675,6 +708,7 @@ impl XcpView {
         if let Some(message) = &explorer.notice {
             ui.label(message);
         }
+        self.draft_summary(ui);
         if let Some(page) = &state.page {
             let applied = go.is_none()
                 && state.job.is_none()

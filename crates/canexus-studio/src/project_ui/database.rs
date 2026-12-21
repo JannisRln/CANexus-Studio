@@ -426,11 +426,11 @@ impl ProjectUi {
         let directory = project.instance.context().project_dir();
         let replace = self.dbc_replace.take();
         self.dbc_message = match project_relative(directory, &file) {
-            None => Some("Choose a DBC inside the project folder.".into()),
-            Some(path) if self.dbc_draft.library.contains(&path) => {
+            Err(error) => Some(error),
+            Ok(path) if self.dbc_draft.library.contains(&path) => {
                 Some(format!("{path} is already in the project"))
             }
-            Some(path) => {
+            Ok(path) => {
                 if let Some(old) = replace {
                     if let Some(existing) = self.dbc_draft.library.iter_mut().find(|p| **p == old) {
                         *existing = path.clone();
