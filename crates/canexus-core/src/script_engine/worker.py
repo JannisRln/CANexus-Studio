@@ -21,13 +21,16 @@ _CAN_RECORD_BYTES = 144
 _CAN_MAX_ITEMS = 128
 _CAN_FORMAT = "can_le_v1"
 
+_offline = __name__ == "__canexus_offline__"
+
 # Preserve the protocol pipe, redirect ordinary output (including native writes)
 # to stderr, and keep stdin reserved for replies. This is not a sandbox.
-_wire_out = os.fdopen(os.dup(1), "wb")
-_wire_in = sys.stdin.buffer
-os.dup2(2, 1)
-sys.stdout = sys.stderr
-sys.stdin = open(os.devnull, encoding="utf-8")
+if not _offline:
+    _wire_out = os.fdopen(os.dup(1), "wb")
+    _wire_in = sys.stdin.buffer
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    sys.stdin = open(os.devnull, encoding="utf-8")
 
 
 class ScriptApiError(RuntimeError):
@@ -119,7 +122,8 @@ class _Wire:
             return result
 
 
-_control = _Wire(_wire_in, _wire_out)
+if not _offline:
+    _control = _Wire(_wire_in, _wire_out)
 
 
 def _call(method, params):
@@ -149,7 +153,8 @@ def _open_data():
 
 # Establish the independent stream before loading any project code, including
 # authorized Prepare. A live binding is still mandatory for actual delivery.
-_data_socket, _data, _can_buffer_format, _event_wait_format = _open_data()
+if not _offline:
+    _data_socket, _data, _can_buffer_format, _event_wait_format = _open_data()
 
 
 def transport_info():
@@ -277,13 +282,14 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
                     max_bytes=_MAX_RESPONSE, stop=None, on_loss=None,
                     stop_check_ms=100):
     """Dispatch typed batches without constructing a Python dict per frame."""
-    if not callable(on_batch) or any(
-        fn is not None and not callable(fn) for fn in (stop, on_loss)
-    ):
-        raise TypeError("callbacks must be callable")
+    invoke = _EventRegistry._invoke
+    _EventRegistry._validate_handler(on_batch)
+    for fn in (stop, on_loss):
+        if fn is not None:
+            _EventRegistry._validate_handler(fn)
     _wait_timeout(stop_check_ms)
     overflow = 0
-    while stop is None or not stop():
+    while stop is None or not invoke(stop):
         try:
             batch = wait_can_buffer(
                 batch_size, channel=channel, max_bytes=max_bytes,
@@ -295,17 +301,17 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
             time.sleep(0.01)
             continue
         # The wait may have completed after cooperative cancellation.
-        if stop is not None and stop():
+        if stop is not None and invoke(stop):
             return
         lost = batch.overflow_events != overflow
         if lost:
             overflow = batch.overflow_events
             if on_loss is not None:
-                on_loss(overflow)
-                if stop is not None and stop():
+                invoke(on_loss, overflow)
+                if stop is not None and invoke(stop):
                     return
         if len(batch) or lost:
-            on_batch(batch)
+            invoke(on_batch, batch)
 
 
 def ping():
@@ -742,6 +748,8 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
     on_batch receives the bounded page (including generation and loss).
     Timers remain Python orchestration timers, not native engineering jobs.
     """
+    invoke = _EventRegistry._invoke
+
     if all(fn is None for fn in (on_frame, on_signal, on_batch, on_timer)) and cache is None:
         raise ValueError("at least one callback or cache is required")
     _channel_params(channel)
@@ -759,9 +767,9 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
         raise ValueError("on_loss requires a live callback or cache")
     if on_signal_loss is not None and not decoded:
         raise ValueError("on_signal_loss requires decoded events")
-    if any(fn is not None and not callable(fn) for fn in (
-            on_frame, on_signal, on_batch, on_timer, on_loss, on_signal_loss, stop)):
-        raise TypeError("callbacks must be callable")
+    for fn in (on_frame, on_signal, on_batch, on_timer, on_loss, on_signal_loss, stop):
+        if fn is not None:
+            _EventRegistry._validate_handler(fn)
     if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
         raise ValueError("interval_ms must be 10..3600000")
     if type(poll_ms) is not int or not 10 <= poll_ms <= 1000:
@@ -777,13 +785,13 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
     period = interval_ms / 1000
     next_timer = time.monotonic() + period
     overflow = 0
-    while stop is None or not stop():
+    while stop is None or not invoke(stop):
         now = time.monotonic()
         if on_timer is not None and now >= next_timer:
-            on_timer()
+            invoke(on_timer)
             now = time.monotonic()
             next_timer += (int((now - next_timer) / period) + 1) * period
-            if stop is not None and stop():
+            if stop is not None and invoke(stop):
                 return
         timeout_ms = poll_ms if stop is not None else (
             1000 if on_timer is not None else None)
@@ -809,35 +817,35 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             time.sleep((poll_ms if timeout_ms is None else min(timeout_ms, poll_ms)) / 1000)
             continue
         # Check cancellation before dispatching any callback from this wait.
-        if stop is not None and stop():
+        if stop is not None and invoke(stop):
             return
         lost = page["overflow_events"] != overflow
         if lost:
             overflow = page["overflow_events"]
             if on_loss is not None:
-                on_loss(overflow)
-                if stop is not None and stop():
+                invoke(on_loss, overflow)
+                if stop is not None and invoke(stop):
                     return
         if on_batch is not None and (page["frames"] or lost):
-            on_batch(page)
+            invoke(on_batch, page)
         for frame in page["frames"]:
-            if stop is not None and stop():
+            if stop is not None and invoke(stop):
                 return
             if decoded and frame["signals_omitted"]:
                 if on_signal_loss is not None:
-                    on_signal_loss(frame["signals_omitted"], frame)
+                    invoke(on_signal_loss, frame["signals_omitted"], frame)
                 elif on_signal is not None:
                     raise ScriptApiError("signal_page_truncated")
             if on_signal is not None:
                 for signal in frame["signals"]:
-                    if stop is not None and stop():
+                    if stop is not None and invoke(stop):
                         return
-                    on_signal(signal, frame)
+                    invoke(on_signal, signal, frame)
             if on_frame is not None:
                 # A decoded callback may have requested a cooperative stop.
-                if decoded and stop is not None and stop():
+                if decoded and stop is not None and invoke(stop):
                     return
-                on_frame(frame)
+                invoke(on_frame, frame)
 
 
 class _EventRegistry:
@@ -1145,14 +1153,15 @@ sdk.on_signal_change = _events.on_signal_change
 sdk.on_timer = _events.on_timer
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _events.run
-_install_runtime_support(sdk)
-sys.modules["canexus"] = sdk
+if not _offline:
+    _install_runtime_support(sdk)
+    sys.modules["canexus"] = sdk
 
-script = sys.argv[1]
-_managed_mode = len(sys.argv) == 3 and sys.argv[2] in (
-    "--canexus-tests", "--canexus-prepare"
-)
-sys.argv = [script]
-if not _managed_mode:
-    sys.path.insert(0, os.path.dirname(script))
-    runpy.run_path(script, run_name="__main__")
+    script = sys.argv[1]
+    _managed_mode = len(sys.argv) == 3 and sys.argv[2] in (
+        "--canexus-tests", "--canexus-prepare"
+    )
+    sys.argv = [script]
+    if not _managed_mode:
+        sys.path.insert(0, os.path.dirname(script))
+        runpy.run_path(script, run_name="__main__")
