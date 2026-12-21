@@ -1,11 +1,11 @@
 //! Toolkit-independent transmit engine of the desktop Send panel (DEV-012).
 //!
 //! The engine wraps the sans-IO [`TxScheduler`] and owns everything the
-//! virtual capture worker needs to run it: the explicit arming state,
+//! capture worker needs to run it: the explicit arming state,
 //! row-to-job bookkeeping, an outbox of requests that were polled but not yet
 //! executed, per-row counters and a bounded event log. It never touches a
 //! clock, thread or channel: the worker passes monotonic `Duration` time in,
-//! executes the returned [`TxEmission`]s on the virtual adapter and reports
+//! executes the returned [`TxEmission`]s on the selected adapter and reports
 //! them back through [`TxEngine::confirm`] / [`TxEngine::fail`].
 //!
 //! # Safety posture (REQ-TX-007/008/009/017; authorization defaults OPEN)
@@ -13,8 +13,8 @@
 //! The strictest behaviour is implemented. A fresh engine is disarmed and has
 //! no jobs. [`TxCommand::Start`] is refused while disarmed; the scheduler
 //! never even sees the request. Arming is per engine (per capture session),
-//! is never persisted, and disarming stops every job. Only the registered
-//! virtual channels exist, so physical targets cannot be reached from here.
+//! is never persisted, and disarming stops every job. Only transmit-capable
+//! channels of the selected measurement are registered with the scheduler.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -428,6 +428,8 @@ pub struct RowStatus {
 /// One running job as listed in the Send panel (REQ-TX-007).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveRow {
+    /// Original channel, retained even if the draft row is edited.
+    pub channel: u32,
     /// Scheduler job number within the measurement.
     pub id: u64,
     /// The generator retains its phase and owns the row while paused.
@@ -671,8 +673,6 @@ impl TxEngine {
             Some("Measurement TX is not ready")
         } else if !channels.is_empty() && (self.canopen.busy() || self.nmt.status().busy()) {
             Some("A protected CANopen operation owns TX")
-        } else if self.physical && request.action.contains_waveform() {
-            Some("Waveforms require Virtual CAN until physical qualification")
         } else {
             None
         };
@@ -1133,6 +1133,7 @@ impl TxEngine {
             .filter_map(|job| {
                 let row = *self.job_rows.get(&job.id)?;
                 Some(ActiveRow {
+                    channel: job.channels.first()?.get(),
                     id: job.id.get(),
                     paused: self.scheduler.is_generator_paused(job.id),
                     row,
@@ -1196,12 +1197,6 @@ impl TxEngine {
                 self.reject(row, &reason);
                 return;
             }
-        }
-        // The desktop generator is virtual-only until native hardware
-        // acceptance. This worker check cannot be bypassed by a UI command.
-        if self.physical && matches!(&job, RowJob::Generator { .. }) {
-            self.reject(row, "Signal generators require Virtual CAN");
-            return;
         }
         let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
         let admitted = match job {
@@ -1280,12 +1275,16 @@ impl TxEngine {
         let result = if paused {
             self.scheduler.pause_generator(job, self.now)
         } else {
-            if !self.is_armed() || self.physical || self.canopen.busy() {
-                self.note("Generator resume requires available, armed Virtual CAN");
+            if !self.is_armed() || self.canopen.busy() || self.nmt.status().busy() {
+                self.note("Generator resume requires a ready TX channel");
                 return;
             }
-            self.scheduler
-                .resume_generator(job, &TxAuthorization::new([channel]), self.now)
+            if let Some(reason) = self.target.channel_problem(channel.get()) {
+                self.note(&reason);
+                return;
+            }
+            let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
+            self.scheduler.resume_generator(job, &auth, self.now)
         };
         let message = match result {
             Ok(()) if paused => {
@@ -1881,9 +1880,35 @@ mod tests {
             }],
         });
         physical.apply(TxCommand::Arm(true), at(0));
-        physical.apply(command, at(0));
-        assert_eq!(physical.snapshot().rows[&1].state, RowState::Rejected);
-        assert!(physical.step(at(0), 16).is_empty());
+        physical.apply(command.clone(), at(0));
+        assert_eq!(physical.snapshot().active[0].channel, 0);
+        let id = physical.snapshot().active[0].id;
+        let first = physical.step(at(0), 16);
+        assert_eq!(first[0].frame.data(), &[1]);
+        physical.confirm_host(first[0].request, at(0));
+        physical.apply(TxCommand::PauseGenerator(1, id), at(4));
+        assert!(physical.step(at(100), 16).is_empty());
+        physical.apply(TxCommand::ResumeGenerator(1, id), at(100));
+        assert!(physical.step(at(105), 16).is_empty());
+        let next = physical.step(at(106), 16);
+        assert_eq!(next[0].frame.data(), &[2]);
+        physical.apply(TxCommand::StopAll, at(107));
+        assert!(!physical.may_dispatch(next[0].request));
+        assert!(physical.step(at(150), 16).is_empty());
+
+        for channel in [0, 1] {
+            let mut denied = TxEngine::with_target(&TxTarget::Physical {
+                channels: vec![PhysicalChannel {
+                    channel,
+                    label: "fixture".into(),
+                    transmit: channel != 0,
+                }],
+            });
+            denied.apply(TxCommand::Arm(true), at(0));
+            denied.apply(command.clone(), at(0));
+            assert_eq!(denied.snapshot().rows[&1].state, RowState::Rejected);
+            assert!(denied.step(at(0), 16).is_empty());
+        }
     }
 
     #[test]
