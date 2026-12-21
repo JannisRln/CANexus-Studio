@@ -17,10 +17,11 @@ use canexus_core::{
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum Intent {
-    #[default]
     Check,
     Session,
     Daq,
+    /// Measuring the measurement list is the main use of the workspace.
+    #[default]
     Dynamic,
 }
 
@@ -69,6 +70,8 @@ pub(super) struct Check {
     event: String,
     prescaler: u8,
     timestamp: bool,
+    /// Fold the settings once after a preset filled them.
+    fold: bool,
 }
 
 impl Check {
@@ -113,7 +116,7 @@ impl Check {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        view: &XcpView,
+        view: &mut XcpView,
         generation: u64,
         tx: Option<&TxLink>,
         firmware: Firmware<'_>,
@@ -122,7 +125,7 @@ impl Check {
         let build = firmware.build;
         let Some(link) = tx else {
             self.clear_confirmation();
-            components::empty_state(ui, "Start a live measurement: a single physical Classic CAN channel, or Virtual CAN with its simulated XCP ECU on CAN 1.");
+            ui.weak("Available while a measurement runs.");
             return None;
         };
         let simulated = !link.target().is_physical();
@@ -136,30 +139,30 @@ impl Check {
             return session(ui, view, generation, target, &status, build, &mut self.live);
         }
         self.stop_error = None;
-        if simulated {
-            ui.small(format!(
-                "Virtual CAN: a simulated XCP ECU answers on CAN {} with request ID {:X} and response ID {:X}. It serves the bundled demo firmware ELF. One session per capture.",
-                crate::virtual_xcp::CHANNEL.get() + 1,
-                crate::virtual_xcp::MASTER_ID,
-                crate::virtual_xcp::SLAVE_ID,
-            ));
-            if components::button(ui, ButtonKind::Secondary, "Use simulated ECU settings", true)
-                .on_hover_text("Dynamic DAQ on event 0 with timestamps, the demo firmware's EPK and its DSPR RAM mapping")
-                .clicked()
-            {
-                self.apply_simulated_preset();
-            }
-        } else {
-            ui.small(
-                "Use an exclusive, authorized bench with hardware TX echo. One session per capture.",
-            );
-        }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.intent, Intent::Check, "Connection test");
+            ui.selectable_value(&mut self.intent, Intent::Dynamic, "Dynamic DAQ")
+                .on_hover_text("Measure the signals of the measurement list (recommended)");
+            ui.selectable_value(&mut self.intent, Intent::Daq, "Predefined DAQ")
+                .on_hover_text("Start a DAQ list that already exists on the ECU");
             ui.selectable_value(&mut self.intent, Intent::Session, "Stay connected");
-            ui.selectable_value(&mut self.intent, Intent::Daq, "Predefined DAQ");
-            ui.selectable_value(&mut self.intent, Intent::Dynamic, "Dynamic DAQ");
+            ui.selectable_value(&mut self.intent, Intent::Check, "Connection test");
+            if simulated
+                && components::button(ui, ButtonKind::Quiet, "Use simulated ECU settings", true)
+                    .on_hover_text(format!(
+                        "The simulated XCP ECU answers on CAN {} with request ID {:X} and response ID {:X} and serves the bundled demo ELF. \
+                         Sets dynamic DAQ on event 0 with timestamps, the demo EPK and its DSPR RAM mapping.",
+                        crate::virtual_xcp::CHANNEL.get() + 1,
+                        crate::virtual_xcp::MASTER_ID,
+                        crate::virtual_xcp::SLAVE_ID,
+                    ))
+                    .clicked()
+            {
+                self.apply_simulated_preset(view);
+            }
         });
+        if !simulated {
+            ui.small("Use an exclusive, authorized bench with hardware TX echo. One session per capture.");
+        }
         let dynamic = self.intent == Intent::Dynamic;
         if !dynamic {
             self.dynamic.clear();
@@ -175,17 +178,25 @@ impl Check {
                 "Connect"
             }
             Intent::Daq => {
-                self.list_controls(ui, view);
+                self.settings(ui, view);
                 "Connect and start DAQ"
             }
             Intent::Dynamic => {
-                self.list_controls(ui, view);
-                self.dynamic.controls(ui, view);
+                self.settings(ui, view);
                 "Replace lists and start DAQ"
             }
         };
         if dynamic {
-            self.identity_controls(ui, firmware);
+            if let (IdentityChoice::Epk, Some(candidate)) = (self.identity, firmware.epk) {
+                if self.epk_address.is_empty() && self.epk_length.is_empty() {
+                    self.use_epk(candidate);
+                }
+            }
+            let (ready, summary) = self.identity_summary(build);
+            egui::CollapsingHeader::new(format!("ECU identity · {summary}"))
+                .id_salt("xcp-identity")
+                .open((!ready).then_some(true))
+                .show(ui, |ui| self.identity_controls(ui, firmware));
         } else {
             components::checkbox(
                 ui,
@@ -218,7 +229,7 @@ impl Check {
                 }
         }) else {
             self.clear_confirmation();
-            ui.label("Select the exact live source and channel. Start a fresh TX-enabled measurement with no other transmit jobs.");
+            ui.weak("Set the route for the running measurement first (see Next above).");
             return None;
         };
         let mut probe = match self.configure(route, build) {
@@ -238,6 +249,11 @@ impl Check {
                 return None;
             };
             probe.mode = Mode::Dynamic(spec, plan.id);
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "FREE_DAQ clears every dynamic list on this ECU. Previous lists will not be restored.",
+            );
             let mut replace = self.destroy == Some(probe);
             components::checkbox(
                 ui,
@@ -258,8 +274,8 @@ impl Check {
         );
         self.confirmed = checked.then_some(probe);
         let label = format!(
-            "{action} · channel {} · {} · {:X} → {:X}",
-            view.channel,
+            "{action} · {} · {} · {:X} → {:X}",
+            super::workflow::can_name(view.channel),
             if view.extended { "29-bit" } else { "11-bit" },
             probe.master.raw(),
             probe.slave.raw()
@@ -289,48 +305,112 @@ impl Check {
         None
     }
 
-    fn list_controls(&mut self, ui: &mut egui::Ui, view: &XcpView) {
+    /// DAQ list settings, folded behind a one-line summary once they are set.
+    fn settings(&mut self, ui: &mut egui::Ui, view: &mut XcpView) {
         let dynamic = self.intent == Intent::Dynamic;
-        if dynamic {
-            ui.label("Configure list 0 from the selected ELF measurements.");
+        self.sync(view);
+        let event = if self.event.trim().is_empty() {
+            "event not set".to_owned()
         } else {
-            ui.label("Start an existing ECU list after checking its settings. The offline symbol selection does not define this list.");
+            format!("event {}", self.event.trim())
+        };
+        // Short enough for a narrow dock; details are inside.
+        let mut summary = if dynamic {
+            format!("{} signals · {event}", view.selected.len())
+        } else {
+            format!("list {} · {event}", self.list.trim())
+        };
+        let fold = std::mem::take(&mut self.fold);
+        // Incomplete settings stay open so the missing input is visible.
+        let incomplete = self.event.trim().is_empty() || (dynamic && !self.dynamic.mapping_ready());
+        if dynamic && !self.dynamic.mapping_ready() {
+            summary.push_str(" · address map missing");
         }
+        egui::CollapsingHeader::new(format!("DAQ settings · {summary}"))
+            .id_salt(("xcp-daq-settings", dynamic))
+            .open(if incomplete {
+                Some(true)
+            } else {
+                fold.then_some(false)
+            })
+            .show(ui, |ui| {
+                self.list_controls(ui, view);
+                if dynamic {
+                    self.dynamic.controls(ui, view);
+                }
+            });
+    }
+
+    fn list_controls(&mut self, ui: &mut egui::Ui, view: &mut XcpView) {
+        let dynamic = self.intent == Intent::Dynamic;
+        if !dynamic {
+            ui.small("Start an existing ECU list after checking its settings. The offline symbol selection does not define this list.");
+        }
+        // Event, list and prescaler are the page's shared measurement draft:
+        // the DAQ Configuration widget shows and edits the same values.
+        let before = (view.list.clone(), view.event.clone(), view.prescaler);
         ui.horizontal_wrapped(|ui| {
-            let list = (!dynamic).then_some(("DAQ list", &mut self.list));
-            for (name, value) in list.into_iter().chain([("Event channel", &mut self.event)]) {
+            let list = (!dynamic).then_some(("DAQ list", &mut view.list));
+            for (name, value) in list.into_iter().chain([("Event channel", &mut view.event)]) {
                 components::text_field(
                     ui,
                     name,
                     egui::TextEdit::singleline(value)
                         .desired_width(65.0)
-                        .char_limit(8),
+                        .char_limit(5),
                     false,
                 );
             }
-            self.prescaler = self.prescaler.max(1);
+            view.prescaler = view.prescaler.max(1);
             components::numeric_field(
                 ui,
                 "Prescaler",
-                egui::DragValue::new(&mut self.prescaler).range(1..=255),
+                egui::DragValue::new(&mut view.prescaler).range(1..=255),
             );
             components::checkbox(ui, &mut self.timestamp, "Timestamp enabled");
-            if ui
-                .add(icon_button(ToolbarIcon::Copy, "Copy draft settings"))
-                .clicked()
-            {
-                self.list.clone_from(&view.list);
-                self.event.clone_from(&view.event);
-                self.prescaler = view.prescaler;
-                self.timestamp = view.timestamp_bytes != 0;
-            }
         });
+        if !view.valid() {
+            (view.list, view.event, view.prescaler) = before;
+        }
+        self.sync(view);
+    }
+
+    /// Takes event, list and prescaler from the shared measurement draft.
+    fn sync(&mut self, view: &XcpView) {
+        self.list.clone_from(&view.list);
+        self.event.clone_from(&view.event);
+        self.prescaler = view.prescaler.max(1);
+    }
+
+    /// Whether the chosen identity check is complete, and its one-line summary.
+    fn identity_summary(&self, build: Option<&[u8]>) -> (bool, String) {
+        match self.identity {
+            IdentityChoice::Epk => match self.epk() {
+                Ok(_) => (
+                    true,
+                    format!(
+                        "EPK at {} · {} bytes",
+                        self.epk_address.trim(),
+                        self.epk_length.trim()
+                    ),
+                ),
+                Err(_) => (false, "EPK address not set".into()),
+            },
+            IdentityChoice::BuildId => (
+                build.is_some() && self.kind.parse::<u8>().is_ok_and(|k| k >= 128),
+                "GET_ID build ID".into(),
+            ),
+            IdentityChoice::Unverified => (
+                self.accept_unverified,
+                "no check (values unverified)".into(),
+            ),
+        }
     }
 
     /// Identity selector of dynamic DAQ. EPK is preferred because HighTec and
     /// Tasking builds rarely carry a GNU build ID.
     fn identity_controls(&mut self, ui: &mut egui::Ui, firmware: Firmware<'_>) {
-        ui.strong("ECU identity check · before FREE_DAQ");
+        ui.small("Checked before FREE_DAQ: the ECU must run the inspected firmware.");
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.identity, IdentityChoice::Epk, "EPK in flash")
                 .on_hover_text("Read the EPK string from the ECU with SHORT_UPLOAD and compare it byte for byte with the ELF");
@@ -420,16 +500,18 @@ impl Check {
 
     /// Fills the list, identity and mapping settings that match the simulated
     /// ECU of the virtual capture. Consent stays explicit.
-    fn apply_simulated_preset(&mut self) {
+    fn apply_simulated_preset(&mut self, view: &mut XcpView) {
         self.intent = Intent::Dynamic;
-        self.event = "0".into();
-        self.prescaler = 1;
+        view.event = "0".into();
+        view.prescaler = 1;
+        self.sync(view);
         self.timestamp = true;
         self.identity = IdentityChoice::Epk;
         self.epk_address = format!("{:08X}", crate::virtual_xcp::EPK_ADDRESS);
         self.epk_length = crate::virtual_xcp::EPK_LENGTH.to_string();
         self.epk_extension = "00".into();
         self.dynamic.apply_simulated_preset();
+        self.fold = true;
         self.clear_confirmation();
     }
 
@@ -520,10 +602,10 @@ fn session(
     live: &mut super::trend::Preview,
 ) -> Option<u8> {
     ui.monospace(format!(
-        "Capture {} · source {} · channel {} · master {:X} → slave {:X}",
+        "Capture {} · source {} · {} · master {:X} → slave {:X}",
         target.generation,
         target.source.get(),
-        target.channel.get(),
+        super::workflow::can_name(target.channel.get()),
         target.master.raw(),
         target.slave.raw()
     ));
@@ -682,7 +764,7 @@ fn session(
     None
 }
 
-fn proposal(view: &XcpView, generation: u64) -> Option<Probe> {
+pub(super) fn proposal(view: &XcpView, generation: u64) -> Option<Probe> {
     let (master, slave, source) = view.route().ok()?;
     let id = |raw| {
         if view.extended {
@@ -736,6 +818,8 @@ mod tests {
         };
         let route = proposal(&view, 1).unwrap();
         let mut check = Check::default();
+        assert_eq!(check.intent, Intent::Dynamic, "measuring is the default");
+        check.intent = Intent::Check;
         assert_eq!(check.configure(route, None).unwrap(), route);
         check.intent = Intent::Session;
         let session = check.configure(route, None).unwrap();

@@ -190,6 +190,10 @@ Owner request (chat): the XCP Measurement & Monitor widget still looked like a p
 
 Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests (1091 + 36 passed) and project-state validation; Xvfb screenshots of all XCP tabs reviewed against the rendered references (dark theme). Not covered: populated ELF/packet states with real firmware, Light theme, DPI, Windows and native accessibility qualification.
 
+#### Follow-up: XCP workflow guidance and on-demand details (2026-12-21)
+
+Owner request (chat): XCP pages showed information permanently that is only needed on demand, and the workflow was not comprehensible. See DEV-DEC-055. The Session Manager shows step pills (done/current/pending, painted with a fixed size so they wrap) and a Next line with at most one primary action. Secondary facts use the shared `hint` icon with hover text and accessible name; configuration groups use collapsing headers whose title carries the summary and that are forced open while incomplete. Not covered: Light theme, DPI, Windows and native accessibility qualification.
+
 #### Follow-up: independent XCP tool widgets and XCP page template (2026-12-16)
 
 Owner request (chat): per REQ-XCP-UX-001 the XCP tabs become independent widgets; the Widgets catalog opens an XCP submenu with the XCP widgets and an XCP Workspace, a page preconfigured for XCP.

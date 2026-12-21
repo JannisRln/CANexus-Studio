@@ -383,19 +383,18 @@ impl Setup {
         self.clear();
     }
 
+    /// Whether the read-only address map is complete.
+    pub(super) fn mapping_ready(&self) -> bool {
+        self.mapping.parse().is_ok()
+    }
+
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, view: &XcpView) {
         self.mapping.show(ui);
-        ui.label(format!("{} selected signals · list 0", view.selected.len()));
-        ui.collapsing("Review selected symbols", |ui| {
+        ui.collapsing(format!("{} signals in list 0", view.selected.len()), |ui| {
             for s in &view.selected {
                 ui.monospace(format!("{} · {}", s.label(), s.unit));
             }
         });
-        components::status(
-            ui,
-            StatusKind::Warning,
-            "FREE_DAQ clears every dynamic list on this ECU. Previous lists will not be restored.",
-        );
     }
 
     pub(super) fn prepare(
