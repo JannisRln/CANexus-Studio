@@ -2,15 +2,25 @@
 
 ## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-065.
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-066.
 - Implemented: function variables without a fixed address are hidden until **Function locals** is ticked; static function variables stay listed. A search that matches only hidden locals offers to show them. Index cache format 3 (older caches are rebuilt).
 - Tests: `function_locals_are_excluded_on_request` (engine against the exhaustive reference, tree, cache round trip), `function_locals_need_an_explicit_opt_in` (Studio).
 - Local Linux (1.100.0): workspace Clippy with `-D warnings`, workspace tests (2878 passed), format and project-state checks.
 - Remaining: static variables in unnamed nested blocks are listed but cannot be selected, because the selector needs named scopes (unchanged); the picker of open PR #540 uses the same default without a checkbox; no manual GUI check, no real firmware ELF.
 
+## DEV-025 — CANopen workspace UX (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: CANopen plugin UI/UX); branch `claude/eloquent-ritchie-5cpacl`; base `59bb257`. Owned scope: Studio `canopen_live*`, `canopen_panel*`, `canopen_description.rs`, wording helpers in `canexus-plugin-canopen`. REQ-OPEN-006/007 partial; no requirement promotion. Owner decision DEV-DEC-065: a click on an SDO/NMT action is its approval; worker admission checks unchanged.
+- Implemented: Node-ID-ordered tree with filter, state in words and alive count; overview lists assigned but unseen devices and shows all channels while nothing is selected; node cards (state, EMCY, PDO 1–4 with last data, SDO); shared virtualized rows (`canopen_live/grid.rs`) for overview, history and Object Dictionary with "Copy row"; Object Dictionary list uses the full height and names CiA types; CiA 301 EMCY classes and error-register bits; Rust debug output replaced by operator wording (`canopen_live/text.rs`). State colours apply only while measuring. PDO tab, EDS / DCF tab, mapping workbench and simulation follow the same cards and tables; the PDO mapping is applied automatically.
+- Fixed: virtual NMT/SDO was sometimes refused as `Unauthorized` because the capture worker held the service lock at that moment (`Unavailable`). User actions now wait at most 20 ms (`LiveService::with_action`) and still fail closed; a busy service has its own message. Tests: `a_click_waits_for_a_short_worker_pass`, `a_busy_service_is_an_explicit_failure_not_an_approval`, `a_click_approves_itself_only_on_a_running_virtual_measurement`, `simulation_renders_in_both_themes_and_narrow_docks`.
+- Verified locally (Linux, Rust 1.100.0) after merging main `2870655`: fmt, workspace Clippy `-D warnings`, project state, all Studio and `canexus-plugin-canopen` test targets (Studio binary 1203 passed, 9 ignored). Other crates' tests: branch CI.
+- Native X11 `--canopen-descriptions` (debug build, software GL, phase limit raised locally from 60 to 200 s): 10 of 10 runs passed (two at a time), the last two on the final code with main `8e2bfe4` merged. Before the fix 3 of 5 runs passed.
+- Remaining: Windows by hand, keyboard/accessibility and real-bus review. Details: [CANopen Network Explorer](CANopen-network-explorer.md#workspace-ux-2026-12-22).
+
 ## DEV-014 — Independent signal control (In Progress)
 
 Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `2870655`), owns generator compilation, shared scheduler, Send engine and editor for REQ-GEN-001–007. Reuses DEV-011/012 codec and HAL. Linux tests covered shared-byte Intel and Motorola CAN FD output, selected starts, finite completion, pause/resume authorization, row state and mock HAL transmission. Native and bench gates remain separate.
+
 
 ## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
 

@@ -2,7 +2,8 @@
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use crate::{
-    canopen_description::DescriptionWorkbench,
+    canopen_description::{value_text, DescriptionWorkbench},
+    canopen_live::text,
     capture::TxLink,
     send_engine::{
         canopen::{SdoPhase, SdoRequest, SdoStatus},
@@ -15,6 +16,7 @@ use canexus_plugin_canopen::canopen::{
     tools::live_read::{physical::Plan, Interpretation, ReadPlan},
     NodeId,
 };
+use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use std::time::Duration;
 
@@ -26,9 +28,6 @@ pub(super) struct Form {
     described: bool,
     write: bool,
     value: String,
-    consent: bool,
-    write_consent: bool,
-    confirmed_plan: Option<Plan>,
     notice: Option<String>,
     assigned_route: Option<(u32, u8)>,
 }
@@ -43,9 +42,6 @@ impl Default for Form {
             described: false,
             write: false,
             value: String::new(),
-            consent: false,
-            write_consent: false,
-            confirmed_plan: None,
             notice: None,
             assigned_route: None,
         }
@@ -83,7 +79,7 @@ fn display_value(interpretation: Interpretation, bytes: &[u8]) -> String {
             } else {
                 ""
             };
-            format!("{prefix:02X?}{suffix}")
+            format!("{}{suffix}", text::hex(prefix))
         }
         Interpretation::UnknownLength => "Length unknown".into(),
         Interpretation::InvalidScalar(_) => "Invalid scalar".into(),
@@ -131,11 +127,13 @@ fn edit_bits(ui: &mut egui::Ui, draft: &mut String, bits: u32) -> bool {
     changed
 }
 
+/// Why SDO is unavailable, without hiding the offline description.
+fn blocked(ui: &mut egui::Ui, reason: &str) {
+    components::status_with_icon(ui, StatusKind::Warning, ToolbarIcon::Warning, reason);
+}
+
 impl Form {
     pub(super) fn reset_session(&mut self) {
-        self.consent = false;
-        self.write_consent = false;
-        self.confirmed_plan = None;
         self.write = false;
         self.value.clear();
         self.notice = None;
@@ -159,7 +157,6 @@ impl Form {
             self.described = descriptions.selected_address().is_some()
                 || descriptions.selected_route().is_some();
         }
-        ui.label("Explicit SDO upload or typed download on a dedicated single-channel CANopen bench. Both send CAN frames. One admitted operation per capture; no automatic retry.");
         let channel = tx.and_then(|link| {
             let device = link.target();
             let channels = device.transmit_channels();
@@ -172,24 +169,22 @@ impl Form {
         let nmt_busy = tx.is_some_and(|link| link.nmt_status().busy());
         let armed = tx.is_some_and(TxLink::canopen_armed) && !nmt_busy;
         if nmt_busy {
-            ui.label("Wait for the pending NMT command before starting SDO.");
+            blocked(ui, "Wait for the pending NMT command before starting SDO.");
         }
         if channel.is_none() {
-            ui.label("Start a single physical transmit-capable channel to enable active SDO.");
+            blocked(
+                ui,
+                "SDO access is off: start a measurement with one physical, transmit-capable channel.",
+            );
         } else if !armed {
-            ui.label("Start a transmit-capable measurement; check its TX readiness.");
-        }
-        if tx.is_none() || !armed || status.used || status.busy() {
-            self.consent = false;
-            self.write_consent = false;
-            self.confirmed_plan = None;
+            blocked(
+                ui,
+                "SDO access is off: the running measurement is not ready to transmit.",
+            );
         }
         let assigned = descriptions.selected_route();
         if self.assigned_route != assigned {
             self.assigned_route = assigned;
-            self.consent = false;
-            self.write_consent = false;
-            self.confirmed_plan = None;
             self.write = false;
             self.value.clear();
             self.described = assigned.is_some() || descriptions.selected_address().is_some();
@@ -198,61 +193,38 @@ impl Form {
         if !matches {
             self.described = false;
             self.write = false;
-            self.write_consent = false;
             self.value.clear();
             ui.weak("Assign a matching description in EDS / DCF for typed access.");
         }
         ui.add_enabled_ui(!status.busy(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!(
-                    "CAN {} / Node {}",
-                    target.0.get() + 1,
-                    target.1.get()
-                ));
+                ui.add_enabled_ui(matches, |ui| {
+                    ui.selectable_value(&mut self.described, true, "EDS/DCF object");
+                });
                 let raw = ui
                     .selectable_value(&mut self.described, false, "Raw read")
+                    .on_hover_text("Read any address without a device description")
                     .changed();
-                let typed = ui
-                    .add_enabled_ui(matches, |ui| {
-                        ui.selectable_value(&mut self.described, true, "EDS/DCF object")
-                            .changed()
-                    })
-                    .inner;
                 if raw {
                     self.write = false;
-                }
-                if raw || typed {
-                    self.consent = false;
-                    self.write_consent = false;
-                    self.confirmed_plan = None;
                 }
             });
             if !self.described && !self.write {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label("Object index (hex)");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.index)
-                                .desired_width(65.0)
-                                .char_limit(6),
-                        )
-                        .labelled_by(label.id)
-                        .changed()
-                    {
-                        self.consent = false;
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.index)
+                            .desired_width(65.0)
+                            .char_limit(6),
+                    )
+                    .labelled_by(label.id);
                     let label = ui.label("Subindex (hex)");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.subindex)
-                                .desired_width(45.0)
-                                .char_limit(4),
-                        )
-                        .labelled_by(label.id)
-                        .changed()
-                    {
-                        self.consent = false;
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.subindex)
+                            .desired_width(45.0)
+                            .char_limit(4),
+                    )
+                    .labelled_by(label.id);
                 });
             }
         });
@@ -275,23 +247,27 @@ impl Form {
                 picker(ui);
             }
             if !descriptions.inspector_visible() {
-                self.consent = false;
-                self.write_consent = false;
                 return;
             }
         }
-        egui::ScrollArea::vertical()
-            .id_salt("object-inspector")
-            .show(ui, |ui| {
-                self.inspector(
-                    ui,
-                    tx,
-                    status,
-                    descriptions,
-                    heartbeat_ms,
-                    (channel, target, armed),
-                );
-            });
+        let margin = egui::Margin {
+            left: if split { 8 } else { 0 },
+            ..Default::default()
+        };
+        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("object-inspector")
+                .show(ui, |ui| {
+                    self.inspector(
+                        ui,
+                        tx,
+                        status,
+                        descriptions,
+                        heartbeat_ms,
+                        (channel, target, armed),
+                    );
+                });
+        });
     }
 
     fn inspector(
@@ -305,7 +281,6 @@ impl Form {
     ) {
         let (channel, target, armed) = context;
         if self.described {
-            ui.strong("Object details");
             descriptions.show_object_details(ui);
             ui.separator();
         }
@@ -318,9 +293,6 @@ impl Form {
             self.draft_address = selected;
             self.value.clear();
             self.write = false;
-            self.consent = false;
-            self.write_consent = false;
-            self.confirmed_plan = None;
         }
         let current = match (&status.phase, status.plan) {
             (SdoPhase::Verified(result), Some(plan))
@@ -343,7 +315,6 @@ impl Form {
                 && !matches!(o.address.index, 0x1010 | 0x1011)
         }) && !status.used
             && !status.busy();
-        let previous_write = self.write;
         egui::Grid::new("live-sdo-values").show(ui, |ui| {
             ui.label("Current value");
             ui.monospace(current);
@@ -386,18 +357,11 @@ impl Form {
             {
                 if edit_bits(ui, &mut self.value, width.bits()) {
                     self.write = true;
-                    self.write_consent = false;
-                    self.consent = false;
                 }
             }
         }
-        if previous_write != self.write {
-            self.consent = false;
-            self.write_consent = false;
-            self.confirmed_plan = None;
-        }
         if self.write {
-            ui.label("Writes require a fresh pre-operational heartbeat and a selected read/write scalar. Acknowledgement is not readback or persistence.");
+            components::note(ui, "The node must be pre-operational. An acknowledged write is not read back, and whether the device keeps it after a restart is not checked.");
         }
         let plan = channel.map(|channel| {
             let endpoint = TxLink::canopen_endpoint(channel, target.1);
@@ -421,73 +385,58 @@ impl Form {
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .copied();
-        if self.confirmed_plan != current_plan {
-            self.consent = false;
-            self.write_consent = false;
-            self.confirmed_plan = current_plan;
-        }
         match &plan {
             Some(Ok(plan)) => {
                 let address = plan.address();
-                ui.label(format!(
-                    "CAN {} · Node {} · {:04X}:{:02X} · {:?}",
-                    plan.endpoint().channel.get() + 1,
-                    plan.endpoint().node.get(),
-                    address.index,
-                    address.subindex,
-                    plan.data_type()
-                ));
+                let mut rows = vec![
+                    (
+                        "Destination",
+                        format!(
+                            "CAN {} · Node {}",
+                            plan.endpoint().channel.get() + 1,
+                            plan.endpoint().node.get()
+                        ),
+                    ),
+                    (
+                        "Object",
+                        format!("{:04X}:{:02X}", address.index, address.subindex),
+                    ),
+                ];
                 if let Plan::Write(write) = plan {
-                    ui.label(format!(
-                        "Exact requested value: {:?} · bytes {:02X?}",
-                        write.value(),
-                        write.bytes()
-                    ));
+                    rows.push(("Will write", value_text(write.value())));
+                    rows.push(("Bytes", text::hex(write.bytes())));
                 }
+                components::property_rows(ui, &rows);
             }
             Some(Err(error)) => {
                 ui.label(error);
             }
             None => {}
         }
-        ui.add_enabled(
-                armed && channel.is_some() && !status.busy() && !status.used,
-                egui::Checkbox::new(&mut self.consent, "I confirm a dedicated bench, no other SDO master, and known default SDO support for this node"),
-            );
-        if self.write {
-            ui.add_enabled(
-                armed && self.consent && current_plan.is_some() && !status.busy() && !status.used,
-                egui::Checkbox::new(
-                    &mut self.write_consent,
-                    "I explicitly authorize changing this exact node, object and value",
-                ),
-            );
-        }
-        let enabled = armed
-            && self.consent
-            && (!self.write || self.write_consent)
-            && !status.busy()
-            && !status.used
-            && current_plan.is_some();
+        let enabled =
+            armed && !status.busy() && !status.used && current_plan.is_some() && channel.is_some();
+        components::note(
+            ui,
+            "Sends CAN frames when clicked. No other SDO master may be active. One operation per measurement, no retry.",
+        );
         let action = if self.write {
             "Write live SDO"
         } else {
             "Read live SDO"
         };
-        if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
+        // The click approves exactly the plan shown above (DEV-DEC-065).
+        if components::button(ui, components::ButtonKind::Primary, action, enabled).clicked() {
             if let (Some(link), Some(Ok(plan))) = (tx, plan) {
                 let command = TxCommand::CanopenSdo(SdoRequest {
                     plan,
                     heartbeat_timeout: Duration::from_millis(u64::from(heartbeat_ms)),
-                    exclusive_bench: self.consent,
-                    write_confirmed: self.write && self.write_consent,
+                    exclusive_bench: true,
+                    write_confirmed: self.write,
                 });
                 self.notice = Some(match link.send(command) {
                     Ok(()) => "SDO queued for worker preflight".into(),
                     Err(error) => format!("SDO not queued: {error:?}"),
                 });
-                self.consent = false;
-                self.write_consent = false;
             }
         }
         if status.busy() {
@@ -536,7 +485,6 @@ impl Form {
             }
             SdoPhase::Verified(result) | SdoPhase::Acknowledged(result) => {
                 let bytes = &result.bytes;
-                let interpretation = result.interpretation;
                 let completion = result.completion;
                 let echo = result.echo;
                 if matches!(&status.phase, SdoPhase::Acknowledged(_)) {
@@ -544,24 +492,38 @@ impl Form {
                 } else {
                     ui.label("Verified physical SDO upload");
                 }
-                ui.label(format!(
-                    "Meaningful length: {:?}; interpretation: {interpretation:?}",
-                    completion.size
-                ));
-                ui.label(format!(
-                    "RX seq {} · ticks {} · domain {} · {:?}",
-                    completion.response.event.sequence,
-                    completion.response.timestamp.ticks,
-                    completion.response.timestamp.domain.get(),
-                    completion.response.timestamp.origin
-                ));
-                ui.label(format!(
-                    "TX echo seq {} · ticks {} · domain {} · {:?}",
-                    echo.id.sequence,
-                    echo.timestamp.ticks,
-                    echo.timestamp.domain.get(),
-                    echo.timestamp.origin
-                ));
+                components::property_rows(
+                    ui,
+                    &[
+                        ("Value", display_value(result.interpretation, bytes)),
+                        (
+                            "Length",
+                            completion
+                                .size
+                                .map_or_else(|| "Not indicated".into(), |n| format!("{n} bytes")),
+                        ),
+                        (
+                            "Response",
+                            format!(
+                                "seq {} · {} ticks · {:?} clock {}",
+                                completion.response.event.sequence,
+                                completion.response.timestamp.ticks,
+                                completion.response.timestamp.origin,
+                                completion.response.timestamp.domain.get()
+                            ),
+                        ),
+                        (
+                            "TX echo",
+                            format!(
+                                "seq {} · {} ticks · {:?} clock {}",
+                                echo.id.sequence,
+                                echo.timestamp.ticks,
+                                echo.timestamp.origin,
+                                echo.timestamp.domain.get()
+                            ),
+                        ),
+                    ],
+                );
                 egui::ScrollArea::vertical()
                     .id_salt("physical-sdo-bytes")
                     .max_height(160.0)
@@ -569,12 +531,7 @@ impl Form {
                         for row in rows {
                             let start = row * 16;
                             let end = (start + 16).min(bytes.len());
-                            let data = bytes[start..end]
-                                .iter()
-                                .map(|byte| format!("{byte:02X}"))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            ui.monospace(format!("{start:04X}  {data}"));
+                            ui.monospace(format!("{start:04X}  {}", text::hex(&bytes[start..end])));
                         }
                     });
             }

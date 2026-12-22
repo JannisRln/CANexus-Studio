@@ -455,3 +455,20 @@ fn loss_invalidates_presence_until_each_node_reports_again() {
         Ok(Presence::Uncertain)
     );
 }
+
+#[test]
+fn emergency_wording_prefers_specific_codes_over_their_class() {
+    use canexus_plugin_canopen::canopen::{emergency_description, error_register_text};
+    assert_eq!(emergency_description(0x0000), "Error reset / no error");
+    assert_eq!(emergency_description(0x2310), "Current, device output side");
+    assert_eq!(emergency_description(0x2000), "Current");
+    assert_eq!(
+        emergency_description(0x8130),
+        "Life guard or heartbeat error"
+    );
+    assert_eq!(emergency_description(0x81FF), "Communication");
+    assert_eq!(emergency_description(0xFF01), "Device specific");
+    assert_eq!(emergency_description(0xA000), "Unassigned error class");
+    assert_eq!(error_register_text(0), "no error bits");
+    assert_eq!(error_register_text(0x11), "generic, communication");
+}

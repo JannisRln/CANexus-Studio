@@ -240,8 +240,8 @@ Additive over contract v2; `SERVICE_VERSION` stays 1.
 - **SDO gate on the worker's service.** `SdoGate` no longer owns a service. The
   capture worker owns the `AppService` behind a `SharedService`
   (`Arc<Mutex<_>>`, `service_link.rs`) and publishes a `LiveService` (project,
-  session, virtual endpoint, weak handle) while a capture runs. The explorer's
-  "Authorize virtual NMT and SDO" connects a GUI client to that service,
+  session, virtual endpoint, weak handle) while a capture runs. A click on
+  an NMT or SDO action in the simulation (DEV-DEC-065) connects a GUI client to that service,
   grants `ArmTransmit`, `Transmit` and `DiagnosticRequest` for the session's
   virtual endpoint and arms it; each SDO request is an operation under
   `DiagnosticRequest`. The approvals appear in `active_approvals()`; the
@@ -249,8 +249,9 @@ Additive over contract v2; `SERVICE_VERSION` stays 1.
   project close) revoke them, and a late response is rejected
   (`StaleHandle`). Without a running capture, or with a hardware capture, the
   approval fails with a readable reason (the explorer simulates a virtual node
-  and never arms a real bus). UI-side calls use `try_lock` and never wait: a
-  service the worker is using is an explicit `Unavailable` failure, and
+  and never arms a real bus). Calls made for one user action
+  wait at most 20 ms for a service the worker is using, then fail explicitly
+  with `Unavailable`; display queries never wait, and
   `is_approved` then shows the last known answer while `begin`/`complete` stay
   authoritative. Revoking the SDO approval disarms the endpoint only if this
   approval armed it and no other client holds an approval on it.
