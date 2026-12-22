@@ -2,6 +2,8 @@
 
 Owner clarification 2026-12-09; [ADR-013](../requirements/28-adr-013-project-pages-widgets.md), REQ-UX-015/016/017, REQ-PROJ-011, REQ-MEAS-010/019.
 
+> Layout and hardware choice are superseded by [DEV-DEC-068](DECISIONS.md) (2026-12-22): one row per channel, also in Measurement setup → **Channels**.
+
 ## Scope
 
 - Built-in `builtin.measurement_configuration`, configuration version 1, empty instance payload. Each widget has its own dock identity and can be added/moved/duplicated through the common workspace catalog.

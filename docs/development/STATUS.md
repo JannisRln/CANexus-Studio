@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-068](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
+- Before: each channel appeared three times (overview table, property bar, mapping form), and hardware needed raw IDs plus a separate Save mapping.
+- Implemented: one row per channel with type, bitrate, data bitrate, hardware and status, edited in place; cards in narrow docks. Choosing hardware stores it at once in the per-user store. Discovered endpoints that are in use, ambiguous or not FD capable are disabled with the reason. **Other device…** keeps manual entry. An empty name adds the next free `CANn`. Capture plan, timing, discovery list, topology and store path are under **Details**.
+- The same editor and draft are shown in the page widget and in the new Measurement setup › **Channels** section (Tools › Channel setup, command palette). The older copy in the Project section of standalone preview mode is removed. The setup navigation drops its state line in low windows so all sections stay reachable.
+- Hardware can now be assigned to a saved channel while other channel edits are unsaved; starting a physical capture still requires a saved draft.
+- Fixed: drawing the discovery controls could consume the completed discovery, which skipped the automatic assignment.
+- Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1223 passed, 9 ignored in the binary), project state; other crates unchanged. Native Xvfb walkthrough: add channel, bitrate popup, manual device assignment, Save Project, 1280x800 and 740x420.
+- Remaining: Vector hardware on Windows, desktop workflow (`test_x11_workflow.py`) and CI.
+
 ## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: chronological Trace stops and Follow no longer follows); branch `claude/vibrant-cori-a7rk65`; base `4a4a40b`. Owned scope: Trace paging, scrolling and Follow in Studio `main.rs`; REQ-TRACE-054, ADR-009.

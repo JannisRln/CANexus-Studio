@@ -7,7 +7,6 @@
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
 
-use crate::toolbar_icons::icon_button;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
@@ -39,7 +38,9 @@ use eframe::egui;
 #[cfg(test)]
 use canexus_project::load;
 
+mod channels;
 mod database;
+pub(crate) use channels::ChannelSetupContext;
 pub(crate) use database::DatabaseViewState;
 
 use crate::channel_map_ui::{initial_vector_assignments, save_initial_assignments, ChannelMapUi};
@@ -330,70 +331,6 @@ type WorkspaceSaveResult = (
 );
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
-
-/// Transient overview controls. Filtering never changes the editor target.
-#[derive(Clone, Default, PartialEq, Eq)]
-struct ChannelFilter {
-    query: String,
-    fd_only: bool,
-    unresolved: bool,
-    edited: bool,
-}
-
-impl ChannelFilter {
-    fn matches(&self, name: &str, kind: ChannelKind, assigned: bool, edited: bool) -> bool {
-        (!self.fd_only || kind == ChannelKind::CanFd)
-            && (!self.unresolved || !assigned)
-            && (!self.edited || edited)
-            && name
-                .to_ascii_lowercase()
-                .contains(&self.query.trim().to_ascii_lowercase())
-    }
-}
-
-/// Nominal and optional data rates in bit/s. These are draft values, not device capabilities.
-fn bitrate_presets(kind: ChannelKind) -> &'static [(u32, Option<u32>)] {
-    match kind {
-        ChannelKind::Can => &[
-            (50_000, None),
-            (100_000, None),
-            (125_000, None),
-            (250_000, None),
-            (500_000, None),
-            (1_000_000, None),
-        ],
-        ChannelKind::CanFd => &[
-            (250_000, Some(1_000_000)),
-            (500_000, Some(2_000_000)),
-            (500_000, Some(4_000_000)),
-            (500_000, Some(5_000_000)),
-            (1_000_000, Some(5_000_000)),
-            (1_000_000, Some(8_000_000)),
-        ],
-    }
-}
-
-fn bitrate_menu(ui: &mut egui::Ui, channel: &mut ChannelDefinition) {
-    ds::menu(ui, "Bitrate presets", |ui| {
-        ui.strong(match channel.kind {
-            ChannelKind::Can => "Nominal bitrate",
-            ChannelKind::CanFd => "Nominal / data bitrate",
-        });
-        for &(nominal, data) in bitrate_presets(channel.kind) {
-            let label = match data {
-                Some(rate) => format!("{} kbit/s / {} Mbit/s", nominal / 1_000, rate / 1_000_000),
-                None => format!("{} kbit/s", nominal / 1_000),
-            };
-            let current = (channel.bitrate, channel.data_bitrate) == (nominal, data);
-            if ui.selectable_label(current, label).clicked() {
-                (channel.bitrate, channel.data_bitrate) = (nominal, data);
-                ui.close();
-            }
-        }
-        ui.separator();
-        ui.label("Check device support before capture.");
-    });
-}
 
 /// Bounded shared history of edits to the portable channel draft.
 #[derive(Default)]
@@ -734,6 +671,11 @@ impl ProjectUi {
             .unwrap_or_default()
     }
 
+    /// Logical channels of the open project, unsaved edits included.
+    pub(crate) fn channel_count(&self) -> usize {
+        self.open.as_ref().map_or(0, |_| self.channel_draft.len())
+    }
+
     /// Number of ECU definitions, without parsing them.
     pub(crate) fn xcp_ecu_count(&self) -> usize {
         self.symbol_catalog().map_or(0, |catalog| {
@@ -961,36 +903,6 @@ impl ProjectUi {
             || self.scripts.borrow().pending_reference_edit()
             || self.job.is_some()
             || self.close_pending
-    }
-
-    fn new_channel_error(&self) -> Option<&'static str> {
-        let name = self.new_channel_name.trim();
-        if self.channel_draft.len() >= MAX_CHANNELS {
-            Some("Channel limit reached. Remove a channel before adding another.")
-        } else if !valid_channel_name(name) {
-            Some("Use letters A-Z, digits, underscores or hyphens.")
-        } else if self.channel_draft.contains_key(name) {
-            Some("This channel name is already in use.")
-        } else {
-            None
-        }
-    }
-
-    fn add_channel(&mut self, kind: ChannelKind) -> Option<String> {
-        if self.new_channel_error().is_some() {
-            return None;
-        }
-        let name = self.new_channel_name.trim().to_owned();
-        self.channel_draft.insert(
-            name.clone(),
-            ChannelDefinition {
-                kind,
-                bitrate: 500_000,
-                data_bitrate: (kind == ChannelKind::CanFd).then_some(2_000_000),
-            },
-        );
-        self.new_channel_name.clear();
-        Some(name)
     }
 
     fn dbc_draft_dirty(&self) -> bool {
@@ -2355,9 +2267,8 @@ impl ProjectUi {
         &mut self,
         ui: &mut egui::Ui,
         dbc_notes: &[String],
-        devices: &[crate::hardware_source::ChannelRow],
         workspace_dirty: bool,
-        legacy_measurement_editor: bool,
+        own_notices: bool,
     ) {
         let can_change_project = !workspace_dirty
             && !self.workspace_busy()
@@ -2365,7 +2276,7 @@ impl ProjectUi {
             && !self.navigation_busy()
             && !self.channels.is_busy();
         // The project-first host shows its own notice with the discard action.
-        if legacy_measurement_editor {
+        if own_notices {
             if self.channel_draft_dirty() {
                 ds::status(
                     ui,
@@ -2387,74 +2298,12 @@ impl ProjectUi {
             return;
         }
         if self.open.is_some() {
-            if legacy_measurement_editor {
-                egui::CollapsingHeader::new("Measurement configuration")
-                    .id_salt("project-measurement-channels")
-                    .default_open(true)
-                    .show(ui, |ui| self.measurement_configuration(ui, devices, false));
-            } else {
-                ui.add_space(Spacing::GutterMd.points());
-                ds::note(
-                    ui,
-                    "Channels and bitrates: add the Measurement Configuration widget to a project page.",
-                );
-            }
+            ui.add_space(Spacing::GutterMd.points());
+            ds::note(
+                ui,
+                "Channels, bitrates and hardware: open Channels in this dialog.",
+            );
         }
-    }
-
-    /// Renders the shared project draft and local mappings, without owning a capture session.
-    pub(crate) fn measurement_configuration(
-        &mut self,
-        ui: &mut egui::Ui,
-        devices: &[crate::hardware_source::ChannelRow],
-        locked: bool,
-    ) {
-        if self.open.is_none() || self.close_pending {
-            ui.label("Open a project to configure measurement channels.");
-            return;
-        }
-        if locked {
-            ui.label("Stop measurement and recording, and close replay before editing.");
-        }
-        let selection_id = self.channel_selection_id(ui);
-        design_system::native_scope(ui, |ui| {
-            let diagnostic = self.channel_diagnostic();
-            let editable = !locked
-                && !self.navigation_busy()
-                && diagnostic.is_none()
-                && !self.workspace_busy()
-                && !self.channels.is_busy();
-            let saved = self
-                .open
-                .as_ref()
-                .map(|project| project.definition.channels.clone())
-                .unwrap_or_default();
-            let mut before = self.channel_draft.clone();
-            self.measurement_toolbar(ui, editable, &saved, &mut before, selection_id);
-            let selected = self.channel_overview(ui, selection_id);
-            if let Some(diagnostic) = diagnostic {
-                ui.colored_label(ui.visuals().error_fg_color, diagnostic);
-                ui.label("Repair the channel section in canexus.toml and reload before editing.");
-            } else {
-                ui.add_enabled_ui(editable, |ui| {
-                    self.measurement_channels(ui, selected.as_deref(), &saved, selection_id);
-                });
-                self.channel_history.record(before, &self.channel_draft);
-            }
-            ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
-                let dirty = self.channel_draft_dirty();
-                let mapping_enabled = !dirty && !self.workspace_busy();
-                if dirty {
-                    ui.label("Save the project or discard channel edits to unlock mappings.");
-                }
-                if let Some(project) = &self.open {
-                    ui.add_space(Spacing::GutterSm.points());
-                    ui.add_enabled_ui(mapping_enabled, |ui| {
-                        self.channels.ui(ui, project, devices, selected.as_deref());
-                    });
-                }
-            });
-        });
     }
 
     /// Renders a production Database widget with instance-local view state.
@@ -2502,390 +2351,6 @@ impl ProjectUi {
             }
         }
         Some(disabled)
-    }
-
-    /// First diagnostic that blocks editing the portable channel section.
-    fn channel_diagnostic(&self) -> Option<String> {
-        self.open.as_ref().and_then(|project| {
-            project
-                .diagnostics
-                .iter()
-                .find(|diagnostic| {
-                    diagnostic.key_path == "channels"
-                        || diagnostic.key_path.starts_with("channels.")
-                })
-                .map(ToString::to_string)
-        })
-    }
-
-    /// One widget toolbar: title and scope cue on the left, channel actions
-    /// (add, undo, redo, discard) next to it. `before` is refreshed after an
-    /// undo or redo so those are not recorded as new edits.
-    fn measurement_toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        editable: bool,
-        saved: &ChannelDefinitions,
-        before: &mut ChannelDefinitions,
-        selection_id: egui::Id,
-    ) {
-        let dirty = self.channel_draft != *saved;
-        let has_channels = !self.channel_draft.is_empty();
-        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            ui.label(
-                egui::RichText::new("Measurement configuration")
-                    .font(TypographyRole::TitleSm.font())
-                    .strong(),
-            );
-            if dirty {
-                ds::status(ui, StatusKind::Warning, "Edited configuration · not saved");
-            } else {
-                ds::status(ui, StatusKind::Neutral, "Saved configuration").on_hover_text(
-                    "Saved configuration · not an active runtime snapshot. \
-                     No transmit permission is saved.",
-                );
-            }
-            ui.add_enabled_ui(editable, |ui| {
-                if has_channels {
-                    self.add_channel_row(ui, selection_id);
-                }
-                let undo = ds::button(
-                    ui,
-                    ButtonKind::Quiet,
-                    "Undo",
-                    !self.channel_history.undo.is_empty(),
-                );
-                undo.clone().accessible_name("Undo channel edit");
-                if undo.on_hover_text("Undo channel edit").clicked() {
-                    self.channel_history.undo(&mut self.channel_draft);
-                    *before = self.channel_draft.clone();
-                }
-                let redo = ds::button(
-                    ui,
-                    ButtonKind::Quiet,
-                    "Redo",
-                    !self.channel_history.redo.is_empty(),
-                );
-                redo.clone().accessible_name("Redo channel edit");
-                if redo.on_hover_text("Redo channel edit").clicked() {
-                    self.channel_history.redo(&mut self.channel_draft);
-                    *before = self.channel_draft.clone();
-                }
-                let discard = ds::button(ui, ButtonKind::Secondary, "Discard", dirty);
-                discard.clone().accessible_name("Discard channel changes");
-                if discard.on_hover_text("Discard channel changes").clicked() {
-                    self.channel_draft = saved.clone();
-                    self.channel_history = ChannelHistory::default();
-                    self.channel_message = None;
-                    *before = self.channel_draft.clone();
-                }
-            });
-        });
-    }
-
-    /// Name field and Add button; creates only a portable draft channel.
-    fn add_channel_row(&mut self, ui: &mut egui::Ui, selection_id: egui::Id) {
-        let label = ui.label("New logical channel");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.new_channel_name)
-                .char_limit(MAX_CHANNEL_NAME_LEN)
-                .desired_width(140.0),
-        )
-        .labelled_by(label.id);
-        let error = self.new_channel_error();
-        let classic = ds::button(ui, ButtonKind::Primary, "Add channel", error.is_none())
-            .on_hover_text("Classic CAN · 500 kbit/s");
-        let fd = ds::button(ui, ButtonKind::Secondary, "Add CAN FD", error.is_none())
-            .on_hover_text("CAN FD · 500 kbit/s nominal · 2 Mbit/s data");
-        if classic.clicked() || fd.clicked() {
-            let kind = if fd.clicked() {
-                ChannelKind::CanFd
-            } else {
-                ChannelKind::Can
-            };
-            if let Some(name) = self.add_channel(kind) {
-                ui.data_mut(|data| {
-                    data.remove::<ChannelFilter>(selection_id.with("filters"));
-                    data.insert_temp(selection_id, name);
-                });
-            }
-        } else if let Some(message) = error {
-            if !self.new_channel_name.is_empty() || self.channel_draft.len() >= MAX_CHANNELS {
-                ds::status(ui, StatusKind::Warning, message);
-            }
-        }
-    }
-
-    fn channel_selection_id(&self, ui: &egui::Ui) -> egui::Id {
-        ui.scope_id()
-            .with(("measurement-channel-selection", self.watch_generation))
-    }
-
-    /// Projects actual draft channels and saved local assignments; no capture
-    /// state or executable routing is inferred from a saved device selector.
-    fn channel_overview(&self, ui: &mut egui::Ui, id: egui::Id) -> Option<String> {
-        use crate::channel_map_ui::StateLabel;
-
-        let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
-        if selected
-            .as_ref()
-            .is_some_and(|name| !self.channel_draft.contains_key(name))
-        {
-            selected = None;
-        }
-        ui.add_space(Spacing::GutterSm.points());
-        section_label(ui, "Logical channels");
-        let filters_id = id.with("filters");
-        if self.channel_draft.is_empty() {
-            ui.data_mut(|data| {
-                data.remove::<String>(id);
-                data.remove::<ChannelFilter>(filters_id);
-            });
-            return None;
-        }
-        let mut filter = ui
-            .data_mut(|data| data.get_temp::<ChannelFilter>(filters_id))
-            .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut filter.query)
-                .id_salt(filters_id)
-                .char_limit(128)
-                .desired_width(ui.available_width().clamp(90.0, 180.0))
-                .hint_text("Find channel…"))
-                .accessible_name("Filter logical channels by name");
-            ui.checkbox(&mut filter.fd_only, "CAN FD only");
-            ui.checkbox(&mut filter.unresolved, "Unresolved")
-                .on_hover_text("Include every channel without a confirmed local assignment, including unsaved and pending channels.");
-            ui.checkbox(&mut filter.edited, "New or edited");
-            if ds::button(ui, ButtonKind::Secondary, "Clear filters", filter != ChannelFilter::default()).clicked() {
-                filter = ChannelFilter::default();
-            }
-        });
-        let rows: Vec<_> = self
-            .channel_draft
-            .iter()
-            .filter_map(|(name, channel)| {
-                let saved = self
-                    .open
-                    .as_ref()
-                    .and_then(|project| project.definition.channels.get(name));
-                let row = self.channels.rows().iter().find(|row| row.name == *name);
-                let (kind, status, assigned) = if self.channels.is_busy() {
-                    (StatusKind::Neutral, "Resolving assignments", false)
-                } else if self.channels.error().is_some() {
-                    (StatusKind::Error, "Assignment store unavailable", false)
-                } else if saved.map(|c| c.kind) != Some(channel.kind) {
-                    (StatusKind::Neutral, "Save draft before resolving", false)
-                } else {
-                    match row.map(|row| row.label) {
-                        Some(StateLabel::Mapped) => {
-                            (StatusKind::Neutral, "Assigned (not device readiness)", true)
-                        }
-                        Some(StateLabel::Ambiguous) => {
-                            (StatusKind::Error, "Ambiguous assignment", false)
-                        }
-                        Some(StateLabel::Stale) => (StatusKind::Warning, "Stale assignment", false),
-                        Some(StateLabel::Unmapped) => (StatusKind::Warning, "Unassigned", false),
-                        None => (StatusKind::Warning, "Assignment unavailable", false),
-                    }
-                };
-                filter
-                    .matches(name, channel.kind, assigned, saved != Some(channel))
-                    .then_some((name, channel, row, kind, status))
-            })
-            .collect();
-        ui.data_mut(|data| data.insert_temp(filters_id, filter));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{} of {} channels",
-                rows.len(),
-                self.channel_draft.len()
-            ));
-            if ui
-                .selectable_label(selected.is_none(), "All channels")
-                .on_hover_text(
-                    "Show properties and assignments for all channels, including filtered rows.",
-                )
-                .clicked()
-            {
-                selected = None;
-            }
-            if let Some(name) = &selected {
-                if !rows.iter().any(|(key, ..)| *key == name) {
-                    ui.label(format!("Selected: {name} (hidden by filters)"));
-                }
-            }
-        });
-        if rows.is_empty() {
-            ui.label("No matching channels. Clear filters to see all channels.");
-        } else {
-            egui::ScrollArea::horizontal()
-                .id_salt(id.with("channel-scroll"))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ds::table(ui, id.with("assignments"), true, |ui| {
-                        ds::table_header(ui, "Logical channel");
-                        ds::table_header(ui, "Type");
-                        ds::table_header(ui, "Nominal / data (bit/s)");
-                        ds::table_header(ui, "Local assignment");
-                        ui.end_row();
-                        for (name, channel, row, kind, status) in rows {
-                            if ui
-                                .push_id(name, |ui| {
-                                    ui.selectable_label(selected.as_ref() == Some(name), name)
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                selected = Some(name.clone());
-                            }
-                            ui.label(
-                                egui::RichText::new(channel.kind.key())
-                                    .font(TypographyRole::MonoSm.font()),
-                            );
-                            ui.label(match channel.data_bitrate {
-                                Some(rate) => format!("{} / {rate}", channel.bitrate),
-                                None => channel.bitrate.to_string(),
-                            });
-                            let response = ds::status(ui, kind, status);
-                            if let Some(row) = row {
-                                let _ = response.on_hover_text(&row.detail);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-        }
-        if let Some(name) = &selected {
-            ui.data_mut(|data| data.insert_temp(id, name.clone()));
-        } else {
-            ui.data_mut(|data| data.remove::<String>(id));
-        }
-        selected
-    }
-
-    /// Single empty-state message with the add flow.
-    fn channel_empty_state(&mut self, ui: &mut egui::Ui, enabled: bool, selection_id: egui::Id) {
-        ds::empty_state(
-            ui,
-            "No logical channels yet. Add one to configure its type, bitrate and local assignment.",
-        );
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal_wrapped(|ui| self.add_channel_row(ui, selection_id));
-        });
-    }
-
-    /// Edits the portable draft only. Physical mappings remain in their own
-    /// local store and are resolved again after a successful explicit save.
-    /// The caller records history around the toolbar and this editor.
-    fn measurement_channels(
-        &mut self,
-        ui: &mut egui::Ui,
-        selected: Option<&str>,
-        saved: &ChannelDefinitions,
-        selection_id: egui::Id,
-    ) {
-        if self.channel_draft.is_empty() {
-            self.channel_empty_state(ui, true, selection_id);
-        }
-        let mut remove = None;
-        if let Some(name) = selected {
-            section_label(ui, &format!("Properties: {name}"));
-        }
-        let theme = design_system::theme_for(ui.visuals());
-        for (name, channel) in &mut self.channel_draft {
-            if selected.is_some_and(|selected| selected != name.as_str()) {
-                continue;
-            }
-            ui.push_id(name, |ui| {
-                egui::Frame::new()
-                    .fill(theme.surface_container)
-                    .stroke(egui::Stroke::new(
-                        design_system::chrome_metrics().separator,
-                        theme.outline_variant,
-                    ))
-                    .corner_radius(design_system::Radius::Default.corner())
-                    .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(name.as_str());
-                            let previous = channel.kind;
-                            egui::ComboBox::from_id_salt("channel-kind")
-                                .selected_text(channel.kind.key())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut channel.kind, ChannelKind::Can, "CAN");
-                                    ui.selectable_value(
-                                        &mut channel.kind,
-                                        ChannelKind::CanFd,
-                                        "CAN FD",
-                                    );
-                                });
-                            if channel.kind != previous {
-                                channel.data_bitrate =
-                                    (channel.kind == ChannelKind::CanFd).then_some(2_000_000);
-                            }
-                            bitrate_menu(ui, channel);
-                            let nominal = ui.label("Nominal bit/s");
-                            ui.add(
-                                egui::DragValue::new(&mut channel.bitrate)
-                                    .range(NOMINAL_BITRATE_RANGE)
-                                    .speed(10_000),
-                            )
-                            .labelled_by(nominal.id);
-                            if channel.kind == ChannelKind::CanFd {
-                                if let Some(rate) = &mut channel.data_bitrate {
-                                    let data = ui.label("Data bit/s");
-                                    ui.add(
-                                        egui::DragValue::new(rate)
-                                            .range(DATA_BITRATE_RANGE)
-                                            .speed(10_000),
-                                    )
-                                    .labelled_by(data.id);
-                                } else if ui
-                                    .add(icon_button(ToolbarIcon::Settings, "Set data bitrate"))
-                                    .clicked()
-                                {
-                                    channel.data_bitrate = Some(2_000_000);
-                                } else {
-                                    ui.label("Data bitrate not configured");
-                                }
-                                if channel
-                                    .data_bitrate
-                                    .is_some_and(|rate| rate < channel.bitrate)
-                                {
-                                    ui.colored_label(
-                                        ui.visuals().error_fg_color,
-                                        "Data bitrate below nominal",
-                                    );
-                                }
-                            }
-                            if ds::button(ui, ButtonKind::Quiet, "Remove channel", true).clicked() {
-                                remove = Some(name.clone());
-                            }
-                        });
-                    });
-            });
-        }
-        if let Some(name) = remove {
-            self.channel_draft.remove(&name);
-        }
-        let dirty = self.channel_draft != *saved;
-        let validation = validate_channel_definitions(&self.channel_draft);
-        if dirty {
-            ui.label("Unsaved measurement channels; save or discard before physical capture.");
-            ds::status(
-                ui,
-                StatusKind::Info,
-                "Use Save Project (Ctrl+S) to save all project changes.",
-            );
-        }
-        if let Err(error) = &validation {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if let Some(message) = &self.channel_message {
-            ds::status(ui, StatusKind::Info, message);
-        }
     }
 
     /// Keep project identity, background progress and stale-resource warnings
@@ -3609,33 +3074,6 @@ mod tests {
     }
 
     #[test]
-    fn measurement_configuration_presets_are_valid_and_undo_as_one_edit() {
-        for kind in [ChannelKind::Can, ChannelKind::CanFd] {
-            let mut project = ProjectUi::with_store_path(None);
-            project.new_channel_name = "Drive".into();
-            project.add_channel(kind).unwrap();
-            let original = project.channel_draft.clone();
-            let presets = bitrate_presets(kind);
-            assert!(!presets.is_empty());
-            for &(nominal, data) in presets {
-                assert_eq!(data.is_some(), kind == ChannelKind::CanFd);
-                let channel = project.channel_draft.get_mut("Drive").unwrap();
-                (channel.bitrate, channel.data_bitrate) = (nominal, data);
-                validate_channel_definitions(&project.channel_draft).unwrap();
-                let edited = project.channel_draft.clone();
-                let mut history = ChannelHistory::default();
-                history.record(original.clone(), &edited);
-                assert_eq!(history.undo.len(), usize::from(original != edited));
-                history.undo(&mut project.channel_draft);
-                assert_eq!(project.channel_draft, original);
-                history.redo(&mut project.channel_draft);
-                assert_eq!(project.channel_draft, edited);
-                history.undo(&mut project.channel_draft);
-            }
-        }
-    }
-
-    #[test]
     fn measurement_configuration_adds_valid_fd_and_rejects_duplicate_or_invalid_names() {
         let mut project = ProjectUi::with_store_path(None);
         project.new_channel_name = " Drive ".into();
@@ -3647,13 +3085,24 @@ mod tests {
         let fd = &project.channel_draft["Drive"];
         assert_eq!(fd.kind, ChannelKind::CanFd);
         assert_eq!((fd.bitrate, fd.data_bitrate), (500_000, Some(2_000_000)));
-        for name in ["Drive", "invalid name", " "] {
+        for name in ["Drive", "invalid name"] {
             project.new_channel_name = name.into();
             assert!(project.add_channel(ChannelKind::Can).is_none());
         }
         assert_eq!(project.channel_draft.len(), 1);
         assert_eq!(project.channel_draft["Drive"].kind, ChannelKind::CanFd);
         assert!(validate_channel_definitions(&project.channel_draft).is_ok());
+    }
+
+    fn render_channels(project: &mut ProjectUi, ui: &mut egui::Ui, locked: bool) {
+        project.measurement_configuration(
+            ui,
+            ChannelSetupContext {
+                hardware: &mut hardware_source::HardwareUi::new(),
+                locked,
+                uses_hardware: true,
+            },
+        );
     }
 
     #[test]
@@ -3684,20 +3133,9 @@ mod tests {
                 ..Default::default()
             };
             let mut output = context.run_ui(input, |ui| {
-                ui.push_id("first-view", |ui| {
-                    let id = project.channel_selection_id(ui);
-                    ui.data_mut(|data| data.insert_temp(id, "Drive".to_owned()));
-                    project.measurement_configuration(ui, &[], locked);
-                    assert_eq!(
-                        ui.data_mut(|data| data.get_temp::<String>(id)).as_deref(),
-                        Some("Drive")
-                    );
-                });
-                ui.push_id("second-view", |ui| {
-                    project.measurement_configuration(ui, &[], locked);
-                    let id = project.channel_selection_id(ui);
-                    assert_eq!(ui.data_mut(|data| data.get_temp::<String>(id)), None);
-                });
+                for view in ["first-view", "second-view"] {
+                    ui.push_id(view, |ui| render_channels(&mut project, ui, locked));
+                }
             });
             output.textures_delta.clear();
             assert_eq!(project.channel_draft, draft);
@@ -3705,74 +3143,6 @@ mod tests {
             assert!(project.workspace_save.is_none());
             assert!(project.hardware_setup().is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn measurement_configuration_filters_intersect_without_normalizing_channel_ids() {
-        let filter = ChannelFilter {
-            query: "  dRi  ".into(),
-            fd_only: true,
-            unresolved: true,
-            edited: true,
-        };
-        assert!(filter.matches("Drive", ChannelKind::CanFd, false, true));
-        assert!(!filter.matches("Body", ChannelKind::CanFd, false, true));
-        assert!(!filter.matches("Drive", ChannelKind::Can, false, true));
-        assert!(!filter.matches("Drive", ChannelKind::CanFd, true, true));
-        assert!(!filter.matches("Drive", ChannelKind::CanFd, false, false));
-        assert!(ChannelFilter::default().matches("Body", ChannelKind::Can, true, false));
-    }
-
-    #[test]
-    fn measurement_configuration_hidden_selection_is_local_and_survives_no_matches() {
-        let mut project = ProjectUi::with_store_path(None);
-        let context = egui::Context::default();
-        for dark in [true, false] {
-            context.set_visuals(if dark {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            });
-            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                project.channel_draft.insert(
-                    "Drive".into(),
-                    ChannelDefinition {
-                        kind: ChannelKind::Can,
-                        bitrate: 500_000,
-                        data_bitrate: None,
-                    },
-                );
-                let first = ui.scope_id().with("first");
-                let second = ui.scope_id().with("second");
-                ui.data_mut(|data| {
-                    data.insert_temp(first, String::from("Drive"));
-                    data.insert_temp(
-                        first.with("filters"),
-                        ChannelFilter {
-                            fd_only: true,
-                            ..Default::default()
-                        },
-                    );
-                });
-                assert_eq!(
-                    project.channel_overview(ui, first).as_deref(),
-                    Some("Drive")
-                );
-                assert_eq!(project.channel_overview(ui, second), None);
-                assert!(
-                    !ui.data_mut(|data| data
-                        .get_temp::<ChannelFilter>(second.with("filters"))
-                        .unwrap())
-                        .fd_only
-                );
-                project.channel_draft.clear();
-                assert_eq!(project.channel_overview(ui, first), None);
-                assert!(ui
-                    .data_mut(|data| data.get_temp::<ChannelFilter>(first.with("filters")))
-                    .is_none());
-            });
-            output.textures_delta.clear();
         }
     }
 
@@ -3785,22 +3155,23 @@ mod tests {
         let mut signals = SignalWorkspace::new();
         open(&mut project, &mut signals, &file);
         let context = egui::Context::default();
-        let render = |project: &mut ProjectUi| {
+        // Table, then cards of a narrow dock.
+        let render = |project: &mut ProjectUi, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(900.0, 700.0),
+                    egui::vec2(width, 700.0),
                 )),
                 ..Default::default()
             };
             let mut output = context.run_ui(input, |ui| {
-                project.measurement_configuration(ui, &[], false);
+                render_channels(project, ui, false);
             });
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         };
         assert!(project.channel_draft.is_empty());
-        render(&mut project);
+        render(&mut project, 900.0);
         assert!(project.channel_draft.is_empty());
         assert!(!project.channel_draft_dirty());
         for name in ["Drive", "Body"] {
@@ -3814,8 +3185,9 @@ mod tests {
             );
         }
         let draft = project.channel_draft.clone();
-        render(&mut project);
-        render(&mut project);
+        for width in [900.0, 900.0, 360.0, 360.0] {
+            render(&mut project, width);
+        }
         assert_eq!(project.channel_draft, draft);
         assert!(project.channel_draft_dirty());
     }

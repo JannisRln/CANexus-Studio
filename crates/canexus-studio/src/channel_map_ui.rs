@@ -32,6 +32,7 @@ use crate::{
         project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest,
         ChannelRow, MAX_HARDWARE_CHANNELS,
     },
+    toolbar_icons::ToolbarIcon,
 };
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
@@ -89,6 +90,27 @@ fn selector_text(selector: &DeviceSelector) -> String {
         selector.device(),
         selector.channel().unwrap_or("(whole device)")
     )
+}
+
+/// Compact form for the hardware column; the detail has the full selector.
+fn short_selector_text(selector: &DeviceSelector) -> String {
+    let device = match selector.backend() {
+        "vector" => format!("Vector SN {}", selector.device()),
+        backend => format!("{backend} {}", selector.device()),
+    };
+    match selector.channel() {
+        Some(channel) => format!("{device} · {}", channel.replace(':', " ")),
+        None => device,
+    }
+}
+
+/// Request of the hardware choice that its host carries out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HardwareAction {
+    /// Look for connected hardware.
+    Discover,
+    /// Open the manual device editor.
+    Edit,
 }
 
 /// Converts resolver output to display rows.
@@ -485,13 +507,6 @@ impl Draft {
         *self = Self::from_selector(saved);
     }
 
-    /// Populates only the editable draft from a concrete discovered endpoint.
-    fn select_vector(&mut self, row: &ChannelRow) {
-        self.backend = "vector".into();
-        self.device = row.device.device_id.to_string();
-        self.channel = format!("controller:{}", row.device.controller);
-    }
-
     /// Validated selector; an empty channel field means the whole device.
     pub(crate) fn selector(&self) -> Result<DeviceSelector, MapError> {
         let channel = self.channel.trim();
@@ -767,244 +782,320 @@ impl ChannelMapUi {
         });
     }
 
-    /// Draws the mapping section.
-    pub(crate) fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        project: &LoadedProject,
-        devices: &[ChannelRow],
-        selected: Option<&str>,
-    ) {
-        design_system::native_scope(ui, |ui| self.mapping_ui(ui, project, devices, selected));
+    /// Stores `selector` for `channel` in the background; ignored while
+    /// another operation is in flight.
+    fn assign(&mut self, channel: &str, selector: DeviceSelector) {
+        if self.is_busy() {
+            return;
+        }
+        self.drafts
+            .insert(channel.to_owned(), Draft::from_selector(Some(&selector)));
+        self.save_mapping(channel);
     }
 
-    fn mapping_ui(
+    /// Whether saved assignments are known and can be changed now.
+    fn is_editable(&self) -> bool {
+        self.loaded && !self.is_busy()
+    }
+
+    /// State of one channel's assignment: severity, short text and detail.
+    /// `definition` is the edited channel; it never claims that the hardware
+    /// is available or opened.
+    pub(crate) fn assignment(
+        &self,
+        name: &str,
+        definition: &ChannelDefinition,
+        devices: &[ChannelRow],
+        required: bool,
+    ) -> (StatusKind, &'static str, String) {
+        // Missing hardware only matters if the next measurement uses it.
+        let problem = |kind| if required { kind } else { StatusKind::Neutral };
+        if let Some(error) = &self.error {
+            return (StatusKind::Error, "Unavailable", error.clone());
+        }
+        if self.is_busy() || !self.loaded {
+            return (
+                StatusKind::Neutral,
+                "Loading…",
+                "The assignment is being loaded or saved.".into(),
+            );
+        }
+        let Some(row) = self.rows.iter().find(|row| row.name == name) else {
+            return (
+                StatusKind::Neutral,
+                "Unknown",
+                "No assignment information for this channel.".into(),
+            );
+        };
+        match (row.label, row.selector.as_ref()) {
+            (StateLabel::Ambiguous, _) => {
+                (problem(StatusKind::Error), "Used twice", row.detail.clone())
+            }
+            (StateLabel::Mapped, Some(selector))
+                if selector.backend() == "vector" && !devices.is_empty() =>
+            {
+                match vector_mapping_evidence(name, definition, selector, devices) {
+                    Ok(endpoint) => (
+                        StatusKind::Success,
+                        "Detected",
+                        format!("Matches the last discovery: {}", endpoint.label()),
+                    ),
+                    Err(error) => (problem(StatusKind::Warning), "Check hardware", error),
+                }
+            }
+            (StateLabel::Mapped, _) => (StatusKind::Neutral, "Assigned", row.detail.clone()),
+            (StateLabel::Unmapped | StateLabel::Stale, _) => (
+                problem(StatusKind::Warning),
+                "Not assigned",
+                "Choose the hardware this channel is connected to.".into(),
+            ),
+        }
+    }
+
+    /// Hardware choice of one channel. Picking an entry stores it at once in
+    /// the per-user store; the project is not changed and nothing is opened.
+    pub(crate) fn hardware_combo(
         &mut self,
         ui: &mut egui::Ui,
-        project: &LoadedProject,
+        name: &str,
+        requires_fd: bool,
         devices: &[ChannelRow],
-        selected: Option<&str>,
-    ) {
-        crate::project_ui::section_label(ui, "Hardware / local assignments");
-        ui.label(
-            egui::RichText::new(format!(
-                "{SAFETY_HINT} A valid plan does not establish hardware availability, \
-                 reservation or TX readiness. Check the configured bus bitrate; discovery \
-                 does not measure it."
-            ))
-            .font(TypographyRole::BodySm.font())
-            .weak(),
-        );
-        match &self.store_path {
-            Some(path) => {
-                let text = path.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Store").font(TypographyRole::LabelSm.font()));
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&text).font(TypographyRole::MonoSm.font()),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(format!("Store (per user, outside the project): {text}"));
-                });
-            }
-            None => {
-                ui.label("No per-user state directory: mappings are unavailable.");
-            }
+        width: f32,
+    ) -> Option<HardwareAction> {
+        let current = self
+            .rows
+            .iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.selector.clone());
+        let mut action = None;
+        let mut assign = None;
+        let mut unassign = false;
+        let enabled = self.is_editable();
+        ui.add_enabled_ui(enabled, |ui| {
+            let text = current
+                .as_ref()
+                .map_or_else(|| "Choose hardware…".to_owned(), short_selector_text);
+            egui::ComboBox::from_id_salt(("channel-hardware", name))
+                .width(width)
+                .truncate()
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    for device in devices.iter().take(64) {
+                        let Some(selector) = vector_selector(device) else {
+                            continue;
+                        };
+                        let blocker = self.endpoint_blocker(name, device, devices, requires_fd);
+                        let response = ui
+                            .add_enabled_ui(blocker.is_none(), |ui| {
+                                ui.selectable_label(
+                                    current.as_ref() == Some(&selector),
+                                    device.label(),
+                                )
+                            })
+                            .inner;
+                        if response
+                            .on_disabled_hover_text(blocker.unwrap_or_default())
+                            .clicked()
+                        {
+                            assign = Some(selector);
+                        }
+                    }
+                    if devices.is_empty() {
+                        ui.weak("No hardware discovered yet");
+                        if ui.selectable_label(false, "Discover hardware").clicked() {
+                            action = Some(HardwareAction::Discover);
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(false, "Other device…")
+                        .on_hover_text("Enter backend, device and channel yourself")
+                        .clicked()
+                    {
+                        action = Some(HardwareAction::Edit);
+                    }
+                    if current.is_some() && ui.selectable_label(false, "Not assigned").clicked() {
+                        unassign = true;
+                    }
+                })
+                .response
+                .accessible_name(format!("Hardware of {name}"));
+        });
+        if let Some(selector) = assign.filter(|selector| current.as_ref() != Some(selector)) {
+            self.assign(name, selector);
         }
-        if self.is_busy() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(self.message.as_deref().unwrap_or("Loading mappings"));
-            });
+        if unassign {
+            self.remove_mapping(name);
+        }
+        action
+    }
+
+    /// Why a discovered endpoint cannot be chosen for `name`, if it cannot.
+    fn endpoint_blocker(
+        &self,
+        name: &str,
+        device: &ChannelRow,
+        devices: &[ChannelRow],
+        requires_fd: bool,
+    ) -> Option<String> {
+        if requires_fd && !device.device.supports_fd() {
+            return Some("This hardware channel does not support CAN FD.".into());
+        }
+        if !selectable_vector(device, devices, requires_fd) {
+            return Some("This hardware channel cannot be identified uniquely.".into());
+        }
+        let selector = vector_selector(device)?;
+        self.rows
+            .iter()
+            .filter(|row| row.declared && row.name != name)
+            .find(|row| {
+                row.selector
+                    .as_ref()
+                    .is_some_and(|used| selector.overlaps(used))
+            })
+            .map(|row| format!("Already assigned to {}.", row.name))
+    }
+
+    /// Manual entry for hardware that discovery does not list. Returns true
+    /// when the editor is finished.
+    pub(crate) fn device_editor(&mut self, ui: &mut egui::Ui, name: &str) -> bool {
+        let enabled = self.is_editable();
+        let saved = self
+            .rows
+            .iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.selector.clone());
+        let Some(draft) = self.drafts.get_mut(name) else {
+            // Keep the editor while assignments are being reloaded.
+            return self.loaded;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Connect,
+            &format!("Device of {name}"),
+            None,
+            |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    components::form_row(ui, "Backend", |ui, _| {
+                        backend_combo(ui, name, &mut draft.backend);
+                    });
+                    components::form_row(ui, "Device ID", |ui, label| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.device)
+                                .desired_width(180.0)
+                                .hint_text("e.g. serial number"),
+                        )
+                        .labelled_by(label);
+                    });
+                    components::form_row(ui, "Device channel", |ui, label| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.channel)
+                                .desired_width(180.0)
+                                .hint_text("optional"),
+                        )
+                        .labelled_by(label);
+                    });
+                });
+                let dirty = draft.is_dirty(saved.as_ref());
+                let validation = draft.selector();
+                if let (true, Err(error)) = (dirty, &validation) {
+                    components::status(ui, StatusKind::Error, &error.to_string());
+                }
+                ui.horizontal(|ui| {
+                    save = components::button(
+                        ui,
+                        ButtonKind::Primary,
+                        "Assign",
+                        enabled && dirty && validation.is_ok(),
+                    )
+                    .on_hover_text("Stored on this computer, not in the project")
+                    .clicked();
+                    cancel =
+                        components::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                });
+            },
+        );
+        if cancel {
+            draft.discard(saved.as_ref());
+        }
+        if save {
+            self.save_mapping(name);
+        }
+        save || cancel
+    }
+
+    /// Problems of the local store and assignments left by removed channels.
+    pub(crate) fn notices(&mut self, ui: &mut egui::Ui, editable: bool) {
+        if self.store_path.is_none() {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "No per-user state directory: hardware assignments are unavailable.",
+            );
         }
         if let Some(error) = &self.error {
             components::status(ui, StatusKind::Error, &format!("Error: {error}"));
         }
-        let busy = self.is_busy();
-        if let Some(name) = selected {
-            ui.label(format!(
-                "Mapping for {name} · Select All channels for the full capture plan."
-            ));
-        } else {
-            self.mapping_summary(ui, project, devices);
-        }
-        let editable = self.loaded && !busy;
-        let resolved = editable && self.error.is_none();
-        let mut save = None;
-        let mut remove = None;
-        for row in &self.rows {
-            if selected.is_some_and(|name| name != row.name) {
-                continue;
-            }
-            let Some(draft) = self.drafts.get_mut(&row.name) else {
-                continue;
-            };
-            ui.push_id(&row.name, |ui| {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&row.name);
-                    let kind = match row.label {
-                        StateLabel::Mapped => StatusKind::Neutral,
-                        StateLabel::Unmapped | StateLabel::Stale => StatusKind::Warning,
-                        StateLabel::Ambiguous => StatusKind::Error,
-                    };
-                    components::status(ui, kind, row.label.text());
-                });
-                ui.label(&row.detail);
-                if row.declared {
-                    let definition = project.definition.channels.get(&row.name);
-                    let requires_fd = definition.is_some_and(|definition| {
-                        definition.kind == canexus_project::ChannelKind::CanFd
-                    });
-                    match (resolved, definition, topology_selector(Some(row))) {
-                        (true, Some(definition), Some(selector))
-                            if selector.backend() == "vector" =>
-                        {
-                            match vector_mapping_evidence(&row.name, definition, selector, devices)
-                            {
-                                Ok(endpoint) => {
-                                    components::status(
-                                        ui,
-                                        StatusKind::Info,
-                                        &format!("Matches last discovery: {}", endpoint.label()),
-                                    );
-                                }
-                                Err(error) => {
-                                    components::status(ui, StatusKind::Warning, &error);
-                                }
-                            }
-                        }
-                        (true, Some(_), Some(_)) => {
-                            components::status(
-                                ui,
-                                StatusKind::Neutral,
-                                "Backend capability not evaluated by Vector discovery",
-                            );
-                        }
-                        _ => {}
-                    }
-                    ui.add_enabled_ui(editable, |ui| {
-                        ui.add_enabled_ui(!devices.is_empty(), |ui| {
-                            vector_picker(ui, &row.name, draft, devices, requires_fd);
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            backend_combo(ui, &row.name, &mut draft.backend);
-                            components::text_field(
-                                ui,
-                                "Device id",
-                                egui::TextEdit::singleline(&mut draft.device)
-                                    .desired_width(110.0)
-                                    .hint_text("device id"),
-                                false,
-                            );
-                            components::text_field(
-                                ui,
-                                "Channel (optional)",
-                                egui::TextEdit::singleline(&mut draft.channel)
-                                    .desired_width(80.0)
-                                    .hint_text("channel"),
-                                false,
-                            );
-                        });
-                    });
-                }
-                let dirty = row.declared && draft.is_dirty(row.selector.as_ref());
-                let validation = dirty.then(|| draft.selector());
-                if dirty {
-                    components::status(ui, StatusKind::Info, "Unsaved local mapping");
-                }
-                if let Some(Err(error)) = &validation {
-                    components::status(ui, StatusKind::Error, &error.to_string());
-                }
-                let valid = validation.as_ref().is_some_and(Result::is_ok);
-                ui.horizontal_wrapped(|ui| {
-                    if row.declared
-                        && components::button(
-                            ui,
-                            ButtonKind::Primary,
-                            "Save mapping",
-                            editable && valid,
-                        )
-                        .on_hover_text(format!("Save the mapping of {}", row.name))
-                        .clicked()
-                    {
-                        save = Some(row.name.clone());
-                    }
-                    if row.declared
-                        && components::button(
-                            ui,
-                            ButtonKind::Secondary,
-                            "Discard mapping draft",
-                            editable && dirty,
-                        )
-                        .on_hover_text("Restore the saved selector without writing to disk")
-                        .clicked()
-                    {
-                        draft.discard(row.selector.as_ref());
-                    }
-                    if components::button(
-                        ui,
-                        ButtonKind::Secondary,
-                        "Remove mapping",
-                        editable && row.selector.is_some(),
-                    )
-                    .on_hover_text(format!("Remove the mapping of {}", row.name))
+        let enabled = editable && self.is_editable();
+        let mut forget = None;
+        for row in self
+            .rows
+            .iter()
+            .filter(|row| row.label == StateLabel::Stale)
+        {
+            ui.horizontal_wrapped(|ui| {
+                components::status(
+                    ui,
+                    StatusKind::Neutral,
+                    &format!(
+                        "{} is no longer in the project but keeps its hardware.",
+                        row.name
+                    ),
+                )
+                .on_hover_text(&row.detail);
+                if components::button(ui, ButtonKind::Quiet, "Forget", enabled)
+                    .on_hover_text(format!("Remove the assignment of {}", row.name))
                     .clicked()
-                    {
-                        remove = Some(row.name.clone());
-                    }
-                });
+                {
+                    forget = Some(row.name.clone());
+                }
             });
         }
-        if let Some(name) = save {
-            self.save_mapping(&name);
-        }
-        if let Some(name) = remove {
+        if let Some(name) = forget {
             self.remove_mapping(&name);
         }
     }
 
-    /// Summarizes saved assignments and the last discovery snapshot only.
-    fn mapping_summary(&self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
-        let resolved = self.loaded && !self.is_busy() && self.error.is_none();
-        if resolved {
-            ui.horizontal_wrapped(|ui| {
-                for (label, kind, name) in [
-                    (StateLabel::Mapped, StatusKind::Neutral, "mapped"),
-                    (StateLabel::Unmapped, StatusKind::Warning, "unmapped"),
-                    (StateLabel::Ambiguous, StatusKind::Error, "ambiguous"),
-                    (StateLabel::Stale, StatusKind::Warning, "stale"),
-                ] {
-                    let count = self.rows.iter().filter(|row| row.label == label).count();
-                    let kind = if count == 0 {
-                        StatusKind::Neutral
-                    } else {
-                        kind
-                    };
-                    status_chip(ui, kind, &format!("{count} {name}"));
-                }
-                status_chip(
+    /// Diagnostics of the saved assignments, collapsed by default.
+    pub(crate) fn details(
+        &self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+    ) {
+        egui::CollapsingHeader::new("Details")
+            .id_salt("channel-assignment-details")
+            .show(ui, |ui| {
+                components::note(
                     ui,
-                    StatusKind::Neutral,
                     &format!(
-                        "Last supplied Vector discovery: {} channel(s)",
-                        devices.len()
+                        "{SAFETY_HINT} A valid plan does not establish hardware availability, \
+                         reservation or TX readiness. Check the configured bus bitrate; \
+                         discovery does not measure it."
                     ),
                 );
+                if let Some(path) = &self.store_path {
+                    let text = path.display().to_string();
+                    components::property_rows(ui, &[("Stored in", text)]);
+                }
+                let resolved = self.is_editable() && self.error.is_none();
+                self.vector_plan(ui, project, devices, resolved);
+                self.discovery_and_topology(ui, project, devices, resolved);
             });
-        } else {
-            ui.label(format!(
-                "Last supplied Vector discovery: {} channel(s)",
-                devices.len()
-            ));
-        }
-        // The channel list already shows the single empty state.
-        if !(resolved && self.rows.is_empty()) {
-            self.vector_plan(ui, project, devices, resolved);
-        }
-        self.discovery_and_topology(ui, project, devices, resolved);
     }
 
     /// Saved Vector capture-plan evidence.
@@ -1079,26 +1170,6 @@ impl ChannelMapUi {
                 saved_topology(ui, project, rows, self.generation);
             });
     }
-}
-
-/// Compact status chip: tonal container colors plus a text label.
-fn status_chip(ui: &mut egui::Ui, kind: StatusKind, text: &str) -> egui::Response {
-    let (fill, on) = kind.container(ui.visuals());
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(Radius::Sm.corner())
-        .inner_margin(egui::Margin::symmetric(
-            Spacing::GutterXs.points() as i8,
-            Spacing::Gutter2xs.points() as i8,
-        ))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(TypographyRole::LabelSm.font())
-                    .color(on),
-            )
-        })
-        .response
 }
 
 /// Displays the actual timing generated by the existing Vector capture planner.
@@ -1323,38 +1394,7 @@ fn selectable_vector(row: &ChannelRow, devices: &[ChannelRow], requires_fd: bool
             == 1
 }
 
-fn vector_picker(
-    ui: &mut egui::Ui,
-    logical: &str,
-    draft: &mut Draft,
-    devices: &[ChannelRow],
-    requires_fd: bool,
-) {
-    egui::ComboBox::from_id_salt(("channel-map-vector", logical))
-        .selected_text("Choose discovered Vector channel")
-        .show_ui(ui, |ui| {
-            for row in devices.iter().take(64) {
-                let selectable = selectable_vector(row, devices, requires_fd);
-                let label = row.label();
-                let result = ui.add_enabled_ui(selectable, |ui| {
-                    ui.selectable_label(
-                        draft.backend == "vector"
-                            && draft.device == row.device.device_id.to_string()
-                            && draft.channel == format!("controller:{}", row.device.controller),
-                        label,
-                    )
-                });
-                if result.inner.clicked() {
-                    draft.select_vector(row);
-                }
-            }
-        })
-        .response
-        .on_hover_text("Choose an exact discovered endpoint, then Save mapping. Discover in Vector setup first.");
-}
-
 fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
-    let label = ui.label("Backend");
     egui::ComboBox::from_id_salt(("channel-map-backend", channel))
         .selected_text(backend.as_str())
         .show_ui(ui, |ui| {
@@ -1367,7 +1407,7 @@ fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
             }
         })
         .response
-        .labelled_by(label.id)
+        .accessible_name("Backend")
         .on_hover_text(format!("Backend for logical channel {channel}"));
 }
 
@@ -1550,23 +1590,71 @@ data_bitrate = 2000000
     }
 
     #[test]
-    fn discovered_vector_picker_sets_only_draft_and_rejects_ambiguous_or_incompatible_rows() {
-        let row = ChannelRow {
-            device: canexus_hardware::Device {
-                device_id: 4711,
-                channel: 17,
-                controller: 2,
-                capabilities: 0,
-            },
+    fn endpoints_in_use_ambiguous_or_incompatible_cannot_be_chosen() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
+        ui.start_load(&project(pdir.path()));
+        settle(&mut ui);
+        let (first, second) = (detected(4711, 0, 0, 0), detected(4711, 1, 1, 0));
+        let blocker = |ui: &ChannelMapUi, name, device, devices: &[ChannelRow], fd| {
+            ui.endpoint_blocker(name, &device, devices, fd)
         };
-        let mut draft = Draft::default();
-        assert!(selectable_vector(&row, &[row], false));
-        assert!(!selectable_vector(&row, &[row], true));
-        assert!(!selectable_vector(&row, &[row, row], false));
-        draft.select_vector(&row);
+        assert_eq!(blocker(&ui, "CAN1", first, &[first, second], false), None);
+        assert!(blocker(&ui, "CAN1", first, &[first], true)
+            .unwrap()
+            .contains("CAN FD"));
+        assert!(blocker(&ui, "CAN1", first, &[first, first], false)
+            .unwrap()
+            .contains("uniquely"));
+
+        ui.assign("CAN1", vector_selector(&first).unwrap());
+        settle(&mut ui);
+        assert!(blocker(&ui, "CAN2", first, &[first, second], false)
+            .unwrap()
+            .contains("CAN1"));
+        assert_eq!(blocker(&ui, "CAN1", first, &[first, second], false), None);
+        assert_eq!(blocker(&ui, "CAN2", second, &[first, second], false), None);
+    }
+
+    #[test]
+    fn choosing_hardware_is_stored_at_once_and_reported_per_channel() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let manifest = fs::read(pdir.path().join("canexus.toml")).unwrap();
+        let store = sdir.path().join(STORE_FILE);
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        let definition = &project.definition.channels["CAN1"];
+        let state = |ui: &ChannelMapUi, devices: &[ChannelRow], required| {
+            let (kind, text, _) = ui.assignment("CAN1", definition, devices, required);
+            (kind, text)
+        };
+        assert_eq!(state(&ui, &[], true).1, "Loading…");
+        settle(&mut ui);
+        assert_eq!(state(&ui, &[], true), (StatusKind::Warning, "Not assigned"));
+        // A virtual source does not need hardware, so nothing is wrong.
         assert_eq!(
-            draft.selector().unwrap(),
-            DeviceSelector::new("vector", "4711", Some("controller:2")).unwrap()
+            state(&ui, &[], false),
+            (StatusKind::Neutral, "Not assigned")
+        );
+
+        let device = detected(4711, 0, 0, 0);
+        ui.assign("CAN1", vector_selector(&device).unwrap());
+        settle(&mut ui);
+        let saved = LocalChannelMap::load(&store).unwrap();
+        assert_eq!(display_rows(&saved.resolve(&project).unwrap()), ui.rows());
+        assert_eq!(state(&ui, &[], true), (StatusKind::Neutral, "Assigned"));
+        assert_eq!(
+            state(&ui, &[device], true),
+            (StatusKind::Success, "Detected")
+        );
+        assert_eq!(
+            state(&ui, &[detected(42, 0, 0, 0)], true),
+            (StatusKind::Warning, "Check hardware")
+        );
+        assert_eq!(
+            fs::read(pdir.path().join("canexus.toml")).unwrap(),
+            manifest
         );
     }
 
@@ -1747,7 +1835,9 @@ data_bitrate = 2000000
                         });
                         ui.push_id("locked-mapping", |ui| {
                             ui.add_enabled_ui(false, |ui| {
-                                mapping.ui(ui, &project, &[], None);
+                                mapping.hardware_combo(ui, "CAN1", false, &[], 200.0);
+                                mapping.notices(ui, false);
+                                mapping.details(ui, &project, &[]);
                             });
                         });
                     });

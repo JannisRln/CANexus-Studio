@@ -5,10 +5,10 @@ Status: implementation increment, not yet accepted. Base: `0ea1816`.
 ## Operator workflow
 
 Open the project's `canexus.toml`, select Vector (XL), discover channels and
-save the mapping of every logical channel in the Channel mappings panel.
-Choose an endpoint in the per-logical-channel discovered Vector picker and
-press Save mapping; manual backend/device/channel entry remains available.
-Use backend `vector`, the decimal device serial and a tagged channel
+choose the hardware of every logical channel in Measurement setup → **Channels**
+or the Measurement Configuration widget. A choice is stored at once; manual
+backend/device/channel entry remains available as **Other device…**.
+For manual entry use backend `vector`, the decimal device serial and a tagged channel
 identifier `controller:<number>` for the physical controller printed by
 discovery. This is XL `hwChannel`, not the global XL `channelIndex`, which
 may shift when devices are attached. Older untagged values are refused,

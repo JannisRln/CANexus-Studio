@@ -1231,8 +1231,8 @@ pub(crate) fn vector_channel_timing(
 /// Shown when an open project declares no channel: the discovered hardware is
 /// only used through declared, mapped project channels.
 pub(crate) const NO_PROJECT_CHANNELS: &str =
-    "The project declares no channels yet. Add one under Project \u{203a} Measurement \
-     configuration (Add channel), then map it to a discovered Vector channel.";
+    "The project declares no channels yet. Add one in Measurement setup \u{203a} Channels \
+     (Add channel), then assign it to a discovered Vector channel.";
 
 /// Builds the complete project capture plan from saved mappings and discovery.
 /// No device is opened or selected by default; all declared channels must resolve.
@@ -1270,7 +1270,9 @@ pub(crate) fn project_channels(
             .find(|row| row.name == *name && row.declared)
             .filter(|row| row.label == StateLabel::Mapped)
             .and_then(|row| row.selector.as_ref())
-            .ok_or_else(|| format!("{name}: save an unambiguous channel mapping first"))?;
+            .ok_or_else(|| {
+                format!("{name}: choose its hardware in Measurement setup \u{203a} Channels first")
+            })?;
         let row = resolve_vector_mapping(name, mapping, discovered)?;
         if channels
             .iter()
@@ -1555,9 +1557,10 @@ impl HardwareUi {
             });
     }
 
-    /// Draws the shared asynchronous discovery controls.
+    /// Draws the shared asynchronous discovery controls. The application polls
+    /// once per frame; polling here too would swallow the completion that
+    /// offers the found channels for automatic assignment.
     pub(crate) fn discovery_ui(&mut self, ui: &mut egui::Ui, locked: bool) {
-        self.poll();
         if self.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
