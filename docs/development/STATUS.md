@@ -45,7 +45,7 @@
 
 ## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-069.
+- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
 - Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
 - Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
 - Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
