@@ -2572,6 +2572,8 @@ impl Panels<'_> {
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
                 let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
                 stretch_columns(&mut header_columns, viewport);
+                let visible: Vec<_> = header_columns.iter().map(|&(column, _, _)| column).collect();
+                let other_filters = fields_without_header(mode, !dbc.is_empty(), &visible);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -2676,6 +2678,7 @@ impl Panels<'_> {
                         });
                     }
                     let keyboard_open = keyboard_open || open_editor;
+                    let mut picked = None;
                     if keyboard_open {
                         let popup = egui::Popup::menu(&header)
                             .open_memory(if open_editor {
@@ -2688,12 +2691,13 @@ impl Panels<'_> {
                             let focus_editor = ui.ctx().data_mut(|data| {
                                 data.get_temp::<bool>(focus_editor_id).unwrap_or(false)
                             });
-                            column_filter_menu(
+                            picked = column_filter_menu(
                                 ui,
                                 trace.controls.get_mut(mode),
                                 column,
                                 filter_label,
                                 focus_editor,
+                                &other_filters,
                             );
                             if focus_editor {
                                 ui.ctx().data_mut(|data| data.remove::<bool>(focus_editor_id));
@@ -2710,14 +2714,21 @@ impl Panels<'_> {
                         egui::Popup::context_menu(&header)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show(|ui| {
-                                column_filter_menu(
+                                picked = column_filter_menu(
                                     ui,
                                     trace.controls.get_mut(mode),
                                     column,
                                     filter_label,
                                     false,
-                                )
+                                    &other_filters,
+                                );
                             });
+                    }
+                    if let Some(field) = picked {
+                        // The new row takes the focus in the filter editor.
+                        trace.open_filters();
+                        trace.filter_ui.add_field(field);
+                        ui.ctx().request_repaint();
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if reorderable && source.panel == *panel {
@@ -3633,6 +3644,43 @@ fn filter_label(field: FilterField) -> &'static str {
     }
 }
 
+/// Fields that can be filtered in `mode`, in the order of their editor rows.
+fn filter_fields(mode: TraceMode, has_dbc: bool) -> impl Iterator<Item = FilterField> {
+    FILTER_COLUMNS
+        .into_iter()
+        .filter(move |column| column.applies_in(mode))
+        .map(FilterField::Column)
+        .chain(has_dbc.then_some(FilterField::Signal))
+}
+
+/// Menu items that add a filter row; returns the chosen field.
+fn filter_field_items(
+    ui: &mut egui::Ui,
+    fields: impl Iterator<Item = FilterField>,
+    shown: impl Fn(FilterField) -> bool,
+) -> Option<FilterField> {
+    let mut picked = None;
+    for field in fields {
+        let label = filter_label(field);
+        if ui
+            .add_enabled(!shown(field), egui::Button::new(label))
+            .accessible_name(format!("Add {label} filter"))
+            .clicked()
+        {
+            picked = Some(field);
+            ui.close();
+        }
+    }
+    picked
+}
+
+/// Filters without a header to click: hidden columns and signal values.
+fn fields_without_header(mode: TraceMode, has_dbc: bool, visible: &[Column]) -> Vec<FilterField> {
+    filter_fields(mode, has_dbc)
+        .filter(|field| !matches!(field, FilterField::Column(column) if visible.contains(column)))
+        .collect()
+}
+
 /// Column filter commands of the editor toolbar. They stay above the scrolling
 /// rows and remain reachable even when the Trace dock is very short.
 fn column_filter_controls(
@@ -3644,32 +3692,24 @@ fn column_filter_controls(
     comparison: bool,
     whole_history: bool,
 ) {
-    let menu = canexus_studio::design_system::components::icon_menu(ui, ToolbarIcon::Add, "Column", |ui| {
-        let columns = FILTER_COLUMNS
-            .into_iter()
-            .filter(|column| column.applies_in(mode))
-            .map(FilterField::Column);
-        for field in columns.chain(has_dbc.then_some(FilterField::Signal)) {
-            let label = filter_label(field);
-            if ui
-                .add_enabled(!state.has_field(field), egui::Button::new(label))
-                .accessible_name(format!("Add {label} filter"))
-                .clicked()
-            {
-                state.add_field(field);
-                ui.close();
-            }
-        }
-    })
-    .response
-    .on_hover_text(
-        "Filter by a column, also a hidden one, or by a signal value. Applies in addition to Pass / Stop. Visible columns: use the funnel in the header.",
-    );
-    menu.accessible_name(if comparison {
+    let name = if comparison {
         "Comparison Add column filter"
     } else {
         "Add column filter"
-    });
+    };
+    let add = toolbar_icon(
+        ui,
+        ToolbarIcon::AddFilter,
+        name,
+        "Add a filter for any column, also a hidden one, or for a signal value. Shortcut: right-click a column header.",
+        None,
+        true,
+    );
+    let picked = egui::Popup::menu(&add)
+        .show(|ui| filter_field_items(ui, filter_fields(mode, has_dbc), |f| state.has_field(f)));
+    if let Some(field) = picked.and_then(|picked| picked.inner) {
+        state.add_field(field);
+    }
     if toolbar_icon(
         ui,
         ToolbarIcon::ClearFilter,
@@ -3733,7 +3773,8 @@ fn column_filter_menu(
     column: Column,
     label: &str,
     focus_editor: bool,
-) {
+    others: &[FilterField],
+) -> Option<FilterField> {
     ui.strong(format!("{label} view filter"));
     if let Some(value) = controls.column_filter_text_mut(column) {
         ui.label(egui::RichText::new(column_filter_help(column)).small());
@@ -3781,6 +3822,15 @@ fn column_filter_menu(
     if ui.add(icon_button(ToolbarIcon::Apply, "Done")).clicked() {
         ui.close();
     }
+    if others.is_empty() {
+        return None;
+    }
+    ui.separator();
+    ui.menu_button("Other filter", |ui| {
+        filter_field_items(ui, others.iter().copied(), |_| false)
+    })
+    .inner
+    .flatten()
 }
 
 /// Extra header tooltip lines for columns whose meaning needs explaining.
@@ -12092,6 +12142,20 @@ mod tests {
         };
         trace.open_filters();
         assert!(trace.filters_open && !trace.columns_open);
+    }
+
+    #[test]
+    fn header_menu_offers_filters_that_have_no_header() {
+        let visible = [Column::Id, Column::Time, Column::Channel, Column::Data];
+        let column = FilterField::Column;
+        let fields = fields_without_header(TraceMode::Chronological, true, &visible);
+        assert!(fields.contains(&column(Column::Dlc)) && fields.contains(&FilterField::Signal));
+        assert!(!fields.contains(&column(Column::Id)), "has its own header");
+        assert!(!fields.contains(&column(Column::Count)), "Fixed mode only");
+        let fields = fields_without_header(TraceMode::Fixed, false, &visible);
+        assert!(fields.contains(&column(Column::Count)));
+        assert!(!fields.contains(&FilterField::Signal), "needs a DBC");
+        assert!(fields_without_header(TraceMode::Fixed, false, &FILTER_COLUMNS).is_empty());
     }
 
     #[test]

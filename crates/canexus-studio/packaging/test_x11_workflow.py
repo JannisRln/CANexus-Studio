@@ -134,7 +134,7 @@ def entry_focused(nodes, label):
     return False
 
 
-# Entry name of each column filter row and its item in the "Column" menu.
+# Entry name of each column filter row and its item in the add filter menu.
 COLUMN_FILTER_ITEMS = {
     "CAN ID": "Add CAN ID filter",
     "Comparison CAN ID": "Add CAN ID filter",
@@ -497,7 +497,7 @@ def verify_keyboard_column_filter(assert_ids, all_ids):
     click("Clear filters")
     assert_ids(all_ids)
 
-    # The "Column" menu works by keyboard and hands the focus to the new row.
+    # The add filter menu works by keyboard and hands the focus to the new row.
     tab_to_accessible("Add filter group", "Add column filter")
     for item in ("button", "Add CAN ID filter"), ("entry", "CAN ID"):
         subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
@@ -553,7 +553,7 @@ def verify_trace_filters():
     all_ids = {"123", "1ABCDE", "456", "0"}
     assert_ids(all_ids)
 
-    # Unused filters take no space; their row opens from the "Column" menu.
+    # Unused filters take no space; their row opens from the add filter menu.
     poll(lambda nodes: True if nodes and not any(r == "entry" and n == "CAN ID"
                                                  for r, n, _ in nodes) else None,
          "an unused column filter is listed")
@@ -609,6 +609,21 @@ def verify_trace_filters():
     click_at_screen_position("CAN ID", "button", 3)
     enter_at_screen_position("Column filter expression", "120/7F0")
     click_at_screen_position("Done", "button")
+    assert_ids({"123"})
+    click_at_screen_position("Clear filters", "button")
+    assert_ids(all_ids)
+
+    # The header menu also reaches filters without a header, here hidden DLC,
+    # and opens the editor for them.
+    click("Filters", "toggle button")
+    poll(lambda nodes: True if nodes and not any(n == "Add column filter" for _, n, _ in nodes)
+         else None, "the filter editor did not close")
+    click_at_screen_position("CAN ID", "button", 3)
+    click_at_screen_position("Other filter", "button")
+    click_at_screen_position("Add DLC filter", "button")
+    poll(lambda nodes: True if ("entry", "DLC filter") in focused_accessibles(nodes) else None,
+         "the DLC filter did not open with keyboard focus")
+    enter_at_screen_position("DLC filter", "2")
     assert_ids({"123"})
     click_at_screen_position("Clear filters", "button")
     assert_ids(all_ids)

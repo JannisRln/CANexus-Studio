@@ -573,6 +573,7 @@ impl App {
                 (ToolbarIcon::Apply, "Apply", true),
                 (ToolbarIcon::Save, "Save", true),
                 (ToolbarIcon::ClearFilter, "Clear filters", true),
+                (ToolbarIcon::AddFilter, "Add column filter", true),
                 (ToolbarIcon::NewProject, "New Project", true),
                 (ToolbarIcon::OpenProject, "Open Project", true),
                 (ToolbarIcon::Start, "Start", true),
