@@ -1542,6 +1542,7 @@ mod tests {
                     )
                     .unwrap(),
                     unit: String::new(),
+                    labels: Vec::new(),
                 }],
             );
             let target = Probe {

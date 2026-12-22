@@ -9,6 +9,17 @@
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2925 passed, 0 failed, 63 ignored), project state. No manual check in the running application.
 - Remaining: PGN matching for J1939 DBCs in Trace (DEV-046), native Windows check, CI.
 
+## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-070](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
+- Before: each channel appeared three times (overview table, property bar, mapping form), and hardware needed raw IDs plus a separate Save mapping.
+- Implemented: one row per channel with type, bitrate, data bitrate, hardware and status, edited in place; cards in narrow docks. Choosing hardware stores it at once in the per-user store. Discovered endpoints that are in use, ambiguous or not FD capable are disabled with the reason. **Other device…** keeps manual entry. An empty name adds the next free `CANn`. Capture plan, timing, discovery list, topology and store path are under **Details**.
+- The same editor and draft are shown in the page widget and in the new Measurement setup › **Channels** section (Tools › Channel setup, command palette). The older copy in the Project section of standalone preview mode is removed. The setup navigation drops its state line in low windows so all sections stay reachable.
+- Hardware can now be assigned to a saved channel while other channel edits are unsaved; starting a physical capture still requires a saved draft.
+- Fixed: drawing the discovery controls could consume the completed discovery, which skipped the automatic assignment.
+- Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1223 passed, 9 ignored in the binary), project state; other crates unchanged. Native Xvfb walkthrough: add channel, bitrate popup, manual device assignment, Save Project, 1280x800 and 740x420.
+- Remaining: Vector hardware on Windows, desktop workflow (`test_x11_workflow.py`) and CI.
+
 ## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: chronological Trace stops and Follow no longer follows); branch `claude/vibrant-cori-a7rk65`; base `4a4a40b`. Owned scope: Trace paging, scrolling and Follow in Studio `main.rs`; REQ-TRACE-054, ADR-009.
@@ -51,6 +62,16 @@
 - The drop hint now follows the pointer; the line below a full-size display was cut off.
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1213 passed, 9 ignored in the binary), project state. Manual (Xvfb, software GL, bundled demo, real pointer input, DAQ running): plot to values, values to plot, Ctrl copy.
 - Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
+
+## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
+- Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
+- Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
+- Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
+- Tests: `compiled_header_globals_and_enums_resolve` (GCC, DWARF 2/4/5 against printed addresses), `header_globals_frequent_statics_and_enums_are_measurable` (Studio search, DAQ plan, refused write), enum name in `typed_xcp_catalog_drop_shares_samples_and_rejects_stale_session`.
+- Verified locally (Linux, Rust 1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2914 passed, 63 ignored), project state.
+- Remaining: not checked with the owner's ELF or an ECU; no manual GUI check; enum names are not stored in recordings, so replay shows raw numbers; bitfields and statics in unnamed nested blocks still cannot be selected.
 
 ## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
 

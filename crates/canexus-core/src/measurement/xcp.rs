@@ -252,6 +252,8 @@ pub struct XcpSignalDescriptor {
     pub key: XcpSignalKey,
     /// Physical unit from the provider's metadata, if known.
     pub unit: String,
+    /// Names of raw values, strictly ascending by raw value.
+    pub labels: Vec<crate::dbc::import::DbcValueEntry>,
 }
 
 /// Shared generation lease for a single verified dynamic DAQ acquisition.

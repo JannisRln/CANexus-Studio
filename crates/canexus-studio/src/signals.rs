@@ -3781,6 +3781,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             Arc::from([XcpSignalDescriptor {
                 key: meta.key.as_xcp().unwrap().clone(),
                 unit: "rpm".into(),
+                labels: vec![canexus_core::dbc::import::DbcValueEntry {
+                    raw: 2,
+                    label: "READY".into(),
+                }],
             }]),
         ));
         acquisition.activate();
@@ -3938,6 +3942,30 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         workspace.hub.as_ref().unwrap().with_state(|state| {
             assert_eq!(state.series()[0].len(), 1);
             assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50 rpm");
+        });
+        // The verified firmware names enum values of a saved selection.
+        feed.submit_xcp(XcpBatch {
+            acquisition: Arc::clone(&acquisition),
+            samples: vec![(
+                0,
+                MeasurementObservation {
+                    reading: MeasurementReading::Valid {
+                        raw: Some(MeasurementScalar::Unsigned(2)),
+                        physical: MeasurementScalar::Float(2.0),
+                    },
+                    ..observation
+                },
+            )],
+            dropped: 0,
+        });
+        wait_for(&mut || {
+            workspace.hub.as_ref().unwrap().with_state(|state| {
+                let series = &state.series()[0];
+                let last = series
+                    .sample_at(f64::MAX)
+                    .and_then(|sample| series.label_of(sample));
+                last == Some("READY")
+            })
         });
         acquisition.retire();
         workspace.hub.as_ref().unwrap().with_state(|state| {

@@ -6,7 +6,7 @@
 
 use super::dwarf::{Catalog, Fact, Kind};
 pub use canexus_firmware_debug::selector::{
-    resolve, resolve_root, ResolutionError, Resolved, Step, SymbolKey,
+    resolve, resolve_root, Cursor, ResolutionError, Resolved, Step, SymbolKey,
 };
 use canexus_firmware_debug::selector::{text_valid, MAX_NAME};
 use serde::Deserialize;
