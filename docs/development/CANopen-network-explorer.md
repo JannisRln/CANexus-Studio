@@ -2,7 +2,7 @@
 
 In progress on feat/canopen-network-explorer, partial REQ-OPEN-006/007/008. No dependencies on PR #239 or the protocol plugin registry. The built-in panel uses existing Craft layout and local persistence; open with Show CANopen. It is not automatically opened in existing/default layouts. The controller is independent of egui.
 
-Two separate virtual servers use a bundled EDS, real core heartbeat/NMT/SDO state machines, and compiled TPDO mapping. Time advances explicitly by 100 ms. NMT is confirmed only by later observed heartbeat; EMCY test injection is labeled synthetic. SDO read and write require explicit local authorization, use real client/server exchanges and a separate readback. Invalid range, access denial, actual server abort, lost acknowledgement and disconnect do not report verified success. Disconnect/reconnect revokes local authorization. Values persist within the panel until reset. SDO authorization also requires a fresh observed heartbeat matching the actual simulated state. A bounded 128-attempt session audit preserves read results, requested values, verified before/readback and failed or uncertain write outcomes. PDO activity is synthesized only for operational nodes. No real adapter, network scanning, file IO, automatic bus transmission, project persistence or live claims.
+Two separate virtual servers use a bundled EDS, real core heartbeat/NMT/SDO state machines, and compiled TPDO mapping. Time advances explicitly by 100 ms. NMT is confirmed only by later observed heartbeat; EMCY test injection is labeled synthetic. A click on an SDO or NMT action approves it (DEV-DEC-065). SDO read and write require local authorization, use real client/server exchanges and a separate readback. Invalid range, access denial, actual server abort, lost acknowledgement and disconnect do not report verified success. Disconnect/reconnect revokes local authorization. Values persist within the panel until reset. SDO authorization also requires a fresh observed heartbeat matching the actual simulated state. A bounded 128-attempt session audit preserves read results, requested values, verified before/readback and failed or uncertain write outcomes. PDO activity is synthesized only for operational nodes. No real adapter, network scanning, file IO, automatic bus transmission, project persistence or live claims.
 
 The EDS fixture describes two application scalars plus TPDO metadata. The two application values are actually implemented by the virtual server; communication/mapping entries are descriptive only. Arbitrary external EDS loading, live network service, editable PDO mapping and device-supported save/restore remain separate increments. Native GUI interaction and CI must be verified before acceptance.
 
@@ -27,3 +27,23 @@ Only received heartbeat/EMCY frames count as device reports; own TX echoes canno
 ### First desktop hardware check (Windows)
 
 Install the Windows artifact for the exact successful explorer revision. In the main window select Vector, discover channels, select the actual device/channel and known Classic bitrate, use Listen-only, and start capture on a terminated isolated bench with another active controller for ACK. Open Show CANopen → Live CANopen. Set a heartbeat timeout larger than the documented producer period. Verify each logical channel, latest observed heartbeat state and EMCY, and the reported SDO COB-ID traffic counts against an independent trace. Stop capture: rows remain historical; start a new measurement: previous node evidence is discarded. Overflow or fault must make presence uncertain. No SDO writes, NMT or scans are added to the live GUI. For a single active identity read, use the separate `canopen_probe.exe` from #249 after stopping the desktop capture; see CANopen-first-hardware-test.md on that branch. No physical qualification is claimed until the bench test is run.
+
+## Workspace UX (2026-12-22)
+
+The live workspace merges project assignments and bus observations per Node-ID.
+An assigned device that never appeared is listed as "Not seen", never as a
+timeout. A timed-out or uncertain heartbeat outranks the last reported NMT
+state. After a stop all states are neutral and ages read "At stop". EMCY text
+names the CiA 301 error class, not a cause; raw code, register and manufacturer
+bytes stay visible. Table rows are single controls: click selects a node, hover
+shows the complete text and the context menu copies the row.
+
+The PDO tab decodes the selected TPDO/RPDO 1–4 as soon as the node has a valid
+EDS / DCF; there is no separate apply step. Values and mapping sit side by side.
+EDS / DCF shows the import form, assignments and errors in one card, and the
+mapping workbench shows draft and test decoding together. The simulation uses
+the same cards and tables, a single result line and an SDO log.
+
+Local visual review used a synthetic two-channel fixture under Xvfb with
+software GL on Linux (light, dark, 520 and 1260 points wide). It is not native
+Windows, accessibility or hardware evidence.

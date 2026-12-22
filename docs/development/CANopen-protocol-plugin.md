@@ -58,7 +58,7 @@ requirement status promoted.
 ## Network Explorer UX and device assignment (owner request)
 
 - Simulation NMT has explicit single-node or broadcast selection, command
-  dropdown and separate broadcast confirmation. One COB-ID 0 frame is routed
+  buttons; a broadcast needs no separate confirmation (DEV-DEC-065). One COB-ID 0 frame is routed
   to virtual devices. The service transmit grant is checked on dispatch;
   heartbeat evidence remains independent from the requested state.
 - Device setup stores up to 16 unique (zero-based logical channel, Node-ID)
@@ -96,8 +96,7 @@ broadcast (node-ID 0); select a node row for a single-node destination. Clicking
 the selected node again selects its channel only. With no channel selected,
 commands remain disabled. Five labeled vector icons distinguish Start, Stop,
 Pre-operational (sliders), Reset Node (circular arrow) and Reset Communication
-(opposing arrows). Broadcast requires confirmation of the exact command and
-channel; confirmation is discarded on scope change, reset or authorization loss.
+(opposing arrows). Broadcast is sent on the first click (DEV-DEC-065).
 The virtual network dispatches through the existing service gate. Physical
 network selection and toolbar are visible but dispatch disabled pending a
 capture-owned physical NMT implementation; independent passive monitor widgets
@@ -105,8 +104,7 @@ remain read-only. Add selection regression and repair malformed binding source
 reported by CI. Do not mark requirements complete before verification.
 
 NMT controls additionally require the host's running measurement flag. Stop or
-stopping state disables the complete command toolbar and cancels pending
-broadcast confirmation even with a valid selection and previously granted
-permission. The simulation also releases the stale service binding while
-stopped. Changing explorer tabs cancels pending NMT confirmation. A regression
+stopping state disables the complete command toolbar even with a valid selection and
+previously granted permission. The simulation also releases the stale service binding while
+stopped. A regression
 test covers stopped measurement, restart, permission loss and missing target.
