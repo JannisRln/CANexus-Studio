@@ -150,7 +150,10 @@ pub(crate) struct TracePreferences {
     /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
     /// milliseconds since the first frame. Old expressions are dropped on load.
     pub(crate) time_filter_version: u8,
-    #[serde(skip_serializing_if = "FilterGroups::is_starter")]
+    #[serde(
+        skip_serializing_if = "FilterGroups::is_starter",
+        deserialize_with = "crate::trace_filter_groups::deserialize_or_starter"
+    )]
     pub(crate) groups: FilterGroups,
     /// Presentation profile. Files saved before profiles existed had an
     /// explicit column layout and open as Classic (REQ-TRACE-061).

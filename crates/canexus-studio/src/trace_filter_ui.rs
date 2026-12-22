@@ -19,6 +19,7 @@ use eframe::egui;
 use crate::{
     dbc_library::DbcSlot,
     plot::SignalBinding,
+    trace_controls::Column,
     trace_filter_groups::{
         self, FilterGroups, FilterKind, Group, Rule, Target, MAX_NAME, MAX_RULES,
     },
@@ -88,38 +89,23 @@ impl RuleSelection {
     }
 }
 
-/// Receiver of new or moved rules.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Destination {
-    Group(u64),
-    /// The type's active group, created on demand.
-    Pass,
-    Stop,
-}
+/// One rule list: the key of its group and its type.
+type Destination = (u64, FilterKind);
 
-impl Destination {
-    fn of(kind: FilterKind) -> Self {
-        match kind {
-            FilterKind::Pass => Self::Pass,
-            FilterKind::Stop => Self::Stop,
-        }
-    }
-
-    fn resolve(self, groups: &mut FilterGroups) -> Result<u64, &'static str> {
-        match self {
-            Self::Group(key) => Ok(key),
-            Self::Pass => groups.destination(FilterKind::Pass),
-            Self::Stop => groups.destination(FilterKind::Stop),
-        }
-    }
+/// A filter outside the Pass / Stop groups, shown as one row of the editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FilterField {
+    Column(Column),
+    /// Signal value expression against the loaded DBC.
+    Signal,
 }
 
 enum Action {
-    AddGroup(FilterKind),
     RemoveGroup(u64),
     Duplicate(u64),
-    SwitchKind(u64),
     RemoveRules(Vec<u64>),
+    /// See [`FilterGroups::move_rules`] for an absent group or type.
+    Move(Option<u64>, Option<FilterKind>, Vec<u64>),
     Drop(Destination, DragPayload),
     Reject(String),
 }
@@ -326,28 +312,41 @@ impl Edge {
 }
 
 impl FilterUiState {
+    /// Group and placement controls; the caller supplies the wrapping row and
+    /// adds its column filter controls in between.
     pub(crate) fn toolbar(
         &mut self,
         ui: &mut egui::Ui,
         edge: &mut Edge,
-        groups: &FilterGroups,
-        bypass: &mut bool,
+        groups: &mut FilterGroups,
+        column_filters: impl FnOnce(&mut egui::Ui, &mut Self),
     ) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.groups_open, false, "Fields")
-                .on_hover_text("Filter by ID, time, channel or payload");
-            let title = if groups.bypass {
-                "Pass / Stop · Off".to_owned()
-            } else if groups.active_count() > 0 {
-                format!("Pass / Stop ({})", groups.active_count())
+            components::checkbox(ui, &mut groups.bypass, "Bypass").on_hover_text(
+                "Temporarily ignore all Pass and Stop rules. Column filters stay active.",
+            );
+            let (kind, text) = if groups.bypass {
+                (StatusKind::Warning, "All frames pass")
             } else {
-                "Pass / Stop".to_owned()
+                (StatusKind::Neutral, summary(groups))
             };
-            ui.selectable_value(&mut self.groups_open, true, title)
-                .on_hover_text(
-                    "Pass shows matching frames. Stop hides matches and takes priority.",
-                );
-            ui.separator();
+            components::status(ui, kind, text)
+                .on_hover_text("Affects this view only, never capture or recording.");
+            if ui
+                .add(icon_button(ToolbarIcon::Add, "Group"))
+                .accessible_name("Add filter group")
+                .on_hover_text("Add a named group with its own Pass and Stop list")
+                .clicked()
+            {
+                let result = groups.add_group().map(|_| ());
+                self.report(result);
+            }
+            column_filters(ui, self);
+            // Keep the four placements together when the row wraps.
+            const PLACEMENTS_WIDTH: f32 = 128.0;
+            if ui.available_size_before_wrap().x < PLACEMENTS_WIDTH {
+                ui.end_row();
+            }
             for (position, icon, name) in [
                 (Edge::Left, ToolbarIcon::DockLeft, "Dock filters left"),
                 (Edge::Right, ToolbarIcon::DockRight, "Dock filters right"),
@@ -364,22 +363,39 @@ impl FilterUiState {
                 }
             }
         });
-        if self.groups_open {
-            ui.horizontal(|ui| {
-                components::checkbox(ui, bypass, "Bypass").on_hover_text(
-                    "Temporarily ignore all Pass and Stop rules. Field filters stay active.",
-                );
-                let (kind, text) = if groups.bypass {
-                    (StatusKind::Warning, "All frames pass")
-                } else {
-                    (StatusKind::Neutral, summary(groups))
-                };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    components::status(ui, kind, text)
-                        .on_hover_text("Affects this view only, never capture or recording.");
-                });
-            });
+    }
+
+    /// Shows a row for `field` even while its filter is empty.
+    pub(crate) fn add_field(&mut self, field: FilterField) {
+        self.keep_field(field);
+        self.focus = Some(field);
+    }
+
+    pub(crate) fn keep_field(&mut self, field: FilterField) {
+        if !self.fields.contains(&field) {
+            self.fields.push(field);
         }
+    }
+
+    pub(crate) fn remove_field(&mut self, field: FilterField) {
+        self.fields.retain(|shown| *shown != field);
+    }
+
+    pub(crate) fn clear_fields(&mut self) {
+        self.fields.clear();
+    }
+
+    pub(crate) fn has_field(&self, field: FilterField) -> bool {
+        self.fields.contains(&field)
+    }
+
+    /// Whether the just added `field` should take the keyboard focus, once.
+    pub(crate) fn take_focus(&mut self, field: FilterField) -> bool {
+        let wanted = self.focus == Some(field);
+        if wanted {
+            self.focus = None;
+        }
+        wanted
     }
 
     /// Reports the result of an edit made outside this editor.
@@ -394,7 +410,7 @@ fn summary(groups: &FilterGroups) -> &'static str {
         groups
             .groups
             .iter()
-            .any(|group| group.enabled && group.kind == kind && !group.rules.is_empty())
+            .any(|group| group.enabled && !group.rules(kind).is_empty())
     };
     match (active(FilterKind::Pass), active(FilterKind::Stop)) {
         (false, false) => "All frames pass",
@@ -406,7 +422,9 @@ fn summary(groups: &FilterGroups) -> &'static str {
 
 pub(crate) struct FilterUiState {
     instance: u64,
-    pub(crate) groups_open: bool,
+    /// Column filter rows the user added or is editing in this session.
+    fields: Vec<FilterField>,
+    focus: Option<FilterField>,
     selection: RuleSelection,
     /// Unsubmitted text of each "ID, message or signal" entry.
     drafts: BTreeMap<Destination, String>,
@@ -416,7 +434,8 @@ impl Default for FilterUiState {
     fn default() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
-            groups_open: false,
+            fields: Vec::new(),
+            focus: None,
             instance: NEXT.fetch_add(1, Ordering::Relaxed),
             selection: RuleSelection::default(),
             drafts: BTreeMap::new(),
@@ -487,70 +506,50 @@ fn channel_text(channel: Option<u32>) -> String {
 }
 
 impl GroupEditor<'_> {
-    /// One filter type: a tinted header band followed by its groups.
-    fn section(&mut self, ui: &mut egui::Ui, kind: FilterKind, groups: &mut [Group]) {
+    /// One rule list of a group: a labelled band, its rules and the entry.
+    fn list(&mut self, ui: &mut egui::Ui, group: &mut Group, kind: FilterKind) {
         let (status, icon, title, help) = match kind {
             FilterKind::Pass => (
                 StatusKind::Success,
                 ToolbarIcon::Filter,
                 "Show matches",
-                "Show frames matching any enabled Pass rule. Empty groups have no effect.",
+                "Show frames matching a Pass rule of any enabled group. Empty lists have no effect.",
             ),
             FilterKind::Stop => (
                 StatusKind::Error,
                 ToolbarIcon::Stop,
                 "Hide matches",
-                "Hide matching frames even when a Pass rule matches.",
+                "Hide matching frames, even when a Pass rule of any group matches.",
             ),
         };
+        let destination = (group.key, kind);
+        let enabled = group.enabled;
         ui.push_id(kind.label(), |ui| {
-            let theme = theme_for(ui.visuals());
-            let accent = status.foreground(ui.visuals());
-            let band = egui::Frame::new()
-                .fill(theme.surface_container_high)
-                .inner_margin(egui::Margin {
-                    left: 10,
-                    right: 4,
-                    top: 2,
-                    bottom: 2,
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+            self.drop_target(ui, destination, |editor, ui| {
+                let band = ui
+                    .horizontal(|ui| {
+                        ui.add_space(8.0);
                         components::status_with_icon(ui, status, icon, kind.label())
                             .on_hover_text(help);
                         ui.weak(title).on_hover_text(help);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if compact_icon(
-                                ui,
-                                ToolbarIcon::Add,
-                                &format!("Add {} filter", kind.label()),
-                                &format!("Add a {} group. {help}", kind.label()),
-                            )
-                            .clicked()
-                            {
-                                self.actions.push(Action::AddGroup(kind));
-                            }
-                        });
-                    });
-                })
-                .response
-                .rect;
-            // The accent repeats the type next to its label, never instead of it.
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(band.min, egui::vec2(3.0, band.height())),
-                0.0,
-                accent,
-            );
-            let mut empty = true;
-            for group in groups.iter_mut().filter(|group| group.kind == kind) {
-                self.group(ui, group);
-                empty = false;
-            }
-            if empty {
-                self.drop_target(ui, Destination::of(kind), |editor, ui| {
-                    editor.entry(ui, Destination::of(kind), true);
-                });
-            }
+                    })
+                    .response
+                    .rect;
+                // The accent repeats the type next to its label, never instead of it.
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(band.min, egui::vec2(3.0, band.height())),
+                    0.0,
+                    status.foreground(ui.visuals()),
+                );
+                let rules = group.rules_mut(kind);
+                if !rules.is_empty() {
+                    Self::rule_header(ui);
+                }
+                for (index, rule) in rules.iter_mut().enumerate() {
+                    editor.rule(ui, rule, enabled, index % 2 == 1);
+                }
+                editor.entry(ui, destination, rules.is_empty());
+            });
         });
     }
 
@@ -564,8 +563,7 @@ impl GroupEditor<'_> {
         let theme = theme_for(ui.visuals());
         let frame = egui::Frame::new()
             .fill(theme.surface_container_low)
-            .stroke(egui::Stroke::new(1.0, theme.outline_variant))
-            .inner_margin(egui::Margin::symmetric(6, 4));
+            .inner_margin(egui::Margin::symmetric(4, 3));
         let (_, payload) = ui.dnd_drop_zone::<DragPayload, _>(frame, |ui| {
             ui.set_width(ui.available_width());
             contents(self, ui);
@@ -577,16 +575,20 @@ impl GroupEditor<'_> {
     }
 
     fn group(&mut self, ui: &mut egui::Ui, group: &mut Group) {
-        let destination = Destination::Group(group.key);
+        let theme = theme_for(ui.visuals());
+        let frame = egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, theme.outline_variant))
+            .inner_margin(egui::Margin::symmetric(4, 4));
         ui.push_id(group.key, |ui| {
-            self.drop_target(ui, destination, |editor, ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 let mut open = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     ui.make_persistent_id("rules"),
                     true,
                 );
-                editor.header(ui, group, &mut open);
-                if let Some(error) = FilterGroups::group_error(group, editor.dbc) {
+                self.header(ui, group, &mut open);
+                if let Some(error) = FilterGroups::group_error(group, self.dbc) {
                     components::status_with_icon(
                         ui,
                         StatusKind::Warning,
@@ -595,13 +597,17 @@ impl GroupEditor<'_> {
                     );
                 }
                 open.show_body_unindented(ui, |ui| {
-                    if !group.rules.is_empty() {
-                        Self::rule_header(ui);
+                    if ui.available_width() >= 560.0 {
+                        ui.columns(2, |columns| {
+                            for (ui, kind) in columns.iter_mut().zip(FilterKind::ALL) {
+                                self.list(ui, group, kind);
+                            }
+                        });
+                    } else {
+                        for kind in FilterKind::ALL {
+                            self.list(ui, group, kind);
+                        }
                     }
-                    for (index, rule) in group.rules.iter_mut().enumerate() {
-                        editor.rule(ui, rule, group.enabled, index % 2 == 1);
-                    }
-                    editor.entry(ui, destination, group.rules.is_empty());
                 });
             });
         });
@@ -635,15 +641,16 @@ impl GroupEditor<'_> {
                 .accessible_name(format!("Enable {}", group.name))
                 .on_hover_text("Enable this group without changing its rules");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                components::menu(ui, "…", |ui| self.group_menu(ui, key, group.kind))
+                components::menu(ui, "…", |ui| self.group_menu(ui, key))
                     .response
                     .accessible_name("Filter group actions")
-                    .on_hover_text("Change type, duplicate, move rules or delete");
-                let count = match (group.enabled, group.rules.len()) {
+                    .on_hover_text("Duplicate, move rules or delete");
+                let count = match (group.enabled, group.len()) {
                     (true, count) => count.to_string(),
                     (false, count) => format!("Off · {count}"),
                 };
-                ui.weak(count).on_hover_text("Rules in this group");
+                ui.weak(count)
+                    .on_hover_text("Pass and Stop rules in this group");
                 let mut name = group.name.clone();
                 // The name reads as a heading and turns into a field on focus.
                 let id = ui.make_persistent_id("name");
@@ -667,17 +674,7 @@ impl GroupEditor<'_> {
         });
     }
 
-    fn group_menu(&mut self, ui: &mut egui::Ui, key: u64, kind: FilterKind) {
-        if ui
-            .add(icon_button(
-                ToolbarIcon::Refresh,
-                format!("Change to {} filter", kind.other().label()),
-            ))
-            .clicked()
-        {
-            self.actions.push(Action::SwitchKind(key));
-            ui.close();
-        }
+    fn group_menu(&mut self, ui: &mut egui::Ui, key: u64) {
         if ui
             .add(icon_button(ToolbarIcon::Copy, "Duplicate (disabled)"))
             .clicked()
@@ -690,10 +687,11 @@ impl GroupEditor<'_> {
                 !self.selection.selected.is_empty(),
                 icon_button(ToolbarIcon::Import, "Move selected rules here"),
             )
+            .on_hover_text("Pass rules stay Pass rules, Stop rules stay Stop rules")
             .clicked()
         {
             let rules = self.selection.selected.iter().copied().collect();
-            self.move_rules(Destination::Group(key), rules);
+            self.actions.push(Action::Move(Some(key), None, rules));
             ui.close();
         }
         if ui
@@ -703,16 +701,6 @@ impl GroupEditor<'_> {
             self.actions.push(Action::RemoveGroup(key));
             ui.close();
         }
-    }
-
-    fn move_rules(&mut self, destination: Destination, rules: Vec<u64>) {
-        self.actions.push(Action::Drop(
-            destination,
-            DragPayload::Move {
-                owner: self.owner,
-                rules,
-            },
-        ));
     }
 
     fn rule_header(ui: &mut egui::Ui) {
@@ -768,13 +756,14 @@ impl GroupEditor<'_> {
             }
             let rules = affected();
             response.context_menu(|ui| {
-                for kind in [FilterKind::Pass, FilterKind::Stop] {
+                for kind in FilterKind::ALL {
                     if ui
-                        .button(format!("Move to {} filter", kind.label()))
-                        .on_hover_text("Moves to the active group of this type")
+                        .button(format!("Move to {}", kind.label()))
+                        .on_hover_text("Moves to this list of the same group")
                         .clicked()
                     {
-                        self.move_rules(Destination::of(kind), rules.clone());
+                        self.actions
+                            .push(Action::Move(None, Some(kind), rules.clone()));
                         ui.close();
                     }
                 }
@@ -903,7 +892,10 @@ impl GroupEditor<'_> {
                     .hint_text("+ ID, message or signal")
                     .desired_width(f32::INFINITY),
             )
-            .accessible_name("Add ID, message or signal")
+            .accessible_name(format!(
+                "Add {} ID, message or signal",
+                destination.1.label()
+            ))
             .on_hover_text(
                 "Hex ID (123, 18FEF100x), message or Message.Signal; separate with commas. Enter adds.",
             );
@@ -949,7 +941,7 @@ impl GroupEditor<'_> {
                     format!("Add selection ({count})"),
                 ))
                 .accessible_name("Add selected source objects")
-                .on_hover_text("Add the selected messages or signals to this group")
+                .on_hover_text("Add the selected messages or signals to this list")
                 .clicked()
             {
                 self.actions
@@ -973,15 +965,11 @@ pub(crate) fn show(
     let FilterUiState {
         selection, drafts, ..
     } = state;
-    drafts.retain(|destination, _| match destination {
-        Destination::Group(key) => groups.groups.iter().any(|group| group.key == *key),
-        Destination::Pass | Destination::Stop => true,
-    });
-    let group_list = &groups.groups;
-    let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop]
-        .into_iter()
-        .flat_map(|kind| group_list.iter().filter(move |group| group.kind == kind))
-        .flat_map(|group| &group.rules)
+    drafts.retain(|(key, _), _| groups.groups.iter().any(|group| group.key == *key));
+    let ordered: Vec<_> = groups
+        .groups
+        .iter()
+        .flat_map(Group::all_rules)
         .map(|rule| rule.key)
         .collect();
     selection.selected.retain(|key| ordered.contains(key));
@@ -992,6 +980,25 @@ pub(crate) fn show(
     if let Err(error) = groups.compile(dbc) {
         components::status(ui, StatusKind::Error, &format!("No rows pass: {error}"))
             .on_hover_text("Fix the binding, disable the group or switch on Bypass.");
+    }
+    if groups.unreadable {
+        ui.horizontal(|ui| {
+            if compact_icon(
+                ui,
+                ToolbarIcon::Close,
+                "Dismiss filter notice",
+                "Hide this notice",
+            )
+            .clicked()
+            {
+                groups.unreadable = false;
+            }
+            components::status(ui, StatusKind::Warning, "Saved groups were not readable")
+                .on_hover_text(
+                    "The Pass / Stop groups of this view were saved in another format and are not \
+                     active. Saving the view replaces them.",
+                );
+        });
     }
     if let Some(notice) = &selection.notice {
         components::status(ui, StatusKind::Warning, notice);
@@ -1005,17 +1012,11 @@ pub(crate) fn show(
         dbc,
         actions: &mut actions,
     };
-    let mut section =
-        |ui: &mut egui::Ui, kind: FilterKind| editor.section(ui, kind, &mut groups.groups);
-    if ui.available_width() >= 560.0 {
-        ui.columns(2, |columns| {
-            section(&mut columns[0], FilterKind::Pass);
-            section(&mut columns[1], FilterKind::Stop);
-        });
-    } else {
-        section(ui, FilterKind::Pass);
-        ui.add_space(ui.spacing().item_spacing.y);
-        section(ui, FilterKind::Stop);
+    for group in &mut groups.groups {
+        editor.group(ui, group);
+    }
+    if groups.groups.is_empty() {
+        ui.weak("No filter groups. Add one with + Group.");
     }
     // Below the groups, so that selecting a rule never moves the rows.
     if !selection.selected.is_empty() {
@@ -1035,7 +1036,6 @@ pub(crate) fn show(
     }
     for action in actions {
         let result = match action {
-            Action::AddGroup(kind) => groups.add_group(kind).map(|_| ()),
             Action::RemoveGroup(key) => {
                 groups.remove_group(key);
                 Ok(())
@@ -1045,25 +1045,13 @@ pub(crate) fn show(
                 groups.remove_rules(&keys);
                 Ok(())
             }
-            Action::SwitchKind(key) => {
-                groups.switch_kind(key);
-                Ok(())
-            }
             Action::Reject(notice) => {
                 selection.notice = Some(notice);
                 continue;
             }
+            Action::Move(group, kind, rules) => groups.move_rules(group, kind, &rules),
             Action::Drop(destination, payload) => {
-                // A type destination may create a group; commit it only
-                // together with its rules.
-                let mut next = groups.clone();
-                let result = destination
-                    .resolve(&mut next)
-                    .and_then(|key| receive(&mut next, key, payload, owner, explorer_scope));
-                if result.is_ok() {
-                    *groups = next;
-                }
-                result
+                receive(groups, destination, payload, owner, explorer_scope)
             }
         };
         selection.notice = result.err().map(str::to_owned);
@@ -1072,23 +1060,23 @@ pub(crate) fn show(
 
 fn receive(
     groups: &mut FilterGroups,
-    destination: u64,
+    (group, kind): Destination,
     payload: DragPayload,
     owner: egui::Id,
     explorer_scope: (u64, u64),
 ) -> Result<(), &'static str> {
     match payload {
-        DragPayload::Add(targets) => groups.add_targets(destination, &targets),
+        DragPayload::Add(targets) => groups.add_targets(group, kind, &targets),
         DragPayload::Explorer {
             targets,
             generation,
             revision,
-        } if (generation, revision) == explorer_scope => groups.add_targets(destination, &targets),
+        } if (generation, revision) == explorer_scope => groups.add_targets(group, kind, &targets),
         DragPayload::Explorer { .. } => Err("Selection is stale; select the source objects again"),
         DragPayload::Move {
             owner: source,
             rules,
-        } if source == owner => groups.move_rules(destination, &rules),
+        } if source == owner => groups.move_rules(Some(group), Some(kind), &rules),
         DragPayload::Move { .. } => Err("Move rules within the same Trace"),
         DragPayload::Measurement { .. } | DragPayload::Bindings(_) => {
             Err("Measurement bindings are not Trace filters")
@@ -1117,7 +1105,7 @@ mod tests {
         configure_theme(&ctx);
         let mut state = FilterUiState::default();
         let mut groups = FilterGroups::starter();
-        groups.add_group(FilterKind::Stop).unwrap();
+        groups.add_group().unwrap();
         let before = groups.clone();
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.set_theme(theme);
@@ -1181,8 +1169,7 @@ mod tests {
                         ui.push_id(height as u32, |ui| {
                             let mut edge = Edge::Left;
                             edge.show(ui, |ui| {
-                                state.groups_open = true;
-                                state.toolbar(ui, &mut edge, &groups, &mut false);
+                                state.toolbar(ui, &mut edge, &mut groups, |_, _| {});
                                 egui::ScrollArea::vertical()
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -1203,22 +1190,33 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_drop_on_a_type_creates_no_group() {
+    fn drops_reach_one_list_and_foreign_rules_are_rejected() {
         let mut groups = FilterGroups::default();
+        let key = groups.add_group().unwrap();
         let owner = egui::Id::unique("a");
-        let payload = DragPayload::Move {
-            owner: egui::Id::unique("b"),
-            rules: vec![1],
-        };
-        let mut next = groups.clone();
-        let key = Destination::Stop.resolve(&mut next).unwrap();
-        assert!(receive(&mut next, key, payload, owner, (0, 0)).is_err());
-        assert!(groups.groups.is_empty());
+        let targets = trace_filter_groups::resolve_text("123", &[]).unwrap();
         assert_eq!(summary(&groups), "All frames pass");
-        let target = trace_filter_groups::resolve_text("123", &[]).unwrap();
-        groups.add_to_kind(FilterKind::Stop, &target).unwrap();
+        let drop = |groups: &mut FilterGroups, kind, payload| {
+            receive(groups, (key, kind), payload, owner, (0, 0))
+        };
+        drop(
+            &mut groups,
+            FilterKind::Stop,
+            DragPayload::Add(targets.clone()),
+        )
+        .unwrap();
         assert_eq!(summary(&groups), "All except Stop");
-        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
+        let rule = groups.groups[0].stop[0].key;
+        let moved = |owner| DragPayload::Move {
+            owner,
+            rules: vec![rule],
+        };
+        let before = groups.clone();
+        assert!(drop(&mut groups, FilterKind::Pass, moved(egui::Id::unique("b"))).is_err());
+        assert_eq!(groups, before);
+        drop(&mut groups, FilterKind::Pass, moved(owner)).unwrap();
+        assert_eq!(summary(&groups), "Only Pass matches");
+        drop(&mut groups, FilterKind::Stop, DragPayload::Add(targets)).unwrap();
         assert_eq!(summary(&groups), "Pass, except Stop");
     }
 
