@@ -27,6 +27,7 @@ pub(crate) enum Tool {
     Descriptions,
 }
 
+const NETWORK: &[&str] = &["Overview", "History"];
 const NODE: &[&str] = &[
     "Overview",
     "Object Dictionary",
@@ -297,6 +298,16 @@ fn tree(ui: &mut egui::Ui, view: View<'_>, selection: &mut Selection, configured
         .id_salt("network-tree")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if tree_row(
+                ui,
+                selection.channel.is_none(),
+                None,
+                "All channels",
+                (StatusKind::Neutral, ""),
+                "Devices and history of every channel · no NMT target",
+            ) {
+                *selection = Selection::default();
+            }
             for (number, name) in channels(view.snapshot, configured.0) {
                 let ch = ChannelId::new(number);
                 let live = view.snapshot.channels.iter().find(|c| c.channel == ch);
@@ -390,12 +401,6 @@ pub(crate) fn workspace(
     tool: impl FnOnce(&mut egui::Ui, Tool, Selection, u32),
 ) {
     let previous = *selection;
-    if snapshot.channels.is_empty() && configured.0.is_none_or(|d| d.channels.is_empty()) {
-        // A standalone explorer has no project tree yet. Keep the passive
-        // monitor and its diagnostic filters accessible until capture starts.
-        super::show(ui, snapshot, active, timeout_ms);
-        return;
-    }
     let view = View {
         snapshot,
         running: active && !snapshot.finished,
@@ -418,7 +423,10 @@ pub(crate) fn workspace(
             ui,
             StatusKind::Warning,
             ToolbarIcon::Warning,
-            "Capture loss · presence uncertain",
+            &format!(
+                "Capture loss: {} · presence uncertain",
+                snapshot.capture_loss
+            ),
         );
     }
     if ui.available_width() > 560. {
@@ -459,32 +467,45 @@ fn content(
     tool: impl FnOnce(&mut egui::Ui, Tool, Selection, u32),
 ) {
     let snapshot = view.snapshot;
-    let Some(ch) = selection.channel else {
-        ui.strong("All channels");
-        node_table(ui, view, selection, configured, None);
-        return;
-    };
-    let channel = snapshot.channels.iter().find(|c| c.channel == ch);
-    if channel.is_some_and(|c| c.faulted) {
-        components::status_with_icon(
-            ui,
-            StatusKind::Error,
-            ToolbarIcon::Error,
-            "Bus-off or capture fault · presence uncertain",
-        );
-    } else if channel.is_some_and(ChannelSnapshot::uncertain) {
-        components::status_with_icon(
-            ui,
-            StatusKind::Warning,
-            ToolbarIcon::Warning,
-            "Channel uncertain · data may be incomplete",
-        );
+    let problems = snapshot
+        .channels
+        .iter()
+        .filter(|c| selection.channel.is_none_or(|ch| ch == c.channel));
+    for c in problems {
+        let (kind, icon, problem) = if c.faulted {
+            (
+                StatusKind::Error,
+                ToolbarIcon::Error,
+                "Bus-off or capture fault · presence uncertain",
+            )
+        } else if c.uncertain() {
+            (
+                StatusKind::Warning,
+                ToolbarIcon::Warning,
+                "Channel uncertain · data may be incomplete",
+            )
+        } else {
+            continue;
+        };
+        let label = if selection.channel.is_some() {
+            problem.to_owned()
+        } else {
+            format!("CAN {} · {problem}", c.channel.get() + 1)
+        };
+        components::status_with_icon(ui, kind, icon, &label);
     }
     let node = selection.node;
-    let tabs = if node.is_some() { NODE } else { CHANNEL };
+    let tabs = match (selection.channel, node) {
+        (None, _) => NETWORK,
+        (_, None) => CHANNEL,
+        _ => NODE,
+    };
     let mut tab = ui
         .ctx()
         .data_mut(|d| d.get_temp::<&'static str>(id).unwrap_or("Overview"));
+    if !tabs.contains(&tab) {
+        tab = "Overview";
+    }
     ui.horizontal_wrapped(|ui| {
         for &name in tabs {
             if components::page_tab(ui, tab == name, name).clicked() {
@@ -494,6 +515,16 @@ fn content(
     });
     ui.ctx().data_mut(|d| d.insert_temp(id, tab));
     ui.separator();
+    let Some(ch) = selection.channel else {
+        if tab == "History" {
+            diagnostic_history::scoped(ui, snapshot, None, 0, false);
+        } else {
+            channel_status(ui, view, None, timeout_ms);
+            node_table(ui, view, selection, configured, None);
+        }
+        return;
+    };
+    let channel = snapshot.channels.iter().find(|c| c.channel == ch);
     match tab {
         "Object Dictionary" => tool(ui, Tool::Dictionary, *selection, *timeout_ms),
         "PDO" => tool(ui, Tool::Pdo, *selection, *timeout_ms),
@@ -517,9 +548,13 @@ fn content(
                 );
             });
         }
-        "History" | "EMCY" => {
-            diagnostic_history::scoped(ui, snapshot, ch, node.map_or(0, |n| n.get()), tab == "EMCY")
-        }
+        "History" | "EMCY" => diagnostic_history::scoped(
+            ui,
+            snapshot,
+            Some(ch),
+            node.map_or(0, |n| n.get()),
+            tab == "EMCY",
+        ),
         _ => {
             let Some(id) = node else {
                 channel_status(ui, view, channel, timeout_ms);
@@ -889,7 +924,9 @@ fn sdo_card(ui: &mut egui::Ui, row: Option<&Row>) {
                 ui.label(super::sdo_text(last));
             }
             ui.weak("Last transfer");
-            ui.label(row.transfer.text());
+            ui.label(row.transfer.text()).on_hover_text(
+                "Reconstructed from matching observed frames; not a verified read or write.",
+            );
         },
     );
 }

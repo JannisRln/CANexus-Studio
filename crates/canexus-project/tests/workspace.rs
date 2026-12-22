@@ -32,7 +32,7 @@ fn page() -> WorkspacePage {
         widgets: vec![
             widget("trace-a", "builtin.trace", "channel = \"CAN1\""),
             widget("trace-b", "builtin.trace", "channel = \"CAN2\""),
-            widget("monitor", "builtin.canopen.monitor", ""),
+            widget("monitor", "builtin.canopen", ""),
             widget("custom", "vendor.unknown", "value = \"ä\""),
         ],
         nodes: vec![

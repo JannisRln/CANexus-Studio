@@ -84,7 +84,6 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.graphics", "Graphics").in_measurement(),
     Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
     Builtin::new("builtin.signals", "Signal Explorer"),
-    Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
@@ -116,7 +115,6 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
         "builtin.signals" => ToolbarIcon::Tree,
-        "builtin.canopen.monitor" => ToolbarIcon::Reveal,
         "builtin.canopen" => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
         "builtin.diagnostics" => ToolbarIcon::Pulse,
@@ -264,18 +262,6 @@ pub(crate) struct Views {
     pub(crate) canopen: CanopenPreferences,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-struct MonitorView {
-    timeout_ms: u32,
-}
-
-impl Default for MonitorView {
-    fn default() -> Self {
-        Self { timeout_ms: 1000 }
-    }
-}
-
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
@@ -294,7 +280,6 @@ enum View {
     Inspector,
     MeasurementConfiguration,
     Database(crate::project_ui::DatabaseViewState),
-    Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
     WriteConsole,
@@ -348,7 +333,6 @@ impl Binding {
         ui: &mut egui::Ui,
         page: &str,
         snapshot: &Snapshot,
-        canopen: (&crate::canopen_live::Snapshot, bool),
         tx: Option<&crate::capture::TxLink>,
         project: &mut crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
@@ -362,9 +346,6 @@ impl Binding {
                 if project.database_configuration(ui, view, signals) {
                     *inspector_source = self.panel;
                 }
-            }
-            View::Monitor(view) => {
-                crate::canopen_live::show(ui, canopen.0, canopen.1, &mut view.timeout_ms)
             }
             View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
             View::Scripts => project.show_scripts(ui),
@@ -532,11 +513,6 @@ fn read_view(
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
             Ok(View::Canopen(value))
         }
-        "builtin.canopen.monitor" => {
-            let value: MonitorView = decode(config)?;
-            if !(100..=10_000).contains(&value.timeout_ms) { return Err("Invalid heartbeat timeout".into()); }
-            Ok(View::Monitor(value))
-        }
         kind if kind.starts_with("builtin.xcp.") && builtin(kind).is_some() => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
@@ -584,7 +560,6 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             }
             encode(value)
         }
-        View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
         View::Scripts
@@ -646,7 +621,6 @@ fn projected_binding(
     };
     let panel = match &view {
         View::Unavailable(_)
-        | View::Monitor(_)
         | View::MeasurementConfiguration
         | View::Database(_)
         | View::Inspector
@@ -1173,10 +1147,11 @@ pub(crate) fn sample_project_workspace() -> Result<WorkspaceDefinition, String> 
             tab_page(
                 "canopen",
                 "CANopen",
-                vec![
-                    widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
-                    widget("canopen-2", "builtin.canopen", "CANopen Network Explorer"),
-                ],
+                vec![widget(
+                    "canopen-1",
+                    "builtin.canopen",
+                    "CANopen Network Explorer",
+                )],
             ),
             tab_page(
                 "diagnostics",
@@ -1263,7 +1238,6 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         "builtin.inspector"
         | "builtin.graphics"
         | "builtin.numeric"
-        | "builtin.canopen.monitor"
         | "builtin.xcp.symbols"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
@@ -4669,7 +4643,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_monitor_instances_and_unknown_plugin_payload_survive_capture() {
+    fn independent_display_instances_and_unknown_plugin_payload_survive_capture() {
         let directory = tempfile::tempdir().unwrap();
         let mut unknown = widget("external", "vendor.widget", "External");
         unknown.configuration_version = 7;
@@ -4678,23 +4652,25 @@ mod tests {
             "test",
             "Test",
             vec![
-                widget("monitor-a", "builtin.canopen.monitor", "Monitor A"),
-                widget("monitor-b", "builtin.canopen.monitor", "Monitor B"),
+                widget("values-a", "builtin.numeric", "Values A"),
+                widget("values-b", "builtin.numeric", "Values B"),
                 unknown.clone(),
             ],
         );
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
-        let (mut pages, layout, views) =
+        let (mut pages, layout, mut views) =
             ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
-        assert_ne!(pages.bindings[0].panel, pages.bindings[1].panel);
-        if let View::Monitor(view) = &mut pages.bindings[0].view {
-            view.timeout_ms = 2500;
-        } else {
-            panic!("monitor renderer missing");
-        }
+        let first = pages.bindings[0].panel;
+        assert_ne!(first, pages.bindings[1].panel);
+        let (_, view) = views
+            .graphics
+            .iter_mut()
+            .find(|(panel, _)| *panel == first)
+            .unwrap();
+        view.numeric_precision = Some(5);
         pages.capture(&layout, &views).unwrap();
         let widgets = &pages.model().pages()[0].widgets;
-        assert!(widgets[0].configuration.contains("2500"));
+        assert!(widgets[0].configuration.contains("\"numeric_precision\":5"));
         assert!(widgets[1].configuration.is_empty());
         assert_eq!(widgets[2], unknown);
     }
