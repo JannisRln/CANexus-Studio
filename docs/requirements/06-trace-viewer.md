@@ -108,7 +108,7 @@ Acceptance: two Trace panels show distinct filters and sorts simultaneously; the
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-TRACE-059 | P1 | Accepted | Each Trace provides a dedicated, collapsible Pass/Stop filter area. Users can drag messages or signals from Trace rows, the Inspector or the unified Signal Explorer into it and change filters during a measurement without affecting acquisition, recording or other views. |
-| REQ-TRACE-060 | P1 | Accepted | Users can create multiple named Pass and Stop filter groups per Trace, rename or duplicate them and enable or disable each independently. Multiple selected message/signal rules can be added in one drag and moved between any groups, including Pass to Stop and Stop to Pass, without losing their conditions or source identities. |
+| REQ-TRACE-060 | P1 | Accepted | Users can create multiple named filter groups per Trace, each with one Pass and one Stop list, rename or duplicate them and enable or disable each independently. Pass rules of all enabled groups combine; a matching Stop rule of any enabled group hides the frame. Multiple selected message/signal rules can be added in one drag and moved between any lists and groups, including Pass to Stop and Stop to Pass, without losing their conditions or source identities. Revised by [DEV-DEC-062](../development/DECISIONS.md). |
 
 This explicit Trace-filter gesture refines REQ-TRACE-010/011/012/018/027 and REQ-SIG-006. It is an exception to the previously undecided assignment gesture in ADR-010 for this specific destination; it does not prescribe gestures for all other widgets. Trace filters are view queries, not Measurement Setup routing blocks, hardware acceptance filters or recorder filters.
 

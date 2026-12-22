@@ -2,6 +2,8 @@
 
 Requirements: REQ-TRACE-059 and REQ-TRACE-060 (owner direction in PR #311); REQ-TRACE-010/011/012/018/027/049/051 and REQ-PROJ-011.
 
+> Since DEV-DEC-062 each group holds a Pass and a Stop list. This page records the first implementation.
+
 Scope:
 - Bounded per-Trace model (32 groups, 128 rules) with stable identities, independently enabled names, duplicate/remove, global bypass, atomic multi-rule add/move and exact duplicate coalescing.
 - Typed standard/extended ID, channel and explicit DBC resource/scope/message/signal bindings; signal presence and existing physical/range/enum expression grammar; missing enabled bindings fail closed.

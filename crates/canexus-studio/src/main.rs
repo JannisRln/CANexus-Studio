@@ -111,6 +111,7 @@ use std::{
 };
 use toolbar_icons::{toolbar_icon, ToolbarIcon};
 use trace_controls::{Column, ModeControls, TraceControls};
+use trace_filter_ui::FilterField;
 use trace_format::{NumberBase, TimeMode, ViewContext};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
@@ -1251,6 +1252,7 @@ struct FilterSummary {
     fields: usize,
     groups: usize,
     bypass: bool,
+    unreadable: bool,
 }
 
 impl FilterSummary {
@@ -1260,6 +1262,7 @@ impl FilterSummary {
                 + usize::from(controls.signal_filter_active()),
             groups: controls.groups.active_count(),
             bypass: controls.groups.bypass,
+            unreadable: controls.groups.unreadable,
         }
     }
 
@@ -1270,6 +1273,8 @@ impl FilterSummary {
     fn group_label(&self) -> Option<String> {
         if self.bypass {
             Some("Pass / Stop · Off".into())
+        } else if self.unreadable {
+            Some("Pass / Stop · Not readable".into())
         } else {
             (self.groups > 0).then(|| format!("Pass / Stop ({})", self.groups))
         }
@@ -1278,7 +1283,7 @@ impl FilterSummary {
 
 fn collapsed_filters(ui: &mut egui::Ui, trace: &mut Trace, mode: TraceMode) {
     let summary = FilterSummary::new(trace.controls.get(mode), mode);
-    if summary.total() == 0 && !summary.bypass {
+    if summary.total() == 0 && summary.group_label().is_none() {
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -1287,21 +1292,22 @@ fn collapsed_filters(ui: &mut egui::Ui, trace: &mut Trace, mode: TraceMode) {
                 ui,
                 ToolbarIcon::ClearFilter,
                 "Clear filters",
-                "Clear field and signal expressions. Pass / Stop groups stay unchanged.",
+                "Clear column and signal filters. Pass / Stop groups stay unchanged.",
                 None,
                 true,
             )
             .clicked()
             {
                 trace.controls.get_mut(mode).clear_filters();
+                trace.filter_ui.clear_fields();
                 ui.ctx().request_repaint();
             }
             if ui
-                .button(format!("Fields ({})", summary.fields))
-                .on_hover_text("Edit field and signal filters for this Trace")
+                .button(format!("Column filters ({})", summary.fields))
+                .on_hover_text("Edit column and signal filters of this Trace")
                 .clicked()
             {
-                trace.open_filters(false);
+                trace.open_filters();
             }
         }
         if let Some(label) = summary.group_label() {
@@ -1310,16 +1316,15 @@ fn collapsed_filters(ui: &mut egui::Ui, trace: &mut Trace, mode: TraceMode) {
                 .on_hover_text("Edit Pass / Stop groups and bypass")
                 .clicked()
             {
-                trace.open_filters(true);
+                trace.open_filters();
             }
         }
     });
 }
 
 impl Trace {
-    fn open_filters(&mut self, groups: bool) {
+    fn open_filters(&mut self) {
         self.filters_open = true;
-        self.filter_ui.groups_open = groups;
         if self.tool_edge.is_side() {
             self.columns_open = false;
         }
@@ -2150,7 +2155,7 @@ impl Panels<'_> {
                 if trace.filters_open {
                     trace.filters_open = false;
                 } else {
-                    trace.open_filters(trace.filter_ui.groups_open);
+                    trace.open_filters();
                 }
             }
             let columns = toolbar_icon(
@@ -2272,35 +2277,34 @@ impl Panels<'_> {
             let edge = trace.tool_edge;
             edge.show(ui, |ui| {
                 if trace.filters_open {
-                    let groups = &trace.controls.get(mode).groups;
-                    let mut bypass = groups.bypass;
+                    let mut groups = trace.controls.get(mode).groups.clone();
+                    let whole_history = whole_history_scope(
+                        snapshot,
+                        usize::from(*panel == Panel::ComparisonTrace),
+                    );
                     trace
                         .filter_ui
-                        .toolbar(ui, &mut trace.tool_edge, groups, &mut bypass);
-                    if bypass != groups.bypass {
-                        let mut updated = groups.clone();
-                        updated.bypass = bypass;
-                        trace.controls.set_groups(updated);
+                        .toolbar(ui, &mut trace.tool_edge, &mut groups, |ui, state| {
+                            column_filter_controls(
+                                ui,
+                                state,
+                                trace.controls.get_mut(mode),
+                                mode,
+                                !dbc.is_empty(),
+                                *panel == Panel::ComparisonTrace,
+                                whole_history,
+                            );
+                        });
+                    if groups != trace.controls.get(mode).groups {
+                        trace.controls.set_groups(groups);
                         ui.ctx().request_repaint();
-                    }
-                    if !trace.filter_ui.groups_open {
-                        let whole_history = whole_history_scope(
-                            snapshot,
-                            usize::from(*panel == Panel::ComparisonTrace),
-                        );
-                        trace_filter_action_bar(
-                            ui,
-                            trace.controls.get_mut(mode),
-                            mode,
-                            whole_history,
-                        );
                     }
                     if trace.tool_edge.is_side() {
                         trace.columns_open = false;
                     }
                 }
                 egui::ScrollArea::vertical()
-                    .id_salt(("trace-tools", trace.filter_ui.groups_open))
+                    .id_salt("trace-tools")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Self::trace_settings(ui, mode, trace, panel, preset_ui);
@@ -2330,91 +2334,15 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let dbc = preset_ui.dbc;
-        if trace.filters_open && !trace.filter_ui.groups_open {
-            let controls = trace.controls.get_mut(mode);
-            let width = trace_filter_cell_width(ui.available_width(), ui.spacing().item_spacing.x);
-            ui.horizontal_wrapped(|ui| {
-                let mut field = |ui: &mut egui::Ui, column| {
-                    let comparison = *panel == Panel::ComparisonTrace;
-                    trace_filter_field(ui, controls, column, width, comparison);
-                };
-                for column in [
-                    Column::Id,
-                    Column::Sequence,
-                    Column::Time,
-                    Column::Channel,
-                    Column::Data,
-                ] {
-                    field(ui, column);
-                }
-                let choices = [
-                    ("All", None),
-                    ("Classic", Some(CanFormat::Classic)),
-                    ("FD", Some(CanFormat::Fd)),
-                ];
-                trace_filter_choice(ui, width, "Format", &mut controls.format, &choices);
-                let mut field = |ui: &mut egui::Ui, column| {
-                    trace_filter_field(ui, controls, column, width, false);
-                };
-                // Filters of optional columns appear with their column, so the
-                // default filter row (and its keyboard order) is unchanged.
-                for column in [Column::Dlc, Column::Name] {
-                    if trace.columns.visible(column) {
-                        field(ui, column);
-                    }
-                }
-                if trace.columns.visible(Column::Dir) {
-                    let choices = [
-                        ("All", None),
-                        ("Rx", Some(EventDirection::Rx)),
-                        ("Tx", Some(EventDirection::Tx)),
-                    ];
-                    trace_filter_choice(ui, width, "Dir", &mut controls.dir, &choices);
-                }
-                if mode == TraceMode::Fixed {
-                    for column in [Column::Count, Column::Cycle] {
-                        trace_filter_field(ui, controls, column, width, false);
-                    }
-                }
-            });
-            // On its own line: a full-width cell nested in the wrapped flow
-            // would start beside the last cell and widen the side editor. Last, and
-            // only with a DBC (or a saved filter), so the default cell order,
-            // Tab counts and accessible names stay as they were. The scope
-            // keeps later auto-ids stable whether or not the widgets exist.
-            ui.scope(|ui| {
-                    if dbc.is_empty() && !controls.signal_filter_active() {
-                        return;
-                    }
-                    let error = controls.signal_filter_error(dbc);
-                    trace_filter_row(ui, width, |ui| {
-                        trace_filter_caption(
-                            ui,
-                            "Signal",
-                            controls.signal_filter_active(),
-                            error.is_some(),
-                            "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut controls.signal)
-                                .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
-                                .hint_text("Signal > value")
-                                .desired_width(ui.available_width()),
-                        )
-                        .accessible_name("Signal filter");
-                    });
-                    if let Some(error) = controls.signal_filter_error(dbc) {
-                        let color = ui.visuals().error_fg_color;
-                        ui.label(
-                            egui::RichText::new(format!("{error}; the view is not filtered by it"))
-                                .small()
-                                .color(color),
-                        );
-                    } else if let Some(note) = controls.signal_filter_note(dbc) {
-                        ui.label(egui::RichText::new(note).small());
-                    }
-                });
-        } else if trace.filters_open {
+        if trace.filters_open {
+            column_filter_rows(
+                ui,
+                &mut trace.filter_ui,
+                trace.controls.get_mut(mode),
+                mode,
+                dbc,
+                *panel == Panel::ComparisonTrace,
+            );
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
                 ui,
@@ -3221,7 +3149,7 @@ impl Panels<'_> {
                                         trace_filter_groups::FilterKind::Pass,
                                         ToolbarIcon::Filter,
                                         "Add to Pass filter",
-                                        "Show only messages of the Pass filter, including this one",
+                                        "Show only messages of the Pass lists, including this one",
                                     ),
                                     (
                                         trace_filter_groups::FilterKind::Stop,
@@ -3252,7 +3180,7 @@ for candidate in rows.iter().filter(|candidate| {
                                         if result.is_ok() {
                                             trace.controls.set_groups(groups);
                                         } else {
-                                            trace.open_filters(true);
+                                            trace.open_filters();
                                         }
                                         trace.filter_ui.report(result);
                                         ui.ctx().request_repaint();
@@ -3680,111 +3608,123 @@ fn active_filter_columns(
         .collect()
 }
 
-/// Keep filter commands above the scrolling form so that they remain
-/// reachable even when the Trace dock is too short to show all fields.
-fn trace_filter_action_bar(
+/// Columns offered as filters, in the order of their editor rows. Hidden
+/// columns are included, because their header is not available.
+const FILTER_COLUMNS: [Column; 11] = [
+    Column::Id,
+    Column::Name,
+    Column::Channel,
+    Column::Dir,
+    Column::Format,
+    Column::Dlc,
+    Column::Data,
+    Column::Time,
+    Column::Sequence,
+    Column::Count,
+    Column::Cycle,
+];
+
+/// Unit-correct name of a column filter; the Time filter is in milliseconds.
+fn filter_label(field: FilterField) -> &'static str {
+    match field {
+        FilterField::Signal => "Signal",
+        FilterField::Column(Column::Time) => "Time (ms)",
+        FilterField::Column(column) => column_label(column),
+    }
+}
+
+/// Column filter commands of the editor toolbar. They stay above the scrolling
+/// rows and remain reachable even when the Trace dock is very short.
+fn column_filter_controls(
     ui: &mut egui::Ui,
+    state: &mut trace_filter_ui::FilterUiState,
     controls: &mut ModeControls,
     mode: TraceMode,
+    has_dbc: bool,
+    comparison: bool,
     whole_history: bool,
 ) {
-    ui.push_id(
-        ("trace-filter-action-bar", trace_scroll_id_salt(mode)),
-        |ui| {
-            let active_id = ui.make_persistent_id("details");
-            let mut active_open = ui
-                .ctx()
-                .data(|data| data.get_temp::<bool>(active_id))
-                .unwrap_or(false);
-            ui.horizontal_wrapped(|ui| {
-                if toolbar_icon(
-                    ui,
-                    ToolbarIcon::ClearFilter,
-                    "Clear filters",
-                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
-                    None,
-                    true,
-                )
+    let menu = canexus_studio::design_system::components::icon_menu(ui, ToolbarIcon::Add, "Column", |ui| {
+        let columns = FILTER_COLUMNS
+            .into_iter()
+            .filter(|column| column.applies_in(mode))
+            .map(FilterField::Column);
+        for field in columns.chain(has_dbc.then_some(FilterField::Signal)) {
+            let label = filter_label(field);
+            if ui
+                .add_enabled(!state.has_field(field), egui::Button::new(label))
+                .accessible_name(format!("Add {label} filter"))
                 .clicked()
-                {
-                    controls.clear_filters();
-                    active_open = false;
-                    ui.ctx().request_repaint();
-                }
-                let count = FilterSummary::new(controls, mode).fields;
-                if ui
-                    .button(format!("Active ({count})"))
-                    .accessible_name(format!("Active filters: {count}"))
-                    .on_hover_text("Show field expressions and remove them individually")
-                    .clicked()
-                {
-                    active_open = !active_open;
-                    ui.ctx().request_repaint();
-                }
-                let scope = if whole_history {
-                    "Whole history"
-                } else {
-                    "Current page"
-                };
-                ui.weak(scope).on_hover_text(
-                    "Filters affect this view only. Capture and recording continue unchanged.",
-                );
-            });
-            if active_open {
-                // Keep the remaining expressions reachable in short top/bottom docks.
-                egui::ScrollArea::vertical()
-                    .id_salt("active-field-expressions")
-                    .max_height(ui.available_height().min(120.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if active_filter_actions(ui, controls, mode) {
-                            active_open = false;
-                            ui.ctx().request_repaint();
-                        }
-                    });
+            {
+                state.add_field(field);
+                ui.close();
             }
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(active_id, active_open));
-        },
-    );
-}
-
-/// Individual actions preserve all other column and named group filters.
-fn active_filter_actions(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) -> bool {
-    let active = active_filter_columns(controls, mode);
-    let signal = controls.signal_filter_active();
-    if active.is_empty() && !signal {
-        ui.label("No active field filters");
-    }
-    if signal && clear_expression_button(ui, "Signal", &controls.signal) {
-        controls.signal.clear();
-        return true;
-    }
-    for &&(column, label, _) in &active {
-        let expression = match column {
-            Column::Format => controls.format.map(format_name).unwrap_or_default(),
-            Column::Dir => controls
-                .dir
-                .map(trace_format::direction_name)
-                .unwrap_or_default(),
-            _ => controls
-                .column_filter_text_mut(column)
-                .map(|s| s.as_str())
-                .unwrap_or_default(),
-        };
-        if clear_expression_button(ui, label, expression) {
-            controls.clear_column_filter(column);
-            return true;
         }
+    })
+    .response
+    .on_hover_text(
+        "Filter by a column, also a hidden one, or by a signal value. Applies in addition to Pass / Stop. Visible columns: use the funnel in the header.",
+    );
+    menu.accessible_name(if comparison {
+        "Comparison Add column filter"
+    } else {
+        "Add column filter"
+    });
+    if toolbar_icon(
+        ui,
+        ToolbarIcon::ClearFilter,
+        "Clear filters",
+        "Clear column and signal filters. Pass / Stop groups stay unchanged.",
+        None,
+        true,
+    )
+    .clicked()
+    {
+        controls.clear_filters();
+        state.clear_fields();
+        ui.ctx().request_repaint();
     }
-    false
+    ui.weak(if whole_history {
+        "Whole history"
+    } else {
+        "Current page"
+    })
+    .on_hover_text("Filters affect this view only. Capture and recording continue unchanged.");
 }
 
-fn clear_expression_button(ui: &mut egui::Ui, label: &str, expression: &str) -> bool {
-    ui.add(egui::Button::new(format!("×  {label}   {expression}")).truncate())
-        .accessible_name(format!("Clear {label} filter"))
-        .on_hover_text(format!("Remove {label} filter: {expression}"))
-        .clicked()
+/// One row per active or explicitly added column filter; nothing otherwise.
+fn column_filter_rows(
+    ui: &mut egui::Ui,
+    state: &mut trace_filter_ui::FilterUiState,
+    controls: &mut ModeControls,
+    mode: TraceMode,
+    dbc: &[dbc_library::DbcSlot],
+    comparison: bool,
+) {
+    let columns: Vec<_> = FILTER_COLUMNS
+        .into_iter()
+        .filter(|&column| {
+            column.applies_in(mode)
+                && (controls.column_filter_active(column)
+                    || state.has_field(FilterField::Column(column)))
+        })
+        .collect();
+    let signal = controls.signal_filter_active() || state.has_field(FilterField::Signal);
+    if columns.is_empty() && !signal {
+        return;
+    }
+    let width = trace_filter_cell_width(ui.available_width(), ui.spacing().item_spacing.x);
+    ui.horizontal_wrapped(|ui| {
+        for column in columns {
+            trace_filter_field(ui, state, controls, column, width, comparison);
+        }
+    });
+    if signal {
+        // On its own line: a full-width cell nested in the wrapped flow would
+        // start beside the last cell and widen the side editor.
+        trace_signal_field(ui, state, controls, dbc, width);
+    }
+    ui.separator();
 }
 
 fn column_filter_menu(
@@ -4204,47 +4144,42 @@ fn trace_filter_caption(ui: &mut egui::Ui, text: &str, active: bool, invalid: bo
     response.on_hover_text(help);
 }
 
-/// Text filter of one column with its caption, validation and reset action.
+/// Editor row of one column filter: caption, value and removal.
 fn trace_filter_field(
     ui: &mut egui::Ui,
+    state: &mut trace_filter_ui::FilterUiState,
     controls: &mut ModeControls,
     column: Column,
     width: f32,
     comparison: bool,
 ) {
     const NUMBER: &str = "Number, range 1..10, list 1,2, ! excludes.";
-    let (label, name, hint, help) = match column {
-        Column::Id if comparison => (
-            "CAN ID",
-            "Comparison CAN ID",
-            "123..1FF",
-            CAN_ID_FILTER_HELP,
-        ),
-        Column::Id => ("CAN ID", "CAN ID", "123..1FF", CAN_ID_FILTER_HELP),
-        Column::Sequence => ("Sequence", "Sequence filter", "1..10", NUMBER),
+    let field = FilterField::Column(column);
+    let label = filter_label(field);
+    let (name, hint, help) = match column {
+        Column::Id if comparison => ("Comparison CAN ID", "123..1FF", CAN_ID_FILTER_HELP),
+        Column::Id => ("CAN ID", "123..1FF", CAN_ID_FILTER_HELP),
+        Column::Sequence => ("Sequence filter", "1..10", NUMBER),
         Column::Time => (
-            "Time (ms)",
             "Time (ms) filter",
             "1..10",
             "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes.",
         ),
-        Column::Channel => ("Channel", "Channel filter", "1,2", NUMBER),
+        Column::Channel => ("Channel filter", "1,2", NUMBER),
         Column::Data => (
-            "Data",
             "Data filter",
             "A5 ??",
             "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
         ),
-        Column::Dlc => ("DLC", "DLC filter", "1..10", NUMBER),
+        Column::Dlc => ("DLC filter", "1..10", NUMBER),
         Column::Name => (
-            "Name",
             "Name contains",
             "Part of DBC name",
             "Case-insensitive part of the DBC message name; needs a loaded DBC.",
         ),
-        Column::Count => ("Count", "Count filter", "1..10", NUMBER),
-        Column::Cycle => ("Cycle (ms)", "Cycle (ms) filter", "1..10", NUMBER),
-        _ => return,
+        Column::Count => ("Count filter", "1..10", NUMBER),
+        Column::Cycle => ("Cycle (ms) filter", "1..10", NUMBER),
+        _ => ("", "", "Show only this value"),
     };
     let error = controls.column_filter_error(column);
     let active = controls.column_filter_active(column);
@@ -4252,55 +4187,121 @@ fn trace_filter_field(
     trace_filter_row(ui, width, |ui| {
         let help = error.unwrap_or(help);
         trace_filter_caption(ui, label, active, error.is_some(), help);
-        let Some(value) = controls.column_filter_text_mut(column) else {
-            return;
-        };
-        // The reset action is reserved from the field, so typing never shifts it.
-        let reset =
-            canexus_studio::toolbar_icons::compact_icon_width(ui) + ui.spacing().item_spacing.x;
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .font(egui::TextStyle::Monospace)
-                .char_limit(if column == Column::Name {
-                    trace_controls::NAME_FILTER_MAX
-                } else {
-                    usize::MAX
-                })
-                .hint_text(hint)
-                .desired_width((ui.available_width() - reset).max(48.0)),
-        )
-        .accessible_name(name)
-        .on_hover_text(help);
-        if active {
-            clear = canexus_studio::toolbar_icons::compact_icon(
-                ui,
-                ToolbarIcon::Close,
-                &format!("Reset {label}"),
-                "Remove this filter",
-            )
-            .clicked();
+        match column {
+            Column::Format => {
+                for (text, choice) in [
+                    ("All", None),
+                    ("Classic", Some(CanFormat::Classic)),
+                    ("FD", Some(CanFormat::Fd)),
+                ] {
+                    ui.selectable_value(&mut controls.format, choice, text);
+                }
+                state.keep_field(field);
+            }
+            Column::Dir => {
+                for (text, choice) in [
+                    ("All", None),
+                    ("Rx", Some(EventDirection::Rx)),
+                    ("Tx", Some(EventDirection::Tx)),
+                ] {
+                    ui.selectable_value(&mut controls.dir, choice, text);
+                }
+                state.keep_field(field);
+            }
+            _ => {
+                let Some(value) = controls.column_filter_text_mut(column) else {
+                    return;
+                };
+                let edit = egui::TextEdit::singleline(value)
+                    .font(egui::TextStyle::Monospace)
+                    .char_limit(if column == Column::Name {
+                        trace_controls::NAME_FILTER_MAX
+                    } else {
+                        usize::MAX
+                    })
+                    .hint_text(hint);
+                trace_filter_edit(ui, state, field, edit)
+                    .accessible_name(name)
+                    .on_hover_text(help);
+            }
         }
+        clear = trace_filter_remove(ui, label);
     });
     if clear {
         controls.clear_column_filter(column);
+        state.remove_field(field);
         ui.ctx().request_repaint();
     }
 }
 
-/// Exclusive choice in the same caption/control geometry as the text filters.
-fn trace_filter_choice<T: Copy + PartialEq>(
+/// Signal value filter with its DBC error or note below.
+fn trace_signal_field(
     ui: &mut egui::Ui,
+    state: &mut trace_filter_ui::FilterUiState,
+    controls: &mut ModeControls,
+    dbc: &[dbc_library::DbcSlot],
     width: f32,
-    label: &str,
-    value: &mut Option<T>,
-    choices: &[(&str, Option<T>)],
 ) {
+    let error = controls.signal_filter_error(dbc);
+    let mut clear = false;
     trace_filter_row(ui, width, |ui| {
-        trace_filter_caption(ui, label, value.is_some(), false, "Show only this value");
-        for &(text, choice) in choices {
-            ui.selectable_value(value, choice, text);
-        }
+        trace_filter_caption(
+            ui,
+            filter_label(FilterField::Signal),
+            controls.signal_filter_active(),
+            error.is_some(),
+            "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
+        );
+        let edit = egui::TextEdit::singleline(&mut controls.signal)
+            .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
+            .hint_text("Signal > value");
+        trace_filter_edit(ui, state, FilterField::Signal, edit).accessible_name("Signal filter");
+        clear = trace_filter_remove(ui, filter_label(FilterField::Signal));
     });
+    if clear {
+        controls.signal.clear();
+        state.remove_field(FilterField::Signal);
+        ui.ctx().request_repaint();
+    } else if let Some(error) = controls.signal_filter_error(dbc) {
+        let color = ui.visuals().error_fg_color;
+        ui.label(
+            egui::RichText::new(format!("{error}; the view is not filtered by it"))
+                .small()
+                .color(color),
+        );
+    } else if let Some(note) = controls.signal_filter_note(dbc) {
+        ui.label(egui::RichText::new(note).small());
+    }
+}
+
+/// Text field that leaves room for the remove action. A field being edited
+/// keeps its row while it is empty.
+fn trace_filter_edit(
+    ui: &mut egui::Ui,
+    state: &mut trace_filter_ui::FilterUiState,
+    field: FilterField,
+    edit: egui::TextEdit<'_>,
+) -> egui::Response {
+    let remove =
+        canexus_studio::toolbar_icons::compact_icon_width(ui) + ui.spacing().item_spacing.x;
+    let response = ui.add(edit.desired_width((ui.available_width() - remove).max(48.0)));
+    if state.take_focus(field) {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        state.keep_field(field);
+    }
+    response
+}
+
+fn trace_filter_remove(ui: &mut egui::Ui, label: &str) -> bool {
+    canexus_studio::toolbar_icons::compact_icon(
+        ui,
+        ToolbarIcon::Close,
+        &format!("Clear {label} filter"),
+        "Remove this filter",
+    )
+    .clicked()
 }
 
 fn format_name(format: CanFormat) -> &'static str {
@@ -12057,6 +12058,7 @@ mod tests {
             .groups
             .add_targets(
                 key,
+                trace_filter_groups::FilterKind::Pass,
                 &[trace_filter_groups::Target {
                     id: 0x123,
                     extended: false,
@@ -12083,16 +12085,60 @@ mod tests {
     }
 
     #[test]
-    fn opening_filter_summary_selects_the_requested_tab_in_one_view() {
+    fn opening_side_filters_closes_the_column_settings() {
         let mut trace = Trace {
             columns_open: true,
             ..Trace::default()
         };
-        trace.open_filters(true);
-        assert!(trace.filters_open && trace.filter_ui.groups_open);
-        assert!(!trace.columns_open);
-        trace.open_filters(false);
-        assert!(trace.filters_open && !trace.filter_ui.groups_open);
+        trace.open_filters();
+        assert!(trace.filters_open && !trace.columns_open);
+    }
+
+    #[test]
+    fn filter_rows_offer_every_filterable_column_and_only_show_used_ones() {
+        for (column, _, _) in COLUMNS.iter().chain(&OPTIONAL_COLUMNS) {
+            assert_eq!(
+                column.filterable(),
+                FILTER_COLUMNS.contains(column),
+                "{column:?}"
+            );
+        }
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let mut state = trace_filter_ui::FilterUiState::default();
+        let mut controls = ModeControls::default();
+        let height = |state: &mut _, controls: &mut _| {
+            let mut height = 0.0;
+            run_ui_frame(&ctx, egui::RawInput::default(), |ui| {
+                height = ui
+                    .scope(|ui| {
+                        column_filter_rows(
+                            ui,
+                            state,
+                            controls,
+                            TraceMode::Chronological,
+                            &[],
+                            false,
+                        );
+                    })
+                    .response
+                    .rect
+                    .height();
+            });
+            height
+        };
+        assert!(height(&mut state, &mut controls) < 1.0);
+        // A filter of a hidden column is visible as soon as it is active.
+        controls.dlc = "8".into();
+        let one = height(&mut state, &mut controls);
+        assert!(one > 10.0);
+        // Emptying it by keyboard would drop the row only once focus is gone.
+        controls.dlc.clear();
+        state.add_field(FilterField::Column(Column::Dlc));
+        assert!(height(&mut state, &mut controls) > 10.0);
+        assert!(!state.take_focus(FilterField::Column(Column::Dlc)), "once");
+        state.clear_fields();
+        assert!(height(&mut state, &mut controls) < 1.0);
     }
 
     #[test]
