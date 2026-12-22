@@ -158,6 +158,9 @@ pub struct HistoryStats {
     pub evicted_events: u64,
     /// Batch allocations evicted from RAM, not missing capture batches.
     pub evicted_batches: u64,
+    /// Observations removed on request by [`TraceHistory::discard_through`];
+    /// neither retention eviction nor capture loss.
+    pub discarded_events: u64,
     /// Events explicitly reported missing from the input consumer queue.
     pub reported_input_drops: u64,
     /// Last retention eviction with exact retained-event identity boundaries.
@@ -485,6 +488,51 @@ impl<T> TraceHistory<T> {
             .checked_add(1)
             .ok_or(HistoryError::VersionExhausted)?;
         let removed = self.evict_to(max_event_bytes, max_batches);
+        self.version = next_version;
+        Ok(removed)
+    }
+
+    /// Removes every complete batch whose events are all at or below `sequence`.
+    ///
+    /// This is an explicit user discard: it counts as `discarded_events`, not
+    /// as eviction, and neither sink sees the batches. Later sequences stay
+    /// monotonic. The batches are returned so that a caller on a time-critical
+    /// thread can release a large history elsewhere.
+    pub fn discard_through(
+        &mut self,
+        sequence: u64,
+    ) -> Result<VecDeque<SharedBatch<T>>, HistoryError> {
+        let covered = |batch: &SharedBatch<T>| {
+            batch
+                .events()
+                .last()
+                .is_none_or(|event| event.id.sequence <= sequence)
+        };
+        if !self.batches.front().is_some_and(covered) {
+            return Ok(VecDeque::new());
+        }
+        let next_version = self
+            .version
+            .checked_add(1)
+            .ok_or(HistoryError::VersionExhausted)?;
+        let (events, bytes, removed) = if self.batches.back().is_some_and(covered) {
+            // The usual case needs no walk over the batches.
+            (
+                self.stats.retained_events,
+                self.stats.retained_event_bytes,
+                std::mem::take(&mut self.batches),
+            )
+        } else {
+            let count = self.batches.partition_point(covered);
+            let kept = self.batches.split_off(count);
+            let removed = std::mem::replace(&mut self.batches, kept);
+            let events = removed.iter().map(|batch| batch.len()).sum();
+            (events, events * size_of::<Observed<T>>(), removed)
+        };
+        self.stats.retained_events -= events;
+        self.stats.retained_event_bytes -= bytes;
+        self.stats.retained_batches = self.batches.len();
+        self.stats.discarded_events = self.stats.discarded_events.saturating_add(events as u64);
         self.version = next_version;
         Ok(removed)
     }

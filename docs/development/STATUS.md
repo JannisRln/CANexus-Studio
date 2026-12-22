@@ -2,11 +2,21 @@
 
 ## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-071](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-073](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.
 - Implemented: **New project** creates the standard folders and those registered by built-in and approved external plugins below `canexus/`; the option **Create standard folders** switches this off. The plugin manager and `plugins inspect` show registered folders.
 - Tests: `project_folders.rs` (existing content, blocked names, links, loading), `project_folders_are_optional_portable_and_unique`, `new_projects_get_folders_of_builtin_and_approved_plugins_only`, `new_project_gets_standard_and_plugin_folders`, `project_without_standard_folders_creates_only_root_manifest`; the desktop workflow expects the folders.
-- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace tests (2939 passed, 0 failed, 64 ignored), project state; desktop workflow `--project-start` passed under Xvfb. The `canexus-signal-engine` benchmark, which does not depend on this change, ran only with 1000 symbols (`--quick`).
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace tests after merging `bc0b95a` (2949 passed, 0 failed, 64 ignored), project state. Desktop workflow `--project-start` passed under Xvfb before that merge. The `canexus-signal-engine` benchmark, which does not depend on this change, ran only with 1000 symbols (`--quick`).
 - Remaining: file dialogs do not start in the new folders yet; native Windows check, CI.
+
+## DEV-008 / DEV-025 — Discard measurement data, clear one Trace, Age in the Time column (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/cool-thompson-pix5dw`; base `1c094f9`. Owned scope: `TraceHistory::discard_through`, discard in Studio `capture.rs`, `trace_clear.rs`, Trace toolbar and `Column::Age` in the built-in profiles. DEV-DEC-071.
+- Implemented: **Discard…** beside Record (also Measurement menu and command palette) deletes the captured frames, their disk history and the decoded signal history after a confirmation. While capturing, capture continues with an empty history. Recording files are kept. Not available during replay.
+- Implemented: the delete icon in a Trace toolbar hides everything captured so far in that Trace only; its context menu shows the frames again. It frees no RAM. Jumping to a cleared frame also shows them again.
+- Implemented: in Fixed mode the **Age** button switches the Time column between timestamp and age; saved per Trace. Sorting and filters still use the time. The separate Age column remains only for plugin views.
+- Tests: `a_discard_is_neither_eviction_nor_loss_and_later_batches_continue`, `discarding_releases_the_history_while_running_and_after_stop`, `the_discard_dialog_deletes_only_after_confirmation`, `clear_commands_act_on_the_followed_trace_only`, `clearing_one_view_leaves_the_other_and_can_be_undone`, `a_query_skips_frames_cleared_from_the_view`, `a_cleared_live_view_restarts_its_counts_and_stays_incremental`, `age_replaces_the_timestamp_in_the_same_column`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests with all targets (1232 passed, 9 ignored after merging main `df2bb17` in the Studio binary; no failures), project state. Manual (Xvfb, software GL, `--demo-workspace`): Age switch, clearing one Trace, discarding while capturing and after Stop.
+- Remaining: manual check with disk history and a real bus, native Windows check, CI.
 
 ## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
 
