@@ -57,7 +57,7 @@ pub enum Ty {
     Pointer(TypeId),
 }
 
-/// A variable or a namespace in a compilation unit.
+/// A variable or a scope in a compilation unit.
 #[derive(Clone, Debug)]
 pub enum Item {
     Variable {
@@ -67,6 +67,15 @@ pub enum Item {
     },
     Namespace {
         name: String,
+        items: Vec<Item>,
+    },
+    /// A function with its local variables.
+    Function {
+        name: String,
+        items: Vec<Item>,
+    },
+    /// An unnamed lexical block inside a function.
+    Block {
         items: Vec<Item>,
     },
 }
@@ -208,6 +217,8 @@ const A_POINTER: u8 = 14;
 const A_NAMESPACE: u8 = 15;
 const A_UNION: u8 = 16;
 const A_UNION_ANON: u8 = 17;
+const A_FUNCTION: u8 = 18;
+const A_BLOCK: u8 = 19;
 
 fn abbrevs() -> Vec<u8> {
     const STRP: u8 = 0x0e;
@@ -257,6 +268,8 @@ fn abbrevs() -> Vec<u8> {
         (A_NAMESPACE, 0x39, true, &[(NAME, STRP)]),
         (A_UNION, 0x17, true, &[(NAME, STRP), (SIZE, UDATA)]),
         (A_UNION_ANON, 0x17, true, &[(SIZE, UDATA)]),
+        (A_FUNCTION, 0x2e, true, &[(NAME, STRP)]),
+        (A_BLOCK, 0x0b, true, &[]),
     ];
     let mut out = Vec::new();
     for &(code, tag, children, attributes) in table {
@@ -412,6 +425,17 @@ impl Writer {
                 Item::Namespace { name, items } => {
                     self.info.push(A_NAMESPACE);
                     self.strp(name);
+                    self.items(fixture, items);
+                    self.info.push(0);
+                }
+                Item::Function { name, items } => {
+                    self.info.push(A_FUNCTION);
+                    self.strp(name);
+                    self.items(fixture, items);
+                    self.info.push(0);
+                }
+                Item::Block { items } => {
+                    self.info.push(A_BLOCK);
                     self.items(fixture, items);
                     self.info.push(0);
                 }

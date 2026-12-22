@@ -1205,23 +1205,28 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.page_epoch = self.page_epoch.wrapping_add(1);
     }
 
-    /// Seeks to `relative_ns` after the first frame and clears the Trace window.
-    pub fn seek(&mut self, now: Duration, relative_ns: u64) {
-        let target = self
-            .first_ns
-            .saturating_add(relative_ns.min(self.duration_ns));
-        self.clear_window();
+    /// Discards decoded samples and message timing after a position jump.
+    fn restart_measurements(&mut self) {
         if let Some(feed) = &self.signals {
             feed.reset();
         }
         if let Some(decoder) = &mut self.xcp {
             decoder.clear();
         }
+        self.timing.restart();
+        self.timing_dirty = true;
+    }
+
+    /// Seeks to `relative_ns` after the first frame and clears the Trace window.
+    pub fn seek(&mut self, now: Duration, relative_ns: u64) {
+        let target = self
+            .first_ns
+            .saturating_add(relative_ns.min(self.duration_ns));
+        self.clear_window();
+        self.restart_measurements();
         if let Some(triggers) = &mut self.triggers {
             triggers.jumped();
         }
-        self.timing.restart();
-        self.timing_dirty = true;
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -1240,17 +1245,10 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.range_error = None;
                 // The position may have snapped into the new range.
                 self.clear_window();
-                if let Some(feed) = &self.signals {
-                    feed.reset();
-                }
-                if let Some(decoder) = &mut self.xcp {
-                    decoder.clear();
-                }
+                self.restart_measurements();
                 if let Some(triggers) = &mut self.triggers {
                     triggers.jumped();
                 }
-                self.timing.restart();
-                self.timing_dirty = true;
             }
             Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
             Err(error) => self.range_error = Some(error),
@@ -1279,17 +1277,25 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 None
             }
         };
+        // A loop wrap moves the timeline back like a seek. Samples of the
+        // finished pass would otherwise make every later one out of order.
+        // Triggers detect the wrap themselves and still see its last frames.
+        let wrap = self.engine.last_poll_wrap();
+        if wrap.is_some() {
+            self.restart_measurements();
+        }
+        let start = wrap.unwrap_or(0).min(self.scratch.len());
         if !self.scratch.is_empty() {
             self.dirty = true;
             if let Some(feed) = &self.signals {
                 let first = self.first_ns;
                 feed.submit_timeline(
-                    self.scratch
+                    self.scratch[start..]
                         .iter()
                         .map(|frame| (frame.observed, frame.timeline_ns.saturating_sub(first))),
                 );
                 if let Some(decoder) = &mut self.xcp {
-                    for frame in &self.scratch {
+                    for frame in &self.scratch[start..] {
                         decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
                     }
                     for (batch, timeline) in decoder.take_batches() {
@@ -1304,7 +1310,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             self.timing.refresh();
             // No period may span a record the reader skipped.
             let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
-            for (index, frame) in self.scratch.iter().enumerate() {
+            while gaps.next_if(|&gap| gap < start).is_some() {}
+            for (index, frame) in self.scratch.iter().enumerate().skip(start) {
                 if gaps.next_if_eq(&index).is_some() {
                     self.timing.note_gap();
                 }
@@ -2449,6 +2456,113 @@ mod tests {
         assert_eq!(samples[0].t, 0.001);
         assert_eq!(samples[18].value(), 29.0);
         assert_eq!(samples[18].t, 0.019);
+    }
+
+    /// Every pass of a loop must decode again: DBC signals and both XCP
+    /// acquisitions of the recording.
+    #[test]
+    fn loop_playback_decodes_every_pass_of_a_multi_acquisition_recording() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            recording_fixtures::{record_frames, xcp_context},
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        use canexus_core::{
+            can::{CanFrameFlags, CanId},
+            event::EventDirection,
+        };
+        // Two acquisitions of one ECU signal: START responses at 0 and 10.
+        // All other frames are DTOs, except the DBC message at 5 and 15.
+        let mut frames: Vec<_> = (0..20).map(frame).collect();
+        for (sequence, event) in frames.iter_mut().enumerate() {
+            let (id, data) = match sequence {
+                0 | 10 => (0x601, vec![0xff, 4]),
+                5 | 15 => (0x100, vec![sequence as u8]),
+                _ => (0x601, vec![4, sequence as u8 * 2, 0]),
+            };
+            event.channel = ChannelId::new(1);
+            event.direction = EventDirection::Rx;
+            event.value = CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                data.len() as u8,
+                &data,
+            )
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut player = player(open(&record_frames(dir.path(), &frames, 1 << 20)).unwrap());
+        player
+            .set_xcp_contexts(vec![xcp_context(0), xcp_context(10)])
+            .unwrap();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        hub.set_active_origin(FeedOrigin::Replay);
+        player
+            .set_signal_feed(Some(hub.feed(FeedOrigin::Replay)))
+            .unwrap();
+        let dbc = "BO_ 256 M: 1 X\n SG_ V : 0|8@1+ (1,0) [0|255] \"\" X\n";
+        let mut library = DbcLibrary::default();
+        let dbc_id = library.allocate_id();
+        library
+            .add(
+                import_text(dbc_id, "t".into(), None, dbc, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let slots = library.snapshot();
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&slots));
+            let id = CanId::standard(0x100).unwrap();
+            let message = &slots[0].entry.message(id).unwrap().message;
+            let meta = SeriesMeta::new(dbc_id.get(), id, message, &message.signals[0]);
+            state.select(meta).unwrap();
+        });
+        // Sample times in ms per series, once the decoder has caught up.
+        let times = |expected: &[&[u64]]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut found: Vec<Vec<u64>> = hub.with_state(|state| {
+                    state
+                        .series()
+                        .iter()
+                        .map(|series| {
+                            let samples = series.samples();
+                            samples.iter().map(|s| (s.t * 1e3).round() as u64).collect()
+                        })
+                        .collect()
+                });
+                found.sort();
+                if found == expected {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{found:?} != {expected:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let at = |ms: u64| Duration::from_millis(ms);
+        player.set_loop(at(0), true);
+        player.play(at(0));
+        // The first poll announces the recorded ECU signal.
+        player.poll(at(0));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ecu_signal = loop {
+            if let Some(meta) = hub.with_state(|state| state.xcp_catalog().pop()) {
+                break meta;
+            }
+            assert!(Instant::now() < deadline, "no XCP catalog announced");
+            thread::sleep(Duration::from_millis(5));
+        };
+        hub.with_state(|state| state.select(ecu_signal)).unwrap();
+        // The second acquisition replaces the first one within a pass. Every
+        // later pass starts with the first one again.
+        for pass in 0..3 {
+            let base = 19 * pass;
+            player.poll(at(base + 6));
+            times(&[&[1, 2, 3, 4, 6], &[5]]);
+            player.poll(at(base + 18));
+            times(&[&[5, 15], &[11, 12, 13, 14, 16, 17, 18]]);
+            assert_eq!(player.status(at(base + 18)).loop_iterations, pass);
+        }
     }
 
     #[test]

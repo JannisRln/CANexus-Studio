@@ -41,6 +41,8 @@ pub(super) struct View {
     pub favorites: BTreeSet<usize>,
     pub only_favorites: bool,
     pub access: Access,
+    /// List function variables without a fixed address; off by default.
+    pub locals: bool,
     pub ecu: Option<String>,
     pub suggest: Option<super::resolution::Evidence>,
     pub reveal: Option<usize>,
@@ -256,6 +258,13 @@ impl Index {
     /// Whether a row exists only as an A2L or metadata description.
     pub fn is_description(&self, id: usize) -> bool {
         self.annotations.descriptive(id as u64).is_some()
+    }
+
+    /// Whether this is a function variable without a fixed address.
+    pub fn is_local(&self, id: usize) -> bool {
+        self.signals()
+            .metadata(self.id(id))
+            .is_ok_and(|meta| meta.local)
     }
 
     /// Ancestors of a row, from its parent up to the root.
@@ -515,6 +524,9 @@ pub(super) struct Page {
     pub build_id: Option<Vec<u8>>,
     pub epk: Option<canexus_core::xcp::identity::EpkCandidate>,
     pub total: usize,
+    /// Matches among hidden function locals; counted only if nothing else
+    /// matches.
+    pub hidden_locals: usize,
     pub candidates: Vec<Candidate>,
     pub filtered_tree: Vec<usize>,
     /// Rows of candidates, the outline, candidate ancestors and marks.
@@ -592,6 +604,8 @@ pub(super) fn inspect(
     };
     let mut search = SearchQuery::new(&request.filter, &view.options);
     search.access = view.access.into();
+    // A replacement for a saved reference may itself be a function local.
+    search.locals = view.locals || view.suggest.is_some();
     // Numeric subscripts request an exact concrete path. Otherwise search
     // the generic hierarchy; a wildcard result is never a binding.
     let explicit = view.options.mode != engine::SearchMode::Regex
@@ -710,6 +724,23 @@ pub(super) fn inspect(
             .collect::<Vec<_>>();
         (page.total, candidates)
     };
+    let hidden_locals = if total == 0 && !search.locals {
+        let mut hidden = search;
+        hidden.locals = true;
+        hidden.secondary = None;
+        let options = SearchOptions {
+            offset: 0,
+            limit: 1,
+            ..options
+        };
+        let page = index
+            .engine
+            .search(&hidden, &options)
+            .map_err(|e| engine_error(e, cancelled))?;
+        usize::try_from(page.total).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
     retained.extend(candidates.iter().map(|(id, _)| *id));
     retained.extend(outline.iter().copied());
     let mut rows = BTreeMap::new();
@@ -745,6 +776,7 @@ pub(super) fn inspect(
         epk: index.epk.clone(),
         index,
         total: usize::try_from(total).unwrap_or(usize::MAX),
+        hidden_locals,
         candidates,
         filtered_tree: outline.into_iter().collect(),
         rows: Rows(rows),

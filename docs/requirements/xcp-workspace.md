@@ -35,6 +35,8 @@ Owner amendment 2026-12-21 ([DEV-DEC-056](../development/DECISIONS.md)): ECU con
 
 Signal picker (2026-12-22, follows [DEV-DEC-056](../development/DECISIONS.md)): plots and value displays offer "+ Signal" to add DBC signals or ECU variables to exactly that display, so a page needs no Symbol Explorer to get measured values in. The Symbol Explorer remains for browsing, the tree and resolution work; both use one firmware index.
 
+Owner amendment 2026-12-22 ([DEV-DEC-066](../development/DECISIONS.md)): in REQ-XCP-UX-004/005, function variables without a fixed address (stack, register) are listed only after an explicit opt-in in the Symbol Explorer. Static function variables stay listed like global ones; other non-addressable symbols remain visible with reasons.
+
 ## Accepted modular project requirements (cross-module, P0)
 
 Extend ADR-014's page discovery to optional ECU definitions, alias groups, semantic metadata groups, calibration datasets and measurement profiles, with script/test discovery coordinated through their existing approved runtime/discovery contracts. Other modules use the same typed resource/discovery and persistence infrastructure where applicable.
