@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-026 / DEV-025 — Plugins compute their own Trace columns (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: plugins shall implement their own views for the Trace widget); branch `claude/sleepy-ride-33z2h5`; base `09f322d`, main `bc0b95a` merged. Owned scope: `plugin_host/{wire,trace_view}`, `panel_session.rs`, Studio `trace_values.rs`, Trace column and Plugin Manager integration, `sdk/native` Trace View example. REQ-TRACE-067 partial, REQ-PLG-004/012.
+- Before: a plugin view could only choose and rename host columns. Now it may also declare typed value columns that the plugin computes for the displayed CAN frames; see the [semantic Trace register](DEV-025-semantic-trace.md#columns-computed-by-plugins-2026-12-22) and the [SDK README](../../sdk/native/README.md#trace-views).
+- Needs `receive_capture` in the package and a separate consent at each activation. [DEV-DEC-073](DECISIONS.md) is Proposed: owner approval is needed before merge, because native plugins can read displayed frames for the first time.
+- Local Linux (1.100.0) with main `bc0b95a` merged: formatting, workspace Clippy with `-D warnings`, all workspace test targets (2950 passed, 0 failed, 65 ignored), project state, SDK Python and Rust tests, and the ignored `sdk_preview` tests with packages built here (4 passed). After the final column width change only the `canexus-studio` tests were repeated.
+- Manual (Xvfb, software GL, demo project with virtual capture, C example package): activation with and without frame consent, Fixed and Chronological, pause, tooltips. With Follow at about 1,000 frames/s the values stay pending because rows scroll past faster than they are computed; they appear as soon as the Trace is paused.
+- Remaining: owner decision on DEV-DEC-073, CI, native Windows check, performance measurement, and the parts of REQ-TRACE-067 listed as open in the register.
+
 ## DEV-008 / DEV-025 — Discard measurement data, clear one Trace, Age in the Time column (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/cool-thompson-pix5dw`; base `1c094f9`. Owned scope: `TraceHistory::discard_through`, discard in Studio `capture.rs`, `trace_clear.rs`, Trace toolbar and `Column::Age` in the built-in profiles. DEV-DEC-071.
