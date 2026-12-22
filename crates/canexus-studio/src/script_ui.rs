@@ -2408,7 +2408,9 @@ canexus.run()
         ui.set_project(Some(&project));
         settle(&mut ui, &|ui| ui.saved_preferences.is_some());
         assert!(!store.exists(), "opening a project stores nothing");
-        ui.interpreter = "/usr/bin/python3".into();
+        // Only the path form matters; it differs per platform.
+        let interpreter = local.path().join("python").display().to_string();
+        ui.interpreter.clone_from(&interpreter);
         ui.rows[0].enable(false);
         settle(&mut ui, &|ui| {
             ui.preference_job.is_none()
@@ -2418,7 +2420,7 @@ canexus.run()
         let mut again = ScriptUi::with_store(Some(store));
         again.set_project(Some(&project));
         settle(&mut again, &|ui| ui.saved_preferences.is_some());
-        assert_eq!(again.interpreter, "/usr/bin/python3");
+        assert_eq!(again.interpreter, interpreter);
         assert!(!again.rows[0].enabled);
     }
 }

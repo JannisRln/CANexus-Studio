@@ -166,7 +166,8 @@ impl ProjectUi {
                 .get(channel)
                 .is_some_and(|entries| entries.iter().any(|entry| entry == path))
         });
-        let saved_file = saved.library.iter().any(|entry| entry == path);
+        let saved_file =
+            saved.library.iter().any(|entry| entry == path) || is_discovered_dbc(project, path);
         let active_count = saved
             .assignments
             .iter()
@@ -577,13 +578,18 @@ impl ProjectUi {
             self.database_picker(ui, Some(path.to_owned()));
             ui.close();
         }
+        let discovered = self
+            .open
+            .as_ref()
+            .is_some_and(|project| is_discovered_dbc(project, path));
         if ds::icon_button(
             ui,
             ButtonKind::Destructive,
             ToolbarIcon::Delete,
             "Remove database…",
-            true,
+            !discovered,
         )
+        .on_disabled_hover_text("Found in the project folder; move or delete the file to remove it")
         .clicked()
         {
             view.confirm_remove = Some(path.to_owned());
@@ -710,7 +716,9 @@ impl ProjectUi {
         if filtered.is_empty() {
             ds::empty_state(
                 ui,
-                if rows.is_empty() {
+                if rows.is_empty() && channel.is_none() {
+                    "No database found. Put .dbc files into the project folder or its dbc folder."
+                } else if rows.is_empty() {
                     "No database assigned"
                 } else {
                     "No matching databases"
@@ -754,6 +762,14 @@ impl ProjectUi {
             ui,
             &[
                 ("Path", path.clone()),
+                (
+                    "Source",
+                    if is_discovered_dbc(project, path) {
+                        "Found in project folder".into()
+                    } else {
+                        "Project configuration".into()
+                    },
+                ),
                 (
                     "Assigned channels",
                     if assigned.is_empty() {
@@ -972,7 +988,7 @@ impl ProjectUi {
                 self.database_picker(ui, None);
             }
             if ds::icon_button(ui, ButtonKind::Quiet, ToolbarIcon::Refresh, "Reload DBCs", reload)
-                .on_hover_text("Re-read saved project databases; save or discard pending database/channel edits first")
+                .on_hover_text("Re-read project databases and look for new files in the project folder; save or discard pending database/channel edits first")
                 .clicked()
             {
                 self.request_database_reload();
@@ -992,12 +1008,7 @@ impl ProjectUi {
                 });
             }
             if ds::button(ui, ButtonKind::Quiet, "Discard edits", editable && dirty).clicked() {
-                self.dbc_draft = self
-                    .open
-                    .as_ref()
-                    .expect("database project open")
-                    .definition
-                    .dbcs();
+                self.dbc_draft = library_draft(self.open.as_ref().expect("database project open"));
                 self.dbc_message = None;
             }
             ui.separator();
@@ -1128,7 +1139,7 @@ impl ProjectUi {
                             "Remove {} and all its channel assignments from the project?",
                             name(&path)
                         ));
-                        ui.weak("The DBC file on disk is kept. Save Project applies the change.");
+                        ui.weak("The DBC file on disk is kept. A file in the project folder or its dbc folder stays available. Save Project applies the change.");
                         ui.horizontal(|ui| {
                             if ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
                                 close = true;
@@ -1149,7 +1160,7 @@ impl ProjectUi {
         }
     }
 
-    fn request_database_reload(&mut self) {
+    pub(super) fn request_database_reload(&mut self) {
         if self.workspace_busy()
             || self.navigation_busy()
             || self.dbc_draft_dirty()

@@ -1902,7 +1902,8 @@ def verify_project_start(restart=False):
     absent("Add widget")
     absent("Trace")
     assert manifest.is_file()
-    assert sorted(p.name for p in directory.iterdir()) == ["canexus.toml", "firmware.c"]
+    assert sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*")) == [
+        "canexus.toml", "firmware.c", "scripts", "scripts/canexus.pyi"]
 
     click_at_screen_position("+", "button")
     enter("Page file name (required)", "engine")
