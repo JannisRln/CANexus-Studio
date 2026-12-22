@@ -148,26 +148,19 @@ pub(super) struct Impact {
     pub unresolved: Vec<(usize, Option<String>)>,
 }
 
-/// The legacy access-fact rule: facts exist for selectable rows with a
-/// static address candidate, or for scalar roots without many duplicates.
+/// Access facts of an index entry. `root` is the variable, if the selector
+/// is unique and it has a static address.
 fn facts_for(
     catalog: &super::Catalog<'_>,
     selection: Option<&Selection>,
-    address: bool,
-    depth: usize,
-    expandable: bool,
+    root: Option<&canexus_core::xcp::dwarf::Node<'_>>,
 ) -> Result<ScalarFacts, String> {
     match selection {
         None => Err("No bounded, exact UTF-8 selector".into()),
-        Some(s)
-            if address
-                || (depth == 0
-                    && !expandable
-                    && catalog.variables(s.root.as_bytes()).nth(64).is_none()) =>
-        {
-            scalar_facts(catalog, s)
-        }
-        _ => Err("Unavailable location, ambiguous selector or layout limit".into()),
+        Some(s) => match root {
+            Some(root) => super::root_scalar_facts(catalog, root, s),
+            None => Err("Unavailable location, ambiguous selector or layout limit".into()),
+        },
     }
 }
 
@@ -242,6 +235,11 @@ fn shared_signals(
 impl Index {
     pub fn current(&self) -> bool {
         self.monitor.is_current()
+    }
+
+    #[cfg(test)]
+    pub fn catalog(&self) -> &super::Catalog<'_> {
+        self.catalog.borrow_dependent()
     }
 
     fn signals(&self) -> &SignalIndex {
@@ -343,8 +341,15 @@ impl Index {
             .and_then(|key| Selection::from_key(key, None));
         let catalog = self.catalog.borrow_dependent();
         let facts = match selection.as_ref() {
-            Some(s) if !meta.expandable => scalar_facts(catalog, s),
-            _ => Err("Select a supported static scalar".into()),
+            _ if meta.local => Err(
+                "Function variable without a fixed address · choose a global or static variable"
+                    .into(),
+            ),
+            _ if meta.expandable => Err("Expand this entry and choose one of its values".into()),
+            Some(s) => scalar_facts(catalog, s),
+            None => Err(
+                "Declared in an unnamed block or file · cannot be selected unambiguously".into(),
+            ),
         };
         // A persisted presentation index is not authoritative for addresses.
         let address = selection
@@ -404,13 +409,7 @@ impl Index {
                 .key
                 .cloned()
                 .and_then(|key| Selection::from_key(key, None));
-            match facts_for(
-                dwarf,
-                selection.as_ref(),
-                facts.address.is_some(),
-                facts.depth,
-                facts.expandable,
-            ) {
+            match facts_for(dwarf, selection.as_ref(), facts.root) {
                 Ok(scalar) => TemplateClass {
                     scalar: true,
                     read_only: scalar.read_only,

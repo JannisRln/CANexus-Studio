@@ -530,6 +530,59 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         Ok(layout)
     }
 
+    /// Enum layout for reading values, also from compilers that omit the
+    /// underlying type (DWARF 2/3).
+    ///
+    /// Signedness is not guessed: without evidence the storage is the raw
+    /// unsigned value. Enumerators whose raw value would then depend on the
+    /// signedness are left out, so that no value gets a wrong name, and an
+    /// enum with a negative enumerator stays unavailable.
+    pub fn readable_enum(&self, id: DieId) -> Result<EnumLayout<'elf>, LayoutError> {
+        match self.layout(id) {
+            Ok(TypeLayout {
+                shape: TypeShape::Enumeration(layout),
+                ..
+            }) => return Ok(layout),
+            Ok(_) => return Err(LayoutError::Unsupported),
+            Err(LayoutError::MissingEvidence) => {}
+            Err(error) => return Err(error),
+        }
+        let (node, _) = self.definition(id)?;
+        if node.kind != Kind::Enumeration
+            || node.encoding != Fact::Missing
+            || node.type_ref != Fact::Missing
+        {
+            return Err(LayoutError::MissingEvidence);
+        }
+        let storage =
+            IntegerLayout::new(number(node.byte_size)?, false, self.catalog.byte_order())?;
+        let mut variants = Vec::new();
+        for child in self.catalog.children(node.id) {
+            if child.kind != Kind::Enumerator {
+                continue;
+            }
+            let name = child.name.ok_or(LayoutError::MissingEvidence)?;
+            let raw = number(child.constant)?;
+            let ambiguous = child
+                .constant_bits
+                .is_some_and(|bits| raw >> (bits - 1) != 0);
+            let value = IntegerValue::Unsigned(raw);
+            storage.checked_bits(value)?;
+            if ambiguous {
+                continue;
+            }
+            variants
+                .try_reserve(1)
+                .map_err(|_| LayoutError::AllocationFailed)?;
+            variants.push(Enumerator {
+                die: child.id,
+                name,
+                value,
+            });
+        }
+        Ok(EnumLayout { storage, variants })
+    }
+
     /// Resolve a type's definition without expanding arrays or following pointers.
     pub fn layout(&self, id: DieId) -> Result<TypeLayout<'elf>, LayoutError> {
         let (node, read_only) = self.definition(id)?;

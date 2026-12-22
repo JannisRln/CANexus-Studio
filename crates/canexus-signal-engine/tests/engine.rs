@@ -19,7 +19,7 @@ fn expected_signals(f: &canexus_signal_engine::fixture::Fixture) -> u64 {
     fn walk(f: &canexus_signal_engine::fixture::Fixture, list: &[Item]) -> u64 {
         list.iter()
             .map(|item| match item {
-                Item::Variable { ty, .. } => count_signals(f, *ty),
+                Item::Variable { ty, .. } | Item::Extern { ty, .. } => count_signals(f, *ty),
                 Item::Namespace { items, .. }
                 | Item::Function { items, .. }
                 | Item::Block { items } => walk(f, items),
