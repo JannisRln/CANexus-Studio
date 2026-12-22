@@ -263,6 +263,9 @@ struct Trace {
     /// opposite edge has arrived; keeps the rows next to the page boundary
     /// in view instead of jumping to an arbitrary offset.
     edge_landing: Option<PageEdge>,
+    /// Vertical offset of the chronological table in the last frame; tells
+    /// scrolling up from rows arriving below the viewport.
+    last_offset: f32,
     /// Whether this view's filter row is shown. Per view and transient; the
     /// Comparison Trace starts collapsed to leave rows visible in small windows.
     filters_open: bool,
@@ -318,6 +321,7 @@ impl Default for Trace {
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
             edge_landing: None,
+            last_offset: 0.0,
             filters_open: false,
             columns_open: false,
             tool_edge: trace_filter_ui::Edge::Left,
@@ -793,15 +797,6 @@ fn trace_scroll_id_salt(mode: TraceMode) -> &'static str {
     }
 }
 
-fn should_queue_follow_scroll(
-    mode: TraceMode,
-    follow: bool,
-    sort: Column,
-    descending: bool,
-) -> bool {
-    follow && mode == TraceMode::Chronological && sort == Column::Sequence && !descending
-}
-
 fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
     trace.columns = preset.columns.clone();
     trace.selected_preset = preset.name.clone();
@@ -937,6 +932,8 @@ struct TableResources<'a> {
     timing: Option<&'a msg_timing::TimingSnapshot>,
     /// Folder of the open project, the default export location.
     project_dir: Option<&'a Path>,
+    /// The view is frozen, so scrolling must not load other pages.
+    frozen: bool,
 }
 
 struct PresetUi<'a> {
@@ -1740,7 +1737,7 @@ impl Panels<'_> {
             ui.push_id(mode == TraceMode::Fixed, |ui| {
                 Self::trace_view(
                     ui,
-                    snapshot,
+                    (snapshot, frozen),
                     mode,
                     trace,
                     inspector_source,
@@ -2145,13 +2142,10 @@ impl Panels<'_> {
                 mode == TraceMode::Chronological,
                 egui::Checkbox::new(&mut controls.follow, "Follow"),
             );
-            if response.changed() {
-                trace.jump_to_live_pending = should_queue_follow_scroll(
-                    mode,
-                    controls.follow,
-                    controls.sort,
-                    controls.descending,
-                );
+            // Following needs the newest page, sequence order and a resumed
+            // view, so ticking it is the same as Jump to Live.
+            if response.changed() && controls.follow {
+                *jump_to_live = Some(*panel);
             }
             let controls = trace.controls.get_mut(mode);
             let active = FilterSummary::new(controls, mode).total();
@@ -2286,7 +2280,7 @@ impl Panels<'_> {
 
     fn trace_view(
         ui: &mut egui::Ui,
-        snapshot: &Snapshot,
+        (snapshot, frozen): (&Snapshot, bool),
         mode: TraceMode,
         trace: &mut Trace,
         inspector_source: &mut Panel,
@@ -2348,6 +2342,7 @@ impl Panels<'_> {
                 dbc,
                 project_dir,
                 timing,
+                frozen,
             },
         );
     }
@@ -2575,6 +2570,7 @@ impl Panels<'_> {
             dbc,
             project_dir,
             timing,
+            frozen,
         } = resources;
         trace.sync_selection(&snapshot.rows);
         ui.add_space(2.0);
@@ -2911,7 +2907,8 @@ impl Panels<'_> {
             // Scrolling past either end of a sequence page loads the adjacent
             // retained page (live history or disk spill), like Older/Newer page.
             let page_index = usize::from(*panel == Panel::ComparisonTrace);
-            let edge_paging = snapshot.query[page_index].is_none()
+            let edge_paging = !frozen
+                && snapshot.query[page_index].is_none()
                 && mode == TraceMode::Chronological
                 && controls.sort == Column::Sequence;
             let descending = controls.descending;
@@ -3440,16 +3437,30 @@ for candidate in rows.iter().filter(|candidate| {
                     trace.edge_landing = Some(edge.opposite());
                     trace.controls.get_mut(mode).follow = false;
                     ui.ctx().request_repaint();
+                } else if edge == PageEdge::Bottom && !descending && !follow {
+                    // No newer page: scrolling reached the live end again.
+                    trace.jump_to_live();
+                    ui.ctx().request_repaint();
                 }
             }
+            let offset = scroll_output.state.clamped_offset().y;
             if left_vertical_end(
                 follow,
                 scroll_output.content_size.y,
                 scroll_output.inner_rect.height(),
-                scroll_output.state.clamped_offset().y,
+                offset,
             )
             {
-                trace.controls.get_mut(mode).follow = false;
+                if offset < trace.last_offset {
+                    trace.controls.get_mut(mode).follow = false;
+                } else {
+                    // Rows arrived while the wheel released the end: stay there.
+                    trace.jump_to_live_pending = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+            if mode == TraceMode::Chronological {
+                trace.last_offset = offset;
             }
         });
     }
@@ -10590,17 +10601,19 @@ mod tests {
         assert_eq!(app.layout, before);
     }
 
+    /// Collects every painted text with its place.
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
     #[test]
     fn setup_dialog_keeps_actions_on_screen_in_every_section_and_size() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let snapshot = Snapshot::default();
         let demo = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -12605,6 +12618,187 @@ mod tests {
         assert!(trace.controls.get(TraceMode::Fixed).follow);
     }
 
+    /// Chronological page `first..=last` of a session holding `0..=newest`.
+    fn live_page(first: u64, last: u64, newest: u64, anchor: SequenceAnchor) -> Snapshot {
+        let template = captured_fixture().rows[0];
+        Snapshot {
+            rows: (first..=last)
+                .map(|sequence| {
+                    let mut event = template;
+                    event.id.sequence = sequence;
+                    event
+                })
+                .collect(),
+            anchors: [anchor, SequenceAnchor::Latest],
+            oldest: Some(0),
+            newest: Some(newest),
+            ..Snapshot::default()
+        }
+    }
+
+    /// Draws one Trace frame with the pointer over the rows, optionally turning
+    /// the wheel; returns the view a Jump to Live was requested for and the
+    /// painted texts.
+    fn trace_frame(
+        context: &egui::Context,
+        trace: &mut Trace,
+        snapshot: &Snapshot,
+        frozen: bool,
+        mut events: Vec<egui::Event>,
+        wheel: f32,
+    ) -> (Option<Panel>, Vec<(String, egui::Rect)>) {
+        if wheel != 0.0 {
+            events.push(egui::Event::PointerMoved(egui::pos2(300.0, 250.0)));
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, wheel),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let (mut source, mut jump, mut freeze) = (Panel::Trace, None, None);
+        let (mut presets, mut name) = (Vec::new(), String::new());
+        let (mut message, mut other) = (None, String::new());
+        let mut output = context.run_ui(input, |ui| {
+            let preset_ui = PresetUi {
+                presets: &mut presets,
+                name: &mut name,
+                message: &mut message,
+                other_selected_preset: &mut other,
+                dbc: &[],
+                explorer_scope: (0, 0),
+                project_dir: None,
+                timing: None,
+            };
+            Panels::trace(
+                ui,
+                (snapshot, 0, frozen),
+                trace,
+                &Panel::Trace,
+                &mut source,
+                preset_ui,
+                (&mut jump, &mut freeze),
+            );
+        });
+        output.textures_delta.clear();
+        let mut painted = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut painted);
+        }
+        (jump, painted)
+    }
+
+    fn follows(trace: &Trace) -> bool {
+        trace.controls.get(TraceMode::Chronological).follow
+    }
+
+    #[test]
+    fn scrolling_down_at_the_live_end_keeps_following_a_growing_trace() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let mut trace = Trace::default();
+        let latest = SequenceAnchor::Latest;
+        let mut newest = 99;
+        for step in 0..40 {
+            let wheel = if step > 3 { -1.0 } else { 0.0 };
+            newest += 5;
+            let page = live_page(0, newest, newest, latest);
+            trace_frame(&context, &mut trace, &page, false, Vec::new(), wheel);
+            assert!(follows(&trace), "paused at step {step}");
+        }
+        // Scrolling up still pauses.
+        for _ in 0..6 {
+            newest += 5;
+            let page = live_page(0, newest, newest, latest);
+            trace_frame(&context, &mut trace, &page, false, Vec::new(), 40.0);
+        }
+        assert!(!follows(&trace));
+        assert_eq!(trace.page_anchor, latest);
+    }
+
+    #[test]
+    fn scrolling_down_to_the_newest_page_resumes_following() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let anchor = SequenceAnchor::AtOrAfter(100);
+        let mut trace = Trace {
+            page_anchor: anchor,
+            ..Trace::default()
+        };
+        trace.controls.get_mut(TraceMode::Chronological).follow = false;
+        // Newer events exist: the next page is loaded, still paused.
+        let page = live_page(100, 104, 200, anchor);
+        trace_frame(&context, &mut trace, &page, false, Vec::new(), 0.0);
+        trace_frame(&context, &mut trace, &page, false, Vec::new(), -20.0);
+        let anchor = SequenceAnchor::AtOrAfter(105);
+        assert_eq!(trace.page_anchor, anchor);
+        assert!(!follows(&trace));
+        // This page ends at the newest event: back to the live end.
+        let page = live_page(105, 109, 109, anchor);
+        trace_frame(&context, &mut trace, &page, false, Vec::new(), 0.0);
+        trace_frame(&context, &mut trace, &page, false, Vec::new(), -20.0);
+        assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
+        assert!(follows(&trace));
+    }
+
+    #[test]
+    fn scrolling_a_frozen_trace_never_changes_its_page() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let mut trace = Trace::default();
+        let page = live_page(100, 104, 104, SequenceAnchor::Latest);
+        trace_frame(&context, &mut trace, &page, true, Vec::new(), 0.0);
+        trace_frame(&context, &mut trace, &page, true, Vec::new(), 20.0);
+        assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
+        assert!(follows(&trace));
+    }
+
+    #[test]
+    fn ticking_follow_returns_to_the_live_end() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let anchor = SequenceAnchor::Before(105);
+        let mut trace = Trace {
+            page_anchor: anchor,
+            ..Trace::default()
+        };
+        trace.controls.get_mut(TraceMode::Chronological).follow = false;
+        let page = live_page(100, 104, 200, anchor);
+        let (_, painted) = trace_frame(&context, &mut trace, &page, false, Vec::new(), 0.0);
+        let pos = painted
+            .iter()
+            .find(|(text, _)| text == "Follow")
+            .expect("Follow checkbox")
+            .1
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = vec![egui::Event::PointerMoved(pos), button(true)];
+        trace_frame(&context, &mut trace, &page, false, press, 0.0);
+        let (jump, _) = trace_frame(&context, &mut trace, &page, false, vec![button(false)], 0.0);
+        assert_eq!(jump, Some(Panel::Trace), "same as Jump to Live");
+        // Unticking only pauses.
+        trace.jump_to_live();
+        let page = live_page(100, 104, 104, SequenceAnchor::Latest);
+        trace_frame(&context, &mut trace, &page, false, vec![button(true)], 0.0);
+        let (jump, _) = trace_frame(&context, &mut trace, &page, false, vec![button(false)], 0.0);
+        assert_eq!(jump, None);
+        assert!(!follows(&trace));
+    }
+
     #[test]
     fn wheel_past_an_edge_is_detected_only_at_that_edge() {
         // Up at the top and down at the bottom push past the page.
@@ -12678,40 +12872,6 @@ mod tests {
             trace_scroll_id_salt(TraceMode::Chronological),
             trace_scroll_id_salt(TraceMode::Fixed)
         );
-    }
-
-    #[test]
-    fn explicit_follow_queues_end_scroll_only_for_live_chronological_order() {
-        assert!(should_queue_follow_scroll(
-            TraceMode::Chronological,
-            true,
-            Column::Sequence,
-            false,
-        ));
-        assert!(!should_queue_follow_scroll(
-            TraceMode::Chronological,
-            true,
-            Column::Id,
-            false,
-        ));
-        assert!(!should_queue_follow_scroll(
-            TraceMode::Chronological,
-            true,
-            Column::Sequence,
-            true,
-        ));
-        assert!(!should_queue_follow_scroll(
-            TraceMode::Fixed,
-            true,
-            Column::Sequence,
-            false,
-        ));
-        assert!(!should_queue_follow_scroll(
-            TraceMode::Chronological,
-            false,
-            Column::Sequence,
-            false,
-        ));
     }
 
     #[test]
@@ -13345,6 +13505,7 @@ mod tests {
                                 dbc: &dbc,
                                 project_dir: None,
                                 timing: None,
+                                frozen: false,
                             },
                         );
                     });
@@ -13460,6 +13621,7 @@ mod tests {
                             dbc: &dbc,
                             project_dir: None,
                             timing: None,
+                            frozen: false,
                         },
                     );
                 });
@@ -13509,6 +13671,7 @@ mod tests {
                             dbc: &dbc,
                             project_dir: None,
                             timing: None,
+                            frozen: false,
                         },
                     );
                 });

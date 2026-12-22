@@ -1,12 +1,13 @@
 # Implementation status
 
-## DEV-025 — CANopen Monitor merged into the Network Explorer (2026-12-22)
+## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request); branch `claude/festive-ptolemy-58ghf7`; base `4a4a40b`. Owned scope: Studio `canopen_live*`, the CANopen entries in `project_pages.rs`, the CANopen phase of `packaging/test_x11_workflow.py`. REQ-OPEN-006/007 partial, DEV-DEC-069.
-- Implemented: the network tree starts with **All channels**: device overview, heartbeat timeout, faults named per channel, and Events / SDO / EMCY history of all channels with channel and node filters. The monitor widget, its renderer and its separate filters are removed. The event history has a CAN column, and capture loss shows its count.
-- Tests: `all_channels_view_keeps_channel_identity_and_reports_faults`, `independent_display_instances_and_unknown_plugin_payload_survive_capture` (now with value displays).
-- Local Linux (1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, all test targets of `canexus-studio` (1216 passed, 9 ignored in the binary), `canexus-project` and `canexus-plugin-canopen`. Native X11 `--canopen-descriptions` passed once (debug build, software GL, phase limit raised locally from 60 to 200 s). It covers the empty and virtual states, not a multi-channel hardware capture; that is covered by the synthetic render test only.
-- Remaining: native Windows check, real bus.
+- In Progress; owner/session: Claude Code session (owner report: chronological Trace stops and Follow no longer follows); branch `claude/vibrant-cori-a7rk65`; base `4a4a40b`. Owned scope: Trace paging, scrolling and Follow in Studio `main.rs`; REQ-TRACE-054, ADR-009.
+- Cause: scrolling past a page end pins the view to one 2048-row page. Ticking Follow kept that page, a manual sort or a freeze, so the view stayed still. Scrolling down at the live end while rows arrived also switched Follow off.
+- Implemented: ticking Follow does the same as Jump to Live (filters stay). Scrolling down on the newest page resumes following, also after Follow was unticked. Only scrolling up pauses Follow. Scrolling a frozen view no longer changes its page.
+- Tests (all four failed before the fix): `scrolling_down_at_the_live_end_keeps_following_a_growing_trace`, `scrolling_down_to_the_newest_page_resumes_following`, `scrolling_a_frozen_trace_never_changes_its_page`, `ticking_follow_returns_to_the_live_end`. The test of the removed `should_queue_follow_scroll` is dropped.
+- Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1220 passed, 9 ignored in the binary), project state; other crates unchanged.
+- Remaining: manual check in the running application, native Windows check, CI.
 
 ## DEV-025 — Widget icons on dock tabs (2026-12-22)
 
@@ -15,6 +16,14 @@
 - Tests: `only_the_front_tab_of_each_group_counts_as_shown`, `tab_icon_slot_stays_inside_the_tab_in_both_densities`.
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, its library and binary tests (1219 passed, 9 ignored), project state, `--craft-next-window-smoke`. Manual (Xvfb, software GL): light and dark, hover, tab change, dragging a tab to another group, demo project.
 - Remaining: native Windows check. A Craft update that changes the tab layout needs a visual check of the icon position.
+
+## DEV-025 — CANopen Monitor merged into the Network Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/festive-ptolemy-58ghf7`; base `4a4a40b`. Owned scope: Studio `canopen_live*`, the CANopen entries in `project_pages.rs`, the CANopen phase of `packaging/test_x11_workflow.py`. REQ-OPEN-006/007 partial, DEV-DEC-069.
+- Implemented: the network tree starts with **All channels**: device overview, heartbeat timeout, faults named per channel, and Events / SDO / EMCY history of all channels with channel and node filters. The monitor widget, its renderer and its separate filters are removed. The event history has a CAN column, and capture loss shows its count.
+- Tests: `all_channels_view_keeps_channel_identity_and_reports_faults`, `independent_display_instances_and_unknown_plugin_payload_survive_capture` (now with value displays).
+- Local Linux (1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, all test targets of `canexus-studio` (1216 passed, 9 ignored in the binary), `canexus-project` and `canexus-plugin-canopen`. Native X11 `--canopen-descriptions` passed once (debug build, software GL, phase limit raised locally from 60 to 200 s). It covers the empty and virtual states, not a multi-channel hardware capture; that is covered by the synthetic render test only.
+- Remaining: native Windows check, real bus.
 
 ## DEV-025 / DEV-029 — Arrays and structs by drag, simpler Symbol Explorer (2026-12-22)
 
