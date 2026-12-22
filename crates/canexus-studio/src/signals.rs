@@ -3114,7 +3114,10 @@ fn dbc_header(
             actions.push(Action::ToggleDiagnostics(id.get()));
         }
         if slot.entry.lossy_text {
-            ui.colored_label(ui.visuals().warn_fg_color, "not UTF-8: decoded lossily");
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "unknown text encoding: some characters replaced",
+            );
         }
     }
 }

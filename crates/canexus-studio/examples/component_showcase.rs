@@ -906,7 +906,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_smoke_evidence = smoke.then(|| Rc::clone(&smoke_evidence));
     let app_smoke_timed_out = smoke.then(|| Rc::clone(&smoke_timed_out));
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: canexus_studio::app_icon::main_window(egui::ViewportBuilder::default())
             .with_inner_size([1120.0, 660.0])
             .with_min_inner_size([760.0, 560.0]),
         ..Default::default()

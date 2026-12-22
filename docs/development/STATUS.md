@@ -10,6 +10,15 @@
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests with all targets (1232 passed, 9 ignored after merging main `df2bb17` in the Studio binary; no failures), project state. Manual (Xvfb, software GL, `--demo-workspace`): Age switch, clearing one Trace, discarding while capturing and after Stop.
 - Remaining: manual check with disk history and a real bus, native Windows check, CI.
 
+## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.
+- Implemented: Vector's pseudo message, Windows-1252 text, empty enum defaults, repeated signal names and signals beyond 64 bytes no longer block or flag a file wrongly; see the [import register](DEV-011-dbc-text-import.md#files-written-by-vector-tools-2026-12-22). In Trace, the interpretation of a frame without a definition shows only its bytes, without the word "Data" (owner request).
+- Tests: `dbc_vector_files.rs`, `virtual_signals_reports_read_and_import_errors_before_capture`, `unknown_frames_show_payload_without_dbc_notice`.
+- Owner files (not in the repository): four import without a finding. The J1939 file imports 546 messages and 3734 signals; it reports 110 signals beyond their message length and 35 repeated names.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2925 passed, 0 failed, 63 ignored), project state. No manual check in the running application.
+- Remaining: PGN matching for J1939 DBCs in Trace (DEV-046), native Windows check, CI.
+
 ## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-070](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
@@ -20,6 +29,17 @@
 - Fixed: drawing the discovery controls could consume the completed discovery, which skipped the automatic assignment.
 - Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1223 passed, 9 ignored in the binary), project state; other crates unchanged. Native Xvfb walkthrough: add channel, bitrate popup, manual device assignment, Save Project, 1280x800 and 740x420.
 - Remaining: Vector hardware on Windows, desktop workflow (`test_x11_workflow.py`) and CI.
+
+## DEV-025 — One product icon everywhere (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: title bar and start page show different icons, executable and taskbar have none); branch `claude/nifty-shannon-detrkr`; base `b896553`. Owned scope: `app_icon.rs` (new), `assets/icon/`, Windows resources in `build.rs`, icon entries in `packaging/`.
+- Cause: no window icon was set, so the toolkit default appeared; the start page drew its own four-node mark.
+- Owner decision (2026-12-22): an own mark, a "C" shaped like a dominant CAN bit around one participant, replaces the generic Material `hub` symbol of the V2 welcome reference. No trademark search was made; it is needed before the first public release.
+- Implemented: one geometry with the V2 `primary-container` colours draws the start page mark, the icon of main and detached windows, `canexus-studio.ico` (executable, installer) and `canexus-studio.svg` (Linux desktop entry). The executable also carries product name and version. New Windows-only build dependency `winresource` (MIT).
+- Tests: `icon_files_match_the_product_mark`, `every_window_kind_has_the_icon_and_desktop_identity`, `the_mark_has_the_same_colours_in_both_themes`. Windows packaging refuses an executable without the icon images. After changing the mark, run the ignored test `write_icon_files`.
+- Local Linux (1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1221 passed, 9 ignored in the binary) with main `1c094f9` merged, project state; other crates unchanged. Manual (Xvfb, software GL): start page, window icon and class, `--craft-next-window-smoke`, `.deb` contents. The Windows resource script was compiled with MinGW `windres` only.
+- CI on `ee7c0e6`: all jobs passed on Windows and Linux, including the MSVC release build, the embedded icon check and the installer.
+- Remaining: visual check of Explorer, taskbar and detached windows on Windows.
 
 ## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 

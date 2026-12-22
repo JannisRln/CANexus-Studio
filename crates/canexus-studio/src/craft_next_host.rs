@@ -276,10 +276,11 @@ impl Host {
                 || "Engineering workspace".to_owned(),
                 |panel| content.logical_label(&panel),
             );
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(title.clone())
-                .with_inner_size([width, height])
-                .with_min_inner_size([160.0, 100.0]);
+            let mut builder =
+                canexus_studio::app_icon::detached_window(egui::ViewportBuilder::default())
+                    .with_title(title.clone())
+                    .with_inner_size([width, height])
+                    .with_min_inner_size([160.0, 100.0]);
             if let Some([x, y, _, _]) = window.native {
                 let position = [x.round() as i32, y.round() as i32];
                 let reachable = native_monitors::page_position_reachable(position, size, monitors);

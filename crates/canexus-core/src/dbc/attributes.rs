@@ -330,6 +330,15 @@ fn parse_float(token: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
+/// Whether an `ENUM` default is the empty string without such a label.
+///
+/// Vector tools write this when no default was chosen. It leaves the
+/// attribute without a default and is not a fault of the file.
+pub(crate) fn is_unset_enum_default(kind: &DbcAttributeKind, raw: &str) -> bool {
+    matches!(kind, DbcAttributeKind::Enum(labels)
+        if raw == "\"\"" && !labels.iter().any(String::is_empty))
+}
+
 /// Type checks a raw value token against a definition.
 pub(crate) fn check_value(
     kind: &DbcAttributeKind,
