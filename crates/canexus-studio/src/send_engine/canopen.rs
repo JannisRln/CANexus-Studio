@@ -94,26 +94,44 @@ pub(crate) struct Context {
     /// channel: other channels share one capture sequence, and timestamps
     /// are synthetic. Loss is then taken from `capture_loss` only.
     pub virtual_bus: bool,
+    /// One channel of a multi-channel hardware capture: other channels share
+    /// the capture sequence. Only XCP uses such a context.
+    pub relay: bool,
 }
 
 impl Context {
     pub(super) fn healthy(self) -> bool {
-        self.health.phase == Phase::Running
-            && self.health.fault.is_none()
-            && self.health.close_fault.is_none()
-            && self
-                .health
-                .caps
-                .is_some_and(|caps| caps.transmit && !caps.shared_without_init)
-            && self.health.tx_armed
-            && self.health.bus.state == BusState::ErrorActive
-            && self.health.bus.chip_state_reports > 0
-            && self.health.bus.error_frames == 0
-            && self.health.driver_overflow_reports == 0
-            && self.health.rejected_frames == 0
-            && self.health.tx_reports_dropped == 0
-            && self.health.received_frames == self.health.submitted_frames
-            && self.capture_loss == 0
+        self.problem().is_none()
+    }
+
+    /// Why this channel cannot carry a verified diagnostic exchange.
+    pub(super) fn problem(self) -> Option<&'static str> {
+        let health = &self.health;
+        if health.phase != Phase::Running || health.fault.is_some() || health.close_fault.is_some()
+        {
+            Some("The CAN channel is not running.")
+        } else if !health.caps.is_some_and(|caps| caps.transmit) {
+            Some("The CAN channel is listen-only.")
+        } else if health.caps.is_some_and(|caps| caps.shared_without_init) {
+            Some("Another application controls this CAN channel. Close it and restart the measurement.")
+        } else if !health.tx_armed {
+            Some("Transmission is not active on this CAN channel.")
+        } else if health.bus.chip_state_reports == 0 {
+            Some("The CAN controller state is not known yet. Try again.")
+        } else if health.bus.state != BusState::ErrorActive {
+            Some("The CAN controller is error-passive or bus-off. Check wiring, termination and bit rate, then restart the measurement.")
+        } else if health.bus.error_frames != 0 {
+            Some("CAN error frames occurred on this channel. Check bit rate, wiring and termination, then restart the measurement.")
+        } else if health.driver_overflow_reports != 0
+            || health.rejected_frames != 0
+            || health.tx_reports_dropped != 0
+            || health.received_frames != health.submitted_frames
+            || self.capture_loss != 0
+        {
+            Some("Frames were lost in this measurement. Restart it to use XCP.")
+        } else {
+            None
+        }
     }
 
     pub(super) fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
@@ -756,6 +774,7 @@ mod tests {
                 queue_empty: self.bridge.backend().borrow().queued.is_empty(),
                 capture_loss: self.loss,
                 virtual_bus: false,
+                relay: false,
             });
         }
 
@@ -1217,6 +1236,129 @@ mod tests {
         assert_eq!(f.engine.probe_status().probe, Some(probe()));
     }
 
+    /// Evidence of one channel of a multi-channel capture: `delivered` counts
+    /// in the worker's own sequence.
+    fn relay_tick(f: &mut Fixture, now: u64, delivered: Option<u64>) {
+        f.health.tx_armed = true;
+        f.engine.update_xcp_relay(
+            Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: f.health,
+                queue_empty: f.bridge.backend().borrow().queued.is_empty(),
+                capture_loss: f.loss,
+                virtual_bus: false,
+                relay: true,
+            },
+            delivered,
+        );
+        let emissions = f.engine.step(ms(now), 16);
+        f.bridge.execute(&mut f.engine, emissions, ms(now));
+    }
+
+    fn other_channel(f: &mut Fixture, id: u16, at: u64) {
+        let mut event = f.event(EventDirection::Rx, frame(id, &[0xff, 0]), at);
+        event.channel = ChannelId::new(CHANNEL.get() + 1);
+        event.id.sequence += 1000;
+        f.engine.feed_frames(&[event], ms(at));
+    }
+
+    #[test]
+    fn xcp_check_runs_on_one_busy_channel_of_a_multi_channel_capture() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        let mut f = Fixture::new();
+        relay_tick(&mut f, 0, Some(0));
+        f.engine.begin_probe(probe(), ms(0));
+        relay_tick(&mut f, 1, Some(0));
+        // Even the session's own IDs on another channel are not its traffic.
+        other_channel(&mut f, 0x600, 2);
+        other_channel(&mut f, 0x601, 3);
+        let newest = f.health.last_received_sequence.unwrap();
+        f.empty_poll();
+        // Frames up to the empty driver queue are still on their way.
+        relay_tick(&mut f, 250, Some(newest - 1));
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        // Newer traffic, never fully caught up, does not hold the session.
+        f.health.last_received_sequence = Some(newest + 5);
+        f.empty_poll();
+        relay_tick(&mut f, 260, Some(newest));
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        for (at, request, reply) in [
+            (270, &[0xff, 0][..], &[0xff, 1, 0, 8, 8, 0, 1, 1][..]),
+            (280, &[0xfe], &[0xff]),
+        ] {
+            let sent = f.accept(at);
+            assert_eq!(sent.data(), request);
+            f.observe(EventDirection::Tx, sent, at + 1);
+            other_channel(&mut f, 0x601, at + 2);
+            f.observe(EventDirection::Rx, frame(0x601, reply), at + 3);
+            f.empty_poll();
+            let newest = f.health.last_received_sequence;
+            relay_tick(&mut f, at + 4, newest);
+        }
+        assert!(
+            matches!(f.engine.probe_status().phase, XcpPhase::Verified(_)),
+            "{:?}",
+            f.engine.probe_status()
+        );
+        // The finished result can be cleared before the same test is repeated.
+        f.engine.apply(TxCommand::XcpForget(probe()), ms(300));
+        assert_eq!(f.engine.probe_status().phase, XcpPhase::Idle);
+    }
+
+    #[test]
+    fn xcp_refusals_name_the_channel_problem() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for (case, expected) in [
+            (0, "listen-only"),
+            (1, "error frames"),
+            (2, "error-passive"),
+            (3, "Frames were lost"),
+        ] {
+            let mut f = Fixture::new();
+            match case {
+                0 => {
+                    f.health.caps = Some(ChannelCaps {
+                        transmit: false,
+                        shared_without_init: false,
+                    });
+                }
+                1 => f.health.bus.error_frames = 1,
+                2 => f.health.bus.state = BusState::ErrorPassive,
+                _ => f.loss = 1,
+            }
+            relay_tick(&mut f, 0, Some(0));
+            f.engine.begin_probe(probe(), ms(0));
+            let phase = f.engine.probe_status().phase.clone();
+            assert!(
+                matches!(&phase, XcpPhase::Failed(reason) if reason.contains(expected)),
+                "{expected}: {phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xcp_silence_names_the_missing_step() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for (echo, expected) in [
+            (false, "no node acknowledged"),
+            (true, "did not answer CONNECT"),
+        ] {
+            let mut f = probe_fixture();
+            let connect = f.accept(251);
+            if echo {
+                f.observe(EventDirection::Tx, connect, 252);
+            }
+            f.tick(2300);
+            let phase = f.engine.probe_status().phase.clone();
+            assert!(
+                matches!(&phase, XcpPhase::Failed(reason) if reason.contains(expected)),
+                "{expected}: {phase:?}"
+            );
+        }
+    }
+
     #[test]
     fn xcp_new_session_after_foreign_tx_is_refused() {
         use crate::send_engine::xcp::Phase as XcpPhase;
@@ -1459,11 +1601,14 @@ mod tests {
             assert!(f.bridge.backend().borrow().queued.is_empty());
         }
 
-        fn dynamic_fixture() -> (
+        /// Plan and target of the ELF variable `speed`, polled or in one DAQ
+        /// list.
+        fn plan_fixture(
+            polled: bool,
+        ) -> (
             tempfile::TempDir,
             std::sync::Arc<crate::send_engine::xcp::DynamicPlan>,
             Probe,
-            Fixture,
         ) {
             use canexus_core::xcp::{
                 calibration::{CalibrationSession, Config, MemoryMap},
@@ -1516,8 +1661,17 @@ mod tests {
                     symbol: &symbol,
                 }])
                 .unwrap();
+            let prepared = if polled {
+                prepared.with_polled(vec![1], 8).unwrap()
+            } else {
+                prepared
+            };
             let route = Probe {
-                mode: Mode::Daq(ListSpec { list: 0, ..SPEC }),
+                mode: if polled {
+                    Mode::Poll(0)
+                } else {
+                    Mode::Daq(ListSpec { list: 0, ..SPEC })
+                },
                 identity: Some(identity()),
                 exclusive_confirmed: false,
                 ..probe()
@@ -1546,11 +1700,25 @@ mod tests {
                 }],
             );
             let target = Probe {
-                mode: Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id),
-                allocation_confirmed: true,
+                mode: if polled {
+                    Mode::Poll(plan.id)
+                } else {
+                    Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id)
+                },
+                allocation_confirmed: !polled,
                 identity: Some(identity()),
                 ..probe()
             };
+            (dir, plan, target)
+        }
+
+        fn dynamic_fixture() -> (
+            tempfile::TempDir,
+            std::sync::Arc<crate::send_engine::xcp::DynamicPlan>,
+            Probe,
+            Fixture,
+        ) {
+            let (dir, plan, target) = plan_fixture(false);
             let mut f = Fixture::new();
             f.engine.begin_dynamic(target, plan.clone(), ms(0));
             f.tick(1);
@@ -1817,6 +1985,58 @@ mod tests {
             hub.with_state(|state| {
                 assert_eq!(state.freshness(&state.series()[0]), Freshness::Unavailable);
             });
+        }
+
+        /// The ECU's busy answer is retried in the next round; another error
+        /// marks the variable unreadable and is not repeated.
+        #[test]
+        fn xcp_poll_retries_busy_and_stops_after_a_refusal() {
+            let (_dir, plan, target) = plan_fixture(true);
+            assert!(matches!(target.mode, Mode::Poll(_)));
+            let mut f = Fixture::new();
+            f.engine.begin_dynamic(target, plan, ms(0));
+            f.tick(1);
+            f.empty_poll();
+            f.tick(250);
+            // No DAQ resource: polling needs none.
+            exchange(&mut f, 251, &[0xff, 0], &[0xff, 1, 0, 8, 8, 0, 1, 1]);
+            exchange(&mut f, 260, &[0xfa, 128], &[0xff, 0, 0, 0, 4, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xf5, 4], b"\xffAbCd");
+            assert!(matches!(
+                f.engine.probe_status().phase,
+                Phase::Measuring { .. }
+            ));
+            const READ: &[u8] = &[0xf4, 4, 0, 2, 0x38, 1, 0, 0];
+            f.tick(280);
+            exchange(&mut f, 281, READ, &[0xff, 0x34, 0x12, 0, 0]);
+            assert_eq!(
+                f.engine.snapshot().xcp.signals.as_ref(),
+                &[("speed".to_owned(), Some(4660.0))]
+            );
+            let batch = f.engine.take_xcp_measurements().unwrap();
+            assert!(matches!(
+                batch.samples[0].1.provenance,
+                canexus_core::measurement::SampleProvenance::XcpPoll { signal: 1, .. }
+            ));
+            assert!(f.engine.take_xcp_context().is_none());
+            // Not before the period is over.
+            f.tick(300);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            f.tick(400);
+            exchange(&mut f, 401, READ, &[0xfe, 0x10]);
+            assert_eq!(f.engine.probe_status().refused, 0);
+            f.tick(520);
+            f.tick(521);
+            exchange(&mut f, 522, READ, &[0xfe, 0x24]);
+            assert_eq!(f.engine.probe_status().refused, 1);
+            assert_eq!(f.engine.snapshot().xcp.signals[0].1, None);
+            for at in [640, 800, 960] {
+                f.tick(at);
+                assert!(f.bridge.backend().borrow().queued.is_empty());
+            }
+            end(&mut f, target, 970);
+            exchange(&mut f, 980, &[0xfe], &[0xff]);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
         }
 
         fn ready_for_start() -> Fixture {

@@ -296,6 +296,70 @@ pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
     Ok(result)
 }
 
+/// Address ranges `(start, length)` of the writable memory (RAM) the ELF
+/// allocates, ascending and with touching ranges joined.
+///
+/// Uses the sections with `SHF_ALLOC` and `SHF_WRITE`, or the writable
+/// `PT_LOAD` segments of an ELF without section headers. Thread-local
+/// templates have no fixed address and are left out.
+pub fn elf_writable_ranges(bytes: &[u8]) -> Result<Vec<(u64, u64)>, ElfIdentityError> {
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    const SHF_WRITE_ALLOC: u64 = 3;
+    const SHF_TLS: u64 = 0x400;
+    let ElfHeader {
+        reader,
+        ph_offset,
+        ph_size,
+        ph_count,
+        sh_offset,
+        sh_size,
+        sh_count,
+        ..
+    } = parse_elf(bytes)?;
+    let mut ranges = Vec::new();
+    if sh_count > 0 {
+        let (flags_at, addr_at, size_at) = match reader.class {
+            Class::Elf32 => (8, 12, 20),
+            Class::Elf64 => (8, 16, 32),
+        };
+        for index in 0..sh_count {
+            let entry = sh_offset + index * sh_size;
+            let flags = reader.word(entry + flags_at)?;
+            if flags & SHF_WRITE_ALLOC == SHF_WRITE_ALLOC && flags & SHF_TLS == 0 {
+                ranges.push((reader.word(entry + addr_at)?, reader.word(entry + size_at)?));
+            }
+        }
+    } else {
+        let (vaddr_at, memsz_at, flags_at) = match reader.class {
+            Class::Elf32 => (8, 20, 24),
+            Class::Elf64 => (16, 40, 4),
+        };
+        for index in 0..ph_count {
+            let entry = ph_offset + index * ph_size;
+            if reader.u32(entry)? == PT_LOAD && reader.u32(entry + flags_at)? & PF_W != 0 {
+                ranges.push((
+                    reader.word(entry + vaddr_at)?,
+                    reader.word(entry + memsz_at)?,
+                ));
+            }
+        }
+    }
+    ranges.retain(|(_, length)| *length > 0);
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, length) in ranges {
+        let end = start
+            .checked_add(length)
+            .ok_or(ElfIdentityError::InvalidTable)?;
+        match joined.last_mut() {
+            Some((first, size)) if start <= *first + *size => *size = (*size).max(end - *first),
+            _ => joined.push((start, length)),
+        }
+    }
+    Ok(joined)
+}
+
 /// Returns the file bytes of read-only, initialized memory at the runtime
 /// (virtual) address `address`, for example an EPK string in flash.
 ///

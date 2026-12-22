@@ -2081,6 +2081,42 @@ impl SignalWorkspace {
         self.install_graphics_bindings(panel, bindings)
     }
 
+    /// Gives shown ECU signals their current identity, keeping their order,
+    /// visibility and scale. Returns whether something changed.
+    pub(crate) fn follow_routes(&mut self, routes: &crate::project_pages::Routes) -> bool {
+        let Some((graphics, hub)) = self.project_graphics.as_mut().zip(self.hub.as_ref()) else {
+            return false;
+        };
+        let mut changed = false;
+        for view in &mut graphics.instances {
+            for index in 0..view.bindings.len() {
+                let SignalBinding::Xcp(binding) = &view.bindings[index] else {
+                    continue;
+                };
+                let Some(current) = binding.resolve().and_then(|key| routes.follow(&key)) else {
+                    continue;
+                };
+                let current = SignalBinding::Xcp(current.binding());
+                let old = view.bindings[index].clone();
+                changed = true;
+                if let Some(display) = view.display.remove(&old) {
+                    view.display.entry(current.clone()).or_insert(display);
+                }
+                view.bindings[index] = current;
+            }
+            let mut seen = Vec::new();
+            view.bindings.retain(|binding| {
+                let new = !seen.contains(binding);
+                seen.push(binding.clone());
+                new
+            });
+        }
+        if changed {
+            graphics.reconcile(self.library.slots(), Some(hub));
+        }
+        changed
+    }
+
     /// Moves (or copies) a shown signal to another plot or value display,
     /// with its visibility and Y scale. Nothing changes on an error.
     fn transfer_binding(

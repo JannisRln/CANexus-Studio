@@ -40,7 +40,7 @@ pub(super) enum Capture {
     Stopped,
     /// Running, but transmission is not ready (listen-only or refused).
     NotArmed,
-    /// Running with more than one TX channel; XCP needs exactly one.
+    /// Running, but neither the ECU's nor the chosen channel transmits.
     AmbiguousChannel,
     /// Running and ready on this desktop channel.
     Ready { channel: u32, simulated: bool },
@@ -141,7 +141,7 @@ pub(super) fn plan(facts: &Facts) -> (Vec<Step>, Next) {
         match &facts.capture {
             Capture::Stopped => "Stopped".into(),
             Capture::NotArmed => "Running · TX not ready".into(),
-            Capture::AmbiguousChannel => "Running · several TX channels".into(),
+            Capture::AmbiguousChannel => "Running · ECU channel without TX".into(),
             Capture::Ready { channel, simulated } => format!(
                 "{} · {}",
                 can_name(*channel),
@@ -155,13 +155,13 @@ pub(super) fn plan(facts: &Facts) -> (Vec<Step>, Next) {
         &mut || {
             Next::Hint(match facts.capture {
                 Capture::Stopped => {
-                    "Start the measurement with Start in the toolbar (one CAN channel with TX)."
+                    "Start the measurement with Start in the toolbar (with transmission on the ECU's CAN channel)."
                         .into()
                 }
                 Capture::NotArmed => {
                     "Restart the measurement with a transmit-capable channel.".into()
                 }
-                _ => "Restart the measurement with exactly one transmit-capable channel.".into(),
+                _ => "Restart the measurement with transmission on the ECU's CAN channel.".into(),
             })
         },
     );

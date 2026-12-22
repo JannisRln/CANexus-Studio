@@ -368,14 +368,22 @@ mod tests {
     /// streamed DTOs into measurement samples.
     #[test]
     fn virtual_capture_runs_dynamic_daq_against_the_demo_elf() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true, false);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Single,
+        );
     }
 
     /// The explicitly accepted unverified mode measures without reading the
     /// EPK and never reports a compatibility result.
     #[test]
     fn unverified_dynamic_daq_measures_without_identity_evidence() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, false, false);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            false,
+            Layout::Single,
+        );
     }
 
     /// The busy demo vehicle bus must not hold the drain barrier open.
@@ -384,7 +392,7 @@ mod tests {
         dynamic_daq_against_the_demo_elf(
             crate::capture::CaptureSource::VirtualVehicle,
             true,
-            false,
+            Layout::Single,
         );
     }
 
@@ -393,13 +401,47 @@ mod tests {
     /// without one) and the engine speed on the 100 ms event.
     #[test]
     fn dynamic_daq_measures_each_rate_in_its_own_list() {
-        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true, true);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Split,
+        );
+    }
+
+    /// A variable without a rate is read by polling next to the DAQ list.
+    #[test]
+    fn a_variable_without_a_rate_is_polled_next_to_daq() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Mixed,
+        );
+    }
+
+    /// Without any rate the session polls and configures no DAQ list.
+    #[test]
+    fn variables_without_any_rate_are_only_polled() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Polled,
+        );
+    }
+
+    /// How the two demo variables are measured.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Layout {
+        Single,
+        Split,
+        /// The first variable in a DAQ list, the second polled.
+        Mixed,
+        Polled,
     }
 
     fn dynamic_daq_against_the_demo_elf(
         source: crate::capture::CaptureSource,
         epk: bool,
-        split: bool,
+        layout: Layout,
     ) {
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
@@ -546,7 +588,11 @@ mod tests {
             timestamp: true,
         };
         let route = Probe {
-            mode: Mode::Daq(spec),
+            mode: if layout == Layout::Polled {
+                Mode::Poll(0)
+            } else {
+                Mode::Daq(spec)
+            },
             identity: if epk {
                 Expected::epk(EPK_ADDRESS, 0, EPK_LENGTH)
             } else {
@@ -576,7 +622,20 @@ mod tests {
                 labels: Vec::new(),
             })
             .collect();
-        let plan = if split {
+        let prepared = match layout {
+            Layout::Mixed => prepared.with_polled(vec![2], 8).unwrap(),
+            Layout::Polled => prepared.with_polled(vec![1, 2], 8).unwrap(),
+            _ => prepared,
+        };
+        let plan = if layout == Layout::Polled {
+            DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, Vec::new())
+        } else if layout == Layout::Mixed {
+            let lists = vec![ListRequest {
+                spec,
+                signals: vec![1],
+            }];
+            DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
+        } else if layout == Layout::Split {
             let lists = vec![
                 ListRequest {
                     spec,
@@ -596,9 +655,13 @@ mod tests {
             DynamicPlan::new(route, prepared, artifact.monitor(), descriptors)
         };
         let target = Probe {
-            mode: Mode::Dynamic(spec, plan.id),
+            mode: if layout == Layout::Polled {
+                Mode::Poll(plan.id)
+            } else {
+                Mode::Dynamic(spec, plan.id)
+            },
             exclusive_confirmed: true,
-            allocation_confirmed: true,
+            allocation_confirmed: layout != Layout::Polled,
             ..route
         };
         link.send(TxCommand::XcpDynamic(target, plan.clone()))
@@ -613,7 +676,8 @@ mod tests {
                     status.phase,
                     status.reason
                 );
-                matches!(status.phase, Phase::Measuring { packets, .. } if packets >= 5)
+                matches!(status.phase, Phase::Measuring { packets, .. }
+                    if packets >= 5 || layout == Layout::Polled)
                     && status.signals.iter().all(|(_, value)| value.is_some())
             }),
         );
@@ -629,13 +693,26 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.channel == CHANNEL && row.value.id().raw() == u32::from(SLAVE_ID)));
-        if split {
+        if layout == Layout::Split {
             // List 1 follows the single ODT of list 0 with absolute PID 1.
             assert!(rows
                 .iter()
                 .any(|row| row.value.id().raw() == u32::from(SLAVE_ID)
                     && row.value.data().first() == Some(&1)
                     && row.value.data().len() == 7));
+        }
+        if matches!(layout, Layout::Mixed | Layout::Polled) {
+            // The engine model changes the speed, so later rounds read a new
+            // value: polling repeats.
+            wait(
+                "a second polled value",
+                Box::new(|| {
+                    let (_, status) = link.probe_status();
+                    assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
+                    status.refused == 0
+                        && status.signals[1].1.is_some_and(|v| (v - rpm).abs() > 0.5)
+                }),
+            );
         }
         link.send(TxCommand::XcpEnd(target)).unwrap();
         wait(

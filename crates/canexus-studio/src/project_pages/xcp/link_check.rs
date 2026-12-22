@@ -220,13 +220,8 @@ impl Check {
         }
         let Some(route) = proposal(view, generation).filter(|p| {
             armed
-                && if simulated {
-                    p.channel == crate::virtual_xcp::CHANNEL
-                        && link.target().transmit_channels().contains(&p.channel.get())
-                } else {
-                    link.target().transmit_channels() == [p.channel.get()]
-                        && link.target().channels().len() == 1
-                }
+                && (!simulated || p.channel == crate::virtual_xcp::CHANNEL)
+                && link.target().transmit_channels().contains(&p.channel.get())
         }) else {
             self.clear_confirmation();
             ui.weak("Set the route for the running measurement first (see Next above).");
