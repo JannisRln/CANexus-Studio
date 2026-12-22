@@ -3,7 +3,10 @@
 use std::{fmt, path::PathBuf};
 
 use canexus_project::{valid_page_name, xcp_ecu, LoadedProject, MAX_NAME_LEN, MAX_RESOURCE_LEN};
-use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, StatusKind},
+};
 use eframe::egui;
 use toml::{Table, Value};
 
@@ -151,6 +154,7 @@ impl Draft {
             ui.scope_id().with("add-xcp-ecu"),
             "Add XCP ECU",
             |ui| {
+                design_system::native_scope(ui, |ui| {
                 ui.set_width(440.0);
                 components::text_field(
                     ui,
@@ -257,6 +261,7 @@ impl Draft {
                     }
                 });
                 close
+                }).inner
             },
         );
         response.inner || response.should_close()

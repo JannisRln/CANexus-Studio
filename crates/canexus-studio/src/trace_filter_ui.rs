@@ -3,19 +3,30 @@
 
 use crate::toolbar_icons::icon_button;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use canexus_studio::design_system::components::{self, StatusKind};
-use canexus_studio::toolbar_icons::{toolbar_icon, toolbar_labeled, ToolbarIcon};
+use canexus_studio::design_system::{
+    components::{self, StatusKind},
+    theme_for,
+};
+use canexus_studio::toolbar_icons::{
+    compact_icon, compact_icon_width, paint_icon, small_icon_button, toolbar_icon, ToolbarIcon,
+};
 use eframe::egui;
 
 use crate::{
     dbc_library::DbcSlot,
     plot::SignalBinding,
-    trace_filter_groups::{FilterGroups, FilterKind, Group, Rule, Target, MAX_NAME, MAX_RULES},
+    trace_filter_groups::{
+        self, FilterGroups, FilterKind, Group, Rule, Target, MAX_NAME, MAX_RULES,
+    },
 };
+
+/// Longest text accepted by the "ID, message or signal" entry.
+const ENTRY_MAX: usize = 256;
+const SUGGESTIONS: usize = 5;
 
 #[derive(Clone)]
 pub(crate) enum DragPayload {
@@ -77,12 +88,40 @@ impl RuleSelection {
     }
 }
 
+/// Receiver of new or moved rules.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Destination {
+    Group(u64),
+    /// The type's active group, created on demand.
+    Pass,
+    Stop,
+}
+
+impl Destination {
+    fn of(kind: FilterKind) -> Self {
+        match kind {
+            FilterKind::Pass => Self::Pass,
+            FilterKind::Stop => Self::Stop,
+        }
+    }
+
+    fn resolve(self, groups: &mut FilterGroups) -> Result<u64, &'static str> {
+        match self {
+            Self::Group(key) => Ok(key),
+            Self::Pass => groups.destination(FilterKind::Pass),
+            Self::Stop => groups.destination(FilterKind::Stop),
+        }
+    }
+}
+
 enum Action {
     AddGroup(FilterKind),
     RemoveGroup(u64),
     Duplicate(u64),
+    SwitchKind(u64),
     RemoveRules(Vec<u64>),
-    Drop(u64, DragPayload),
+    Drop(Destination, DragPayload),
+    Reject(String),
 }
 
 fn stage_id() -> egui::Id {
@@ -324,12 +363,44 @@ impl FilterUiState {
                     ui.ctx().request_repaint();
                 }
             }
-            if self.groups_open {
+        });
+        if self.groups_open {
+            ui.horizontal(|ui| {
                 components::checkbox(ui, bypass, "Bypass").on_hover_text(
                     "Temporarily ignore all Pass and Stop rules. Field filters stay active.",
                 );
-            }
-        });
+                let (kind, text) = if groups.bypass {
+                    (StatusKind::Warning, "All frames pass")
+                } else {
+                    (StatusKind::Neutral, summary(groups))
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    components::status(ui, kind, text)
+                        .on_hover_text("Affects this view only, never capture or recording.");
+                });
+            });
+        }
+    }
+
+    /// Reports the result of an edit made outside this editor.
+    pub(crate) fn report(&mut self, result: Result<(), &'static str>) {
+        self.selection.notice = result.err().map(str::to_owned);
+    }
+}
+
+/// What the enabled groups do to the view, in one short phrase.
+fn summary(groups: &FilterGroups) -> &'static str {
+    let active = |kind| {
+        groups
+            .groups
+            .iter()
+            .any(|group| group.enabled && group.kind == kind && !group.rules.is_empty())
+    };
+    match (active(FilterKind::Pass), active(FilterKind::Stop)) {
+        (false, false) => "All frames pass",
+        (true, false) => "Only Pass matches",
+        (false, true) => "All except Stop",
+        (true, true) => "Pass, except Stop",
     }
 }
 
@@ -337,6 +408,8 @@ pub(crate) struct FilterUiState {
     instance: u64,
     pub(crate) groups_open: bool,
     selection: RuleSelection,
+    /// Unsubmitted text of each "ID, message or signal" entry.
+    drafts: BTreeMap<Destination, String>,
 }
 
 impl Default for FilterUiState {
@@ -346,6 +419,7 @@ impl Default for FilterUiState {
             groups_open: false,
             instance: NEXT.fetch_add(1, Ordering::Relaxed),
             selection: RuleSelection::default(),
+            drafts: BTreeMap::new(),
         }
     }
 }
@@ -353,178 +427,538 @@ impl Default for FilterUiState {
 struct GroupEditor<'a> {
     owner: egui::Id,
     selection: &'a mut RuleSelection,
+    drafts: &'a mut BTreeMap<Destination, String>,
     ordered: &'a [u64],
     staged: Option<&'a DragPayload>,
     dbc: &'a [DbcSlot],
     actions: &'a mut Vec<Action>,
 }
 
+/// Horizontal extents of the rule columns inside one row.
+struct RuleColumns {
+    icon: egui::Rangef,
+    id: egui::Rangef,
+    name: egui::Rangef,
+    channel: egui::Rangef,
+    remove: egui::Rangef,
+}
+
+impl RuleColumns {
+    /// The name absorbs the remaining width; all other columns stay fixed so
+    /// that rules of every group line up.
+    fn new(ui: &egui::Ui, row: egui::Rangef) -> Self {
+        let id = row.min + 22.0;
+        let name = id + 78.0;
+        let remove = row.max - compact_icon_width(ui);
+        let channel = (remove - 48.0).max(name);
+        Self {
+            icon: egui::Rangef::new(row.min, id),
+            id: egui::Rangef::new(id, name - 4.0),
+            name: egui::Rangef::new(name, channel - 4.0),
+            channel: egui::Rangef::new(channel, remove - 2.0),
+            remove: egui::Rangef::new(remove, row.max),
+        }
+    }
+}
+
+/// Paints one left-aligned, truncated cell of a rule row.
+fn paint_cell(
+    ui: &egui::Ui,
+    row: egui::Rect,
+    column: egui::Rangef,
+    text: impl Into<egui::RichText>,
+    color: egui::Color32,
+) {
+    let galley = egui::WidgetText::from(text.into()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        column.span().max(0.0),
+        egui::TextStyle::Body,
+    );
+    let pos = egui::pos2(column.min, row.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, color);
+}
+
+fn channel_text(channel: Option<u32>) -> String {
+    channel.map_or_else(
+        || "All".to_owned(),
+        |channel| format!("CAN {}", u64::from(channel) + 1),
+    )
+}
+
 impl GroupEditor<'_> {
-    fn group(&mut self, ui: &mut egui::Ui, group: &mut Group) {
-        let key = group.key;
-        ui.push_id(key, |ui| {
-            let (_, payload) = components::drop_zone::<DragPayload, _>(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.header(ui, group);
-                if let Some(error) = FilterGroups::group_error(group, self.dbc) {
-                    components::status(ui, StatusKind::Warning, &error);
-                }
-                if let Some(payload) = self.staged {
-                    let count = match payload {
-                        DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => {
-                            targets.len()
-                        }
-                        DragPayload::Measurement { .. }
-                        | DragPayload::Move { .. }
-                        | DragPayload::Bindings(_) => 0,
-                    };
-                    if toolbar_labeled(
-                        ui,
-                        ToolbarIcon::Add,
-                        &format!("Add selection ({count})"),
-                        &[],
-                        None,
-                        "Add selected source objects",
-                        "Add selected messages or signals to this group",
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.actions.push(Action::Drop(key, payload.clone()));
-                    }
-                } else if group.rules.is_empty() {
-                    ui.weak("Drop a frame or signal here")
-                        .on_hover_text("Drag from Trace, Inspector or Signal Explorer.");
-                }
-                if !group.rules.is_empty() {
-                    egui::CollapsingHeader::new(format!("Rules ({})", group.rules.len()))
-                        .id_salt("rules")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for rule in &mut group.rules {
-                                self.rule(ui, rule);
+    /// One filter type: a tinted header band followed by its groups.
+    fn section(&mut self, ui: &mut egui::Ui, kind: FilterKind, groups: &mut [Group]) {
+        let (status, icon, title, help) = match kind {
+            FilterKind::Pass => (
+                StatusKind::Success,
+                ToolbarIcon::Filter,
+                "Show matches",
+                "Show frames matching any enabled Pass rule. Empty groups have no effect.",
+            ),
+            FilterKind::Stop => (
+                StatusKind::Error,
+                ToolbarIcon::Stop,
+                "Hide matches",
+                "Hide matching frames even when a Pass rule matches.",
+            ),
+        };
+        ui.push_id(kind.label(), |ui| {
+            let theme = theme_for(ui.visuals());
+            let accent = status.foreground(ui.visuals());
+            let band = egui::Frame::new()
+                .fill(theme.surface_container_high)
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 4,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        components::status_with_icon(ui, status, icon, kind.label())
+                            .on_hover_text(help);
+                        ui.weak(title).on_hover_text(help);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_icon(
+                                ui,
+                                ToolbarIcon::Add,
+                                &format!("Add {} filter", kind.label()),
+                                &format!("Add a {} group. {help}", kind.label()),
+                            )
+                            .clicked()
+                            {
+                                self.actions.push(Action::AddGroup(kind));
                             }
                         });
-                }
-            });
-            if let Some(payload) = payload {
-                self.actions.push(Action::Drop(key, (*payload).clone()));
+                    });
+                })
+                .response
+                .rect;
+            // The accent repeats the type next to its label, never instead of it.
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(band.min, egui::vec2(3.0, band.height())),
+                0.0,
+                accent,
+            );
+            let mut empty = true;
+            for group in groups.iter_mut().filter(|group| group.kind == kind) {
+                self.group(ui, group);
+                empty = false;
+            }
+            if empty {
+                self.drop_target(ui, Destination::of(kind), |editor, ui| {
+                    editor.entry(ui, Destination::of(kind), true);
+                });
             }
         });
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, group: &mut Group) {
+    /// A quiet drop target; egui highlights it while a drag is in flight.
+    fn drop_target(
+        &mut self,
+        ui: &mut egui::Ui,
+        destination: Destination,
+        contents: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let theme = theme_for(ui.visuals());
+        let frame = egui::Frame::new()
+            .fill(theme.surface_container_low)
+            .stroke(egui::Stroke::new(1.0, theme.outline_variant))
+            .inner_margin(egui::Margin::symmetric(6, 4));
+        let (_, payload) = ui.dnd_drop_zone::<DragPayload, _>(frame, |ui| {
+            ui.set_width(ui.available_width());
+            contents(self, ui);
+        });
+        if let Some(payload) = payload {
+            self.actions
+                .push(Action::Drop(destination, (*payload).clone()));
+        }
+    }
+
+    fn group(&mut self, ui: &mut egui::Ui, group: &mut Group) {
+        let destination = Destination::Group(group.key);
+        ui.push_id(group.key, |ui| {
+            self.drop_target(ui, destination, |editor, ui| {
+                let mut open = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    ui.make_persistent_id("rules"),
+                    true,
+                );
+                editor.header(ui, group, &mut open);
+                if let Some(error) = FilterGroups::group_error(group, editor.dbc) {
+                    components::status_with_icon(
+                        ui,
+                        StatusKind::Warning,
+                        ToolbarIcon::Warning,
+                        &error,
+                    );
+                }
+                open.show_body_unindented(ui, |ui| {
+                    if !group.rules.is_empty() {
+                        Self::rule_header(ui);
+                    }
+                    for (index, rule) in group.rules.iter_mut().enumerate() {
+                        editor.rule(ui, rule, group.enabled, index % 2 == 1);
+                    }
+                    editor.entry(ui, destination, group.rules.is_empty());
+                });
+            });
+        });
+    }
+
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: &mut Group,
+        open: &mut egui::collapsing_header::CollapsingState,
+    ) {
         let key = group.key;
-        ui.horizontal_wrapped(|ui| {
-            let state = if group.enabled { "On" } else { "Off" };
-            components::checkbox(ui, &mut group.enabled, state)
+        ui.horizontal(|ui| {
+            let (icon, action) = if open.is_open() {
+                (ToolbarIcon::Collapse, "Collapse")
+            } else {
+                (ToolbarIcon::Expand, "Expand")
+            };
+            if compact_icon(
+                ui,
+                icon,
+                &format!("{action} {}", group.name),
+                "Show or hide the rules. A collapsed group stays active.",
+            )
+            .clicked()
+            {
+                open.toggle(ui);
+                open.store(ui.ctx());
+            }
+            components::checkbox(ui, &mut group.enabled, "")
                 .accessible_name(format!("Enable {}", group.name))
                 .on_hover_text("Enable this group without changing its rules");
-            let mut name = group.name.clone();
-            let response = ui
-                .add(
-                    egui::TextEdit::singleline(&mut name)
-                        .char_limit(MAX_NAME)
-                        .desired_width(116.0),
-                )
-                .accessible_name("Filter group name")
-                .on_hover_text("Rename group");
-            if response.changed() && !name.trim().is_empty() {
-                group.name = name;
-            }
-            components::menu(ui, "…", |ui| {
-                if ui
-                    .add(icon_button(ToolbarIcon::Copy, "Duplicate (disabled)"))
-                    .clicked()
-                {
-                    self.actions.push(Action::Duplicate(key));
-                    ui.close();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                components::menu(ui, "…", |ui| self.group_menu(ui, key, group.kind))
+                    .response
+                    .accessible_name("Filter group actions")
+                    .on_hover_text("Change type, duplicate, move rules or delete");
+                let count = match (group.enabled, group.rules.len()) {
+                    (true, count) => count.to_string(),
+                    (false, count) => format!("Off · {count}"),
+                };
+                ui.weak(count).on_hover_text("Rules in this group");
+                let mut name = group.name.clone();
+                // The name reads as a heading and turns into a field on focus.
+                let id = ui.make_persistent_id("name");
+                let mut edit = egui::TextEdit::singleline(&mut name)
+                    .id(id)
+                    .char_limit(MAX_NAME)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(f32::INFINITY);
+                if !ui.memory(|memory| memory.has_focus(id)) {
+                    edit =
+                        edit.frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 2)));
                 }
-                if ui
-                    .add_enabled(
-                        !self.selection.selected.is_empty(),
-                        icon_button(ToolbarIcon::Import, "Move selected rules here"),
-                    )
-                    .clicked()
-                {
-                    self.actions.push(Action::Drop(
-                        key,
-                        DragPayload::Move {
-                            owner: self.owner,
-                            rules: self.selection.selected.iter().copied().collect(),
-                        },
-                    ));
-                    ui.close();
+                let response = ui
+                    .add(edit)
+                    .accessible_name("Filter group name")
+                    .on_hover_text("Click to rename");
+                if response.changed() && !name.trim().is_empty() {
+                    group.name = name;
                 }
-                if ui
-                    .add(icon_button(ToolbarIcon::Delete, "Delete group"))
-                    .clicked()
-                {
-                    self.actions.push(Action::RemoveGroup(key));
-                    ui.close();
-                }
-            })
-            .response
-            .accessible_name("Filter group actions")
-            .on_hover_text("Duplicate, move rules or delete");
+            });
         });
     }
 
-    fn rule(&mut self, ui: &mut egui::Ui, rule: &mut Rule) {
+    fn group_menu(&mut self, ui: &mut egui::Ui, key: u64, kind: FilterKind) {
+        if ui
+            .add(icon_button(
+                ToolbarIcon::Refresh,
+                format!("Change to {} filter", kind.other().label()),
+            ))
+            .clicked()
+        {
+            self.actions.push(Action::SwitchKind(key));
+            ui.close();
+        }
+        if ui
+            .add(icon_button(ToolbarIcon::Copy, "Duplicate (disabled)"))
+            .clicked()
+        {
+            self.actions.push(Action::Duplicate(key));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !self.selection.selected.is_empty(),
+                icon_button(ToolbarIcon::Import, "Move selected rules here"),
+            )
+            .clicked()
+        {
+            let rules = self.selection.selected.iter().copied().collect();
+            self.move_rules(Destination::Group(key), rules);
+            ui.close();
+        }
+        if ui
+            .add(icon_button(ToolbarIcon::Delete, "Delete group"))
+            .clicked()
+        {
+            self.actions.push(Action::RemoveGroup(key));
+            ui.close();
+        }
+    }
+
+    fn move_rules(&mut self, destination: Destination, rules: Vec<u64>) {
+        self.actions.push(Action::Drop(
+            destination,
+            DragPayload::Move {
+                owner: self.owner,
+                rules,
+            },
+        ));
+    }
+
+    fn rule_header(ui: &mut egui::Ui) {
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::hover());
+        let columns = RuleColumns::new(ui, row.x_range());
+        let color = theme_for(ui.visuals()).on_surface_variant;
+        for (column, title) in [
+            (columns.id, "ID"),
+            (columns.name, "Name"),
+            (columns.channel, "Channel"),
+        ] {
+            paint_cell(ui, row, column, egui::RichText::new(title).small(), color);
+        }
+    }
+
+    fn rule(&mut self, ui: &mut egui::Ui, rule: &mut Rule, enabled: bool, striped: bool) {
         ui.push_id(rule.key, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let label = rule.target.label();
-                let response = ui
-                    .add(
-                        egui::Button::selectable(
-                            self.selection.selected.contains(&rule.key),
-                            &label,
-                        )
-                        .truncate()
-                        .sense(egui::Sense::click_and_drag()),
-                    )
-                    .on_hover_text(format!("{label}\nCtrl / Shift to select. Drag to move."));
-                if response.clicked() {
-                    self.selection
-                        .click(rule.key, self.ordered, ui.input(|input| input.modifiers));
+            let selected = self.selection.selected.contains(&rule.key);
+            let label = rule.target.label();
+            let height = ui.spacing().interact_size.y.clamp(20.0, 24.0);
+            let (row, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::click_and_drag(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
+            });
+            let columns = RuleColumns::new(ui, row.x_range());
+            if ui.is_rect_visible(row) {
+                self.paint_rule(ui, row, &columns, rule, &response, enabled, striped);
+            }
+            let response = response.on_hover_text(format!(
+                "{label}\nCtrl / Shift to select. Drag to move. Right-click for actions."
+            ));
+            if response.clicked() {
+                self.selection
+                    .click(rule.key, self.ordered, ui.input(|input| input.modifiers));
+            }
+            // Actions on an unselected rule leave the selection alone.
+            let affected = || -> Vec<u64> {
+                if selected {
+                    self.selection.selected.iter().copied().collect()
+                } else {
+                    vec![rule.key]
                 }
-                if response.drag_started() {
-                    let rules = if self.selection.selected.contains(&rule.key) {
-                        self.selection.selected.iter().copied().collect()
-                    } else {
-                        vec![rule.key]
-                    };
-                    response.dnd_set_drag_payload(DragPayload::Move {
-                        owner: self.owner,
-                        rules,
-                    });
+            };
+            if response.drag_started() {
+                response.dnd_set_drag_payload(DragPayload::Move {
+                    owner: self.owner,
+                    rules: affected(),
+                });
+            }
+            let rules = affected();
+            response.context_menu(|ui| {
+                for kind in [FilterKind::Pass, FilterKind::Stop] {
+                    if ui
+                        .button(format!("Move to {} filter", kind.label()))
+                        .on_hover_text("Moves to the active group of this type")
+                        .clicked()
+                    {
+                        self.move_rules(Destination::of(kind), rules.clone());
+                        ui.close();
+                    }
                 }
-                if toolbar_icon(
-                    ui,
-                    ToolbarIcon::Close,
-                    "Remove rule",
-                    "Remove this rule",
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    self.actions.push(Action::RemoveRules(vec![rule.key]));
+                if ui.add(icon_button(ToolbarIcon::Delete, "Remove")).clicked() {
+                    self.actions.push(Action::RemoveRules(rules.clone()));
+                    ui.close();
                 }
             });
+            let remove = egui::Rect::from_x_y_ranges(columns.remove, row.y_range());
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(remove)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    if compact_icon(ui, ToolbarIcon::Close, "Remove rule", "Remove this rule")
+                        .clicked()
+                    {
+                        self.actions.push(Action::RemoveRules(vec![rule.key]));
+                    }
+                },
+            );
             if rule.target.is_signal() {
-                ui.add(
-                    egui::TextEdit::singleline(&mut rule.condition)
-                        .char_limit(crate::trace_signal_filter::SIGNAL_FILTER_MAX - 2)
-                        .hint_text("Any value"),
-                )
-                .accessible_name("Signal value condition")
-                .on_hover_text(
-                    "Examples: > 100, 10..20, = \"Drive\". Leave blank for signal presence.",
-                );
+                ui.horizontal(|ui| {
+                    ui.add_space(columns.id.min - row.min.x);
+                    ui.weak("Value");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut rule.condition)
+                            .char_limit(crate::trace_signal_filter::SIGNAL_FILTER_MAX - 2)
+                            .hint_text("Any value")
+                            .desired_width(ui.available_width() - 4.0),
+                    )
+                    .accessible_name("Signal value condition")
+                    .on_hover_text(
+                        "Examples: > 100, 10..20, = \"Drive\". Leave blank for signal presence.",
+                    );
+                });
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_rule(
+        &self,
+        ui: &egui::Ui,
+        row: egui::Rect,
+        columns: &RuleColumns,
+        rule: &Rule,
+        response: &egui::Response,
+        enabled: bool,
+        striped: bool,
+    ) {
+        let theme = theme_for(ui.visuals());
+        let selected = self.selection.selected.contains(&rule.key);
+        let fill = if selected {
+            Some(ui.visuals().selection.bg_fill)
+        } else if response.hovered() {
+            Some(theme.surface_container_high)
+        } else {
+            striped.then_some(theme.surface_container)
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(row, 0.0, fill);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                row,
+                0.0,
+                egui::Stroke::new(1.0, theme.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let strong = match (selected, enabled) {
+            (true, _) => ui.visuals().selection.stroke.color,
+            (false, true) => ui.visuals().text_color(),
+            (false, false) => theme.on_surface_variant,
+        };
+        let muted = if selected {
+            strong
+        } else {
+            theme.on_surface_variant
+        };
+        let icon = if rule.target.is_signal() {
+            ToolbarIcon::Pulse
+        } else {
+            ToolbarIcon::Table
+        };
+        paint_icon(
+            ui.painter(),
+            icon,
+            egui::pos2(columns.icon.min + 9.0, row.center().y),
+            0.75,
+            egui::Stroke::new(1.25, muted),
+        );
+        paint_cell(
+            ui,
+            row,
+            columns.id,
+            egui::RichText::new(rule.target.id_text()).monospace(),
+            strong,
+        );
+        match rule.target.object_name() {
+            Some(name) => paint_cell(ui, row, columns.name, name, strong),
+            // An ID rule is not bound to the DBC; the name only helps reading.
+            None => {
+                let name = rule.target.known_name(self.dbc).unwrap_or("—");
+                paint_cell(ui, row, columns.name, name, muted);
+            }
+        }
+        paint_cell(
+            ui,
+            row,
+            columns.channel,
+            channel_text(rule.target.channel),
+            muted,
+        );
+    }
+
+    /// Adds rules without a drag: typed text, or the last selected rows.
+    fn entry(&mut self, ui: &mut egui::Ui, destination: Destination, empty: bool) {
+        let mut draft = self.drafts.remove(&destination).unwrap_or_default();
+        let response = ui
+            .add(
+                egui::TextEdit::singleline(&mut draft)
+                    .id(ui.make_persistent_id("entry"))
+                    .char_limit(ENTRY_MAX)
+                    .hint_text("+ ID, message or signal")
+                    .desired_width(f32::INFINITY),
+            )
+            .accessible_name("Add ID, message or signal")
+            .on_hover_text(
+                "Hex ID (123, 18FEF100x), message or Message.Signal; separate with commas. Enter adds.",
+            );
+        if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            match trace_filter_groups::resolve_text(&draft, self.dbc) {
+                Ok(targets) if targets.is_empty() => {}
+                Ok(targets) => {
+                    self.actions
+                        .push(Action::Drop(destination, DragPayload::Add(targets)));
+                    draft.clear();
+                }
+                Err(error) => self.actions.push(Action::Reject(error)),
+            }
+            response.request_focus();
+        }
+        for name in trace_filter_groups::suggest(&draft, self.dbc, SUGGESTIONS) {
+            if ui
+                .add(egui::Button::selectable(false, &name).truncate())
+                .on_hover_text("Use this name")
+                .clicked()
+            {
+                // Replace only the entry being typed.
+                draft.truncate(draft.rfind(',').map_or(0, |comma| comma + 1));
+                draft.push_str(&name);
+                response.request_focus();
+            }
+        }
+        if !draft.is_empty() {
+            self.drafts.insert(destination, draft);
+        }
+        let staged = self.staged.and_then(|payload| match payload {
+            DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => {
+                Some((payload, targets.len()))
+            }
+            DragPayload::Measurement { .. }
+            | DragPayload::Move { .. }
+            | DragPayload::Bindings(_) => None,
+        });
+        if let Some((payload, count)) = staged {
+            if ui
+                .add(small_icon_button(
+                    ToolbarIcon::Add,
+                    format!("Add selection ({count})"),
+                ))
+                .accessible_name("Add selected source objects")
+                .on_hover_text("Add the selected messages or signals to this group")
+                .clicked()
+            {
+                self.actions
+                    .push(Action::Drop(destination, payload.clone()));
+            }
+        } else if empty {
+            ui.weak("or drop frames and signals here")
+                .on_hover_text("Drag from Trace, Inspector or Signal Explorer.");
+        }
     }
 }
 
@@ -536,7 +970,13 @@ pub(crate) fn show(
     explorer_scope: (u64, u64),
 ) {
     let owner = egui::Id::unique(("trace-filter-groups", state.instance));
-    let selection = &mut state.selection;
+    let FilterUiState {
+        selection, drafts, ..
+    } = state;
+    drafts.retain(|destination, _| match destination {
+        Destination::Group(key) => groups.groups.iter().any(|group| group.key == *key),
+        Destination::Pass | Destination::Stop => true,
+    });
     let group_list = &groups.groups;
     let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop]
         .into_iter()
@@ -549,24 +989,6 @@ pub(crate) fn show(
         .ctx()
         .data(|data| data.get_temp::<DragPayload>(stage_id()));
     let mut actions = Vec::new();
-    if !selection.selected.is_empty()
-        && toolbar_labeled(
-            ui,
-            ToolbarIcon::Close,
-            "Remove",
-            &[],
-            None,
-            "Remove selected rules",
-            "Remove selected rules from their groups",
-            None,
-            true,
-        )
-        .clicked()
-    {
-        actions.push(Action::RemoveRules(
-            selection.selected.iter().copied().collect(),
-        ));
-    }
     if let Err(error) = groups.compile(dbc) {
         components::status(ui, StatusKind::Error, &format!("No rows pass: {error}"))
             .on_hover_text("Fix the binding, disable the group or switch on Bypass.");
@@ -577,46 +999,14 @@ pub(crate) fn show(
     let mut editor = GroupEditor {
         owner,
         selection,
+        drafts,
         ordered: &ordered,
         staged: staged.as_ref(),
         dbc,
         actions: &mut actions,
     };
-    let mut section = |ui: &mut egui::Ui, kind: FilterKind| {
-        ui.push_id(kind.label(), |ui| {
-            let (summary, help) = match kind {
-                FilterKind::Pass => (
-                    "Show matches",
-                    "Show frames matching any enabled Pass rule. Empty groups have no effect.",
-                ),
-                FilterKind::Stop => (
-                    "Hide matches",
-                    "Hide matching frames even when a Pass rule matches.",
-                ),
-            };
-            ui.horizontal_wrapped(|ui| {
-                if toolbar_labeled(
-                    ui,
-                    ToolbarIcon::Add,
-                    kind.label(),
-                    &[],
-                    None,
-                    &format!("Add {} filter", kind.label()),
-                    &format!("Add a {} group. {help}", kind.label()),
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    editor.actions.push(Action::AddGroup(kind));
-                }
-                ui.weak(summary).on_hover_text(help);
-            });
-            for group in groups.groups.iter_mut().filter(|group| group.kind == kind) {
-                editor.group(ui, group);
-            }
-        });
-    };
+    let mut section =
+        |ui: &mut egui::Ui, kind: FilterKind| editor.section(ui, kind, &mut groups.groups);
     if ui.available_width() >= 560.0 {
         ui.columns(2, |columns| {
             section(&mut columns[0], FilterKind::Pass);
@@ -624,8 +1014,24 @@ pub(crate) fn show(
         });
     } else {
         section(ui, FilterKind::Pass);
-        ui.separator();
+        ui.add_space(ui.spacing().item_spacing.y);
         section(ui, FilterKind::Stop);
+    }
+    // Below the groups, so that selecting a rule never moves the rows.
+    if !selection.selected.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} selected", selection.selected.len()));
+            if ui
+                .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+                .accessible_name("Remove selected rules")
+                .on_hover_text("Remove selected rules from their groups")
+                .clicked()
+            {
+                actions.push(Action::RemoveRules(
+                    selection.selected.iter().copied().collect(),
+                ));
+            }
+        });
     }
     for action in actions {
         let result = match action {
@@ -639,35 +1045,54 @@ pub(crate) fn show(
                 groups.remove_rules(&keys);
                 Ok(())
             }
-            Action::Drop(destination, DragPayload::Add(targets)) => {
-                groups.add_targets(destination, &targets)
+            Action::SwitchKind(key) => {
+                groups.switch_kind(key);
+                Ok(())
             }
-            Action::Drop(
-                destination,
-                DragPayload::Explorer {
-                    targets,
-                    generation,
-                    revision,
-                },
-            ) if (generation, revision) == explorer_scope => {
-                groups.add_targets(destination, &targets)
+            Action::Reject(notice) => {
+                selection.notice = Some(notice);
+                continue;
             }
-            Action::Drop(_, DragPayload::Explorer { .. }) => {
-                Err("Selection is stale; select the source objects again")
+            Action::Drop(destination, payload) => {
+                // A type destination may create a group; commit it only
+                // together with its rules.
+                let mut next = groups.clone();
+                let result = destination
+                    .resolve(&mut next)
+                    .and_then(|key| receive(&mut next, key, payload, owner, explorer_scope));
+                if result.is_ok() {
+                    *groups = next;
+                }
+                result
             }
-            Action::Drop(
-                destination,
-                DragPayload::Move {
-                    owner: source,
-                    rules,
-                },
-            ) if source == owner => groups.move_rules(destination, &rules),
-            Action::Drop(_, DragPayload::Measurement { .. } | DragPayload::Bindings(_)) => {
-                Err("Measurement bindings are not Trace filters")
-            }
-            Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),
         };
         selection.notice = result.err().map(str::to_owned);
+    }
+}
+
+fn receive(
+    groups: &mut FilterGroups,
+    destination: u64,
+    payload: DragPayload,
+    owner: egui::Id,
+    explorer_scope: (u64, u64),
+) -> Result<(), &'static str> {
+    match payload {
+        DragPayload::Add(targets) => groups.add_targets(destination, &targets),
+        DragPayload::Explorer {
+            targets,
+            generation,
+            revision,
+        } if (generation, revision) == explorer_scope => groups.add_targets(destination, &targets),
+        DragPayload::Explorer { .. } => Err("Selection is stale; select the source objects again"),
+        DragPayload::Move {
+            owner: source,
+            rules,
+        } if source == owner => groups.move_rules(destination, &rules),
+        DragPayload::Move { .. } => Err("Move rules within the same Trace"),
+        DragPayload::Measurement { .. } | DragPayload::Bindings(_) => {
+            Err("Measurement bindings are not Trace filters")
+        }
     }
 }
 
@@ -709,6 +1134,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An overflowing row would widen the resizable side editor every frame.
+    #[test]
+    fn side_editor_keeps_its_width_with_rules_and_scrolling() {
+        use crate::dbc_library::{import_text, ChannelScope, DEMO_DBC};
+        use canexus_core::dbc::DbcSourceId;
+        use canexus_studio::design_system::{configure_density, configure_theme, Density};
+        use std::sync::Arc;
+
+        let slots = [DbcSlot {
+            entry: Arc::new(
+                import_text(DbcSourceId::new(1), "demo".into(), None, DEMO_DBC, false).unwrap(),
+            ),
+            scope: ChannelScope::All,
+            enabled: true,
+        }];
+        let targets =
+            trace_filter_groups::resolve_text("123, 1ABCDE, EngineStatus.Throttle", &slots)
+                .unwrap();
+        for density in [None, Some(Density::Compact), Some(Density::Comfortable)] {
+            let ctx = egui::Context::default();
+            if let Some(density) = density {
+                configure_theme(&ctx);
+                configure_density(&ctx, density);
+            } else {
+                canexus_studio::design_system::legacy_host::configure_theme(&ctx);
+            }
+            let mut state = FilterUiState::default();
+            let mut groups = FilterGroups::default();
+            groups.add_to_kind(FilterKind::Pass, &targets).unwrap();
+            groups.add_to_kind(FilterKind::Stop, &targets).unwrap();
+            // Tall and short: the latter needs a scroll bar.
+            for height in [900.0, 260.0] {
+                let mut widths = Vec::new();
+                for _ in 0..12 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1100.0, height),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        ui.push_id(height as u32, |ui| {
+                            let mut edge = Edge::Left;
+                            edge.show(ui, |ui| {
+                                state.groups_open = true;
+                                state.toolbar(ui, &mut edge, &groups, &mut false);
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        show(ui, &mut state, &mut groups, &slots, (0, 0));
+                                    });
+                            });
+                            widths.push(1100.0 - ui.available_width());
+                        });
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!(
+                    (widths[11] - widths[1]).abs() < 0.5,
+                    "{density:?} {height}: {widths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_drop_on_a_type_creates_no_group() {
+        let mut groups = FilterGroups::default();
+        let owner = egui::Id::unique("a");
+        let payload = DragPayload::Move {
+            owner: egui::Id::unique("b"),
+            rules: vec![1],
+        };
+        let mut next = groups.clone();
+        let key = Destination::Stop.resolve(&mut next).unwrap();
+        assert!(receive(&mut next, key, payload, owner, (0, 0)).is_err());
+        assert!(groups.groups.is_empty());
+        assert_eq!(summary(&groups), "All frames pass");
+        let target = trace_filter_groups::resolve_text("123", &[]).unwrap();
+        groups.add_to_kind(FilterKind::Stop, &target).unwrap();
+        assert_eq!(summary(&groups), "All except Stop");
+        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
+        assert_eq!(summary(&groups), "Pass, except Stop");
     }
 
     #[test]

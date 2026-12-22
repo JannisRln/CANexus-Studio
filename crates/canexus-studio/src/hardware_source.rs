@@ -20,7 +20,7 @@
 //! never persisted; it is dropped on stop, disconnect, fault and new session.
 //! No part of the setup (channels, bitrates, modes) is persisted either.
 
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
@@ -1500,7 +1500,8 @@ impl HardwareUi {
         mappings: &[DisplayRow],
         revision: u64,
     ) {
-        ui.label("Project measurement setup (saved mappings)");
+        ui.add_space(4.0);
+        ui.strong("Project channels (saved mappings)");
         let request = match self.project_request_with_modes(project, mappings, revision) {
             Ok(request) => request,
             Err(error) => {
@@ -1515,33 +1516,43 @@ impl HardwareUi {
                 return;
             }
         };
-        ui.label("Receive + Transmit makes the channel ready when the measurement starts.");
-        for (index, (name, channel)) in project
-            .definition
-            .channels
-            .keys()
-            .zip(&request.channels)
-            .enumerate()
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{name}: {} / nominal {} bit/s / data {} bit/s",
-                    channel.label(),
-                    channel.timing.nominal_bitrate,
-                    channel.timing.data_bitrate
-                ));
-                let mut transmit = channel.transmit();
-                if ui
-                    .checkbox(&mut transmit, "Receive + Transmit")
-                    .on_hover_text(format!(
-                        "Allow {name} to be opened for TX in the next capture only"
-                    ))
-                    .changed()
-                {
-                    self.set_project_mode(revision, index, transmit);
-                }
+        ui.weak("Receive + Transmit makes the channel ready when the measurement starts.");
+        egui::ScrollArea::horizontal()
+            .id_salt("project-vector-mapping-scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("project-vector-mapping")
+                    .num_columns(5)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for title in ["Channel", "Hardware", "Nominal", "Data", "Mode"] {
+                            ds::table_header(ui, title);
+                        }
+                        ui.end_row();
+                        for (index, (name, channel)) in project
+                            .definition
+                            .channels
+                            .keys()
+                            .zip(&request.channels)
+                            .enumerate()
+                        {
+                            ui.strong(name);
+                            ui.label(channel.label());
+                            ui.monospace(format!("{} bit/s", channel.timing.nominal_bitrate));
+                            ui.monospace(format!("{} bit/s", channel.timing.data_bitrate));
+                            let mut transmit = channel.transmit();
+                            if ui
+                                .checkbox(&mut transmit, "Receive + Transmit")
+                                .on_hover_text(format!(
+                                    "Allow {name} to be opened for TX in the next capture only"
+                                ))
+                                .changed()
+                            {
+                                self.set_project_mode(revision, index, transmit);
+                            }
+                            ui.end_row();
+                        }
+                    });
             });
-        }
     }
 
     /// Draws the shared asynchronous discovery controls.
@@ -1552,10 +1563,7 @@ impl HardwareUi {
         }
         ui.horizontal_wrapped(|ui| {
             let busy = self.is_discovering();
-            let discover = ui.add_enabled(
-                !locked && !busy,
-                icon_button(ToolbarIcon::Search, "Discover"),
-            );
+            let discover = ds::button(ui, ButtonKind::Secondary, "Discover", !locked && !busy);
             if discover
                 .on_hover_text("Loads the Vector driver and lists channels on a worker thread")
                 .clicked()
@@ -1567,9 +1575,8 @@ impl HardwareUi {
                 ui.label("Discovering...");
             }
             match &self.discovery {
-                Discovery::Failed(message) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, message);
-                }
+                // Shown on its own line below: driver errors are long.
+                Discovery::Failed(_) => {}
                 Discovery::Idle => {
                     ui.label("Press Discover to list Vector channels.");
                 }
@@ -1577,11 +1584,18 @@ impl HardwareUi {
                     ui.label("No Vector channel found.");
                 }
                 Discovery::Done(found) => {
-                    ui.label(found_summary(found.channels.len()));
+                    ds::status(
+                        ui,
+                        StatusKind::Success,
+                        &found_summary(found.channels.len()),
+                    );
                 }
                 Discovery::Running(..) => {}
             }
         });
+        if let Discovery::Failed(message) = &self.discovery {
+            ds::status(ui, StatusKind::Warning, message);
+        }
     }
 
     /// Read-only list of the discovered channels, for project mode where the
@@ -1725,7 +1739,7 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                 },
             );
             if setup.bitrate.fd {
-                canexus_studio::design_system::components::slider(
+                ds::slider(
                     ui,
                     true,
                     egui::Slider::new(&mut setup.bitrate.nominal_sample, 60.0..=90.0)
@@ -1739,7 +1753,7 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                     &mut setup.bitrate.data,
                     &FD_DATA_BITRATES,
                 );
-                canexus_studio::design_system::components::slider(
+                ds::slider(
                     ui,
                     true,
                     egui::Slider::new(&mut setup.bitrate.data_sample, 60.0..=90.0)

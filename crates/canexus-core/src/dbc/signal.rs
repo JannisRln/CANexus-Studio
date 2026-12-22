@@ -252,6 +252,21 @@ impl DbcSignalLayout {
         self.bit_length
     }
 
+    /// Returns the start bit in DBC notation, as passed to [`Self::new`].
+    #[must_use]
+    pub const fn start_bit(self) -> u16 {
+        match self.byte_order {
+            DbcByteOrder::Intel => self.first_bit,
+            DbcByteOrder::Motorola => self.first_bit / 8 * 8 + (7 - self.first_bit % 8),
+        }
+    }
+
+    /// Returns the declared byte order.
+    #[must_use]
+    pub const fn byte_order(self) -> DbcByteOrder {
+        self.byte_order
+    }
+
     /// Returns a bitmap of occupied payload bits; bit `n` of byte `b` is
     /// index `b * 8 + n` (wire bit order, independent of byte order).
     #[must_use]

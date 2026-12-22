@@ -734,6 +734,17 @@ impl ProjectUi {
             .unwrap_or_default()
     }
 
+    /// Number of ECU definitions, without parsing them.
+    pub(crate) fn xcp_ecu_count(&self) -> usize {
+        self.symbol_catalog().map_or(0, |catalog| {
+            catalog
+                .files()
+                .iter()
+                .filter(|(ObjectId(kind, _), _)| *kind == ObjectKind::Ecus)
+                .count()
+        })
+    }
+
     /// Stage a changed ECU definition in memory; Save Project publishes it.
     /// Staging the saved content again discards the draft.
     pub(crate) fn stage_xcp_ecu_edit(
@@ -2220,26 +2231,80 @@ impl ProjectUi {
     }
 
     /// Project selection embedded in the setup panel (open, create, recent, reload, close).
-    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
+    fn selection_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        can_change_project: bool,
+        dbc_notes: &[String],
+    ) {
+        let gap = Spacing::GutterMd.points();
         let mut open = false;
         let mut create = false;
         let mut reload = false;
         let mut close = false;
         let mut recent = None;
         let can_change_project = can_change_project && !self.recent.is_editing();
+        if let Some(project) = &self.open {
+            let errors = project
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .count()
+                + dbc_notes.len();
+            let warnings = project.diagnostics.len() + dbc_notes.len() - errors;
+            let (kind, summary) = match (errors, warnings) {
+                (0, 0) => (StatusKind::Success, "No problems".to_owned()),
+                (0, count) => (StatusKind::Warning, format!("{count} warning(s)")),
+                (count, _) => (StatusKind::Error, format!("{count} error(s)")),
+            };
+            ds::section(
+                ui,
+                None,
+                ToolbarIcon::OpenProject,
+                "Current project",
+                Some((kind, &summary)),
+                |ui| {
+                    let path = project_start::display_path(
+                        &project.instance.project_file().display().to_string(),
+                    );
+                    for (label, value) in [
+                        ("Name", project.definition.name.clone()),
+                        ("Location", path),
+                        ("Channels", project.definition.channels.len().to_string()),
+                    ] {
+                        ds::form_row(ui, label, |ui, _| {
+                            ui.add(egui::Label::new(&value).selectable(true).truncate())
+                                .on_hover_text(&value);
+                        });
+                    }
+                    ui.add_enabled_ui(can_change_project, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            reload = ds::button(ui, ButtonKind::Secondary, "Reload project", true)
+                                .on_hover_text("Read all project files from disk again")
+                                .clicked();
+                            close = ds::button(ui, ButtonKind::Secondary, "Close project", true)
+                                .clicked();
+                        });
+                    });
+                    egui::CollapsingHeader::new("Project details")
+                        .id_salt("project-details")
+                        .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
+                },
+            );
+            ui.add_space(gap);
+        }
         ui.add_enabled_ui(can_change_project, |ui| {
-            (open, create) = self.project_form(ui);
+            let title = if self.open.is_some() {
+                "Switch project"
+            } else {
+                "Open or create a project"
+            };
+            (open, create) = ds::section(ui, None, ToolbarIcon::NewProject, title, None, |ui| {
+                self.project_form(ui)
+            });
             if !self.creating {
-                ui.add_space(Spacing::GutterXl.points());
-                ui.separator();
+                ui.add_space(gap);
                 recent = self.recent_controls(ui);
-            }
-            if self.open.is_some() {
-                ui.horizontal(|ui| {
-                    reload =
-                        ds::button(ui, ButtonKind::Secondary, "Reload project", true).clicked();
-                    close = ds::button(ui, ButtonKind::Secondary, "Close project", true).clicked();
-                });
             }
         });
         if let Some(warning) = &self.recent.warning {
@@ -2299,14 +2364,24 @@ impl ProjectUi {
             && !self.configuration_dirty()
             && !self.navigation_busy()
             && !self.channels.is_busy();
-        if self.channel_draft_dirty() {
-            ui.label("Save or discard the measurement channel changes before switching projects.");
-        }
-        if workspace_dirty {
-            ui.label("Save or discard the project changes before opening, reloading or closing a project.");
+        // The project-first host shows its own notice with the discard action.
+        if legacy_measurement_editor {
+            if self.channel_draft_dirty() {
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Save or discard the measurement channel changes before switching projects.",
+                );
+            } else if workspace_dirty {
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Save or discard the project changes before opening, reloading or closing a project.",
+                );
+            }
         }
         design_system::native_scope(ui, |ui| {
-            self.selection_controls(ui, can_change_project);
+            self.selection_controls(ui, can_change_project, dbc_notes);
         });
         if self.close_pending {
             return;
@@ -2318,13 +2393,12 @@ impl ProjectUi {
                     .default_open(true)
                     .show(ui, |ui| self.measurement_configuration(ui, devices, false));
             } else {
-                ui.label("Use Add widget → Measurement Configuration on a project page.");
+                ui.add_space(Spacing::GutterMd.points());
+                ds::note(
+                    ui,
+                    "Channels and bitrates: add the Measurement Configuration widget to a project page.",
+                );
             }
-        }
-        if let Some(project) = &self.open {
-            egui::CollapsingHeader::new("Project details")
-                .id_salt("project-details")
-                .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
         }
     }
 

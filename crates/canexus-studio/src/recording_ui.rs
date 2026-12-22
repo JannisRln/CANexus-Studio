@@ -21,7 +21,9 @@ use canexus_core::{
 use canexus_studio::design_system::{
     self,
     components::{self, ButtonKind, ChromeKind, StatusKind},
+    Spacing,
 };
+use canexus_studio::toolbar_icons::ToolbarIcon;
 use eframe::egui;
 
 use crate::{
@@ -148,7 +150,8 @@ pub struct RecordingUi {
     tap: Arc<RecordingTap>,
     controller: RecordingController,
     recovery: recovery::RecoveryUi,
-    settings_open: bool,
+    /// Unreadable saved settings must be shown once without a user action.
+    settings_alert: bool,
     recovery_open: bool,
     preferences_store: Option<PathBuf>,
     preferences_job: Option<mpsc::Receiver<std::io::Result<()>>>,
@@ -200,7 +203,7 @@ impl RecordingUi {
         Self {
             controller,
             recovery: recovery::RecoveryUi::default(),
-            settings_open: preferences_message.is_some(),
+            settings_alert: preferences_message.is_some(),
             recovery_open: false,
             preferences_store: store,
             preferences_job: None,
@@ -435,22 +438,69 @@ impl RecordingUi {
         design_system::native_scope(ui, |ui| self.setup_contents(ui));
     }
 
+    /// True once when saved settings could not be read; the host shows the setup.
+    pub(crate) fn take_settings_alert(&mut self) -> bool {
+        std::mem::take(&mut self.settings_alert)
+    }
+
+    /// Name of the selected recording format.
+    pub(crate) fn format_label(&self) -> &'static str {
+        match self.controller.format {
+            RecordingFormat::Pcapng => "PCAPNG",
+            RecordingFormat::Mdf4 => "MDF4",
+        }
+    }
+
     fn setup_contents(&mut self, ui: &mut egui::Ui) {
+        let gap = Spacing::GutterMd.points();
+        let busy = self.controller.is_busy();
+        if busy {
+            components::note(ui, "Settings are locked while recording.");
+        }
+        ui.add_enabled_ui(!busy, |ui| {
+            self.destination_section(ui);
+            ui.add_space(gap);
+            self.format_section(ui);
+            ui.add_space(gap);
+            self.filter_section(ui);
+        });
         ui.horizontal_wrapped(|ui| {
-            let invalid = validate_output_path_syntax(Path::new(self.directory().trim())).is_err();
-            ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
-                components::text_field(
-                    ui,
-                    "Record to",
-                    egui::TextEdit::singleline(&mut self.controller.directory_text)
-                        .desired_width(220.0)
-                        .hint_text("output directory"),
-                    invalid,
-                )
-                .on_hover_text(
-                    "A new recording-* subdirectory is created here for each run. \
-                     The default is the OS temp directory; choose a location outside project repositories.",
-                );
+            let enabled =
+                !busy && self.preferences_store.is_some() && self.preferences_job.is_none();
+            if components::button(ui, ButtonKind::Primary, "Save recording settings", enabled)
+                .on_hover_text("Keep these settings for later sessions of this user")
+                .clicked()
+            {
+                self.save_preferences();
+            }
+            if let Some(message) = &self.preferences_message {
+                ui.label(message);
+            }
+        });
+        ui.add_space(gap);
+        self.open_section(ui);
+    }
+
+    fn destination_section(&mut self, ui: &mut egui::Ui) {
+        components::section(ui, None, ToolbarIcon::Save, "Destination", None, |ui| {
+            let error = validate_output_path_syntax(Path::new(self.directory().trim())).err();
+            components::form_row(ui, "Record to", |ui, label| {
+                let width = components::path_field_width(ui);
+                ui.scope(|ui| {
+                    if error.is_some() {
+                        components::mark_invalid(ui);
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.controller.directory_text)
+                            .desired_width(width)
+                            .hint_text("output directory"),
+                    )
+                    .labelled_by(label)
+                    .on_hover_text(
+                        "A new recording-* subdirectory is created here for each run. \
+                         The default is the OS temp directory; choose a location outside project repositories.",
+                    );
+                });
                 self.output_picker.browse(
                     ui,
                     &mut self.controller.directory_text,
@@ -458,66 +508,218 @@ impl RecordingUi {
                     craft_dialogs::FileDialog::folder,
                 );
             });
-            ui.label(match self.controller.format {
-                RecordingFormat::Pcapng => "Format: PCAPNG",
-                RecordingFormat::Mdf4 => "Format: MDF4",
-            });
-            if components::button(ui, ButtonKind::Secondary, "Recording settings", true).clicked() {
-                self.settings_open = true;
+            if let Some(error) = &error {
+                components::status(ui, StatusKind::Error, error);
+                return;
             }
-            if components::button(ui, ButtonKind::Secondary, "Recover recording", true).clicked() {
-                self.recovery_open = true;
-            }
-        });
-        ui.separator();
-        ui.strong("Open an existing recording")
-            .on_hover_text("Offline replay is passive; it never transmits to hardware.");
-        ui.horizontal_wrapped(|ui| {
-            components::text_field(
-                ui,
-                "Recording path",
-                egui::TextEdit::singleline(&mut self.open_path)
-                    .desired_width(200.0)
-                    .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
-                false,
-            );
-            if browse_button(ui, "Browse recordings…") {
-                self.file_picker.open(
+            let request = self.controller.destination_request();
+            ui.horizontal_wrapped(|ui| {
+                if components::button(
                     ui,
-                    "Choose a recording file",
-                    RECORDING_FILTER,
-                    &self.open_path,
-                    None,
-                );
-            }
-            if components::button(ui, ButtonKind::Secondary, "Browse folder…", true).clicked() {
-                self.file_picker
-                    .folder(ui, "Choose a segment folder", &self.open_path);
-            }
-            if let Some(last) = last_completed_recording(&self.controller.view()) {
-                let response =
-                    components::button(ui, ButtonKind::Secondary, "Last recording", true)
-                        .on_hover_text(format!("Use {}", last.display()));
-                if response.clicked() {
-                    self.open_path =
-                        crate::project_start::display_path(&last.display().to_string());
+                    ButtonKind::Secondary,
+                    "Check destination",
+                    self.destination_probe.job.is_none(),
+                )
+                .clicked()
+                {
+                    self.destination_probe.start(request.clone());
                 }
-            }
-            // Opening another recording cancels a running open or import.
-            if components::button(
-                ui,
-                ButtonKind::Primary,
-                "Open recording…",
-                !self.open_path.trim().is_empty(),
-            )
-            .clicked()
-            {
-                self.begin_open();
-            }
+                let (kind, message) = self.destination_probe.status(&request);
+                components::status(ui, kind, message);
+            });
         });
-        if let Some(path) = self.file_picker.ui(ui) {
-            self.open_path = crate::project_start::display_path(&path.display().to_string());
-        }
+    }
+
+    fn format_section(&mut self, ui: &mut egui::Ui) {
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Record,
+            "Format and splitting",
+            None,
+            |ui| {
+                components::form_row(ui, "Recording format", |ui, _| {
+                    let format = &mut self.controller.format;
+                    components::radio(ui, format, RecordingFormat::Pcapng, "PCAPNG");
+                    components::radio(ui, format, RecordingFormat::Mdf4, "MDF4").on_hover_text(
+                    "Relative replay time; original source and clock metadata are preserved in a companion.",
+                );
+                });
+                let mut policy = self.controller.rollover();
+                let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
+                let mut age = policy.max_duration.unwrap_or_default().as_secs();
+                let size_changed = components::form_row(ui, "Split by size", |ui, label| {
+                    ui.add(off_at_zero(
+                        egui::DragValue::new(&mut size).range(0..=1_048_576),
+                        " MiB",
+                    ))
+                    .labelled_by(label)
+                    .changed()
+                });
+                let age_changed = components::form_row(ui, "Split by time", |ui, label| {
+                    ui.add(off_at_zero(
+                        egui::DragValue::new(&mut age).range(0..=604_800),
+                        " s",
+                    ))
+                    .labelled_by(label)
+                    .changed()
+                });
+                if size_changed {
+                    policy.max_bytes = (size != 0).then_some(size * 1_048_576);
+                }
+                if age_changed {
+                    policy.max_duration = (age != 0).then_some(Duration::from_secs(age));
+                }
+                if size_changed || age_changed {
+                    self.controller.set_rollover(policy);
+                }
+                let mut seconds = self.controller.pretrigger_seconds();
+                let changed =
+                    components::form_row(ui, "Pre-trigger", |ui, label| {
+                        ui.add(off_at_zero(egui::DragValue::new(&mut seconds).range(0..=60), " s"))
+                    .labelled_by(label)
+                    .on_hover_text(
+                        "Bounded RAM history: up to 512 capture batches; truncation is reported.",
+                    )
+                    .changed()
+                    });
+                if changed {
+                    self.controller.set_pretrigger_seconds(seconds);
+                }
+            },
+        );
+    }
+
+    fn filter_section(&mut self, ui: &mut egui::Ui) {
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Filter,
+            "Recording filter",
+            None,
+            |ui| {
+                ui.weak("Limits what is recorded. Independent of the Trace filter.");
+                let channels = self.controller.channels();
+                let filter = &mut self.controller.filter;
+                components::form_row(ui, "Channel", |ui, label| {
+                    egui::ComboBox::from_id_salt("recording-filter-channel")
+                        .selected_text(filter.channel.map_or_else(
+                            || "All channels".to_owned(),
+                            |channel| format!("Channel {}", channel.get() + 1),
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut filter.channel, None, "All channels");
+                            for channel in channels {
+                                ui.selectable_value(
+                                    &mut filter.channel,
+                                    Some(ChannelId::new(channel)),
+                                    format!("Channel {}", channel + 1),
+                                );
+                            }
+                        })
+                        .response
+                        .labelled_by(label);
+                });
+                components::form_row(ui, "Frames", |ui, _| {
+                    components::radio(ui, &mut filter.format, None, "All CAN");
+                    components::radio(ui, &mut filter.format, Some(CanFormat::Classic), "Classic");
+                    components::radio(ui, &mut filter.format, Some(CanFormat::Fd), "FD");
+                });
+                components::form_row(ui, "Direction", |ui, _| {
+                    components::radio(ui, &mut filter.direction, None, "RX + TX");
+                    components::radio(ui, &mut filter.direction, Some(EventDirection::Rx), "RX");
+                    components::radio(ui, &mut filter.direction, Some(EventDirection::Tx), "TX");
+                });
+                let invalid =
+                    parse_recording_id(&self.controller.filter_id, self.controller.extended_id)
+                        .is_err();
+                components::form_row(ui, "CAN ID", |ui, label| {
+                    ui.scope(|ui| {
+                        if invalid {
+                            components::mark_invalid(ui);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.controller.filter_id)
+                                .desired_width(110.0)
+                                .hint_text("Any ID (hex)"),
+                        )
+                        .labelled_by(label);
+                    });
+                    components::checkbox(ui, &mut self.controller.extended_id, "Extended ID");
+                });
+                if let Err(error) = self.controller.selected_filter() {
+                    components::status(ui, StatusKind::Error, &error);
+                }
+            },
+        );
+    }
+
+    fn open_section(&mut self, ui: &mut egui::Ui) {
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Import,
+            "Open an existing recording",
+            None,
+            |ui| {
+                ui.weak("Offline replay is passive; it never transmits to hardware.");
+                components::form_row(ui, "Recording path", |ui, label| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.open_path)
+                            .desired_width(ui.available_width().clamp(120.0, 536.0))
+                            .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
+                    )
+                    .labelled_by(label);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    // Opening another recording cancels a running open or import.
+                    if components::button(
+                        ui,
+                        ButtonKind::Primary,
+                        "Open recording…",
+                        !self.open_path.trim().is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.begin_open();
+                    }
+                    if browse_button(ui, "Browse recordings…") {
+                        self.file_picker.open(
+                            ui,
+                            "Choose a recording file",
+                            RECORDING_FILTER,
+                            &self.open_path,
+                            None,
+                        );
+                    }
+                    if components::button(ui, ButtonKind::Secondary, "Browse folder…", true)
+                        .clicked()
+                    {
+                        self.file_picker
+                            .folder(ui, "Choose a segment folder", &self.open_path);
+                    }
+                    if let Some(last) = last_completed_recording(&self.controller.view()) {
+                        let response =
+                            components::button(ui, ButtonKind::Secondary, "Last recording", true)
+                                .on_hover_text(format!("Use {}", last.display()));
+                        if response.clicked() {
+                            self.open_path =
+                                crate::project_start::display_path(&last.display().to_string());
+                        }
+                    }
+                    if components::button(ui, ButtonKind::Quiet, "Recover recording", true)
+                        .on_hover_text("Copy the readable part of an unfinished recording")
+                        .clicked()
+                    {
+                        self.recovery_open = true;
+                    }
+                });
+                if let Some(path) = self.file_picker.ui(ui) {
+                    self.open_path =
+                        crate::project_start::display_path(&path.display().to_string());
+                }
+            },
+        );
     }
 
     /// Opening progress and cancellation remain available when setup is closed.
@@ -563,14 +765,6 @@ impl RecordingUi {
 
     /// Draw subsidiary dialogs even after leaving the setup window.
     pub fn dialogs(&mut self, ctx: &egui::Context) {
-        let mut settings_open = self.settings_open;
-        egui::Window::new("Recording settings")
-            .open(&mut settings_open)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                design_system::native_scope(ui, |ui| self.recording_settings(ui));
-            });
-        self.settings_open = settings_open;
         let mut recovery_open = self.recovery_open;
         egui::Window::new("Recover recording")
             .open(&mut recovery_open)
@@ -581,166 +775,6 @@ impl RecordingUi {
                 });
             });
         self.recovery_open = recovery_open;
-    }
-
-    fn recording_settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Recording format");
-                ui.selectable_value(
-                    &mut self.controller.format,
-                    RecordingFormat::Pcapng,
-                    "PCAPNG",
-                );
-                ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
-                    .on_hover_text(
-                        "Relative replay time; original source and clock metadata are preserved in a companion.",
-                    );
-                let mut policy = self.controller.rollover();
-                let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
-                let mut age = policy.max_duration.unwrap_or_default().as_secs();
-                let size_changed = components::numeric_field(
-                    ui,
-                    "Split MiB (0 = off)",
-                    egui::DragValue::new(&mut size).range(0..=1_048_576),
-                )
-                .changed();
-                let age_changed = components::numeric_field(
-                    ui,
-                    "Split seconds (0 = off)",
-                    egui::DragValue::new(&mut age).range(0..=604_800),
-                )
-                .changed();
-                if size_changed {
-                    policy.max_bytes = (size != 0).then_some(size * 1_048_576);
-                }
-                if age_changed {
-                    policy.max_duration = (age != 0).then_some(Duration::from_secs(age));
-                }
-                if size_changed || age_changed {
-                    self.controller.set_rollover(policy);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut seconds = self.controller.pretrigger_seconds();
-                if components::numeric_field(
-                    ui,
-                    "Pre-trigger seconds (0 = off)",
-                    egui::DragValue::new(&mut seconds).range(0..=60),
-                )
-                .changed()
-                {
-                    self.controller.set_pretrigger_seconds(seconds);
-                }
-                ui.label("Bounded RAM history: up to 512 capture batches; truncation is reported.");
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Recording filter (independent of Trace)");
-                let channels = self.controller.channels();
-                let filter = &mut self.controller.filter;
-                egui::ComboBox::from_id_salt("recording-filter-channel")
-                    .selected_text(filter.channel.map_or_else(
-                        || "All channels".to_owned(),
-                        |channel| format!("Channel {}", channel.get() + 1),
-                    ))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut filter.channel, None, "All channels");
-                        for channel in channels {
-                            ui.selectable_value(
-                                &mut filter.channel,
-                                Some(ChannelId::new(channel)),
-                                format!("Channel {}", channel + 1),
-                            );
-                        }
-                    });
-                egui::ComboBox::from_id_salt("recording-filter-format")
-                    .selected_text(match filter.format {
-                        None => "All CAN",
-                        Some(CanFormat::Classic) => "Classic",
-                        Some(CanFormat::Fd) => "FD",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut filter.format, None, "All CAN");
-                        ui.selectable_value(
-                            &mut filter.format,
-                            Some(CanFormat::Classic),
-                            "Classic",
-                        );
-                        ui.selectable_value(&mut filter.format, Some(CanFormat::Fd), "FD");
-                    });
-                egui::ComboBox::from_id_salt("recording-filter-direction")
-                    .selected_text(match filter.direction {
-                        None => "RX + TX",
-                        Some(EventDirection::Rx) => "RX",
-                        Some(EventDirection::Tx) => "TX",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut filter.direction, None, "RX + TX");
-                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Rx), "RX");
-                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Tx), "TX");
-                    });
-                let invalid = parse_recording_id(
-                    &self.controller.filter_id,
-                    self.controller.extended_id,
-                )
-                .is_err();
-                components::text_field(
-                    ui,
-                    "CAN ID",
-                    egui::TextEdit::singleline(&mut self.controller.filter_id)
-                        .desired_width(90.0)
-                        .hint_text("Any ID (hex)"),
-                    invalid,
-                );
-                components::checkbox(ui, &mut self.controller.extended_id, "Extended ID");
-            });
-            ui.horizontal_wrapped(|ui| {
-                let invalid =
-                    validate_output_path_syntax(Path::new(self.directory().trim())).is_err();
-                components::text_field(
-                    ui,
-                    "Output directory",
-                    egui::TextEdit::singleline(&mut self.controller.directory_text)
-                        .desired_width(300.0),
-                    invalid,
-                );
-                self.output_picker.browse(
-                    ui,
-                    &mut self.controller.directory_text,
-                    "Choose recording output directory",
-                    craft_dialogs::FileDialog::folder,
-                );
-                let request = self.controller.destination_request();
-                if components::button(
-                    ui,
-                    ButtonKind::Secondary,
-                    "Check destination",
-                    !invalid && self.destination_probe.job.is_none(),
-                )
-                .clicked()
-                {
-                    self.destination_probe.start(request);
-                }
-            });
-            let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
-            if components::button(ui, ButtonKind::Primary, "Save recording settings", enabled)
-                .clicked()
-            {
-                self.save_preferences();
-            }
-        });
-        let request = self.controller.destination_request();
-        let (kind, message) = self.destination_probe.status(&request);
-        components::status(ui, kind, message);
-        if let Err(error) = validate_output_path_syntax(Path::new(self.directory().trim())) {
-            components::status(ui, StatusKind::Error, &error);
-        }
-        if let Err(error) = self.controller.selected_filter() {
-            components::status(ui, StatusKind::Error, &error);
-        }
-        if let Some(message) = &self.preferences_message {
-            ui.label(message);
-        }
     }
 
     fn save_preferences(&mut self) {
@@ -1130,6 +1164,30 @@ impl Default for RecordingUi {
     }
 }
 
+/// A numeric editor whose zero value reads "Off" instead of a bare number.
+fn off_at_zero<'a>(edit: egui::DragValue<'a>, suffix: &'static str) -> egui::DragValue<'a> {
+    edit.custom_formatter(move |value, _| {
+        if value == 0.0 {
+            "Off".into()
+        } else {
+            format!("{value:.0}{suffix}")
+        }
+    })
+    .custom_parser(move |text| parse_or_off(text, suffix))
+}
+
+fn parse_or_off(text: &str, suffix: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    text.strip_suffix(suffix.trim())
+        .unwrap_or(text)
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn speed_milli(speed: Speed) -> Option<u32> {
     match speed {
         Speed::Milli(milli) => Some(milli),
@@ -1472,6 +1530,28 @@ mod tests {
     }
 
     #[test]
+    fn zero_settings_read_and_parse_as_off() {
+        for text in ["off", " Off ", "0", "0 MiB"] {
+            assert_eq!(parse_or_off(text, " MiB"), Some(0.0), "{text}");
+        }
+        assert_eq!(parse_or_off("64", " MiB"), Some(64.0));
+        assert_eq!(parse_or_off("64 MiB", " MiB"), Some(64.0));
+        assert_eq!(parse_or_off("many", " MiB"), None);
+    }
+
+    #[test]
+    fn unreadable_saved_settings_raise_one_alert() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("recording.json");
+        std::fs::write(&store, "not json").unwrap();
+        let mut recording = RecordingUi::with_store(Some(store));
+        assert!(recording.preferences_message.is_some());
+        assert!(recording.take_settings_alert());
+        assert!(!recording.take_settings_alert());
+        assert!(!RecordingUi::with_store(None).take_settings_alert());
+    }
+
+    #[test]
     fn configuration_renders_across_themes_densities_and_scales() {
         use canexus_studio::design_system::{configure_density, Density};
 
@@ -1486,7 +1566,6 @@ mod tests {
                     let mut output = context.run_ui(egui::RawInput::default(), |ui| {
                         recording.setup(ui);
                         recording.capture_controls(ui, false, None);
-                        design_system::native_scope(ui, |ui| recording.recording_settings(ui));
                         assert!(recording.replay_bar(ui).is_none());
                     });
                     output.textures_delta.clear();

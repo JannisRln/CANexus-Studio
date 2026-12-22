@@ -9,7 +9,7 @@ First increment of DBC import -> decoding -> signal store -> plot in the egui de
 | REQ-SIG-001/003/004 | `signals.rs`: DBC -> message -> signal tree, virtualised rows, incremental multi-token search over ID, names, unit and value labels, type/mux/value-table details. | `incremental_search_*`, `tree_shows_*`, `mux_info_*`, `row_cap_*` |
 | REQ-SIG-008 | DBC path shown in header and signal tooltips; files are read only. | manual |
 | REQ-SIG-009 | `signal_store.rs`: sample = time, physical, raw, label, validity; fresh/stale by data-time age (`STALE_AFTER_S` = 1 s). | `stale_and_fresh_classification`, `truncated_payload_*` |
-| REQ-PLOT-001 | `plot.rs`: shared time axis, wheel zoom, drag pan, follow-live, reset/fit, cursor with value/label readout, overlay or lanes, legend. | `zoom_*`, `follow_view_*`, `frame_for_demo_signals_*` |
+| REQ-PLOT-001 | `plot.rs`: shared time axis, wheel zoom, drag pan, follow-live, reset/fit, cursor with value/label readout, overlay (`F`) or lanes (`B`), resizable legend left or right of the traces. | `zoom_*`, `follow_view_*`, `legend_*`, `b_and_f_keys_*`, `frame_for_demo_signals_*` |
 | REQ-PLOT-002 | `decimate`: first/min/max/last per pixel column (at most 4 x width points per signal). | `decimation_preserves_column_minimum_and_maximum_and_is_bounded` |
 | REQ-ARCH-013 | Acquisition threads only copy a batch into a bounded queue with `try_send` (no-op when nothing is selected); a `signal-decode` thread decodes selected signals only. | `full_queue_drops_*`, `hub_decodes_off_thread_*` |
 

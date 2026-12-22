@@ -1070,3 +1070,16 @@ fn transitively_dropped_dependants_and_dropped_base_are_diagnosed() {
     assert!(first.contains(&(DbcDiagnosticKind::InvalidMultiplexor, "Kid".into())));
     assert!(message(text, 1).signals.is_empty());
 }
+
+#[test]
+fn layout_reports_the_declared_start_bit_and_byte_order() {
+    use canexus_core::dbc::signal::{DbcByteOrder, DbcSignalLayout, DbcSignedness};
+
+    for order in [DbcByteOrder::Intel, DbcByteOrder::Motorola] {
+        for start in 0..512 {
+            let layout = DbcSignalLayout::new(start, 1, order, DbcSignedness::Unsigned).unwrap();
+            assert_eq!(layout.start_bit(), start);
+            assert_eq!(layout.byte_order(), order);
+        }
+    }
+}

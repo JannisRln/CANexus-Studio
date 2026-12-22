@@ -212,7 +212,7 @@ impl ExtraTrace {
         let input = SyncInput {
             controls,
             mode,
-            delta_visible: self.trace.columns.visible(Column::Delta),
+            delta_visible: self.trace.delta_drawn(),
             dbc,
             follow_tail: mode == TraceMode::Chronological
                 && controls.follow

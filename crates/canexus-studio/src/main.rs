@@ -182,8 +182,7 @@ fn visible_columns(
         .order
         .iter()
         .filter_map(|&column| {
-            if column != Column::Sequence && (!columns.visible(column) || !column.applies_in(mode))
-            {
+            if !columns.visible(column) || !column.applies_in(mode) {
                 return None;
             }
             let (_, label, _) = COLUMNS
@@ -204,7 +203,16 @@ fn profile_columns(
     layouts: &[trace_profile::ProfileLayout],
 ) -> Vec<(Column, &'static str, f32)> {
     let Some(shown) = trace_profile::shown_columns(layouts, profile, mode) else {
-        return visible_columns(mode, columns);
+        let mut visible = visible_columns(mode, columns);
+        if visible.is_empty() {
+            // Rows need one cell to stay visible and selectable.
+            visible.push((
+                Column::Sequence,
+                column_label(Column::Sequence),
+                columns.width(Column::Sequence),
+            ));
+        }
+        return visible;
     };
     shown
         .into_iter()
@@ -281,6 +289,11 @@ struct Trace {
     provider_catalogs: Rc<[trace_view::Catalog]>,
     /// Requested plugin context action: provider, view and action IDs.
     provider_request: Option<(String, String, String)>,
+    /// Graphics and Numeric widgets on screen, refreshed by the application
+    /// each frame.
+    measurement_widgets: Rc<trace_signals::MeasurementWidgets>,
+    /// Signals the user asked to add to one of them.
+    add_to_widget: Option<trace_signals::AddRequest>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -316,6 +329,8 @@ impl Default for Trace {
             bookmarks: trace_bookmarks::BookmarkStore::shared(),
             provider_catalogs: Rc::from(Vec::new()),
             provider_request: None,
+            measurement_widgets: Rc::from(Vec::new()),
+            add_to_widget: None,
             provider_reply: None,
             provider_pending: None,
         }
@@ -371,6 +386,16 @@ impl Trace {
         columns
     }
 
+    /// Whether the current view draws the Delta column. Profiles and plugin
+    /// views define their own columns, so the Classic layout alone does not
+    /// decide it.
+    fn delta_drawn(&self) -> bool {
+        let provider = self.provider_view().and_then(Result::ok);
+        self.drawn_columns(provider.as_ref(), self.mode)
+            .iter()
+            .any(|(column, _, _)| *column == Column::Delta)
+    }
+
     /// Profile whose row semantics apply: a plugin view uses the semantic
     /// name fallback and Age reference; its summary comes from the view.
     fn effective_display(
@@ -397,9 +422,21 @@ impl Trace {
     /// Applies a header sort. Manual chronological sorting pauses only this
     /// Trace's live following; Fixed row ordering remains independent.
     fn set_sort(&mut self, column: Column) {
+        let sequence_drawn = {
+            let provider = self.provider_view().and_then(Result::ok);
+            self.drawn_columns(provider.as_ref(), self.mode)
+                .iter()
+                .any(|(column, _, _)| *column == Column::Sequence)
+        };
         let controls = self.controls.get_mut(self.mode);
-        controls.descending = controls.sort == column && !controls.descending;
-        controls.sort = column;
+        if controls.sort == column && controls.descending && !sequence_drawn {
+            // Without a Sequence header the third click restores its order.
+            controls.sort = Column::Sequence;
+            controls.descending = false;
+        } else {
+            controls.descending = controls.sort == column && !controls.descending;
+            controls.sort = column;
+        }
         if self.mode == TraceMode::Chronological {
             controls.follow = false;
         }
@@ -498,7 +535,7 @@ impl Trace {
             trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
         }
         if self.mode == TraceMode::Chronological
-            && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
+            && (self.delta_drawn() || controls.sort == Column::Delta)
         {
             trace_projection::annotate_same_id_deltas(
                 &mut rows,
@@ -1865,7 +1902,11 @@ impl Panels<'_> {
         }
         let display = &mut trace.controls.display;
         let resolved_plugin = matches!(resolved, Some(Ok(_)));
-        if !resolved_plugin && display.profile.is_semantic() {
+        // The summary policy only affects the Interpretation column.
+        let summarized =
+            trace_profile::shown_columns(&trace.controls.layouts, display.profile, trace.mode)
+                .is_some_and(|columns| columns.contains(&Column::Interpretation));
+        if !resolved_plugin && summarized {
             let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
                 .selected_text(format!("Summary: {}", display.summary.label()))
                 .show_ui(ui, |ui| {
@@ -1950,7 +1991,11 @@ impl Panels<'_> {
             return;
         };
         let layouts = &mut trace.controls.layouts;
-        let hidden = trace_profile::hidden_columns(layouts, profile, mode).len();
+        // Opt-in columns are off by default and not worth a hint.
+        let hidden = trace_profile::hidden_columns(layouts, profile, mode)
+            .iter()
+            .filter(|column| !trace_profile::opt_in_columns(profile).contains(column))
+            .count();
         let text = if hidden == 0 {
             "Columns".to_owned()
         } else {
@@ -1959,7 +2004,7 @@ impl Panels<'_> {
         egui::ComboBox::from_id_salt((*panel, "trace-profile-columns"))
             .selected_text(text)
             .show_ui(ui, |ui| {
-                for &column in columns.iter().filter(|column| **column != Column::Sequence) {
+                for &column in columns {
                     let mut shown =
                         !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
                     if ui.checkbox(&mut shown, column_label(column)).changed() {
@@ -1969,17 +2014,17 @@ impl Panels<'_> {
                 }
                 ui.separator();
                 if ui
-                    .add(icon_button(ToolbarIcon::Columns, "Show all columns"))
+                    .add(icon_button(ToolbarIcon::Reset, "Default columns"))
                     .clicked()
                 {
-                    trace_profile::show_all_columns(layouts, profile, mode);
+                    trace_profile::reset_columns(layouts, profile, mode);
                 }
             })
             .response
             .accessible_name(format!("{prefix}{} columns", profile.label()))
             .on_hover_text(format!(
                 "Columns of the {} profile in this mode, saved with this view. \
-                 Sequence always leads; one more column stays shown.",
+                 Rarely needed columns are off by default.",
                 profile.label()
             ));
     }
@@ -2063,21 +2108,19 @@ impl Panels<'_> {
                 *freeze_toggle = Some(*panel);
             }
             let mode = trace.mode;
-            if !trace.filters_open {
-                // The filter row is hidden, so keep Follow reachable here.
-                let controls = trace.controls.get_mut(mode);
-                let response = ui.add_enabled(
-                    mode == TraceMode::Chronological,
-                    egui::Checkbox::new(&mut controls.follow, "Follow"),
+            // Always here: inside a short filter editor it could scroll away.
+            let controls = trace.controls.get_mut(mode);
+            let response = ui.add_enabled(
+                mode == TraceMode::Chronological,
+                egui::Checkbox::new(&mut controls.follow, "Follow"),
+            );
+            if response.changed() {
+                trace.jump_to_live_pending = should_queue_follow_scroll(
+                    mode,
+                    controls.follow,
+                    controls.sort,
+                    controls.descending,
                 );
-                if response.changed() {
-                    trace.jump_to_live_pending = should_queue_follow_scroll(
-                        mode,
-                        controls.follow,
-                        controls.sort,
-                        controls.descending,
-                    );
-                }
             }
             let controls = trace.controls.get_mut(mode);
             let active = FilterSummary::new(controls, mode).total();
@@ -2289,106 +2332,77 @@ impl Panels<'_> {
         let dbc = preset_ui.dbc;
         if trace.filters_open && !trace.filter_ui.groups_open {
             let controls = trace.controls.get_mut(mode);
+            let width = trace_filter_cell_width(ui.available_width(), ui.spacing().item_spacing.x);
             ui.horizontal_wrapped(|ui| {
-                for (label, value, hint) in [
-                    ("CAN ID", &mut controls.id, "123..1FF"),
-                    (
-                        "Sequence filter",
-                        &mut controls.sequence,
-                        "1..10",
-                    ),
-                    (
-                        "Time (ms) filter",
-                        &mut controls.time_ms,
-                        "1..10",
-                    ),
-                    ("Channel filter", &mut controls.channel, "1,2"),
+                let mut field = |ui: &mut egui::Ui, column| {
+                    let comparison = *panel == Panel::ComparisonTrace;
+                    trace_filter_field(ui, controls, column, width, comparison);
+                };
+                for column in [
+                    Column::Id,
+                    Column::Sequence,
+                    Column::Time,
+                    Column::Channel,
+                    Column::Data,
                 ] {
-                    if *panel == Panel::ComparisonTrace && label == "CAN ID" {
-                        trace_filter_field_with_accessible_name(
-                            ui,
-                            label,
-                            value,
-                            hint,
-                            "Comparison CAN ID",
-                        );
-                    } else {
-                        trace_filter_field(ui, label, value, hint);
-                    }
+                    field(ui, column);
                 }
-                trace_filter_field(ui, "Data filter", &mut controls.data, "A5 ??");
-                trace_filter_row(ui, |ui| {
-                    ui.label("Format").on_hover_text("Frame format");
-                    ui.selectable_value(&mut controls.format, None, "All");
-                    ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-                    ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                });
+                let choices = [
+                    ("All", None),
+                    ("Classic", Some(CanFormat::Classic)),
+                    ("FD", Some(CanFormat::Fd)),
+                ];
+                trace_filter_choice(ui, width, "Format", &mut controls.format, &choices);
+                let mut field = |ui: &mut egui::Ui, column| {
+                    trace_filter_field(ui, controls, column, width, false);
+                };
                 // Filters of optional columns appear with their column, so the
                 // default filter row (and its keyboard order) is unchanged.
-                if trace.columns.visible(Column::Dlc) {
-                    trace_filter_field(ui, "DLC filter", &mut controls.dlc, "1..10");
-                }
-                if trace.columns.visible(Column::Name) {
-                    trace_filter_row(ui, |ui| {
-                    ui.label("Name contains").on_hover_text(
-                        "Case-insensitive part of the DBC message name; needs a loaded DBC.",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut controls.name)
-                            .char_limit(trace_controls::NAME_FILTER_MAX)
-                            .hint_text("DBC name")
-                            .desired_width(110.0),
-                    )
-                    .accessible_name("Name contains");
-                    });
+                for column in [Column::Dlc, Column::Name] {
+                    if trace.columns.visible(column) {
+                        field(ui, column);
+                    }
                 }
                 if trace.columns.visible(Column::Dir) {
-                    trace_filter_row(ui, |ui| {
-                    ui.label("Dir");
-                    ui.selectable_value(&mut controls.dir, None, "All");
-                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
-                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
-                    });
+                    let choices = [
+                        ("All", None),
+                        ("Rx", Some(EventDirection::Rx)),
+                        ("Tx", Some(EventDirection::Tx)),
+                    ];
+                    trace_filter_choice(ui, width, "Dir", &mut controls.dir, &choices);
                 }
                 if mode == TraceMode::Fixed {
-                    trace_filter_field(ui, "Count filter", &mut controls.count, "1..10");
-                    trace_filter_field(
-                        ui,
-                        "Cycle (ms) filter",
-                        &mut controls.cycle_ms,
-                        "1..10",
-                    );
+                    for column in [Column::Count, Column::Cycle] {
+                        trace_filter_field(ui, controls, column, width, false);
+                    }
                 }
-                let response = ui.add_enabled(
-                    mode == TraceMode::Chronological,
-                    egui::Checkbox::new(&mut controls.follow, "Follow"),
-                );
-                if response.changed() {
-                    trace.jump_to_live_pending = should_queue_follow_scroll(
-                        mode,
-                        controls.follow,
-                        controls.sort,
-                        controls.descending,
-                    );
-                }
-                // Last in the row and only with a DBC (or a saved filter), so
-                // the default cell order, Tab counts and accessible names stay
-                // as they were. The scope keeps later auto-ids stable whether
-                // or not the widgets (and the error label) exist.
-                ui.scope(|ui| {
+            });
+            // On its own line: a full-width cell nested in the wrapped flow
+            // would start beside the last cell and widen the side editor. Last, and
+            // only with a DBC (or a saved filter), so the default cell order,
+            // Tab counts and accessible names stay as they were. The scope
+            // keeps later auto-ids stable whether or not the widgets exist.
+            ui.scope(|ui| {
                     if dbc.is_empty() && !controls.signal_filter_active() {
                         return;
                     }
-                    let label = ui.label("Signal filter").on_hover_text(
-                        "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut controls.signal)
-                            .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
-                            .hint_text("Signal > value")
-                            .desired_width(180.0),
-                    )
-                    .labelled_by(label.id);
+                    let error = controls.signal_filter_error(dbc);
+                    trace_filter_row(ui, width, |ui| {
+                        trace_filter_caption(
+                            ui,
+                            "Signal",
+                            controls.signal_filter_active(),
+                            error.is_some(),
+                            "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut controls.signal)
+                                .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
+                                .hint_text("Signal > value")
+                                .desired_width(ui.available_width()),
+                        )
+                        .accessible_name("Signal filter");
+                    });
                     if let Some(error) = controls.signal_filter_error(dbc) {
                         let color = ui.visuals().error_fg_color;
                         ui.label(
@@ -2400,7 +2414,6 @@ impl Panels<'_> {
                         ui.label(egui::RichText::new(note).small());
                     }
                 });
-            });
         } else if trace.filters_open {
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
@@ -2546,8 +2559,8 @@ impl Panels<'_> {
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Visible columns")
-                        .on_hover_text("Sequence stays selectable and can be moved.");
-                    for &(column, label, _) in &OPTIONAL_COLUMNS {
+                        .on_hover_text("Rows are selected in the Sequence cell, or in the first column while Sequence is hidden.");
+                    for &(column, label, _) in COLUMNS.iter().chain(&OPTIONAL_COLUMNS) {
                         if !column.applies_in(mode) {
                             continue;
                         }
@@ -2630,7 +2643,7 @@ impl Panels<'_> {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
                 let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
-                stretch_last_column(&mut header_columns, viewport);
+                stretch_columns(&mut header_columns, viewport);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -2660,7 +2673,6 @@ impl Panels<'_> {
                         ui,
                         (*panel, trace_scroll_id_salt(mode), column),
                         [width, line_height],
-                        &label,
                     )
                     .accessible_name(accessible_label);
                     // Keyboard and accessibility focus must reveal a column
@@ -2668,10 +2680,16 @@ impl Panels<'_> {
                     if header.gained_focus() {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
-                    paint_trace_header(ui, &header, background, sorted, descending, active_filter);
+                    paint_trace_header(ui, &header, background, sorted, descending);
+                    let areas = trace_header_areas(
+                        header.rect, column_align(column), column.filterable(), active_filter, sorted,
+                    );
+                    paint_trace_header_label(ui, areas.label, &label, column);
+                    let filter_clicked = column.filterable()
+                        && trace_header_filter(ui, &header, areas.filter, &label, active_filter);
                     header.clone().on_hover_text(if column.sortable() {
                         format!(
-                            "{}Click to sort; right-click or Shift+F10 to filter",
+                            "{}Click to sort; funnel, right-click or Shift+F10 to filter",
                             column_tooltip(column)
                         )
                     } else {
@@ -2720,16 +2738,19 @@ impl Panels<'_> {
                                 egui::Event::Key { key: egui::Key::Menu, pressed: true, .. }
                             ))
                         });
-                    if shortcut_pressed {
+                    // The click that closes an open editor must not reopen it.
+                    let open_editor = shortcut_pressed
+                        || (filter_clicked && !egui::Popup::is_id_open(ui.ctx(), popup_id));
+                    if open_editor {
                         ui.ctx().data_mut(|data| {
                             data.insert_temp(keyboard_open_id, true);
                             data.insert_temp(focus_editor_id, true);
                         });
                     }
-                    let keyboard_open = keyboard_open || shortcut_pressed;
+                    let keyboard_open = keyboard_open || open_editor;
                     if keyboard_open {
                         let popup = egui::Popup::menu(&header)
-                            .open_memory(if shortcut_pressed {
+                            .open_memory(if open_editor {
                                 Some(egui::SetOpenCommand::Bool(true))
                             } else {
                                 None
@@ -2840,7 +2861,8 @@ impl Panels<'_> {
             }
             trace.tools.selection.sync_mode(mode);
             let mut row_columns = trace.drawn_columns(provider.as_ref(), mode);
-            stretch_last_column(&mut row_columns, viewport);
+            stretch_columns(&mut row_columns, viewport);
+            let anchor = anchor_column(&row_columns);
             let search_scroll = trace.tools.frame(
                 ui,
                 &trace_tools::FrameInput {
@@ -2897,15 +2919,21 @@ impl Panels<'_> {
             // a manual scroll away from the live end and pause Follow.
             // Expanded frames add fixed-height child lines to the row total; the
             // layout is empty when no frame is expanded.
-            let comparison_width = row_columns
-                .iter()
-                .any(|(column, _, _)| *column == Column::Change)
-                .then(|| {
-                    trace_signals::DISCLOSURE_WIDTH
-                        + row_columns.iter().map(|(_, _, width)| width).sum::<f32>()
-                });
+            // Fixed rows replace their predecessor, so their signals always show
+            // it; chronological rows only together with the Change column.
+            let compare_signals = pins_apply
+                || row_columns
+                    .iter()
+                    .any(|(column, _, _)| *column == Column::Change);
+            let measurement_widgets = Rc::clone(&trace.measurement_widgets);
+            let signal_table = trace_signals::SignalTable {
+                width: trace_signals::DISCLOSURE_WIDTH
+                    + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
+                compare: compare_signals,
+                widgets: &measurement_widgets,
+            };
             let layout = trace_signals::build_layout(
-                &trace.expansion, &rows, &merged, dbc, comparison_width.is_some(),
+                &trace.expansion, &rows, &merged, dbc,
             );
             let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
@@ -2959,8 +2987,11 @@ impl Panels<'_> {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let child = trace_signals::draw_children(
-                                ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                                ui, item_lines, row, dbc, &mut trace.expansion, &signal_table,
                             );
+                            if child.add.is_some() {
+                                trace.add_to_widget = child.add;
+                            }
                             if child.signal_selected {
                                 trace.select(*row.event);
                                 *inspector_source = *panel;
@@ -3053,7 +3084,8 @@ impl Panels<'_> {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
                         }
-                        for &(column, _, width) in &row_columns {
+                        for (index, &(column, _, width)) in row_columns.iter().enumerate() {
+                            let is_anchor = index == anchor;
                             let cell = trace_cell(row, column, &view);
                             // A frame without payload shows a muted marker
                             // instead of a blank cell; copy, filters and export
@@ -3062,6 +3094,8 @@ impl Panels<'_> {
                             let text = if empty_data {
                                 egui::RichText::new(empty_data_marker(&event.value))
                                     .color(ui.visuals().weak_text_color())
+                            } else if quiet_cell(column, &cell) {
+                                egui::RichText::new(&cell).color(ui.visuals().weak_text_color())
                             } else {
                                 egui::RichText::new(&cell)
                             };
@@ -3094,14 +3128,12 @@ impl Panels<'_> {
                             } else {
                                 text
                             };
-                            let response = if column == Column::Sequence {
-                                let response = ui.add_sized(
+                            let response = if is_anchor {
+                                let response = anchor_cell(
+                                    ui,
                                     [width, line_height],
-                                    egui::Button::selectable(selected, text)
-                                        .truncate()
-                                        .corner_radius(0)
-                                        .frame_when_inactive(false)
-                                        .sense(egui::Sense::click_and_drag()),
+                                    (selected, column, &format!("Frame {}", row.first_sequence)),
+                                    text,
                                 );
                                 if response.drag_started() {
                                     let targets = if trace.tools.selection.contains(row.first_sequence) {
@@ -3123,24 +3155,16 @@ impl Panels<'_> {
                                     trace_bookmarks::paint_marker(ui, response.rect);
                                 }
                                 response
-                            } else if matches!(
-                                column,
-                                Column::Data | Column::Name | Column::Interpretation
-                            ) {
-                                // Byte and name columns read left to right, so
-                                // short and truncated values share one edge.
-                                left_aligned_cell(ui, width, line_height, text)
                             } else {
-                                ui.add_sized(
-                                    [width, line_height],
-                                    egui::Label::new(text)
-                                        .truncate()
-                                        .sense(egui::Sense::CLICK),
-                                )
+                                aligned_cell(ui, width, line_height, text, column_align(column))
                             };
                             let response = if matches!(
                                 column,
-                                Column::Data | Column::Name | Column::Interpretation
+                                Column::Data
+                                    | Column::Name
+                                    | Column::Interpretation
+                                    | Column::Change
+                                    | Column::Reference
                             ) {
                                 response.on_hover_text(&cell)
                             } else if column == Column::Time
@@ -3172,7 +3196,6 @@ impl Panels<'_> {
                                     .collect();
                                 trace_filter_ui::stage(ui, targets);
                             }
-                            paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
                                 let can_filter = column.filterable()
@@ -3191,6 +3214,50 @@ impl Panels<'_> {
                                 if ui.add(icon_button(ToolbarIcon::ClearFilter, "Clear column filter")).clicked() {
                                     controls.clear_column_filter(column);
                                     ui.close();
+                                }
+                                ui.separator();
+                                for (kind, icon, label, help) in [
+                                    (
+                                        trace_filter_groups::FilterKind::Pass,
+                                        ToolbarIcon::Filter,
+                                        "Add to Pass filter",
+                                        "Show only messages of the Pass filter, including this one",
+                                    ),
+                                    (
+                                        trace_filter_groups::FilterKind::Stop,
+                                        ToolbarIcon::Stop,
+                                        "Add to Stop filter",
+                                        "Hide this message in this view",
+                                    ),
+                                ] {
+                                    if ui.add(icon_button(icon, label)).on_hover_text(help).clicked() {
+                                        // A row of the selection stands for all selected rows.
+                                        let selection = &trace.tools.selection;
+let in_selection = selection.contains(row.first_sequence);
+let mut targets = Vec::new();
+for candidate in rows.iter().filter(|candidate| {
+    if in_selection {
+        selection.contains(candidate.first_sequence)
+    } else {
+        candidate.first_sequence == row.first_sequence
+    }
+}) {
+    let target = trace_filter_groups::Target::frame(candidate.event);
+    if !targets.contains(&target) {
+        targets.push(target);
+    }
+}
+                                        let mut groups = trace.controls.get(mode).groups.clone();
+                                        let result = groups.add_to_kind(kind, &targets);
+                                        if result.is_ok() {
+                                            trace.controls.set_groups(groups);
+                                        } else {
+                                            trace.open_filters(true);
+                                        }
+                                        trace.filter_ui.report(result);
+                                        ui.ctx().request_repaint();
+                                        ui.close();
+                                    }
                                 }
                                 ui.separator();
                                 if ui.add(icon_button(ToolbarIcon::Copy, "Copy cell")).clicked() {
@@ -3246,6 +3313,12 @@ impl Panels<'_> {
                                     .context_items(ui, &rows, &row_columns, &base);
                                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
+                                    ui.close();
+                                }
+                                if let Some(request) = trace_signals::add_message_menu(
+                                    ui, &measurement_widgets, event, dbc,
+                                ) {
+                                    trace.add_to_widget = Some(request);
                                     ui.close();
                                 }
                                 // Per-message summary signals (Selected policy).
@@ -3369,9 +3442,12 @@ impl Panels<'_> {
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let child = trace_signals::draw_children(
-                        ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                        ui, item_lines, row, dbc, &mut trace.expansion, &signal_table,
                     );
-                    if child.signal_selected {
+                    if child.add.is_some() {
+                                trace.add_to_widget = child.add;
+                            }
+                            if child.signal_selected {
                         trace.select(*event);
                         *inspector_source = *panel;
                     }
@@ -3425,22 +3501,81 @@ fn trace_header_button(
     ui: &mut egui::Ui,
     identity: (Panel, &'static str, Column),
     size: [f32; 2],
-    label: &str,
 ) -> egui::Response {
     let scope = ui.make_persistent_id(("trace-header", identity));
     ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
         ui.add_sized(
             size,
-            egui::Button::new(
-                egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
-            )
-            .truncate()
-            .corner_radius(0)
-            .frame_when_inactive(false)
-            .sense(egui::Sense::click_and_drag()),
+            // The label is painted separately, aligned like the column's cells.
+            egui::Button::new("")
+                .corner_radius(0)
+                .frame_when_inactive(false)
+                .sense(egui::Sense::click_and_drag()),
         )
     })
     .inner
+}
+
+/// From this width a filterable header always shows its funnel.
+const HEADER_FILTER_SHOWN_FROM: f32 = 72.0;
+
+struct TraceHeaderAreas {
+    filter: egui::Rect,
+    label: egui::Rect,
+}
+
+/// Splits a header into funnel and label. The funnel sits opposite the text:
+/// right of a left-aligned title, else at the left edge, so titles keep the
+/// edge of their cells. A sort indicator occupies the right edge.
+fn trace_header_areas(
+    rect: egui::Rect,
+    align: egui::Align,
+    filterable: bool,
+    active_filter: bool,
+    sorted: bool,
+) -> TraceHeaderAreas {
+    const SORT_INDICATOR_WIDTH: f32 = 12.0;
+    const FILTER_WIDTH: f32 = 16.0;
+    let filter_width = FILTER_WIDTH.min(rect.width() / 2.0);
+    let at_right = align == egui::Align::Min;
+    let filter = if at_right {
+        // Fixed place, so sorting does not move the funnel.
+        let right = (rect.right() - SORT_INDICATOR_WIDTH).max(rect.left() + filter_width);
+        rect.with_max_x(right).with_min_x(right - filter_width)
+    } else {
+        rect.with_max_x(rect.left() + filter_width)
+    };
+    let mut label = rect;
+    if sorted {
+        label.max.x -= SORT_INDICATOR_WIDTH;
+    }
+    if filterable && (active_filter || rect.width() >= HEADER_FILTER_SHOWN_FROM) {
+        if at_right {
+            label.max.x = filter.left();
+        } else {
+            label.min.x = filter.right();
+        }
+    }
+    TraceHeaderAreas { filter, label }
+}
+
+/// Paints a header label with the alignment of its column's cells.
+fn paint_trace_header_label(ui: &egui::Ui, area: egui::Rect, label: &str, column: Column) {
+    let inset = design_system::Spacing::GutterSm.points();
+    let galley = egui::WidgetText::from(
+        egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (area.width() - 2.0 * inset).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let pos = egui::pos2(
+        aligned_text_x(area, galley.size().x, inset, column_align(column)),
+        area.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, ui.visuals().text_color());
 }
 
 fn paint_trace_header(
@@ -3449,7 +3584,6 @@ fn paint_trace_header(
     background: egui::layers::ShapeIdx,
     sorted: bool,
     descending: bool,
-    filtered: bool,
 ) {
     let visuals = ui.visuals();
     let theme = design_system::theme_for(visuals);
@@ -3481,10 +3615,50 @@ fn paint_trace_header(
             egui::Stroke::NONE,
         ));
     }
-    if filtered {
-        ui.painter()
-            .circle_filled(egui::pos2(rect.left() + 5.0, rect.top() + 5.0), 2.5, ink);
+}
+
+/// Funnel of a filterable header (see [`trace_header_areas`]); returns whether it was
+/// clicked. It is a pointer target only: the header itself stays the single
+/// keyboard stop and opens the same editor with Shift+F10. A narrow column
+/// shows an idle funnel on hover only, so it never covers the title.
+fn trace_header_filter(
+    ui: &egui::Ui,
+    header: &egui::Response,
+    rect: egui::Rect,
+    label: &str,
+    active: bool,
+) -> bool {
+    let response = ui.interact(rect, header.id.with("filter"), egui::Sense::CLICK);
+    let visuals = ui.visuals();
+    let hovered = response.contains_pointer();
+    if active
+        || hovered
+        || header.contains_pointer()
+        || header.has_focus()
+        || header.rect.width() >= HEADER_FILTER_SHOWN_FROM
+    {
+        let theme = design_system::theme_for(visuals);
+        if hovered {
+            ui.painter()
+                .rect_filled(rect.shrink(1.0), 2.0, theme.surface_container_highest);
+        }
+        let (icon, color) = match (active, hovered) {
+            (true, _) => (ToolbarIcon::ActiveFilter, visuals.selection.stroke.color),
+            (false, true) => (ToolbarIcon::Filter, visuals.strong_text_color()),
+            (false, false) => (
+                ToolbarIcon::Filter,
+                theme.on_surface_variant.gamma_multiply(0.7),
+            ),
+        };
+        canexus_studio::toolbar_icons::paint_icon(
+            ui.painter(),
+            icon,
+            rect.center(),
+            0.7,
+            egui::Stroke::new(1.25, color),
+        );
     }
+    response.on_hover_text(format!("Filter {label}")).clicked()
 }
 
 fn paint_trace_cell_divider(ui: &egui::Ui, rect: egui::Rect) {
@@ -3632,6 +3806,9 @@ fn column_filter_menu(
             .accessible_name("Column filter expression");
         if focus_editor {
             response.request_focus();
+        }
+        if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            ui.close();
         }
         if let Some(error) = controls.column_filter_error(column) {
             let error_color = ui.visuals().error_fg_color;
@@ -3788,17 +3965,31 @@ fn empty_data_marker(frame: &canexus_core::can::CanFrame) -> &'static str {
     }
 }
 
-/// Widens the last visible column so the table fills the pane.
+/// Widens columns so the table fills the pane: the semantic text columns,
+/// which are otherwise truncated first, or the last column without them.
 ///
 /// Presentation only: the stored width is unchanged and wins whenever the
 /// columns are wider than the pane (then the table scrolls horizontally).
-fn stretch_last_column(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
+fn stretch_columns(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
     let used =
         trace_signals::DISCLOSURE_WIDTH + columns.iter().map(|&(_, _, width)| width).sum::<f32>();
-    if let Some(last) = columns.last_mut() {
-        if viewport.is_finite() {
-            last.2 += (viewport - used).max(0.0);
+    let surplus = viewport - used;
+    if !viewport.is_finite() || surplus <= 0.0 {
+        return;
+    }
+    // The interpretation lists several signals and gets the larger share.
+    let share = |column| match column {
+        Column::Interpretation => 3.0,
+        Column::Change => 2.0,
+        _ => 0.0,
+    };
+    let total: f32 = columns.iter().map(|&(column, _, _)| share(column)).sum();
+    if total > 0.0 {
+        for (column, _, width) in columns {
+            *width += surplus * share(*column) / total;
         }
+    } else if let Some(last) = columns.last_mut() {
+        last.2 += surplus;
     }
 }
 
@@ -3811,32 +4002,129 @@ fn inline_editor_limit(available: f32) -> f32 {
     (available * 0.5).min(available - MIN_TABLE_HEIGHT).max(0.0)
 }
 
-/// A clickable, truncated cell whose text starts at the left edge.
+/// Horizontal alignment shared by the header and the cells of `column`:
+/// quantities line up by digit, text starts at the left edge and short
+/// categories stay centered.
+fn column_align(column: Column) -> egui::Align {
+    match column {
+        Column::Time
+        | Column::Delta
+        | Column::Age
+        | Column::Id
+        | Column::Dlc
+        | Column::Length
+        | Column::Count
+        | Column::Cycle => egui::Align::Max,
+        Column::Name
+        | Column::Interpretation
+        | Column::Change
+        | Column::Reference
+        | Column::Data => egui::Align::Min,
+        Column::Sequence
+        | Column::Channel
+        | Column::Dir
+        | Column::Format
+        | Column::Flags
+        | Column::Status => egui::Align::Center,
+    }
+}
+
+/// Whether a cell reports the absence of information, which is drawn muted
+/// so that actual values and changes stand out.
+fn quiet_cell(column: Column, text: &str) -> bool {
+    text == "\u{2014}"
+        || match column {
+            Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
+            Column::Reference => text == "Unchanged" || text == "Other message",
+            _ => false,
+        }
+}
+
+/// Left edge of text `text_width` wide inside `rect`, keeping `inset` free.
+fn aligned_text_x(rect: egui::Rect, text_width: f32, inset: f32, align: egui::Align) -> f32 {
+    match align {
+        egui::Align::Min => rect.left() + inset,
+        egui::Align::Center => rect.center().x - text_width / 2.0,
+        egui::Align::Max => rect.right() - inset - text_width,
+    }
+}
+
+/// Index of the column whose cell selects a row by keyboard, starts a drag
+/// and carries the bookmark marker: Sequence, or the first column while
+/// Sequence is hidden.
+fn anchor_column(columns: &[(Column, &str, f32)]) -> usize {
+    columns
+        .iter()
+        .position(|(column, _, _)| *column == Column::Sequence)
+        .unwrap_or(0)
+}
+
+/// The focusable, draggable selection cell of a row (see [`anchor_column`]).
+fn anchor_cell(
+    ui: &mut egui::Ui,
+    size: [f32; 2],
+    (selected, column, name): (bool, Column, &str),
+    text: egui::RichText,
+) -> egui::Response {
+    let button = |text: egui::RichText| {
+        egui::Button::selectable(selected, text)
+            .truncate()
+            .corner_radius(0)
+            .frame_when_inactive(false)
+            .sense(egui::Sense::click_and_drag())
+    };
+    if column == Column::Sequence {
+        return ui.add_sized(size, button(text));
+    }
+    let response = ui
+        .add_sized(size, button(egui::RichText::new("")))
+        .accessible_name(format!("{name}: {}", text.text()));
+    paint_cell_text(ui, response.rect, text, column_align(column));
+    response
+}
+
+/// Paints truncated `text` into `rect` and returns the unshortened text.
+fn paint_cell_text(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    text: egui::RichText,
+    align: egui::Align,
+) -> String {
+    let inset = design_system::Spacing::GutterSm
+        .points()
+        .min(rect.width() / 4.0);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (rect.width() - 2.0 * inset).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let full = galley.text().to_owned();
+    if ui.is_rect_visible(rect) {
+        let pos = egui::pos2(
+            aligned_text_x(rect, galley.size().x, inset, align),
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, ui.visuals().text_color());
+    }
+    full
+}
+
+/// A clickable, truncated cell with an explicit text alignment.
 ///
 /// `add_sized` centers a label's text-sized rect inside the cell, which made
 /// short payloads float in the middle of the column while long ones started
 /// at the edge.
-fn left_aligned_cell(
+fn aligned_cell(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
     text: egui::RichText,
+    align: egui::Align,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::CLICK);
-    let inset = design_system::Spacing::GutterXs.points().min(width / 4.0);
-    let galley = egui::WidgetText::from(text).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        (width - inset).max(0.0),
-        egui::TextStyle::Body,
-    );
-    let accessible = galley.text().to_owned();
+    let accessible = paint_cell_text(ui, rect, text, align);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &accessible));
-    if ui.is_rect_visible(rect) {
-        let pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y / 2.0);
-        let color = ui.style().interact(&response).text_color();
-        ui.painter().galley(pos, galley, color);
-    }
     response
 }
 
@@ -3855,50 +4143,163 @@ fn trace_row_tsv(
 const CAN_ID_FILTER_HELP: &str =
     "Hex ID, range 100..1FF, mask 120/7F0, list 123,456. Prefix ! to exclude.";
 
+/// Width of one caption/control cell. A side editor stacks full-width cells; a
+/// wide top or bottom editor arranges equal cells in columns.
+fn trace_filter_cell_width(available: f32, gap: f32) -> f32 {
+    const MIN_CELL: f32 = 230.0;
+    let columns = ((available + gap) / (MIN_CELL + gap)).floor().max(1.0);
+    // Rounding down keeps the last cell of a row from wrapping.
+    ((available - gap * (columns - 1.0)) / columns).floor()
+}
+
 /// Keep the caption and its control together when the editor wraps.
-fn trace_filter_row(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    let width = ui.available_width().min(210.0);
+fn trace_filter_row(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
-        egui::vec2(width, ui.spacing().interact_size.y),
+        size,
         egui::Layout::left_to_right(egui::Align::Center),
-        contents,
+        |ui| {
+            ui.set_min_width(width);
+            contents(ui);
+        },
     );
 }
 
-fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    trace_filter_field_with_accessible_name(ui, label, value, hint, label);
+/// Left-aligned caption column. An active filter is marked by a bar and strong
+/// text, an invalid one by the error colour next to its field.
+fn trace_filter_caption(ui: &mut egui::Ui, text: &str, active: bool, invalid: bool, help: &str) {
+    const CAPTION: f32 = 72.0;
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(CAPTION, height), egui::Sense::hover());
+    let visuals = ui.visuals();
+    let color = if invalid {
+        visuals.error_fg_color
+    } else if active {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    if active || invalid {
+        let bar = if invalid {
+            visuals.error_fg_color
+        } else {
+            design_system::theme_for(visuals).primary
+        };
+        let bar_rect = egui::Rect::from_min_size(
+            rect.min + egui::vec2(0.0, 3.0),
+            egui::vec2(3.0, (height - 6.0).max(0.0)),
+        );
+        ui.painter().rect_filled(bar_rect, 0.0, bar);
+    }
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        CAPTION - 8.0,
+        egui::TextStyle::Body,
+    );
+    let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    response.on_hover_text(help);
 }
 
-fn trace_filter_field_with_accessible_name(
+/// Text filter of one column with its caption, validation and reset action.
+fn trace_filter_field(
     ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    hint: &str,
-    accessible_name: &str,
+    controls: &mut ModeControls,
+    column: Column,
+    width: f32,
+    comparison: bool,
 ) {
-    let help = match label {
-        "CAN ID" => CAN_ID_FILTER_HELP,
-        "Data filter" => "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
-        "Time (ms) filter" => {
-            "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes."
-        }
-        _ => "Number, range 1..10, list 1,2, ! excludes.",
+    const NUMBER: &str = "Number, range 1..10, list 1,2, ! excludes.";
+    let (label, name, hint, help) = match column {
+        Column::Id if comparison => (
+            "CAN ID",
+            "Comparison CAN ID",
+            "123..1FF",
+            CAN_ID_FILTER_HELP,
+        ),
+        Column::Id => ("CAN ID", "CAN ID", "123..1FF", CAN_ID_FILTER_HELP),
+        Column::Sequence => ("Sequence", "Sequence filter", "1..10", NUMBER),
+        Column::Time => (
+            "Time (ms)",
+            "Time (ms) filter",
+            "1..10",
+            "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes.",
+        ),
+        Column::Channel => ("Channel", "Channel filter", "1,2", NUMBER),
+        Column::Data => (
+            "Data",
+            "Data filter",
+            "A5 ??",
+            "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
+        ),
+        Column::Dlc => ("DLC", "DLC filter", "1..10", NUMBER),
+        Column::Name => (
+            "Name",
+            "Name contains",
+            "Part of DBC name",
+            "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+        ),
+        Column::Count => ("Count", "Count filter", "1..10", NUMBER),
+        Column::Cycle => ("Cycle (ms)", "Cycle (ms) filter", "1..10", NUMBER),
+        _ => return,
     };
-    trace_filter_row(ui, |ui| {
-        let short = label.strip_suffix(" filter").unwrap_or(label);
-        ui.add_sized(
-            [72.0, ui.spacing().interact_size.y],
-            egui::Label::new(short).halign(egui::Align::Min),
-        )
-        .on_hover_text(help);
+    let error = controls.column_filter_error(column);
+    let active = controls.column_filter_active(column);
+    let mut clear = false;
+    trace_filter_row(ui, width, |ui| {
+        let help = error.unwrap_or(help);
+        trace_filter_caption(ui, label, active, error.is_some(), help);
+        let Some(value) = controls.column_filter_text_mut(column) else {
+            return;
+        };
+        // The reset action is reserved from the field, so typing never shifts it.
+        let reset =
+            canexus_studio::toolbar_icons::compact_icon_width(ui) + ui.spacing().item_spacing.x;
         ui.add(
             egui::TextEdit::singleline(value)
                 .font(egui::TextStyle::Monospace)
+                .char_limit(if column == Column::Name {
+                    trace_controls::NAME_FILTER_MAX
+                } else {
+                    usize::MAX
+                })
                 .hint_text(hint)
-                .desired_width(ui.available_width()),
+                .desired_width((ui.available_width() - reset).max(48.0)),
         )
-        .accessible_name(accessible_name)
+        .accessible_name(name)
         .on_hover_text(help);
+        if active {
+            clear = canexus_studio::toolbar_icons::compact_icon(
+                ui,
+                ToolbarIcon::Close,
+                &format!("Reset {label}"),
+                "Remove this filter",
+            )
+            .clicked();
+        }
+    });
+    if clear {
+        controls.clear_column_filter(column);
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Exclusive choice in the same caption/control geometry as the text filters.
+fn trace_filter_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &mut Option<T>,
+    choices: &[(&str, Option<T>)],
+) {
+    trace_filter_row(ui, width, |ui| {
+        trace_filter_caption(ui, label, value.is_some(), false, "Show only this value");
+        for &(text, choice) in choices {
+            ui.selectable_value(value, choice, text);
+        }
     });
 }
 
@@ -4164,6 +4565,8 @@ struct App {
     dock_focus_pending: bool,
     workspace_panels_open: bool,
     setup_section: Option<SetupSection>,
+    /// Whether the ECU tree in the setup dialog is expanded.
+    setup_ecus_open: bool,
     setup_focus_pending: bool,
     setup_restore_focus: Option<SetupSection>,
     about_open: bool,
@@ -4200,6 +4603,38 @@ impl SetupSection {
         }
     }
 
+    fn icon(self) -> ToolbarIcon {
+        match self {
+            Self::Device => ToolbarIcon::Connect,
+            Self::Project => ToolbarIcon::OpenProject,
+            Self::Ecus => ToolbarIcon::Network,
+            Self::Recording => ToolbarIcon::Record,
+            Self::History => ToolbarIcon::Table,
+        }
+    }
+
+    /// One line that says what the section configures.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Device => "Frame source and hardware channels of the next measurement.",
+            Self::Project => "Open, create, reload or close the ECU project.",
+            Self::Ecus => "Firmware, XCP route, identity and DAQ defaults of each ECU.",
+            Self::Recording => "Where and how measurements are recorded, and opening recordings.",
+            Self::History => "Temporary cache that keeps older Trace events reachable.",
+        }
+    }
+
+    /// When a change in the section takes effect, shown in the dialog footer.
+    fn scope_note(self) -> &'static str {
+        match self {
+            Self::Device => "Applies to the next measurement.",
+            Self::Project => "Opening a project never starts a measurement.",
+            Self::Ecus => "Apply stages a change; Save Project writes it.",
+            Self::Recording => "Applies to the next recording.",
+            Self::History => "Saved automatically for this user.",
+        }
+    }
+
     fn action(self) -> &'static str {
         match self {
             Self::Device => "Device setup",
@@ -4222,6 +4657,27 @@ enum SourceChoice {
     /// Vector XL hardware channel.
     Vector,
 }
+
+impl SourceChoice {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Virtual, "Virtual CAN / CAN FD (demo)"),
+        (Self::VirtualVehicle, "Virtual vehicle (demo DBC + XCP ECU)"),
+        (Self::Vector, "Vector (XL)"),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(choice, _)| *choice == self)
+            .map_or("", |(_, label)| label)
+    }
+}
+
+/// First-open size of the setup dialog; smaller screens clamp it.
+const SETUP_DEFAULT_SIZE: [f32; 2] = [880.0, 560.0];
+/// Width of the section list, and the dialog width below which it becomes tabs.
+const SETUP_NAV_WIDTH: f32 = 200.0;
+const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
 const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
@@ -4638,6 +5094,11 @@ impl App {
         } else {
             workspace_layout::default_path()
         };
+        let default_columns = if project_first {
+            workspace_layout::TraceColumns::default()
+        } else {
+            workspace_layout::TraceColumns::fixture()
+        };
         let (
             layout,
             trace_columns,
@@ -4660,8 +5121,8 @@ impl App {
             ),
             Some(Err(error)) => (
                 default_layout(),
-                workspace_layout::TraceColumns::default(),
-                workspace_layout::TraceColumns::default(),
+                default_columns.clone(),
+                default_columns,
                 Vec::new(),
                 None,
                 None,
@@ -4670,8 +5131,8 @@ impl App {
             ),
             _ => (
                 default_layout(),
-                workspace_layout::TraceColumns::default(),
-                workspace_layout::TraceColumns::default(),
+                default_columns.clone(),
+                default_columns,
                 Vec::new(),
                 None,
                 None,
@@ -4762,6 +5223,7 @@ impl App {
             dock_focus_pending: false,
             workspace_panels_open: false,
             setup_section: None,
+            setup_ecus_open: true,
             setup_focus_pending: false,
             setup_restore_focus: None,
             about_open: false,
@@ -5284,36 +5746,29 @@ impl App {
     fn source_control(&mut self, ui: &mut egui::Ui, in_menu: bool) {
         let selectable = self.capture.is_none();
         let before = self.source_choice;
-        const CHOICES: [(SourceChoice, &str); 3] = [
-            (SourceChoice::Virtual, "Virtual CAN / CAN FD (demo)"),
-            (
-                SourceChoice::VirtualVehicle,
-                "Virtual vehicle (demo DBC + XCP ECU)",
-            ),
-            (SourceChoice::Vector, "Vector (XL)"),
-        ];
         ui.add_enabled_ui(selectable, |ui| {
             if in_menu {
                 ui.weak("Frame source of the next capture");
-                for (choice, label) in CHOICES {
+                for (choice, label) in SourceChoice::ALL {
                     ui.selectable_value(&mut self.source_choice, choice, label);
                 }
                 return;
             }
             egui::ComboBox::from_id_salt("capture-source")
-                .selected_text(match self.source_choice {
-                    SourceChoice::Virtual => CHOICES[0].1,
-                    SourceChoice::VirtualVehicle => CHOICES[1].1,
-                    SourceChoice::Vector => CHOICES[2].1,
-                })
+                .selected_text(self.source_choice.label())
                 .show_ui(ui, |ui| {
-                    for (choice, label) in CHOICES {
+                    for (choice, label) in SourceChoice::ALL {
                         ui.selectable_value(&mut self.source_choice, choice, label);
                     }
                 })
                 .response
                 .on_hover_text("Frame source of the next capture");
         });
+        self.source_changed(before);
+    }
+
+    /// Shared effects of a source selection in the toolbar, menu or setup.
+    fn source_changed(&mut self, before: SourceChoice) {
         if before != self.source_choice {
             self.hardware.clear_project_modes();
             if self.source_choice == SourceChoice::Vector {
@@ -6573,80 +7028,188 @@ impl App {
         self.setup_section = section;
     }
 
+    /// Current state of a section, shown below its name in the section list.
+    fn setup_detail(&self, section: SetupSection, project_dirty: bool) -> String {
+        match section {
+            SetupSection::Device => match self.source_choice {
+                SourceChoice::Virtual => "Virtual CAN".into(),
+                SourceChoice::VirtualVehicle => "Virtual vehicle".into(),
+                SourceChoice::Vector => "Vector (XL)".into(),
+            },
+            SetupSection::Project => match self.project.open_project() {
+                Some(project) if project_dirty => format!("{} *", project.definition.name),
+                Some(project) => project.definition.name.clone(),
+                None => "No project".into(),
+            },
+            SetupSection::Ecus => match self.project.xcp_ecu_count() {
+                0 => "None".into(),
+                1 => "1 ECU".into(),
+                count => format!("{count} ECUs"),
+            },
+            SetupSection::Recording => self.recording.format_label().into(),
+            SetupSection::History => self.spill.summary(),
+        }
+    }
+
     fn setup_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        if self.recording.take_settings_alert() {
+            self.set_setup_section(Some(SetupSection::Recording));
+        }
         let Some(mut section) = self.setup_section else {
             return;
         };
         let mut open = true;
         let mut close_requested = false;
         let focus_tab = std::mem::take(&mut self.setup_focus_pending);
+        let project_dirty = self.project.open_project().is_some() && self.project_workspace_dirty();
+        let screen = ctx.content_rect().size();
+        let style = ctx.global_style();
+        let surface = design_system::theme_for(&style.visuals).surface;
         egui::Window::new("Measurement setup")
             .id(egui::Id::unique("measurement-setup"))
             .open(&mut open)
             .collapsible(false)
-            .default_width(620.0)
-            .default_height(320.0)
-            .vscroll(true)
+            .frame(egui::Frame::window(&style).fill(surface))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .default_size([
+                SETUP_DEFAULT_SIZE[0].min(screen.x - 32.0),
+                SETUP_DEFAULT_SIZE[1].min(screen.y - 96.0),
+            ])
+            .min_size([320.0, 240.0])
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for tab in SetupSection::ALL {
-                        let response = ui.selectable_value(&mut section, tab, tab.tab());
-                        if focus_tab && section == tab {
-                            response.request_focus();
-                        }
-                    }
-                    ui.separator();
-                    close_requested = ui.add(icon_button(ToolbarIcon::Close, "Close setup")).clicked();
-                });
-                ui.separator();
-                ui.push_id(section.tab(), |ui| match section {
-                    SetupSection::Device => self.device_setup(ui),
-                    SetupSection::Project => {
-                        let locked = self.capture.is_some()
-                            && (self.project_first || self.source_choice == SourceChoice::Vector)
-                            || self.project_first
-                                && (self.recording.is_active() || self.recording.is_offline_open());
-                        ui.add_enabled_ui(!locked, |ui| {
-                            let dirty = self.project_workspace_dirty();
-                            if dirty && self.project_first {
-                                ui.horizontal_wrapped(|ui| {
-                                    let busy = self.project.workspace_busy();
-                                    if ui
-                                        .add_enabled(!busy, icon_button(ToolbarIcon::Save, "Save Project"))
-                                        .clicked()
-                                    {
-                                        self.save_project_workspace();
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, icon_button(ToolbarIcon::Reset, "Discard Project Changes"))
-                                        .clicked()
-                                    {
-                                        self.restore_project_workspace();
-                                    }
-                                });
+                design_system::native_scope(ui, |ui| {
+                    let gap = ui.spacing().item_spacing.y;
+                    let footer = ui.spacing().interact_size.y + 3.0 * gap + 4.0;
+                    let wide = ui.available_width() >= SETUP_NAV_MIN_WIDTH;
+                    if !wide {
+                        ui.horizontal_wrapped(|ui| {
+                            for tab in SetupSection::ALL {
+                                let response =
+                                    ds::icon_page_tab(ui, section == tab, tab.icon(), tab.tab());
+                                if response.clicked() {
+                                    section = tab;
+                                }
+                                if focus_tab && section == tab {
+                                    response.request_focus();
+                                }
                             }
-                            self.project.setup(
-                                ui,
-                                self.signals.project_notes(),
-                                self.hardware.discovered_channels(),
-                                dirty,
-                                !self.project_first,
+                        });
+                        ui.separator();
+                    }
+                    let body = egui::vec2(
+                        ui.available_width(),
+                        (ui.available_height() - footer).max(120.0),
+                    );
+                    ui.allocate_ui_with_layout(
+                        body,
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(body);
+                            if wide {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(SETUP_NAV_WIDTH, body.y),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(SETUP_NAV_WIDTH);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("setup-navigation")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                self.setup_navigation(
+                                                    ui,
+                                                    &mut section,
+                                                    project_dirty,
+                                                    focus_tab,
+                                                );
+                                            });
+                                    },
+                                );
+                                ui.separator();
+                            }
+                            // A fixed area: content that is too wide is clipped
+                            // here instead of growing the dialog off screen.
+                            let area = ui.available_rect_before_wrap();
+                            ui.advance_cursor_after_rect(area);
+                            let mut content = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(area)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            content.shrink_clip_rect(area);
+                            {
+                                let ui = &mut content;
+                                ui.label(
+                                    egui::RichText::new(section.action())
+                                        .font(design_system::TypographyRole::HeadlineMd.font())
+                                        .strong(),
+                                );
+                                ui.weak(section.description());
+                                ui.add_space(gap);
+                                // Only the section scrolls; navigation and
+                                // the footer actions stay reachable.
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("setup-section", section.tab()))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if !wide && section == SetupSection::Ecus {
+                                            ui.horizontal(|ui| {
+                                                ui.strong("ECUs");
+                                                self.add_ecu_button(ui);
+                                            });
+                                            self.ecu_setup.tree(ui, &self.project, true);
+                                            ui.add_space(gap);
+                                        }
+                                        ui.push_id(section.tab(), |ui| {
+                                            self.setup_contents(
+                                                ui,
+                                                section,
+                                                project_dirty,
+                                                snapshot,
+                                            );
+                                        });
+                                    });
+                            }
+                        },
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        // Trailing actions first; the note keeps the rest.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close_requested = ds::button(ui, ButtonKind::Secondary, "Close", true)
+                                .accessible_name("Close setup")
+                                .clicked();
+                            if project_dirty && self.project_first {
+                                let unavailable = self.command_availability(CommandId::SaveLayout);
+                                let save = ds::button(
+                                    ui,
+                                    ButtonKind::Primary,
+                                    "Save Project",
+                                    unavailable.is_none(),
+                                );
+                                if let Some(reason) = unavailable {
+                                    save.on_disabled_hover_text(reason);
+                                } else if save.clicked() {
+                                    self.save_project_workspace();
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let (kind, note) = if project_dirty && self.project_first {
+                                        (StatusKind::Warning, "Unsaved project changes")
+                                    } else {
+                                        (StatusKind::Neutral, section.scope_note())
+                                    };
+                                    let color = kind.foreground(ui.visuals());
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(note).color(color))
+                                            .truncate(),
+                                    );
+                                },
                             );
                         });
-                        if locked {
-                            ui.label("Stop measurement and recording, and close replay before switching projects.");
-                        }
-                    }
-                    SetupSection::Ecus => {
-                        let measuring = self.capture.is_some();
-                        self.ecu_setup
-                            .ui(ui, &mut self.project, measuring, &self.ecu_measure);
-                    }
-                    SetupSection::Recording => self.recording.setup(ui),
-                    SetupSection::History => {
-                        self.spill
-                            .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
-                    }
+                    });
                 });
             });
         let next = (open && !close_requested).then_some(section);
@@ -6656,12 +7219,189 @@ impl App {
         }
     }
 
+    /// Section list of the setup dialog; the project's ECUs hang below ECUs.
+    fn setup_navigation(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: &mut SetupSection,
+        project_dirty: bool,
+        focus_tab: bool,
+    ) {
+        for tab in SetupSection::ALL {
+            let detail = self.setup_detail(tab, project_dirty);
+            let ecus = tab == SetupSection::Ecus;
+            let has_children = ecus && self.project.xcp_ecu_count() > 0;
+            // The child row carries the selection while the tree is open.
+            let selected = *section == tab && !(has_children && self.setup_ecus_open);
+            let response = if ecus {
+                let height = ui.spacing().interact_size.y;
+                let gap = ui.spacing().item_spacing.x;
+                let row = egui::vec2(ui.available_width(), ds::nav_item_height(ui));
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
+                    let actions = if has_children { 2.0 } else { 1.0 };
+                    let width = row.x - actions * (height + gap);
+                    let response = ui
+                        .allocate_ui(egui::vec2(width, row.y), |ui| {
+                            ds::nav_item(ui, selected, tab.icon(), tab.tab(), &detail)
+                        })
+                        .inner;
+                    if has_children {
+                        let (icon, name) = if self.setup_ecus_open {
+                            (ToolbarIcon::Collapse, "Collapse ECUs")
+                        } else {
+                            (ToolbarIcon::Expand, "Expand ECUs")
+                        };
+                        if toolbar_icons::toolbar_icon(ui, icon, name, name, None, true).clicked() {
+                            self.setup_ecus_open = !self.setup_ecus_open;
+                        }
+                    }
+                    if self.add_ecu_button(ui) {
+                        *section = SetupSection::Ecus;
+                    }
+                    response
+                })
+                .inner
+            } else {
+                ds::nav_item(ui, selected, tab.icon(), tab.tab(), &detail)
+            };
+            if response.clicked() {
+                *section = tab;
+            }
+            if focus_tab && *section == tab {
+                response.request_focus();
+            }
+            if has_children
+                && self.setup_ecus_open
+                && self
+                    .ecu_setup
+                    .tree(ui, &self.project, *section == SetupSection::Ecus)
+            {
+                *section = SetupSection::Ecus;
+            }
+        }
+    }
+
+    /// The + of the ECU tree. Returns true when the Add ECU dialog was requested.
+    fn add_ecu_button(&mut self, ui: &mut egui::Ui) -> bool {
+        let available = self.project.open_project().is_some() && !self.project.workspace_busy();
+        let clicked = toolbar_icons::toolbar_icon(
+            ui,
+            ToolbarIcon::Add,
+            "Add ECU…",
+            "Add an ECU to the project",
+            None,
+            available,
+        )
+        .clicked();
+        if clicked {
+            self.ecu_setup.begin_create(&self.project);
+        }
+        clicked
+    }
+
+    fn setup_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: SetupSection,
+        project_dirty: bool,
+        snapshot: &Snapshot,
+    ) {
+        match section {
+            SetupSection::Device => self.device_setup(ui),
+            SetupSection::Project => {
+                let locked = self.capture.is_some()
+                    && (self.project_first || self.source_choice == SourceChoice::Vector)
+                    || self.project_first
+                        && (self.recording.is_active() || self.recording.is_offline_open());
+                if locked {
+                    ds::notification(ui, StatusKind::Info, "Project is locked", |ui| {
+                        ui.label(
+                            "Stop measurement and recording, and close replay before switching projects.",
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_enabled_ui(!locked, |ui| {
+                    if project_dirty && self.project_first {
+                        ds::notification(ui, StatusKind::Warning, "Unsaved changes", |ui| {
+                            ui.label(
+                                "Save or discard the project changes before opening, reloading or closing a project.",
+                            );
+                            let busy = self.project.workspace_busy();
+                            if ds::button(
+                                ui,
+                                ButtonKind::Destructive,
+                                "Discard Project Changes",
+                                !busy,
+                            )
+                            .clicked()
+                            {
+                                self.restore_project_workspace();
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    self.project.setup(
+                        ui,
+                        self.signals.project_notes(),
+                        self.hardware.discovered_channels(),
+                        project_dirty,
+                        !self.project_first,
+                    );
+                });
+            }
+            SetupSection::Ecus => {
+                let measuring = self.capture.is_some();
+                self.ecu_setup
+                    .ui(ui, &mut self.project, measuring, &self.ecu_measure);
+            }
+            SetupSection::Recording => self.recording.setup(ui),
+            SetupSection::History => {
+                self.spill
+                    .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
+            }
+        }
+    }
+
     fn device_setup(&mut self, ui: &mut egui::Ui) {
+        let measuring = self.capture.is_some();
+        ds::section(ui, None, ToolbarIcon::Pulse, "Frame source", None, |ui| {
+            let before = self.source_choice;
+            ui.add_enabled_ui(!measuring, |ui| {
+                for (choice, label) in SourceChoice::ALL {
+                    ds::radio(ui, &mut self.source_choice, choice, label);
+                }
+            });
+            self.source_changed(before);
+            if measuring {
+                ds::note(ui, "Stop the measurement to change the source.");
+            }
+            match self.source_choice {
+                SourceChoice::Virtual => {
+                    ui.weak("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
+                }
+                SourceChoice::VirtualVehicle => {
+                    ui.weak("The simulated vehicle needs no physical channel setup.");
+                }
+                SourceChoice::Vector => {}
+            }
+        });
         if self.source_choice != SourceChoice::Vector {
-            ui.label("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
-            ui.label("Select Vector (XL) in the source selector to configure hardware.");
             return;
         }
+        ui.add_space(6.0);
+        ds::section(
+            ui,
+            None,
+            ToolbarIcon::Connect,
+            "Vector channels",
+            None,
+            |ui| self.vector_setup(ui),
+        );
+    }
+
+    fn vector_setup(&mut self, ui: &mut egui::Ui) {
         match self.project.hardware_setup() {
             Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
             setup => {
@@ -6678,7 +7418,7 @@ impl App {
                         ),
                         Err(error) => {
                             self.hardware.clear_project_modes();
-                            ui.label(error);
+                            ds::status(ui, StatusKind::Warning, &error);
                         }
                         Ok(None) => {}
                     }
@@ -6951,6 +7691,32 @@ impl App {
             self.capture.as_ref().is_some_and(Capture::is_stopping),
             self.layout_path.is_some(),
         )
+    }
+
+    /// Shares the Graphics and Numeric widgets on screen with every Trace and
+    /// applies each view's request to add signals to one of them. The widget
+    /// reports the result like that of a drop.
+    fn sync_trace_measurements(&mut self) {
+        let live = self.signals.measurement_widgets();
+        let current = &self.trace.measurement_widgets;
+        let shared = if **current == *live {
+            Rc::clone(current)
+        } else {
+            Rc::from(live)
+        };
+        for trace in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            )
+        {
+            trace.measurement_widgets = Rc::clone(&shared);
+            if let Some((panel, targets)) = trace.add_to_widget.take() {
+                self.signals.add_from_trace(panel, targets);
+            }
+        }
     }
 
     /// Shares the active plugins' Trace View descriptors with every Trace
@@ -7902,6 +8668,7 @@ impl eframe::App for App {
         }
         self.plugins.poll(ui.ctx());
         self.sync_trace_providers();
+        self.sync_trace_measurements();
         let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -8116,7 +8883,7 @@ impl eframe::App for App {
             let input = trace_query_view::SyncInput {
                 controls,
                 mode,
-                delta_visible: trace.columns.visible(Column::Delta),
+                delta_visible: trace.delta_drawn(),
                 dbc: dbc_slots,
                 follow_tail: mode == TraceMode::Chronological
                     && controls.follow
@@ -9258,6 +10025,29 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_funnel_never_overlaps_the_title_or_sort_indicator() {
+        for align in [egui::Align::Min, egui::Align::Center, egui::Align::Max] {
+            for width in [72.0, 90.0, 300.0] {
+                for sorted in [false, true] {
+                    let rect =
+                        egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(width, 20.0));
+                    let areas = trace_header_areas(rect, align, true, false, sorted);
+                    assert!(rect.contains_rect(areas.filter) && rect.contains_rect(areas.label));
+                    assert!(
+                        areas.filter.right() <= areas.label.left()
+                            || areas.label.right() <= areas.filter.left()
+                    );
+                    if sorted {
+                        assert!(
+                            areas.filter.right().max(areas.label.right()) <= rect.right() - 12.0
+                        );
+                    }
+                }
+            }
+        }
+    }
     use canexus_core::{
         event::RawEventId,
         time::{ClockDomainId, TimestampResolution},
@@ -9326,19 +10116,14 @@ mod tests {
                     let size = [100.0, 20.0];
                     if step > 0 {
                         ui.label("Additional status");
-                        trace_header_button(ui, (Panel::Trace, mode, Column::Time), size, "Time");
+                        trace_header_button(ui, (Panel::Trace, mode, Column::Time), size);
                     }
-                    let primary = trace_header_button(
-                        ui,
-                        (Panel::Trace, mode, Column::Sequence),
-                        size,
-                        "Sequence",
-                    );
+                    let primary =
+                        trace_header_button(ui, (Panel::Trace, mode, Column::Sequence), size);
                     let comparison = trace_header_button(
                         ui,
                         (Panel::ComparisonTrace, mode, Column::Sequence),
                         size,
-                        "Sequence",
                     );
                     assert_ne!(primary.id, comparison.id);
                     let ids = (primary.id, comparison.id);
@@ -9359,18 +10144,18 @@ mod tests {
             (Column::Sequence, "Sequence", 100.0),
             (Column::Data, "Data", 82.0),
         ];
-        stretch_last_column(&mut columns, base + 400.0);
+        stretch_columns(&mut columns, base + 400.0);
         assert_eq!(columns[0].2, 100.0);
         assert_eq!(columns[1].2, 300.0);
         let mut wide = vec![
             (Column::Sequence, "Sequence", 100.0),
             (Column::Data, "Data", 500.0),
         ];
-        stretch_last_column(&mut wide, base + 300.0);
+        stretch_columns(&mut wide, base + 300.0);
         assert_eq!(wide[1].2, 500.0);
         let mut empty: Vec<(Column, &'static str, f32)> = Vec::new();
-        stretch_last_column(&mut empty, 800.0);
-        stretch_last_column(&mut wide, f32::INFINITY);
+        stretch_columns(&mut empty, 800.0);
+        stretch_columns(&mut wide, f32::INFINITY);
         assert_eq!(wide[1].2, 500.0);
     }
 
@@ -9388,8 +10173,13 @@ mod tests {
         let mut cells = Vec::new();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             for text in ["12 34", "A5 A5 F7 AF 10 00 CF A5 A5 A5 A5 A5 A5 A5 A5"] {
-                let response =
-                    left_aligned_cell(ui, 120.0, 20.0, egui::RichText::new(text).monospace());
+                let response = aligned_cell(
+                    ui,
+                    120.0,
+                    20.0,
+                    egui::RichText::new(text).monospace(),
+                    egui::Align::Min,
+                );
                 cells.push(response.rect);
             }
         });
@@ -9674,6 +10464,72 @@ mod tests {
         assert!(app.about_focus_pending);
         assert!(app.capture.is_none());
         assert_eq!(app.layout, before);
+    }
+
+    #[test]
+    fn setup_dialog_keeps_actions_on_screen_in_every_section_and_size() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let snapshot = Snapshot::default();
+        let demo = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/demo-project/canexus.toml"
+        );
+        for (size, project) in [
+            ([420.0, 420.0], None),
+            ([740.0, 420.0], None),
+            ([1260.0, 760.0], None),
+            ([420.0, 420.0], Some(demo)),
+            ([740.0, 420.0], Some(demo)),
+        ] {
+            for section in SetupSection::ALL {
+                let mut app = App::new(false, None);
+                if let Some(path) = project {
+                    app.project = project_ui::ProjectUi::with_store_path(None);
+                    app.project.request_open(path);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while app.project.open_project().is_none() {
+                        app.project.poll();
+                        assert!(Instant::now() < deadline, "{:?}", app.project.error());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let ctx = egui::Context::default();
+                configure_theme(&ctx);
+                app.set_setup_section(Some(section));
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let mut painted = Vec::new();
+                for _ in 0..5 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| app.setup_window(ui.ctx(), &snapshot));
+                    output.textures_delta.clear();
+                    painted.clear();
+                    for clipped in &output.shapes {
+                        texts(&clipped.shape, &mut painted);
+                    }
+                }
+                assert_eq!(app.setup_section, Some(section));
+                let labels = SetupSection::ALL.map(SetupSection::tab);
+                for label in labels.into_iter().chain(["Close", section.action()]) {
+                    assert!(
+                        painted
+                            .iter()
+                            .any(|(text, rect)| text == label && screen.contains_rect(*rect)),
+                        "{label} is not visible in {section:?} at {size:?}: {painted:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -10946,7 +11802,7 @@ mod tests {
         let row = &rows[0];
         let columns = [
             (Column::Data, "Data", 82.0),
-            (Column::Sequence, "Sequence", 112.0),
+            (Column::Sequence, "Sequence", SEQUENCE_WIDTH),
             (Column::Count, "Count", 72.0),
         ];
         assert_eq!(
@@ -10963,6 +11819,7 @@ mod tests {
     #[test]
     fn column_projection_keeps_sequence_and_fixed_columns_mode_specific() {
         let columns = workspace_layout::TraceColumns {
+            sequence: true,
             time: false,
             count: false,
             delta: false,
@@ -11187,6 +12044,16 @@ mod tests {
     }
 
     #[test]
+    fn filter_cells_fill_a_side_editor_and_never_overflow_a_row() {
+        assert_eq!(trace_filter_cell_width(300.0, 8.0), 300.0);
+        for available in [120.0, 264.0, 476.0, 740.0, 1094.0] {
+            let width = trace_filter_cell_width(available, 8.0);
+            let columns = ((available + 8.0) / (width + 8.0)).floor();
+            assert!(columns >= 1.0 && width * columns + 8.0 * (columns - 1.0) <= available);
+        }
+    }
+
+    #[test]
     fn new_project_trace_widget_starts_with_filters_collapsed() {
         let mut trace = Trace {
             filters_open: true,
@@ -11299,7 +12166,7 @@ mod tests {
         assert!(primary.columns.visible(Column::Data));
         assert!(!comparison.columns.visible(Column::Data));
         assert!(comparison.columns.visible(Column::Count));
-        assert!(primary.columns.visible(Column::Sequence));
+        assert!(!primary.columns.visible(Column::Sequence), "opt-in");
         assert_eq!(primary.mode, TraceMode::Fixed);
         assert_eq!(comparison.mode, TraceMode::Chronological);
         assert_eq!(primary.controls.get(TraceMode::Fixed).sort, Column::Count);
@@ -11983,6 +12850,13 @@ mod tests {
             trace_profile::TraceProfile::Raw,
         ] {
             trace.controls.display.profile = profile;
+            assert!(trace_profile::set_hidden(
+                &mut trace.controls.layouts,
+                profile,
+                TraceMode::Chronological,
+                Column::Change,
+                false,
+            ));
             let controls = trace.controls.get_mut(TraceMode::Chronological);
             controls.descending = true;
             controls.sequence.clear();
@@ -12142,6 +13016,13 @@ mod tests {
         trace.diff_reference = Some(older);
         assert!(columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
         trace.controls.display.profile = trace_profile::TraceProfile::Semantic;
+        assert!(trace_profile::set_hidden(
+            &mut trace.controls.layouts,
+            trace_profile::TraceProfile::Semantic,
+            TraceMode::Fixed,
+            Column::Change,
+            false,
+        ));
         let fixed = columns(&trace, TraceMode::Fixed);
         let change = fixed.iter().position(|c| *c == Column::Change).unwrap();
         assert_eq!(fixed[change + 1], Column::Reference);
@@ -12218,7 +13099,7 @@ mod tests {
             &mut trace.controls.layouts,
             trace_profile::TraceProfile::Combined,
             TraceMode::Fixed,
-            Column::Length,
+            Column::Dlc,
             true,
         ));
         let drawn: Vec<_> = trace
@@ -12226,11 +13107,11 @@ mod tests {
             .into_iter()
             .map(|(column, _, _)| column)
             .collect();
-        assert!(!drawn.contains(&Column::Length) && drawn.contains(&Column::Data));
+        assert!(!drawn.contains(&Column::Dlc) && drawn.contains(&Column::Data));
         assert!(trace
             .drawn_columns(None, TraceMode::Chronological)
             .iter()
-            .any(|(column, _, _)| *column == Column::Length));
+            .any(|(column, _, _)| *column == Column::Dlc));
         let classic_before = trace.columns.clone();
         trace.controls.display.profile = trace_profile::TraceProfile::Classic;
         assert_eq!(
@@ -12343,11 +13224,10 @@ mod tests {
             .into_iter()
             .map(|(column, _, _)| column)
             .collect();
-        // Sequence stays the host's anchor; fixed-only fields are omitted.
+        // Sequence appears only when declared; fixed-only fields are omitted.
         assert_eq!(
             fixed,
             [
-                Column::Sequence,
                 Column::Name,
                 Column::Interpretation,
                 Column::Age,
@@ -12356,12 +13236,7 @@ mod tests {
         );
         assert_eq!(
             chronological,
-            [
-                Column::Sequence,
-                Column::Name,
-                Column::Interpretation,
-                Column::Id
-            ]
+            [Column::Name, Column::Interpretation, Column::Id]
         );
         assert_eq!(provider.title(Column::Name), Some("Message"));
         assert_eq!(
@@ -12553,7 +13428,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Sequence",
                 "Name",
                 "Interpretation",
                 "Cycle (ms)",
@@ -12561,7 +13435,6 @@ mod tests {
                 "Channel",
                 "Dir",
                 "Status",
-                "Change",
                 "Count",
                 "CAN ID"
             ]
@@ -12689,6 +13562,100 @@ mod tests {
                 Some("FdSensorBlock")
             ]
         );
+    }
+
+    #[test]
+    fn delta_column_is_filled_in_every_profile_that_draws_it() {
+        let mut snapshot = captured_fixture();
+        let mut rows: Vec<_> = snapshot.rows.to_vec();
+        let mut again = rows[0];
+        again.id.sequence = 100;
+        again.timestamp.ticks += 40;
+        rows.push(again);
+        snapshot.rows = rows.into();
+        let view = ViewContext::default();
+        for profile in [
+            trace_profile::TraceProfile::Semantic,
+            trace_profile::TraceProfile::Combined,
+        ] {
+            let mut trace = Trace::default();
+            trace.controls.display.profile = profile;
+            // The Classic layout hides Delta by default and must not matter.
+            assert!(!trace.columns.visible(Column::Delta));
+            assert!(!trace.delta_drawn(), "opt-in");
+            assert!(trace_profile::set_hidden(
+                &mut trace.controls.layouts,
+                profile,
+                TraceMode::Chronological,
+                Column::Delta,
+                false,
+            ));
+            assert!(trace.delta_drawn());
+            let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
+            assert_eq!(
+                trace_cell(rows.last().unwrap(), Column::Delta, &view),
+                "0.040"
+            );
+            trace.mode = TraceMode::Fixed;
+            assert!(!trace.delta_drawn());
+        }
+        let mut raw = Trace::default();
+        raw.controls.display.profile = trace_profile::TraceProfile::Raw;
+        assert!(!raw.delta_drawn());
+    }
+
+    #[test]
+    fn semantic_text_columns_share_the_spare_pane_width() {
+        let base = trace_signals::DISCLOSURE_WIDTH;
+        let mut columns = vec![
+            (Column::Interpretation, "Interpretation", 300.0),
+            (Column::Change, "Change", 200.0),
+            (Column::Id, "CAN ID", 100.0),
+        ];
+        stretch_columns(&mut columns, base + 700.0);
+        assert_eq!(columns[0].2, 360.0);
+        assert_eq!(columns[1].2, 240.0);
+        assert_eq!(columns[2].2, 100.0);
+    }
+
+    #[test]
+    fn sequence_is_opt_in_and_rows_keep_a_selection_cell() {
+        let mut trace = Trace::default();
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns[0].0, Column::Time);
+        assert_eq!(anchor_column(&columns), 0);
+        // The third click on a header restores the hidden Sequence order.
+        trace.set_sort(Column::Time);
+        trace.set_sort(Column::Time);
+        assert!(trace.controls.get(trace.mode).descending);
+        trace.set_sort(Column::Time);
+        let controls = trace.controls.get(trace.mode);
+        assert_eq!(controls.sort, Column::Sequence);
+        assert!(!controls.descending);
+        // A shown Sequence stays the anchor wherever it is moved.
+        trace.columns.sequence = true;
+        trace.columns.move_column(Column::Sequence, Column::Time);
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns[anchor_column(&columns)].0, Column::Sequence);
+        assert_ne!(anchor_column(&columns), 0);
+        // Hiding every Classic column still leaves one selectable cell.
+        for (column, _, _) in OPTIONAL_COLUMNS {
+            *trace.columns.visible_mut(column).unwrap() = false;
+        }
+        trace.columns.sequence = false;
+        let columns = trace.drawn_columns(None, TraceMode::Chronological);
+        assert_eq!(columns.len(), 1);
+        // The standalone fixture keeps its sequence numbers.
+        assert!(workspace_layout::TraceColumns::fixture().visible(Column::Sequence));
+    }
+
+    #[test]
+    fn quiet_cells_never_hide_values_or_changes() {
+        assert!(quiet_cell(Column::Delta, "—"));
+        assert!(quiet_cell(Column::Change, "Unchanged"));
+        assert!(!quiet_cell(Column::Change, "EngineSpeed 1→2 rpm (Δ+1)"));
+        assert!(!quiet_cell(Column::Name, "Unchanged"));
+        assert!(!quiet_cell(Column::Status, "Timeout"));
     }
 
     #[test]

@@ -171,6 +171,15 @@ pub fn compact_icon(
     response.on_hover_text(tooltip)
 }
 
+/// Width taken by [`compact_icon`], for rows that reserve a column for it.
+#[must_use]
+pub fn compact_icon_width(ui: &egui::Ui) -> f32 {
+    let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);
+    (SMALL_BUTTON_ICON_SIZE + 1.0 + 2.0 * ui.spacing().button_padding.x)
+        .max(side)
+        .ceil()
+}
+
 /// Optional semantic accent for a labelled toolbar button.
 #[derive(Clone, Copy)]
 pub struct ToolbarAccent {
