@@ -8,6 +8,10 @@
 - Native X11 `--canopen-descriptions` (debug build, software GL, phase limit raised locally from 60 to 200 s): final build passed 3 of 5 runs, base `59bb257` 3 of 3. Failures were virtual SDO operations refused with `Unauthorized`, the symptom recorded on 2026-12-15. Likely cause from code reading, not proven: `SdoGate::begin`/`verify_transmit` fail closed when `LiveService::with` finds the service lock held by the capture worker. Authorization code untouched here; a bounded retry or a distinct "busy" result needs its own review.
 - Remaining: Windows, keyboard/accessibility and real-bus review; EDS assignment form, live PDO tab and simulation view keep their layout. Details: [CANopen Network Explorer](CANopen-network-explorer.md#workspace-ux-2026-12-22).
 
+## DEV-014 — Signal Generator usability (In Progress)
+
+Codex on `feat/DEV-014-generator-workbench`, base `59bb257` (refreshed from `bbec13c`), owns Send panel generator editor and preview for REQ-GEN-001/002/005/006. Reuses the existing DEV-012/014 scheduler, HAL and V2 Send theme. Linux headless egui checks covered narrow light and wide dark rendering, cursor selection, separate drafts and stale preview rejection. Native qualification pending.
+
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
 - In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
@@ -33,7 +37,7 @@
 
 ## DEV-014 — Hardware signal generator (In Progress)
 
-Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Physical bench acceptance remains open.
+Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Merged in #530 at `24c84ba` with passing Windows and Linux PR and main checks. Physical bench acceptance remains open.
 
 ## DEV-014 — Signal Generator lifecycle (In Progress)
 
@@ -283,6 +287,10 @@ Linux isolated core workspace (same sources and locked dependency versions), Rus
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-025-reference-compare`, base main `61aa3d7b` (after #468). Owned scope: `Column::Reference` (controls, layout width, label/help), `ViewContext::reference`, `reference_cell`, dynamic column in `Trace::drawn_columns`, row-menu items, `CommandId::TraceSetReference`/`TraceClearReference`, [register](DEV-025-semantic-trace.md) increment 12. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#470](https://github.com/JannisRln/CANexus-Studio/pull/470) merged as `4947bb56` from exact head `d96842b8`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI on `4947bb56` (CI, Script engine, Virtual desktop app, Windows layout recovery) passed.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2518 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
+
+## DEV-025 — Trace filter groups with Pass and Stop lists (In Progress, 2026-12-22)
+
+Claude Code on `claude/amazing-bell-ayp7ta`, base `59bb257`, owns `trace_filter_ui.rs`, `trace_filter_groups.rs` and the column filter part of `main.rs`. Owner decision DEV-DEC-063 for REQ-TRACE-060 (text revised, status unchanged), REQ-TRACE-059/002/011 and REQ-UX-025: one Pass and one Stop list per group, no Fields tab, column filter rows on demand. Local Linux: Clippy, all `canexus-studio` tests, the X11 workflows for filters, preferences, live, setup, project start, floating panels, monitor recovery and CANopen, and the AT-SPI check. Open: Windows, pointer drag and drop, DPI and screen readers. `test_x11_keyboard.py` (not in CI) already fails at startup here with an earlier main build, so its update is unverified.
 
 ## DEV-025 — Trace filter editor layout (In Progress, 2026-12-21)
 
@@ -1508,3 +1516,8 @@ Linux CPython 3.12.14 passed 18 Python worker tests, 44 core script tests and 6 
 
 ## DEV-042 offline preflight
 Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python tool, worker bootstrap and regression tests (REQ-SCR-014/028/030). Linux CPython 3.12 passed 22 Python tests including DBC decoding with cantools 46.0.0, 44 core script tests and 6 CLI tests. The offline example decoded 22 and 31 km/h. Pending review and Windows CI. Manual fixture-based CLI only, with no automatic desktop gate or hardware qualification.
+
+## DEV-025 / DEV-029 Symbol Explorer: choose and configure measured signals
+Claude Code on `claude/practical-davinci-deka34`, base `1f0d60e` (per-signal rates from [#527](https://github.com/JannisRln/CANexus-Studio/pull/527)). Owns `project_pages/xcp/explorer.rs`, the new `signal_list.rs` and the restart logic in `measure.rs` (DEV-DEC-062; REQ-XCP-UX-005/013/016/017, statuses unchanged). Reconciled with the ECU tree of [#534](https://github.com/JannisRln/CANexus-Studio/pull/534) in `ecu_setup.rs`.
+
+Linux, Rust from `rust-toolchain.toml`: fmt, workspace Clippy `-D warnings`, workspace tests (2841 passed, 0 failed; Studio rerun after the last layout change) and state validation pass. Manual with the simulated demo ECU under Xvfb: tick, remove and change rates while DAQ runs, save after stop with the tree still expanded, array details, search, 1260 and 1600 px width, maximized, dark and light. Not tested: Windows, real ECU hardware, screen reader, two ECUs sharing one ELF. The expert DAQ Configuration widget still has no way to add signals to its own draft (since DEV-DEC-056).

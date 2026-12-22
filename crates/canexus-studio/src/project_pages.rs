@@ -278,8 +278,9 @@ impl Default for MonitorView {
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
-    release_idle_indices, set_graphics_targets, take_graphics_additions, EcuMeasurements, EcuSetup,
-    MeasureInputs, MeasureRequest,
+    release_idle_indices, set_graphics_targets, set_measured_signals, take_graphics_additions,
+    take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs,
+    MeasureRequest, SignalPlace,
 };
 
 #[derive(Clone)]
@@ -491,7 +492,7 @@ fn read_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             for group in &mut value.preferences.groups.groups {
-                for rule in &mut group.rules {
+                for rule in group.all_rules_mut() {
                     if let Some(binding) = &mut rule.target.dbc {
                         if let Some(path) = &binding.path {
                             binding.path = Some(directory.join(portable_path(path)?));
@@ -556,7 +557,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             let mut value = value.as_ref().clone();
             value.validate()?;
             for group in &mut value.preferences.groups.groups {
-                for rule in &mut group.rules {
+                for rule in group.all_rules_mut() {
                     if let Some(binding) = &mut rule.target.dbc {
                         if let Some(path) = &binding.path {
                             let relative = path.strip_prefix(directory).map_err(|_| {
@@ -2504,7 +2505,10 @@ impl ProjectPages {
     pub(crate) fn xcp_signals_outside(
         &self,
         live: &[Panel],
-    ) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
+    ) -> Vec<(
+        SignalPlace,
+        Vec<canexus_core::measurement::xcp::XcpSignalKey>,
+    )> {
         let shown: HashSet<&str> = self
             .bindings
             .iter()
@@ -2515,14 +2519,19 @@ impl ProjectPages {
         self.model
             .pages()
             .iter()
-            .flat_map(|page| &page.widgets)
-            .filter(|widget| !shown.contains(widget.id.as_str()))
-            .filter(|widget| matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric"))
-            .filter_map(|widget| decode_plot(&widget.configuration, &self.directory).ok())
-            .flat_map(|preferences| preferences.bindings)
-            .filter_map(|binding| match binding {
-                crate::plot::SignalBinding::Xcp(binding) => binding.resolve(),
-                crate::plot::SignalBinding::Dbc(_) => None,
+            .flat_map(|page| page.widgets.iter().map(move |widget| (page, widget)))
+            .filter(|(_, widget)| !shown.contains(widget.id.as_str()))
+            .filter(|(_, widget)| {
+                matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric")
+            })
+            .filter_map(|(page, widget)| {
+                let preferences = decode_plot(&widget.configuration, &self.directory).ok()?;
+                let place = SignalPlace {
+                    title: widget.title.clone(),
+                    page: Some(page.name.clone()),
+                    panel: None,
+                };
+                Some((place, preferences.xcp_signals()))
             })
             .collect()
     }
@@ -4487,7 +4496,7 @@ mod tests {
 
     #[test]
     fn named_trace_filter_groups_are_portable_and_mode_independent() {
-        use crate::trace_filter_groups::{DbcBinding, Target};
+        use crate::trace_filter_groups::{DbcBinding, FilterKind, Target};
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let mut view = TraceView::default();
@@ -4503,9 +4512,14 @@ mod tests {
                 signal: Some("Speed".into()),
             }),
         };
-        view.preferences.groups.add_targets(key, &[target]).unwrap();
+        for kind in FilterKind::ALL {
+            view.preferences
+                .groups
+                .add_targets(key, kind, std::slice::from_ref(&target))
+                .unwrap();
+        }
         view.preferences.groups.groups[0].name = "Engine signals".into();
-        view.preferences.groups.groups[0].rules[0].condition = "> 42".into();
+        view.preferences.groups.groups[0].pass[0].condition = "> 42".into();
         let mut instance = widget("trace-a", "builtin.trace", "A");
         instance.configuration = encode_view(&View::Trace(Box::new(view)), first.path()).unwrap();
         assert!(!instance
@@ -4516,11 +4530,13 @@ mod tests {
         };
         let groups = &relocated.preferences.groups;
         assert_eq!(groups.groups[0].name, "Engine signals");
-        assert_eq!(groups.groups[0].rules[0].condition, "> 42");
-        assert_eq!(
-            groups.groups[0].rules[0].target.dbc.as_ref().unwrap().path,
-            Some(second.path().join("signals.dbc"))
-        );
+        assert_eq!(groups.groups[0].pass[0].condition, "> 42");
+        for rule in groups.groups[0].all_rules() {
+            assert_eq!(
+                rule.target.dbc.as_ref().unwrap().path,
+                Some(second.path().join("signals.dbc"))
+            );
+        }
         let mut trace = Trace::default();
         relocated.restore(&mut trace, false);
         assert_eq!(

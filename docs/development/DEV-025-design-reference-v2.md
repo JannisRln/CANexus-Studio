@@ -157,17 +157,17 @@ The native overview uses wrapped egui controls, a named search field, shared sec
 
 ### Trace filter editor (REQ-TRACE-059/060, REQ-UX-025)
 
-The Trace funnel opens a resizable editor. Fields and Pass / Stop share the same placement. The four split-pane icons select left, right, top or bottom. Project Trace widgets retain the preferred edge. Below 740 logical points, a side editor temporarily moves above the table. The requested placement extends the compact Trace reference. The native showcase includes the new icons.
+The Trace funnel opens a resizable editor. It has no tabs: commands on top, then the used column filters, then the filter groups. The four split-pane icons select left, right, top or bottom. Project Trace widgets retain the preferred edge. Below 740 logical points, a side editor temporarily moves above the table. The requested placement extends the compact Trace reference. The native showcase includes the new icons.
 
-Filter a visible column from the funnel in its header (or right-click, Shift+F10); an active funnel is highlighted. Fields lists all column expressions, including hidden columns, and the signal filter. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active field, an error colour an invalid one, and × resets it.
+Filter a visible column from the funnel in its header (or right-click, Shift+F10); an active funnel is highlighted. The editor lists a column filter only while it is active or being edited. The funnel-plus icon adds one for any column, also a hidden one, or for a signal value. A header context menu offers those without a visible header under Other filter and opens the editor. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active filter, an error colour an invalid one, and × removes it.
 
-Pass / Stop follows the layout of established bus analyzers: a Pass and a Stop band, below each its groups with a rule table (ID, Name, Channel). Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
+Each named group has a Pass and a Stop list with a rule table (ID, Name, Channel), side by side in a wide editor (DEV-DEC-063). Pass rules of all enabled groups combine; Stop applies across groups. Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
 
 - drag and drop, or Add selection after selecting source rows,
 - the entry field: hex ID (`123`, `18FEF100x`), message or `Message.Signal`, comma-separated, with DBC name suggestions; an unresolved entry adds nothing,
-- Add to Pass filter / Add to Stop filter in the Trace row menu, for the clicked row or the whole selection. This uses the first enabled group of that type, else an empty one, else a new one, and enables it. A disabled group with rules is never switched on.
+- Add to Pass filter / Add to Stop filter in the Trace row menu, for the clicked row or the whole selection. This uses the first enabled group, else an empty one, else a new one, and enables it. A disabled group with rules is never switched on.
 
-The starter Pass group is off until enabled. Stop takes precedence. Bypass suspends both kinds without deleting rules or clearing field expressions; the text beside it states the current effect. The group menu changes the type, duplicates, moves rules or deletes. The rule menu moves or removes. The display filter never changes recording.
+The starter group is off until enabled. Bypass suspends all groups without deleting rules or clearing column filters; the text beside it states the current effect. The group menu duplicates, moves selected rules here or deletes. The rule menu moves between Pass and Stop or removes. Saved groups that cannot be read are replaced by the starter group with a notice. The display filter never changes recording.
 
 ### Icon-led action buttons (2026-12-16)
 
@@ -239,3 +239,9 @@ Evidence: `canexus-project` tests (new minimize/restore/delete and persistence/v
 ## Database widget production polish (DEV-025 / DEV-029)
 
 PR #500 replaces the initial form list with the production Database workspace, channel-local priority table, library metadata, shared native chrome, search and status filters, and Inspector integration. UI state belongs to the widget; the project draft and runtime activation remain shared. Unassigned resources are imported for inspection without a decoder slot. Collision indicators use the enabled draft's independent channel priority, keyed by immutable parsed generations; no raw traffic is mutated. File replacement retains assignment priority; reload is explicit and refuses dirty database/channel drafts. All persistent edits still use Save Project. The native X11 evidence fixture runs the production binary with real project/page/DBC files and checks scoped/global activation without manifest writes; the screenshot sidecars record exact build, theme, density, scale, dimensions and fixture state. Native visual review, keyboard/DPI and platform gates must pass before any qualification claim.
+
+### DEV-014 Signal Generator
+
+The Send panel uses shared V2 controls, density, typography and signal colors. The Generator view pairs one signal editor with its requested waveform and encoded bytes. Below 660 logical points the editor stacks above the chart. The generator and Send list share a DBC picker and measurement controls. Compared with the Interactive Generator reference, this waveform editor uses the available panel width and keeps the message list in the adjacent view.
+
+Linux headless egui checks covered 340-point light/comfortable and 820-point dark/compact layouts with the demo DBC. The editor fit both widths. These checks cover component geometry and offline behavior. Native DPI, detached windows and assistive technology still need manual qualification.

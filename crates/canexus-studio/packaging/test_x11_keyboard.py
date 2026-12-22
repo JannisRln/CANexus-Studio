@@ -181,8 +181,23 @@ def verify_keyboard_workflow(binary):
             )
             key("space")
             focus_by_tab(
-                lambda role, name: (role, name) == ("entry", "CAN ID"),
-                "CAN ID filter",
+                lambda role, name: (role, name) == ("button", "Add column filter"),
+                "column filter menu",
+            )
+            key("space")
+            focus_by_tab(
+                lambda role, name: (role, name) == ("button", "Add CAN ID filter"),
+                "CAN ID filter item",
+            )
+            key("space")
+            # Adding the filter moves the keyboard focus into its field.
+            wait_for(
+                lambda nodes: any(
+                    label(node) == ("entry", "CAN ID")
+                    and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                    for node in nodes
+                ),
+                "focused CAN ID filter",
             )
             subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], check=True, timeout=5)
             subprocess.run(["xdotool", "type", "123"], check=True, timeout=5)

@@ -24,7 +24,7 @@ CAPTURE_STATUS = re.compile(
 READY_CONTROLS = {
     ("button", "Start"),
     ("label", "Stopped"),
-    ("entry", "CAN ID"),
+    ("button", "CAN ID"),
 }
 
 

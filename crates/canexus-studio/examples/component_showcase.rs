@@ -556,6 +556,7 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             for (icon, label, enabled) in [
+                (ToolbarIcon::Pulse, "Signal generator", true),
                 (ToolbarIcon::Older, "Older", true),
                 (ToolbarIcon::Newer, "Newer", true),
                 (ToolbarIcon::Refresh, "Refresh", true),
@@ -573,6 +574,7 @@ impl App {
                 (ToolbarIcon::Apply, "Apply", true),
                 (ToolbarIcon::Save, "Save", true),
                 (ToolbarIcon::ClearFilter, "Clear filters", true),
+                (ToolbarIcon::AddFilter, "Add column filter", true),
                 (ToolbarIcon::NewProject, "New Project", true),
                 (ToolbarIcon::OpenProject, "Open Project", true),
                 (ToolbarIcon::Start, "Start", true),

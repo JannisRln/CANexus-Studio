@@ -654,6 +654,11 @@ impl ProjectUi {
             .or_else(|| self.open.as_ref().map(|p| &p.objects))
     }
 
+    /// Whether [`Self::symbol_catalog`] differs from the saved project.
+    pub(crate) fn has_symbol_draft(&self) -> bool {
+        self.symbol_draft.is_some()
+    }
+
     pub(crate) fn symbol_generation(&self) -> u64 {
         self.symbol_generation
     }
@@ -778,6 +783,19 @@ impl ProjectUi {
         if original.is_none() && !edit.drafts().contains_key(&key) {
             return Err("This ECU is not in the project".into());
         }
+        // Measurement settings do not affect symbols, so changing a rate
+        // keeps loaded symbol indexes and the browsing state valid.
+        let without_daq = |table: &toml::Table| {
+            let mut table = table.clone();
+            table.remove("daq");
+            table
+        };
+        let symbols_changed = self
+            .xcp_ecu_tables()
+            .iter()
+            .find(|(id, _)| *id == key.1)
+            .and_then(|(_, table)| table.as_ref().ok())
+            .is_none_or(|current| without_daq(current) != without_daq(&table));
         if original.as_ref() == Some(&table) {
             edit.discard(&key);
         } else {
@@ -787,7 +805,9 @@ impl ProjectUi {
             .staged_catalog(&project.definition)
             .map_err(|e| e.to_string())?;
         self.symbol_draft = (!edit.drafts().is_empty()).then_some((edit, view));
-        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        if symbols_changed {
+            self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        }
         Ok(())
     }
 

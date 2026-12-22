@@ -1,6 +1,15 @@
 # DEV-025/029 · Symbol Explorer and reference repair
 
-Use **Widgets → XCP → Symbol Explorer**, or create **Widgets → XCP → XCP Workspace**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
+Use **Widgets → XCP → Symbol Explorer**, or create **Widgets → XCP → XCP Workspace**. Select a project ELF with DWARF information, and select the ECU; its symbols load automatically. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
+
+## Choose what to measure
+
+A signal is measured because a plot or value display shows it ([DEV-DEC-056, 062](DECISIONS.md)).
+
+- **Browse:** choose the widget in **Show ticked in**, then tick variables (or double-click, or drag them onto any plot or value display). Clearing the tick removes the variable from that widget. A measured variable shows its **Rate**; click it to choose another event channel of the ECU. A weak rate is the ECU's default.
+- **Measured (n):** every signal of the ECU on all pages, with its rate and the widgets showing it. **Set all rates** changes all at once, **×** removes a signal from the widgets of open pages. Exceeded limits, missing rates and signals saved with an old route or firmware are named here.
+- Changes apply to a running measurement after a short pause. **Save Project** keeps them. Rates are stored once per ECU in `[daq.rates]`, the same setting as in Measurement setup › **ECUs**, where event channels are named or read from the A2L.
+- **Options** reloads the symbols, opens the ECU setup, lists all saved references and shows index facts.
 
 ## Search and identity
 
@@ -10,7 +19,7 @@ A GNU build-ID extraction error is independent of offline DWARF readiness. The S
 
 The interaction follows [search, collapse and resolution screens 03, 04 and 15](../design/xcp-screens/README.md) and [A04 and A16](../requirements/xcp-acceptance.md).
 
-On wide surfaces, the ranked results, virtualized filtered tree and actions with selection details share a single query and selection. The tree includes the current hit page and its ancestor chains. Ranking covers the full hierarchy before paging. On smaller surfaces, switch between List and Tree. Below 620 points the inspector stacks beneath the results. Dedicated widgets inspect an explicitly configured ELF on open. The embedded setup uses manual inspection.
+On wide surfaces, the ranked results, virtualized filtered tree and actions with selection details share a single query and selection. The tree includes the current hit page and its ancestor chains. Ranking covers the full hierarchy before paging. On smaller surfaces, switch between List and Tree. Below 620 points the inspector is a collapsed section beneath the results; it opens for array elements and repairs. The widget inspects the configured ELF on open.
 
 - Search closed parents with `eng rpm` or `tgtRpm`. **Aa** controls case independently. Underlined **ab** uses identifier boundaries, `.*` accepts Rust regular expressions and **≈** selects fuzzy search. Turn the active mode off for literal matching. Use **Fields** to include types, units, descriptions and addresses.
 - Exact leaves precede partial leaves, path matches and weaker matches. **Reveal in Tree** expands the ancestor chain. Clearing the search restores browsing. Favorites, expansions, previews and results are local to the inspected widget and generation.
@@ -19,7 +28,7 @@ On wide surfaces, the ranked results, virtualized filtered tree and actions with
 
 ## Repair
 
-Repair is part of the Symbol Explorer ([DEV-DEC-054](DECISIONS.md)); there is no separate resolution widget. After **Inspect ELF**, the explorer checks the saved measurements and the shared owners of the selected ECU in the background. A **Reference check** section appears above the search when references exist, with the number to repair. **Include compatible** also lists compatible references. Selecting a reference switches the results to **Possible replacements**. Ranking evaluates full type and layout facts only for entries whose leaf contains the saved leaf, so the search stays fast on images with tens of millions of entries.
+Repair is part of the Symbol Explorer ([DEV-DEC-054](DECISIONS.md)); there is no separate resolution widget. Once the symbols are loaded, the explorer checks the saved measurements and the shared owners of the selected ECU in the background. A **Reference check** section appears above the search when references exist, with the number to repair. If all are compatible, only a footer line says so. **Include compatible** also lists compatible references. Selecting a reference switches the results to **Possible replacements**. Ranking evaluates full type and layout facts only for entries whose leaf contains the saved leaf, so the search stays fast on images with tens of millions of entries.
 
 For an ECU with `elf = "motor.elf"`, a shared symbol group can contain the following.
 
