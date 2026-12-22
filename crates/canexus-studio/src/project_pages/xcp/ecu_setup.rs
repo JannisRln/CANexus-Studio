@@ -11,7 +11,10 @@ use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 use toml::{Table, Value};
 
-use super::ecu_create::{self, ResourceField};
+use super::{
+    ecu_create::{self, ResourceField},
+    signal_list,
+};
 use crate::{project_ui::ProjectUi, toolbar_icons::ToolbarIcon};
 
 /// The ECUs tab of the Measurement setup dialog.
@@ -38,7 +41,7 @@ enum Identity {
     BuildId,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Range {
     elf_start: String,
     length: String,
@@ -80,7 +83,35 @@ struct Form {
     a2l_events: Option<A2lEvents>,
     /// Result of the last A2L import.
     a2l_note: Option<(StatusKind, String)>,
+    /// RAM ranges being read from the ELF off the GUI thread.
+    elf_ranges: Option<ElfRanges>,
+    elf_note: Option<(StatusKind, String)>,
     error: Option<String>,
+}
+
+type ElfRanges = std::sync::mpsc::Receiver<Result<Vec<(u64, u64)>, String>>;
+
+/// Joins neighbouring RAM ranges across the smallest gaps until they fit the
+/// ECU definition. Only ELF variables are ever read, so a range that also
+/// covers a gap admits nothing in the gap.
+fn ranges_from_elf(mut found: Vec<(u64, u64)>) -> Vec<Range> {
+    while found.len() > xcp_ecu::MAX_DAQ_RANGES {
+        let gap = |i: usize| found[i + 1].0 - (found[i].0 + found[i].1);
+        let at = (0..found.len() - 1)
+            .min_by_key(|&i| gap(i))
+            .expect("more than one range");
+        let (start, length) = found.remove(at + 1);
+        found[at].1 = start + length - found[at].0;
+    }
+    found
+        .into_iter()
+        .map(|(start, length)| Range {
+            elf_start: hex(start),
+            length: length.to_string(),
+            extension: "0".into(),
+            ecu_start: String::new(),
+        })
+        .collect()
 }
 
 type A2lEvents = std::sync::mpsc::Receiver<Result<Vec<a2l::Event>, String>>;
@@ -170,6 +201,8 @@ impl Form {
             rates: ecu.daq.rates.clone(),
             a2l_events: None,
             a2l_note: None,
+            elf_ranges: None,
+            elf_note: None,
             error: None,
         }
     }
@@ -553,7 +586,19 @@ impl EcuSetup {
             );
         }
         let shown = measurements.shown_paths(&id);
-        form_ui(ui, form, &channels, &directory, &shown);
+        let saved = signal_list::saved(project, &id);
+        let staged = signal_list::staged(project, &id);
+        // The test sends to the saved route, never to an unconfirmed edit.
+        let hint = if self.edited || saved.is_none() || saved != staged {
+            Some("Apply and Save Project first: the test uses the saved route.")
+        } else if !measuring {
+            Some("Start the measurement first.")
+        } else {
+            None
+        };
+        form_ui(ui, form, &channels, &directory, &shown, |ui| {
+            signal_list::connection_test(ui, &id, hint);
+        });
         // Compare meaning, not formatting: key order and implicit defaults
         // are no change.
         let parsed = |table: &Table| {
@@ -590,7 +635,7 @@ impl EcuSetup {
                     form.error = None;
                     self.message = Some((
                         StatusKind::Success,
-                        "Staged. Save Project to use it for the next measurement.".into(),
+                        "Staged. Stop the measurement and use Save Project; the next measurement uses it.".into(),
                     ));
                 }
                 Err(error) => form.error = Some(error),
@@ -734,7 +779,7 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("Default rate")
-            .on_hover_text("Used by every signal without its own rate.");
+            .on_hover_text("Used by every signal without its own rate. Without a default rate those signals are polled: read one after the other, at most ten times per second.");
         if form.events.is_empty() {
             ui.add(
                 egui::TextEdit::singleline(&mut form.event)
@@ -746,9 +791,15 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
             let current = form.event.trim().parse::<u16>().ok();
             egui::ComboBox::from_id_salt("ecu-setup-default-rate")
                 .selected_text(
-                    current.map_or_else(|| "Choose".to_owned(), |id| event_label(&form.events, id)),
+                    current.map_or_else(|| "None · polling".to_owned(), |id| event_label(&form.events, id)),
                 )
                 .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(current.is_none(), "None · polling")
+                        .clicked()
+                    {
+                        form.event.clear();
+                    }
                     for event in &form.events {
                         if ui
                             .selectable_label(
@@ -784,7 +835,7 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
     paths.extend(hidden.iter().map(String::as_str));
     let default = form.event.trim().parse::<u16>().ok();
     let default_text = default.map_or_else(
-        || "Default (not set)".to_owned(),
+        || "No rate · polling".to_owned(),
         |id| format!("Default · {}", event_label(&form.events, id)),
     );
     let mut forget = None;
@@ -848,12 +899,81 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
     }
 }
 
+/// Fills the readable ranges with the RAM of the chosen ELF.
+fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path) {
+    if let Some(receiver) = &form.elf_ranges {
+        match receiver.try_recv() {
+            Ok(result) => {
+                form.elf_ranges = None;
+                form.elf_note = Some(match result {
+                    Ok(found) if found.is_empty() => (
+                        StatusKind::Warning,
+                        "The ELF allocates no writable memory.".into(),
+                    ),
+                    Ok(found) => {
+                        form.ranges = ranges_from_elf(found);
+                        (
+                            StatusKind::Success,
+                            format!("RAM ranges taken from the ELF: {}.", form.ranges.len()),
+                        )
+                    }
+                    Err(error) => (StatusKind::Error, format!("ELF: {error}")),
+                });
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ui
+                .ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => form.elf_ranges = None,
+        }
+    }
+    let elf = form.elf.value.trim().to_owned();
+    if form.elf_ranges.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.small("Reading ELF…");
+        });
+    } else if ui
+        .add_enabled(
+            !elf.is_empty(),
+            crate::toolbar_icons::icon_button(ToolbarIcon::Refresh, "RAM from ELF"),
+        )
+        .on_hover_text("Replace the ranges with the writable memory of the firmware ELF")
+        .on_disabled_hover_text("Choose the ELF of this ECU first")
+        .clicked()
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = directory.join(&elf);
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                std::fs::read(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| {
+                        canexus_core::xcp::identity::elf_writable_ranges(&bytes)
+                            .map_err(|error| format!("{error:?}"))
+                    }),
+            );
+        });
+        form.elf_ranges = Some(receiver);
+        form.elf_note = None;
+    }
+    if let Some((kind, note)) = &form.elf_note {
+        components::status(ui, *kind, note);
+    } else if form.ranges.is_empty() && form.elf_ranges.is_none() {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "No range set: no variable can be measured.",
+        );
+    }
+}
+
 fn form_ui(
     ui: &mut egui::Ui,
     form: &mut Form,
     channels: &[String],
     directory: &std::path::Path,
     shown: &[String],
+    connection_test: impl FnOnce(&mut egui::Ui),
 ) {
     components::section(ui, None, ToolbarIcon::Plugin, "Firmware", None, |ui| {
         components::text_field(
@@ -968,6 +1088,9 @@ fn form_ui(
                 }
                 Identity::None => {}
             }
+            if form.can {
+                connection_test(ui);
+            }
         },
     );
     ui.add_space(4.0);
@@ -980,7 +1103,7 @@ fn form_ui(
         |ui| {
             ui.label(
                 egui::RichText::new(
-                    "The DAQ list follows the XCP signals shown in plots and value displays.",
+                    "Measures the XCP signals shown in plots and value displays: with a rate by DAQ, without one by polling.",
                 )
                 .small()
                 .color(ui.visuals().weak_text_color()),
@@ -1024,6 +1147,7 @@ fn form_ui(
             ui.label("Readable address ranges").on_hover_text(
             "Only variables inside these ranges are measured. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
         );
+            elf_ranges_ui(ui, form, directory);
             let mut remove = None;
             let field =
                 |ui: &mut egui::Ui, value: &mut String, width: f32, limit: usize, hint: &str| {
@@ -1082,6 +1206,21 @@ mod tests {
         let table: Table = DEMO.parse().unwrap();
         let ecu = xcp_ecu::parse_ecu("demo_ecu", DEMO).unwrap();
         Form::new("demo_ecu", table, &ecu)
+    }
+
+    #[test]
+    fn elf_ram_ranges_join_over_the_smallest_gaps() {
+        let mut found: Vec<(u64, u64)> =
+            (0..9).map(|i| (0x7000_0000 + i * 0x1000, 0x100)).collect();
+        found[4].0 += 0x800; // now 0x700 before range 5
+        let ranges = ranges_from_elf(found);
+        assert_eq!(ranges.len(), xcp_ecu::MAX_DAQ_RANGES);
+        assert_eq!(ranges[0].elf_start, "70000000");
+        assert_eq!(ranges[4].elf_start, "70004800");
+        assert_eq!(ranges[4].length, 0x900.to_string());
+        let mut form = form();
+        form.ranges = ranges;
+        form.table().unwrap();
     }
 
     #[test]

@@ -14,9 +14,8 @@ use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use toml::{Table, Value};
 
-use super::{plot_binding, Selection, MAX_SELECTIONS};
+use super::{routes, MAX_SELECTIONS};
 use crate::{
-    plot::SignalBinding,
     project_ui::ProjectUi,
     toolbar_icons::{icon_button, ToolbarIcon},
     Panel,
@@ -69,6 +68,67 @@ thread_local! {
     static REMOVE: RefCell<Vec<(Panel, XcpSignalKey)>> = const { RefCell::new(Vec::new()) };
     /// ECU whose setup the user asked to open; drained by the host.
     static SETUP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// ECU whose connection the user asked to test; drained by the controller.
+    static TEST: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Measurement and connection test state per ECU, for this frame.
+    static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STATES: RefCell<Vec<EcuState>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What the measurement controller currently says about one ECU.
+#[derive(Clone, Debug)]
+pub(super) struct EcuState {
+    pub(super) id: String,
+    /// Measurement state with its reason, as in the status bar.
+    pub(super) measurement: (StatusKind, String),
+    /// Last connection test, if any.
+    pub(super) test: Option<(StatusKind, String)>,
+    pub(super) testing: bool,
+}
+
+pub(super) fn set_states(capturing: bool, states: Vec<EcuState>) {
+    CAPTURING.set(capturing);
+    STATES.set(states);
+}
+
+/// The ECU whose connection test was requested since the last call.
+pub(super) fn take_test_request() -> Option<String> {
+    TEST.take()
+}
+
+fn state(ecu: &str) -> Option<EcuState> {
+    STATES.with_borrow(|states| states.iter().find(|state| state.id == ecu).cloned())
+}
+
+/// Button that tests the XCP connection of the saved ECU route, with its
+/// result. `blocked` says why it is not available now.
+pub(super) fn connection_test(ui: &mut egui::Ui, ecu: &str, blocked: Option<&str>) {
+    let state = state(ecu);
+    let testing = state.as_ref().is_some_and(|state| state.testing);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                blocked.is_none() && !testing,
+                icon_button(ToolbarIcon::Connect, "Connection test"),
+            )
+            .on_hover_text(
+                "Sends XCP CONNECT to the ECU, then DISCONNECT. Needs no firmware, signals or DAQ.",
+            )
+            .clicked()
+        {
+            TEST.set(Some(ecu.to_owned()));
+            ui.ctx().request_repaint();
+        }
+        if testing {
+            ui.spinner();
+        }
+        if let Some(blocked) = blocked {
+            ui.weak(blocked);
+        }
+    });
+    if let Some((kind, text)) = state.and_then(|state| state.test) {
+        components::status(ui, kind, &text);
+    }
 }
 
 fn group(shown: Vec<(Place, Vec<XcpSignalKey>)>) -> Vec<Measured> {
@@ -123,6 +183,11 @@ pub(super) fn remove(panel: Panel, key: &XcpSignalKey) {
 /// The ECU definition including unsaved edits.
 pub(super) fn staged(project: &ProjectUi, ecu: &str) -> Option<EcuDefinition> {
     find(project.symbol_catalog()?, ecu)
+}
+
+/// The ECU definition as saved.
+pub(super) fn saved(project: &ProjectUi, ecu: &str) -> Option<EcuDefinition> {
+    find(&project.open_project()?.objects, ecu)
 }
 
 fn find(catalog: &canexus_project::objects::Catalog, ecu: &str) -> Option<EcuDefinition> {
@@ -188,7 +253,7 @@ fn rate_entries(
 ) -> Option<Option<u16>> {
     let mut chosen = None;
     let default = daq.event.map_or_else(
-        || "Default (not set)".to_owned(),
+        || "No rate · polling".to_owned(),
         |event| format!("Default · {}", daq.event_name(event)),
     );
     if ui
@@ -230,41 +295,22 @@ pub(super) fn rate_menu(
     let own = daq.rates.get(path).copied();
     let text = daq
         .event_of(path)
-        .map_or_else(|| "Set rate".to_owned(), |event| daq.event_name(event));
+        .map_or_else(|| "Polling".to_owned(), |event| daq.event_name(event));
     let text = egui::RichText::new(text);
-    let text = if daq.event_of(path).is_none() {
-        text.color(StatusKind::Warning.foreground(ui.visuals()))
-    } else if own.is_none() {
-        text.weak()
-    } else {
-        text
-    };
+    let text = if own.is_none() { text.weak() } else { text };
     let button = ui
         .add(egui::Button::new(text).truncate())
         .accessible_name(format!("Rate of {path}"))
         .on_hover_text(if own.is_some() {
             "Rate of this signal · click to change"
+        } else if daq.event_of(path).is_none() {
+            "Read by polling, at most ten times per second · click to set a DAQ rate"
         } else {
             "Default rate of the ECU · click to set a rate for this signal"
         });
     egui::Popup::menu(&button)
         .show(|ui| rate_entries(ui, ecu, daq, Some(own)))
         .and_then(|shown| shown.inner)
-}
-
-/// Why a shown signal is not measured, if its saved route or firmware no
-/// longer matches the ECU definition.
-fn outdated(project: &ProjectUi, artifact: &str, ecu: &str, key: &XcpSignalKey) -> bool {
-    let Some(opened) = project.open_project() else {
-        return false;
-    };
-    let Some(selection) = Selection::from_key(key.symbol().clone(), Some(ecu.to_owned())) else {
-        return true;
-    };
-    !matches!(
-        plot_binding(opened, artifact, &selection),
-        Ok(SignalBinding::Xcp(binding)) if binding == key.binding()
-    )
 }
 
 /// The "Measured" view: every signal of the ECU with its rate and widgets.
@@ -282,23 +328,27 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
         return None;
     }
     let daq = &definition.daq;
-    let artifact = definition.elf.as_deref().unwrap_or_default();
     let mut change: Option<(Vec<String>, Option<u16>)> = None;
     let mut rates: Vec<_> = signals
         .iter()
         .map(|signal| daq.event_of(signal.key.name()))
         .collect();
-    let missing_rate = rates.contains(&None);
+    let polled = rates.iter().filter(|rate| rate.is_none()).count();
     rates.sort_unstable();
     rates.dedup();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "{} of {MAX_SELECTIONS} signals · {} of {MAX_LISTS} rates",
+            "{} of {MAX_SELECTIONS} signals · {} of {MAX_LISTS} rates{}",
             signals.len(),
             rates.iter().flatten().count(),
+            if polled > 0 {
+                format!(" · {polled} polled")
+            } else {
+                String::new()
+            },
         ))
         .on_hover_text(
-            "Signals shown in plots and value displays on any page are measured. Each rate in use is one DAQ list on the ECU.",
+            "Signals shown in plots and value displays on any page are measured. Each rate in use is one DAQ list on the ECU. Signals without a rate are read by polling.",
         );
         ui.menu_button("Set all rates", |ui| {
             if let Some(event) = rate_entries(ui, ecu, daq, None) {
@@ -316,24 +366,53 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
             rates.iter().flatten().count() > MAX_LISTS,
             "Too many different rates: use fewer to measure this ECU.",
         ),
-        (
-            missing_rate,
-            "Some signals have no rate: choose one, or set a default rate in the ECU setup.",
-        ),
     ] {
         if problem {
             components::status(ui, StatusKind::Warning, text);
         }
     }
-    let saved = project
-        .open_project()
-        .and_then(|opened| find(&opened.objects, ecu));
-    if saved.is_some_and(|saved| saved.daq != *daq) {
+    let saved = saved(project, ecu);
+    let mut other = definition.clone();
+    if let Some(saved) = &saved {
+        other.daq.rates.clone_from(&saved.daq.rates);
+        other.daq.events.clone_from(&saved.daq.events);
+    }
+    let setup_changed = saved.as_ref() != Some(&other);
+    if setup_changed {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "The ECU setup has unsaved changes. Stop the measurement and use Save Project to measure with them.",
+        );
+    } else if saved.as_ref().is_some_and(|saved| saved.daq != *daq) {
         components::status(
             ui,
             StatusKind::Info,
             "Changed rates are not saved yet: use Save Project to keep them.",
         );
+    }
+    let state = state(ecu);
+    if let Some((kind, text)) = state.as_ref().map(|state| &state.measurement) {
+        components::status(ui, *kind, text);
+    }
+    let measuring = CAPTURING.get();
+    connection_test(
+        ui,
+        ecu,
+        (!measuring).then_some("Start the measurement first."),
+    );
+    let firmware = saved.as_ref().and_then(|saved| saved.elf.as_deref());
+    let outdated = |signal: &Measured| Some(signal.key.artifact()) != firmware;
+    if signals.iter().any(outdated)
+        && ui
+            .add(icon_button(ToolbarIcon::Refresh, "Use current firmware"))
+            .on_hover_text(
+                "Take over the firmware of the ECU setup for the signals of open pages, by exact name",
+            )
+            .clicked()
+    {
+        routes::use_current_firmware(ecu);
+        ui.ctx().request_repaint();
     }
     ui.separator();
     let gap = ui.spacing().item_spacing.x;
@@ -381,9 +460,12 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
                 egui::Label::new(egui::RichText::new(&places).small().weak()).truncate(),
             )
             .on_hover_text(places);
-            if outdated(project, artifact, ecu, &signal.key) {
-                components::status(ui, StatusKind::Warning, "Not measured: old route or firmware")
-                    .on_hover_text("The ECU setup changed since this signal was added. Remove it and add it again.");
+            if outdated(signal) {
+                components::status(ui, StatusKind::Warning, "Not measured: other firmware")
+                    .on_hover_text(format!(
+                        "Added for {}. Choose Use current firmware, or remove it.",
+                        signal.key.artifact()
+                    ));
             }
         });
         ui.separator();

@@ -372,6 +372,8 @@ pub enum TxCommand {
     XcpDynamic(xcp::Probe, std::sync::Arc<xcp::DynamicPlan>),
     /// Graceful stop bound to the exact active operation.
     XcpEnd(xcp::Probe),
+    /// Clear the shown result of a finished XCP session. Sends nothing.
+    XcpForget(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
     #[cfg_attr(not(test), allow(dead_code))] // Public integration surface for the renderer PR.
     Interactive(Box<InteractiveRequest>),
@@ -871,6 +873,7 @@ impl TxEngine {
                 command,
                 TxCommand::Arm(false)
                     | TxCommand::XcpEnd(_)
+                    | TxCommand::XcpForget(_)
                     | TxCommand::StopAll
                     | TxCommand::Stop(_)
                     | TxCommand::PauseGenerator(..)
@@ -892,6 +895,7 @@ impl TxEngine {
         }
         match command {
             TxCommand::XcpEnd(probe) => self.xcp.end(probe),
+            TxCommand::XcpForget(probe) => self.xcp.forget(probe),
             TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }

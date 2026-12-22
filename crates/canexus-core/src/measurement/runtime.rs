@@ -1054,17 +1054,25 @@ impl StoreState {
                 self.counters.foreign_samples += 1;
                 continue;
             };
-            let SampleProvenance::XcpDaq {
-                event_id,
-                channel,
-                origin,
-                message,
-            } = observation.provenance
-            else {
-                self.counters.foreign_samples += 1;
-                continue;
+            let (event_id, channel, message, signal) = match observation.provenance {
+                SampleProvenance::XcpDaq {
+                    event_id,
+                    channel,
+                    origin,
+                    message,
+                } => (event_id, channel, message, origin.signal),
+                SampleProvenance::XcpPoll {
+                    event_id,
+                    channel,
+                    message,
+                    signal,
+                } => (event_id, channel, message, signal),
+                _ => {
+                    self.counters.foreign_samples += 1;
+                    continue;
+                }
             };
-            if origin.signal != index as u64 + 1
+            if signal != index as u64 + 1
                 || channel != descriptor.key.channel()
                 || message != descriptor.key.response_id()
             {
