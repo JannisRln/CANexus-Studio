@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-025 — One product icon everywhere (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: title bar and start page show different icons, executable and taskbar have none); branch `claude/nifty-shannon-detrkr`; base `b896553`. Owned scope: `app_icon.rs` (new), `assets/icon/`, Windows resources in `build.rs`, icon entries in `packaging/`.
+- Cause: no window icon was set, so the toolkit default appeared; the start page drew its own four-node mark instead of the five-node hub of the V2 welcome reference.
+- Implemented: one geometry with the V2 `primary-container` colours draws the start page mark, the icon of main and detached windows, `canexus-studio.ico` (executable, installer) and `canexus-studio.svg` (Linux desktop entry). The executable also carries product name and version. New Windows-only build dependency `winresource` (MIT).
+- Tests: `icon_files_match_the_product_mark`, `every_window_kind_has_the_icon_and_desktop_identity`, `the_mark_has_the_same_colours_in_both_themes`. Windows packaging refuses an executable without the icon images. After changing the mark, run the ignored test `write_icon_files`.
+- Local Linux (1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1222 passed, 9 ignored in the binary), project state; other crates unchanged. Manual (Xvfb, software GL): start page, window icon and class, `--craft-next-window-smoke`, `.deb` contents. The Windows resource script was compiled with MinGW `windres` only.
+- Remaining: MSVC build, installer, Explorer and taskbar on Windows; CI.
+
 ## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: chronological Trace stops and Follow no longer follows); branch `claude/vibrant-cori-a7rk65`; base `4a4a40b`. Owned scope: Trace paging, scrolling and Follow in Studio `main.rs`; REQ-TRACE-054, ADR-009.

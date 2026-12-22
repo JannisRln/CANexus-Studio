@@ -76,25 +76,7 @@ fn welcome_brand(ui: &mut egui::Ui) {
     let tokens = design_system::theme_for(ui.visuals());
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(
-            rect,
-            design_system::Radius::Md.corner(),
-            tokens.primary_container,
-        );
-        // A small bus topology: one node connected to four participants.
-        let c = rect.center();
-        let stroke = egui::Stroke::new(1.6, tokens.on_primary_container);
-        for offset in [
-            egui::vec2(-9.0, -9.0),
-            egui::vec2(9.0, -9.0),
-            egui::vec2(-9.0, 9.0),
-            egui::vec2(9.0, 9.0),
-        ] {
-            painter.line_segment([c, c + offset], stroke);
-            painter.circle_filled(c + offset, 2.6, tokens.on_primary_container);
-        }
-        painter.circle_filled(c, 4.0, tokens.on_primary_container);
+        canexus_studio::app_icon::paint(ui.painter(), ui.visuals(), rect);
         ui.add_space(Spacing::GutterSm.points());
         ui.vertical(|ui| {
             ui.label(
