@@ -1129,7 +1129,11 @@ impl SendPanel {
                 TxJobKind::Sequence => "sequence",
                 TxJobKind::SignalDriven => "signal-driven",
             };
-            let timing = if job.paused {
+            let timing = if job.paused
+                || (!job.signals.is_empty()
+                    && job.signals.iter().all(|s| {
+                        s.state != canexus_core::transmit::generator::SignalState::Running
+                    })) {
                 "paused".to_owned()
             } else {
                 format!("next in {:.0} ms", job.next_due.as_secs_f64() * 1e3)
@@ -1765,6 +1769,7 @@ mod tests {
             row: panel.rows[0].id,
             kind: TxJobKind::Cyclic,
             generator: false,
+            signals: Vec::new(),
             id: 1,
             paused: false,
             frames_requested: 1,
