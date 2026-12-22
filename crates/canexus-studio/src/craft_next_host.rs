@@ -3,7 +3,7 @@
 //! Every floating workspace has a complete root tree. Existing portable and
 //! machine-local persistence formats remain authoritative during model migration.
 
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
+use crate::toolbar_icons::{icon_button, paint_icon, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -23,11 +23,16 @@ use craft_ui::{
 };
 use craft_ui_next::{
     contract::{Bind, BodyCx, PlainData, Tracked},
-    docking::{DockConfig, DockPanels, HeaderPlace, PanelSpec, PanelSpecs},
+    docking::{DockConfig, DockPanels, DockSource, HeaderPlace, PanelSpec, PanelSpecs, SourceKind},
     fonts::{I18nScripts, UiFonts},
     patterns::dock::DockArea,
-    runtime::{env::RootEnv, frame::FrameInput, InstallError, InstallSpec},
+    runtime::{
+        env::{Env, RootEnv},
+        frame::FrameInput,
+        InstallError, InstallSpec,
+    },
     shell::embed,
+    style::UiTokens,
 };
 use craft_window::system::SystemWindows;
 use eframe::egui;
@@ -37,6 +42,83 @@ mod transfer;
 
 use crate::{native_monitors, Panel};
 use canexus_studio::design_system::craft_next::root_appearance;
+
+/// Dock content that names the icon of each panel's tab.
+pub(crate) trait TabIcons {
+    fn tab_icon(&self, panel: &Panel) -> ToolbarIcon;
+}
+
+/// The icon slot of a tab drawn at `tab`, matching Craft's own tab layout.
+fn tab_icon_slot(tab: egui::Rect, tokens: &UiTokens) -> egui::Rect {
+    let side = tokens.size.icon.sm;
+    let left = tab.left() + 2.0 * tokens.space.pad.control;
+    egui::Rect::from_center_size(
+        egui::pos2(left + side * 0.5, tab.center().y),
+        egui::Vec2::splat(side),
+    )
+}
+
+/// Paints each widget's icon into the icon slot of its tab. Craft only draws
+/// data-colour swatches there, so the swatch is covered in the tab's own fill.
+fn paint_tab_icons(
+    ui: &egui::Ui,
+    sources: &[DockSource<Panel>],
+    layout: &LegacyLayout<Panel>,
+    icons: &impl TabIcons,
+) {
+    let tokens = &Env::of(ui).tokens;
+    let colors = &tokens.color;
+    for source in sources {
+        let SourceKind::Tab(panel) = &source.kind else {
+            continue;
+        };
+        let shown = layout
+            .root
+            .as_ref()
+            .is_some_and(|root| is_shown(root, panel));
+        let hovered = ui
+            .ctx()
+            .read_response(source.id)
+            .is_some_and(|response| response.hovered());
+        let fill = if shown || hovered {
+            colors.surface.panel
+        } else {
+            colors.surface.background
+        };
+        let ink = if shown {
+            colors.text.normal
+        } else {
+            colors.text.muted
+        };
+        let slot = tab_icon_slot(source.rect, tokens);
+        let painter = ui.painter().with_clip_rect(source.rect);
+        painter.rect_filled(slot.expand(1.0), 0.0, color32(fill));
+        paint_icon(
+            &painter,
+            icons.tab_icon(panel),
+            slot.center(),
+            slot.width() / 16.0,
+            egui::Stroke::new(1.25, color32(ink)),
+        );
+    }
+}
+
+fn color32(color: craft_theme::Rgba) -> egui::Color32 {
+    let [r, g, b, a] = color.0;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// Whether `panel` is the front tab of its group.
+fn is_shown(node: &LegacyNode<Panel>, panel: &Panel) -> bool {
+    match node {
+        LegacyNode::Tabs { panels, active } => panels.get(*active) == Some(panel),
+        LegacyNode::Split { first, second, .. } => {
+            is_shown(first, panel) || is_shown(second, panel)
+        }
+        // `import` refuses every other node before anything is drawn.
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Specs {
@@ -61,7 +143,8 @@ impl PanelSpecs<Panel> for Specs {
                 || crate::panel_label(panel).to_owned(),
                 |(_, label)| label.clone(),
             );
-        PanelSpec::new(label).host_body()
+        // The swatch reserves the tab's icon slot; `paint_tab_icons` fills it.
+        PanelSpec::new(label).swatch(None).host_body()
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
@@ -140,7 +223,7 @@ impl Host {
 
     /// Each floating group is a real workspace root, not a Craft floating column.
     /// The portable graph and widget registry still belong to the owning page.
-    pub(crate) fn show<C: DockContent<Panel>>(
+    pub(crate) fn show<C: DockContent<Panel> + TabIcons>(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -362,7 +445,7 @@ impl Host {
         })
     }
 
-    fn show_area<C: DockContent<Panel>>(
+    fn show_area<C: DockContent<Panel> + TabIcons>(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -409,6 +492,7 @@ impl Host {
                     config,
                 )
                 .show(ui);
+                paint_tab_icons(ui, &output.sources, layout, &*bodies.0);
                 let transfer = if output.error.is_none() {
                     transfer::receive(ui, &output.response, layout, forest)
                 } else {
@@ -700,6 +784,41 @@ mod tests {
     fn production_layout_round_trips() {
         let layout = crate::default_layout();
         assert_eq!(export(&import(&layout).unwrap()).unwrap(), layout);
+    }
+
+    #[test]
+    fn only_the_front_tab_of_each_group_counts_as_shown() {
+        let group = |panels: &[Panel], active| {
+            Box::new(LegacyNode::Tabs {
+                panels: panels.to_vec(),
+                active,
+            })
+        };
+        let root = LegacyNode::Split {
+            axis: SplitAxis::Horizontal,
+            size: LegacySize::Ratio(0.5),
+            first: group(&[Panel::Trace, Panel::Plot], 1),
+            second: group(&[Panel::Inspector], 0),
+        };
+        assert!(is_shown(&root, &Panel::Plot));
+        assert!(is_shown(&root, &Panel::Inspector));
+        assert!(!is_shown(&root, &Panel::Trace));
+        assert!(!is_shown(&root, &Panel::Signals));
+    }
+
+    #[test]
+    fn tab_icon_slot_stays_inside_the_tab_in_both_densities() {
+        use canexus_studio::design_system::{craft_next::resolved_tokens, Density};
+        for density in [Density::Compact, Density::Comfortable] {
+            let tokens = resolved_tokens(egui::Theme::Dark, density);
+            let tab = egui::Rect::from_min_size(
+                egui::pos2(40.0, 10.0),
+                egui::vec2(120.0, tokens.size.panel_header),
+            );
+            let slot = tab_icon_slot(tab, &tokens);
+            assert!(tab.contains_rect(slot.expand(1.0)));
+            assert_eq!(slot.center().y, tab.center().y);
+        }
     }
 
     #[test]
