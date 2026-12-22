@@ -25,6 +25,7 @@ impl ProtocolPlugin for Canopen {
         contract_version: CONTRACT_VERSION,
         input: Input::CanObservation,
         request_planning: false,
+        project_folders: &["eds"],
     };
     type Config = CanopenConfig;
     type Instance = canopen::NetworkMonitor;

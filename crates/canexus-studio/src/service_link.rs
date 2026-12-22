@@ -238,7 +238,7 @@ impl LiveService {
 
     /// Binds one script to every channel of this measurement, with its DBC
     /// and, where the channel can transmit, the approval to send
-    /// (DEV-DEC-075). Builds DBC indexes, so call it off the GUI thread. The
+    /// (DEV-DEC-076). Builds DBC indexes, so call it off the GUI thread. The
     /// binding never starts a capture or keeps the capture owner alive.
     pub(crate) fn script_access(
         &self,

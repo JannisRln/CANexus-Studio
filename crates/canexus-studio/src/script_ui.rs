@@ -139,6 +139,8 @@ struct Start {
 }
 
 struct Edit {
+    /// Folder of the project configuration.
+    project: PathBuf,
     input: ProjectInput,
     editor: PathBuf,
     project_open: Arc<AtomicBool>,
@@ -164,7 +166,7 @@ enum Request {
     Start(Box<Start>),
     Edit(Edit),
     /// Places `canexus.pyi` next to these project scripts.
-    Stubs(Arc<AtomicBool>, Vec<ProjectInput>),
+    Stubs(Arc<AtomicBool>, PathBuf, Vec<ProjectInput>),
     Preferences(PreferenceRequest),
 }
 
@@ -558,12 +560,13 @@ fn update_run(
 }
 
 /// Gives editors the script API. Failing only costs completion.
-fn install_stub(input: &ProjectInput, outbox: &ConsoleOutbox) {
+fn install_stub(project: &Path, input: &ProjectInput, outbox: &ConsoleOutbox) {
     // The same containment check as a launch: never follow a link outside.
     if input.open().is_err() {
         return;
     }
-    if let Some(Err(error)) = input.path().parent().map(stub::install) {
+    let folder = input.path().parent();
+    if let Some(Err(error)) = folder.map(|folder| stub::install(project, folder)) {
         let text = format!("Editor information (canexus.pyi) not written: {error}");
         outbox.push(Severity::Warning, "Script", text, true);
     }
@@ -626,7 +629,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
                             if !edit.project_open.load(Ordering::Acquire) {
                                 return Err("Project was closed before editor launch".into());
                             }
-                            install_stub(&edit.input, outbox);
+                            install_stub(&edit.project, &edit.input, outbox);
                             Command::new(&edit.editor)
                                 .arg(edit.input.path())
                                 .spawn()
@@ -642,10 +645,10 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
                 };
                 *edit.ticket.lock().unwrap_or_else(PoisonError::into_inner) = notice;
             }
-            Ok(Request::Stubs(project_open, inputs)) => {
+            Ok(Request::Stubs(project_open, project, inputs)) => {
                 for input in inputs {
                     if project_open.load(Ordering::Acquire) {
-                        install_stub(&input, outbox);
+                        install_stub(&project, &input, outbox);
                     }
                 }
             }
@@ -933,7 +936,11 @@ impl ScriptUi {
             .filter_map(|row| row.input.clone())
             .collect();
         if !inputs.is_empty() {
-            let request = Request::Stubs(Arc::clone(&self.project_open), inputs);
+            let request = Request::Stubs(
+                Arc::clone(&self.project_open),
+                project.instance.context().project_dir().to_path_buf(),
+                inputs,
+            );
             if let Err(error) = self.worker().and_then(|worker| worker.send(request)) {
                 self.notice = error;
             }
@@ -1278,7 +1285,9 @@ impl ScriptUi {
             return Err("Choose an absolute external editor executable".into());
         }
         let notice = Arc::new(Mutex::new(String::new()));
+        let context = self.context.as_ref().ok_or("Open a project first")?;
         let request = Request::Edit(Edit {
+            project: context.project_dir().to_path_buf(),
             input: row
                 .input
                 .clone()

@@ -531,7 +531,7 @@ Fresh combined-head CI and integration reconciliation are required.
 
 ## Scripts as measurement nodes (2026-12-22)
 
-[DEV-DEC-075](DECISIONS.md). A script listed in `[resources].scripts` behaves
+[DEV-DEC-076](DECISIONS.md). A script listed in `[resources].scripts` behaves
 like a CAPL node: it starts with the measurement, reacts to events, may send
 and ends with the measurement. Opening a project starts nothing.
 
@@ -582,13 +582,13 @@ returns normally when the measurement ends.
 
 **Editors.** The module `canexus` exists only inside a running script.
 `canexus.pyi` describes it for VS Code (Pylance) and other editors. Studio
-writes it to `scripts/` of a new project, and next to the scripts when the
-script list is saved or a script is opened in the editor. It contains no code
-and is never used by a run. Pyright resolves it without a message for scripts in a
-subfolder of the opened folder; directly in the opened folder it adds the
-harmless hint `reportMissingModuleSource`. A file without the generated first line is the
-user's and is not touched. `test_script_stub.py` keeps names and parameters
-equal to the worker's.
+writes it to `canexus/scripts/` of a new project with standard folders, and
+next to the scripts when the script list is saved or a script is opened in the
+editor. With the project folder open, an editor takes `import canexus` for the
+configuration folder `canexus/`; that folder therefore gets the same text as
+`__init__.pyi`. Both contain no code and are never used by a run. A file
+without the generated first line is the user's and is not touched.
+`test_script_stub.py` keeps names and parameters equal to the worker's.
 
 **Local settings.** Interpreter, editor and switched-off scripts are stored per
 user and project, outside the project, half a second after a change.

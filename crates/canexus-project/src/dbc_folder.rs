@@ -1,7 +1,7 @@
 //! Discovery of DBC files beside the project manifest.
 //!
-//! Regular `*.dbc` files directly in the project folder and in its `dbc`
-//! folder join the project library without a manifest entry. Discovery is
+//! Regular `*.dbc` files directly in the project folder, in its `dbc` folder
+//! and in the standard folder `canexus/dbc` join the project library without a manifest entry. Discovery is
 //! read-only, bounded, not recursive and never leaves the project folder.
 
 use std::{collections::BTreeSet, fs, io, path::Path};
@@ -12,6 +12,8 @@ use crate::{
 
 /// Standard DBC folder inside the project folder; its case does not matter.
 const DBC_FOLDER: &str = "dbc";
+/// The DBC folder created with a new project (see `project_folders`).
+const CREATED_FOLDER: [&str; 2] = [crate::PROJECT_FOLDER_ROOT, DBC_FOLDER];
 /// Most directory entries inspected per project load.
 const MAX_ENTRIES: usize = 8192;
 const KEY_PATH: &str = "discovery.dbc";
@@ -83,6 +85,14 @@ pub(crate) fn extend(instance: &ProjectInstance, list: &mut Vec<String>) -> Vec<
     };
     let result = scan(project, "", &mut budget, &mut files, &mut folders);
     failed(project, result);
+    // Neither level may be a link: discovery stays inside the project.
+    let parent = project.join(CREATED_FOLDER[0]);
+    if [&parent, &parent.join(CREATED_FOLDER[1])]
+        .iter()
+        .all(|dir| fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()))
+    {
+        folders.push(CREATED_FOLDER.join("/"));
+    }
     folders.sort();
     for folder in folders {
         let dir = project.join(&folder);

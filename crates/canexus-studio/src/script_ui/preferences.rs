@@ -1,6 +1,6 @@
 //! User-local script selections and interpreter/editor paths.
 //! Scripts of the project configuration run by default; this store only
-//! remembers which ones this user switched off (DEV-DEC-075).
+//! remembers which ones this user switched off (DEV-DEC-076).
 
 use canexus_project::{ProjectKey, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
 use serde::{Deserialize, Serialize};

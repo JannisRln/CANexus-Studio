@@ -35,6 +35,7 @@ Example plugin.json (illustrative, sizes and SHA-256 digests must match actual f
       "max_reply_bytes": 8
     }
   ],
+  "project_folders": ["inspector"],
   "artifacts": [
     { "target": "linux-x86_64", "size": 12345, "sha256": "<64 lowercase hex characters>" },
     { "target": "windows-x86_64", "size": 12345, "sha256": "<64 lowercase hex characters>" }
@@ -50,6 +51,19 @@ and exclude Windows device names. Unknown/duplicate JSON fields,
 malformed IDs, duplicate action IDs/targets, unknown capabilities, and
 oversized fields are rejected. Host contract and package schema are
 independently versioned; matching metadata does not verify a binary ABI.
+
+## Project folders
+
+`project_folders` is optional. It lists up to 16 folder names that CANexus-Studio
+creates below `canexus/` when the user creates a project (REQ-PLG-015). A name
+has 1-64 lower-case ASCII letters, digits, `-` or `_`, starts with a letter and
+ends with a letter or digit; paths, dots, Windows device names and duplicates
+within one plugin are rejected. Several plugins may register the same name.
+
+Only packages approved in the local trust store are considered. Existing
+projects are not changed when a plugin is installed later, so a plugin must
+handle a missing folder. Built-in plugins use the same field in
+`protocol_plugin::Manifest`.
 
 ## Discovery and operations
 
