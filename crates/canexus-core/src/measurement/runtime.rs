@@ -42,6 +42,7 @@ use crate::{
     event::{ChannelId, Observed, RawEventId},
     ingest::{SharedBatch, WeakBatch},
     measurement::{
+        frame_source::{FrameSource, FrameSources, MAX_FRAME_SIGNALS, MAX_FRAME_SOURCES},
         history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
         xcp::{XcpAcquisition, XcpBatch},
         MeasurementKey, MeasurementObjectKey as SignalKey, MeasurementObservation,
@@ -171,6 +172,11 @@ impl SeriesMeta {
             .capacity()
             .saturating_add(self.unit.capacity())
             .saturating_add(self.key.as_dbc().map_or(0, |dbc| dbc.signal.capacity()))
+            .saturating_add(
+                self.key
+                    .as_canopen()
+                    .map_or(0, |canopen| canopen.retained_bytes()),
+            )
             .saturating_add(
                 self.labels
                     .capacity()
@@ -468,6 +474,11 @@ pub struct StoreState {
     session: Option<MeasurementSessionId>,
     xcp: Option<Arc<XcpAcquisition>>,
     dbc: Arc<DbcSet>,
+    frame_sources: FrameSources,
+    /// Position in `frame_sources` of every described signal.
+    frame_index: HashMap<SignalKey, usize>,
+    /// Changes with every accepted replacement of `frame_sources`.
+    frame_revision: u64,
 }
 
 impl StoreState {
@@ -500,6 +511,9 @@ impl StoreState {
             session: None,
             xcp: None,
             dbc: Arc::new(Vec::new()),
+            frame_sources: Arc::new([]),
+            frame_index: HashMap::new(),
+            frame_revision: 0,
         })
     }
 
@@ -614,6 +628,9 @@ impl StoreState {
     /// selection does not authorize or start a new acquisition.
     #[must_use]
     pub fn object_available(&self, key: &SignalKey) -> bool {
+        if key.as_canopen().is_some() {
+            return self.frame_source(key).is_some();
+        }
         key.as_xcp().is_none_or(|key| {
             self.xcp.as_ref().is_some_and(|acquisition| {
                 acquisition.is_active()
@@ -623,6 +640,61 @@ impl StoreState {
                         .any(|entry| &entry.key == key)
             })
         })
+    }
+
+    /// The loaded frame source that describes `key`.
+    fn frame_source(&self, key: &SignalKey) -> Option<&dyn FrameSource> {
+        let position = *self.frame_index.get(key)?;
+        self.frame_sources.get(position).map(AsRef::as_ref)
+    }
+
+    /// Signals described by the loaded frame sources, such as CANopen PDOs.
+    #[must_use]
+    pub fn frame_catalog(&self) -> Vec<SeriesMeta> {
+        self.frame_sources
+            .iter()
+            .flat_map(|source| source.signals())
+            .cloned()
+            .collect()
+    }
+
+    /// Replaces all passive frame sources after validating the whole set.
+    ///
+    /// Series decoded with the previous layouts are dropped, because their
+    /// interpretation is no longer current. DBC and XCP series are kept, and
+    /// so is the selection: a signal without a source is unavailable.
+    pub fn set_frame_sources(&mut self, sources: FrameSources) -> Result<(), PlanError> {
+        if Arc::ptr_eq(&self.frame_sources, &sources) {
+            return Ok(());
+        }
+        let signals: usize = sources.iter().map(|source| source.signals().len()).sum();
+        if sources.len() > MAX_FRAME_SOURCES || signals > MAX_FRAME_SIGNALS {
+            return Err(PlanError::Capacity);
+        }
+        let mut index = HashMap::with_capacity(signals);
+        for (position, source) in sources.iter().enumerate() {
+            for meta in source.signals() {
+                let Some(key) = meta.key.as_canopen() else {
+                    return Err(PlanError::Unavailable);
+                };
+                if key.channel() != source.channel() {
+                    return Err(PlanError::Unavailable);
+                }
+                if !meta.fits_budget() {
+                    return Err(PlanError::Capacity);
+                }
+                if index.insert(meta.key.clone(), position).is_some() {
+                    return Err(PlanError::Duplicate);
+                }
+            }
+        }
+        self.series
+            .retain(|series| series.meta.key.as_canopen().is_none());
+        self.frame_sources = sources;
+        self.frame_index = index;
+        self.frame_revision += 1;
+        self.revision += 1;
+        Ok(())
     }
 
     /// The latest-value freshness, including provider retirement.
@@ -643,6 +715,10 @@ impl StoreState {
                         .entry
                         .message(dbc.message)?
                         .cycle_time
+                })
+                .or_else(|| {
+                    series.meta.key.as_canopen()?;
+                    self.frame_source(&series.meta.key)?.period()
                 })
                 .filter(|period| !period.is_zero())
                 .map_or(f64::INFINITY, |period| period.as_secs_f64() * 3.0);
@@ -686,7 +762,11 @@ impl StoreState {
                             .meta
                             .key
                             .as_xcp()
-                            .is_some_and(|key| key.response_id() == event.value.id()))
+                            .is_some_and(|key| key.response_id() == event.value.id())
+                        || (series.meta.key.as_canopen().is_some()
+                            && self
+                                .frame_source(&series.meta.key)
+                                .is_some_and(|source| source.can_id() == event.value.id())))
             })
             .find_map(|series| {
                 series
@@ -804,14 +884,13 @@ impl StoreState {
         self.data_generation
     }
 
-    /// Clears samples, series, counters and the time origin; keeps selection.
     /// Records lost input frames of `source` (all sources with `None`).
-    /// Each affected DBC series stores a [`MeasurementReading::Gap`] before
+    /// Each affected frame-decoded series stores a [`MeasurementReading::Gap`] before
     /// its next decoded sample instead of joining across the loss.
     pub fn mark_gap(&mut self, source: Option<SourceId>) {
         self.counters.discontinuities = self.counters.discontinuities.saturating_add(1);
         for series in &mut self.series {
-            if series.meta.key.as_dbc().is_some()
+            if series.meta.key.as_xcp().is_none()
                 && source.is_none_or(|source| series.bus.source == source.get())
             {
                 series.gap_pending = true;
@@ -819,6 +898,7 @@ impl StoreState {
         }
     }
 
+    /// Clears samples, series, counters and the time origin; keeps selection.
     pub fn reset_data(&mut self) {
         self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
@@ -863,6 +943,8 @@ impl StoreState {
         }
         let artifact_revision = if key.as_xcp().is_some() {
             self.xcp.as_ref()?.generation()
+        } else if key.as_canopen().is_some() {
+            self.frame_revision
         } else {
             self.artifact_revision
         };
@@ -888,6 +970,40 @@ impl StoreState {
         self.series
             .push(Series::new(meta, bus, quota, qualified, &self.views)?);
         Some(self.series.len() - 1)
+    }
+
+    /// Stores a sample decoded from `event`, after a pending gap marker.
+    fn store_frame_sample(&mut self, index: usize, event: &Observed<CanFrame>, sample: Sample) {
+        let series = &mut self.series[index];
+        // Production chunks are owner-qualified before decoding;
+        // retain only observations matching that series' source.
+        if series
+            .measurement_key()
+            .is_some_and(|key| MeasurementSample::bind(key, key, &sample.observation).is_none())
+        {
+            self.counters.foreign_samples += 1;
+            return;
+        }
+        if std::mem::take(&mut series.gap_pending) {
+            // Same frame provenance and time as the recovery sample, which
+            // follows it.
+            let gap = Sample {
+                observation: MeasurementObservation::from_frame(event, MeasurementReading::Gap),
+                t: sample.t,
+                label: NO_LABEL,
+            };
+            if series.push(gap) == PushOutcome::Evicted {
+                self.counters.evicted_samples += 1;
+            }
+        }
+        match series.push(sample) {
+            PushOutcome::Stored => self.counters.decoded_samples += 1,
+            PushOutcome::Evicted => {
+                self.counters.decoded_samples += 1;
+                self.counters.evicted_samples += 1;
+            }
+            PushOutcome::OutOfOrder => self.counters.out_of_order += 1,
+        }
     }
 
     fn project_time(&mut self, timestamp: EventTimestamp) -> Option<f64> {
@@ -1023,6 +1139,14 @@ pub struct Decoder {
     dbc: Option<Arc<DbcSet>>,
     catalogs: HashMap<(SourceId, ChannelId), Option<DbcCatalog<Arc<DbcMessage>>>>,
     wanted: HashMap<CanId, Vec<SignalKey>>,
+    frame_routes: HashMap<(ChannelId, CanId), Vec<FrameRoute>>,
+}
+
+/// A frame source with at least one selected signal.
+struct FrameRoute {
+    source: Arc<dyn FrameSource>,
+    /// Selection position per signal of the source. Valid for one revision.
+    targets: Vec<Option<usize>>,
 }
 
 impl Decoder {
@@ -1047,6 +1171,33 @@ impl Decoder {
                     .entry(key.message)
                     .or_default()
                     .push(meta.key.clone());
+            }
+        }
+        self.frame_routes.clear();
+        let selected: HashMap<_, _> = state
+            .selection
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.key.as_canopen().is_some())
+            .map(|(index, meta)| (&meta.key, index))
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        for source in state.frame_sources.iter() {
+            let targets: Vec<_> = source
+                .signals()
+                .iter()
+                .map(|meta| selected.get(&meta.key).copied())
+                .collect();
+            if targets.iter().any(Option::is_some) {
+                self.frame_routes
+                    .entry((source.channel(), source.can_id()))
+                    .or_default()
+                    .push(FrameRoute {
+                        source: Arc::clone(source),
+                        targets,
+                    });
             }
         }
     }
@@ -1086,6 +1237,11 @@ impl Decoder {
             let frame = &event.value;
             if frame.flags().remote {
                 continue;
+            }
+            if let Some(routes) = self.frame_routes.get(&(event.channel, frame.id())) {
+                for route in routes {
+                    route.decode(state, event, t);
+                }
             }
             let Some(targets) = self.wanted.get(&frame.id()) else {
                 continue;
@@ -1157,8 +1313,7 @@ impl Decoder {
                                         .ok()
                                 })
                                 .map_or(NO_LABEL, |index| index as u32);
-                            let observation =
-                                MeasurementObservation::from_dbc_frame(event, reading);
+                            let observation = MeasurementObservation::from_frame(event, reading);
                             Sample {
                                 observation,
                                 t,
@@ -1190,7 +1345,7 @@ impl Decoder {
                                 }
                             };
                             Sample {
-                                observation: MeasurementObservation::from_dbc_frame(
+                                observation: MeasurementObservation::from_frame(
                                     event,
                                     raw.map_or(
                                         MeasurementReading::Invalid,
@@ -1202,40 +1357,44 @@ impl Decoder {
                             }
                         }
                     };
-                    // Production chunks are owner-qualified before decoding;
-                    // retain only observations matching that series' source.
-                    if series.measurement_key().is_some_and(|key| {
-                        MeasurementSample::bind(key, key, &sample.observation).is_none()
-                    }) {
-                        state.counters.foreign_samples += 1;
-                        continue;
-                    }
-                    if std::mem::take(&mut series.gap_pending) {
-                        // Same frame provenance and time as the recovery
-                        // sample, which follows it.
-                        let gap = Sample {
-                            observation: MeasurementObservation::from_dbc_frame(
-                                event,
-                                MeasurementReading::Gap,
-                            ),
-                            t,
-                            label: NO_LABEL,
-                        };
-                        if series.push(gap) == PushOutcome::Evicted {
-                            state.counters.evicted_samples += 1;
-                        }
-                    }
-                    match series.push(sample) {
-                        PushOutcome::Stored => state.counters.decoded_samples += 1,
-                        PushOutcome::Evicted => {
-                            state.counters.decoded_samples += 1;
-                            state.counters.evicted_samples += 1;
-                        }
-                        PushOutcome::OutOfOrder => state.counters.out_of_order += 1,
-                    }
+                    state.store_frame_sample(index, event, sample);
                 }
             }
         }
+    }
+}
+
+impl FrameRoute {
+    fn decode(&self, state: &mut StoreState, event: &Observed<CanFrame>, t: f64) {
+        let bus = Bus {
+            source: event.id.source.get(),
+            channel: event.channel.get(),
+        };
+        self.source.decode(&event.value, &mut |signal, reading| {
+            let Some(Some(selection)) = self.targets.get(signal) else {
+                return;
+            };
+            let Some(index) = state.series_index_from_selection(*selection, bus) else {
+                return;
+            };
+            if !matches!(reading, MeasurementReading::Valid { .. }) {
+                state.counters.decode_errors += 1;
+            }
+            let label = reading
+                .raw()
+                .and_then(MeasurementScalar::integer_key)
+                .and_then(|key| {
+                    let labels = &state.series[index].meta.labels;
+                    labels.binary_search_by_key(&key, |entry| entry.raw).ok()
+                })
+                .map_or(NO_LABEL, |index| index as u32);
+            let sample = Sample {
+                observation: MeasurementObservation::from_frame(event, reading),
+                t,
+                label,
+            };
+            state.store_frame_sample(index, event, sample);
+        });
     }
 }
 

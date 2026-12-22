@@ -2800,7 +2800,7 @@ mod tests {
         .unwrap();
         let event = observed(frame, 0, 0, 0);
         Sample {
-            observation: MeasurementObservation::from_dbc_frame(&event, reading(value)),
+            observation: MeasurementObservation::from_frame(&event, reading(value)),
             t,
             label: NO_LABEL,
         }
