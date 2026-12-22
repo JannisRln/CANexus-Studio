@@ -2,6 +2,8 @@
 
 **Storage update 2026-12-09:** [ADR-014](29-adr-014-modular-project-storage.md) supersedes single-manifest storage, inline workspace schema and shared current-page selection. The page/widget model and lifecycle remain authoritative.
 
+**Widget update 2026-12-22:** the CANopen Monitor widget named below is part of the CANopen Network Explorer ([DEV-DEC-069](../development/DECISIONS.md)).
+
 **Date:** 2026-12-08 · **Status:** Accepted product direction; incremental implementation and native verification pending.
 
 ## Decision
