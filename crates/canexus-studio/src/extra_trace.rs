@@ -206,9 +206,10 @@ impl ExtraTrace {
         let mut snapshot = raw.clone();
         snapshot.query = [None, None];
         snapshot.gaps = Default::default();
+        self.notice = self.pager.fill(&mut snapshot, self.trace.page_anchor, ctx);
+        self.trace.apply_clear(&mut snapshot);
         let mode = self.trace.mode;
         let controls = self.trace.controls.get(mode);
-        self.notice = self.pager.fill(&mut snapshot, self.trace.page_anchor, ctx);
         let input = SyncInput {
             controls,
             mode,
@@ -219,6 +220,7 @@ impl ExtraTrace {
                 && controls.sort == Column::Sequence
                 && !controls.descending,
             frozen: false,
+            first_visible: self.trace.first_visible(),
         };
         self.trace.query.sync(&input, &mut snapshot, 0, Some(ctx));
         let active = snapshot.query[0].is_some();
@@ -268,7 +270,14 @@ impl ExtraTrace {
         self.trace.reset_unseen();
         self.frozen = None;
     }
+    /// Hides everything captured so far from this view only.
+    pub(crate) fn clear_view(&mut self, live: &Snapshot) {
+        self.trace.clear_view(live);
+        self.pager.reset();
+        self.frozen = None;
+    }
     pub(crate) fn show_sequence(&mut self, sequence: u64) {
+        self.trace.reveal(sequence);
         self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
         self.trace.controls.get_mut(self.trace.mode).follow = false;
         self.frozen = None;
@@ -312,5 +321,40 @@ mod tests {
         assert!(a.is_frozen());
         assert_eq!(a.parts().1.rows[0].id.sequence, 50);
         assert_eq!(b.parts().1.rows[0].id.sequence, 100);
+    }
+
+    #[test]
+    fn clearing_one_view_leaves_the_other_and_can_be_undone() {
+        let raw = Snapshot {
+            archive: Some(Arc::new(StoppedHistory::for_test(history_of(5000, 100)))),
+            retained: 5000,
+            admitted: 5000,
+            oldest: Some(0),
+            newest: Some(4999),
+            epoch: 1,
+            ..Snapshot::default()
+        };
+        let ctx = egui::Context::default();
+        let bookmarks = crate::trace_bookmarks::BookmarkStore::shared();
+        let mut a = ExtraTrace::new(TraceView::default(), bookmarks.clone());
+        let mut b = ExtraTrace::new(TraceView::default(), bookmarks);
+        let anchor = SequenceAnchor::AtOrAfter(4000);
+        for trace in [&mut a, &mut b] {
+            trace.trace.page_anchor = anchor;
+            trace.sync(&raw, &[], &ctx);
+            assert_eq!(trace.parts().1.rows.len(), 1000);
+        }
+        a.toggle_freeze();
+        a.clear_view(&raw);
+        assert!(!a.is_frozen(), "a cleared view shows new frames");
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        assert!(a.parts().1.rows.is_empty());
+        assert_eq!((a.snapshot.retained, a.snapshot.cleared), (0, 5000));
+        assert_eq!(b.parts().1.rows.len(), 1000);
+        // Navigating to a cleared frame shows it again.
+        a.show_sequence(100);
+        a.sync(&raw, &[], &ctx);
+        assert_eq!(a.parts().1.rows[0].id.sequence, 100);
     }
 }

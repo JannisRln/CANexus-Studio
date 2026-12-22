@@ -37,7 +37,7 @@ def sdk_namespace():
     declarations = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                     and node.name in names]
-    namespace = {"_MAX_RESPONSE": 65536, "_event_wait_format": "lease_v1",
+    namespace = {"_ERROR_HINTS": {}, "_MAX_RESPONSE": 65536, "_event_wait_format": "lease_v1",
                  "time": time, "copy": copy}
     exec(compile(ast.Module(body=declarations, type_ignores=[]),
                  str(source), "exec"), namespace)
