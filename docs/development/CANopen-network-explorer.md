@@ -38,6 +38,11 @@ names the CiA 301 error class, not a cause; raw code, register and manufacturer
 bytes stay visible. Table rows are single controls: click selects a node, hover
 shows the complete text and the context menu copies the row.
 
+**All channels** at the top of the network tree replaces the former CANopen
+Monitor widget (DEV-DEC-069). It lists the devices of every channel, names
+channels with faults and offers the Events, SDO and EMCY history across
+channels. It is never an NMT target.
+
 The PDO tab decodes the selected TPDO/RPDO 1–4 as soon as the node has a valid
 EDS / DCF; there is no separate apply step. Values and mapping sit side by side.
 EDS / DCF shows the import form, assignments and errors in one card, and the

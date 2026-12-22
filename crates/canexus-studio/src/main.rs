@@ -1159,7 +1159,6 @@ impl DockContent<Panel> for Panels<'_> {
                                 ui,
                                 self.project_page.unwrap_or_default(),
                                 self.raw_snapshot,
-                                (self.canopen_live, self.canopen_capture_active),
                                 self.tx.as_ref(),
                                 self.project,
                                 self.plugins,

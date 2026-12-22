@@ -12,7 +12,7 @@ use eframe::egui;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
-    Nodes,
+    Events,
     Emergency,
     Sdo,
 }
@@ -44,36 +44,6 @@ struct View {
     tab: Tab,
     emergency: Filter,
     sdo: Filter,
-}
-
-/// True if the user selected a history view instead of the node overview.
-pub(super) fn show_tabs(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
-    let id = ui.make_persistent_id("canopen-diagnostic-history");
-    let mut view = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<View>(id).unwrap_or_default());
-    components::toolbar_group(ui, |ui| {
-        for (tab, label) in [
-            (Tab::Nodes, "Nodes"),
-            (Tab::Emergency, "EMCY history"),
-            (Tab::Sdo, "SDO history"),
-        ] {
-            if components::page_tab(ui, view.tab == tab, label).clicked() {
-                view.tab = tab;
-            }
-        }
-    });
-    let tab = view.tab;
-    if tab != Tab::Nodes {
-        let filter = if tab == Tab::Emergency {
-            &mut view.emergency
-        } else {
-            &mut view.sdo
-        };
-        show_history(ui, snapshot, tab, filter, false);
-    }
-    ui.ctx().data_mut(|data| data.insert_temp(id, view));
-    tab != Tab::Nodes
 }
 
 fn show_history(
@@ -254,14 +224,15 @@ fn emergency(e: canopen::Emergency) -> String {
     )
 }
 
+/// History of one channel or node; without a channel, of the whole network.
 pub(super) fn scoped(
     ui: &mut egui::Ui,
     snapshot: &Snapshot,
-    channel: ChannelId,
+    channel: Option<ChannelId>,
     node: u8,
     emcy: bool,
 ) {
-    let id = ui.make_persistent_id(("scoped-history", emcy));
+    let id = ui.make_persistent_id(("scoped-history", emcy, channel.is_none()));
     let mut view = ui
         .ctx()
         .data_mut(|d| d.get_temp::<View>(id).unwrap_or_default());
@@ -269,18 +240,14 @@ pub(super) fn scoped(
         view.tab = Tab::Emergency;
     } else {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut view.tab, Tab::Nodes, "Events");
+            ui.selectable_value(&mut view.tab, Tab::Events, "Events");
             ui.selectable_value(&mut view.tab, Tab::Sdo, "SDO");
             ui.selectable_value(&mut view.tab, Tab::Emergency, "EMCY");
         });
     }
-    if view.tab == Tab::Nodes {
+    if view.tab == Tab::Events {
         ui.ctx().data_mut(|d| d.insert_temp(id, view));
-        if let Some(c) = snapshot.channels.iter().find(|c| c.channel == channel) {
-            changes(ui, c, node);
-        } else {
-            components::empty_state(ui, "No events captured.");
-        }
+        changes(ui, snapshot, channel, node);
         return;
     }
     let filter = if view.tab == Tab::Emergency {
@@ -288,9 +255,11 @@ pub(super) fn scoped(
     } else {
         &mut view.sdo
     };
-    filter.channel = Some(channel);
-    filter.node = node;
-    show_history(ui, snapshot, view.tab, filter, true);
+    if channel.is_some() {
+        filter.channel = channel;
+        filter.node = node;
+    }
+    show_history(ui, snapshot, view.tab, filter, channel.is_some());
     ui.ctx().data_mut(|d| d.insert_temp(id, view));
 }
 
@@ -359,16 +328,26 @@ pub(super) fn record_change(
     });
 }
 
-fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
+fn changes(ui: &mut egui::Ui, snapshot: &Snapshot, channel: Option<ChannelId>, node: u8) {
     components::note(
         ui,
-        "Last 256 channel events · repeated heartbeats omitted · NMT requests do not confirm state",
+        "Last 256 events per channel · repeated heartbeats omitted · NMT requests do not confirm state",
     );
-    if !c.events.iter().any(|e| e.matches(node)) {
+    let mut events: Vec<_> = snapshot
+        .channels
+        .iter()
+        .filter(|c| channel.is_none_or(|id| id == c.channel))
+        .flat_map(|c| c.events.iter().map(|e| (c.channel, e)))
+        .filter(|(_, e)| e.matches(node))
+        .collect();
+    if events.is_empty() {
         components::empty_state(ui, "No matching events.");
         return;
     }
-    const COLUMNS: [grid::Column; 6] = [
+    // One capture numbers all channels, so this is the delivery order.
+    events.sort_by_key(|(_, e)| std::cmp::Reverse(e.sequence));
+    const COLUMNS: [grid::Column; 7] = [
+        grid::column("CAN", 30.0, 0.0),
         grid::column("Time (ms)", 90.0, 0.0),
         grid::column("Sequence", 70.0, 0.0),
         grid::column("Node", 36.0, 0.0),
@@ -376,7 +355,6 @@ fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
         grid::column("Type", 76.0, 0.0),
         grid::column("Details", 260.0, 1.0),
     ];
-    let events: Vec<_> = c.events.iter().rev().filter(|e| e.matches(node)).collect();
     grid::table(
         ui,
         "network-events",
@@ -384,7 +362,7 @@ fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
         events.len(),
         |_| false,
         |index| {
-            let e = events[index];
+            let (channel, e) = events[index];
             let (kind, detail) = match e.message {
                 Message::Heartbeat(_, state) => ("Heartbeat", Cell::text(text::heartbeat(state))),
                 Message::Nmt(_, command) => (
@@ -401,6 +379,7 @@ fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
                 ),
             };
             let cells = vec![
+                Cell::mono((channel.get() + 1).to_string()),
                 Cell::mono(format!("{:.3}", e.observed.as_secs_f64() * 1000.)),
                 Cell::mono(e.sequence.to_string()),
                 Cell::mono(if e.node() == 0 {
