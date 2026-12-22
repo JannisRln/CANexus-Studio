@@ -39,6 +39,9 @@ pub struct SignalMetadata {
     pub unit: Option<String>,
     pub scalar: bool,
     pub read_only: bool,
+    /// Declared inside a function and without a fixed address. A `static`
+    /// function variable has one and is not local in this sense.
+    pub local: bool,
     /// Parent signal, if any.
     pub parent: Option<SignalId>,
 }
@@ -285,6 +288,7 @@ impl SignalIndex {
                 .then(|| self.strings.get(info.unit).to_owned()),
             scalar: self.flags[t] & FLAG_SCALAR != 0,
             read_only: self.flags[t] & FLAG_READ_ONLY != 0,
+            local: self.flags[t] & FLAG_LOCAL != 0,
             parent,
         })
     }

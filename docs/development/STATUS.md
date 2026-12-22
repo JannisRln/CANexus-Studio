@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-065.
+- Implemented: function variables without a fixed address are hidden until **Function locals** is ticked; static function variables stay listed. A search that matches only hidden locals offers to show them. Index cache format 3 (older caches are rebuilt).
+- Tests: `function_locals_are_excluded_on_request` (engine against the exhaustive reference, tree, cache round trip), `function_locals_need_an_explicit_opt_in` (Studio).
+- Local Linux (1.100.0): workspace Clippy with `-D warnings`, workspace tests (2878 passed), format and project-state checks.
+- Remaining: static variables in unnamed nested blocks are listed but cannot be selected, because the selector needs named scopes (unchanged); the picker of open PR #540 uses the same default without a checkbox; no manual GUI check, no real firmware ELF.
+
 ## DEV-014 — Signal Generator usability (In Progress)
 
 Codex on `feat/DEV-014-generator-workbench`, base `59bb257` (refreshed from `bbec13c`), owns Send panel generator editor and preview for REQ-GEN-001/002/005/006. Reuses the existing DEV-012/014 scheduler, HAL and V2 Send theme. Linux headless egui checks covered narrow light and wide dark rendering, cursor selection, separate drafts and stale preview rejection. Native qualification pending.

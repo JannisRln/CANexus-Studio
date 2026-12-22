@@ -20,7 +20,9 @@ fn expected_signals(f: &canexus_signal_engine::fixture::Fixture) -> u64 {
         list.iter()
             .map(|item| match item {
                 Item::Variable { ty, .. } => count_signals(f, *ty),
-                Item::Namespace { items, .. } => walk(f, items),
+                Item::Namespace { items, .. }
+                | Item::Function { items, .. }
+                | Item::Block { items } => walk(f, items),
             })
             .sum()
     }
@@ -576,6 +578,79 @@ fn tree_pages_equal_reference_projection() {
         .unwrap();
     assert!(page.rows.iter().any(|r| r.id.ordinal == target));
     assert_eq!(page.offset % 50, 0);
+}
+
+#[test]
+fn function_locals_are_excluded_on_request() {
+    let mut fixture = rich_fixture();
+    let ty = fixture.base("counter_t", 4, 7);
+    let record = fixture.record("State", &[("engineRpm", ty)]);
+    let variable = |name: &str, ty, address| Item::Variable {
+        name: name.into(),
+        ty,
+        address,
+    };
+    fixture.units[0].items.push(Item::Function {
+        name: "task".into(),
+        items: vec![
+            variable("state", record, Some(0x9000)),
+            variable("engineRpm", ty, None),
+            variable("scratch", record, None),
+            Item::Block {
+                items: vec![
+                    variable("blockRpm", ty, None),
+                    variable("blockTotal", ty, Some(0x9010)),
+                ],
+            },
+        ],
+    });
+    let artifact = canexus_signal_engine::ElfArtifact::from_bytes(fixture.elf());
+    let built = artifact.build_index(&Default::default()).unwrap();
+    let loaded = persist::decode(&persist::encode(&built), artifact.source()).unwrap();
+    for index in [Arc::new(built), Arc::new(loaded)] {
+        let reference = Reference::new(&index).unwrap();
+        let engine = SearchEngine::new(Arc::clone(&index));
+        let local = |path: &str| {
+            let id = index.find_path(path)[0];
+            index.metadata(id).unwrap().local
+        };
+        assert!(local("task::engineRpm") && local("blockRpm"));
+        assert!(local("task::scratch") && local("task::scratch.engineRpm"));
+        // Static function variables have a fixed address like global ones.
+        assert!(!local("task::state") && !local("task::state.engineRpm"));
+        assert!(!local("blockTotal"));
+        // A namespace is a scope too, but its variables are global.
+        assert!(!local("ctrl::engineRpm") && !local("car.rpm"));
+        let fields = SearchFields::default();
+        for text in ["", "rpm", "task::state", "blockRpm"] {
+            // Both orders, so that neither reuses the other's cached page.
+            for locals in [true, false, true] {
+                let mut request = SearchQuery::new(text, &fields);
+                request.locals = locals;
+                let expected = reference.search(&index, &request).unwrap();
+                check_page(&engine, &request, &SearchOptions::default(), &expected);
+            }
+        }
+        // The unfiltered tree omits the local roots only.
+        let mut request = SearchQuery::new("", &fields);
+        let none = BTreeSet::new();
+        let tree = TreeRequest {
+            expanded: &none,
+            collapsed: &none,
+            offset: 0,
+            page_size: 100,
+            reveal: None,
+        };
+        let options = SearchOptions::default();
+        let all = engine.tree_page(&request, &tree, &options).unwrap();
+        request.locals = false;
+        let global = engine.tree_page(&request, &tree, &options).unwrap();
+        assert_eq!(all.total, global.total + 3);
+        assert!(global
+            .rows
+            .iter()
+            .all(|row| !index.metadata(row.id).unwrap().local));
+    }
 }
 
 #[test]

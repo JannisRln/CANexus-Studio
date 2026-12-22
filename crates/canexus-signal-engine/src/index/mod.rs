@@ -36,6 +36,8 @@ pub(crate) const FLAG_SCALAR: u8 = 8;
 pub(crate) const FLAG_READ_ONLY: u8 = 16;
 pub(crate) const FLAG_ASCII: u8 = 32;
 pub(crate) const FLAG_ARRAY: u8 = 64;
+/// Function variable without a fixed address; set on all its templates.
+pub(crate) const FLAG_LOCAL: u8 = 128;
 
 /// Identity of the input an index was built from.
 #[derive(Clone, Debug, Eq, PartialEq)]
