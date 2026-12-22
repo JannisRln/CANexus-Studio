@@ -70,8 +70,7 @@ impl<'a> WaveformCycle<'a> {
             return Err(GeneratorError::InvalidSlotCount);
         }
         for wave in self.waves {
-            let phase = (slot + wave.phase_slots) % self.slots;
-            let value = wave.waveform.sample(phase, self.slots);
+            let value = wave.value_at(slot, self.slots);
             if !value.is_finite() {
                 inputs.clear();
                 return Err(GeneratorError::OutOfRange {
@@ -82,6 +81,13 @@ impl<'a> WaveformCycle<'a> {
             inputs.push((&wave.name, value));
         }
         Ok(())
+    }
+}
+
+impl SignalWaveform {
+    pub(super) fn value_at(&self, slot: u32, slots: u32) -> f64 {
+        self.waveform
+            .sample((slot + self.phase_slots) % slots, slots)
     }
 }
 

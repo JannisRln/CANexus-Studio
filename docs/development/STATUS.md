@@ -7,6 +7,10 @@
 - Tests: `loop_playback_decodes_every_pass_of_a_multi_acquisition_recording` (fails without the fix), `a_wrap_is_reported_at_the_first_frame_of_the_next_pass`.
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2892 passed, 63 ignored), project-state check. Not checked by hand in the desktop app.
 
+## DEV-014 — Independent signal control (In Progress)
+
+Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `2870655`), owns generator compilation, shared scheduler, Send engine and editor for REQ-GEN-001–007. Reuses DEV-011/012 codec and HAL. Linux tests covered shared-byte Intel and Motorola CAN FD output, selected starts, finite completion, pause/resume authorization, row state and mock HAL transmission. Native and bench gates remain separate.
+
 ## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the measurement engine); branch `claude/trusting-carson-8onwgf`, merged with #539 as `8e2bfe48`; all 10 checks on that main commit passed. Base `59bb257`. Owned scope: Core `measurement.rs`, `measurement/{frame_source,runtime}.rs`; `canexus-plugin-canopen` `canopen/{measurement,pdo}.rs`; Studio `canopen_sources.rs`, `signals.rs` provider lists, `plot.rs` binding type, assignment hooks in `canopen_description.rs`, `canopen_panel.rs`, `project_pages.rs`, `main.rs`. Decision DEV-DEC-064; partial REQ-MEAS-001–003, 020, 024, 028.
