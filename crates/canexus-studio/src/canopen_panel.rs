@@ -17,12 +17,14 @@ pub(crate) mod nmt_toolbar;
 use canexus_core::event::ChannelId;
 use nmt_toolbar::{Selection, Toolbar};
 
+use crate::canopen_live::text;
 use crate::capture::TxLink;
 use crate::send_engine::{canopen::SdoStatus, nmt, TxCommand};
 
 use crate::canopen_description::{
+    access_text,
     binding::{valid_bindings, DeviceBinding},
-    DescriptionWorkbench,
+    pdo_text, type_text, value_text, DescriptionWorkbench,
 };
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
@@ -121,13 +123,7 @@ impl Default for CanopenPanel {
 }
 
 fn state(state: Option<Heartbeat>) -> &'static str {
-    match state {
-        Some(Heartbeat::BootUp) => "Boot-up",
-        Some(Heartbeat::Stopped) => "Stopped",
-        Some(Heartbeat::Operational) => "Operational",
-        Some(Heartbeat::PreOperational) => "Pre-operational",
-        None => "Unknown",
-    }
+    state.map_or("Unknown", text::heartbeat)
 }
 
 fn presence(presence: Presence) -> String {
@@ -274,33 +270,44 @@ impl CanopenPanel {
         if let Some(notice) = &self.nmt_notice {
             ui.colored_label(ui.visuals().error_fg_color, notice);
         }
-        let request = self.pending_nmt.or(self.nmt_status.request);
-        if let Some(request) = request {
-            ui.label(format!(
-                "Last NMT: CAN {} / {:?} / {:?}",
-                request.channel.get() + 1,
-                request.target,
-                request.command
-            ));
-        }
-        if self.pending_nmt.is_some() {
-            ui.label("NMT queued — awaiting worker admission");
+        let Some(request) = self.pending_nmt.or(self.nmt_status.request) else {
+            return;
+        };
+        let (kind, icon, outcome) = if self.pending_nmt.is_some() {
+            (
+                StatusKind::Info,
+                ToolbarIcon::Info,
+                "queued — awaiting worker admission",
+            )
         } else {
             match &self.nmt_status.phase {
-                nmt::Phase::Idle => {}
-                nmt::Phase::Pending => {
-                    ui.label("NMT pending driver confirmation");
-                }
-                nmt::Phase::DriverAccepted => {
-                    ui.label(
-                        "NMT accepted by driver — check actual heartbeat; ECU state not verified",
-                    );
-                }
+                nmt::Phase::Idle => return,
+                nmt::Phase::Pending => (
+                    StatusKind::Info,
+                    ToolbarIcon::Info,
+                    "pending driver confirmation",
+                ),
+                nmt::Phase::DriverAccepted => (
+                    StatusKind::Success,
+                    ToolbarIcon::Success,
+                    "accepted by driver — check actual heartbeat; ECU state not verified",
+                ),
                 nmt::Phase::Failed(reason) => {
-                    ui.colored_label(ui.visuals().error_fg_color, reason);
+                    (StatusKind::Error, ToolbarIcon::Error, reason.as_str())
                 }
             }
-        }
+        };
+        components::status_with_icon(
+            ui,
+            kind,
+            icon,
+            &format!(
+                "NMT {} to CAN {} / {}: {outcome}",
+                text::command(request.command),
+                request.channel.get() + 1,
+                text::target(request.target),
+            ),
+        );
     }
 
     pub(crate) fn show(
@@ -528,10 +535,10 @@ impl CanopenPanel {
                             let heartbeat = row.snapshot.and_then(|snapshot| snapshot.heartbeat);
                             ui.label(state(heartbeat.map(|report| report.value)));
                             ui.label(presence(row.presence));
-                            ui.label(format!("{:?}", row.nmt_request));
+                            ui.label(row.nmt_request.map_or("–", text::command));
                             ui.label(row.sdo_frames.to_string());
                             ui.label(row.pdo_frames.to_string());
-                            ui.label(format!("{:?}", row.last_pdo));
+                            ui.label(row.last_pdo.map_or_else(|| "–".into(), value_text));
                             ui.end_row();
                         }
                     });
@@ -589,10 +596,14 @@ impl CanopenPanel {
                                     self.write.clear();
                                 }
                                 ui.label(&object.name);
-                                ui.label(format!("0x{:04X}", object.type_code));
-                                ui.label(format!("{:?}", object.access));
-                                ui.label(format!("{:?}", object.pdo));
-                                ui.label(format!("{:?}", description.value(object.address)));
+                                ui.label(type_text(object.type_code));
+                                ui.label(access_text(object.access));
+                                ui.label(pdo_text(object.pdo));
+                                ui.label(match description.value(object.address) {
+                                    Ok(Some(value)) => value_text(value),
+                                    Ok(None) => "–".into(),
+                                    Err(_) => "Invalid".into(),
+                                });
                                 ui.end_row();
                             }
                         });
@@ -649,7 +660,7 @@ impl CanopenPanel {
                             AuditResult::Read(Ok(value)) => { ui.label(format!("Read verified: {value}")); }
                             AuditResult::Read(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, format!("Read failed: {error:?}")); }
                             AuditResult::Write { result: Ok(report), .. } => {
-                                ui.label(format!("Write verified: {} → {}", report.before, report.readback));
+                                ui.label(format!("Write verified: {}, readback {}", report.before, report.readback));
                             }
                             AuditResult::Write { requested, fault, result: Err(error) } => {
                                 ui.colored_label(ui.visuals().error_fg_color, format!("Write {requested}, {fault:?}: not verified ({error:?})"));

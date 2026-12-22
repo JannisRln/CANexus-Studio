@@ -2339,7 +2339,7 @@ def verify_canopen_descriptions():
     enter("Node ID (optional for DCF)", "3")
     click("Import description")
     poll(lambda nodes: True if any(
-        name.startswith("Loaded: ") and "node Some(3)" in name and "0 errors" in name
+        name.startswith("Loaded: ") and "node 3" in name and "0 errors" in name
         for role, name, _ in nodes if role == "label"
     ) else None, "EDS import did not produce the expected node and diagnostics")
     enter("Filter object address/name", "position")

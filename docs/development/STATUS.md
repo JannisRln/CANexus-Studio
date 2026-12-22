@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 — CANopen workspace UX (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: CANopen plugin UI/UX); branch `claude/eloquent-ritchie-5cpacl`; base `59bb257`. Owned scope: Studio `canopen_live*`, `canopen_panel*`, `canopen_description.rs`, wording helpers in `canexus-plugin-canopen`. REQ-OPEN-006/007 partial; no requirement promotion. NMT/SDO authorization, admission and transmission logic unchanged.
+- Implemented: Node-ID-ordered tree with filter, state in words and alive count; overview lists assigned but unseen devices and shows all channels while nothing is selected; node cards (state, EMCY, PDO 1–4 with last data, SDO); shared virtualized rows (`canopen_live/grid.rs`) for overview, history and Object Dictionary with "Copy row"; Object Dictionary list uses the full height and names CiA types; CiA 301 EMCY classes and error-register bits; Rust debug output replaced by operator wording (`canopen_live/text.rs`). State colours apply only while measuring.
+- Verified locally (Linux, Rust 1.100.0): fmt, workspace Clippy `-D warnings`, project state; all workspace test targets passed (Studio binary 1187 passed, 9 ignored), run in parts because `benches/engine.rs` alone exceeds ten minutes in a debug build.
+- Native X11 `--canopen-descriptions` (debug build, software GL, phase limit raised locally from 60 to 200 s): final build passed 3 of 5 runs, base `59bb257` 3 of 3. Failures were virtual SDO operations refused with `Unauthorized`, the symptom recorded on 2026-12-15. Likely cause from code reading, not proven: `SdoGate::begin`/`verify_transmit` fail closed when `LiveService::with` finds the service lock held by the capture worker. Authorization code untouched here; a bounded retry or a distinct "busy" result needs its own review.
+- Remaining: Windows, keyboard/accessibility and real-bus review; EDS assignment form, live PDO tab and simulation view keep their layout. Details: [CANopen Network Explorer](CANopen-network-explorer.md#workspace-ux-2026-12-22).
+
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
 - In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.

@@ -155,7 +155,13 @@ impl Toolbar {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("Confirm {command:?} to every node on the selected channel."),
+                    format!(
+                        "Send \"{}\" to every node on {}?",
+                        crate::canopen_live::text::command(command),
+                        selection
+                            .channel
+                            .map_or_else(String::new, |ch| channel_label(ch, name))
+                    ),
                 );
                 if ui
                     .add(icon_button(ToolbarIcon::Send, "Confirm broadcast"))

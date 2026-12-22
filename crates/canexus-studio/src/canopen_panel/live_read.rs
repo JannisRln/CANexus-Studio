@@ -15,6 +15,7 @@ use canexus_plugin_canopen::canopen::{
     tools::live_read::{physical::Plan, Interpretation, ReadPlan},
     NodeId,
 };
+use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use std::time::Duration;
 
@@ -131,6 +132,11 @@ fn edit_bits(ui: &mut egui::Ui, draft: &mut String, bits: u32) -> bool {
     changed
 }
 
+/// Why SDO is unavailable, without hiding the offline description.
+fn blocked(ui: &mut egui::Ui, reason: &str) {
+    components::status_with_icon(ui, StatusKind::Warning, ToolbarIcon::Warning, reason);
+}
+
 impl Form {
     pub(super) fn reset_session(&mut self) {
         self.consent = false;
@@ -159,7 +165,6 @@ impl Form {
             self.described = descriptions.selected_address().is_some()
                 || descriptions.selected_route().is_some();
         }
-        ui.label("Explicit SDO upload or typed download on a dedicated single-channel CANopen bench. Both send CAN frames. One admitted operation per capture; no automatic retry.");
         let channel = tx.and_then(|link| {
             let device = link.target();
             let channels = device.transmit_channels();
@@ -172,12 +177,18 @@ impl Form {
         let nmt_busy = tx.is_some_and(|link| link.nmt_status().busy());
         let armed = tx.is_some_and(TxLink::canopen_armed) && !nmt_busy;
         if nmt_busy {
-            ui.label("Wait for the pending NMT command before starting SDO.");
+            blocked(ui, "Wait for the pending NMT command before starting SDO.");
         }
         if channel.is_none() {
-            ui.label("Start a single physical transmit-capable channel to enable active SDO.");
+            blocked(
+                ui,
+                "SDO access is off: start a measurement with one physical, transmit-capable channel.",
+            );
         } else if !armed {
-            ui.label("Start a transmit-capable measurement; check its TX readiness.");
+            blocked(
+                ui,
+                "SDO access is off: the running measurement is not ready to transmit.",
+            );
         }
         if tx.is_none() || !armed || status.used || status.busy() {
             self.consent = false;
@@ -204,20 +215,16 @@ impl Form {
         }
         ui.add_enabled_ui(!status.busy(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!(
-                    "CAN {} / Node {}",
-                    target.0.get() + 1,
-                    target.1.get()
-                ));
-                let raw = ui
-                    .selectable_value(&mut self.described, false, "Raw read")
-                    .changed();
                 let typed = ui
                     .add_enabled_ui(matches, |ui| {
                         ui.selectable_value(&mut self.described, true, "EDS/DCF object")
                             .changed()
                     })
                     .inner;
+                let raw = ui
+                    .selectable_value(&mut self.described, false, "Raw read")
+                    .on_hover_text("Read any address without a device description")
+                    .changed();
                 if raw {
                     self.write = false;
                 }
@@ -280,18 +287,24 @@ impl Form {
                 return;
             }
         }
-        egui::ScrollArea::vertical()
-            .id_salt("object-inspector")
-            .show(ui, |ui| {
-                self.inspector(
-                    ui,
-                    tx,
-                    status,
-                    descriptions,
-                    heartbeat_ms,
-                    (channel, target, armed),
-                );
-            });
+        let margin = egui::Margin {
+            left: if split { 8 } else { 0 },
+            ..Default::default()
+        };
+        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("object-inspector")
+                .show(ui, |ui| {
+                    self.inspector(
+                        ui,
+                        tx,
+                        status,
+                        descriptions,
+                        heartbeat_ms,
+                        (channel, target, armed),
+                    );
+                });
+        });
     }
 
     fn inspector(
@@ -305,7 +318,6 @@ impl Form {
     ) {
         let (channel, target, armed) = context;
         if self.described {
-            ui.strong("Object details");
             descriptions.show_object_details(ui);
             ui.separator();
         }
@@ -469,6 +481,10 @@ impl Form {
             && !status.busy()
             && !status.used
             && current_plan.is_some();
+        components::note(
+            ui,
+            "Reads and writes send CAN frames. One operation per measurement, no automatic retry.",
+        );
         let action = if self.write {
             "Write live SDO"
         } else {

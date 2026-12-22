@@ -47,32 +47,47 @@ impl Status {
                 bytes,
                 len,
                 retained,
-            } => format!(
-                "{:?} matched {:04X}:{:02X} · seq {} → {} ({:?}) · size {:?} · {:02X?}{}",
-                evidence.direction,
-                evidence.request.value.index,
-                evidence.request.value.subindex,
-                evidence.request.event.sequence,
-                evidence.response.event.sequence,
-                evidence.response.direction,
-                evidence.size,
-                &bytes[..len],
-                if retained > len { " …" } else { "" }
-            ),
+            } => {
+                let data: Vec<_> = bytes[..len]
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect();
+                format!(
+                    "{} {:04X}:{:02X} matched · {} · {}{} · seq {}–{}",
+                    operation(evidence.direction),
+                    evidence.request.value.index,
+                    evidence.request.value.subindex,
+                    evidence
+                        .size
+                        .map_or_else(|| "length unknown".into(), |size| format!("{size} bytes")),
+                    data.join(" "),
+                    if retained > len { " …" } else { "" },
+                    evidence.request.event.sequence,
+                    evidence.response.event.sequence,
+                )
+            }
             Self::Abort(abort) => format!(
-                "{:?} aborted {:04X}:{:02X} · seq {} · 0x{:08X}: {}",
-                abort.direction,
+                "{} {:04X}:{:02X} aborted · 0x{:08X}: {} · seq {}",
+                operation(abort.direction),
                 abort.request.value.index,
                 abort.request.value.subindex,
-                abort.response.event.sequence,
                 abort.response.value,
-                sdo::abort_description(abort.response.value).unwrap_or("Unknown abort code")
+                sdo::abort_description(abort.response.value).unwrap_or("Unknown abort code"),
+                abort.response.event.sequence,
             ),
             Self::Failed(error) => format!("Not correlated: {error:?}"),
             Self::Unavailable => "Reconstruction buffer unavailable".into(),
             Self::Uncertain => "Correlation unavailable after capture uncertainty".into(),
             Self::Incomplete => "Capture stopped before matching completion".into(),
         }
+    }
+}
+
+/// Client view of the transfer direction.
+const fn operation(direction: sdo::Direction) -> &'static str {
+    match direction {
+        sdo::Direction::Upload => "Read",
+        sdo::Direction::Download => "Write",
     }
 }
 

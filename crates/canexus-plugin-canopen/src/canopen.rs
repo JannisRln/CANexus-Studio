@@ -90,6 +90,73 @@ pub struct Emergency {
     pub manufacturer: [u8; 5],
 }
 
+/// CiA 301 class of a standardized emergency error code. The low byte is
+/// usually profile- or device-specific, so this names a class, not a cause.
+#[must_use]
+pub const fn emergency_description(code: u16) -> &'static str {
+    match code {
+        0x0000..=0x00FF => "Error reset / no error",
+        0x1000..=0x10FF => "Generic error",
+        0x2100..=0x21FF => "Current, device input side",
+        0x2200..=0x22FF => "Current inside the device",
+        0x2300..=0x23FF => "Current, device output side",
+        0x2000..=0x2FFF => "Current",
+        0x3100..=0x31FF => "Mains voltage",
+        0x3200..=0x32FF => "Voltage inside the device",
+        0x3300..=0x33FF => "Output voltage",
+        0x3000..=0x3FFF => "Voltage",
+        0x4100..=0x41FF => "Ambient temperature",
+        0x4200..=0x42FF => "Device temperature",
+        0x4000..=0x4FFF => "Temperature",
+        0x5000..=0x50FF => "Device hardware",
+        0x6100..=0x61FF => "Internal software",
+        0x6200..=0x62FF => "User software",
+        0x6300..=0x63FF => "Data set",
+        0x6000..=0x6FFF => "Device software",
+        0x7000..=0x70FF => "Additional modules",
+        0x8110 => "CAN overrun (objects lost)",
+        0x8120 => "CAN in error passive mode",
+        0x8130 => "Life guard or heartbeat error",
+        0x8140 => "Recovered from bus off",
+        0x8150 => "CAN-ID collision",
+        0x8100..=0x81FF => "Communication",
+        0x8210 => "PDO not processed due to length error",
+        0x8220 => "PDO length exceeded",
+        0x8200..=0x82FF => "Protocol error",
+        0x8000..=0x8FFF => "Monitoring",
+        0x9000..=0x90FF => "External error",
+        0xF000..=0xF0FF => "Additional functions",
+        0xFF00..=0xFFFF => "Device specific",
+        _ => "Unassigned error class",
+    }
+}
+
+/// Names of the set bits in the error register (object 0x1001).
+#[must_use]
+pub fn error_register_text(register: u8) -> String {
+    const BITS: [&str; 8] = [
+        "generic",
+        "current",
+        "voltage",
+        "temperature",
+        "communication",
+        "device profile",
+        "reserved",
+        "manufacturer",
+    ];
+    let names: Vec<_> = BITS
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| register & (1 << bit) != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    if names.is_empty() {
+        "no error bits".into()
+    } else {
+        names.join(", ")
+    }
+}
+
 /// Supported passive CANopen observations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Message {

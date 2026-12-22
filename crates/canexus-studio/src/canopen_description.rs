@@ -1,6 +1,7 @@
 //! Read-only EDS/DCF workbench. Imports and semantic validation run off the UI
 //! thread; a draft PDO mapping never changes the resource or sends a frame.
 
+use crate::canopen_live::grid::{self, Cell};
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::{
     can::{CanFrame, CanFrameFlags},
@@ -9,12 +10,12 @@ use canexus_core::{
     SourceId,
 };
 use canexus_plugin_canopen::canopen::{
-    dictionary::{Address, Value},
+    dictionary::{Access, Address, PdoAccess, Value},
     eds::{Description, Diagnostic, Format, Limits, Problem},
     pdo::{Kind, Mapping, Number, Sample},
     NodeId,
 };
-use canexus_studio::design_system::components;
+use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use std::{
     fs::{self, File},
@@ -39,7 +40,7 @@ fn address_text(address: Address) -> String {
     format!("{:04X}:{:02X}", address.index, address.subindex)
 }
 
-fn value_text(value: Value) -> String {
+pub(crate) fn value_text(value: Value) -> String {
     match value {
         Value::Boolean(value) => value.to_string(),
         Value::Signed(value) => value.to_string(),
@@ -47,6 +48,187 @@ fn value_text(value: Value) -> String {
         Value::Real32Bits(bits) => format!("{} (0x{bits:08X})", f32::from_bits(bits)),
         Value::Real64Bits(bits) => format!("{} (0x{bits:016X})", f64::from_bits(bits)),
     }
+}
+
+/// CiA 301 name of a static data type code.
+pub(crate) fn type_text(code: u16) -> String {
+    let name = match code {
+        0x01 => "BOOLEAN",
+        0x02 => "INTEGER8",
+        0x03 => "INTEGER16",
+        0x04 => "INTEGER32",
+        0x05 => "UNSIGNED8",
+        0x06 => "UNSIGNED16",
+        0x07 => "UNSIGNED32",
+        0x08 => "REAL32",
+        0x09 => "VISIBLE_STRING",
+        0x0A => "OCTET_STRING",
+        0x0B => "UNICODE_STRING",
+        0x0C => "TIME_OF_DAY",
+        0x0D => "TIME_DIFFERENCE",
+        0x0F => "DOMAIN",
+        0x10 => "INTEGER24",
+        0x11 => "REAL64",
+        0x12 => "INTEGER40",
+        0x13 => "INTEGER48",
+        0x14 => "INTEGER56",
+        0x15 => "INTEGER64",
+        0x16 => "UNSIGNED24",
+        0x18 => "UNSIGNED40",
+        0x19 => "UNSIGNED48",
+        0x1A => "UNSIGNED56",
+        0x1B => "UNSIGNED64",
+        _ => return format!("0x{code:04X}"),
+    };
+    name.into()
+}
+
+pub(crate) const fn access_text(access: Access) -> &'static str {
+    match access {
+        Access::ReadOnly => "Read only",
+        Access::WriteOnly => "Write only",
+        Access::ReadWrite => "Read / write",
+        Access::Constant => "Constant",
+    }
+}
+
+pub(crate) const fn pdo_text(pdo: PdoAccess) -> &'static str {
+    match pdo {
+        PdoAccess::None => "–",
+        PdoAccess::Transmit => "TPDO",
+        PdoAccess::Receive => "RPDO",
+        PdoAccess::Both => "Both",
+    }
+}
+
+const OBJECT_COLUMNS: [grid::Column; 6] = [
+    grid::column("Address", 58.0, 0.0),
+    grid::column("Name", 100.0, 3.0),
+    grid::column("Type", 84.0, 0.5),
+    grid::column("Access", 74.0, 0.3),
+    grid::column("PDO", 38.0, 0.3),
+    grid::column("File value", 70.0, 1.0),
+];
+
+/// Virtualized Object Dictionary list. Returns whether a favorite changed.
+fn object_table(
+    ui: &mut egui::Ui,
+    loaded: &Loaded,
+    matching: &[Address],
+    favorites: &mut std::collections::BTreeSet<Address>,
+    selected: &mut Option<Address>,
+    max_height: f32,
+) -> bool {
+    let height = grid::row_height(ui);
+    let lead = height + ui.spacing().item_spacing.x;
+    let widths = grid::widths(ui.available_width() - lead, &OBJECT_COLUMNS);
+    let mut changed = false;
+    egui::ScrollArea::horizontal()
+        .id_salt("canopen-object-columns")
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.add_space(lead);
+                grid::header(ui, &OBJECT_COLUMNS, &widths);
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("canopen-objects")
+                .max_height((max_height - height).max(height))
+                .show_rows(ui, height, matching.len(), |ui, visible| {
+                    for index in visible {
+                        let address = matching[index];
+                        let Some(object) = loaded.description.object(address) else {
+                            continue;
+                        };
+                        ui.push_id((address.index, address.subindex), |ui| {
+                            ui.horizontal(|ui| {
+                                let favorite = favorites.contains(&address);
+                                if favorite_button(ui, favorite, height).clicked() {
+                                    if favorite {
+                                        favorites.remove(&address);
+                                    } else {
+                                        favorites.insert(address);
+                                    }
+                                    changed = true;
+                                }
+                                let value = match loaded.description.value(address) {
+                                    Ok(Some(value)) => Cell::mono(value_text(value)),
+                                    Ok(None) => Cell::text("–"),
+                                    Err(_) => Cell::state(StatusKind::Error, "Invalid"),
+                                };
+                                let cells = [
+                                    Cell::mono(address_text(address)),
+                                    Cell::text(object.name.chars().take(100).collect::<String>()),
+                                    Cell::text(type_text(object.type_code)),
+                                    Cell::text(access_text(object.access)),
+                                    Cell::text(pdo_text(object.pdo)),
+                                    value,
+                                ];
+                                if grid::row(
+                                    ui,
+                                    &widths,
+                                    index % 2 == 1,
+                                    *selected == Some(address),
+                                    &cells,
+                                )
+                                .on_hover_text(format!(
+                                    "{}\nFile value from EDS / DCF, not a device reading",
+                                    object.name
+                                ))
+                                .clicked()
+                                {
+                                    *selected = Some(address);
+                                }
+                            });
+                        });
+                    }
+                });
+        });
+    changed
+}
+
+/// Painted star: the bundled fonts have no star glyph.
+fn favorite_button(ui: &mut egui::Ui, on: bool, size: f32) -> egui::Response {
+    let response = ui.add(
+        egui::Button::selectable(false, "")
+            .frame_when_inactive(false)
+            .min_size(egui::Vec2::splat(size)),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, "Favorite")
+    });
+    let center = response.rect.center();
+    let points: Vec<_> = (0..10)
+        .map(|i| {
+            let radius = if i % 2 == 0 { 6.5 } else { 2.8 };
+            let angle = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+            center + egui::vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    let color = if on {
+        StatusKind::Info.foreground(ui.visuals())
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    if on {
+        // The star is concave: fill it as triangles around the centre.
+        for i in 0..10 {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![center, points[i], points[(i + 1) % 10]],
+                color,
+                egui::Stroke::new(0.5, color),
+            ));
+        }
+    }
+    ui.painter().add(egui::Shape::closed_line(
+        points,
+        egui::Stroke::new(1.2, color),
+    ));
+    response.on_hover_text(if on {
+        "Remove from favorites"
+    } else {
+        "Add to favorites · shown live on the node overview"
+    })
 }
 
 fn selected_node(text: &str) -> Result<Option<NodeId>, String> {
@@ -858,7 +1040,10 @@ impl DescriptionWorkbench {
                     self.matching.retain(|a| self.favorites.contains(a));
                 }
             }
-            ui.label(format!("{} matching objects", self.matching.len()));
+            ui.add(
+                egui::Label::new(format!("{} matching objects", self.matching.len()))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
             if ui
                 .selectable_label(!self.hide_details, "Inspector")
                 .clicked()
@@ -866,73 +1051,29 @@ impl DescriptionWorkbench {
                 self.hide_details = !self.hide_details;
             }
         });
-        let height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
         let side = !live && !self.hide_details && ui.available_width() >= 780.0;
+        // A horizontal layout only offers one row of height, so measure first.
+        let max_height = if split || self.hide_details && live {
+            ui.available_height().max(120.0)
+        } else {
+            240.0
+        };
         ui.horizontal_top(|ui| {
-            let max_height = if split || self.hide_details && live {
-                ui.available_height().max(120.0)
-            } else {
-                240.0
-            };
             let width = (ui.available_width() - if side { 245.0 } else { 0.0 }).max(1.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
+                egui::vec2(width, max_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(width);
-                    let mut changed = false;
-                    egui::ScrollArea::both()
-                        .id_salt("canopen-objects")
-                        .max_height(max_height)
-                        .show_rows(ui, height, self.matching.len(), |ui, visible| {
-                            for &address in &self.matching[visible] {
-                                let Some(object) = loaded.description.object(address) else {
-                                    continue;
-                                };
-                                ui.push_id((address.index, address.subindex), |ui| {
-                                    ui.horizontal(|ui| {
-                                        let mut favorite = self.favorites.contains(&address);
-                                        if ui
-                                            .toggle_value(&mut favorite, "★")
-                                            .on_hover_text("Toggle favorite")
-                                            .changed()
-                                        {
-                                            if favorite {
-                                                self.favorites.insert(address);
-                                            } else {
-                                                self.favorites.remove(&address);
-                                            }
-                                            changed = true;
-                                        }
-                                        let name: String = object.name.chars().take(100).collect();
-                                        if ui
-                                            .add_sized(
-                                                [245.0, height],
-                                                egui::Button::selectable(
-                                                    self.selected == Some(address),
-                                                    format!("{}  {name}", address_text(address)),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.selected = Some(address);
-                                        }
-                                        ui.monospace(format!(
-                                            "0x{:04X}  {:?}  {:?}",
-                                            object.type_code, object.access, object.pdo
-                                        ));
-                                        if let Ok(Some(value)) = loaded.description.value(address) {
-                                            ui.label(format!("File: {}", value_text(value)))
-                                                .on_hover_text(
-                                                    "EDS / DCF value (not a device reading)",
-                                                );
-                                        }
-                                    })
-                                });
-                            }
-                        });
-                    if changed && self.favorites_only {
+                    if object_table(
+                        ui,
+                        loaded,
+                        &self.matching,
+                        &mut self.favorites,
+                        &mut self.selected,
+                        max_height,
+                    ) && self.favorites_only
+                    {
                         self.matching.retain(|a| self.favorites.contains(a));
                     }
                 },
@@ -954,19 +1095,23 @@ impl DescriptionWorkbench {
             ui.label("Select an object to inspect its properties.");
             return;
         };
-        ui.strong(address_text(object.address));
-        ui.label(&object.name);
-        ui.label(format!("Access {:?} · PDO {:?}", object.access, object.pdo));
-        ui.label(format!(
-            "Type 0x{:04X} · Line {}",
-            object.type_code, object.line
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(address_text(object.address));
+            ui.strong(&object.name);
+        });
         if let Err(error) = loaded.description.value(object.address) {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("Invalid file value: {:?}", error.problem),
+            components::status_with_icon(
+                ui,
+                StatusKind::Error,
+                ToolbarIcon::Error,
+                &format!("Invalid file value: {:?}", error.problem),
             );
         }
+        let mut rows = vec![
+            ("Data type", type_text(object.type_code)),
+            ("Access", access_text(object.access).into()),
+            ("PDO mapping", pdo_text(object.pdo).into()),
+        ];
         for (name, property) in [
             ("Default", &object.default),
             ("Parameter", &object.parameter),
@@ -974,11 +1119,11 @@ impl DescriptionWorkbench {
             ("Maximum", &object.high_limit),
         ] {
             if let Some(property) = property {
-                let text: String = property.value.chars().take(512).collect();
-                ui.label(format!("{name}: {text}"))
-                    .on_hover_text(format!("Line {}", property.line));
+                rows.push((name, property.value.chars().take(512).collect()));
             }
         }
+        rows.push(("Source line", object.line.to_string()));
+        components::property_rows(ui, &rows);
     }
 
     pub(crate) fn selected_read_plan(
@@ -1220,10 +1365,16 @@ impl DescriptionWorkbench {
             return;
         };
         ui.label(format!(
-            "Loaded: {} · {:?} · node {:?} · {} objects · {} errors · {} warnings",
+            "Loaded: {} · {} · {} · {} objects · {} errors · {} warnings",
             loaded.path.display(),
-            loaded.description.format(),
-            loaded.description.node().map(NodeId::get),
+            match loaded.description.format() {
+                Format::Eds => "EDS",
+                Format::Dcf => "DCF",
+            },
+            loaded.description.node().map_or_else(
+                || "no Node ID".into(),
+                |node| format!("node {}", node.get())
+            ),
             loaded.addresses.len(),
             loaded.errors,
             loaded.diagnostics.len() - loaded.errors
