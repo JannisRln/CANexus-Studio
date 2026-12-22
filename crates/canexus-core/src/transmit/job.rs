@@ -1,6 +1,10 @@
 //! Job specifications and their sans-IO runtime state machines.
 
-use std::{sync::Arc, time::Duration};
+use super::{
+    generator::{Playback, SignalAction, SignalStatus},
+    JobId,
+};
+use std::time::Duration;
 
 use super::{ns, InvalidJob, TxConfig, TxError};
 use crate::{
@@ -267,7 +271,7 @@ pub(crate) struct Periodic {
     slot: u64,
     slots: Option<u64>,
     signal: Option<SignalState>,
-    pattern: Option<Arc<[CanFrame]>>,
+    pattern: Option<Box<Playback>>,
     // None for periodic jobs; Some(true) for a pending change notification.
     change_pending: Option<bool>,
 }
@@ -368,11 +372,48 @@ impl Runtime {
     }
 
     /// Installs the prevalidated, nonempty pattern of a cyclic job.
-    pub(crate) fn set_pattern(&mut self, frames: Arc<[CanFrame]>) {
+    pub(super) fn set_pattern(&mut self, pattern: Playback) {
         if let Self::Periodic(p) = self {
-            debug_assert!(!frames.is_empty());
-            p.pattern = Some(frames);
+            p.pattern = Some(Box::new(pattern));
         }
+    }
+
+    fn playback(&self) -> Option<&Playback> {
+        match self {
+            Self::Periodic(p) => p.pattern.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn generator_signals(&self) -> Vec<SignalStatus> {
+        self.playback().map_or_else(Vec::new, Playback::status)
+    }
+
+    pub(crate) fn signals_idle(&self) -> bool {
+        self.playback().is_some_and(Playback::idle)
+    }
+
+    pub(crate) fn control_signal(
+        &mut self,
+        job: JobId,
+        index: usize,
+        action: SignalAction,
+        shift: u64,
+    ) -> Result<bool, TxError> {
+        let Self::Periodic(p) = self else {
+            return Err(TxError::NotGenerator(job));
+        };
+        let pattern = p.pattern.as_mut().ok_or(TxError::NotGenerator(job))?;
+        let due = p
+            .next_due
+            .checked_add(shift)
+            .ok_or(TxError::GeneratorTimeOverflow(job))?;
+        let remaining = pattern.control(job, index, action, due)?;
+        p.slots = remaining
+            .filter(|n| *n > 0)
+            .map(|n| p.slot.saturating_add(n));
+        p.next_due = due;
+        Ok(pattern.finished())
     }
 
     pub(crate) fn is_generator(&self) -> bool {
@@ -574,14 +615,20 @@ impl Periodic {
             }
         }
         out.generator_slot = self.pattern.as_ref().map(|_| self.slot);
-        let frame = match &self.pattern {
-            Some(frames) => frames[(self.slot % frames.len() as u64) as usize],
+        let frame = match &mut self.pattern {
+            Some(pattern) => pattern.frame(self.slot, out.skipped),
             None => self.frame,
         };
         out.frame = Some((self.channel, frame, self.next_due));
         self.slot += 1;
         self.next_due = self.next_due.saturating_add(self.period);
         out.completed = self.slots.is_some_and(|slots| self.slot >= slots);
+        if let Some(pattern) = &self.pattern {
+            if pattern.idle() {
+                out.completed = pattern.finished();
+                self.slots = None;
+            }
+        }
         out
     }
 }
