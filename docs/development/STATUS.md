@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-025 — Trace table readability and default columns (2026-12-21)
+
+- In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
+- Core (DEV-044): `SignalFeed::drain` now also waits for the entry the decoder is processing. It returned early when the queue was merely empty, which failed `stalled_decoder_catches_up_on_a_large_live_burst` once in Linux CI (19999 of 20000 samples).
+- Row and signal context menus add DBC signals to a Graphics or Numeric widget of the page (REQ-TRACE-072, partial).
+- Expanded rows also show the raw hexadecimal value and bit position of each signal; `DbcSignalLayout` gained `start_bit()` and `byte_order()`.
+- Local Linux (1.100.0): workspace Clippy with `-D warnings` and tests (2832 passed, 61 ignored), project-state check. X11 `--trace-filters` passed (one earlier run failed without captured events while the workspace build ran in parallel; two runs without load passed). The `--trace-columns`, `--trace-preferences` and default X11 workflows fail in this container on unchanged main as well; `--trace-columns` passed in a reduced copy without one width drag and the live capture step.
+- Remaining: native Linux/Windows CI, manual keyboard/screen-reader check of the new selection cell, light theme and comfortable density review.
+
 ## DEV-032 — Plot legend beside the traces and B/F keys (2026-12-21)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/friendly-mayer-pd1mvf`; base `cb52c05f`. Owned scope: Studio `plot.rs` and the `PlotPreferences` fixture in `workspace_layout.rs`; REQ-PLOT-001 partial.

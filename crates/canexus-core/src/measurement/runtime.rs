@@ -1299,6 +1299,9 @@ struct DecodeQueue {
     ready: Condvar,
     space: Condvar,
     limit: AtomicUsize,
+    /// The decoder still works on the entry it took last. Changed only while
+    /// `items` is locked.
+    busy: AtomicBool,
 }
 
 impl DecodeQueue {
@@ -1308,6 +1311,7 @@ impl DecodeQueue {
             ready: Condvar::new(),
             space: Condvar::new(),
             limit: AtomicUsize::new(limit.max(1)),
+            busy: AtomicBool::new(false),
         }
     }
 
@@ -1339,8 +1343,13 @@ impl DecodeQueue {
         true
     }
 
+    /// Takes the next entry. Asking for it means the caller, the only
+    /// consumer, has finished the previous one.
     fn pop_timeout(&self, timeout: Duration) -> Option<Chunk> {
         let mut items = lock(&self.items);
+        if self.busy.swap(false, Ordering::SeqCst) {
+            self.space.notify_all();
+        }
         if items.is_empty() {
             items = self
                 .ready
@@ -1353,15 +1362,16 @@ impl DecodeQueue {
             items.shrink_to(IDLE_QUEUE_CAPACITY);
         }
         if chunk.is_some() {
+            self.busy.store(true, Ordering::SeqCst);
             self.space.notify_all();
         }
         chunk
     }
 
-    /// Waits until the queue is empty while `keep_waiting` holds.
-    fn wait_empty(&self, keep_waiting: impl Fn() -> bool) -> bool {
+    /// Waits until every entry was processed while `keep_waiting` holds.
+    fn wait_processed(&self, keep_waiting: impl Fn() -> bool) -> bool {
         let mut items = lock(&self.items);
-        while !items.is_empty() {
+        while !items.is_empty() || self.busy.load(Ordering::SeqCst) {
             if !keep_waiting() {
                 return false;
             }
@@ -1513,13 +1523,13 @@ impl SignalFeed {
         self.push(producer, epoch, input, batch.len() as u64);
     }
 
-    /// Waits up to `timeout` until the decoder has taken every queued entry,
+    /// Waits up to `timeout` until the decoder has processed every queued entry,
     /// for example before a stopping capture releases its retained history.
     /// Returns false on timeout or hub shutdown; never call it on a path
     /// that must keep receiving.
     pub fn drain(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        self.shared.queue.wait_empty(|| {
+        self.shared.queue.wait_processed(|| {
             !self.shared.shutdown.load(Ordering::SeqCst) && Instant::now() < deadline
         })
     }
@@ -2739,6 +2749,12 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [FRAMES_PER_CHUNK, 3]);
+        // The consumer still works on the second chunk until it asks for more.
+        assert!(
+            !feed.drain(Duration::from_millis(30)),
+            "taken but unprocessed input is not drained"
+        );
+        assert!(shared.queue.pop_timeout(Duration::ZERO).is_none());
         assert!(feed.drain(Duration::from_secs(1)), "empty queue drains");
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
         // A fenced replay owner stops waiting.
@@ -2797,12 +2813,6 @@ mod tests {
         }
         drop(decoder_paused);
         assert!(feed.drain(Duration::from_secs(30)));
-        // An empty queue only means that the last batch was taken; the decoder
-        // may still be working on it.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while hub.counters().decoded_samples < BATCHES as u64 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
         let counters = hub.counters();
         assert_eq!(counters.decoded_samples, BATCHES as u64, "{counters:?}");
         assert_eq!(counters.queue_dropped_frames, 0);

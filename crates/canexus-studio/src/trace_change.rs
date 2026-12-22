@@ -424,6 +424,7 @@ mod tests {
             physical: physical.to_owned(),
             numeric: physical.parse().unwrap(),
             raw: raw.to_owned(),
+            raw_hex: String::new(),
             label: label.map(str::to_owned),
         }
     }
@@ -432,6 +433,13 @@ mod tests {
         SignalEntry {
             name: name.to_owned(),
             unit: unit.to_owned(),
+            layout: canexus_core::dbc::signal::DbcSignalLayout::new(
+                0,
+                8,
+                canexus_core::dbc::signal::DbcByteOrder::Intel,
+                canexus_core::dbc::signal::DbcSignedness::Unsigned,
+            )
+            .unwrap(),
             outcome,
         }
     }
