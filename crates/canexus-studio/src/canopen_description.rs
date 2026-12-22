@@ -580,8 +580,10 @@ impl PdoEditor {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, loaded: &Loaded) {
-        ui.heading("PDO mapping workbench");
-        ui.label("Original mapping and local draft only. Neither changes the EDS/DCF nor configures a node.");
+        components::note(
+            ui,
+            "Try out a mapping locally. This changes neither the file nor a device.",
+        );
         ui.horizontal_wrapped(|ui| {
             let old = self.kind;
             ui.selectable_value(&mut self.kind, Kind::Transmit, "TPDO");
@@ -618,138 +620,156 @@ impl PdoEditor {
         });
         if let Some(draft) = &mut self.draft {
             let route = draft.original.route();
-            ui.label(format!(
-                "Node {} · {:?} {} · COB-ID 0x{:X} · {} · granularity {}",
-                route.node.get(),
-                route.kind,
+            let title = format!(
+                "{} {} · COB-ID 0x{:X}",
+                match route.kind {
+                    Kind::Transmit => "TPDO",
+                    Kind::Receive => "RPDO",
+                },
                 route.number.get(),
                 route.id.raw(),
-                if route.id.is_extended() {
-                    "extended"
-                } else {
-                    "standard"
-                },
-                draft.granularity
-            ));
-            let label = ui.label("Mapping words (index / subindex / bit length, hexadecimal)");
-            let changed = ui
-                .add_enabled(
-                    draft.granularity != 0,
-                    egui::TextEdit::multiline(&mut draft.words)
-                        .char_limit(MAX_WORD_TEXT)
-                        .desired_rows(4)
-                        .desired_width(280.0),
-                )
-                .labelled_by(label.id)
-                .changed();
-            if changed {
-                draft.edit();
-                self.decoded = None;
-                self.error = None;
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        draft.granularity != 0,
-                        icon_button(ToolbarIcon::Apply, "Validate mapping draft"),
-                    )
-                    .clicked()
-                {
-                    self.decoded = None;
-                    self.error = draft.compile(&loaded.description).err();
+            );
+            let editable = draft.granularity != 0;
+            components::card_columns(ui, 2, 340.0, |ui, card| {
+                if card == 0 {
+                    components::section(ui, None, ToolbarIcon::Table, &title, None, |ui| {
+                        let label = ui.label("Mapping entries (hex, one per line)");
+                        let changed = ui
+                            .add_enabled(
+                                editable,
+                                egui::TextEdit::multiline(&mut draft.words)
+                                    .font(egui::TextStyle::Monospace)
+                                    .char_limit(MAX_WORD_TEXT)
+                                    .desired_rows(4)
+                                    .desired_width(280.0),
+                            )
+                            .labelled_by(label.id)
+                            .on_hover_text("4 digits index, 2 digits subindex, 2 digits bit length")
+                            .changed();
+                        if changed {
+                            draft.edit();
+                            self.decoded = None;
+                            self.error = None;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    editable,
+                                    icon_button(ToolbarIcon::Apply, "Validate mapping draft"),
+                                )
+                                .clicked()
+                            {
+                                self.decoded = None;
+                                self.error = draft.compile(&loaded.description).err();
+                            }
+                            if ui
+                                .add(icon_button(ToolbarIcon::Reset, "Restore original mapping"))
+                                .clicked()
+                            {
+                                draft.restore();
+                                self.decoded = None;
+                                self.error = None;
+                            }
+                        });
+                        if !editable {
+                            components::note(
+                                ui,
+                                "The device does not allow changing this mapping.",
+                            );
+                        }
+                        let Some(mapping) = draft.mapping() else {
+                            components::status_with_icon(
+                                ui,
+                                StatusKind::Warning,
+                                ToolbarIcon::Warning,
+                                "Mapping changed. Validate it before decoding.",
+                            );
+                            return;
+                        };
+                        ui.label(format!(
+                            "{} mapping: {} bits, {} bytes",
+                            if draft.replacement.is_some() {
+                                "Validated draft"
+                            } else {
+                                "Original"
+                            },
+                            mapping.payload_bits(),
+                            mapping.payload_len()
+                        ));
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        components::table(ui, "canopen-mapping-slots", true, |ui| {
+                            for heading in ["Slot", "Object", "Name", "First bit", "Bits"] {
+                                components::table_header(ui, heading);
+                            }
+                            ui.end_row();
+                            for (i, field) in mapping.fields().enumerate() {
+                                let address = field.descriptor.address;
+                                ui.label((i + 1).to_string());
+                                ui.monospace(address_text(address));
+                                ui.label(
+                                    field
+                                        .entry
+                                        .and_then(|_| loaded.description.object(address))
+                                        .map_or("Dummy", |object| object.name.as_str()),
+                                );
+                                ui.label(field.bit_offset.to_string());
+                                ui.label(field.descriptor.bits.to_string());
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    return;
                 }
-                if ui
-                    .add(icon_button(ToolbarIcon::Reset, "Restore original mapping"))
-                    .clicked()
-                {
-                    draft.restore();
-                    self.decoded = None;
-                    self.error = None;
-                }
-            });
-            if let Some(mapping) = draft.mapping() {
-                ui.label(format!(
-                    "{} mapping: {} bits, {} bytes",
-                    if draft.replacement.is_some() {
-                        "Validated draft"
-                    } else {
-                        "Original"
-                    },
-                    mapping.payload_bits(),
-                    mapping.payload_len()
-                ));
-                egui::ScrollArea::vertical()
-                    .id_salt("canopen-mapping-slots")
-                    .max_height(130.0)
-                    .show(ui, |ui| {
-                        for (i, field) in mapping.fields().enumerate() {
-                            ui.monospace(format!(
-                                "{}  {}  bit {}  width {}{}",
-                                i + 1,
-                                address_text(field.descriptor.address),
-                                field.bit_offset,
-                                field.descriptor.bits,
-                                if field.entry.is_none() {
-                                    " (dummy)"
-                                } else {
-                                    ""
-                                }
-                            ));
+                components::section(ui, None, ToolbarIcon::Bars, "Test decoding", None, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = ui.label("Test payload (hex)");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.payload)
+                                    .char_limit(32)
+                                    .desired_width(150.0),
+                            )
+                            .labelled_by(label.id)
+                            .changed()
+                        {
+                            self.decoded = None;
+                        }
+                        if ui
+                            .add_enabled(
+                                draft.mapping().is_some(),
+                                icon_button(ToolbarIcon::Apply, "Decode test payload"),
+                            )
+                            .clicked()
+                        {
+                            self.decoded = None;
+                            self.error = None;
+                            match draft.decode(&self.payload) {
+                                Ok(samples) => self.decoded = Some(samples),
+                                Err(error) => self.error = Some(error),
+                            }
                         }
                     });
-            } else {
-                ui.label("Mapping changed; validate before decoding.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Test payload (hex)");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.payload)
-                            .char_limit(32)
-                            .desired_width(180.0),
-                    )
-                    .labelled_by(label.id)
-                    .changed()
-                {
-                    self.decoded = None;
-                }
-                if ui
-                    .add_enabled(
-                        draft.mapping().is_some(),
-                        icon_button(ToolbarIcon::Apply, "Decode test payload"),
-                    )
-                    .clicked()
-                {
-                    self.decoded = None;
-                    self.error = None;
-                    match draft.decode(&self.payload) {
-                        Ok(samples) => self.decoded = Some(samples),
-                        Err(error) => self.error = Some(error),
+                    let Some(samples) = &self.decoded else {
+                        ui.weak("Enter bytes to see the decoded values.");
+                        return;
+                    };
+                    ui.label(format!(
+                        "Decoded {} values (synthetic payload)",
+                        samples.len()
+                    ));
+                    for sample in samples {
+                        ui.monospace(format!(
+                            "{}  {} = {}",
+                            sample.slot,
+                            address_text(sample.entry.address),
+                            value_text(sample.value)
+                        ));
                     }
-                }
+                });
             });
-            if let Some(samples) = &self.decoded {
-                ui.label(format!(
-                    "Decoded {} values (synthetic payload)",
-                    samples.len()
-                ));
-                egui::ScrollArea::vertical()
-                    .id_salt("canopen-mapping-values")
-                    .max_height(130.0)
-                    .show(ui, |ui| {
-                        for sample in samples {
-                            ui.monospace(format!(
-                                "{}  {} = {}",
-                                sample.slot,
-                                address_text(sample.entry.address),
-                                value_text(sample.value)
-                            ));
-                        }
-                    });
-            }
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            components::status_with_icon(ui, StatusKind::Error, ToolbarIcon::Error, error);
         }
     }
 }
@@ -956,7 +976,7 @@ impl DescriptionWorkbench {
         if self.matches_target(target) {
             if let Some(loaded) = &self.loaded {
                 self.live_pdo
-                    .favorites(ui, snapshot, loaded, &self.favorites);
+                    .favorites(ui, snapshot, loaded, &self.favorites, target.0);
             }
         }
     }
@@ -968,24 +988,34 @@ impl DescriptionWorkbench {
         active: bool,
         target: (ChannelId, NodeId),
     ) {
-        if self.job.is_some() || self.error.is_some() {
-            ui.label("Description loading or import failed.");
-            return;
-        }
-        let Some(loaded) = &self.loaded else {
-            ui.label("Import an EDS/DCF in Device descriptions first.");
+        let ready = self.job.is_none()
+            && self.error.is_none()
+            && self.loaded.as_ref().is_some_and(|loaded| {
+                loaded.errors == 0 && loaded.description.node() == Some(target.1)
+            })
+            && self.check_endpoint(target.0, target.1).is_ok();
+        let Some(loaded) = self.loaded.as_ref().filter(|_| ready) else {
+            let detail = if self.job.is_some() {
+                "Loading the EDS / DCF…"
+            } else if let Some(error) = &self.error {
+                error.as_str()
+            } else if self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.errors != 0)
+            {
+                "The EDS / DCF has errors. Open the EDS / DCF tab to see them."
+            } else {
+                "Assign an EDS / DCF to this node in the EDS / DCF tab."
+            };
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Bars,
+                "No PDO mapping for this node",
+                detail,
+            );
             return;
         };
-        if loaded.errors != 0 {
-            ui.label("Resolve description validation errors before decoding.");
-            return;
-        }
-        if loaded.description.node() != Some(target.1)
-            || self.check_endpoint(target.0, target.1).is_err()
-        {
-            ui.label("Load the EDS / DCF for the selected channel and node.");
-            return;
-        }
         self.live_pdo
             .show(ui, loaded, snapshot, active, Some(target.0));
     }
@@ -1202,46 +1232,48 @@ impl DescriptionWorkbench {
         if self.project_dir.is_none() {
             return;
         }
-        ui.strong("Project device assignments");
-        if self.job.is_some() {
-            ui.spinner();
-            ui.label("Loading description…");
-            ui.ctx().request_repaint_after(Duration::from_millis(30));
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
         let mut load = None;
         let mut remove = None;
+        let bindings: Vec<_> = self
+            .bindings
+            .iter()
+            .filter(|binding| {
+                target.is_none_or(|(channel, node)| {
+                    (channel.get(), node.get()) == (binding.channel, binding.node)
+                })
+            })
+            .collect();
+        if bindings.is_empty() {
+            ui.weak("No device description assigned yet.");
+            return;
+        }
+        ui.spacing_mut().item_spacing.x = 16.0;
         components::table(ui, "canopen-device-bindings", true, |ui| {
-            for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
-                ui.strong(heading);
+            for heading in ["Channel", "Node", "EDS / DCF", ""] {
+                components::table_header(ui, heading);
             }
             ui.end_row();
-            for binding in &self.bindings {
-                if target.is_some_and(|(ch, node)| {
-                    (ch.get(), node.get()) != (binding.channel, binding.node)
-                }) {
-                    continue;
-                }
+            for binding in bindings {
                 ui.label(format!("CAN {}", binding.channel + 1));
                 ui.label(binding.node.to_string());
                 ui.label(&binding.path);
                 ui.horizontal(|ui| {
+                    let idle = self.job.is_none();
                     if self.loaded_binding.as_ref() == Some(binding) {
-                        ui.strong("Active");
-                    }
-                    if ui
-                        .add_enabled(self.job.is_none(), icon_button(ToolbarIcon::Import, "Load"))
+                        components::status_with_icon(
+                            ui,
+                            StatusKind::Success,
+                            ToolbarIcon::Success,
+                            "Loaded",
+                        );
+                    } else if ui
+                        .add_enabled(idle, icon_button(ToolbarIcon::Import, "Load"))
                         .clicked()
                     {
                         load = Some(binding.clone());
                     }
                     if ui
-                        .add_enabled(
-                            self.job.is_none(),
-                            icon_button(ToolbarIcon::Delete, "Remove"),
-                        )
+                        .add_enabled(idle, icon_button(ToolbarIcon::Delete, "Remove"))
                         .clicked()
                     {
                         remove = Some(binding.clone());
@@ -1265,31 +1297,25 @@ impl DescriptionWorkbench {
             self.binding_channel = binding.channel;
             self.start_binding(binding);
         }
-        ui.label("Assignments are stored in the project's Network Explorer widget when you save the workspace.");
+        components::note(ui, "Saved with the project's CANopen widget.");
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
-        self.show_for(ui, None);
-    }
-
-    pub(crate) fn show_for(&mut self, ui: &mut egui::Ui, target: Option<(ChannelId, NodeId)>) {
-        self.poll_import(ui);
-        ui.heading("EDS / DCF");
-        self.show_bindings(ui, target);
-        ui.label("Read-only device description. A file is not evidence of a connected device.");
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(if self.project_dir.is_some() {
-                "Project-relative EDS/DCF"
-            } else {
-                "Absolute EDS/DCF file"
-            });
+    fn import_form(&mut self, ui: &mut egui::Ui, target: Option<(ChannelId, NodeId)>) {
+        let idle = self.job.is_none();
+        let project = self.project_dir.is_some();
+        components::form_row(ui, "EDS/DCF file", |ui, label| {
             ui.add_enabled(
-                self.job.is_none(),
+                idle,
                 egui::TextEdit::singleline(&mut self.path)
-                    .desired_width(340.0)
+                    .hint_text(if project {
+                        "Path relative to the project"
+                    } else {
+                        "Absolute path"
+                    })
+                    .desired_width(components::path_field_width(ui))
                     .char_limit(MAX_PATH),
             )
-            .labelled_by(label.id);
+            .labelled_by(label);
             if crate::file_picker::browse_button(ui, "Choose EDS/DCF file") {
                 self.picker.open(
                     ui,
@@ -1301,66 +1327,89 @@ impl DescriptionWorkbench {
                     self.project_dir.as_deref(),
                 );
             }
-            if let Some(path) = self.picker.ui(ui) {
-                if let Some(dir) = &self.project_dir {
-                    match crate::file_picker::project_relative(dir, &path) {
-                        Ok(relative) => self.path = relative,
-                        Err(error) => self.error = Some(error),
-                    }
-                } else {
-                    self.path = path.display().to_string();
+        });
+        if let Some(path) = self.picker.ui(ui) {
+            if let Some(dir) = &self.project_dir {
+                match crate::file_picker::project_relative(dir, &path) {
+                    Ok(relative) => self.path = relative,
+                    Err(error) => self.error = Some(error),
                 }
-            }
-            if let Some((channel, node)) = target {
-                self.binding_channel = channel.get();
-                self.node = node.get().to_string();
-                ui.strong(format!("CAN {} / Node {}", channel.get() + 1, node.get()));
             } else {
-                if self.project_dir.is_some() {
-                    let label = ui.label("Logical CAN channel");
+                self.path = path.display().to_string();
+            }
+        }
+        if let Some((channel, node)) = target {
+            self.binding_channel = channel.get();
+            self.node = node.get().to_string();
+            components::form_row(ui, "Assign to", |ui, _| {
+                ui.label(format!("CAN {} · Node {}", channel.get() + 1, node.get()));
+            });
+        } else {
+            if project {
+                components::form_row(ui, "CAN channel", |ui, label| {
                     let mut channel = self.binding_channel + 1;
-                    ui.add_enabled(
-                        self.job.is_none(),
-                        egui::DragValue::new(&mut channel).range(1..=256),
-                    )
-                    .labelled_by(label.id);
+                    ui.add_enabled(idle, egui::DragValue::new(&mut channel).range(1..=256))
+                        .labelled_by(label);
                     self.binding_channel = channel - 1;
-                }
-                let label = ui.label(if self.project_dir.is_some() {
-                    "Node ID"
-                } else {
-                    "Node ID (optional for DCF)"
                 });
+            }
+            components::form_row(ui, "Node ID", |ui, label| {
                 ui.add_enabled(
-                    self.job.is_none(),
+                    idle,
                     egui::TextEdit::singleline(&mut self.node)
+                        .hint_text("1–127")
                         .desired_width(60.0)
                         .char_limit(3),
                 )
-                .labelled_by(label.id);
-            }
-            if ui
-                .add_enabled(
-                    self.job.is_none(),
-                    egui::Button::new(if self.project_dir.is_some() {
-                        "Assign and load"
-                    } else {
-                        "Import description"
-                    }),
-                )
-                .clicked()
-            {
-                self.start();
-            }
-        });
-        if self.job.is_some() {
-            ui.spinner();
-            ui.label("Loading description on worker…");
-            ui.ctx().request_repaint_after(Duration::from_millis(30));
+                .labelled_by(label);
+                if !project {
+                    ui.weak("Optional for DCF");
+                }
+            });
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+        let action = if project {
+            "Assign and load"
+        } else {
+            "Import description"
+        };
+        let ready = idle && !self.path.trim().is_empty();
+        if components::button(ui, components::ButtonKind::Primary, action, ready).clicked() {
+            self.start();
         }
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        self.show_for(ui, None);
+    }
+
+    pub(crate) fn show_for(&mut self, ui: &mut egui::Ui, target: Option<(ChannelId, NodeId)>) {
+        self.poll_import(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Import,
+            "Device description (EDS / DCF)",
+            None,
+            |ui| {
+                self.import_form(ui, target);
+                if self.job.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading description…");
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(30));
+                }
+                if let Some(error) = &self.error {
+                    components::status_with_icon(ui, StatusKind::Error, ToolbarIcon::Error, error);
+                }
+                self.show_bindings(ui, target);
+                components::note(
+                    ui,
+                    "The file is only read. It does not show that a device is connected.",
+                );
+            },
+        );
         let Some(loaded) = &self.loaded else {
             return;
         };
@@ -1384,9 +1433,7 @@ impl DescriptionWorkbench {
             ui.selectable_value(&mut self.show_pdo, true, "PDO mapping");
         });
         if self.show_pdo {
-            egui::ScrollArea::vertical()
-                .id_salt("canopen-pdo-editor")
-                .show(ui, |ui| self.pdo.show(ui, loaded));
+            self.pdo.show(ui, loaded);
             return;
         }
         self.show_object_picker(ui, false, false);

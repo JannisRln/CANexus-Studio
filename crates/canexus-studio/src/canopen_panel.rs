@@ -6,13 +6,14 @@ use canexus_plugin_canopen::canopen::{
 };
 use canexus_studio::design_system::{
     self,
-    components::{self, ButtonKind, StatusKind},
+    components::{self, StatusKind},
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 mod live_read;
 pub(crate) mod nmt_toolbar;
+mod simulation;
 
 use canexus_core::event::ChannelId;
 use nmt_toolbar::{Selection, Toolbar};
@@ -22,13 +23,10 @@ use crate::capture::TxLink;
 use crate::send_engine::{canopen::SdoStatus, nmt, TxCommand};
 
 use crate::canopen_description::{
-    access_text,
     binding::{valid_bindings, DeviceBinding},
-    pdo_text, type_text, value_text, DescriptionWorkbench,
+    DescriptionWorkbench,
 };
-use crate::canopen_network::{
-    emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
-};
+use crate::canopen_network::{Fault, Network, OperationError, POSITION};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,7 +139,7 @@ fn outcome<T>(
 ) -> (bool, String) {
     match result {
         Ok(value) => (true, success(value)),
-        Err(error) => (false, format!("Not verified: {error:?}")),
+        Err(error) => (false, format!("Not verified: {error}")),
     }
 }
 
@@ -426,6 +424,10 @@ impl CanopenPanel {
             );
             return;
         }
+        if !self.show_descriptions {
+            self.show_simulation(ui, active, service);
+            return;
+        }
         if ui
             .add(icon_button(ToolbarIcon::Older, "Back to network"))
             .clicked()
@@ -435,241 +437,9 @@ impl CanopenPanel {
             self.show_live = true;
             return;
         }
-        if self.show_descriptions {
-            self.descriptions.show(ui);
-            return;
-        }
-        components::status(
-            ui,
-            StatusKind::Info,
-            "Virtual network only — no hardware transmission.",
-        );
-        if components::button(ui, ButtonKind::Secondary, "Reset virtual network", true).clicked() {
-            let descriptions = std::mem::take(&mut self.descriptions);
-            *self = Self::default();
-            self.descriptions = descriptions;
-            self.show_live = false;
-        }
-        let Ok(network) = &mut self.network else {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                "Unable to initialize the virtual CANopen fixture.",
-            );
-            return;
-        };
-        let service = service.filter(|_| active);
-        network.retain_service(service);
-        let available =
-            service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
-        let mut authorized = available && network.authorized();
-        if ui
-            .add_enabled(
-                available,
-                egui::Checkbox::new(&mut authorized, "Authorize virtual NMT and SDO"),
-            )
-            .changed()
-        {
-            self.message = network
-                .authorize(authorized, service)
-                .err()
-                .map(|reason| (false, format!("Not authorized: {reason}")));
-        }
-        let reachable = match self.virtual_selection.target() {
-            Some((_, NmtTarget::Node(node))) => {
-                network.rows().any(|row| row.id == node && row.connected)
-            }
-            Some((_, NmtTarget::All)) => network.rows().any(|row| row.connected),
-            None => false,
-        };
-        if let Some((target, command)) = self.virtual_nmt.show(
-            ui,
-            (self.virtual_selection, None),
-            active,
-            available && network.authorized() && reachable,
-            if !available {
-                "Start a virtual capture"
-            } else if !network.authorized() {
-                "Authorize virtual NMT and SDO"
-            } else if self.virtual_selection.channel.is_none() {
-                "Select a channel or node below"
-            } else {
-                "No selected destination is connected"
-            },
-            |_| {},
-        ) {
-            self.message = Some(outcome(network.nmt(target, command), |()| {
-                "NMT delivered to virtual network. Check reported heartbeats.".into()
-            }));
-        }
-        ui.separator();
-        egui::ScrollArea::both()
-            .id_salt("canopen-network-explorer")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Virtual time: {} ms", network.now().as_millis()));
-                    if ui.add(icon_button(ToolbarIcon::Newer, "Advance 100 ms")).clicked() {
-                        self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
-                    }
-                });
-                if ui.selectable_label(
-                    self.virtual_selection.channel.is_some() && self.virtual_selection.node.is_none(),
-                    "CAN 1 — all virtual nodes",
-                ).clicked() {
-                    self.virtual_selection.select_channel(ChannelId::new(0));
-                    self.message = None;
-                }
-                ui.strong("Network nodes");
-                components::table(ui, "canopen-nodes", true, |ui| {
-                        for heading in ["Node", "State (reported)", "Heartbeat", "NMT request", "SDO frames", "TPDO frames", "Last TPDO"] {
-                            components::table_header(ui, heading);
-                        }
-                        ui.end_row();
-                        for row in network.rows() {
-                            if ui.selectable_label(self.virtual_selection.node == Some(row.id), format!("Node {}", row.id.get())).clicked() {
-                                self.virtual_selection.select_node(ChannelId::new(0), row.id);
-                                self.message = None;
-                                self.write.clear();
-                                self.fault = Fault::None;
-                            }
-                            let heartbeat = row.snapshot.and_then(|snapshot| snapshot.heartbeat);
-                            ui.label(state(heartbeat.map(|report| report.value)));
-                            ui.label(presence(row.presence));
-                            ui.label(row.nmt_request.map_or("–", text::command));
-                            ui.label(row.sdo_frames.to_string());
-                            ui.label(row.pdo_frames.to_string());
-                            ui.label(row.last_pdo.map_or_else(|| "–".into(), value_text));
-                            ui.end_row();
-                        }
-                    });
-                if let Some((success, message)) = &self.message {
-                    if *success { ui.label(message); }
-                    else { ui.colored_label(ui.visuals().error_fg_color, message); }
-                }
-                let Some(node) = self.virtual_selection.node else {
-                    ui.label("Select a node for Object Dictionary, SDO and device details.");
-                    return;
-                };
-                let Some(row) = network.rows().find(|row| row.id == node) else { return; };
-                ui.separator();
-                ui.strong(format!("Selected node {}", node.get()));
-                ui.label(if row.connected { "Virtual device connected" } else { "Virtual device disconnected" });
-                if let Some(emergency) = row.snapshot.and_then(|snapshot| snapshot.emergency) {
-                    ui.label(format!("Last EMCY: {} · sequence {}", emergency_text(emergency.value), emergency.event.sequence));
-                } else {
-                    ui.label("Last EMCY: none observed");
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Warning, "Inject virtual EMCY")).clicked() {
-                        self.message = Some(outcome(network.emergency(node, false), |()| "Virtual emergency observed.".into()));
-                    }
-                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Reset, "Inject EMCY reset")).clicked() {
-                        self.message = Some(outcome(network.emergency(node, true), |()| "Virtual emergency reset observed.".into()));
-                    }
-                    if row.connected {
-                        if ui.add(icon_button(ToolbarIcon::Disconnect, "Disconnect virtual node")).clicked() {
-                            self.message = Some(outcome(network.disconnect(node), |()| "Disconnected; authorization revoked.".into()));
-                        }
-                    } else if ui.add(icon_button(ToolbarIcon::Connect, "Reconnect virtual node")).clicked() {
-                        self.message = Some(outcome(network.reconnect(node), |()| "Reconnected; authorize again.".into()));
-                    }
-                });
-                ui.separator();
-                ui.strong("Object Dictionary — bundled EDS");
-                components::text_field(ui, "Virtual object filter", egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128), false);
-                if let Some(description) = network.description(node) {
-                    components::table(ui, "canopen-dictionary", true, |ui| {
-                            for label in ["Address", "Name", "Type", "Access", "PDO", "EDS default"] {
-                                components::table_header(ui, label);
-                            }
-                            ui.end_row();
-                            let filter = self.filter.to_ascii_lowercase();
-                            for object in description.objects() {
-                                let address = format!("{:04X}:{:02X}", object.address.index, object.address.subindex);
-                                if !address.to_ascii_lowercase().contains(&filter) && !object.name.to_ascii_lowercase().contains(&filter) {
-                                    continue;
-                                }
-                                let editable = object.address == POSITION || object.address == IDENTITY;
-                                if ui.add_enabled(editable, egui::Button::selectable(self.address == object.address, &address)).clicked() {
-                                    self.address = object.address;
-                                    self.message = None;
-                                    self.write.clear();
-                                }
-                                ui.label(&object.name);
-                                ui.label(type_text(object.type_code));
-                                ui.label(access_text(object.access));
-                                ui.label(pdo_text(object.pdo));
-                                ui.label(match description.value(object.address) {
-                                    Ok(Some(value)) => value_text(value),
-                                    Ok(None) => "–".into(),
-                                    Err(_) => "Invalid".into(),
-                                });
-                                ui.end_row();
-                            }
-                        });
-                }
-                ui.label("Communication and PDO mapping rows are descriptive. The virtual server exposes 2000:00 and 2001:00.");
-                ui.separator();
-                ui.strong(format!("SDO 0x{:04X}:{:02X}", self.address.index, self.address.subindex));
-                let enabled = available && network.ready_for_sdo(node);
-                ui.horizontal_wrapped(|ui| {
-                    if components::button(ui, ButtonKind::Primary, "Read SDO", enabled).clicked() {
-                        self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));
-                    }
-                    if ui.add_enabled(enabled, icon_button(ToolbarIcon::Warning, "Test unknown-object abort")).clicked() {
-                        self.message = Some(outcome(network.read(node, Address::new(0x2999, 0)), |value| format!("Unexpected read: {value}")));
-                    }
-                });
-                ui.label("Position range: 0–1000; identity is read-only.");
-                let label = ui.label("Virtual SDO value");
-                ui.add(egui::TextEdit::singleline(&mut self.write).hint_text("Unsigned decimal value").char_limit(10)).labelled_by(label.id);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Simulated fault:");
-                    ui.selectable_value(&mut self.fault, Fault::None, "None");
-                    ui.selectable_value(&mut self.fault, Fault::Disconnect, "Disconnect");
-                    ui.selectable_value(&mut self.fault, Fault::LostAck, "Lost ACK");
-                });
-                let value = self.write.parse::<u32>().ok().filter(|value| *value <= 1000);
-                if components::button(ui, ButtonKind::Primary, "Write SDO and verify readback", enabled && self.address == POSITION && value.is_some()).clicked() {
-                    if let Some(value) = value {
-                        self.message = Some(outcome(network.write(node, self.address, value, self.fault), |report| {
-                            format!("Node {} {:04X}:{:02X}: before {}, requested {}, verified {}", report.node.get(), report.address.index, report.address.subindex, report.before, report.requested, report.readback)
-                        }));
-                    }
-                }
-                if let Some((success, message)) = &self.message {
-                    if *success {
-                        ui.label(message);
-                    } else {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                        ui.label("A failed or lost acknowledgement does not prove that the value is unchanged. Read again before retrying.");
-                    }
-                }
-                ui.separator();
-                ui.strong("SDO session audit (latest 128 attempts)");
-                components::table(ui, "canopen-audit", true, |ui| {
-                    for label in ["Time (ms)", "Node", "Object", "Result"] {
-                        components::table_header(ui, label);
-                    }
-                    ui.end_row();
-                    for entry in network.history().rev() {
-                        ui.label(entry.at.as_millis().to_string());
-                        ui.label(entry.node.get().to_string());
-                        ui.label(format!("{:04X}:{:02X}", entry.address.index, entry.address.subindex));
-                        match entry.result {
-                            AuditResult::Read(Ok(value)) => { ui.label(format!("Read verified: {value}")); }
-                            AuditResult::Read(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, format!("Read failed: {error:?}")); }
-                            AuditResult::Write { result: Ok(report), .. } => {
-                                ui.label(format!("Write verified: {}, readback {}", report.before, report.readback));
-                            }
-                            AuditResult::Write { requested, fault, result: Err(error) } => {
-                                ui.colored_label(ui.visuals().error_fg_color, format!("Write {requested}, {fault:?}: not verified ({error:?})"));
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
+        egui::ScrollArea::vertical()
+            .id_salt("description-setup")
+            .show(ui, |ui| self.descriptions.show(ui));
     }
 }
 

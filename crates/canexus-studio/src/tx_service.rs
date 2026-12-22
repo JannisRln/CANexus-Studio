@@ -975,14 +975,14 @@ const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 2] = |endpoint| {
 /// client of the **capture worker's** service.
 ///
 /// The explorer has no service of its own: it needs the running virtual
-/// capture and shares its service, session and virtual endpoint. The user's
-/// "Authorize virtual NMT and SDO" is the explicit owner action: it grants
+/// capture and shares its service, session and virtual endpoint. A click on an
+/// NMT or SDO action is the explicit user action (DEV-DEC-064): it grants
 /// `Transmit` (NMT) and `DiagnosticRequest` (SDO) for the already-ready
 /// virtual endpoint. This client cannot establish TX readiness. Stop all
 /// cancels operations and revokes diagnostic approval, and each SDO request is an
 /// operation whose response is delivered under the scope it started in, so a
-/// stale response is refused. All calls are short and never wait for the
-/// worker; a busy service is an explicit failure. A hardware capture is
+/// stale response is refused. User actions wait at most 20 ms per call for a
+/// busy worker, then fail explicitly; display queries never wait. A hardware capture is
 /// refused: this explorer simulates a virtual node and never arms a real bus.
 #[derive(Default)]
 pub struct SdoGate {
@@ -1011,7 +1011,7 @@ impl SdoGate {
         if let Some(inner) = &self.inner {
             if inner.live.same_session(live) && inner.live.is_alive() {
                 let approved = live
-                    .with(|service| {
+                    .with_action(|service| {
                         SDO_PERMISSIONS(inner.endpoint)
                             .into_iter()
                             .all(|permission| {
@@ -1036,7 +1036,7 @@ impl SdoGate {
         let session = live.session;
         let project = live.project;
         let client = live
-            .with(|service| {
+            .with_action(|service| {
                 if !service.armed_endpoints(session).contains(&endpoint) {
                     return Err("Measurement TX readiness is unavailable".to_owned());
                 }
@@ -1104,7 +1104,7 @@ impl SdoGate {
     /// A current decision for a virtual NMT dispatch, never a cached UI flag.
     pub(crate) fn verify_transmit(&self) -> bool {
         self.inner.as_ref().is_some_and(|inner| {
-            inner.live.with(|service| {
+            inner.live.with_action(|service| {
                 service
                     .verify_approval(
                         inner.client,
@@ -1157,7 +1157,7 @@ impl SdoGate {
         let client = inner.client;
         inner
             .live
-            .with(|service| {
+            .with_action(|service| {
                 let operation = service
                     .begin_operation(client, SERVICE_VERSION, scope, permission)
                     .map_err(|error| error.kind())?;
@@ -1179,7 +1179,7 @@ impl SdoGate {
         let inner = self.inner.as_ref().ok_or(ErrorKind::StaleHandle)?;
         inner
             .live
-            .with(|service| {
+            .with_action(|service| {
                 service
                     .complete_operation(ticket.operation, ticket.scope, response)
                     .map_err(|error| error.kind())
@@ -1190,7 +1190,7 @@ impl SdoGate {
     /// Reports a failed request. Stale tickets are ignored.
     pub fn fail(&mut self, ticket: SdoTicket, kind: ErrorKind) {
         if let Some(inner) = &self.inner {
-            let _ = inner.live.with(|service| {
+            let _ = inner.live.with_action(|service| {
                 let _ = service.fail_operation(ticket.operation, ticket.scope, kind);
             });
         }
@@ -2285,12 +2285,33 @@ pub(crate) mod tests {
         let mut gate = SdoGate::new();
         gate.approve(Some(&rig.live)).unwrap();
         let guard = rig.service.lock();
-        // The worker holds the service: the UI-side call neither waits nor
-        // approves, and the display keeps the last known answer.
+        // The worker keeps the service: the call gives up after a bounded
+        // wait without approving, and the display keeps the last answer.
         assert_eq!(gate.begin().unwrap_err(), ErrorKind::Unavailable);
         assert!(gate.is_approved(true));
         drop(guard);
         assert!(gate.begin().is_ok());
+    }
+
+    #[test]
+    fn a_click_waits_for_a_short_worker_pass() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let (locked, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let service = &rig.service;
+            scope.spawn(move || {
+                let guard = service.lock();
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+                drop(guard);
+            });
+            ready.recv().unwrap();
+            let ticket = gate.begin().unwrap();
+            gate.complete(ticket, vec![1]).unwrap();
+        });
+        assert!(gate.verify_transmit());
     }
 
     #[test]

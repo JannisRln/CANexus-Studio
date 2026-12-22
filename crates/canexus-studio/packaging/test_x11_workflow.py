@@ -2334,17 +2334,10 @@ def verify_canopen_virtual_network():
     nmt_buttons = ("    Start", "    Stop", "    Pre-op", "    Reset node", "    Reset comm.")
     assert all(not enabled(name) for name in nmt_buttons), "NMT enabled without measurement"
     assert not enabled("Read SDO"), "disarmed SDO read was enabled"
-    assert not find("Authorize virtual NMT and SDO", "check box").get_state_set().contains(Atspi.StateType.SENSITIVE), "virtual authorization enabled without capture"
     find("Measurement stopped — start a measurement to send NMT", "label")
     click("Start")
-    poll(lambda nodes: True if any(
-        name == "Authorize virtual NMT and SDO"
-        and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
-        for role, name, node in nodes if role == "check box"
-    ) else None, "virtual capture service did not become available")
-    click("Authorize virtual NMT and SDO", "check box")
     # Starting a measurement clears the previous NMT selection.
-    find("Select a channel or node", "label")
+    find("Select a channel or node below", "label")
     assert all(not enabled(name) for name in nmt_buttons), "NMT enabled without destination"
     click("Node 1", "toggle button")
     find("CAN 1 / Node 1", "label")
@@ -2354,12 +2347,12 @@ def verify_canopen_virtual_network():
     ) else None, "SDO did not become enabled")
     click("    Start")
     find("Operational", "label")
-    click("Inject virtual EMCY")
+    click("Send EMCY")
     poll(lambda nodes: True if any(
-        name.startswith("Last EMCY: 0x2310") for role, name, _ in nodes if role == "label"
+        name.startswith("0x2310") for role, name, _ in nodes if role == "label"
     ) else None, "virtual EMCY was not reported")
-    enter("Virtual SDO value", "42")
-    click("Write SDO and verify readback")
+    enter("New value", "42")
+    click("Write and verify")
     find("Node 1 2000:00: before 1, requested 42, verified 42", "label")
     click("Read SDO")
     find("SDO upload verified: 42", "label")
@@ -2367,27 +2360,27 @@ def verify_canopen_virtual_network():
     click("Read SDO")
     find("SDO upload verified: 2", "label")
 
-    click("Test unknown-object abort")
+    click("Read 2999:00")
     poll(lambda nodes: True if any(
-        name.startswith("Not verified: Protocol(Abort(")
+        name.startswith("Not verified: device aborted with 0x06020000")
         for role, name, _ in nodes if role == "label"
     ) else None, "server abort not shown")
     click("Lost ACK", "toggle button")
-    enter("Virtual SDO value", "55")
-    click("Write SDO and verify readback")
-    find("Not verified: Protocol(ResponseTimeout)", "label")
+    enter("New value", "55")
+    click("Write and verify")
+    find("Not verified: no response from the node", "label")
     click("Read SDO")
     find("SDO upload verified: 55", "label")
 
     click("Disconnect", "toggle button")
-    enter("Virtual SDO value", "56")
-    click("Write SDO and verify readback")
-    find("Not verified: Protocol(Cancelled)", "label")
-    find("Virtual device disconnected", "label")
+    enter("New value", "56")
+    click("Write and verify")
+    find("Not verified: node disconnected during the transfer", "label")
+    find("Disconnected", "label")
     poll(lambda nodes: True if any(
         name == "Read SDO" and not node.get_state_set().contains(Atspi.StateType.SENSITIVE)
         for role, name, node in nodes if role == "button"
-    ) else None, "disconnect did not revoke SDO authorization")
+    ) else None, "SDO stayed enabled for a disconnected node")
     for _ in range(3):
         click("Advance 100 ms")
         time.sleep(0.1)
@@ -2395,11 +2388,10 @@ def verify_canopen_virtual_network():
         name.startswith("Timeout (") for role, name, _ in nodes if role == "label"
     ) else None, "disconnected node heartbeat did not time out")
     poll(lambda nodes: True if any(
-        "Write 56, Disconnect: not verified" in name
-        for role, name, _ in nodes if role == "label"
+        "Write 56 not verified (simulated disconnect)" in name
+        for role, name, _ in nodes
     ) else None, "failed disconnect write missing from audit")
     click("Node 1", "toggle button")
-    click("Authorize virtual NMT and SDO", "check box")
     click("Read SDO")
     find("SDO upload verified: 42", "label")
     click("Stop")
@@ -2409,7 +2401,7 @@ def verify_canopen_virtual_network():
     ) else None, "capture stop did not revoke virtual SDO")
     find("Measurement stopped — start a measurement to send NMT", "label")
     assert all(not enabled(name) for name in nmt_buttons), "NMT enabled after measurement stop"
-    print("Passed CANopen native virtual capture authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect, independent node values and stop revocation", flush=True)
+    print("Passed CANopen native virtual capture, click-approved NMT, EMCY, verified SDO, abort, timeout, disconnect, independent node values and stop revocation", flush=True)
 
 
 def verify_canopen_descriptions():
@@ -2419,8 +2411,8 @@ def verify_canopen_descriptions():
     click("EDS / DCF setup")
     path = Path(os.environ["XDG_STATE_HOME"]) / "device.eds"
     original = path.read_bytes()
-    enter("Absolute EDS/DCF file", str(path))
-    enter("Node ID (optional for DCF)", "3")
+    enter("EDS/DCF file", str(path))
+    enter("Node ID", "3")
     click("Import description")
     poll(lambda nodes: True if any(
         name.startswith("Loaded: ") and "node 3" in name and "0 errors" in name

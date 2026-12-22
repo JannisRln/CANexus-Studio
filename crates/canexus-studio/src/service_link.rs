@@ -55,6 +55,8 @@ const QUERY_LEASE: Duration = Duration::from_secs(3600);
 const QUERY_MARGIN: Duration = Duration::from_secs(60);
 /// Attempts of a non-blocking lock before the caller is told "busy".
 const LOCK_ATTEMPTS: u32 = 8;
+/// Longest wait of one explicit user action for a busy service.
+const ACTION_WAIT: Duration = Duration::from_millis(20);
 
 /// The capture worker's service, shared with entry points that only borrow it
 /// for short non-blocking calls.
@@ -212,6 +214,32 @@ impl LiveService {
             }
         }
         Err(ErrorKind::Unavailable)
+    }
+
+    /// [`Self::with`] for one explicit user action such as a button click: the
+    /// worker holds the service only for short passes, so wait a bounded
+    /// moment instead of refusing the click. Never call this per frame.
+    ///
+    /// # Errors
+    ///
+    /// The capture ended, or the service stayed busy for the whole wait.
+    pub(crate) fn with_action<R>(
+        &self,
+        call: impl FnOnce(&mut AppService) -> R,
+    ) -> Result<R, ErrorKind> {
+        let deadline = Instant::now() + ACTION_WAIT;
+        let mut call = Some(call);
+        loop {
+            let result = self.with(|service| call.take().map(|call| call(service)));
+            match result {
+                Err(ErrorKind::Unavailable) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => return Err(ErrorKind::Unavailable),
+                Err(kind) => return Err(kind),
+            }
+        }
     }
 
     /// Retire the existing virtual GUI client even when the worker is busy.

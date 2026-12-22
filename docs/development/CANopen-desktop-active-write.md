@@ -18,8 +18,9 @@ No raw download, write-only object, 1010/1011 store/restore command, automatic
 retry, NMT change, or implicit arming. Pre-operational heartbeat is required
 throughout a write. Read-only and constant entries cannot be written.
 
-Confirm the dedicated bench and separately confirm the exact write selection.
-Changing the node, address, type or encoded value invalidates confirmation.
+Check the displayed destination, object and encoded value, then press Write live
+SDO. The click approves exactly this plan (DEV-DEC-064); there is no separate
+consent checkbox.
 The GUI sends an immutable plan, not an adapter handle. The worker binds the
 plan to its actual capture generation. The app-service grants an ephemeral
 `DiagnosticRequest` for a read or `CalibrationWrite` for a write, in addition
