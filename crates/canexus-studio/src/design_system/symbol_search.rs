@@ -7,6 +7,7 @@ use eframe::egui;
 pub fn bar(ui: &mut egui::Ui, text: &mut String, options: &mut Options) -> bool {
     let previous = options.clone();
     let mut submit = false;
+    let narrow = ui.available_width() < 520.0;
     ui.horizontal_wrapped(|ui| {
         let response = components::search_field_with_limit(
             ui,
@@ -18,6 +19,10 @@ pub fn bar(ui: &mut egui::Ui, text: &mut String, options: &mut Options) -> bool 
         );
         submit = response.changed()
             || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        if narrow {
+            // Keep the match options together below the field.
+            ui.end_row();
+        }
         if ui
             .add(egui::Button::selectable(options.case_sensitive, "Aa"))
             .accessible_name("Match case")

@@ -6139,27 +6139,43 @@ impl App {
                 self.layout_message = Some(format!("Signals not added: {error}"));
             }
         }
-        project_pages::set_graphics_targets(
-            self.project_pages
-                .as_ref()
-                .map(|pages| pages.graphics_panels().collect())
-                .unwrap_or_default(),
-        );
+        for (panel, key) in project_pages::take_signal_removals() {
+            if let Err(error) = self.signals.remove_project_signal(panel, &key) {
+                self.layout_message = Some(format!("Signal not removed: {error}"));
+            }
+        }
+        let targets: Vec<_> = self
+            .project_pages
+            .as_ref()
+            .map(|pages| pages.graphics_panels().collect())
+            .unwrap_or_default();
         // Every page counts, not only the visible one: open views give their
         // live signals, all other plots and value displays their saved ones.
         let live = self.signals.project_graphics_preferences();
         let panels: Vec<Panel> = live.iter().map(|(panel, _)| *panel).collect();
-        let mut shown: Vec<_> = live
-            .into_iter()
-            .flat_map(|(_, preferences)| preferences.bindings)
-            .filter_map(|binding| match binding {
-                plot::SignalBinding::Xcp(binding) => binding.resolve(),
-                plot::SignalBinding::Dbc(_) | plot::SignalBinding::Canopen(_) => None,
-            })
-            .collect();
-        if let Some(pages) = &self.project_pages {
-            shown.extend(pages.xcp_signals_outside(&panels));
+        let mut shown = Vec::new();
+        let mut places = Vec::new();
+        for (panel, preferences) in &live {
+            let signals = preferences.xcp_signals();
+            shown.extend(signals.iter().cloned());
+            if let Some((_, title, _)) = targets.iter().find(|(target, ..)| target == panel) {
+                let place = project_pages::SignalPlace {
+                    title: title.clone(),
+                    page: None,
+                    panel: Some(*panel),
+                };
+                places.push((place, signals));
+            }
         }
+        if let Some(pages) = &self.project_pages {
+            for (place, signals) in pages.xcp_signals_outside(&panels) {
+                shown.extend(signals.iter().cloned());
+                places.push((place, signals));
+            }
+        }
+        // The Symbol Explorer offers the destinations and lists the signals.
+        project_pages::set_graphics_targets(targets);
+        project_pages::set_measured_signals(places);
         let running = self
             .capture
             .as_ref()
@@ -6174,7 +6190,12 @@ impl App {
                 generation: if tx.is_some() { snapshot.epoch } else { 0 },
             },
         );
-        if let Some(project_pages::MeasureRequest::Setup(ecu)) = self.ecu_measure.take_request() {
+        let requested = self
+            .ecu_measure
+            .take_request()
+            .map(|project_pages::MeasureRequest::Setup(ecu)| ecu)
+            .or_else(project_pages::take_setup_request);
+        if let Some(ecu) = requested {
             self.ecu_setup.select(ecu);
             self.set_setup_section(Some(SetupSection::Ecus));
         }

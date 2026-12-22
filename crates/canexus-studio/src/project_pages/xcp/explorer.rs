@@ -2,11 +2,11 @@
 use super::{
     components, design_system, egui,
     resolution::{Binding, Evidence},
+    signal_list::{self, Measured},
     symbol_index::{Access, Candidate, Page, View},
     Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
 };
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
-use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -52,7 +52,6 @@ pub(super) struct Explorer {
     pub view: View,
     target: Option<Target>,
     preview: Option<usize>,
-    pub(super) marked: BTreeSet<usize>,
     focus: Option<usize>,
     array_focus: Option<usize>,
     array_indices: Vec<String>,
@@ -61,8 +60,17 @@ pub(super) struct Explorer {
     browse_offset: usize,
     pending: Option<f64>,
     show_all: bool,
-    /// Text of the add action: plot destination or measurement draft.
+    /// Text of the add action, naming the destination widget.
     add_label: String,
+    /// Shows the measured signals instead of the variable browser.
+    pub(super) measured: bool,
+    /// Compatible references of the last check, shown in the footer.
+    compatible: Option<usize>,
+    /// Top of the scrolled content and the visible height, so the list
+    /// uses the widget's full height.
+    pub(super) viewport: (f32, f32),
+    /// Height of the details below a narrow list, as last drawn.
+    details_height: f32,
 }
 
 /// Collapse state of the Symbol Explorer inside the XCP widget
@@ -159,7 +167,27 @@ impl Rail {
 }
 impl Explorer {
     pub fn reset_results(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            measured: self.measured,
+            viewport: self.viewport,
+            ..Self::default()
+        };
+    }
+    /// The same firmware is read again because project definitions changed
+    /// (for example after Save Project): row numbers stay valid, so expanded
+    /// and selected rows are kept.
+    pub fn refresh(&mut self, page: Option<&Page>) {
+        if let Some(page) = page {
+            // Description-only entries follow the definitions.
+            self.view
+                .favorites
+                .retain(|&id| !page.index.is_description(id));
+            self.focus = self.focus.filter(|&id| !page.index.is_description(id));
+        }
+        self.clear_target();
+        self.view.reveal = None;
+        self.scroll_target = None;
+        self.pending = None;
     }
     /// Discard generation-local row identities, keeping query and display options.
     pub fn release_rows(&mut self) {
@@ -169,7 +197,6 @@ impl Explorer {
         self.view.only_favorites = false;
         self.view.reveal = None;
         self.clear_target();
-        self.marked.clear();
         self.focus = None;
         self.array_focus = None;
         self.array_indices.clear();
@@ -202,6 +229,7 @@ impl Explorer {
     /// saved bindings with the inspected ELF and drives the replacement search.
     /// Returns `true` when the search must restart for a new repair target.
     fn reference_check(&mut self, ui: &mut egui::Ui, page: &Page, selected: &[Selection]) -> bool {
+        self.compatible = None;
         let index = &page.index;
         let mut count = 0;
         let mut issues = Vec::new();
@@ -234,16 +262,8 @@ impl Explorer {
         let review = total - count;
         let mut changed = false;
         if review == 0 && !self.show_all && self.target.is_none() {
-            // Nothing to repair: one quiet line, details on demand.
-            ui.horizontal_wrapped(|ui| {
-                components::status(
-                    ui,
-                    StatusKind::Success,
-                    &format!("Reference check · all {total} compatible with this ELF"),
-                )
-                .on_hover_text("Saved measurements, aliases, profiles and datasets are checked against the inspected ELF automatically.");
-                ui.checkbox(&mut self.show_all, "List all");
-            });
+            // Nothing to repair: one quiet footer line, details on demand.
+            self.compatible = Some(total);
             return false;
         }
         let title = if review == 0 {
@@ -407,62 +427,6 @@ fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
 }
 
 impl XcpView {
-    /// The measurement list: symbols added for DAQ, shared with DAQ
-    /// Configuration and the plots on this page. Shown as its own section so
-    /// added symbols stay visible next to the search results.
-    fn measurement_list(&mut self, ui: &mut egui::Ui) {
-        let mut remove = None;
-        let title = format!(
-            "Measurement list ({}/{MAX_SELECTIONS})",
-            self.selected.len()
-        );
-        pane(ui, &title, |ui| {
-            if self.selected.is_empty() {
-                ui.label("No signals yet. Tick search results and choose Add to measurement.");
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("xcp-measurement-list")
-                .max_height(180.)
-                .show(ui, |ui| {
-                    egui::Grid::new("xcp-measurement-list-grid")
-                        .num_columns(4)
-                        .spacing([18., 4.])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for heading in ["Measurement", "ECU", "Source file", ""] {
-                                components::table_header(ui, heading);
-                            }
-                            ui.end_row();
-                            for (index, selection) in self.selected.iter().enumerate() {
-                                let file = selection
-                                    .unit
-                                    .rsplit(['/', '\\'])
-                                    .next()
-                                    .unwrap_or(&selection.unit);
-                                ui.label(selection.label());
-                                ui.label(selection.ecu.as_deref().unwrap_or("Unassigned"));
-                                ui.label(file).on_hover_text(&selection.unit);
-                                ui.push_id(index, |ui| {
-                                    if ui
-                                        .small_button("Remove")
-                                        .on_hover_text("Remove from the measurement list")
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                });
-            ui.small("Next: connect and start DAQ in the XCP Session Manager.");
-        });
-        if let Some(index) = remove {
-            self.selected.remove(index);
-        }
-    }
-
     /// Plot bindings of result rows: the row's ECU, or the context ECU.
     fn plot_bindings(
         &self,
@@ -495,56 +459,17 @@ impl XcpView {
         ids: &[usize],
         destination: Option<crate::Panel>,
         project: &ProjectUi,
-    ) -> Result<String, String> {
-        let (panel, title) = super::GRAPHICS
+    ) -> Result<(), String> {
+        let panel = super::GRAPHICS
             .with_borrow(|targets| {
                 targets
                     .iter()
-                    .find(|(panel, ..)| Some(*panel) == destination)
-                    .or(targets.first())
-                    .map(|(panel, title, _)| (*panel, title.clone()))
+                    .map(|(panel, ..)| *panel)
+                    .find(|panel| Some(*panel) == destination)
             })
-            .ok_or("Add a plot or value display to a page first.")?;
+            .ok_or("Add a plot or value display to this page first.")?;
         let bindings = self.plot_bindings(page, ids, project)?;
-        let count = bindings.len();
         super::GRAPHICS_ADD.with_borrow_mut(|queue| queue.push((panel, bindings)));
-        Ok(format!("Added {count} to {title}"))
-    }
-
-    fn add_symbols(
-        &mut self,
-        page: &Page,
-        ids: impl IntoIterator<Item = usize>,
-    ) -> Result<(), String> {
-        let mut next = self.selected.clone();
-        // New bindings take the unambiguous context ECU once; later context
-        // changes never rewrite them (REQ-XCP-UX-002).
-        let target = self
-            .effective_context()
-            .target_for_new_binding()
-            .map(str::to_owned);
-        for (position, id) in ids.into_iter().enumerate() {
-            if position >= MAX_SELECTIONS {
-                return Err("Select at most 32 symbols".into());
-            }
-            let mut s = chosen(page, id)?;
-            if s.ecu.is_none() {
-                s.ecu.clone_from(&target);
-            }
-            if !next
-                .iter()
-                .any(|old| old.key() == s.key() && old.ecu == s.ecu)
-            {
-                next.push(s)
-            }
-        }
-        let old = std::mem::replace(&mut self.selected, next);
-        if !self.valid() {
-            self.selected = old;
-            return Err(format!(
-                "Selection exceeds the widget configuration or {MAX_SELECTIONS}-measurement limit"
-            ));
-        }
         Ok(())
     }
 
@@ -652,9 +577,106 @@ impl XcpView {
         {
             go = Some(0);
         }
+        let ecu = self
+            .effective_context()
+            .target_for_new_binding()
+            .map(str::to_owned);
         let explorer = &mut state.explorer;
+        if ecu.is_some() && explorer.view.ecu != ecu {
+            // The ECU chosen above also owns the results: two ECUs can share
+            // one firmware file.
+            let known = state.page.as_ref().is_none_or(|page| {
+                ecu.as_ref()
+                    .is_some_and(|e| page.index.owners.ecus.contains(e))
+            });
+            if known {
+                explorer.view.ecu.clone_from(&ecu);
+                explorer.clear_target();
+                go = Some(0);
+            }
+        }
+        let mut measuring = Measuring::new(project, ecu.as_deref(), None);
+        let mut reload = false;
+        ui.horizontal_wrapped(|ui| {
+            if ecu.is_some() {
+                for (on, label) in [
+                    (false, "Browse".to_owned()),
+                    (true, format!("Measured ({})", measuring.signals.len())),
+                ] {
+                    if components::page_tab(ui, explorer.measured == on, &label)
+                        .on_hover_text(if on {
+                            "Signals of this ECU in plots and value displays, with their rates"
+                        } else {
+                            "Find variables of the firmware and choose what to measure"
+                        })
+                        .clicked()
+                    {
+                        explorer.measured = on;
+                    }
+                }
+            } else {
+                explorer.measured = false;
+            }
+            components::icon_menu(ui, ToolbarIcon::More, "Options", |ui| {
+                if ui
+                    .add_enabled(
+                        current && state.job.is_none(),
+                        icon_button(ToolbarIcon::Refresh, "Reload symbols"),
+                    )
+                    .clicked()
+                {
+                    reload = true;
+                    ui.close();
+                }
+                if let Some(ecu) = &ecu {
+                    signal_list::setup_button(ui, ecu);
+                }
+                ui.checkbox(&mut explorer.show_all, "List all saved references")
+                    .on_hover_text("Saved measurements, aliases, profiles and datasets are checked against the firmware automatically; problems are always listed.");
+                if let Some(page) = &state.page {
+                    ui.separator();
+                    elf_details(ui, page, state.elf_generation);
+                }
+            });
+        });
+        if reload {
+            go = Some(0);
+        }
+        if let Some(message) = &explorer.notice {
+            let mut close = false;
+            ui.horizontal(|ui| {
+                close = ui
+                    .add(egui::Button::new("×").frame_when_inactive(false))
+                    .accessible_name("Dismiss message")
+                    .clicked();
+                ui.label(message);
+            });
+            if close {
+                explorer.notice = None;
+            }
+        }
+        if explorer.measured {
+            if let Some(ecu) = &ecu {
+                if let Some(problem) = signal_list::show(ui, project, ecu) {
+                    explorer.notice = Some(problem);
+                }
+            }
+            if let Some(offset) = go {
+                explorer.pending = None;
+                state.job = None;
+                self.start(state, project, ui.ctx(), offset);
+            }
+            return;
+        }
         if let Some(message) = &state.message {
             components::status(ui, StatusKind::Warning, message);
+            if current
+                && state.job.is_none()
+                && components::button(ui, components::ButtonKind::Primary, "Load symbols", true)
+                    .clicked()
+            {
+                go = Some(0);
+            }
         }
         if let Some(scanned) = state
             .job
@@ -666,14 +688,14 @@ impl XcpView {
                 ui.label(if state.page.is_some() {
                     "Searching symbols".to_owned()
                 } else {
-                    format!("Inspecting ELF · {} entries", scanned)
+                    format!("Reading firmware symbols · {scanned} entries")
                 });
                 if ui
                     .add(icon_button(ToolbarIcon::Close, "Cancel indexing"))
                     .clicked()
                 {
                     state.job = None;
-                    state.message = Some("Inspection cancelled".into());
+                    state.message = Some("Reading symbols was cancelled.".into());
                 }
             });
         }
@@ -684,41 +706,14 @@ impl XcpView {
             }
         }
         if let Some(page) = &state.page {
-            if state.tab == Tab::Symbols && explorer.reference_check(ui, page, &self.selected) {
+            if explorer.reference_check(ui, page, &self.selected) {
                 state.search.clear();
-                go = Some(0)
-            }
-            if state.tab != Tab::Symbols && explorer.target.is_some() {
-                explorer.clear_target();
                 go = Some(0)
             }
         }
         let was_empty = state.search.is_empty();
-        let colors = design_system::theme_for(ui.visuals());
-        let changed = egui::Frame::new()
-            .fill(colors.surface_container_high)
-            .inner_margin(6)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(18.), egui::Sense::hover());
-                    crate::toolbar_icons::paint_icon(
-                        ui.painter(),
-                        crate::toolbar_icons::ToolbarIcon::Search,
-                        rect.center(),
-                        1.,
-                        egui::Stroke::new(1.5, colors.on_surface),
-                    );
-                    design_system::symbol_search::bar(
-                        ui,
-                        &mut state.search,
-                        &mut explorer.view.options,
-                    )
-                })
-                .inner
-            })
-            .inner;
+        let changed =
+            design_system::symbol_search::bar(ui, &mut state.search, &mut explorer.view.options);
         if changed {
             if was_empty != state.search.is_empty() {
                 explorer.view.tree = None;
@@ -726,7 +721,6 @@ impl XcpView {
             }
             explorer.view.reveal = None;
             explorer.preview = None;
-            explorer.marked.clear();
             state.job = None;
             go = None;
             explorer.pending = Some(now + 0.045);
@@ -744,41 +738,25 @@ impl XcpView {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if components::button(
-                ui,
-                components::ButtonKind::Primary,
-                "Inspect ELF",
-                current && state.job.is_none(),
-            )
-            .clicked()
-            {
-                go = Some(0)
-            }
             let tree = explorer.view.tree(&state.search);
-            for (on, label) in [(false, "List"), (true, "Tree")] {
-                if ui.selectable_label(tree == on, label).clicked() {
+            for (on, label) in [(true, "Tree"), (false, "List")] {
+                if ui.selectable_label(tree == on, label).clicked() && tree != on {
                     explorer.view.tree = Some(on);
                     explorer.view.reveal = None;
                     go = Some(0)
                 }
             }
-            if ui
-                .checkbox(&mut explorer.view.only_favorites, "Favorites")
-                .changed()
-            {
-                go = Some(0)
-            }
             egui::ComboBox::from_id_salt("symbol-access")
-                .selected_text(format!("Access · {:?}", explorer.view.access))
+                .selected_text(access_label(explorer.view.access))
                 .show_ui(ui, |ui| {
-                    for (value, label) in [
-                        (Access::All, "All"),
-                        (Access::Static, "Static location"),
-                        (Access::Scalar, "DAQ scalar candidate"),
-                        (Access::Mutable, "Non-const scalar candidate"),
+                    for value in [
+                        Access::All,
+                        Access::Static,
+                        Access::Scalar,
+                        Access::Mutable,
                     ] {
                         if ui
-                            .selectable_value(&mut explorer.view.access, value, label)
+                            .selectable_value(&mut explorer.view.access, value, access_label(value))
                             .changed()
                         {
                             go = Some(0)
@@ -786,8 +764,14 @@ impl XcpView {
                     }
                 })
                 .response
-                .on_hover_text("Offline layout evidence only. No ECU access or write permission.");
-            if let Some(page) = &state.page {
+                .on_hover_text("Which variables are listed, from the firmware's debug information. No ECU access or write permission.");
+            if ui
+                .checkbox(&mut explorer.view.only_favorites, "Favorites")
+                .changed()
+            {
+                go = Some(0)
+            }
+            if let Some(page) = state.page.as_ref().filter(|_| ecu.is_none()) {
                 for ecu in &page.index.owners.ecus {
                     if ui
                         .selectable_label(
@@ -798,15 +782,11 @@ impl XcpView {
                     {
                         explorer.view.ecu = Some(ecu.clone());
                         explorer.clear_target();
-                        explorer.marked.clear();
                         go = Some(0);
                     }
                 }
             }
         });
-        if let Some(message) = &explorer.notice {
-            ui.label(message);
-        }
         if let Some(page) = &state.page {
             let applied = go.is_none()
                 && state.job.is_none()
@@ -814,70 +794,23 @@ impl XcpView {
                 && page.request.filter == state.search
                 && page.request.view == explorer.view;
             let index = &page.index;
-            // Index facts and identity notes are on demand; only problems
-            // that change what the search can prove stay visible.
-            let identity = index.build_identity_error.map(|error| match &page.epk {
-                Some(epk) => (
-                    StatusKind::Info,
-                    format!(
-                        "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
-                        epk.name,
-                        epk.address,
-                        epk.bytes.len()
-                    ),
-                ),
-                None => (
-                    StatusKind::Warning,
-                    format!(
-                        "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
-                    ),
-                ),
-            });
-            if let Some((StatusKind::Warning, text)) = &identity {
-                components::status(ui, StatusKind::Warning, text);
+            // Only problems that change what the search can prove stay
+            // visible; index facts are in the options menu.
+            if let Some((StatusKind::Warning, text)) = identity_note(page) {
+                components::status(ui, StatusKind::Warning, &text);
             }
             if let Some(warning) = &index.a2l_warning {
                 components::status(ui, StatusKind::Warning, warning);
             }
-            ui.horizontal_wrapped(|ui| {
-                if !index.complete {
-                    components::status(ui, StatusKind::Warning, "Incomplete hierarchy")
-                        .on_hover_text("Unsupported layouts are omitted. Exact selected symbols are checked independently.");
-                }
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(format!(
-                        "ELF details · {} entries",
-                        index.scanned
-                    ))
-                    .small(),
-                )
-                .id_salt("xcp-elf-details")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.small(format!(
-                        "{} templates · {} logical entries · {} · generation {} · build {}",
-                        index.templates,
-                        index.scanned,
-                        if index.disk_cached {
-                            "SSD cache"
-                        } else {
-                            "Built index"
-                        },
-                        state.elf_generation,
-                        page.build_id
-                            .as_deref()
-                            .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
-                    ));
-                    if let Some((kind, text)) = &identity {
-                        components::status(ui, *kind, text);
-                    }
-                });
-            });
+            if !index.complete {
+                components::status(ui, StatusKind::Warning, "Incomplete hierarchy")
+                    .on_hover_text("Unsupported layouts are omitted. Exact selected symbols are checked independently.");
+            }
             if applied && explorer.preview.is_some() {
                 match self.preview_change(ui, project, page, explorer) {
                     Ok(true) => {
                         state.page = None;
-                        explorer.reset_results();
+                        explorer.refresh(None);
                         explorer.notice =
                             Some("Draft updated. Use Save Project to publish.".into());
                         go = Some(0);
@@ -889,61 +822,9 @@ impl XcpView {
                 }
             } else if applied {
                 let offset = page.request.offset;
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(offset > 0, icon_button(ToolbarIcon::Older, "Previous"))
-                        .clicked()
-                    {
-                        go = Some(offset.saturating_sub(PAGE_SIZE));
-                    }
-                    ui.label(format!(
-                        "{}–{} of {}",
-                        (offset + 1).min(page.total),
-                        offset + page.candidates.len(),
-                        page.total
-                    ))
-                    .on_hover_text("Arrays use [*] definitions. Choose array indices to select a concrete element.");
-                    if ui
-                        .add_enabled(
-                            offset + PAGE_SIZE < page.total,
-                            icon_button(ToolbarIcon::Newer, "Next"),
-                        )
-                        .clicked()
-                    {
-                        go = Some(offset + PAGE_SIZE);
-                    }
-                    let plots = state.tab == Tab::Symbols;
-                    if !explorer.marked.is_empty()
-                        && ui
-                            .button(if plots {
-                                format!("Add {} to plot", explorer.marked.len())
-                            } else {
-                                format!("Add {} to measurement", explorer.marked.len())
-                            })
-                            .clicked()
-                    {
-                        let ids: Vec<_> = explorer.marked.iter().copied().collect();
-                        let result = if plots {
-                            self.add_to_plot(page, &ids, state.destination, project)
-                        } else {
-                            self.add_symbols(page, ids)
-                                .map(|()| "Added to the measurement list".into())
-                        };
-                        match result {
-                            Ok(notice) => {
-                                explorer.marked.clear();
-                                explorer.notice = Some(notice);
-                            }
-                            Err(e) => explorer.notice = Some(e),
-                        }
-                    }
-                });
-                if state.tab == Tab::Symbols {
-                    explorer.add_label =
-                        destination_controls(ui, &mut state.destination).unwrap_or_default();
-                } else {
-                    explorer.add_label = "Add to Measurement".into();
-                }
+                explorer.add_label = destination_controls(ui, &mut state.destination)
+                    .unwrap_or("Show in plot".into());
+                measuring.destination = state.destination;
                 if page.total == 0 {
                     ui.label(if index.complete {
                         "No matches. Check the search mode and filters."
@@ -951,22 +832,35 @@ impl XcpView {
                         "No matches in the discoverable hierarchy. Check the qualified path and array indices."
                     });
                 }
-                if state.tab == Tab::Setup {
-                    self.measurement_list(ui);
-                }
                 let mut actions = Actions::default();
-                explorer.panels(ui, page, state.tab, &mut actions);
+                explorer.panels(ui, page, &measuring, &mut actions);
                 if actions.refresh {
                     go = Some(offset);
                 }
+                if let Some(to) = actions.page {
+                    go = Some(to);
+                }
                 if let Some(id) = actions.add {
-                    let result = if state.tab == Tab::Symbols {
-                        self.add_to_plot(page, &[id], state.destination, project)
-                    } else {
-                        self.add_symbols(page, [id])
-                            .map(|()| "Added to the measurement list".into())
-                    };
-                    explorer.notice = Some(result.unwrap_or_else(|e| e));
+                    match self.add_to_plot(page, &[id], state.destination, project) {
+                        // The tick and the rate show the result.
+                        Ok(()) => {
+                            explorer.notice = None;
+                            ui.ctx().request_repaint();
+                        }
+                        Err(e) => explorer.notice = Some(e),
+                    }
+                }
+                if let Some(key) = actions.remove {
+                    if let Some(panel) = state.destination {
+                        signal_list::remove(panel, &key);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if let Some((path, event)) = actions.rate {
+                    if let Some(ecu) = &ecu {
+                        explorer.notice =
+                            signal_list::stage_rate(project, ecu, &[path], event).err();
+                    }
                 }
                 if let Some(id) = actions.drag {
                     match self.plot_bindings(page, &[id], project) {
@@ -982,7 +876,6 @@ impl XcpView {
                     explorer.view.options.mode = canexus_signal_engine::SearchMode::Literal;
                     explorer.view.tree = Some(false);
                     explorer.view.only_favorites = false;
-                    explorer.marked.clear();
                     explorer.focus = None;
                     go = Some(0);
                 }
@@ -1010,15 +903,111 @@ impl XcpView {
 
 #[derive(Default)]
 struct Actions {
+    /// Show a variable in the destination widget.
     add: Option<usize>,
+    /// Take a signal out of the destination widget.
+    remove: Option<canexus_core::measurement::xcp::XcpSignalKey>,
+    /// Changed rate of a measured signal (`None`: the ECU's default).
+    rate: Option<(String, Option<u16>)>,
     /// A result row started a drag (to a plot or value display).
     drag: Option<usize>,
     reveal: Option<usize>,
     choose: Option<String>,
     refresh: bool,
+    /// Offset of another result page.
+    page: Option<usize>,
 }
 
-/// Destination of added signals; returns the add action's text, or None
+/// What is measured on the ECU, for the rows of the browser.
+struct Measuring {
+    ecu: Option<String>,
+    signals: Vec<Measured>,
+    /// Rates including unsaved changes.
+    daq: canexus_project::xcp_ecu::DaqSettings,
+    destination: Option<crate::Panel>,
+}
+
+impl Measuring {
+    fn new(project: &ProjectUi, ecu: Option<&str>, destination: Option<crate::Panel>) -> Self {
+        Self {
+            ecu: ecu.map(str::to_owned),
+            signals: ecu.map(signal_list::of_ecu).unwrap_or_default(),
+            daq: ecu
+                .and_then(|ecu| signal_list::staged(project, ecu))
+                .map(|definition| definition.daq)
+                .unwrap_or_default(),
+            destination,
+        }
+    }
+
+    /// The measured signal of a variable, if any widget shows it.
+    fn signal(&self, selection: &Selection) -> Option<&Measured> {
+        if self.signals.is_empty() {
+            return None;
+        }
+        let key = selection.key();
+        self.signals
+            .iter()
+            .find(|signal| *signal.key.symbol() == key)
+    }
+}
+
+fn access_label(access: Access) -> &'static str {
+    match access {
+        Access::All => "All symbols",
+        Access::Static => "Static location",
+        Access::Scalar => "Measurable",
+        Access::Mutable => "Measurable, not const",
+    }
+}
+
+/// How the ECU can be identified with this firmware.
+fn identity_note(page: &Page) -> Option<(StatusKind, String)> {
+    let error = page.index.build_identity_error?;
+    Some(match &page.epk {
+        Some(epk) => (
+            StatusKind::Info,
+            format!(
+                "No usable GNU build ID ({error:?}) · ECU identity via EPK {} @ 0x{:08X} ({} bytes).",
+                epk.name,
+                epk.address,
+                epk.bytes.len()
+            ),
+        ),
+        None => (
+            StatusKind::Warning,
+            format!(
+                "No usable GNU build ID ({error:?}) · configure an EPK address or confirm an unverified measurement."
+            ),
+        ),
+    })
+}
+
+/// Facts about the firmware index, on demand in the options menu.
+fn elf_details(ui: &mut egui::Ui, page: &Page, generation: u64) {
+    let index = &page.index;
+    ui.small(format!(
+        "{} entries · {} templates · {}",
+        index.scanned,
+        index.templates,
+        if index.disk_cached {
+            "from the local cache"
+        } else {
+            "read from the ELF"
+        },
+    ));
+    ui.small(format!(
+        "Generation {generation} · build ID {}",
+        page.build_id
+            .as_deref()
+            .map_or_else(|| "unavailable".into(), crate::diagnostics::hex)
+    ));
+    if let Some((StatusKind::Info, text)) = identity_note(page) {
+        ui.small(text);
+    }
+}
+
+/// Destination of ticked signals; returns the add action's text, or None
 /// when the project has no plot or value display.
 fn destination_controls(
     ui: &mut egui::Ui,
@@ -1026,7 +1015,12 @@ fn destination_controls(
 ) -> Option<String> {
     super::GRAPHICS.with_borrow(|targets| {
         if targets.is_empty() {
-            ui.weak("Add a plot or value display to a page to show signals.");
+            *destination = None;
+            components::status(
+                ui,
+                StatusKind::Info,
+                "Add a plot or value display to this page to measure variables.",
+            );
             return None;
         }
         if !targets.iter().any(|(panel, ..)| Some(*panel) == *destination) {
@@ -1038,8 +1032,8 @@ fn destination_controls(
             .map(|(_, title, _)| title.clone())
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Add to").on_hover_text(
-                "Signals added here or dragged onto a plot are measured automatically while the measurement runs.",
+            ui.label("Show ticked in").on_hover_text(
+                "Ticked variables appear in this widget and are measured while the measurement runs. You can also drag a variable onto any plot or value display.",
             );
             egui::ComboBox::from_id_salt("xcp-plot-destination")
                 .selected_text(&current)
@@ -1050,10 +1044,11 @@ fn destination_controls(
                     }
                 });
         });
-        Some(format!("Add to {current}"))
+        Some(format!("Show in {current}"))
     })
 }
 
+/// A framed block; an empty title draws no header.
 fn pane(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     let t = design_system::theme_for(ui.visuals());
     egui::Frame::new()
@@ -1061,52 +1056,111 @@ fn pane(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         .fill(t.surface_container_low)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Frame::new()
-                .inner_margin(7)
-                .fill(t.surface_container_high)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.strong(title);
-                });
+            if !title.is_empty() {
+                egui::Frame::new()
+                    .inner_margin(7)
+                    .fill(t.surface_container_high)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong(title);
+                    });
+            }
             egui::Frame::new().inner_margin(7).show(ui, body);
         });
 }
 
+/// Widths of the name, type and rate columns. A narrow list drops the type
+/// (0) for readable names; the hover text and the details still show it.
+fn columns(ui: &egui::Ui) -> [f32; 3] {
+    let gap = ui.spacing().item_spacing.x;
+    let names = ui.available_width() - signal_list::RATE_WIDTH - gap;
+    if names < 300.0 {
+        return [names.max(80.0), 0.0, signal_list::RATE_WIDTH];
+    }
+    let ty = (names * 0.32).clamp(60.0, 170.0);
+    [names - ty - gap, ty, signal_list::RATE_WIDTH]
+}
+
 impl Explorer {
-    fn panels(&mut self, ui: &mut egui::Ui, page: &Page, tab: Tab, actions: &mut Actions) {
+    fn panels(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        measuring: &Measuring,
+        actions: &mut Actions,
+    ) {
         let tree = self.view.tree(&page.request.filter);
         let side_tree = !tree && !page.filtered_tree.is_empty() && ui.available_width() >= 940.;
-        let height = if tab == Tab::Setup { 235. } else { 420. };
+        let narrow = ui.available_width() < 620.;
+        // The list takes the height the widget has left.
+        let (top, visible) = self.viewport;
+        let details = if narrow {
+            self.details_height.min(visible * 0.5)
+        } else {
+            0.0
+        };
+        let used = ui.cursor().top() - top;
+        let height = (visible - used - details - 86.0).max(180.0);
         let list = |this: &mut Self, ui: &mut egui::Ui, actions: &mut Actions| {
-            let title = if tree {
-                "Symbol tree"
-            } else if this.target.is_some() {
+            let title = if this.target.is_some() {
                 "Possible replacements"
             } else {
-                "Search results"
+                ""
             };
             pane(ui, title, |ui| {
+                let row = ui.spacing().interact_size.y;
                 ui.horizontal(|ui| {
-                    ui.allocate_ui(egui::vec2(ui.available_width() * 0.66, 18.), |ui| {
-                        ui.set_min_width(ui.available_width());
-                        components::table_header(ui, "Symbol / path");
-                    });
-                    components::table_header(ui, "Type · unit");
+                    let labels = ["Variable", "Type · unit", "Rate"];
+                    for (width, label) in columns(ui).into_iter().zip(labels) {
+                        if width == 0.0 {
+                            continue;
+                        }
+                        signal_list::cell(ui, width, row, |ui| {
+                            components::table_header(ui, label);
+                        });
+                    }
                 });
-                ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt(("symbol-results", tree, page.request.offset))
                     .max_height(height)
                     .show(ui, |ui| {
-                        for c in &page.candidates {
-                            ui.push_id(c.id, |ui| this.result_row(ui, page, c, tree, actions));
+                        ui.set_min_width(ui.available_width());
+                        for (line, c) in page.candidates.iter().enumerate() {
+                            if line % 2 == 0 {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        ui.cursor().min,
+                                        egui::vec2(ui.available_width(), row),
+                                    ),
+                                    0.0,
+                                    ui.visuals().faint_bg_color,
+                                );
+                            }
+                            ui.push_id(c.id, |ui| {
+                                this.result_row(ui, page, c, tree, measuring, actions);
+                            });
                         }
                     });
             });
+            this.footer(ui, page, actions);
         };
-        if ui.available_width() < 620. {
+        if narrow {
             list(self, ui, actions);
-            self.inspector(ui, page, actions);
+            // Array elements and repairs need the details to continue.
+            let needed = self.target.is_some()
+                || self
+                    .focus
+                    .is_some_and(|id| page.rows[id].concrete_path.is_some());
+            let drawn = egui::CollapsingHeader::new("Details of the selected variable")
+                .id_salt("symbol-details")
+                .open(needed.then_some(true))
+                .show(ui, |ui| self.inspector(ui, page, measuring, actions));
+            let height = drawn.header_response.rect.height()
+                + drawn.body_response.map_or(0.0, |body| body.rect.height());
+            if (height - self.details_height).abs() > 1.0 {
+                self.details_height = height;
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let count = if side_tree { 3 } else { 2 };
@@ -1152,7 +1206,50 @@ impl Explorer {
                         );
                 });
             }
-            self.inspector(&mut columns[count - 1], page, actions);
+            self.inspector(&mut columns[count - 1], page, measuring, actions);
+        });
+    }
+
+    /// Result pages, only if there are several, and the reference check.
+    fn footer(&mut self, ui: &mut egui::Ui, page: &Page, actions: &mut Actions) {
+        let offset = page.request.offset;
+        ui.horizontal_wrapped(|ui| {
+            if page.total > PAGE_SIZE {
+                if ui
+                    .add_enabled(offset > 0, icon_button(ToolbarIcon::Older, "Previous"))
+                    .clicked()
+                {
+                    actions.page = Some(offset.saturating_sub(PAGE_SIZE));
+                }
+                ui.label(format!(
+                    "{}–{} of {}",
+                    (offset + 1).min(page.total),
+                    offset + page.candidates.len(),
+                    page.total
+                ));
+                if ui
+                    .add_enabled(
+                        offset + PAGE_SIZE < page.total,
+                        icon_button(ToolbarIcon::Newer, "Next"),
+                    )
+                    .clicked()
+                {
+                    actions.page = Some(offset + PAGE_SIZE);
+                }
+            }
+            if let Some(total) = self.compatible {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Reference check · all {total} compatible with this ELF"
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text("Saved measurements, aliases, profiles and datasets are checked against the firmware automatically.");
+            }
         });
     }
 
@@ -1194,112 +1291,145 @@ impl Explorer {
         page: &Page,
         c: &Candidate,
         tree: bool,
+        measuring: &Measuring,
         actions: &mut Actions,
     ) {
         let id = c.id;
         let row = &page.rows[id];
         let extra = page.index.owners.fields(self.view.ecu.as_deref(), &c.name);
+        let signal = c.selection.as_ref().and_then(|s| measuring.signal(s));
+        let here = signal.is_some_and(|signal| signal.shown_in(measuring.destination));
+        let measurable = self.target.is_none() && c.facts.is_ok();
         ui.horizontal(|ui| {
-            let width = ui.available_width() * 0.66;
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(width);
-                    if tree {
-                        self.expander(ui, page, id, actions);
-                    }
-                    if self.target.is_none() && c.facts.is_ok() {
-                        let mut marked = self.marked.contains(&id);
-                        if ui
-                            .checkbox(&mut marked, "")
-                            .accessible_name(format!("Select {}", c.name))
-                            .changed()
-                        {
-                            if marked {
-                                self.marked.insert(id);
-                            } else {
-                                self.marked.remove(&id);
-                            }
-                        }
-                    }
-                    let response = ui
-                        .add(
-                            egui::Button::selectable(
-                                self.focus == Some(id),
-                                highlighted(ui, c, &row.leaf, tree && row.depth > 0),
-                            )
-                            .truncate()
-                            .sense(egui::Sense::click_and_drag()),
+            let height = ui.spacing().interact_size.y;
+            let [names, types, rates] = columns(ui);
+            signal_list::cell(ui, names, height, |ui| {
+                if tree {
+                    self.expander(ui, page, id, actions);
+                }
+                if measurable {
+                    let mut ticked = here;
+                    let tick = ui
+                        .add_enabled(
+                            measuring.destination.is_some(),
+                            egui::Checkbox::without_text(&mut ticked),
                         )
-                        .on_hover_text(format!(
-                            "{}\n{} · {}\n{}",
-                            row.name, row.ty, row.address, c.hit.evidence
-                        ));
-                    if response.clicked() {
-                        self.focus = Some(id);
-                    }
-                    if response.drag_started() && c.facts.is_ok() {
-                        actions.drag = Some(id);
-                    }
-                    if self.scroll_target == Some(id) {
-                        response.scroll_to_me(None);
-                        self.scroll_target = None;
-                        self.focus = Some(id);
-                    }
-                    response.context_menu(|ui| {
-                        if ui
-                            .add(icon_button(ToolbarIcon::Copy, "Copy qualified path"))
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(c.name.clone());
-                            ui.close();
+                        .accessible_name(format!("Measure {}", c.name))
+                        .on_disabled_hover_text("Add a plot or value display to this page first.");
+                    let tick = match signal {
+                        Some(signal) => {
+                            tick.on_hover_text(format!("Shown in {}", signal.places_label()))
                         }
-                        if ui
-                            .add_enabled(
-                                !row.address.is_empty(),
-                                icon_button(ToolbarIcon::Copy, "Copy ELF address"),
-                            )
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(row.address.clone());
-                            ui.close();
-                        }
-                        if ui
-                            .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
-                            .clicked()
-                        {
-                            actions.reveal = Some(id);
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(
-                                c.facts.is_ok(),
-                                icon_button(ToolbarIcon::Add, &self.add_label),
-                            )
-                            .clicked()
-                        {
+                        None => tick.on_hover_text(&self.add_label),
+                    };
+                    if tick.changed() {
+                        if ticked {
                             actions.add = Some(id);
-                            ui.close();
+                        } else {
+                            actions.remove = signal.map(|signal| signal.key.clone());
                         }
-                    });
-                },
-            );
-            let ty = if extra.unit.is_empty() {
-                row.ty.clone()
-            } else {
-                format!("{} · {}", row.ty, extra.unit)
-            };
-            ui.add(egui::Label::new(ty).truncate())
-                .on_hover_text(match &c.facts {
-                    Ok(f) => format!("{} B · {}", f.bytes, f.representation),
-                    Err(e) => e.clone(),
+                    }
+                }
+                let response = ui
+                    .add(
+                        egui::Button::selectable(
+                            self.focus == Some(id),
+                            highlighted(ui, c, &row.leaf, tree && row.depth > 0),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text(format!(
+                        "{}\n{} · {}\n{}",
+                        row.name, row.ty, row.address, c.hit.evidence
+                    ));
+                if response.clicked() {
+                    self.focus = Some(id);
+                }
+                if response.double_clicked()
+                    && measurable
+                    && !here
+                    && measuring.destination.is_some()
+                {
+                    actions.add = Some(id);
+                }
+                if response.drag_started() && c.facts.is_ok() {
+                    actions.drag = Some(id);
+                }
+                if self.scroll_target == Some(id) {
+                    response.scroll_to_me(None);
+                    self.scroll_target = None;
+                    self.focus = Some(id);
+                }
+                response.context_menu(|ui| {
+                    if ui
+                        .add_enabled(
+                            measurable && !here && measuring.destination.is_some(),
+                            icon_button(ToolbarIcon::Add, &self.add_label),
+                        )
+                        .clicked()
+                    {
+                        actions.add = Some(id);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
+                        .clicked()
+                    {
+                        actions.reveal = Some(id);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(ToolbarIcon::Copy, "Copy qualified path"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(c.name.clone());
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            !row.address.is_empty(),
+                            icon_button(ToolbarIcon::Copy, "Copy ELF address"),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(row.address.clone());
+                        ui.close();
+                    }
                 });
+            });
+            if types > 0.0 {
+                signal_list::cell(ui, types, height, |ui| {
+                    let ty = if extra.unit.is_empty() {
+                        row.ty.clone()
+                    } else {
+                        format!("{} · {}", row.ty, extra.unit)
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(ty).weak()).truncate())
+                        .on_hover_text(match &c.facts {
+                            Ok(f) => format!("{} B · {}", f.bytes, f.representation),
+                            Err(e) => e.clone(),
+                        });
+                });
+            }
+            signal_list::cell(ui, rates, height, |ui| {
+                if let (Some(signal), Some(ecu)) = (signal, &measuring.ecu) {
+                    let path = signal.key.name();
+                    if let Some(event) = signal_list::rate_menu(ui, ecu, path, &measuring.daq) {
+                        actions.rate = Some((path.to_owned(), event));
+                    }
+                }
+            });
         });
-        ui.separator();
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui, page: &Page, actions: &mut Actions) {
+    fn inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        measuring: &Measuring,
+        actions: &mut Actions,
+    ) {
         let Some(id) = self.focus else {
             pane(ui, "Selection / availability", |ui| {
                 ui.label("Select a symbol to inspect its type and available actions.");
@@ -1307,6 +1437,10 @@ impl Explorer {
             return;
         };
         let row = &page.rows[id];
+        let signal = row
+            .selection
+            .as_ref()
+            .and_then(|selection| measuring.signal(selection));
         let extra = page
             .index
             .owners
@@ -1360,7 +1494,10 @@ impl Explorer {
                 } else {
                     &self.add_label
                 },
-                row.facts.is_ok(),
+                row.facts.is_ok()
+                    && (resolving
+                        || (measuring.destination.is_some()
+                            && !signal.is_some_and(|s| s.shown_in(measuring.destination)))),
             )
             .clicked()
             {
@@ -1437,6 +1574,14 @@ impl Explorer {
                 }
             };
             fact(ui, "ECU", self.view.ecu.as_deref().unwrap_or("Unassigned"));
+            if let Some(signal) = signal {
+                let rate = measuring
+                    .daq
+                    .event_of(signal.key.name())
+                    .map_or_else(|| "no rate set".into(), |e| measuring.daq.event_name(e));
+                fact(ui, "Measured", &rate);
+                fact(ui, "Shown in", &signal.places_label());
+            }
             fact(ui, "Type", &row.ty);
             fact(ui, "Unit", &extra.unit);
             if let Some(s) = &row.selection {

@@ -278,8 +278,9 @@ impl Default for MonitorView {
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
-    release_idle_indices, set_graphics_targets, take_graphics_additions, EcuMeasurements, EcuSetup,
-    MeasureInputs, MeasureRequest,
+    release_idle_indices, set_graphics_targets, set_measured_signals, take_graphics_additions,
+    take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs,
+    MeasureRequest, SignalPlace,
 };
 
 #[derive(Clone)]
@@ -2504,7 +2505,10 @@ impl ProjectPages {
     pub(crate) fn xcp_signals_outside(
         &self,
         live: &[Panel],
-    ) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
+    ) -> Vec<(
+        SignalPlace,
+        Vec<canexus_core::measurement::xcp::XcpSignalKey>,
+    )> {
         let shown: HashSet<&str> = self
             .bindings
             .iter()
@@ -2515,14 +2519,19 @@ impl ProjectPages {
         self.model
             .pages()
             .iter()
-            .flat_map(|page| &page.widgets)
-            .filter(|widget| !shown.contains(widget.id.as_str()))
-            .filter(|widget| matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric"))
-            .filter_map(|widget| decode_plot(&widget.configuration, &self.directory).ok())
-            .flat_map(|preferences| preferences.bindings)
-            .filter_map(|binding| match binding {
-                crate::plot::SignalBinding::Xcp(binding) => binding.resolve(),
-                crate::plot::SignalBinding::Dbc(_) | crate::plot::SignalBinding::Canopen(_) => None,
+            .flat_map(|page| page.widgets.iter().map(move |widget| (page, widget)))
+            .filter(|(_, widget)| !shown.contains(widget.id.as_str()))
+            .filter(|(_, widget)| {
+                matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric")
+            })
+            .filter_map(|(page, widget)| {
+                let preferences = decode_plot(&widget.configuration, &self.directory).ok()?;
+                let place = SignalPlace {
+                    title: widget.title.clone(),
+                    page: Some(page.name.clone()),
+                    panel: None,
+                };
+                Some((place, preferences.xcp_signals()))
             })
             .collect()
     }
