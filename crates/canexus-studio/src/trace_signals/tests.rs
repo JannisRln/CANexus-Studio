@@ -673,3 +673,63 @@ fn raw_cells_show_exact_signal_bits_and_position() {
     assert!(raw.1.contains("payload too short"));
     assert_eq!(bits.0, "0|16");
 }
+
+#[test]
+fn j1939_frames_of_any_sender_are_decoded_filtered_and_bound_by_group() {
+    use crate::trace_filter_groups::{FilterGroups, FilterKind, Target};
+
+    let text = "BO_ 2364540158 EEC1: 8 ECU\n \
+         SG_ EngSpeed : 24|16@1+ (0.125,0) [0|8031] \"rpm\" ECU\n\
+         BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n";
+    let slots = vec![DbcSlot {
+        entry: Arc::new(
+            import_text(DbcSourceId::new(1), "j1939.dbc".into(), None, text, false).unwrap(),
+        ),
+        scope: ChannelScope::All,
+        enabled: true,
+    }];
+    let frame = |id: u32| {
+        let mut event = event(1, 0, &[]);
+        event.value = CanFrame::new(
+            CanId::extended(id).unwrap(),
+            CanFrameFlags::CLASSIC,
+            8,
+            &[0, 0, 0, 0, 32, 0, 0, 0],
+        )
+        .unwrap();
+        event
+    };
+    let (engine, other, foreign) = (frame(0x0CF0_0400), frame(0x18F0_0401), frame(0x0CF0_0500));
+    let (message, _, list) = entries(decode_frame(&slots, &engine, 8));
+    assert_eq!(message, "EEC1");
+    assert_eq!(list[0].line(), "EngSpeed = 1024 rpm");
+    assert_eq!(decode_frame(&slots, &foreign, 8), FrameSignals::NoMatch);
+    let found = find_message(&slots, other.channel, other.value.id())
+        .unwrap()
+        .1;
+    assert_eq!(
+        parameter_group_line(found, other.value.id()).as_deref(),
+        Some("J1939 PGN 61444 (F004) · from 01 · priority 6")
+    );
+
+    // A signal taken from a frame names the definition, so it also binds in
+    // displays and selects the group of every sender.
+    let target = signal_target(&engine, &slots, "EngSpeed").unwrap();
+    assert_eq!(target.id, 0x0CF0_04FE);
+    let mut groups = FilterGroups::default();
+    groups.add_to_kind(FilterKind::Pass, &[target]).unwrap();
+    let signal = groups.compile(&slots).unwrap();
+    assert!(signal.matches(&slots, &engine) && signal.matches(&slots, &other));
+    assert!(!signal.matches(&slots, &foreign));
+
+    // A frame rule keeps its exact identifier and separates the senders.
+    let mut groups = FilterGroups::default();
+    groups
+        .add_to_kind(FilterKind::Stop, &[Target::frame(&engine)])
+        .unwrap();
+    let exact = groups.compile(&slots).unwrap();
+    assert!(!exact.matches(&slots, &engine) && exact.matches(&slots, &other));
+
+    let focus = SignalFocus::new(&engine, &slots, "EngSpeed").unwrap();
+    assert!(focus.resolve(&engine, &slots).is_some());
+}

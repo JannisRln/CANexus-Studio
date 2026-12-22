@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-046 — J1939 signals decoded by PGN (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/adoring-pasteur-dn4jom`; base `09f322d`. Owned scope: `measurement/runtime/catalog.rs`, frame selection of the decoder in `measurement/runtime.rs`, J1939 flag in `dbc/import.rs`, DBC matching in Studio `trace_signals.rs`, `trace_signal_filter.rs` and `trace_filter_groups.rs`. REQ-J1939-008 partial, [DEV-DEC-073](DECISIONS.md).
+- Implemented: J1939 definitions match frames of any source address, priority and destination; see [DEV-046](DEV-046-j1939-integration.md#pgn-matching-package-c-first-increment-2026-12-22). Plots and value displays keep the values of different controllers apart.
+- Tests: four rule tests in `catalog.rs`, `controllers_sending_one_parameter_group_get_separate_series`, `j1939_frames_of_any_sender_are_decoded_filtered_and_bound_by_group`.
+- Owner file (not in the repository): all 546 definitions are found for another source address; one lookup takes about 61 ns (release build, cloud container, 1 million lookups).
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets, the Core `publication-benchmark` targets and project state passed. No manual check in the running application.
+- Remaining: multi-packet messages in Trace, triggers, scripts and message timing by PGN, manual check in the running application, native Windows check, real bus, CI.
+
 ## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.
@@ -7,7 +16,7 @@
 - Tests: `dbc_vector_files.rs`, `virtual_signals_reports_read_and_import_errors_before_capture`, `unknown_frames_show_payload_without_dbc_notice`.
 - Owner files (not in the repository): four import without a finding. The J1939 file imports 546 messages and 3734 signals; it reports 110 signals beyond their message length and 35 repeated names.
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2925 passed, 0 failed, 63 ignored), project state. No manual check in the running application.
-- Remaining: PGN matching for J1939 DBCs in Trace (DEV-046), native Windows check, CI.
+- Merged as [#553](https://github.com/JannisRln/CANexus-Studio/pull/553); Windows and Linux CI passed on the PR and on main (`3fbbbfe`).
 
 ## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
 

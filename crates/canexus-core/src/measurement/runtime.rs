@@ -22,7 +22,7 @@ use super::{
     },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -37,7 +37,7 @@ use crate::{
     dbc::{
         import::{DbcMessage, DbcSignal, DbcValueEntry},
         signal::DbcValueType,
-        DbcCatalog, DbcSourceId,
+        DbcSourceId,
     },
     event::{ChannelId, Observed, RawEventId},
     ingest::{SharedBatch, WeakBatch},
@@ -49,12 +49,13 @@ use crate::{
         MeasurementReading, MeasurementSample, MeasurementScalar, MeasurementSessionId,
         MeasurementSourceId, ReplaySessionId, SampleProvenance,
     },
+    protocol_plugin::j1939::Pgn,
     time::{ClockDomainId, EventTimestamp},
     SourceId,
 };
 
 pub mod catalog;
-use catalog::{build_catalog, DbcSet};
+use catalog::{find_message, parameter_group, DbcSet};
 
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
@@ -75,8 +76,6 @@ pub const XCP_PER_CHUNK: usize = 4096;
 /// Dynamic strings and value table storage per selection or bus series.
 /// XCP logical selectors have independent artifact and selector bounds.
 pub const METADATA_BYTES: usize = 64 * 1024;
-/// Limit the decoder's derived lookup tables independently of bus cardinality.
-const CACHED_CATALOGS: usize = 32;
 /// `Sample::label` of a sample without value-table label.
 pub const NO_LABEL: u32 = u32::MAX;
 
@@ -427,20 +426,29 @@ pub enum SelectError {
     LimitReached,
 }
 
-/// Bus a series was observed on: capture source and channel.
+/// Origin of a series: capture source, channel and J1939 sender.
+///
+/// Several J1939 controllers may send the same parameter group. Their values
+/// are separate series and never mixed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Bus {
     /// Runtime source identifier.
     pub source: u64,
     /// Channel local to that source.
     pub channel: u32,
+    /// Source address of the sender, for J1939 definitions only.
+    pub sender: Option<u8>,
 }
 
 impl Bus {
-    /// Short label such as `src1/ch0`.
+    /// Short label such as `src1/ch0` or `src1/ch0/SA 21`.
     #[must_use]
     pub fn label(self) -> String {
-        format!("src{}/ch{}", self.source, self.channel)
+        let mut label = format!("src{}/ch{}", self.source, self.channel);
+        if let Some(sender) = self.sender {
+            label.push_str(&format!("/SA {sender:02X}"));
+        }
+        label
     }
 }
 
@@ -747,6 +755,10 @@ impl StoreState {
         event: &Observed<CanFrame>,
         includes: impl Fn(&SignalKey) -> bool,
     ) -> Option<f64> {
+        let id = event.value.id();
+        // A J1939 series is named by its definition, not by the frame.
+        let definition =
+            find_message(&self.dbc, event.channel, id).map_or(id, |(_, found)| found.can_id);
         self.series
             .iter()
             .filter(|series| {
@@ -757,7 +769,7 @@ impl StoreState {
                         .meta
                         .key
                         .as_dbc()
-                        .is_some_and(|key| key.message == event.value.id())
+                        .is_some_and(|key| key.message == definition)
                         || series
                             .meta
                             .key
@@ -1091,6 +1103,7 @@ impl StoreState {
             let bus = Bus {
                 source: event_id.source.get(),
                 channel: channel.get(),
+                sender: None,
             };
             let source = MeasurementSourceId {
                 session,
@@ -1153,8 +1166,10 @@ impl StoreState {
 pub struct Decoder {
     revision: Option<u64>,
     dbc: Option<Arc<DbcSet>>,
-    catalogs: HashMap<(SourceId, ChannelId), Option<DbcCatalog<Arc<DbcMessage>>>>,
+    /// Selected signals by the identifier of their definition.
     wanted: HashMap<CanId, Vec<SignalKey>>,
+    /// Parameter groups of the wanted J1939 definitions.
+    wanted_groups: HashSet<Pgn>,
     frame_routes: HashMap<(ChannelId, CanId), Vec<FrameRoute>>,
 }
 
@@ -1178,7 +1193,6 @@ impl Decoder {
         // Index only wanted message IDs. Rebuild on every plan change, even
         // when the underlying resources are still the same snapshot.
         self.revision = Some(state.revision);
-        self.catalogs.clear();
         self.dbc = Some(Arc::clone(&state.dbc));
         self.wanted.clear();
         for meta in &state.selection {
@@ -1189,6 +1203,17 @@ impl Decoder {
                     .push(meta.key.clone());
             }
         }
+        self.wanted_groups = state
+            .dbc
+            .iter()
+            .flat_map(|slot| {
+                self.wanted
+                    .keys()
+                    .filter_map(|id| slot.entry.message(*id))
+                    .filter(|message| message.j1939)
+            })
+            .filter_map(|message| Some(parameter_group(message.can_id)?.pgn))
+            .collect();
         self.frame_routes.clear();
         let selected: HashMap<_, _> = state
             .selection
@@ -1259,38 +1284,36 @@ impl Decoder {
                     route.decode(state, event, t);
                 }
             }
-            let Some(targets) = self.wanted.get(&frame.id()) else {
+            let id = frame.id();
+            let wanted = self.wanted.contains_key(&id)
+                || (!self.wanted_groups.is_empty()
+                    && parameter_group(id)
+                        .is_some_and(|header| self.wanted_groups.contains(&header.pgn)));
+            if !wanted {
                 continue;
-            };
-            let key = (event.id.source, event.channel);
-            let dbc = &self.dbc;
-            if self.catalogs.len() >= CACHED_CATALOGS && !self.catalogs.contains_key(&key) {
-                // A source/channel stream must not grow the derived cache indefinitely.
-                // Discarding an index never invalidates the immutable DBC snapshot.
-                self.catalogs.clear();
             }
-            let catalog = self.catalogs.entry(key).or_insert_with(|| {
-                dbc.as_ref().and_then(|set| {
-                    build_catalog(set, key.0, key.1, self.wanted.keys().copied()).ok()
-                })
-            });
-            let Some(interpretation) = catalog
+            let Some((slot, definition)) = self
+                .dbc
                 .as_ref()
-                .and_then(|catalog| catalog.default_interpretation(event))
+                .and_then(|slots| find_message(slots, event.channel, id))
             else {
                 continue;
             };
-            let dbc_id = interpretation.dbc_source;
+            let Some(targets) = self.wanted.get(&definition.can_id) else {
+                continue;
+            };
+            let dbc_id = slot.entry.id;
             let matches_resource = |target: &SignalKey| target.dbc_source() == Some(dbc_id);
             if !targets.iter().any(matches_resource) {
                 continue;
             }
-            let Ok(outcomes) = interpretation.definition.decode_signals(frame) else {
+            let Ok(outcomes) = definition.message.decode_signals(frame) else {
                 continue;
             };
             let bus = Bus {
                 source: event.id.source.get(),
                 channel: event.channel.get(),
+                sender: definition.sender(id),
             };
             for outcome in outcomes {
                 for target in targets.iter().filter(|target| {
@@ -1385,6 +1408,7 @@ impl FrameRoute {
         let bus = Bus {
             source: event.id.source.get(),
             channel: event.channel.get(),
+            sender: None,
         };
         self.source.decode(&event.value, &mut |signal, reading| {
             let Some(Some(selection)) = self.targets.get(signal) else {
@@ -2197,6 +2221,68 @@ mod tests {
 
     fn series<'a>(state: &'a StoreState, key: &SignalKey) -> &'a Series {
         state.series.iter().find(|s| &s.meta.key == key).unwrap()
+    }
+
+    #[test]
+    fn controllers_sending_one_parameter_group_get_separate_series() {
+        let text = "BO_ 2364540158 EEC1: 8 ECU\n \
+             SG_ EngSpeed : 24|16@1+ (0.125,0) [0|8031] \"rpm\" ECU\n\
+             BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n";
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "j1939".into(), None, text, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let dbc = library.snapshot();
+        let mut state = StoreState::new(8);
+        state.set_dbc(Arc::clone(&dbc));
+        let key = select(
+            &mut state,
+            &dbc,
+            CanId::extended(0x0CF0_04FE).unwrap(),
+            "EngSpeed",
+        );
+        let frame = |id: u32, speed: u8| {
+            CanFrame::new(
+                CanId::extended(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                8,
+                &[0, 0, 0, 0, speed, 0, 0, 0],
+            )
+            .unwrap()
+        };
+        let events = [
+            observed(frame(0x0CF0_0400, 32), 0, 0, 0),
+            observed(frame(0x0CF0_0401, 64), 0, 10, 1),
+            observed(frame(0x0CF0_0400, 33), 0, 20, 2),
+            observed(frame(0x0CF0_0500, 99), 0, 30, 3),
+        ];
+        Decoder::default().process(&mut state, &events);
+        let found: Vec<_> = state
+            .series()
+            .iter()
+            .map(|series| {
+                assert_eq!(series.meta.key, key);
+                (
+                    series.bus.label(),
+                    series.samples().len(),
+                    series.latest().unwrap().value(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("src1/ch0/SA 00".to_owned(), 2, 1056.0),
+                ("src1/ch0/SA 01".to_owned(), 1, 2048.0)
+            ]
+        );
+        // A Trace selection finds the sample of its own sender.
+        assert!(state.time_for_event(&events[1]).is_some());
+        assert!(state.time_for_event(&events[3]).is_none());
     }
 
     #[test]

@@ -48,6 +48,12 @@ impl Pgn {
         self.0
     }
 
+    /// Reports whether the group is manufacturer specific (proprietary A, A2
+    /// or B): its content depends on the sending controller.
+    pub const fn is_proprietary(self) -> bool {
+        matches!(self.0, 0xef00 | 0x1ef00 | 0xff00..=0xffff | 0x1ff00..=0x1ffff)
+    }
+
     /// Reports whether the PDU format carries a destination address.
     pub const fn is_pdu1(self) -> bool {
         (self.0 >> 8) & 0xff < 240

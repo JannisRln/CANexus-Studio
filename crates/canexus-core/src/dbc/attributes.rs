@@ -26,6 +26,10 @@ pub const MAX_CYCLE_TIME_MS: i64 = 3_600_000;
 
 /// Name of the conventional message cycle-time attribute (milliseconds).
 pub const CYCLE_TIME_ATTRIBUTE: &str = "GenMsgCycleTime";
+/// Name of the message attribute that states the frame format, e.g. `J1939PG`.
+pub const FRAME_FORMAT_ATTRIBUTE: &str = "VFrameFormat";
+/// Name of the network attribute that states the protocol, e.g. `J1939`.
+pub const PROTOCOL_TYPE_ATTRIBUTE: &str = "ProtocolType";
 
 /// Object kind an attribute definition applies to.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

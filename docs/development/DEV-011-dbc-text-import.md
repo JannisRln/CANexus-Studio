@@ -38,4 +38,4 @@ Owner report: five DBC files open in CANalyzer; two failed here and three showed
 
 The CLI accepts DBC files up to 16 MiB like the desktop (was 1 MiB). Tests: [`dbc_vector_files.rs`](../../crates/canexus-core/tests/dbc_vector_files.rs).
 
-Open: a J1939 DBC loads, but Trace and signal displays match exact CAN identifiers. Matching by PGN for any source address belongs to [DEV-046](DEV-046-j1939-integration.md) work package C.
+J1939 definitions match by PGN since [DEV-046](DEV-046-j1939-integration.md#pgn-matching-package-c-first-increment-2026-12-22).

@@ -3,8 +3,8 @@
 //! A [`DbcLibrary`] owns an ordered list of imported DBC files. The order is
 //! the priority order of the DEV-035 [`canexus_core::dbc::DbcCatalog`]: when several enabled
 //! DBCs define the same message ID on a channel, the first one wins. Each DBC
-//! applies to all channels or to one channel ([`ChannelScope`]); a catalog is
-//! built per observed `(source, channel)` pair by [`build_catalog`].
+//! applies to all channels or to one channel ([`ChannelScope`]); [`find_message`]
+//! selects the definition of a frame.
 //!
 //! Files are read and parsed on a background thread ([`DbcLoadJob`]); the UI
 //! thread only polls the result. Source files are never modified
@@ -24,7 +24,7 @@ use canexus_core::dbc::{
 };
 pub use canexus_core::measurement::runtime::catalog::*;
 #[cfg(test)]
-use canexus_core::{can::CanId, event::ChannelId, SourceId};
+use canexus_core::{can::CanId, event::ChannelId};
 use canexus_project::RevisionedInput;
 
 /// Built-in demo DBC matching the virtual capture fixtures (fabricated text).
@@ -153,14 +153,7 @@ impl DbcLoadJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canexus_core::{
-        can::{CanFrame, CanFrameFlags},
-        dbc::import::MAX_MESSAGES,
-        event::{EventDirection, Observed, RawEventId},
-        time::{
-            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
-        },
-    };
+    use canexus_core::dbc::import::MAX_MESSAGES;
     use std::fmt::Write as _;
 
     fn entry(id: u64, text: &str) -> DbcEntry {
@@ -256,30 +249,8 @@ mod tests {
         assert_eq!(shadowed_by(&slots, 1, id), Some(0));
         assert_eq!(shadowed_by(&slots, 0, id), None);
 
-        let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[1, 2]).unwrap();
         let probe = |channel: u32, slots: &DbcSet| {
-            let channel = ChannelId::new(channel);
-            let catalog =
-                build_catalog(slots, SourceId::new(1), channel, [id].into_iter()).unwrap();
-            let observed = Observed {
-                id: RawEventId {
-                    source: SourceId::new(1),
-                    sequence: 0,
-                },
-                channel,
-                timestamp: EventTimestamp::new(
-                    0,
-                    ClockDomainId::new(1),
-                    TimestampResolution::new(1, 1).unwrap(),
-                    TimestampOrigin::Synthetic,
-                    TimestampQuality::Uncorrelated,
-                ),
-                direction: EventDirection::Rx,
-                value: frame,
-            };
-            catalog
-                .default_interpretation(&observed)
-                .map(|i| i.dbc_source)
+            find_message(slots, ChannelId::new(channel), id).map(|(slot, _)| slot.entry.id)
         };
         assert_eq!(probe(0, &slots), Some(first));
         // After moving the second DBC up it wins on channel 0 only.

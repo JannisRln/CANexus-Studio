@@ -24,9 +24,11 @@ use canexus_core::{
         signal::{DbcByteOrder, DbcDecodeError, DbcRawValue, DbcSignalLayout, DbcSignalRaw},
     },
     event::{ChannelId, Observed, RawEventId},
+    protocol_plugin::j1939::Header,
     SourceId,
 };
 
+pub(crate) use crate::dbc_library::find_message;
 use crate::dbc_library::{DbcMessageRef, DbcSlot};
 
 /// Most frames expanded at once in one view; the oldest expansion is dropped.
@@ -56,20 +58,6 @@ pub(crate) const DISCLOSURE_WIDTH: f32 = 22.0;
 
 /// Identity of an expandable row: source and first sequence of the row.
 pub(crate) type FrameKey = (SourceId, u64);
-
-/// First enabled DBC in priority order whose scope covers `channel` and that
-/// defines `id`; the one rule shared by the Name column, the Signals catalog,
-/// the Inspector and expanded rows.
-pub(crate) fn find_message(
-    slots: &[DbcSlot],
-    channel: ChannelId,
-    id: CanId,
-) -> Option<(&DbcSlot, &DbcMessageRef)> {
-    slots
-        .iter()
-        .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
-        .find_map(|slot| slot.entry.message(id).map(|message| (slot, message)))
-}
 
 /// One decoded (or failed) signal ready for display.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +242,7 @@ pub(crate) fn alternative_frames(
         .iter()
         .enumerate()
         .filter(|(_, slot)| slot.enabled && slot.scope.applies_to(event.channel))
-        .filter_map(|(index, slot)| slot.entry.message(id).map(|found| (index, slot, found)))
+        .filter_map(|(index, slot)| slot.entry.match_frame(id).map(|found| (index, slot, found)))
         .skip(1)
         .map(|(index, slot, found)| {
             let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
@@ -280,7 +268,9 @@ pub(crate) fn alternative_count(slots: &[DbcSlot], event: &Observed<CanFrame>) -
     slots
         .iter()
         .filter(|slot| {
-            slot.enabled && slot.scope.applies_to(event.channel) && slot.entry.message(id).is_some()
+            slot.enabled
+                && slot.scope.applies_to(event.channel)
+                && slot.entry.match_frame(id).is_some()
         })
         .count()
         .saturating_sub(1)
@@ -384,15 +374,14 @@ impl SignalFocus {
         event: &Observed<CanFrame>,
         slots: &'a [DbcSlot],
     ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
-        if self.observation != event.id
-            || self.target.channel != Some(event.channel.get())
-            || self.target.id != event.value.id().raw()
-            || self.target.extended != event.value.id().is_extended()
-        {
+        if self.observation != event.id || self.target.channel != Some(event.channel.get()) {
             return None;
         }
         let (slot, message) = find_message(slots, event.channel, event.value.id())?;
-        if self.revision != InterpretationRevision::of(slot) {
+        if self.revision != InterpretationRevision::of(slot)
+            || self.target.id != message.can_id.raw()
+            || self.target.extended != message.can_id.is_extended()
+        {
             return None;
         }
         let name = self.target.dbc.as_ref()?.signal.as_deref()?;
@@ -1194,14 +1183,8 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
 }
 
 fn signal_target(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Target> {
-    let (slot, _) = find_message(slots, event.channel, event.value.id())?;
-    Target::from_dbc(
-        slot,
-        event.value.id(),
-        Some(name),
-        Some(event.channel.get()),
-    )
-    .ok()
+    let (slot, message) = find_message(slots, event.channel, event.value.id())?;
+    Target::from_dbc(slot, message.can_id, Some(name), Some(event.channel.get())).ok()
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).
@@ -1216,6 +1199,22 @@ pub(crate) fn message_doc_lines(message: &DbcMessageRef) -> Vec<String> {
         lines.push(format!("Description: {description}"));
     }
     lines
+}
+
+/// PGN and addresses of a frame decoded as a J1939 parameter group, so that
+/// controllers sending the same group can be told apart.
+fn parameter_group_line(message: &DbcMessageRef, id: CanId) -> Option<String> {
+    let header = Header::decode(id).filter(|_| message.j1939)?;
+    let destination = header
+        .destination
+        .map_or_else(String::new, |address| format!(" to {address:02X}"));
+    Some(format!(
+        "J1939 PGN {} ({:04X}) · from {:02X}{destination} · priority {}",
+        header.pgn.raw(),
+        header.pgn.raw(),
+        header.source,
+        header.priority
+    ))
 }
 
 pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, slots: &[DbcSlot]) {
@@ -1237,6 +1236,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
             ui.label(format!("DBC message {message}"));
             ui.label(format!("DBC origin {origin}"));
             if let Some((_, message_ref)) = find_message(slots, event.channel, event.value.id()) {
+                if let Some(line) = parameter_group_line(message_ref, event.value.id()) {
+                    ui.label(line);
+                }
                 for line in message_doc_lines(message_ref) {
                     ui.add(egui::Label::new(line).wrap());
                 }
