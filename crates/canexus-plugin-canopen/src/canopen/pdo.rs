@@ -234,11 +234,15 @@ pub struct Decoded<'a> {
 impl Decoded<'_> {
     /// Iterates real values in mapping order, skipping dummy fields.
     pub fn samples(&self) -> impl Iterator<Item = Sample> + '_ {
-        self.fields
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| sample(self.payload, (index + 1) as u8, field))
+        samples(self.payload, self.fields)
     }
+}
+
+fn samples(payload: u64, fields: &[Field]) -> impl Iterator<Item = Sample> + '_ {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, field)| sample(payload, (index + 1) as u8, field))
 }
 
 /// Pure encoding failure. No frame has been sent.
@@ -419,10 +423,32 @@ impl Mapping {
         observation: &Observed<CanFrame>,
         at: Duration,
     ) -> Result<Option<Decoded<'_>>, DecodeError> {
-        let frame = &observation.value;
+        if observation.id.source != self.route.source || observation.channel != self.route.channel {
+            return Ok(None);
+        }
+        Ok(self.payload(&observation.value)?.map(|payload| Decoded {
+            route: self.route,
+            revision: self.revision,
+            evidence: Evidence::new(observation, at, ()),
+            payload,
+            fields: &self.fields,
+        }))
+    }
+
+    /// Decodes the values of a frame whose source and channel the caller has
+    /// already matched. The rules of [`decode`](Self::decode) apply otherwise.
+    pub fn decode_frame(
+        &self,
+        frame: &CanFrame,
+    ) -> Result<Option<impl Iterator<Item = Sample> + '_>, DecodeError> {
+        Ok(self
+            .payload(frame)?
+            .map(|payload| samples(payload, &self.fields)))
+    }
+
+    /// The validated payload of a matching frame.
+    fn payload(&self, frame: &CanFrame) -> Result<Option<u64>, DecodeError> {
         if !self.route.enabled
-            || observation.id.source != self.route.source
-            || observation.channel != self.route.channel
             || frame.id() != self.route.id
             || frame.flags().format != CanFormat::Classic
             || frame.flags().remote
@@ -454,13 +480,7 @@ impl Mapping {
                 }
             }
         }
-        Ok(Some(Decoded {
-            route: self.route,
-            revision: self.revision,
-            evidence: Evidence::new(observation, at, ()),
-            payload,
-            fields: &self.fields,
-        }))
+        Ok(Some(payload))
     }
 
     /// Encodes exactly one value for every real slot, in mapping order.

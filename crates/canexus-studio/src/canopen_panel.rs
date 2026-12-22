@@ -164,6 +164,16 @@ impl CanopenPanel {
         }
     }
 
+    /// EDS/DCF assignments currently shown in this explorer.
+    pub(crate) fn device_bindings(&self) -> &[DeviceBinding] {
+        self.descriptions.bindings()
+    }
+
+    /// Whether the user imported an assigned description since the last call.
+    pub(crate) fn take_reimported(&mut self) -> bool {
+        self.descriptions.take_reimported()
+    }
+
     /// Only view settings are restored; the shared network and live session stay intact.
     pub(crate) fn restore_view_preferences(&mut self, preferences: ViewPreferences) {
         self.address = Address::new(preferences.index, preferences.subindex);
