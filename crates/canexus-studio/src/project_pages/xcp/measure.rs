@@ -7,11 +7,11 @@
 //! opts in with `[daq] start = "with_measurement"`, with the measurement and
 //! is retried with bounded back-off while the ECU does not answer.
 //!
-//! Every start needs the explicit confirmation of this application session
-//! for the exact ECU, route, firmware revision and identity check: exclusive
-//! bench access and FREE_DAQ (and, without an identity check, measuring
-//! without identity proof). Nothing is stored in the project. The capture
-//! worker still checks the TX gate, route, capture evidence and plan.
+//! Defining the ECU and measuring with transmission enabled on its channel
+//! authorizes XCP on that route (DEV-DEC-057). Signals without a rate are
+//! polled with SHORT_UPLOAD. A connection test sends CONNECT and DISCONNECT
+//! only and needs just the route. The capture worker still checks the TX
+//! gate, route, capture evidence and plan.
 
 use std::{
     collections::BTreeMap,
@@ -19,9 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use canexus_core::{
-    can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey, xcp::daq::ListSpec,
-};
+use canexus_core::{event::ChannelId, measurement::xcp::XcpSignalKey, xcp::daq::ListSpec};
 use canexus_project::xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
@@ -29,7 +27,7 @@ use eframe::egui;
 use super::{
     artifact_index,
     dynamic::{self, Build},
-    Selection, MAX_SELECTIONS,
+    routes, signal_list, Selection, MAX_SELECTIONS,
 };
 use crate::{
     capture::TxLink,
@@ -61,7 +59,7 @@ struct Ready {
 struct Sent {
     probe: Probe,
     signals: Vec<XcpSignalKey>,
-    events: Vec<u16>,
+    events: Vec<Option<u16>>,
 }
 
 /// Quiet time before changed signals or rates restart a running DAQ, so
@@ -80,12 +78,14 @@ fn settled<T: PartialEq>(pending: &mut Option<(T, Instant)>, wanted: T, now: Ins
 }
 
 /// Signals and event channels a restart would measure.
-type Wanted = (Vec<XcpSignalKey>, Vec<u16>);
+type Wanted = (Vec<XcpSignalKey>, Vec<Option<u16>>);
 
 /// Why an ECU cannot measure yet; shown with a pointer to the setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Blocker {
     NoSignals,
+    /// Every shown signal of the ECU belongs to another firmware file.
+    OtherFirmware,
     Setup(String),
     NotRunning,
     NotTransmitting(String),
@@ -95,6 +95,7 @@ impl Blocker {
     fn text(&self) -> &str {
         match self {
             Self::NoSignals => "Add signals of this ECU to a plot or value display.",
+            Self::OtherFirmware => "The shown signals belong to another firmware. Symbol Explorer, Measured: choose Use current firmware.",
             Self::Setup(text) | Self::NotTransmitting(text) => text,
             Self::NotRunning => "Start the measurement to measure this ECU.",
         }
@@ -118,8 +119,33 @@ struct Ecu {
     retry_at: Option<Instant>,
     backoff: Duration,
     note: Option<String>,
+    test: Test,
+    /// Polled variables the ECU refused to read in the running session.
+    refused: usize,
+    /// `view` as a sentence.
+    text: String,
     /// Last evaluation, for the status bar and details.
     view: View,
+}
+
+/// Connection test of one ECU: CONNECT and DISCONNECT on its saved route.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Test {
+    #[default]
+    Never,
+    Requested,
+    Running(Probe),
+    Done(StatusKind, String),
+}
+
+impl Test {
+    fn active(&self) -> bool {
+        matches!(self, Self::Requested | Self::Running(_))
+    }
+
+    fn done(kind: StatusKind, text: impl Into<String>) -> Self {
+        Self::Done(kind, text.into())
+    }
 }
 
 /// Display state of one ECU.
@@ -180,6 +206,13 @@ fn can_name(channel: ChannelId) -> String {
     format!("CAN {}", channel.get() + 1)
 }
 
+fn transmission_off(channel: ChannelId) -> String {
+    format!(
+        "XCP needs transmission on {}: set it to Receive + Transmit in the measurement setup and restart the measurement.",
+        can_name(channel)
+    )
+}
+
 /// Applies unsaved rates like unsaved signals: at once. Everything else that
 /// decides what may be sent to which ECU (route, firmware, identity, address
 /// ranges, start mode) is used only as saved.
@@ -207,28 +240,11 @@ fn assess(
         .elf
         .clone()
         .ok_or_else(|| setup("Choose the firmware ELF in the ECU setup."))?;
-    let transport = definition
-        .transport
-        .as_ref()
-        .ok_or_else(|| setup("Set the XCP route in the ECU setup."))?;
-    let channel = opened
-        .definition
-        .channels
-        .keys()
-        .position(|name| *name == transport.channel)
-        .and_then(|index| u32::try_from(index).ok())
-        .map(ChannelId::new)
-        .ok_or_else(|| setup("The ECU route uses a channel that is not in the project."))?;
-    let id = |raw: u32| {
-        if transport.extended {
-            CanId::extended(raw)
-        } else {
-            u16::try_from(raw).ok().and_then(CanId::standard)
-        }
-    };
-    let (Some(master), Some(slave)) = (id(transport.master_id), id(transport.slave_id)) else {
-        return Err(setup("The ECU route has invalid CAN IDs."));
-    };
+    let routes::Route {
+        channel,
+        master,
+        slave,
+    } = routes::route_of(definition, opened).map_err(setup)?;
     let signals: Vec<_> = {
         let mut keys: Vec<_> = shown
             .iter()
@@ -246,7 +262,14 @@ fn assess(
         keys
     };
     if signals.is_empty() {
-        return Err(Blocker::NoSignals);
+        let other = shown
+            .iter()
+            .any(|key| key.ecu().map(|ecu| ecu.as_str()) == Some(definition.id.as_str()));
+        return Err(if other {
+            Blocker::OtherFirmware
+        } else {
+            Blocker::NoSignals
+        });
     }
     if signals.len() > MAX_SELECTIONS {
         return Err(setup(&format!(
@@ -259,15 +282,13 @@ fn assess(
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
-    // One DAQ list per rate (event channel); signals without their own rate
-    // use the ECU's default event.
-    let events = signals
+    // One DAQ list per rate (event channel); signals without a rate of their
+    // own use the ECU's default event, and are polled if there is none.
+    let events: Vec<Option<u16>> = signals
         .iter()
         .map(|key| definition.daq.event_of(key.name()))
-        .collect::<Option<Vec<u16>>>()
-        .ok_or_else(|| setup("Set the default DAQ rate (event channel) in the ECU setup."))?;
-    let event = *events.iter().min().expect("at least one signal");
-    let mut distinct = events.clone();
+        .collect();
+    let mut distinct: Vec<u16> = events.iter().copied().flatten().collect();
     distinct.sort_unstable();
     distinct.dedup();
     if distinct.len() > canexus_core::xcp::dynamic_daq::MAX_LISTS {
@@ -292,14 +313,17 @@ fn assess(
             ))
         }
     };
-    let spec = ListSpec {
-        list: 0,
-        event,
-        prescaler: definition.daq.prescaler,
-        timestamp: definition.daq.timestamp,
+    let mode = match distinct.first() {
+        Some(&event) => Mode::Daq(ListSpec {
+            list: 0,
+            event,
+            prescaler: definition.daq.prescaler,
+            timestamp: definition.daq.timestamp,
+        }),
+        None => Mode::Poll(0),
     };
     let route = Probe {
-        mode: Mode::Daq(spec),
+        mode,
         identity: Some(identity),
         generation,
         source: crate::capture::SOURCE,
@@ -372,10 +396,164 @@ impl EcuMeasurements {
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
         self.shown.clone_from(&inputs.shown);
+        if let Some(ecu) = signal_list::take_test_request().and_then(|id| self.ecus.get_mut(&id)) {
+            ecu.test = Test::Requested;
+        }
         let now = Instant::now();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
             ecu.view = Self::step(ecu, definition, &inputs, ctx, now);
+            ecu.refused = inputs
+                .tx
+                .filter(|_| matches!(ecu.view, View::Measuring { .. }))
+                .map_or(0, |link| link.probe_status().1.refused);
+            ecu.text = view_text(definition, ecu);
+        }
+        signal_list::set_states(
+            inputs.tx.is_some() && inputs.generation != 0,
+            self.definitions
+                .iter()
+                .filter_map(|definition| {
+                    let ecu = self.ecus.get(&definition.id)?;
+                    Some(signal_list::EcuState {
+                        id: definition.id.clone(),
+                        measurement: (summary(&definition.id, &ecu.view).0, state_text(ecu)),
+                        test: match &ecu.test {
+                            Test::Done(kind, text) => Some((*kind, text.clone())),
+                            _ => None,
+                        },
+                        testing: ecu.test.active(),
+                    })
+                })
+                .collect(),
+        );
+    }
+
+    /// Advances a requested connection test. Returns the view while the test
+    /// uses the XCP connection.
+    fn step_test(
+        ecu: &mut Ecu,
+        definition: &EcuDefinition,
+        inputs: &Inputs<'_>,
+        link: &TxLink,
+        ctx: &egui::Context,
+    ) -> Option<View> {
+        const TESTING: View = View::Connecting("Testing connection");
+        let (armed, status) = link.probe_status();
+        match ecu.test {
+            Test::Running(probe) if status.probe == Some(probe) => {
+                if status.busy() {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return Some(TESTING);
+                }
+                ecu.test = match (&status.phase, status.reason) {
+                    (Phase::Verified(info), None) => {
+                        // Measure at once instead of waiting for the retry.
+                        ecu.retry_at = None;
+                        Test::done(
+                            StatusKind::Success,
+                            format!(
+                                "Connected: the ECU answers (XCP {}.x, MAX_CTO {}, MAX_DTO {}, DAQ {}).",
+                                info.protocol_major,
+                                info.max_cto,
+                                info.max_dto,
+                                if info.resources & canexus_core::xcp::daq::RESOURCE != 0 {
+                                    "available"
+                                } else {
+                                    "not available"
+                                },
+                            ),
+                        )
+                    }
+                    (Phase::Failed(reason), _) => Test::done(StatusKind::Error, reason.clone()),
+                    (_, reason) => Test::done(
+                        StatusKind::Error,
+                        reason.unwrap_or("The connection test ended early."),
+                    ),
+                };
+                None
+            }
+            // The worker has not taken the request yet.
+            Test::Running(_) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                Some(TESTING)
+            }
+            Test::Requested if status.busy() => {
+                let ours = ecu
+                    .sent
+                    .as_ref()
+                    .is_some_and(|sent| status.probe == Some(sent.probe));
+                if !ours {
+                    ecu.test = Test::done(
+                        StatusKind::Warning,
+                        "Another XCP session is running. Stop it to test this ECU.",
+                    );
+                } else if matches!(status.phase, Phase::Measuring { .. }) {
+                    ecu.test = Test::done(
+                        StatusKind::Success,
+                        "Connected: the ECU is being measured right now.",
+                    );
+                }
+                None
+            }
+            Test::Requested => {
+                let route = inputs
+                    .project
+                    .open_project()
+                    .ok_or("No project is open.")
+                    .and_then(|opened| routes::route_of(definition, opened));
+                let route = match route {
+                    Ok(route) => route,
+                    Err(reason) => {
+                        ecu.test = Test::done(StatusKind::Error, reason);
+                        return None;
+                    }
+                };
+                if !armed
+                    || !link
+                        .target()
+                        .transmit_channels()
+                        .contains(&route.channel.get())
+                {
+                    ecu.test = Test::done(StatusKind::Error, transmission_off(route.channel));
+                    return None;
+                }
+                let probe = Probe {
+                    mode: Mode::Check,
+                    identity: None,
+                    generation: inputs.generation,
+                    source: crate::capture::SOURCE,
+                    channel: route.channel,
+                    master: route.master,
+                    slave: route.slave,
+                    exclusive_confirmed: true,
+                    allocation_confirmed: false,
+                };
+                if status.probe == Some(probe) {
+                    // Same request as the last session: its old result would
+                    // look like the new one until the worker takes this one.
+                    if let Err(error) = link.send(TxCommand::XcpForget(probe)) {
+                        ecu.test =
+                            Test::done(StatusKind::Error, format!("Request not queued: {error:?}"));
+                        return None;
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return Some(TESTING);
+                }
+                match link.send(TxCommand::XcpProbe(probe)) {
+                    Ok(()) => {
+                        ecu.test = Test::Running(probe);
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        Some(TESTING)
+                    }
+                    Err(error) => {
+                        ecu.test =
+                            Test::done(StatusKind::Error, format!("Request not queued: {error:?}"));
+                        None
+                    }
+                }
+            }
+            Test::Never | Test::Done(..) => None,
         }
     }
 
@@ -402,12 +580,16 @@ impl EcuMeasurements {
             ecu.retry_at = None;
             ecu.backoff = Duration::ZERO;
             ecu.builder.clear();
+            if ecu.test.active() {
+                ecu.test = Test::done(StatusKind::Warning, "The measurement is not running.");
+            }
             return match ready {
                 Err(Blocker::NoSignals) => View::Idle,
                 Err(blocker) => View::Blocked(blocker),
                 Ok(_) => View::Blocked(Blocker::NotRunning),
             };
         };
+        let testing = Self::step_test(ecu, definition, inputs, link, ctx);
         let auto = definition.daq.start == DaqStart::WithMeasurement;
         let (armed, status) = link.probe_status();
         // The session this controller started is still the engine's.
@@ -477,6 +659,9 @@ impl EcuMeasurements {
                 }
             }
         }
+        if let Some(view) = testing {
+            return view;
+        }
         let ready = match ready {
             Ok(ready) => ready,
             Err(blocker) => {
@@ -500,10 +685,7 @@ impl EcuMeasurements {
         }
         let channel = ready.channel.get();
         if !armed || !link.target().transmit_channels().contains(&channel) {
-            return View::Blocked(Blocker::NotTransmitting(format!(
-                "Enable transmission on {} for this measurement.",
-                can_name(ready.channel)
-            )));
+            return View::Blocked(Blocker::NotTransmitting(transmission_off(ready.channel)));
         }
         if status.busy() {
             return View::OtherSession;
@@ -512,7 +694,7 @@ impl EcuMeasurements {
             if at > now {
                 ctx.request_repaint_after(at - now);
                 return View::Waiting(format!(
-                    "DAQ not started · retry in {} s",
+                    "not connected · retry in {} s",
                     (at - now).as_secs() + 1
                 ));
             }
@@ -526,18 +708,27 @@ impl EcuMeasurements {
             Build::Failed(message) => return View::Failed(message),
             Build::Ready(plan) => plan,
         };
-        let Mode::Daq(spec) = ready.key.route.mode else {
-            return View::Failed("Invalid DAQ settings".into());
+        let mode = match ready.key.route.mode {
+            Mode::Daq(spec) => Mode::Dynamic(spec, plan.id),
+            _ => Mode::Poll(plan.id),
         };
         // Defining the ECU with its XCP route in the project and measuring
         // with transmission enabled on that channel authorizes XCP, the
         // exclusive route and FREE_DAQ (DEV-DEC-057); no dialog is shown.
         let probe = Probe {
-            mode: Mode::Dynamic(spec, plan.id),
+            mode,
             exclusive_confirmed: true,
-            allocation_confirmed: true,
+            // FREE_DAQ is needed, and allowed, only with DAQ lists.
+            allocation_confirmed: matches!(mode, Mode::Dynamic(..)),
             ..ready.key.route
         };
+        if status.probe == Some(probe) {
+            // A retry repeats the ended request. Clear the old result first,
+            // or it would look like the end of the new session.
+            let _ = link.send(TxCommand::XcpForget(probe));
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return View::Connecting("Connecting");
+        }
         match link.send(TxCommand::XcpDynamic(probe, plan)) {
             Ok(()) => {
                 ecu.sent = Some(Sent {
@@ -716,22 +907,9 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
     }
 }
 
-/// Details menu of one ECU; returns the chosen action.
-fn details(
-    ui: &mut egui::Ui,
-    definition: &EcuDefinition,
-    ecu: &Ecu,
-    capturing: bool,
-) -> Option<Action> {
-    let id = definition.id.clone();
-    ui.strong(definition.name.as_deref().unwrap_or(&definition.id));
-    let mode = match definition.daq.start {
-        DaqStart::Manual => "DAQ starts on request",
-        DaqStart::WithMeasurement => "DAQ starts with the measurement",
-    };
-    ui.weak(mode);
-    let (kind, _, _) = summary(&id, &ecu.view);
-    let text = match &ecu.view {
+/// Current state of one ECU in a sentence.
+fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
+    match &ecu.view {
         View::Idle => "No signals of this ECU are shown.".to_owned(),
         View::Blocked(blocker) => blocker.text().to_owned(),
         View::Startable(n) => format!("{n} shown signals are ready to measure."),
@@ -752,6 +930,12 @@ fn details(
                     DaqStart::Manual => " The signals or rates changed: restart DAQ to apply them.",
                 });
             }
+            if ecu.refused > 0 {
+                text.push_str(&format!(
+                    " The ECU refused to read {} polled variables.",
+                    ecu.refused
+                ));
+            }
             if *unverified {
                 text.push_str(" No identity check is configured: the ECU could run other firmware. Set the EPK in the ECU setup.");
             }
@@ -759,7 +943,33 @@ fn details(
         }
         View::Waiting(text) | View::Failed(text) => text.clone(),
         View::OtherSession => "Another XCP session is running on this measurement.".to_owned(),
+    }
+}
+
+/// State with the reason of the last failed attempt.
+fn state_text(ecu: &Ecu) -> String {
+    match (&ecu.view, &ecu.note) {
+        (View::Waiting(text), Some(note)) => format!("{note} ({text})"),
+        _ => ecu.text.clone(),
+    }
+}
+
+/// Details menu of one ECU; returns the chosen action.
+fn details(
+    ui: &mut egui::Ui,
+    definition: &EcuDefinition,
+    ecu: &Ecu,
+    capturing: bool,
+) -> Option<Action> {
+    let id = definition.id.clone();
+    ui.strong(definition.name.as_deref().unwrap_or(&definition.id));
+    let mode = match definition.daq.start {
+        DaqStart::Manual => "DAQ starts on request",
+        DaqStart::WithMeasurement => "DAQ starts with the measurement",
     };
+    ui.weak(mode);
+    let (kind, _, _) = summary(&id, &ecu.view);
+    let text = view_text(definition, ecu);
     components::status(ui, kind, &text);
     if let Some(note) = ecu
         .note
@@ -778,12 +988,20 @@ fn details(
                 .show(ui, |ui| {
                     for (key, event) in signals.iter().zip(events) {
                         ui.monospace(key.name());
-                        ui.weak(definition.daq.event_name(*event));
+                        ui.weak(event.map_or_else(
+                            || "Polling".to_owned(),
+                            |event| definition.daq.event_name(event),
+                        ));
                         ui.end_row();
                     }
                 });
         });
     }
+    signal_list::connection_test(
+        ui,
+        &id,
+        (!capturing).then_some("Start the measurement first."),
+    );
     ui.separator();
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -857,6 +1075,7 @@ mod tests {
     fn summaries_never_claim_measurement_without_a_running_session() {
         for view in [
             View::Blocked(Blocker::NoSignals),
+            View::Blocked(Blocker::OtherFirmware),
             View::Startable(2),
             View::Preparing,
             View::Connecting("Connecting"),

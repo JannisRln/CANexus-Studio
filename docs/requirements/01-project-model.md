@@ -45,7 +45,7 @@ bitrate = 500000
 dbc = ["config/body.dbc", "config/network.dbc"]
 ```
 
-DBC files directly in the project folder and in its optional `dbc/` folder are found automatically and need no `resources.dbc` entry until they are assigned to a channel ([DEV-DEC-073](../development/DECISIONS.md)).
+DBC files directly in the project folder and in its optional `dbc/` folder are found automatically and need no `resources.dbc` entry until they are assigned to a channel ([DEV-DEC-074](../development/DECISIONS.md)).
 
 The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014](29-adr-014-modular-project-storage.md).
 

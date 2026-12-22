@@ -2,7 +2,7 @@
 //! addresses and no GNU build ID (bundled synthetic demo firmware).
 
 use canexus_firmware_debug::dwarf::{Catalog, Limits, Location};
-use canexus_firmware_debug::elf::{elf_build_id, elf_read_only_bytes};
+use canexus_firmware_debug::elf::{elf_build_id, elf_read_only_bytes, elf_writable_ranges};
 
 const ELF: &[u8] = include_bytes!("../../canexus-studio/assets/demo-firmware/demo_ecu.elf");
 
@@ -35,6 +35,20 @@ fn epk_is_read_from_read_only_flash_only() {
     // Ranges leaving the segment or of zero length are not identities.
     assert_eq!(elf_read_only_bytes(ELF, 0x8000_0030, 64), Ok(None));
     assert_eq!(elf_read_only_bytes(ELF, 0x8000_0014, 0), Ok(None));
+}
+
+#[test]
+fn writable_ranges_cover_ram_variables_but_not_flash() {
+    let ranges = elf_writable_ranges(ELF).unwrap();
+    let covered = |address: u64| {
+        ranges
+            .iter()
+            .any(|(start, length)| (*start..start + length).contains(&address))
+    };
+    assert!(covered(0x7000_0000) && covered(0x7000_0014), "{ranges:x?}");
+    assert!(!covered(0x8000_0014), "{ranges:x?}");
+    assert!(ranges.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0));
+    assert!(elf_writable_ranges(b"no elf").is_err());
 }
 
 fn u16_at(image: &[u8], at: usize) -> usize {
