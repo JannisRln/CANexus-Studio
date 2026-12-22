@@ -278,9 +278,9 @@ impl Default for MonitorView {
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
-    release_idle_indices, set_graphics_targets, set_measured_signals, take_graphics_additions,
-    take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs,
-    MeasureRequest, SignalPlace,
+    release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
+    take_graphics_additions, take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup,
+    MeasureInputs, MeasureRequest, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 
 #[derive(Clone)]

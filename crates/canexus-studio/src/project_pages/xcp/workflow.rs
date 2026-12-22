@@ -130,7 +130,7 @@ pub(super) fn plan(facts: &Facts) -> (Vec<Step>, Next) {
         },
         &mut || {
             Next::Hint(
-                "Add signals in the Symbol Explorer: search, tick and choose Add to measurement."
+                "Add signals with + Signal in a plot or value display, or in the Symbol Explorer."
                     .into(),
             )
         },

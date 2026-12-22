@@ -686,6 +686,9 @@ pub struct PlotState {
     selection: Option<HashSet<SignalKey>>,
     hidden: HashSet<SignalKey>,
     manual_y: HashMap<SignalKey, (f64, f64)>,
+    /// Shows the "+ Signal" button (project plots that can take bindings).
+    pub(crate) offers_add: bool,
+    add_requested: bool,
 }
 
 impl Default for PlotState {
@@ -713,6 +716,8 @@ impl Default for PlotState {
             selection: None,
             hidden: HashSet::new(),
             manual_y: HashMap::new(),
+            offers_add: false,
+            add_requested: false,
         }
     }
 }
@@ -721,12 +726,19 @@ impl Default for PlotState {
 fn show_empty_bindings(ui: &mut egui::Ui) {
     ui.add_space(crate::design_system::Spacing::GutterLg.points());
     ui.vertical_centered(|ui| {
-        ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
-        ds::empty_state(ui, "Drop selected Explorer signals here.");
+        ds::empty_state(
+            ui,
+            "No signals yet. Choose + Signal, or drop signals from an explorer here.",
+        );
     });
 }
 
 impl PlotState {
+    /// True once after the "+ Signal" button was pressed.
+    pub(crate) fn take_add_request(&mut self) -> bool {
+        std::mem::take(&mut self.add_requested)
+    }
+
     pub(crate) fn set_selection(&mut self, keys: HashSet<SignalKey>) {
         if self.selection.as_ref() != Some(&keys) {
             self.pinned_t = None;
@@ -1417,6 +1429,9 @@ impl PlotState {
         let mut measure_visible = false;
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let window_id = ui.scope_id().with("plot-window-seconds");
+            if self.offers_add && crate::signals::add_signal_button(ui) {
+                self.add_requested = true;
+            }
             ds::checkbox(ui, &mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
             );

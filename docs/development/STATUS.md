@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-044 — "+ Signal" picker in plots and value displays (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: "+ Signal Auswahl in den Widgets"); branch `claude/beautiful-faraday-mgem9c`; base `59bb2577`. Owned scope: `signal_picker.rs` (new), `project_pages/xcp/variable_search.rs` (new), the "+ Signal" button in `plot.rs` and `signals.rs` (`show_numeric`, `dbc_candidates`, picker request), the shared firmware index in `project_pages/xcp.rs`, wiring in `main.rs`.
+- Implemented: project plots and value displays show "+ Signal" in their toolbar. It opens a centred picker for exactly that display with "DBC signals" (all tokens in signal or message; own matches first, then matches via the message; file name shown so duplicate DBCs differ) and "ECU variables" (ECUs with an ELF; ECU choice when several; scalar search through the symbol index off the GUI thread, validated like an explicit Symbol Explorer add). Already bound signals show "Added"; adding keeps the picker open. At most 64 results with the total count. Firmware indices are shared between Symbol Explorers and pickers (`share_index`/`shared_index`, bound to the project's ELF and symbol generations), so a large ELF is indexed once. Empty states and the Session Manager hint point to "+ Signal".
+- Tests: `picker_lists_own_signal_matches_first_and_is_bounded`, `demo_ecu_variables_become_measurement_bindings` (demo project: search, binding resolves to `demo_ecu`, second search reuses the index, unknown ECU lists nothing).
+- Manual (Xvfb, Linux): demo project, DBC and ECU tabs, add `lambda_ppm` to the plot, "Added" marks; local copy of the owner's TriCore project (not committed): picker search "u32_Now" answered from the Symbol Explorer's index of the 191 MB ELF, variable added to XCP Values, ECU chip appears.
+- Remaining: keyboard navigation of the result list (arrow keys/Enter), native Windows check.
+
 ## DEV-025 — CANopen workspace UX (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: CANopen plugin UI/UX); branch `claude/eloquent-ritchie-5cpacl`; base `59bb257`. Owned scope: Studio `canopen_live*`, `canopen_panel*`, `canopen_description.rs`, wording helpers in `canexus-plugin-canopen`. REQ-OPEN-006/007 partial; no requirement promotion. Owner decision DEV-DEC-065: a click on an SDO/NMT action is its approval; worker admission checks unchanged.
