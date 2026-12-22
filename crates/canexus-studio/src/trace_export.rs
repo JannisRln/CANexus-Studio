@@ -1166,7 +1166,9 @@ fn write_part(
                 (history.stats().retained_events as u64).saturating_add(spilled),
                 Ordering::Relaxed,
             );
-            streamed.admitted = Some(history.stats().admitted_events);
+            // Events the user discarded are not missing from the export.
+            let stats = history.stats();
+            streamed.admitted = Some(stats.admitted_events.saturating_sub(stats.discarded_events));
             stream_history(
                 history,
                 input.spill.as_deref(),
