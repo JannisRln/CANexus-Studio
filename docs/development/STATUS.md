@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Arrays and structs by drag, simpler Symbol Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: Symbol Explorer UI/UX); branch `claude/gracious-noether-vcha3s`; base `2cd63ea`. Owned scope: Studio `project_pages/xcp/{explorer,symbol_index,signal_list}.rs`, `design_system/symbol_search.rs`, widget limit in `signal_store.rs`, legend names in `plot.rs`; `SignalIndex::array_indices`. REQ-XCP-UX-004/005, DEV-DEC-067.
+- Implemented: dragging an array or struct adds the chosen elements or all measurable members; **Add to** does the same by menu. "Show ticked in", ticks and "Symbol actions" are removed. Search options and clear are inside the search field. A plot or value display holds 32 signals (was 16). Long messages wrap instead of widening the widget. A cut legend name keeps its array index, and the marker text no longer covers the value.
+- Tests: `rows_expand_to_array_elements_and_whole_structs`, `options_and_clear_stay_inside_the_field_and_clear_empties_it`, `a_cut_legend_name_keeps_its_array_index`, `array_indices` in the engine's billion-element test.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all test targets of `canexus-studio` (1217 passed, 9 ignored in the binary) and `canexus-signal-engine`, project state; other crates unchanged. Manual (Xvfb, software GL, demo project with a test ELF holding a struct array): struct to plot, `0-1,3` of a struct array to values, refused 96-element array, clear search, **Add to** menu. No DAQ was run with these signals.
+- Remaining: selecting several separate rows at once, arrays and structs in the "+ Signal" picker, native Windows check, real firmware.
+
 ## DEV-025 / DEV-032 — Drag signals between displays, clearer ECU measurement errors (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: demo signals stay "unavailable", signals cannot be dragged between Graphics); branch `claude/zen-dijkstra-xg7n4k`; base `3cce342`. Owned scope: `DragPayload::Shown`, `transfer_binding` in `signals.rs`, legend drag source in `plot.rs`, blocker texts in `project_pages/xcp/measure.rs`, `demo_project::is_outdated`, event refusal in `send_engine/xcp.rs`.

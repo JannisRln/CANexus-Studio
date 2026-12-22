@@ -148,6 +148,65 @@ pub(super) struct Impact {
     pub unresolved: Vec<(usize, Option<String>)>,
 }
 
+/// Measurable values below one row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Values {
+    pub rows: Vec<usize>,
+    pub paths: Vec<String>,
+    /// Members that cannot be measured, for example pointers.
+    pub skipped: usize,
+}
+
+fn too_many(limit: usize) -> String {
+    format!(
+        "More than {limit} values. An ECU measures at most {limit} signals: choose fewer elements or open the struct and take single members."
+    )
+}
+
+/// Array elements written as `0-3, 7`; `*` or nothing means all.
+fn parse_elements(text: &str, length: u64, limit: usize) -> Result<Vec<u64>, String> {
+    let text = text.trim();
+    let all;
+    let text = if text.is_empty() || text == "*" {
+        all = format!("0-{}", length.saturating_sub(1));
+        &all
+    } else {
+        text
+    };
+    let mut chosen = BTreeSet::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let number = |value: &str| {
+            value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Write elements like 0-3, 7 instead of \"{part}\""))
+        };
+        let (first, last) = match part.split_once('-') {
+            Some((first, last)) => (number(first)?, number(last)?),
+            None => (number(part)?, number(part)?),
+        };
+        if first > last {
+            return Err(format!("\"{part}\" runs backwards"));
+        }
+        if last >= length {
+            return Err(format!(
+                "Element {last} does not exist; the array has {length} elements, counted from 0"
+            ));
+        }
+        if last - first >= limit as u64 {
+            return Err(too_many(limit));
+        }
+        chosen.extend(first..=last);
+        if chosen.len() > limit {
+            return Err(too_many(limit));
+        }
+    }
+    if chosen.is_empty() {
+        return Err("Choose at least one element".into());
+    }
+    Ok(chosen.into_iter().collect())
+}
+
 /// The legacy access-fact rule: facts exist for selectable rows with a
 /// static address candidate, or for scalar roots without many duplicates.
 fn facts_for(
@@ -288,16 +347,134 @@ impl Index {
             .collect()
     }
 
-    pub fn array_dimensions(&self, id: usize) -> Vec<u64> {
-        self.signals()
-            .array_dimensions(self.id(id))
-            .unwrap_or_default()
+    /// First element of the array at `id` (nested arrays included), or `id`
+    /// itself if it is no array.
+    fn first_element(&self, id: usize) -> usize {
+        let signals = self.signals();
+        let mut at = id;
+        while let Some(first) = signals
+            .children(self.id(at))
+            .ok()
+            .and_then(|mut children| children.next())
+            .filter(|&first| {
+                signals
+                    .metadata(first)
+                    .is_ok_and(|meta| meta.kind == engine::SignalKind::Element)
+            })
+        {
+            at = first.ordinal as usize;
+        }
+        at
     }
 
-    pub fn instantiate_path(&self, id: usize, indices: &[u64]) -> Option<String> {
+    /// Array lengths whose elements can be chosen for a row: the array itself
+    /// and, for a `generic` row (`wheels[*].speed`), every array on its path.
+    pub fn selectable_dimensions(&self, id: usize, generic: bool) -> Vec<u64> {
         let signals = self.signals();
-        let concrete = signals.instantiate(self.id(id), indices).ok()?;
-        signals.path(concrete).ok()
+        let dimensions = |id| signals.array_dimensions(self.id(id)).unwrap_or_default();
+        let mut all = dimensions(self.first_element(id));
+        if !generic {
+            all.drain(..dimensions(id).len());
+        }
+        all
+    }
+
+    /// Every measurable value of a row: the variable itself, the chosen
+    /// elements of an array and all members of a struct. `elements` has one
+    /// entry per [`Self::selectable_dimensions`]. More than `limit` values are
+    /// refused, never cut off.
+    pub fn values(
+        &self,
+        id: usize,
+        generic: bool,
+        elements: &[String],
+        limit: usize,
+    ) -> Result<Values, String> {
+        /// Bounds the walk through structs without measurable members.
+        const MAX_VISITED: usize = 4096;
+        if self.is_description(id) {
+            return Err("Description only · not in the firmware's debug information".into());
+        }
+        let signals = self.signals();
+        let base = self.id(self.first_element(id));
+        let dimensions = self.selectable_dimensions(id, generic);
+        if dimensions.len() != elements.len() {
+            return Err("Choose the array elements".into());
+        }
+        // Elements already fixed by the row itself, for example `wheels[2]`.
+        let mut positions = vec![if generic {
+            Vec::new()
+        } else {
+            signals
+                .array_indices(self.id(id))
+                .map_err(|e| engine_error(e, "Cancelled"))?
+        }];
+        for (text, &length) in elements.iter().zip(&dimensions) {
+            let chosen = parse_elements(text, length, limit)?;
+            if positions.len() * chosen.len() > limit {
+                return Err(too_many(limit));
+            }
+            positions = positions
+                .iter()
+                .flat_map(|prefix| {
+                    chosen.iter().map(move |&index| {
+                        let mut position = prefix.clone();
+                        position.push(index);
+                        position
+                    })
+                })
+                .collect();
+        }
+        let mut values = Values::default();
+        let mut visited = 0;
+        for position in positions {
+            let start = signals
+                .instantiate(base, &position)
+                .map_err(|e| engine_error(e, "Cancelled"))?;
+            let mut open = vec![signals
+                .children(start)
+                .map_err(|e| engine_error(e, "Cancelled"))?];
+            let mut next = Some(start);
+            loop {
+                if let Some(node) = next {
+                    visited += 1;
+                    if visited > MAX_VISITED {
+                        return Err(too_many(limit));
+                    }
+                    let meta = signals
+                        .metadata(node)
+                        .map_err(|e| engine_error(e, "Cancelled"))?;
+                    if meta.expandable {
+                        if node != start {
+                            open.push(
+                                signals
+                                    .children(node)
+                                    .map_err(|e| engine_error(e, "Cancelled"))?,
+                            );
+                        }
+                    } else if meta.scalar {
+                        if values.rows.len() == limit {
+                            return Err(too_many(limit));
+                        }
+                        values.rows.push(node.ordinal as usize);
+                        values.paths.push(meta.path);
+                    } else {
+                        values.skipped += 1;
+                    }
+                }
+                let Some(children) = open.last_mut() else {
+                    break;
+                };
+                next = children.next();
+                if next.is_none() {
+                    open.pop();
+                }
+            }
+        }
+        if values.rows.is_empty() {
+            return Err("Nothing measurable here (no fixed address or unsupported type)".into());
+        }
+        Ok(values)
     }
 
     /// Materializes one row, computing access facts from the catalog.

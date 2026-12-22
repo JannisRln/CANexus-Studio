@@ -400,8 +400,6 @@ struct Runtime {
     message: Option<String>,
     focus: Option<usize>,
     ecu_create: Option<ecu_create::Draft>,
-    /// Plot or value display that receives added signals (Symbol Explorer).
-    destination: Option<crate::Panel>,
 }
 
 /// Portable, backwards-compatible configuration of the existing XCP widget.
@@ -3004,6 +3002,112 @@ mod tests {
         signal_list::stage_rate(&mut project, "other", &["speed".into()], Some(1)).unwrap_err();
         set_graphics_targets(Vec::new());
         set_measured_signals(Vec::new());
+    }
+
+    #[test]
+    fn rows_expand_to_array_elements_and_whole_structs() {
+        use canexus_signal_engine::fixture::{encoding, Fixture, Ty};
+
+        let mut firmware = Fixture::default();
+        let word = firmware.base("uint16_t", 2, encoding::UNSIGNED);
+        let pointer = firmware.add(Ty::Pointer(word));
+        let gains = firmware.array(word, &[2, 2]);
+        let wheel = firmware.record("Wheel", &[("speed", word), ("gain", gains)]);
+        let wheels = firmware.array(wheel, &[4]);
+        let car = firmware.record("Car", &[("id", word), ("next", pointer), ("rear", wheel)]);
+        let big = firmware.array(word, &[100]);
+        let unit = firmware.unit("car.c");
+        firmware.variable(unit, "wheels", wheels, Some(0x2000));
+        firmware.variable(unit, "car", car, Some(0x3000));
+        firmware.variable(unit, "big", big, Some(0x4000));
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("firmware.elf"), firmware.elf()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let page = |filter: &str| {
+            let request = Request {
+                artifact: "firmware.elf".into(),
+                filter: filter.into(),
+                view: symbol_index::View {
+                    tree: Some(false),
+                    ..Default::default()
+                },
+                offset: 0,
+                selected: Vec::new(),
+            };
+            inspect(&project, request).unwrap()
+        };
+        let values = |filter: &str, name: &str, elements: &[&str]| {
+            let page = page(filter);
+            let id = page
+                .candidates
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("{name} is not listed"))
+                .id;
+            let elements: Vec<String> = elements.iter().map(|e| (*e).to_owned()).collect();
+            let generic = page.rows[id].concrete_path.is_some();
+            let result = page.index.values(id, generic, &elements, MAX_SELECTIONS);
+            if let Ok(values) = &result {
+                // Every value is a complete, measurable selection.
+                for (&row, path) in values.rows.iter().zip(&values.paths) {
+                    let row = page.index.row(row).unwrap();
+                    assert_eq!(&row.name, path);
+                    page.index.validate(&row.selection.unwrap()).unwrap();
+                }
+            }
+            result
+        };
+
+        // Several elements of one member, by range and singly.
+        assert_eq!(
+            values("speed", "wheels[*].speed", &["0-1, 3"])
+                .unwrap()
+                .paths,
+            ["wheels[0].speed", "wheels[1].speed", "wheels[3].speed"]
+        );
+        // The array row itself offers its elements; each brings its struct.
+        let two = values("wheels", "wheels", &["1-2"]).unwrap();
+        assert_eq!(two.paths.len(), 10);
+        assert_eq!(two.paths[0], "wheels[1].speed");
+        assert_eq!(two.paths[9], "wheels[2].gain[1][1]");
+        assert_eq!(values("wheels", "wheels", &["*"]).unwrap().paths.len(), 20);
+        // Every dimension is chosen separately.
+        assert_eq!(
+            values("gain", "wheels[*].gain[*][*]", &["3", "", "1"])
+                .unwrap()
+                .paths,
+            ["wheels[3].gain[0][1]", "wheels[3].gain[1][1]"]
+        );
+        // An exact element keeps its index and offers only the inner array.
+        assert_eq!(
+            values("wheels[2].gain", "wheels[2].gain", &["0", "*"])
+                .unwrap()
+                .paths,
+            ["wheels[2].gain[0][0]", "wheels[2].gain[0][1]"]
+        );
+        // A whole struct; the pointer is counted, not silently dropped.
+        let car = values("car", "car", &[]).unwrap();
+        assert_eq!(car.paths.len(), 6);
+        assert_eq!(car.skipped, 1);
+        assert_eq!(car.paths[..2], ["car.id", "car.rear.speed"]);
+        // Too many values are refused, a part of them works.
+        assert!(values("big", "big", &["*"])
+            .unwrap_err()
+            .starts_with("More than 32 values"));
+        assert_eq!(
+            values("big", "big", &["68-99"]).unwrap().paths.len(),
+            MAX_SELECTIONS
+        );
+        for wrong in ["100", "3-1", "x", ",", "0-18446744073709551615"] {
+            assert!(values("big", "big", &[wrong]).is_err(), "{wrong}");
+        }
+        assert!(values("next", "car.next", &[]).is_err());
     }
 
     #[test]
