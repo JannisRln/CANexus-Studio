@@ -492,7 +492,7 @@ fn read_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             for group in &mut value.preferences.groups.groups {
-                for rule in &mut group.rules {
+                for rule in group.all_rules_mut() {
                     if let Some(binding) = &mut rule.target.dbc {
                         if let Some(path) = &binding.path {
                             binding.path = Some(directory.join(portable_path(path)?));
@@ -557,7 +557,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             let mut value = value.as_ref().clone();
             value.validate()?;
             for group in &mut value.preferences.groups.groups {
-                for rule in &mut group.rules {
+                for rule in group.all_rules_mut() {
                     if let Some(binding) = &mut rule.target.dbc {
                         if let Some(path) = &binding.path {
                             let relative = path.strip_prefix(directory).map_err(|_| {
@@ -4579,7 +4579,7 @@ mod tests {
 
     #[test]
     fn named_trace_filter_groups_are_portable_and_mode_independent() {
-        use crate::trace_filter_groups::{DbcBinding, Target};
+        use crate::trace_filter_groups::{DbcBinding, FilterKind, Target};
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let mut view = TraceView::default();
@@ -4595,9 +4595,14 @@ mod tests {
                 signal: Some("Speed".into()),
             }),
         };
-        view.preferences.groups.add_targets(key, &[target]).unwrap();
+        for kind in FilterKind::ALL {
+            view.preferences
+                .groups
+                .add_targets(key, kind, std::slice::from_ref(&target))
+                .unwrap();
+        }
         view.preferences.groups.groups[0].name = "Engine signals".into();
-        view.preferences.groups.groups[0].rules[0].condition = "> 42".into();
+        view.preferences.groups.groups[0].pass[0].condition = "> 42".into();
         let mut instance = widget("trace-a", "builtin.trace", "A");
         instance.configuration = encode_view(&View::Trace(Box::new(view)), first.path()).unwrap();
         assert!(!instance
@@ -4608,11 +4613,13 @@ mod tests {
         };
         let groups = &relocated.preferences.groups;
         assert_eq!(groups.groups[0].name, "Engine signals");
-        assert_eq!(groups.groups[0].rules[0].condition, "> 42");
-        assert_eq!(
-            groups.groups[0].rules[0].target.dbc.as_ref().unwrap().path,
-            Some(second.path().join("signals.dbc"))
-        );
+        assert_eq!(groups.groups[0].pass[0].condition, "> 42");
+        for rule in groups.groups[0].all_rules() {
+            assert_eq!(
+                rule.target.dbc.as_ref().unwrap().path,
+                Some(second.path().join("signals.dbc"))
+            );
+        }
         let mut trace = Trace::default();
         relocated.restore(&mut trace, false);
         assert_eq!(

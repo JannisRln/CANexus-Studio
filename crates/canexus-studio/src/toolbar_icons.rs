@@ -22,6 +22,7 @@ pub enum ToolbarIcon {
     Apply,
     Save,
     ClearFilter,
+    AddFilter,
     NewProject,
     OpenProject,
     Start,
@@ -803,6 +804,19 @@ pub fn paint_icon(
             ]);
             line(&[(4.0, 1.0), (8.0, 5.0)]);
             line(&[(8.0, 1.0), (4.0, 5.0)]);
+        }
+        ToolbarIcon::AddFilter => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, -6.0),
+                (1.0, 0.0),
+                (1.0, 5.0),
+                (-3.0, 7.0),
+                (-3.0, 0.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[(3.5, 4.0), (9.0, 4.0)]);
+            line(&[(6.25, 1.25), (6.25, 6.75)]);
         }
     }
 }

@@ -23,8 +23,7 @@ pub(crate) const MAX_NAME: usize = 64;
 
 pub(crate) type QueryKey = Vec<(FilterKind, Target, String)>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum FilterKind {
     Pass,
     Stop,
@@ -38,12 +37,7 @@ impl FilterKind {
         }
     }
 
-    pub(crate) fn other(self) -> Self {
-        match self {
-            Self::Pass => Self::Stop,
-            Self::Stop => Self::Pass,
-        }
-    }
+    pub(crate) const ALL: [Self; 2] = [Self::Pass, Self::Stop];
 }
 
 /// A DBC interpretation is identified by its resource and configured scope,
@@ -316,14 +310,60 @@ pub(crate) struct Rule {
     pub(crate) condition: String,
 }
 
+/// One named unit with its own Pass and Stop list, switched as a whole.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Group {
     pub(crate) key: u64,
     pub(crate) name: String,
-    pub(crate) kind: FilterKind,
     pub(crate) enabled: bool,
-    pub(crate) rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pass: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stop: Vec<Rule>,
+}
+
+impl Group {
+    fn new(key: u64, enabled: bool) -> Self {
+        Self {
+            key,
+            name: format!("Filter {key}"),
+            enabled,
+            pass: Vec::new(),
+            stop: Vec::new(),
+        }
+    }
+
+    pub(crate) fn rules(&self, kind: FilterKind) -> &[Rule] {
+        match kind {
+            FilterKind::Pass => &self.pass,
+            FilterKind::Stop => &self.stop,
+        }
+    }
+
+    pub(crate) fn rules_mut(&mut self, kind: FilterKind) -> &mut Vec<Rule> {
+        match kind {
+            FilterKind::Pass => &mut self.pass,
+            FilterKind::Stop => &mut self.stop,
+        }
+    }
+
+    /// Pass rules, then Stop rules.
+    pub(crate) fn all_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.pass.iter().chain(&self.stop)
+    }
+
+    pub(crate) fn all_rules_mut(&mut self) -> impl Iterator<Item = &mut Rule> {
+        self.pass.iter_mut().chain(&mut self.stop)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pass.len() + self.stop.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -332,33 +372,44 @@ pub(crate) struct FilterGroups {
     pub(crate) bypass: bool,
     pub(crate) groups: Vec<Group>,
     next_key: u64,
+    /// Saved groups could not be read and were replaced by the starter group.
+    #[serde(skip)]
+    pub(crate) unreadable: bool,
+}
+
+/// Reads saved groups without failing the whole Trace view: groups in another
+/// format, such as the former single-type ones, are dropped and reported.
+pub(crate) fn deserialize_or_starter<'de, D>(deserializer: D) -> Result<FilterGroups, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Groups(FilterGroups),
+        Unreadable(serde::de::IgnoredAny),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Groups(groups) => groups,
+        Saved::Unreadable(_) => FilterGroups {
+            unreadable: true,
+            ..FilterGroups::starter()
+        },
+    })
 }
 
 impl FilterGroups {
-    /// New Trace views start with one editable, disabled Pass group.
+    /// New Trace views start with one editable, disabled group.
     pub(crate) fn starter() -> Self {
         Self {
-            bypass: false,
-            groups: vec![Group {
-                key: 1,
-                name: "Pass filter 1".into(),
-                kind: FilterKind::Pass,
-                enabled: false,
-                rules: Vec::new(),
-            }],
+            groups: vec![Group::new(1, false)],
             next_key: 1,
+            ..Self::default()
         }
     }
 
     pub(crate) fn is_starter(&self) -> bool {
-        !self.bypass
-            && self.next_key == 1
-            && matches!(self.groups.as_slice(), [group]
-                if group.key == 1
-                    && group.name == "Pass filter 1"
-                    && group.kind == FilterKind::Pass
-                    && !group.enabled
-                    && group.rules.is_empty())
+        *self == Self::starter()
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -366,7 +417,7 @@ impl FilterGroups {
             && self
                 .groups
                 .iter()
-                .any(|group| group.enabled && !group.rules.is_empty())
+                .any(|group| group.enabled && !group.is_empty())
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -375,7 +426,7 @@ impl FilterGroups {
         } else {
             self.groups
                 .iter()
-                .filter(|group| group.enabled && !group.rules.is_empty())
+                .filter(|group| group.enabled && !group.is_empty())
                 .count()
         }
     }
@@ -395,7 +446,7 @@ impl FilterGroups {
             {
                 return Err("Invalid Trace filter group");
             }
-            for rule in &group.rules {
+            for rule in group.all_rules() {
                 rule_count += 1;
                 if rule_count > MAX_RULES
                     || rule.key == 0
@@ -422,37 +473,40 @@ impl FilterGroups {
     }
 
     fn rule_count(&self) -> usize {
-        self.groups.iter().map(|group| group.rules.len()).sum()
+        self.groups.iter().map(Group::len).sum()
     }
 
-    pub(crate) fn add_group(&mut self, kind: FilterKind) -> Result<u64, &'static str> {
+    pub(crate) fn add_group(&mut self) -> Result<u64, &'static str> {
         if self.groups.len() >= MAX_GROUPS {
             return Err("Filter group limit reached");
         }
+        // Rules share the key counter, so number the names separately.
+        let name = (1..)
+            .map(|number| format!("Filter {number}"))
+            .find(|name| self.groups.iter().all(|group| group.name != *name))
+            .ok_or("Filter identity exhausted")?;
         let key = self.key()?;
         self.groups.push(Group {
-            key,
-            name: format!("{} filter {key}", kind.label()),
-            kind,
-            enabled: true,
-            rules: Vec::new(),
+            name,
+            ..Group::new(key, true)
         });
         Ok(key)
     }
 
-    /// Group that receives rules addressed to a filter type instead of a
-    /// group: the first enabled one, else an empty one, else a new one. It is
-    /// enabled, because the gesture asks for an immediate effect; a disabled
-    /// group with rules is never switched on implicitly.
-    pub(crate) fn destination(&mut self, kind: FilterKind) -> Result<u64, &'static str> {
-        let of_kind = || self.groups.iter().filter(|group| group.kind == kind);
-        let found = of_kind()
+    /// Group that receives rules addressed to a list without naming a group:
+    /// the first enabled one, else an empty one, else a new one. It is enabled,
+    /// because the gesture asks for an immediate effect; a disabled group with
+    /// rules is never switched on implicitly.
+    fn destination(&mut self) -> Result<u64, &'static str> {
+        let found = self
+            .groups
+            .iter()
             .find(|group| group.enabled)
-            .or_else(|| of_kind().find(|group| group.rules.is_empty()))
+            .or_else(|| self.groups.iter().find(|group| group.is_empty()))
             .map(|group| group.key);
         let key = match found {
             Some(key) => key,
-            None => self.add_group(kind)?,
+            None => self.add_group()?,
         };
         for group in &mut self.groups {
             group.enabled |= group.key == key;
@@ -460,29 +514,17 @@ impl FilterGroups {
         Ok(key)
     }
 
-    /// Adds rules to the [`Self::destination`] of `kind`, or changes nothing.
+    /// Adds rules to the `kind` list of [`Self::destination`], or changes nothing.
     pub(crate) fn add_to_kind(
         &mut self,
         kind: FilterKind,
         targets: &[Target],
     ) -> Result<(), &'static str> {
         let mut next = self.clone();
-        let key = next.destination(kind)?;
-        next.add_targets(key, targets)?;
+        let key = next.destination()?;
+        next.add_targets(key, kind, targets)?;
         *self = next;
         Ok(())
-    }
-
-    /// Turns a Pass group into a Stop group or back. A generated name follows
-    /// the type; a name chosen by the user is kept.
-    pub(crate) fn switch_kind(&mut self, key: u64) {
-        if let Some(group) = self.groups.iter_mut().find(|group| group.key == key) {
-            let generated = format!("{} filter ", group.kind.label());
-            group.kind = group.kind.other();
-            if let Some(rest) = group.name.strip_prefix(&generated) {
-                group.name = format!("{} filter {rest}", group.kind.label());
-            }
-        }
     }
 
     pub(crate) fn remove_group(&mut self, key: u64) {
@@ -496,7 +538,7 @@ impl FilterGroups {
             .find(|group| group.key == key)
             .cloned()
             .ok_or("Filter group no longer exists")?;
-        if self.groups.len() >= MAX_GROUPS || self.rule_count() + copy.rules.len() > MAX_RULES {
+        if self.groups.len() >= MAX_GROUPS || self.rule_count() + copy.len() > MAX_RULES {
             return Err("Filter limit reached");
         }
         let mut next = self.clone();
@@ -510,7 +552,7 @@ impl FilterGroups {
                 .collect::<String>()
         );
         copy.enabled = false;
-        for rule in &mut copy.rules {
+        for rule in copy.all_rules_mut() {
             rule.key = next.key()?;
         }
         next.groups.push(copy);
@@ -523,6 +565,7 @@ impl FilterGroups {
     pub(crate) fn add_targets(
         &mut self,
         destination: u64,
+        kind: FilterKind,
         targets: &[Target],
     ) -> Result<(), &'static str> {
         if targets.len() > MAX_RULES {
@@ -539,7 +582,7 @@ impl FilterGroups {
                 return Err("Incompatible filter target");
             }
             if next.groups[index]
-                .rules
+                .rules(kind)
                 .iter()
                 .any(|rule| rule.target == *target && rule.condition.is_empty())
             {
@@ -549,7 +592,7 @@ impl FilterGroups {
                 return Err("Filter rule limit reached");
             }
             let key = next.key()?;
-            next.groups[index].rules.push(Rule {
+            next.groups[index].rules_mut(kind).push(Rule {
                 key,
                 target: target.clone(),
                 condition: String::new(),
@@ -560,11 +603,14 @@ impl FilterGroups {
         Ok(())
     }
 
-    /// Move the entire batch by stable rule identity. Exact duplicate predicates
-    /// coalesce; different conditions on the same target remain distinct.
+    /// Moves the entire batch by stable rule identity. Without a destination
+    /// group every rule stays in its group, without a kind it stays in a list of
+    /// its kind. Exact duplicate predicates coalesce; different conditions on
+    /// the same target remain distinct.
     pub(crate) fn move_rules(
         &mut self,
-        destination: u64,
+        destination: Option<u64>,
+        kind: Option<FilterKind>,
         keys: &[u64],
     ) -> Result<(), &'static str> {
         if keys.len() > MAX_RULES {
@@ -572,39 +618,40 @@ impl FilterGroups {
         }
         let wanted: HashSet<_> = keys.iter().copied().collect();
         let mut next = self.clone();
-        let index = next
-            .groups
-            .iter()
-            .position(|group| group.key == destination)
-            .ok_or("Filter group no longer exists")?;
-        if next
-            .groups
-            .iter()
-            .flat_map(|group| &group.rules)
-            .filter(|rule| wanted.contains(&rule.key))
-            .count()
-            != wanted.len()
-        {
-            return Err("Selected filter rules changed; repeat the drag");
-        }
+        let mut found = 0;
         let mut moved = Vec::new();
         for group in &mut next.groups {
-            if group.key != destination {
-                group.rules.retain(|rule| {
-                    if wanted.contains(&rule.key) {
-                        moved.push(rule.clone());
-                        false
-                    } else {
-                        true
+            let group_key = group.key;
+            for from in FilterKind::ALL {
+                let to = (destination.unwrap_or(group_key), kind.unwrap_or(from));
+                group.rules_mut(from).retain(|rule| {
+                    if !wanted.contains(&rule.key) {
+                        return true;
                     }
+                    found += 1;
+                    // A rule that is already there keeps its position.
+                    if to == (group_key, from) {
+                        return true;
+                    }
+                    moved.push((to, rule.clone()));
+                    false
                 });
             }
         }
-        for rule in moved {
-            if !next.groups[index].rules.iter().any(|existing| {
+        if found != wanted.len() {
+            return Err("Selected filter rules changed; repeat the drag");
+        }
+        for ((key, kind), rule) in moved {
+            let rules = next
+                .groups
+                .iter_mut()
+                .find(|group| group.key == key)
+                .ok_or("Filter group no longer exists")?
+                .rules_mut(kind);
+            if !rules.iter().any(|existing| {
                 existing.target == rule.target && existing.condition == rule.condition
             }) {
-                next.groups[index].rules.push(rule);
+                rules.push(rule);
             }
         }
         next.validate()?;
@@ -614,7 +661,11 @@ impl FilterGroups {
 
     pub(crate) fn remove_rules(&mut self, keys: &[u64]) {
         for group in &mut self.groups {
-            group.rules.retain(|rule| !keys.contains(&rule.key));
+            for kind in FilterKind::ALL {
+                group
+                    .rules_mut(kind)
+                    .retain(|rule| !keys.contains(&rule.key));
+            }
         }
     }
 
@@ -626,19 +677,18 @@ impl FilterGroups {
         self.groups
             .iter()
             .filter(|group| group.enabled)
-            .flat_map(|group| {
-                group
-                    .rules
+            .flat_map(|group| FilterKind::ALL.map(|kind| (kind, group.rules(kind))))
+            .flat_map(|(kind, rules)| {
+                rules
                     .iter()
-                    .map(move |rule| (group.kind, rule.target.clone(), rule.condition.clone()))
+                    .map(move |rule| (kind, rule.target.clone(), rule.condition.clone()))
             })
             .collect()
     }
 
     pub(crate) fn group_error(group: &Group, slots: &[DbcSlot]) -> Option<String> {
         group
-            .rules
-            .iter()
+            .all_rules()
             .find_map(|rule| CompiledRule::new(rule, slots).err())
     }
 
@@ -649,16 +699,14 @@ impl FilterGroups {
             return Ok(compiled);
         }
         for group in self.groups.iter().filter(|group| group.enabled) {
-            for rule in &group.rules {
-                let resolved = CompiledRule::new(rule, slots)
-                    .map_err(|error| format!("{}: {error}", group.name))?;
-                match group.kind {
-                    FilterKind::Pass => {
-                        compiled.pass.entry(resolved.id).or_default().push(resolved)
-                    }
-                    FilterKind::Stop => {
-                        compiled.stop.entry(resolved.id).or_default().push(resolved)
-                    }
+            for (list, rules) in [
+                (&mut compiled.pass, &group.pass),
+                (&mut compiled.stop, &group.stop),
+            ] {
+                for rule in rules {
+                    let resolved = CompiledRule::new(rule, slots)
+                        .map_err(|error| format!("{}: {error}", group.name))?;
+                    list.entry(resolved.id).or_default().push(resolved);
                 }
             }
         }
@@ -723,6 +771,7 @@ impl CompiledRule {
     }
 }
 
+/// Pass and Stop rules of all enabled groups. Stop applies to every group.
 #[derive(Default)]
 pub(crate) struct Compiled {
     pass: HashMap<CanId, Vec<CompiledRule>>,
@@ -764,7 +813,9 @@ mod tests {
         second.channel = ChannelId::new(1);
         assert!(groups.validate().is_ok());
         assert_eq!(groups.active_count(), 0);
-        groups.add_targets(1, &[Target::frame(&first)]).unwrap();
+        groups
+            .add_targets(1, FilterKind::Pass, &[Target::frame(&first)])
+            .unwrap();
         assert!(!groups.active());
         assert!(groups.compile(&[]).unwrap().matches(&[], &second));
         groups.groups[0].enabled = true;
@@ -837,21 +888,23 @@ mod tests {
     }
 
     #[test]
-    fn adding_to_a_filter_type_never_enables_existing_rules() {
+    fn adding_to_a_list_never_enables_existing_rules() {
         let event = test_event(1);
         let target = [Target::frame(&event)];
         let mut groups = FilterGroups::starter();
-        // The empty starter group is reused and takes effect.
+        // The empty starter group is reused, takes effect and holds both lists.
         groups.add_to_kind(FilterKind::Pass, &target).unwrap();
         assert_eq!((groups.groups.len(), groups.active_count()), (1, 1));
         groups.add_to_kind(FilterKind::Pass, &target).unwrap();
-        assert_eq!(groups.groups[0].rules.len(), 1, "duplicates coalesce");
+        groups.add_to_kind(FilterKind::Stop, &target).unwrap();
+        let first = &groups.groups[0];
+        assert_eq!((first.pass.len(), first.stop.len()), (1, 1), "coalesced");
         // A disabled group with rules stays untouched; a new one is created.
         groups.groups[0].enabled = false;
-        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
-        assert!(!groups.groups[0].enabled && groups.groups[1].enabled);
         groups.add_to_kind(FilterKind::Stop, &target).unwrap();
-        assert_eq!(groups.groups[2].kind, FilterKind::Stop);
+        assert_eq!(groups.groups.len(), 2);
+        assert_eq!(groups.groups[1].name, "Filter 2", "rules use no numbers");
+        assert!(!groups.groups[0].enabled && groups.groups[1].enabled);
         // A rejected batch changes nothing.
         let before = groups.clone();
         let mut invalid = target[0].clone();
@@ -861,42 +914,28 @@ mod tests {
     }
 
     #[test]
-    fn switching_the_type_keeps_rules_and_user_names() {
+    fn enabled_groups_union_and_stop_applies_across_groups() {
         let mut groups = FilterGroups::default();
-        let key = groups.add_group(FilterKind::Pass).unwrap();
-        let event = test_event(1);
-        groups.add_targets(key, &[Target::frame(&event)]).unwrap();
-        let rules = groups.groups[0].rules.clone();
-        groups.switch_kind(key);
-        assert_eq!(groups.groups[0].name, "Stop filter 1");
-        assert_eq!(groups.groups[0].rules, rules);
-        assert!(!groups.compile(&[]).unwrap().matches(&[], &event));
-        groups.groups[0].name = "Engine".into();
-        groups.switch_kind(key);
-        assert_eq!(groups.groups[0].name, "Engine");
-        assert!(groups.compile(&[]).unwrap().matches(&[], &event));
-    }
-
-    #[test]
-    fn enabled_groups_union_and_stop_precedence() {
-        let mut groups = FilterGroups::default();
-        let pass = groups.add_group(FilterKind::Pass).unwrap();
-        let other = groups.add_group(FilterKind::Pass).unwrap();
-        let stop = groups.add_group(FilterKind::Stop).unwrap();
+        let one = groups.add_group().unwrap();
+        let two = groups.add_group().unwrap();
         let first = test_event(1);
         let mut second = first;
         second.channel = ChannelId::new(1);
-        groups.add_targets(pass, &[Target::frame(&first)]).unwrap();
-        groups
-            .add_targets(other, &[Target::frame(&second)])
-            .unwrap();
-        groups.add_targets(stop, &[Target::frame(&first)]).unwrap();
+        let (a, b) = ([Target::frame(&first)], [Target::frame(&second)]);
+        groups.add_targets(one, FilterKind::Pass, &a).unwrap();
+        groups.add_targets(two, FilterKind::Pass, &b).unwrap();
+        // The Stop list of the second group also hides a match of the first.
+        groups.add_targets(two, FilterKind::Stop, &a).unwrap();
         let compiled = groups.compile(&[]).unwrap();
         assert!(!compiled.matches(&[], &first));
         assert!(compiled.matches(&[], &second));
-        groups.groups[2].enabled = false;
-        assert!(groups.compile(&[]).unwrap().matches(&[], &first));
+        // Disabling a group suspends both of its lists.
+        groups.groups[1].enabled = false;
+        let compiled = groups.compile(&[]).unwrap();
+        assert!(compiled.matches(&[], &first));
+        assert!(!compiled.matches(&[], &second));
         groups.groups[0].enabled = false;
+        groups.groups[1].enabled = true;
         assert!(!groups.compile(&[]).unwrap().matches(&[], &first));
         groups.bypass = true;
         assert!(groups.compile(&[]).unwrap().matches(&[], &first));
@@ -906,30 +945,84 @@ mod tests {
     #[test]
     fn batch_moves_are_atomic_and_preserve_distinct_rules() {
         let mut groups = FilterGroups::default();
-        let pass = groups.add_group(FilterKind::Pass).unwrap();
-        let stop = groups.add_group(FilterKind::Stop).unwrap();
+        let one = groups.add_group().unwrap();
+        let two = groups.add_group().unwrap();
         let first = test_event(1);
         let mut second = first;
         second.channel = ChannelId::new(1);
         groups
-            .add_targets(pass, &[Target::frame(&first), Target::frame(&second)])
+            .add_targets(
+                one,
+                FilterKind::Pass,
+                &[Target::frame(&first), Target::frame(&second)],
+            )
             .unwrap();
-        let keys: Vec<_> = groups.groups[0].rules.iter().map(|rule| rule.key).collect();
+        let rules = groups.groups[0].pass.clone();
+        let keys: Vec<_> = rules.iter().map(|rule| rule.key).collect();
         let before = groups.clone();
-        assert!(groups.move_rules(stop, &[keys[0], u64::MAX]).is_err());
-        assert_eq!(groups, before);
-        groups.move_rules(stop, &keys).unwrap();
-        assert!(groups.groups[0].rules.is_empty());
-        assert_eq!(groups.groups[1].rules, before.groups[0].rules);
+        for (destination, keys) in [
+            (Some(two), vec![keys[0], u64::MAX]),
+            (Some(99), keys.clone()),
+        ] {
+            assert!(groups
+                .move_rules(destination, Some(FilterKind::Stop), &keys)
+                .is_err());
+            assert_eq!(groups, before);
+        }
+        // Within the group, to the other list.
+        groups
+            .move_rules(None, Some(FilterKind::Stop), &keys)
+            .unwrap();
+        assert!(groups.groups[0].pass.is_empty());
+        assert_eq!(groups.groups[0].stop, rules);
         assert!(!groups.compile(&[]).unwrap().matches(&[], &first));
-        groups.duplicate_group(stop).unwrap();
+        // To another group: each rule keeps its list.
+        groups
+            .move_rules(None, Some(FilterKind::Pass), &keys[..1])
+            .unwrap();
+        groups.move_rules(Some(two), None, &keys).unwrap();
+        assert!(groups.groups[0].is_empty());
+        assert_eq!(groups.groups[1].pass, rules[..1]);
+        assert_eq!(groups.groups[1].stop, rules[1..]);
+        // A move onto itself changes nothing.
+        let settled = groups.clone();
+        groups.move_rules(Some(two), None, &keys).unwrap();
+        assert_eq!(groups, settled);
+        // Equal predicates coalesce.
+        groups
+            .add_targets(one, FilterKind::Pass, &[Target::frame(&first)])
+            .unwrap();
+        let copy = groups.groups[0].pass[0].key;
+        groups.move_rules(Some(two), None, &[copy]).unwrap();
+        assert_eq!(groups.groups[1].pass, rules[..1]);
+
+        groups.duplicate_group(two).unwrap();
         assert!(!groups.groups[2].enabled);
-        assert_ne!(groups.groups[2].rules[0].key, keys[0]);
+        assert_ne!(groups.groups[2].pass[0].key, keys[0]);
+        assert_ne!(groups.groups[2].stop[0].key, keys[1]);
         let encoded = serde_json::to_string(&groups).unwrap();
         assert_eq!(
             serde_json::from_str::<FilterGroups>(&encoded).unwrap(),
             groups
         );
+    }
+
+    #[test]
+    fn unreadable_saved_groups_are_dropped_and_reported() {
+        let read = |text: &str| {
+            deserialize_or_starter(&mut serde_json::Deserializer::from_str(text)).unwrap()
+        };
+        let old = read(
+            r#"{"bypass":false,"groups":[{"key":1,"name":"Pass filter 1","kind":"pass","enabled":true,"rules":[]}],"next_key":1}"#,
+        );
+        assert!(old.unreadable && !old.active());
+        assert!(!old.is_starter(), "the view must report the loss");
+        assert_eq!(old.groups, FilterGroups::starter().groups);
+        let mut current = FilterGroups::starter();
+        current
+            .add_to_kind(FilterKind::Stop, &[Target::frame(&test_event(1))])
+            .unwrap();
+        assert_eq!(read(&serde_json::to_string(&current).unwrap()), current);
     }
 
     #[test]
@@ -960,19 +1053,19 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
         let slots = [slot];
         let id = CanId::standard(0x123).unwrap();
         let mut groups = FilterGroups::default();
-        let pass = groups.add_group(FilterKind::Pass).unwrap();
+        let pass = groups.add_group().unwrap();
         let a = Target::from_dbc(&slots[0], id, Some("A"), Some(0)).unwrap();
-        groups.add_targets(pass, &[a]).unwrap();
+        groups.add_targets(pass, FilterKind::Pass, &[a]).unwrap();
 
         let mut event = test_event(1);
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
         assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[1, 42]).unwrap();
         assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
-        groups.groups[0].rules[0].condition = "> 50".into();
+        groups.groups[0].pass[0].condition = "> 50".into();
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
         assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
-        groups.groups[0].rules[0].condition = "> 40".into();
+        groups.groups[0].pass[0].condition = "> 40".into();
         assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
         assert!(groups.compile(&[]).is_err());
         groups.groups[0].enabled = false;
@@ -982,12 +1075,14 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
     #[test]
     fn empty_groups_are_neutral_and_extended_ids_remain_distinct() {
         let mut groups = FilterGroups::default();
-        let pass = groups.add_group(FilterKind::Pass).unwrap();
+        let pass = groups.add_group().unwrap();
         let event = test_event(1);
         assert!(groups.compile(&[]).unwrap().matches(&[], &event));
         let mut target = Target::frame(&event);
         target.extended = true;
-        groups.add_targets(pass, &[target]).unwrap();
+        groups
+            .add_targets(pass, FilterKind::Pass, &[target])
+            .unwrap();
         assert!(!groups.compile(&[]).unwrap().matches(&[], &event));
     }
 }
