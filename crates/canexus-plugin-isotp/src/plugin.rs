@@ -255,6 +255,7 @@ impl ProtocolPlugin for Isotp {
         contract_version: CONTRACT_VERSION,
         input: Input::CanObservation,
         request_planning: true,
+        project_folders: &[],
     };
     type Config = Config;
     type Instance = Instance;

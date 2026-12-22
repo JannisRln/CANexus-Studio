@@ -46,6 +46,7 @@ pub(crate) use database::DatabaseViewState;
 use crate::channel_map_ui::{initial_vector_assignments, save_initial_assignments, ChannelMapUi};
 use crate::dbc_library::ChannelScope;
 use crate::hardware_source::{self, ChannelRow, Discovered};
+use crate::plugin_ui::FolderRegistrations;
 use crate::project_navigation::{self, Navigation};
 use crate::project_start::{self, PathInput, RecentEdit, RecentProject, RecentProjects};
 
@@ -124,6 +125,25 @@ struct CreateRequest {
     name: String,
     mapping_store: Option<PathBuf>,
     discover: fn() -> Result<Discovered, String>,
+    /// Creates the folder skeleton, including these plugin registrations.
+    folders: Option<FolderRegistrations>,
+}
+
+/// Creates the folder skeleton of a new project. The project itself already
+/// exists, so every problem is a note and never fails the creation.
+fn create_folders(manifest: &Path, registrations: &FolderRegistrations) -> Option<String> {
+    let directory = manifest.parent()?;
+    let (names, error) = registrations.collect(directory);
+    let mut notes: Vec<_> = error
+        .map(|error| format!("Folders of installed plugins not created: {error}."))
+        .into_iter()
+        .collect();
+    notes.extend(
+        canexus_project::create_project_folders(directory, names.iter().map(String::as_str))
+            .into_iter()
+            .map(|failed| format!("Folder {} not created: {}.", failed.folder, failed.error)),
+    );
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 struct ProjectJob {
@@ -162,6 +182,7 @@ impl ProjectJob {
         let spawned = thread::Builder::new()
             .name("project-load".into())
             .spawn(move || {
+                let mut folder_note = None;
                 let (candidate, assignments, discovery, mapping_store) = match create {
                     Some(request) => {
                         // Discovery is read-only and stays on the project worker.
@@ -181,6 +202,9 @@ impl ProjectJob {
                                 &names,
                             )
                         };
+                        if let (Ok(manifest), Some(folders)) = (&candidate, &request.folders) {
+                            folder_note = create_folders(manifest, folders);
+                        }
                         (candidate, assignments, discovery, request.mapping_store)
                     }
                     None if typed.is_dir() => {
@@ -234,7 +258,7 @@ impl ProjectJob {
                                 assignments.len()
                             ))
                         };
-                        if let Some(note) = mapping_note {
+                        for note in [mapping_note, folder_note].into_iter().flatten() {
                             warning = Some(match warning {
                                 Some(previous) => format!("{previous} {note}"),
                                 None => note,
@@ -354,6 +378,8 @@ pub struct ProjectUi {
     creating: bool,
     new_name: String,
     new_directory: PathInput,
+    create_folders: bool,
+    folder_registrations: FolderRegistrations,
     project_picker: crate::file_picker::FilePicker,
     recent: RecentProjects,
     recent_query: String,
@@ -428,6 +454,8 @@ impl ProjectUi {
             creating: false,
             new_name: String::new(),
             new_directory: PathInput::default(),
+            create_folders: true,
+            folder_registrations: FolderRegistrations::default(),
             project_picker: crate::file_picker::FilePicker::default(),
             recent: RecentProjects::new(
                 store_path
@@ -1437,6 +1465,16 @@ impl ProjectUi {
         }
     }
 
+    /// True while the form for a new project is shown.
+    pub(crate) fn is_creating(&self) -> bool {
+        self.creating
+    }
+
+    /// Plugin storage consulted for registered folders on project creation.
+    pub(crate) fn set_folder_registrations(&mut self, registrations: FolderRegistrations) {
+        self.folder_registrations = registrations;
+    }
+
     /// Creates a root manifest, optionally seeded by read-only hardware discovery.
     pub(crate) fn request_create(&mut self, directory: &str, name: &str) {
         self.request_create_with_discovery(directory, name, hardware_source::discover);
@@ -1470,6 +1508,9 @@ impl ProjectUi {
                 name: name.to_owned(),
                 mapping_store: self.channels.store_path().map(Path::to_path_buf),
                 discover,
+                folders: self
+                    .create_folders
+                    .then(|| self.folder_registrations.clone()),
             }),
         ));
     }
@@ -2004,6 +2045,15 @@ impl ProjectUi {
                     .desired_width(f32::INFINITY)
                     .hint_text("path/to/project"),
                 false,
+            );
+            ds::checkbox(ui, &mut self.create_folders, "Create standard folders").on_hover_text(
+                format!(
+                    "Creates these folders in {}/: {}. Approved plugins can add their own.",
+                    canexus_project::PROJECT_FOLDER_ROOT,
+                    canexus_project::standard_folders()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             );
             ui.horizontal_wrapped(|ui| {
                 if ds::button(ui, ButtonKind::Secondary, "Browse folders…", true).clicked() {
@@ -4178,11 +4228,37 @@ mod tests {
     }
 
     #[test]
-    fn create_and_open_project_worker_creates_only_root_manifest() {
+    fn new_project_gets_standard_and_plugin_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("fresh");
+        std::fs::create_dir_all(directory.join("canexus")).unwrap();
+        std::fs::write(directory.join("canexus/tests"), "blocked").unwrap();
+        let store = root.path().join("local").join("channel-map.toml");
+        let mut ui = ProjectUi::with_store_path(Some(store));
+        ui.request_create_with_discovery(directory.to_str().unwrap(), "Fresh ECU", || {
+            Err("No fixture hardware".into())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.poll().is_none() {
+            assert!(Instant::now() < deadline, "project creation timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.open_project().unwrap().definition.workspace.is_none());
+        // "eds" is registered by the built-in CANopen plugin.
+        for name in ["pages", "ecus", "dbc", "scripts", "eds"] {
+            assert!(directory.join("canexus").join(name).is_dir(), "{name}");
+        }
+        let note = ui.workspace_message.as_deref().unwrap();
+        assert!(note.contains("canexus/tests"), "{note}");
+    }
+
+    #[test]
+    fn project_without_standard_folders_creates_only_root_manifest() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("fresh");
         let store = root.path().join("local").join("channel-map.toml");
         let mut ui = ProjectUi::with_store_path(Some(store));
+        ui.create_folders = false;
         ui.request_create_with_discovery(directory.to_str().unwrap(), "Fresh ECU", || {
             Err("No fixture hardware".into())
         });
@@ -4264,7 +4340,8 @@ mod tests {
         let manifest = std::fs::read_to_string(directory.join("canexus.toml")).unwrap();
         assert!(!manifest.contains("4711"));
         assert!(!manifest.contains("controller:"));
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        // Only the manifest and the folder skeleton.
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
         assert!(store.is_file());
     }
 

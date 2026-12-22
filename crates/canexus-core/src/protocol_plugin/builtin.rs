@@ -24,6 +24,7 @@ impl ProtocolPlugin for Xcp {
         contract_version: CONTRACT_VERSION,
         input: Input::TransportPacket,
         request_planning: true,
+        project_folders: &[],
     };
     type Config = XcpConfig;
     type Instance = xcp::Session;

@@ -175,6 +175,35 @@ fn rejects_nonportable_ids_actions_and_artifacts() {
 }
 
 #[test]
+fn project_folders_are_optional_portable_and_unique() {
+    let original = manifest(ID);
+    assert!(parse(&original).unwrap().project_folders().is_empty());
+    let mut value = original.clone();
+    value["project_folders"] = json!(["flash", "seed-key_2"]);
+    assert_eq!(
+        parse(&value).unwrap().project_folders(),
+        ["flash", "seed-key_2"]
+    );
+    let long = "a".repeat(65);
+    for name in [
+        "", ".", "..", "../up", "a/b", "a\\b", "C:", "/abs", ".git", "a.b", "Flash", "con", "com1",
+        "1st", "a b", "-a", "a-", &long,
+    ] {
+        value["project_folders"] = json!([name]);
+        assert_eq!(parse(&value), Err(Problem::InvalidProjectFolder), "{name}");
+    }
+    value["project_folders"] = json!(["flash", "flash"]);
+    assert_eq!(parse(&value), Err(Problem::InvalidProjectFolder));
+    let many: Vec<_> = (0..=plugin_package::MAX_PROJECT_FOLDERS)
+        .map(|index| format!("folder{index}"))
+        .collect();
+    value["project_folders"] = json!(many);
+    assert_eq!(parse(&value), Err(Problem::InvalidProjectFolder));
+    value["project_folders"] = json!(many[1..]);
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn discovery_is_deterministic_and_reports_invalid_and_duplicate_packages() {
     let fixture = Fixture::new();
     let a = fixture.dir("a");

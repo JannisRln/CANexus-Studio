@@ -30,6 +30,8 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_ROOTS: usize = 8;
 pub const MAX_ENTRIES: usize = 256;
+/// Largest number of project folders one plugin can register.
+pub const MAX_PROJECT_FOLDERS: usize = 16;
 const LOCK: &str = ".canexus-package-lock";
 const STAGE_PREFIX: &str = ".canexus-stage-";
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
@@ -185,6 +187,8 @@ struct RawManifest {
     #[serde(default)]
     dependencies: Vec<Dependency>,
     actions: Vec<Action>,
+    #[serde(default)]
+    project_folders: Vec<String>,
     artifacts: Vec<Artifact>,
 }
 
@@ -198,6 +202,7 @@ pub struct Manifest {
     capabilities: Capabilities,
     dependencies: Vec<Dependency>,
     actions: Vec<Action>,
+    project_folders: Vec<String>,
     artifacts: Vec<Artifact>,
 }
 
@@ -237,6 +242,13 @@ impl Manifest {
         &self.actions
     }
 
+    /// Folder names below `canexus/` that the host creates with a new
+    /// project. A registration grants no file access.
+    #[must_use]
+    pub fn project_folders(&self) -> &[String] {
+        &self.project_folders
+    }
+
     #[must_use]
     pub fn artifacts(&self) -> &[Artifact] {
         &self.artifacts
@@ -257,6 +269,7 @@ pub enum Problem {
     InvalidId,
     InvalidAction,
     InvalidDependency,
+    InvalidProjectFolder,
     InvalidArtifact,
     InvalidDigest,
     DigestMismatch(Target),
@@ -298,6 +311,15 @@ pub fn valid_id(id: &str) -> bool {
                     .or_else(|| segment.strip_prefix("lpt"))
                     .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
         })
+}
+
+/// One portable folder name below `canexus/`: 1-64 lower-case ASCII letters,
+/// digits, `-` or `_`, starting with a letter. No path separators or dots.
+pub fn valid_project_folder(name: &str) -> bool {
+    name.len() <= 64
+        && !name.contains('.')
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && valid_id(name)
 }
 
 /// Parses only the experimental schema; rejects unknown and duplicate fields.
@@ -349,6 +371,15 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
             return Err(Problem::InvalidAction);
         }
     }
+    let mut folders = BTreeSet::new();
+    if raw.project_folders.len() > MAX_PROJECT_FOLDERS
+        || !raw
+            .project_folders
+            .iter()
+            .all(|name| valid_project_folder(name) && folders.insert(name.as_str()))
+    {
+        return Err(Problem::InvalidProjectFolder);
+    }
     let mut targets = BTreeSet::new();
     if raw.artifacts.is_empty()
         || raw.artifacts.len() > 4
@@ -372,6 +403,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
         },
         dependencies,
         actions: raw.actions,
+        project_folders: raw.project_folders,
         artifacts: raw.artifacts,
     })
 }

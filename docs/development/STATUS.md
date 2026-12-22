@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-075](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.
+- Implemented: **New project** creates the standard folders and those registered by built-in and approved external plugins below `canexus/`; the option **Create standard folders** switches this off. The plugin manager and `plugins inspect` show registered folders.
+- Tests: `project_folders.rs` (existing content, blocked names, links, loading), `project_folders_are_optional_portable_and_unique`, `new_projects_get_folders_of_builtin_and_approved_plugins_only`, `new_project_gets_standard_and_plugin_folders`, `project_without_standard_folders_creates_only_root_manifest`; the desktop workflow expects the folders.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace tests after merging `944e2df` (2968 passed, 0 failed, 65 ignored), project state. Desktop workflow `--project-start` passed under Xvfb before that merge. The `canexus-signal-engine` benchmark, which does not depend on this change, ran only with 1000 symbols (`--quick`).
+- DBC files in `canexus/dbc` are found automatically, like those in `dbc/` (`dbc_folder.rs`).
+- Remaining: file dialogs do not start in the new folders yet; manual Windows check, CI.
+
 ## DEV-029 / DEV-025 — DBC files are found in the project folder (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: DBC management loads all DBC files from a standard folder in the project folder); branch `claude/peaceful-pasteur-9xu7y3`; base `09f322d`. Owned scope: `canexus-project/src/dbc_folder.rs` (new), DBC library draft in `project_ui.rs` and `project_ui/database.rs`. [DEV-DEC-074](DECISIONS.md); REQ-PROJ-010, REQ-DBC-001.

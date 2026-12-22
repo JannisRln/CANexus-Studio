@@ -414,6 +414,9 @@ fn print_package(package: &Package) {
             requirement.id, requirement.minimum, requirement.maximum_exclusive
         );
     }
+    for folder in manifest.project_folders() {
+        println!("  project-folder={folder}");
+    }
     for artifact in manifest.artifacts() {
         println!(
             "{:?} {} bytes sha256={}",

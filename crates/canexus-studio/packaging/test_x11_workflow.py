@@ -1902,7 +1902,13 @@ def verify_project_start(restart=False):
     absent("Add widget")
     absent("Trace")
     assert manifest.is_file()
-    assert sorted(p.name for p in directory.iterdir()) == ["canexus.toml", "firmware.c"]
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "canexus", "canexus.toml", "firmware.c"]
+    # Standard folders plus "eds", registered by the built-in CANopen plugin.
+    assert sorted(p.name for p in (directory / "canexus").iterdir()) == [
+        "calibration", "dbc", "ecus", "eds", "measurements", "metadata",
+        "pages", "scripts", "symbols", "tests"]
+    assert not any(p.is_file() for p in (directory / "canexus").rglob("*"))
 
     click_at_screen_position("+", "button")
     enter("Page file name (required)", "engine")

@@ -130,3 +130,28 @@ fn links_are_not_followed() {
     .unwrap();
     assert!(dbcs(&load(&file).unwrap()).is_empty());
 }
+
+#[test]
+fn the_dbc_folder_of_a_new_project_is_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = project(dir.path(), "", &["dbc/a.dbc"]);
+    assert!(canexus_project::create_project_folders(dir.path(), []).is_empty());
+    assert_eq!(dbcs(&load(&manifest).unwrap()), ["dbc/a.dbc"]);
+    fs::write(dir.path().join("canexus/dbc/b.dbc"), "").unwrap();
+    fs::write(dir.path().join("canexus/other.dbc"), "").unwrap();
+    let loaded = load(&manifest).unwrap();
+    assert_eq!(dbcs(&loaded), ["canexus/dbc/b.dbc", "dbc/a.dbc"]);
+    assert!(loaded.diagnostics.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_dbc_folder_of_a_new_project_is_not_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("a.dbc"), "").unwrap();
+    fs::create_dir(dir.path().join("canexus")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("canexus/dbc")).unwrap();
+    let manifest = project(dir.path(), "", &[]);
+    assert!(dbcs(&load(&manifest).unwrap()).is_empty());
+}
