@@ -2078,14 +2078,18 @@ def verify_missing_monitor_recovery(app, root_window, restart=False):
     click("Stop")
     find("Stopped", "label")
     click("Trace", "page tab")
-    sequence = poll(
+    # The saved layout uses the default columns without Sequence, so the first
+    # visible column selects a row and is named "Frame <sequence>: <text>".
+    row = poll(
         lambda nodes: next(
-            (name for role, name, _ in nodes if role == "toggle button" and name.isdigit()),
+            (match for role, name, _ in nodes
+             if role == "toggle button" and (match := re.match(r"Frame (\d+): ", name))),
             None,
         ),
         "Trace rows unavailable after recovery and redock",
     )
-    click(sequence, "toggle button")
+    sequence = row[1]
+    click(row.string, "toggle button")
     click("Inspector", "page tab")
     find("Following Trace", "label")
     poll(
@@ -2196,8 +2200,12 @@ def verify_trace_columns(app):
          "selection did not update Inspector after column reorder", process=app)
 
     click("Reset columns", "button")
-    wait_for_trace_orders(default, expected_comparison,
+    # Sequence is off by default; the fixture workspace starts with it shown.
+    wait_for_trace_orders(default[1:], expected_comparison,
                           "Trace orders after resetting primary columns")
+    click("Sequence", "check box")
+    wait_for_trace_orders(default, expected_comparison,
+                          "Trace orders after showing Sequence again")
     reveal_trace_width_editors()
     assert trace_spins("primary")[0][1] == 112
     assert trace_spins("comparison")[0][1] == 130

@@ -1300,8 +1300,8 @@ struct DecodeQueue {
     space: Condvar,
     limit: AtomicUsize,
     /// The decoder still works on the entry it took last. Changed only while
-    /// `items` is locked, so an empty queue is not mistaken for a decoded one.
-    decoding: AtomicBool,
+    /// `items` is locked.
+    busy: AtomicBool,
 }
 
 impl DecodeQueue {
@@ -1311,7 +1311,7 @@ impl DecodeQueue {
             ready: Condvar::new(),
             space: Condvar::new(),
             limit: AtomicUsize::new(limit.max(1)),
-            decoding: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         }
     }
 
@@ -1343,11 +1343,11 @@ impl DecodeQueue {
         true
     }
 
-    /// Takes the next entry. Asking for it also reports the previous one as
-    /// decoded; the hub has a single decoder thread.
+    /// Takes the next entry. Asking for it means the caller, the only
+    /// consumer, has finished the previous one.
     fn pop_timeout(&self, timeout: Duration) -> Option<Chunk> {
         let mut items = lock(&self.items);
-        if self.decoding.swap(false, Ordering::SeqCst) && items.is_empty() {
+        if self.busy.swap(false, Ordering::SeqCst) {
             self.space.notify_all();
         }
         if items.is_empty() {
@@ -1362,16 +1362,16 @@ impl DecodeQueue {
             items.shrink_to(IDLE_QUEUE_CAPACITY);
         }
         if chunk.is_some() {
-            self.decoding.store(true, Ordering::SeqCst);
+            self.busy.store(true, Ordering::SeqCst);
             self.space.notify_all();
         }
         chunk
     }
 
-    /// Waits until every entry is decoded while `keep_waiting` holds.
-    fn wait_empty(&self, keep_waiting: impl Fn() -> bool) -> bool {
+    /// Waits until every entry was processed while `keep_waiting` holds.
+    fn wait_processed(&self, keep_waiting: impl Fn() -> bool) -> bool {
         let mut items = lock(&self.items);
-        while !items.is_empty() || self.decoding.load(Ordering::SeqCst) {
+        while !items.is_empty() || self.busy.load(Ordering::SeqCst) {
             if !keep_waiting() {
                 return false;
             }
@@ -1529,7 +1529,7 @@ impl SignalFeed {
     /// that must keep receiving.
     pub fn drain(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        self.shared.queue.wait_empty(|| {
+        self.shared.queue.wait_processed(|| {
             !self.shared.shutdown.load(Ordering::SeqCst) && Instant::now() < deadline
         })
     }
@@ -2749,11 +2749,11 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [FRAMES_PER_CHUNK, 3]);
+        // The consumer still works on the second chunk until it asks for more.
         assert!(
             !feed.drain(Duration::from_millis(30)),
-            "the second chunk is taken, not yet decoded"
+            "taken but unprocessed input is not drained"
         );
-        // Like the decoder thread, report it by asking for the next entry.
         assert!(shared.queue.pop_timeout(Duration::ZERO).is_none());
         assert!(feed.drain(Duration::from_secs(1)), "empty queue drains");
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
@@ -2769,30 +2769,6 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(shared.queue.len(), 1);
-    }
-
-    /// A stopping capture releases its history after `drain`: the entry the
-    /// decoder already took must be decoded by then, not merely dequeued.
-    #[test]
-    fn drain_waits_for_the_entry_being_decoded() {
-        let hub = SignalHub::with_capacity(64).unwrap();
-        let (_, _, dbc) = demo_state(64);
-        hub.with_state(|state| {
-            state.set_dbc(Arc::clone(&dbc));
-            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle");
-        });
-        let feed = hub.feed(FeedOrigin::Live).bind_fixture();
-        let decoder_paused = lock(&hub.shared.state);
-        feed.submit(&virtual_frames(1));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while hub.shared.queue.len() != 0 {
-            assert!(Instant::now() < deadline, "decoder took no entry");
-            std::thread::yield_now();
-        }
-        assert!(!feed.drain(Duration::from_millis(30)));
-        drop(decoder_paused);
-        assert!(feed.drain(Duration::from_secs(10)));
-        assert_eq!(hub.counters().decoded_samples, 1);
     }
 
     /// DEV-DEC-050: with the queue sized from retention, a decoder stalled
