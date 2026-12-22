@@ -2081,6 +2081,48 @@ impl SignalWorkspace {
         self.install_graphics_bindings(panel, bindings)
     }
 
+    /// Moves (or copies) a shown signal to another plot or value display,
+    /// with its visibility and Y scale. Nothing changes on an error.
+    fn transfer_binding(
+        &mut self,
+        from: Panel,
+        to: Panel,
+        binding: &SignalBinding,
+        copy: bool,
+    ) -> Result<(), &'static str> {
+        if from == to {
+            return Ok(());
+        }
+        let bindings = self.appended_bindings(to, std::slice::from_ref(binding))?;
+        let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
+        let graphics = self
+            .project_graphics
+            .as_mut()
+            .ok_or("Project measurement widgets are unavailable.")?;
+        let source = graphics
+            .instances
+            .iter_mut()
+            .find(|view| view.panel == from)
+            .filter(|view| view.bindings.contains(binding))
+            .ok_or("The signal is no longer in the display it was dragged from.")?;
+        let settings = source.display.get(binding).copied();
+        if !copy {
+            source.bindings.retain(|other| other != binding);
+        }
+        // Checked by `appended_bindings` above.
+        if let Some(target) = graphics.instances.iter_mut().find(|view| view.panel == to) {
+            if !target.bindings.contains(binding) {
+                if let Some(settings) = settings {
+                    target.display.insert(binding.clone(), settings);
+                }
+            }
+            target.bindings = bindings;
+        }
+        // One pass over both displays keeps the samples of the moved signal.
+        graphics.reconcile(self.library.slots(), Some(hub));
+        Ok(())
+    }
+
     fn install_graphics_bindings(
         &mut self,
         panel: Panel,
@@ -2101,6 +2143,11 @@ impl SignalWorkspace {
             graphics.reconcile(self.library.slots(), Some(hub));
         }
         Ok(())
+    }
+
+    /// A signal dragged over the display it came from: nothing to do.
+    fn from_here(payload: &DragPayload, panel: Panel) -> bool {
+        matches!(payload, DragPayload::Shown { from, .. } if *from == panel)
     }
 
     /// Notice after a successful drop of `payload`.
@@ -2128,7 +2175,13 @@ impl SignalWorkspace {
                 self.show_graphics_body(ui, panel)
             });
             let request = zone.inner;
-            if let Some(hovered) = zone.response.dnd_hover_payload::<DragPayload>() {
+            let copy = ui.input(|input| input.modifiers.command);
+            let hovered = zone
+                .response
+                .dnd_hover_payload::<DragPayload>()
+                .filter(|payload| !Self::from_here(payload, panel));
+            if let Some(hovered) = hovered {
+                let mut ready = "Release to add signal bindings";
                 let result = match hovered.as_ref() {
                     DragPayload::Explorer {
                         targets,
@@ -2173,17 +2226,37 @@ impl SignalWorkspace {
                     DragPayload::Bindings(bindings) => {
                         self.appended_bindings(panel, bindings).map(|_| ())
                     }
+                    DragPayload::Shown { binding, .. } => {
+                        ready = if copy {
+                            "Release to copy the signal here"
+                        } else {
+                            "Release to move the signal here (hold Ctrl to copy)"
+                        };
+                        self.appended_bindings(panel, std::slice::from_ref(binding))
+                            .map(|_| ())
+                    }
                     _ => Err("Incompatible or stale selection"),
                 };
-                match result {
-                    Ok(()) => ds::status(ui, StatusKind::Success, "Release to add signal bindings"),
-                    Err(error) => ds::status(ui, StatusKind::Error, error),
-                };
+                // At the pointer: the display fills the panel, so a line below
+                // it would be cut off.
+                if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
+                    egui::Area::new(ui.scope_id().with("drop-hint"))
+                        .order(egui::Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(pointer + egui::vec2(16.0, 16.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| match result {
+                                Ok(()) => ds::status(ui, StatusKind::Success, ready),
+                                Err(error) => ds::status(ui, StatusKind::Error, error),
+                            });
+                        });
+                }
             }
             (request, payload)
         })
         .inner;
-        if let Some(payload) = payload {
+        if let Some(payload) = payload.filter(|payload| !Self::from_here(payload, panel)) {
+            let copy = ui.input(|input| input.modifiers.command);
             let result = match payload.as_ref() {
                 DragPayload::Explorer {
                     targets,
@@ -2208,6 +2281,9 @@ impl SignalWorkspace {
                 DragPayload::Bindings(bindings) => self
                     .appended_bindings(panel, bindings)
                     .and_then(|bindings| self.install_graphics_bindings(panel, bindings)),
+                DragPayload::Shown { from, binding } => {
+                    self.transfer_binding(*from, panel, binding, copy)
+                }
                 DragPayload::Move { .. } => {
                     Err("Drop measurement signals from the Signal Explorer or a Trace signal line.")
                 }
@@ -2247,6 +2323,7 @@ impl SignalWorkspace {
             return None;
         };
         let mut add = false;
+        let mut dragged = None;
         let (removed, request) = if numeric {
             show_numeric(
                 ui,
@@ -2255,14 +2332,25 @@ impl SignalWorkspace {
                 self.library.slots(),
                 &mut view.numeric_precision,
                 &mut add,
+                &mut dragged,
             )
         } else {
             view.plot.offers_add = true;
             let removed = view.plot.show(ui, hub);
             add = view.plot.take_add_request();
+            dragged = view.plot.take_dragged();
             view.update_display();
             (removed, view.plot.take_inspection(hub))
         };
+        if let Some(binding) = dragged.and_then(|key| view.resolved_bindings.get(&key)) {
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                DragPayload::Shown {
+                    from: panel,
+                    binding: binding.clone(),
+                },
+            );
+        }
         let mut changed = view
             .unresolved
             .iter()
@@ -2572,6 +2660,7 @@ fn show_numeric(
     slots: &[DbcSlot],
     precision: &mut Option<usize>,
     add: &mut bool,
+    dragged: &mut Option<SignalKey>,
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
     design_system::native_scope(ui, |ui| {
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
@@ -2620,7 +2709,18 @@ fn show_numeric(
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width().max(0.0));
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(&row.name);
+                            let id = ui.scope_id().with(("numeric-drag", &row.key, &row.bus));
+                            let name = ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new(&row.name).strong())
+                                        .selectable(false),
+                                )
+                                .on_hover_text(
+                                    "Drag to another plot or value display to move; hold Ctrl to copy",
+                                );
+                            if ui.interact(name.rect, id, egui::Sense::drag()).drag_started() {
+                                *dragged = Some(row.key.clone());
+                            }
                             ui.label(
                                 egui::RichText::new(&row.value)
                                     .font(TypographyRole::MonoMd.font())
@@ -3901,6 +4001,59 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         );
         workspace.update_project_graphics(Vec::new(), |_| false);
         assert_eq!(workspace.selected_count(), 0);
+    }
+
+    #[test]
+    fn dragged_signal_moves_or_copies_with_its_display_settings() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let saved = workspace.plot_preferences();
+        let binding = saved.bindings[0].clone();
+        let (a, b) = (Panel::ProjectWidget(1), Panel::ProjectWidget(2));
+        workspace.install_project_graphics(
+            vec![(a, saved), (b, PlotPreferences::default())],
+            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(5);
+        let samples = |workspace: &SignalWorkspace| {
+            let hub = workspace.hub.as_ref().unwrap();
+            hub.with_state(|state| state.series()[0].len())
+        };
+        let retained = samples(&workspace);
+        assert!(retained > 0);
+        let settings = SignalDisplay {
+            hidden: true,
+            y_range: Some((0.0, 50.0)),
+        };
+        let graphics = workspace.project_graphics.as_mut().unwrap();
+        graphics.instances[0]
+            .display
+            .insert(binding.clone(), settings);
+        let count = |workspace: &SignalWorkspace| {
+            let views = workspace.project_graphics_preferences();
+            (views[0].1.bindings.len(), views[1].1.bindings.len())
+        };
+
+        workspace.transfer_binding(a, a, &binding, false).unwrap();
+        assert_eq!(count(&workspace), (1, 0));
+        workspace.transfer_binding(a, b, &binding, true).unwrap();
+        assert_eq!(count(&workspace), (1, 1));
+        // Moving to a display that already shows it leaves one copy there.
+        workspace.transfer_binding(a, b, &binding, false).unwrap();
+        assert_eq!(count(&workspace), (0, 1));
+        assert_eq!(samples(&workspace), retained);
+        let shown = &workspace.project_graphics.as_ref().unwrap().instances[1];
+        assert_eq!(shown.display.get(&binding), Some(&settings));
+        // A drag whose source no longer shows the signal changes nothing.
+        assert!(workspace.transfer_binding(a, b, &binding, false).is_err());
+        let gone = Panel::ProjectWidget(9);
+        assert!(workspace
+            .transfer_binding(b, gone, &binding, false)
+            .is_err());
+        assert_eq!(count(&workspace), (0, 1));
     }
 
     #[test]

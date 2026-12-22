@@ -52,6 +52,12 @@ pub(crate) enum DragPayload {
     /// Offline-validated measurement bindings (ELF variables of a project
     /// ECU). Only plots and value displays accept them.
     Bindings(Vec<SignalBinding>),
+    /// A signal taken from a plot or value display. Dropping it on another one
+    /// moves it; with Ctrl/Cmd held it stays in the source as well.
+    Shown {
+        from: crate::Panel,
+        binding: SignalBinding,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -123,7 +129,10 @@ pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
 fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
     let count = match &payload {
         DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
-        DragPayload::Measurement { .. } | DragPayload::Move { .. } | DragPayload::Bindings(_) => 0,
+        DragPayload::Measurement { .. }
+        | DragPayload::Move { .. }
+        | DragPayload::Bindings(_)
+        | DragPayload::Shown { .. } => 0,
     };
     ui.ctx().data_mut(|data| {
         if count == 0 || count > MAX_RULES {
@@ -932,7 +941,8 @@ impl GroupEditor<'_> {
             }
             DragPayload::Measurement { .. }
             | DragPayload::Move { .. }
-            | DragPayload::Bindings(_) => None,
+            | DragPayload::Bindings(_)
+            | DragPayload::Shown { .. } => None,
         });
         if let Some((payload, count)) = staged {
             if ui
@@ -1078,7 +1088,7 @@ fn receive(
             rules,
         } if source == owner => groups.move_rules(Some(group), Some(kind), &rules),
         DragPayload::Move { .. } => Err("Move rules within the same Trace"),
-        DragPayload::Measurement { .. } | DragPayload::Bindings(_) => {
+        DragPayload::Measurement { .. } | DragPayload::Bindings(_) | DragPayload::Shown { .. } => {
             Err("Measurement bindings are not Trace filters")
         }
     }

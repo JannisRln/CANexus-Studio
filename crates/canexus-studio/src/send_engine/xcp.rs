@@ -1259,6 +1259,17 @@ impl Pending {
                 self.processor = Some(info);
                 Next::Control(Control::ResolutionInfo)
             }
+            Reply::Processor(info)
+                if self
+                    .lists
+                    .iter()
+                    .any(|list| info.max_event_channel != 0 && list.event >= info.max_event_channel) =>
+            {
+                refuse(
+                    status,
+                    "The ECU has no event channel with the number of a selected rate. Choose an existing rate.",
+                )
+            }
             Reply::Resolution(info) => {
                 let processor = self.processor.ok_or("Missing DAQ capabilities")?;
                 // Lists request the ECU timestamp together; the Core may

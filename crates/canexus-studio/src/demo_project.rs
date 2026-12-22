@@ -43,6 +43,23 @@ pub(crate) fn default_dir() -> Option<PathBuf> {
     Some(crate::workspace_layout::state_dir()?.join(format!("demo-project-v{DEMO_VERSION}")))
 }
 
+/// Whether `project_file` is the bundled demo of an older application version.
+/// Its files are kept, but they can lack settings this version needs.
+pub(crate) fn is_outdated(project_file: &Path) -> bool {
+    project_file
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("demo-project"))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix("-v")
+                    .and_then(|version| version.parse::<u32>().ok())
+                    .is_some_and(|version| version < DEMO_VERSION)
+        })
+}
+
 /// Writes missing demo files below `dir` and returns its `canexus.toml`.
 ///
 /// Existing files are never overwritten, so edits and saved pages survive;
@@ -97,6 +114,16 @@ pub(crate) fn spawn() -> mpsc::Receiver<Result<PathBuf, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_older_demo_folders_are_outdated() {
+        let outdated = |dir: &str| is_outdated(&Path::new(dir).join("canexus.toml"));
+        assert!(outdated("state/demo-project"));
+        assert!(outdated("state/demo-project-v2"));
+        assert!(!outdated(&format!("state/demo-project-v{DEMO_VERSION}")));
+        assert!(!outdated("state/demo-project-copy"));
+        assert!(!outdated("state/engine"));
+    }
 
     #[test]
     fn demo_project_loads_with_assigned_dbcs_and_an_xcp_ecu() {

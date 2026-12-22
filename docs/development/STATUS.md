@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-025 / DEV-032 — Drag signals between displays, clearer ECU measurement errors (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: demo signals stay "unavailable", signals cannot be dragged between Graphics); branch `claude/zen-dijkstra-xg7n4k`; base `3cce342`. Owned scope: `DragPayload::Shown`, `transfer_binding` in `signals.rs`, legend drag source in `plot.rs`, blocker texts in `project_pages/xcp/measure.rs`, `demo_project::is_outdated`, event refusal in `send_engine/xcp.rs`.
+- Implemented: a signal name in a plot legend or value display can be dragged to another plot or value display of the page. It moves with its visibility and Y scale; Ctrl/Cmd copies it. Samples are kept because both displays change in one pass.
+- Implemented: a rate whose event channel the ECU does not have is named as the reason; the retry text no longer claims "No answer". The status bar ECU entry shows its reason on hover, "transmission off" is separate from "setup needed", and a demo project from an older version says so.
+- Tests: `dragged_signal_moves_or_copies_with_its_display_settings`, `xcp_dynamic_names_an_event_channel_the_ecu_does_not_have`, `only_older_demo_folders_are_outdated`.
+- The drop hint now follows the pointer; the line below a full-size display was cut off.
+- Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1213 passed, 9 ignored in the binary), project state. Manual (Xvfb, software GL, bundled demo, real pointer input, DAQ running): plot to values, values to plot, Ctrl copy.
+- Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
+
 ## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-066.

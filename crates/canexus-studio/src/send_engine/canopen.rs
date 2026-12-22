@@ -1599,6 +1599,18 @@ mod tests {
             }
         }
         #[test]
+        fn xcp_dynamic_names_an_event_channel_the_ecu_does_not_have() {
+            let (_dir, _plan, _, mut f) = dynamic_fixture();
+            exchange(&mut f, 270, &[0xf5, 4], b"\xffAbCd");
+            // MAX_EVENT_CHANNEL 3: channels 0 to 2 exist, the rate uses 3.
+            exchange(&mut f, 280, &[0xda], &[0xff, 1, 0, 0, 3, 0, 0, 0]);
+            exchange(&mut f, 290, &[0xfe], &[0xff]);
+            let status = f.engine.probe_status();
+            assert!(status.reason.unwrap().contains("no event channel"));
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+
+        #[test]
         fn xcp_dynamic_mismatch_disconnects_before_free_daq() {
             let (_dir, _plan, _, mut f) = dynamic_fixture();
             exchange(&mut f, 270, &[0xf5, 4], b"\xff0000");
