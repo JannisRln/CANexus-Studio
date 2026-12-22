@@ -16,7 +16,7 @@ pub(crate) mod nmt_toolbar;
 mod simulation;
 
 use canexus_core::event::ChannelId;
-use nmt_toolbar::{Selection, Toolbar};
+use nmt_toolbar::Selection;
 
 use crate::canopen_live::text;
 use crate::capture::TxLink;
@@ -85,8 +85,6 @@ pub(crate) struct CanopenPanel {
     show_live: bool,
     live_timeout_ms: u32,
     live_read: live_read::Form,
-    virtual_nmt: Toolbar,
-    live_nmt: Toolbar,
     nmt_serial: u64,
     pending_nmt: Option<nmt::Request>,
     nmt_status: nmt::Status,
@@ -110,8 +108,6 @@ impl Default for CanopenPanel {
             show_live: true,
             live_timeout_ms: 1000,
             live_read: live_read::Form::default(),
-            virtual_nmt: Toolbar::default(),
-            live_nmt: Toolbar::default(),
             nmt_serial: 0,
             pending_nmt: None,
             nmt_status: nmt::Status::default(),
@@ -189,8 +185,6 @@ impl CanopenPanel {
         self.virtual_selection = Selection::default();
         self.live_selection = Selection::default();
         self.bound_selection = Selection::default();
-        self.virtual_nmt = Toolbar::default();
-        self.live_nmt = Toolbar::default();
         self.pending_nmt = None;
         self.nmt_status = nmt::Status::default();
         self.nmt_notice = None;
@@ -228,7 +222,7 @@ impl CanopenPanel {
         } else {
             "Require a healthy channel and fresh selected-node heartbeat"
         };
-        if let Some((target, command)) = self.live_nmt.show(
+        if let Some((target, command)) = nmt_toolbar::show(
             ui,
             (self.live_selection, name),
             active,
@@ -347,12 +341,6 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
-        // Stopping a measurement invalidates pending NMT actions even while
-        // another explorer tab is visible.
-        if !active {
-            self.virtual_nmt.cancel();
-            self.live_nmt.cancel();
-        }
         if let Some(tx) = tx {
             let status = tx.nmt_status();
             if self.pending_nmt.is_none() || status.request == self.pending_nmt {
@@ -390,7 +378,6 @@ impl CanopenPanel {
                 .map(String::as_str);
             self.show_physical_nmt(ui, live, name, active, read_status, tx);
             if !self.show_live {
-                self.live_nmt.cancel();
                 self.bound_selection = Selection::default();
                 return;
             }
@@ -442,7 +429,6 @@ impl CanopenPanel {
             .add(icon_button(ToolbarIcon::Older, "Back to network"))
             .clicked()
         {
-            self.virtual_nmt.cancel();
             self.show_descriptions = false;
             self.show_live = true;
             return;

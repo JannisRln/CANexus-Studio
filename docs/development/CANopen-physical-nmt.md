@@ -5,7 +5,7 @@ Status: In Progress. Branch `feat/canopen-physical-nmt`, based on
 
 The existing selection-driven NMT toolbar now queues an immutable typed
 command for the physical capture worker, not a Send-panel row. One selected
-channel or node is mandatory; broadcasts require separate confirmation.
+channel or node is mandatory; a broadcast is sent on the first click (DEV-DEC-065).
 The worker validates current measurement readiness, live controller health,
 source/channel ownership, capture/relay loss, and a fresh received heartbeat
 for individual nodes. Broadcast is scoped to the explicitly selected

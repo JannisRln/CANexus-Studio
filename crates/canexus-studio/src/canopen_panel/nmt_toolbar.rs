@@ -1,6 +1,5 @@
 //! Selection-driven NMT controls. No hardware commands are dispatched here.
 
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::event::ChannelId;
 use canexus_plugin_canopen::canopen::{NmtCommand, NmtTarget, NodeId};
 use eframe::egui;
@@ -52,11 +51,6 @@ pub(crate) fn channel_label(channel: ChannelId, name: Option<&str>) -> String {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Toolbar {
-    pending: Option<(Selection, NmtCommand)>,
-}
-
 const COMMANDS: [(NmtCommand, &str, &str); 5] = [
     (
         NmtCommand::Start,
@@ -77,106 +71,66 @@ const COMMANDS: [(NmtCommand, &str, &str); 5] = [
     ),
 ];
 
-impl Toolbar {
-    pub(super) fn cancel(&mut self) {
-        self.pending = None;
-    }
+fn ready(selection: Selection, measuring: bool, permitted: bool) -> bool {
+    measuring && permitted && selection.target().is_some()
+}
 
-    fn reconcile(&mut self, selection: Selection, measuring: bool, permitted: bool) -> bool {
-        let enabled = measuring && permitted && selection.target().is_some();
-        if !enabled || self.pending.is_some_and(|(target, _)| target != selection) {
-            self.cancel();
+/// The clicked command and its exact destination. The click is the approval,
+/// also for a broadcast to all nodes (DEV-DEC-065).
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    destination: (Selection, Option<&str>),
+    measuring: bool,
+    permitted: bool,
+    reason: &str,
+    prefix: impl FnOnce(&mut egui::Ui),
+) -> Option<(NmtTarget, NmtCommand)> {
+    let (selection, name) = destination;
+    let enabled = ready(selection, measuring, permitted);
+    let target = selection.target().map(|(_, target)| target);
+    let mut requested = None;
+    ui.horizontal_wrapped(|ui| {
+        prefix(ui);
+        let destination = selection.label(name);
+        if target == Some(NmtTarget::All) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{destination} · Broadcast"),
+            );
+        } else {
+            ui.strong(&destination);
         }
-        enabled
-    }
-
-    /// Return a user-confirmed exact destination and command. Broadcast
-    /// confirmation is tied to both selection and command, never persisted.
-    pub(super) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        destination: (Selection, Option<&str>),
-        measuring: bool,
-        permitted: bool,
-        reason: &str,
-        prefix: impl FnOnce(&mut egui::Ui),
-    ) -> Option<(NmtTarget, NmtCommand)> {
-        let (selection, name) = destination;
-        let enabled = self.reconcile(selection, measuring, permitted);
-        let target = selection.target().map(|(_, target)| target);
-        let mut requested = None;
-        ui.horizontal_wrapped(|ui| {
-            prefix(ui);
-            let destination = selection.label(name);
-            if target == Some(NmtTarget::All) {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("{destination} · Broadcast"),
-                );
-            } else {
-                ui.strong(&destination);
+        ui.separator();
+        ui.strong("NMT");
+        let compact = ui.available_width() < 455.0;
+        for (command, label, tooltip) in COMMANDS {
+            let button = ui.add_enabled(
+                enabled && target.is_some(),
+                egui::Button::new(if compact {
+                    String::new()
+                } else {
+                    format!("    {label}")
+                })
+                .min_size(egui::vec2(26.0, 24.0))
+                .sense(egui::Sense::click()),
+            );
+            let origin = egui::pos2(button.rect.left() + 10.0, button.rect.center().y);
+            let color = ui.style().interact(&button).fg_stroke.color;
+            paint_icon(ui.painter(), origin, color, command);
+            if button
+                .on_hover_text(format!("{tooltip} · {destination}"))
+                .clicked()
+            {
+                requested = target.map(|target| (target, command));
             }
-            ui.separator();
-            ui.strong("NMT");
-            let compact = ui.available_width() < 455.0;
-            for (command, label, tooltip) in COMMANDS {
-                let button = ui.add_enabled(
-                    enabled && target.is_some(),
-                    egui::Button::new(if compact {
-                        String::new()
-                    } else {
-                        format!("    {label}")
-                    })
-                    .min_size(egui::vec2(26.0, 24.0))
-                    .sense(egui::Sense::click()),
-                );
-                let origin = egui::pos2(button.rect.left() + 10.0, button.rect.center().y);
-                let color = ui.style().interact(&button).fg_stroke.color;
-                paint_icon(ui.painter(), origin, color, command);
-                if button
-                    .on_hover_text(format!("{tooltip} · {destination}"))
-                    .clicked()
-                {
-                    if target == Some(NmtTarget::All) {
-                        self.pending = Some((selection, command));
-                    } else if let Some(target) = target {
-                        self.pending = None;
-                        requested = Some((target, command));
-                    }
-                }
-            }
-        });
-        if !measuring {
-            ui.weak("Measurement stopped — start a measurement to send NMT");
-        } else if !enabled {
-            ui.weak(reason);
         }
-        if let Some((_, command)) = self.pending {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!(
-                        "Send \"{}\" to every node on {}?",
-                        crate::canopen_live::text::command(command),
-                        selection
-                            .channel
-                            .map_or_else(String::new, |ch| channel_label(ch, name))
-                    ),
-                );
-                if ui
-                    .add(icon_button(ToolbarIcon::Send, "Confirm broadcast"))
-                    .clicked()
-                {
-                    requested = Some((NmtTarget::All, command));
-                    self.pending = None;
-                }
-                if ui.add(icon_button(ToolbarIcon::Close, "Cancel")).clicked() {
-                    self.pending = None;
-                }
-            });
-        }
-        requested
+    });
+    if !measuring {
+        ui.weak("Measurement stopped — start a measurement to send NMT");
+    } else if !enabled {
+        ui.weak(reason);
     }
+    requested
 }
 
 /// Draw small monochrome vector icons to avoid platform-specific glyphs.
@@ -244,20 +198,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stopped_measurement_cancels_broadcast_even_with_a_valid_selection_and_grant() {
+    fn commands_need_a_measurement_a_permission_and_a_destination() {
         let mut selection = Selection::default();
+        assert!(!ready(selection, true, true));
         selection.select_channel(ChannelId::new(0));
-        let mut toolbar = Toolbar {
-            pending: Some((selection, NmtCommand::Start)),
-        };
-        assert!(toolbar.reconcile(selection, true, true));
-        assert!(toolbar.pending.is_some());
-        assert!(!toolbar.reconcile(selection, false, true));
-        assert!(toolbar.pending.is_none());
-        assert!(toolbar.reconcile(selection, true, true));
-        assert!(toolbar.pending.is_none());
-        assert!(!toolbar.reconcile(selection, true, false));
-        assert!(!toolbar.reconcile(Selection::default(), true, true));
+        assert!(ready(selection, true, true));
+        assert!(!ready(selection, false, true));
+        assert!(!ready(selection, true, false));
     }
 
     #[test]

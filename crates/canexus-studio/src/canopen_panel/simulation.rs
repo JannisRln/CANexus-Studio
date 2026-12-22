@@ -1,7 +1,7 @@
 //! Virtual CANopen network view. A click on an action is its approval
 //! (DEV-DEC-065); the running virtual measurement still decides on it.
 
-use super::{outcome, presence, state, CanopenPanel, ChannelId};
+use super::{nmt_toolbar, outcome, presence, state, CanopenPanel, ChannelId};
 use crate::{
     canopen_description::{access_text, pdo_text, type_text, value_text},
     canopen_live::{
@@ -107,7 +107,6 @@ impl CanopenPanel {
                 .clicked();
         });
         if back {
-            self.virtual_nmt.cancel();
             self.show_descriptions = false;
             self.show_live = true;
             return;
@@ -146,7 +145,7 @@ impl CanopenPanel {
         } else {
             "No selected destination is connected"
         };
-        if let Some((target, command)) = self.virtual_nmt.show(
+        if let Some((target, command)) = nmt_toolbar::show(
             ui,
             (selection, None),
             active,
