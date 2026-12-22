@@ -2033,7 +2033,7 @@ impl SignalWorkspace {
             }
         }
         if bindings.len() > MAX_SELECTED {
-            return Err("Signal binding limit reached.");
+            return Err("A plot or value display holds at most 32 signals.");
         }
         Ok(bindings)
     }
@@ -2181,6 +2181,7 @@ impl SignalWorkspace {
                 .dnd_hover_payload::<DragPayload>()
                 .filter(|payload| !Self::from_here(payload, panel));
             if let Some(hovered) = hovered {
+                let many;
                 let mut ready = "Release to add signal bindings";
                 let result = match hovered.as_ref() {
                     DragPayload::Explorer {
@@ -2224,6 +2225,10 @@ impl SignalWorkspace {
                         )
                         .map(|_| ()),
                     DragPayload::Bindings(bindings) => {
+                        if bindings.len() > 1 {
+                            many = format!("Release to add {} signals", bindings.len());
+                            ready = &many;
+                        }
                         self.appended_bindings(panel, bindings).map(|_| ())
                     }
                     DragPayload::Shown { binding, .. } => {

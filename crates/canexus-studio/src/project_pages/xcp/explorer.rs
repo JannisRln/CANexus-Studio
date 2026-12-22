@@ -3,7 +3,7 @@ use super::{
     components, design_system, egui,
     resolution::{Binding, Evidence},
     signal_list::{self, Measured},
-    symbol_index::{Access, Candidate, Page, View},
+    symbol_index::{Access, Candidate, Page, Values, View},
     Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
 };
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
@@ -53,15 +53,17 @@ pub(super) struct Explorer {
     target: Option<Target>,
     preview: Option<usize>,
     focus: Option<usize>,
-    array_focus: Option<usize>,
-    array_indices: Vec<String>,
+    /// Chosen elements of the focused array, one entry per dimension.
+    elements: Vec<String>,
+    /// Row the elements belong to, and whether it is a wildcard definition.
+    elements_of: Option<(usize, bool)>,
+    /// Values below the focused row for the current elements.
+    values: Option<Result<Values, String>>,
     scroll_target: Option<usize>,
     notice: Option<String>,
     browse_offset: usize,
     pending: Option<f64>,
     show_all: bool,
-    /// Text of the add action, naming the destination widget.
-    add_label: String,
     /// Shows the measured signals instead of the variable browser.
     pub(super) measured: bool,
     /// Compatible references of the last check, shown in the footer.
@@ -185,9 +187,52 @@ impl Explorer {
             self.focus = self.focus.filter(|&id| !page.index.is_description(id));
         }
         self.clear_target();
+        self.forget_values();
         self.view.reveal = None;
         self.scroll_target = None;
         self.pending = None;
+    }
+    /// Keeps typed array elements while the same row stays focused.
+    fn forget_stale_values(&mut self, page: &Page) {
+        let of = self
+            .focus
+            .map(|id| (id, page.rows[id].concrete_path.is_some()));
+        if of != self.elements_of {
+            self.forget_values();
+        }
+        self.values = None;
+    }
+    fn forget_values(&mut self) {
+        self.elements.clear();
+        self.elements_of = None;
+        self.values = None;
+    }
+    /// Values the focused row adds to a display. Choosing another row starts
+    /// with all array elements.
+    fn focused_values(&mut self, page: &Page) -> Result<&Values, &String> {
+        const NONE: &str = "Select a variable first.";
+        if let Some(id) = self.focus {
+            let of = (id, page.rows[id].concrete_path.is_some());
+            if self.elements_of != Some(of) {
+                self.elements_of = Some(of);
+                self.elements = page
+                    .index
+                    .selectable_dimensions(id, of.1)
+                    .into_iter()
+                    .map(|length| match length {
+                        0 | 1 => "0".to_owned(),
+                        _ => format!("0-{}", length - 1),
+                    })
+                    .collect();
+                self.values = None;
+            }
+            if self.values.is_none() {
+                self.values = Some(page.index.values(id, of.1, &self.elements, MAX_SELECTIONS));
+            }
+        } else {
+            self.values = Some(Err(NONE.into()));
+        }
+        self.values.get_or_insert_with(|| Err(NONE.into())).as_ref()
     }
     /// Discard generation-local row identities, keeping query and display options.
     pub fn release_rows(&mut self) {
@@ -198,8 +243,7 @@ impl Explorer {
         self.view.reveal = None;
         self.clear_target();
         self.focus = None;
-        self.array_focus = None;
-        self.array_indices.clear();
+        self.forget_values();
         self.scroll_target = None;
         self.browse_offset = 0;
         self.pending = None;
@@ -214,6 +258,7 @@ impl Explorer {
         {
             self.focus = page.candidates.first().map(|c| c.id);
         }
+        self.forget_stale_values(page);
         self.view.ecu.clone_from(&page.request.view.ecu);
         if page.request.filter.is_empty() && self.view.suggest.is_none() {
             self.browse_offset = page.request.offset
@@ -415,9 +460,9 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
 }
 
 fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
-    let row = &page.rows[id];
-    row.facts.as_ref().map_err(Clone::clone)?;
-    let mut s = row.selection.clone().ok_or("Unavailable selector")?;
+    let row = page.index.row(id).ok_or("Unknown variable")?;
+    row.facts?;
+    let mut s = row.selection.ok_or("Unavailable selector")?;
     s.ecu = page.request.view.ecu.clone();
     if !page.index.owners.ecus.is_empty() && s.ecu.is_none() {
         return Err("Select the logical ECU first".into());
@@ -441,7 +486,6 @@ impl XcpView {
             .target_for_new_binding()
             .map(str::to_owned);
         ids.iter()
-            .take(MAX_SELECTIONS)
             .map(|&id| {
                 let mut selection = chosen(page, id)?;
                 if selection.ecu.is_none() {
@@ -452,25 +496,29 @@ impl XcpView {
             .collect()
     }
 
-    /// Queues result rows for the chosen plot or value display.
-    fn add_to_plot(
+    /// Bindings of everything the focused row stands for: a variable, array
+    /// elements or a whole struct.
+    fn focused_bindings(
         &self,
         page: &Page,
-        ids: &[usize],
-        destination: Option<crate::Panel>,
+        explorer: &mut Explorer,
+        measuring: &Measuring,
         project: &ProjectUi,
-    ) -> Result<(), String> {
-        let panel = super::GRAPHICS
-            .with_borrow(|targets| {
-                targets
-                    .iter()
-                    .map(|(panel, ..)| *panel)
-                    .find(|panel| Some(*panel) == destination)
-            })
-            .ok_or("Add a plot or value display to this page first.")?;
-        let bindings = self.plot_bindings(page, ids, project)?;
-        super::GRAPHICS_ADD.with_borrow_mut(|queue| queue.push((panel, bindings)));
-        Ok(())
+    ) -> Result<Vec<crate::plot::SignalBinding>, String> {
+        let values = explorer.focused_values(page).map_err(Clone::clone)?;
+        let new = values
+            .rows
+            .iter()
+            .filter_map(|&id| page.index.row(id)?.selection)
+            .filter(|selection| measuring.signal(selection).is_none())
+            .count();
+        let measured = measuring.signals.len();
+        if measured + new > MAX_SELECTIONS {
+            return Err(format!(
+                "{new} more values do not fit: an ECU measures at most {MAX_SELECTIONS} signals and {measured} are shown already. Remove some under Measured, or choose fewer."
+            ));
+        }
+        self.plot_bindings(page, &values.rows, project)
     }
 
     fn preview_change(
@@ -595,7 +643,7 @@ impl XcpView {
                 go = Some(0);
             }
         }
-        let mut measuring = Measuring::new(project, ecu.as_deref(), None);
+        let measuring = Measuring::new(project, ecu.as_deref());
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
             if ecu.is_some() {
@@ -649,7 +697,8 @@ impl XcpView {
                     .add(egui::Button::new("×").frame_when_inactive(false))
                     .accessible_name("Dismiss message")
                     .clicked();
-                ui.label(message);
+                // Wrapped: a long line would widen the widget past its panel.
+                ui.add(egui::Label::new(message).wrap());
             });
             if close {
                 explorer.notice = None;
@@ -722,6 +771,7 @@ impl XcpView {
             explorer.view.reveal = None;
             explorer.preview = None;
             state.job = None;
+            explorer.notice = None;
             go = None;
             explorer.pending = Some(now + 0.045);
         }
@@ -830,9 +880,7 @@ impl XcpView {
                 }
             } else if applied {
                 let offset = page.request.offset;
-                explorer.add_label = destination_controls(ui, &mut state.destination)
-                    .unwrap_or("Show in plot".into());
-                measuring.destination = state.destination;
+                drag_note(ui);
                 if page.hidden_locals > 0 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(if page.hidden_locals == 1 {
@@ -860,20 +908,17 @@ impl XcpView {
                 if let Some(to) = actions.page {
                     go = Some(to);
                 }
-                if let Some(id) = actions.add {
-                    match self.add_to_plot(page, &[id], state.destination, project) {
-                        // The tick and the rate show the result.
-                        Ok(()) => {
+                if let Some((id, panel)) = actions.add {
+                    explorer.focus = Some(id);
+                    match self.focused_bindings(page, explorer, &measuring, project) {
+                        // The rate in the list shows the result.
+                        Ok(bindings) => {
+                            super::GRAPHICS_ADD
+                                .with_borrow_mut(|queue| queue.push((panel, bindings)));
                             explorer.notice = None;
                             ui.ctx().request_repaint();
                         }
                         Err(e) => explorer.notice = Some(e),
-                    }
-                }
-                if let Some(key) = actions.remove {
-                    if let Some(panel) = state.destination {
-                        signal_list::remove(panel, &key);
-                        ui.ctx().request_repaint();
                     }
                 }
                 if let Some((path, event)) = actions.rate {
@@ -883,11 +928,15 @@ impl XcpView {
                     }
                 }
                 if let Some(id) = actions.drag {
-                    match self.plot_bindings(page, &[id], project) {
-                        Ok(bindings) => egui::DragAndDrop::set_payload(
-                            ui.ctx(),
-                            crate::trace_filter_ui::DragPayload::Bindings(bindings),
-                        ),
+                    explorer.focus = Some(id);
+                    match self.focused_bindings(page, explorer, &measuring, project) {
+                        Ok(bindings) => {
+                            explorer.notice = None;
+                            egui::DragAndDrop::set_payload(
+                                ui.ctx(),
+                                crate::trace_filter_ui::DragPayload::Bindings(bindings),
+                            );
+                        }
                         Err(e) => explorer.notice = Some(e),
                     }
                 }
@@ -924,10 +973,8 @@ impl XcpView {
 
 #[derive(Default)]
 struct Actions {
-    /// Show a variable in the destination widget.
-    add: Option<usize>,
-    /// Take a signal out of the destination widget.
-    remove: Option<canexus_core::measurement::xcp::XcpSignalKey>,
+    /// Show a row's values in a plot or value display.
+    add: Option<(usize, crate::Panel)>,
     /// Changed rate of a measured signal (`None`: the ECU's default).
     rate: Option<(String, Option<u16>)>,
     /// A result row started a drag (to a plot or value display).
@@ -945,11 +992,10 @@ struct Measuring {
     signals: Vec<Measured>,
     /// Rates including unsaved changes.
     daq: canexus_project::xcp_ecu::DaqSettings,
-    destination: Option<crate::Panel>,
 }
 
 impl Measuring {
-    fn new(project: &ProjectUi, ecu: Option<&str>, destination: Option<crate::Panel>) -> Self {
+    fn new(project: &ProjectUi, ecu: Option<&str>) -> Self {
         Self {
             ecu: ecu.map(str::to_owned),
             signals: ecu.map(signal_list::of_ecu).unwrap_or_default(),
@@ -957,7 +1003,6 @@ impl Measuring {
                 .and_then(|ecu| signal_list::staged(project, ecu))
                 .map(|definition| definition.daq)
                 .unwrap_or_default(),
-            destination,
         }
     }
 
@@ -1028,45 +1073,42 @@ fn elf_details(ui: &mut egui::Ui, page: &Page, generation: u64) {
     }
 }
 
-/// Destination of ticked signals; returns the add action's text, or None
-/// when the project has no plot or value display.
-fn destination_controls(
-    ui: &mut egui::Ui,
-    destination: &mut Option<crate::Panel>,
-) -> Option<String> {
+/// How to measure a variable, or what the page lacks for it.
+fn drag_note(ui: &mut egui::Ui) {
+    if super::GRAPHICS.with_borrow(Vec::is_empty) {
+        components::status(
+            ui,
+            StatusKind::Info,
+            "Add a plot or value display to this page to measure variables.",
+        );
+    } else {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Drag a variable, array or struct to a plot or value display.")
+                    .small()
+                    .weak(),
+            )
+            .truncate(),
+        );
+    }
+}
+
+/// Keyboard alternative to dragging: the plots and value displays to add a
+/// row to.
+fn add_menu(ui: &mut egui::Ui, id: usize, enabled: bool, actions: &mut Actions) {
     super::GRAPHICS.with_borrow(|targets| {
-        if targets.is_empty() {
-            *destination = None;
-            components::status(
-                ui,
-                StatusKind::Info,
-                "Add a plot or value display to this page to measure variables.",
-            );
-            return None;
-        }
-        if !targets.iter().any(|(panel, ..)| Some(*panel) == *destination) {
-            *destination = targets.first().map(|(panel, ..)| *panel);
-        }
-        let current = targets
-            .iter()
-            .find(|(panel, ..)| Some(*panel) == *destination)
-            .map(|(_, title, _)| title.clone())
-            .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Show ticked in").on_hover_text(
-                "Ticked variables appear in this widget and are measured while the measurement runs. You can also drag a variable onto any plot or value display.",
-            );
-            egui::ComboBox::from_id_salt("xcp-plot-destination")
-                .selected_text(&current)
-                .show_ui(ui, |ui| {
-                    for (panel, title, numeric) in targets {
-                        let kind = if *numeric { "values" } else { "plot" };
-                        ui.selectable_value(destination, Some(*panel), format!("{title} · {kind}"));
+        ui.add_enabled_ui(enabled && !targets.is_empty(), |ui| {
+            components::icon_menu(ui, ToolbarIcon::Add, "Add to", |ui| {
+                for (panel, title, numeric) in targets {
+                    let kind = if *numeric { "values" } else { "plot" };
+                    if ui.button(format!("{title} · {kind}")).clicked() {
+                        actions.add = Some((id, *panel));
+                        ui.close();
                     }
-                });
+                }
+            });
         });
-        Some(format!("Show in {current}"))
-    })
+    });
 }
 
 /// A framed block; an empty title draws no header.
@@ -1168,10 +1210,9 @@ impl Explorer {
         if narrow {
             list(self, ui, actions);
             // Array elements and repairs need the details to continue.
-            let needed = self.target.is_some()
-                || self
-                    .focus
-                    .is_some_and(|id| page.rows[id].concrete_path.is_some());
+            let _ = self.focused_values(page);
+            let needed =
+                self.target.is_some() || (self.focus.is_some() && !self.elements.is_empty());
             let drawn = egui::CollapsingHeader::new("Details of the selected variable")
                 .id_salt("symbol-details")
                 .open(needed.then_some(true))
@@ -1319,37 +1360,13 @@ impl Explorer {
         let row = &page.rows[id];
         let extra = page.index.owners.fields(self.view.ecu.as_deref(), &c.name);
         let signal = c.selection.as_ref().and_then(|s| measuring.signal(s));
-        let here = signal.is_some_and(|signal| signal.shown_in(measuring.destination));
-        let measurable = self.target.is_none() && c.facts.is_ok();
+        let description = page.index.is_description(id);
         ui.horizontal(|ui| {
             let height = ui.spacing().interact_size.y;
             let [names, types, rates] = columns(ui);
             signal_list::cell(ui, names, height, |ui| {
                 if tree {
                     self.expander(ui, page, id, actions);
-                }
-                if measurable {
-                    let mut ticked = here;
-                    let tick = ui
-                        .add_enabled(
-                            measuring.destination.is_some(),
-                            egui::Checkbox::without_text(&mut ticked),
-                        )
-                        .accessible_name(format!("Measure {}", c.name))
-                        .on_disabled_hover_text("Add a plot or value display to this page first.");
-                    let tick = match signal {
-                        Some(signal) => {
-                            tick.on_hover_text(format!("Shown in {}", signal.places_label()))
-                        }
-                        None => tick.on_hover_text(&self.add_label),
-                    };
-                    if tick.changed() {
-                        if ticked {
-                            actions.add = Some(id);
-                        } else {
-                            actions.remove = signal.map(|signal| signal.key.clone());
-                        }
-                    }
                 }
                 let response = ui
                     .add(
@@ -1361,20 +1378,20 @@ impl Explorer {
                         .sense(egui::Sense::click_and_drag()),
                     )
                     .on_hover_text(format!(
-                        "{}\n{} · {}\n{}",
-                        row.name, row.ty, row.address, c.hit.evidence
+                        "{}\n{} · {}\n{}{}",
+                        row.name,
+                        row.ty,
+                        row.address,
+                        c.hit.evidence,
+                        signal.map_or_else(String::new, |signal| format!(
+                            "\nShown in {}",
+                            signal.places_label()
+                        ))
                     ));
-                if response.clicked() {
+                if response.clicked() || response.secondary_clicked() {
                     self.focus = Some(id);
                 }
-                if response.double_clicked()
-                    && measurable
-                    && !here
-                    && measuring.destination.is_some()
-                {
-                    actions.add = Some(id);
-                }
-                if response.drag_started() && c.facts.is_ok() {
+                if response.drag_started() && self.target.is_none() && !description {
                     actions.drag = Some(id);
                 }
                 if self.scroll_target == Some(id) {
@@ -1383,40 +1400,10 @@ impl Explorer {
                     self.focus = Some(id);
                 }
                 response.context_menu(|ui| {
-                    if ui
-                        .add_enabled(
-                            measurable && !here && measuring.destination.is_some(),
-                            icon_button(ToolbarIcon::Add, &self.add_label),
-                        )
-                        .clicked()
-                    {
-                        actions.add = Some(id);
-                        ui.close();
+                    if self.target.is_none() && !description {
+                        add_menu(ui, id, true, actions);
                     }
-                    if ui
-                        .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
-                        .clicked()
-                    {
-                        actions.reveal = Some(id);
-                        ui.close();
-                    }
-                    if ui
-                        .add(icon_button(ToolbarIcon::Copy, "Copy qualified path"))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(c.name.clone());
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            !row.address.is_empty(),
-                            icon_button(ToolbarIcon::Copy, "Copy ELF address"),
-                        )
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(row.address.clone());
-                        ui.close();
-                    }
+                    self.row_menu(ui, page, id, actions);
                 });
             });
             if types > 0.0 {
@@ -1444,6 +1431,162 @@ impl Explorer {
         });
     }
 
+    /// Actions of a row that are not needed for measuring.
+    fn row_menu(&mut self, ui: &mut egui::Ui, page: &Page, id: usize, actions: &mut Actions) {
+        let row = &page.rows[id];
+        if ui
+            .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
+            .clicked()
+        {
+            actions.reveal = Some(id);
+            ui.close();
+        }
+        let favorite = self.view.favorites.contains(&id);
+        let label = if favorite {
+            "Remove favorite"
+        } else {
+            "Add favorite"
+        };
+        if ui
+            .add_enabled(
+                row.concrete_path.is_none(),
+                icon_button(ToolbarIcon::Pin, label),
+            )
+            .clicked()
+        {
+            if favorite {
+                self.view.favorites.remove(&id);
+            } else {
+                self.view.favorites.insert(id);
+            }
+            actions.refresh = true;
+            ui.close();
+        }
+        if ui
+            .add(icon_button(ToolbarIcon::Copy, "Copy path"))
+            .clicked()
+        {
+            ui.ctx().copy_text(row.name.clone());
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !row.address.is_empty(),
+                icon_button(ToolbarIcon::Copy, "Copy address"),
+            )
+            .clicked()
+        {
+            ui.ctx().copy_text(row.address.clone());
+            ui.close();
+        }
+    }
+
+    /// Array elements of the focused row, what it adds, and the actions.
+    fn value_controls(&mut self, ui: &mut egui::Ui, page: &Page, id: usize, actions: &mut Actions) {
+        let generic = page.rows[id].concrete_path.is_some();
+        if !self.elements.is_empty() {
+            let dimensions = page.index.selectable_dimensions(id, generic);
+            let several = dimensions.len() > 1;
+            for (at, (text, length)) in self.elements.iter_mut().zip(dimensions).enumerate() {
+                ui.horizontal(|ui| {
+                    let label = ui.label(if several {
+                        format!("Elements, index {}", at + 1)
+                    } else {
+                        "Elements".into()
+                    });
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(text)
+                                .id_salt(("array-elements", at))
+                                .desired_width(110.0)
+                                .char_limit(200),
+                        )
+                        .labelled_by(label.id)
+                        .on_hover_text(
+                            "Ranges and single elements, for example 0-3, 7. Empty means all.",
+                        );
+                    if field.changed() {
+                        self.values = None;
+                    }
+                    ui.weak(format!("of {length}"));
+                });
+            }
+            let _ = self.focused_values(page);
+        }
+        let resolving = self.target.is_some();
+        match &self.values {
+            Some(Ok(values)) => {
+                if values.paths.len() > 1 || values.skipped > 0 {
+                    let mut text = format!("{} values", values.paths.len());
+                    if values.skipped > 0 {
+                        text += &format!(" · {} not measurable, left out", values.skipped);
+                    }
+                    ui.small(text)
+                        .on_hover_text("Pointers and other unsupported members are left out.");
+                }
+            }
+            Some(Err(problem)) if !resolving => {
+                components::status(ui, StatusKind::Info, problem);
+            }
+            _ => {}
+        }
+        let count = match &self.values {
+            Some(Ok(values)) => values.rows.len(),
+            _ => 0,
+        };
+        ui.horizontal_wrapped(|ui| {
+            if resolving {
+                // Only one existing variable can replace a reference.
+                let element = (generic && count == 1)
+                    .then(|| self.values.as_ref()?.as_ref().ok()?.paths.first().cloned())
+                    .flatten();
+                let (label, ready) = if generic {
+                    ("Use this element", element.is_some())
+                } else {
+                    ("Preview change", page.rows[id].facts.is_ok())
+                };
+                if components::button(ui, components::ButtonKind::Primary, label, ready).clicked() {
+                    if generic {
+                        actions.choose = element;
+                    } else {
+                        self.preview = Some(id);
+                    }
+                }
+            } else {
+                if count > 1 {
+                    let handle = ui
+                        .add(
+                            icon_button(ToolbarIcon::Grip, format!("Drag {count} values"))
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_text("Drag to a plot or value display");
+                    if handle.drag_started() {
+                        actions.drag = Some(id);
+                    }
+                }
+                add_menu(ui, id, count > 0, actions);
+            }
+            components::icon_menu(ui, ToolbarIcon::More, "More", |ui| {
+                self.row_menu(ui, page, id, actions);
+            });
+        });
+        if let Some(Ok(values)) = &self.values {
+            if generic || values.paths.len() > 1 {
+                egui::ScrollArea::vertical()
+                    .id_salt("focused-values")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for path in &values.paths {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(path).monospace().small())
+                                    .truncate(),
+                            );
+                        }
+                    });
+            }
+        }
+    }
+
     fn inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -1452,8 +1595,8 @@ impl Explorer {
         actions: &mut Actions,
     ) {
         let Some(id) = self.focus else {
-            pane(ui, "Selection / availability", |ui| {
-                ui.label("Select a symbol to inspect its type and available actions.");
+            pane(ui, "Selected variable", |ui| {
+                ui.label("Select a variable to see its details.");
             });
             return;
         };
@@ -1466,122 +1609,12 @@ impl Explorer {
             .index
             .owners
             .fields(self.view.ecu.as_deref(), &row.name);
-        pane(ui, "Symbol actions", |ui| {
-            let resolving = self.target.is_some();
-            if row.concrete_path.is_some() {
-                let dimensions = page.index.array_dimensions(id);
-                if self.array_focus != Some(id) || self.array_indices.len() != dimensions.len() {
-                    self.array_focus = Some(id);
-                    self.array_indices = vec![String::new(); dimensions.len()];
-                }
-                for (dimension, (input, &length)) in
-                    self.array_indices.iter_mut().zip(&dimensions).enumerate()
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("Index {} (0–{})", dimension + 1, length - 1));
-                        ui.add(
-                            egui::TextEdit::singleline(input)
-                                .desired_width(90.0)
-                                .char_limit(20),
-                        );
-                    });
-                }
-                let indices: Option<Vec<u64>> = self
-                    .array_indices
-                    .iter()
-                    .zip(&dimensions)
-                    .map(|(input, &length)| {
-                        input.parse::<u64>().ok().filter(|&value| value < length)
-                    })
-                    .collect();
-                let path = indices
-                    .filter(|_| !dimensions.is_empty())
-                    .and_then(|indices| page.index.instantiate_path(id, &indices));
-                if ui
-                    .add_enabled(path.is_some(), egui::Button::new("Resolve array element"))
-                    .clicked()
-                {
-                    actions.choose = path;
-                }
-                ui.small(
-                    "A wildcard definition is not a measurement. Resolve explicit indices first.",
-                );
-            }
-            if components::button(
-                ui,
-                components::ButtonKind::Primary,
-                if resolving {
-                    "Preview change"
-                } else {
-                    &self.add_label
-                },
-                row.facts.is_ok()
-                    && (resolving
-                        || (measuring.destination.is_some()
-                            && !signal.is_some_and(|s| s.shown_in(measuring.destination)))),
-            )
-            .clicked()
-            {
-                if resolving {
-                    self.preview = Some(id);
-                } else {
-                    actions.add = Some(id);
-                }
-            }
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
-                    .clicked()
-                {
-                    actions.reveal = Some(id);
-                }
-                let favorite = self.view.favorites.contains(&id);
-                if ui
-                    .add_enabled_ui(row.concrete_path.is_none(), |ui| {
-                        ui.selectable_label(
-                            favorite,
-                            if favorite {
-                                "Remove favorite"
-                            } else {
-                                "Add favorite"
-                            },
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    if favorite {
-                        self.view.favorites.remove(&id);
-                    } else {
-                        self.view.favorites.insert(id);
-                    }
-                    actions.refresh = true;
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(icon_button(ToolbarIcon::Copy, "Copy path"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(row.name.clone());
-                }
-                if ui
-                    .add_enabled(
-                        !row.address.is_empty(),
-                        icon_button(ToolbarIcon::Copy, "Copy address"),
-                    )
-                    .clicked()
-                {
-                    ui.ctx().copy_text(row.address.clone());
-                }
-            });
-        });
-        ui.add_space(5.);
-        pane(ui, "Selection / availability", |ui| {
-            ui.spacing_mut().item_spacing.y = 2.;
+        let _ = self.focused_values(page);
+        pane(ui, "Selected variable", |ui| {
             ui.monospace(&row.name);
+            self.value_controls(ui, page, id, actions);
             ui.separator();
+            ui.spacing_mut().item_spacing.y = 2.;
             let fact = |ui: &mut egui::Ui, key: &str, value: &str| {
                 if !value.is_empty() {
                     ui.horizontal_wrapped(|ui| {
@@ -1627,9 +1660,11 @@ impl Explorer {
                         },
                     );
                 }
-                Err(e) => {
+                // Arrays and structs are described by their values above.
+                Err(e) if !row.expandable && row.concrete_path.is_none() => {
                     ui.small(e);
                 }
+                Err(_) => {}
             }
             if !extra.description.is_empty() {
                 ui.separator();

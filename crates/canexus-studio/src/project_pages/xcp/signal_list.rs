@@ -57,10 +57,6 @@ impl Measured {
             .join(", ")
     }
 
-    pub(super) fn shown_in(&self, panel: Option<Panel>) -> bool {
-        panel.is_some() && self.places.iter().any(|place| place.panel == panel)
-    }
-
     fn belongs_to(&self, ecu: &str) -> bool {
         self.key.ecu().is_some_and(|key| key.as_str() == ecu)
     }
@@ -473,12 +469,6 @@ mod tests {
         assert_eq!(signals.len(), 2);
         assert_eq!(signals[0].key.name(), "a");
         assert_eq!(signals[0].places_label(), "Plot, Main › Values");
-        assert!(signals[0].shown_in(Some(Panel::ProjectWidget(1))));
-        assert!(!signals[0].shown_in(Some(Panel::ProjectWidget(2))));
-        assert!(
-            !signals[0].shown_in(None),
-            "a closed page is no destination"
-        );
         assert_eq!(signals[1].places.len(), 1);
     }
 

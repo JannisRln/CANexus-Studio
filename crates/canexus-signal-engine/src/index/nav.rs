@@ -328,6 +328,24 @@ impl SignalIndex {
         Ok(dimensions)
     }
 
+    /// Zero-based array ordinals of a concrete signal, in the order of
+    /// [`Self::array_dimensions`].
+    pub fn array_indices(&self, id: SignalId) -> Result<Vec<u64>> {
+        let ordinal = self.check(id)?;
+        let mut chain = Vec::new();
+        self.decode(ordinal, &mut chain)?;
+        let mut indices = Vec::new();
+        for step in chain {
+            if self.kind[step.template as usize] == KIND_ELEMENT {
+                let (_, dims, _) = self.shape_of(step.template);
+                let start = indices.len();
+                indices.resize(start + dims.len(), 0);
+                ordinals(dims, step.linear, &mut indices[start..]);
+            }
+        }
+        Ok(indices)
+    }
+
     /// Instantiate the same definition at explicit zero-based array ordinals.
     /// No concrete elements are enumerated and every bound is checked.
     pub fn instantiate(&self, id: SignalId, indices: &[u64]) -> Result<SignalId> {

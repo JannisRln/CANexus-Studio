@@ -1934,9 +1934,10 @@ impl PlotState {
                         .layout_no_wrap(name.to_owned(), font, Color32::PLACEHOLDER)
                         .size()
                         .x;
-                    let shown = match name.rsplit_once('.') {
-                        Some((_, end)) if full > ui.available_width() => end,
-                        _ => name,
+                    let shown = if full > ui.available_width() {
+                        telling_end(name)
+                    } else {
+                        name
                     };
                     let mut text = egui::RichText::new(shown);
                     if !visible {
@@ -1959,8 +1960,11 @@ impl PlotState {
                     });
                     let marker =
                         crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
-                    if !marker.label().is_empty() {
-                        ui.weak(marker.label());
+                    // Without room the marker is left out, never drawn over the value.
+                    if !marker.label().is_empty() && ui.available_width() > 24.0 {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(marker.label()).weak()).truncate(),
+                        );
                     }
                     if response.has_focus() {
                         let stroke = ui.visuals().selection.stroke;
@@ -2508,6 +2512,27 @@ struct LegendRow<'a> {
     result: Option<&'a RangeSummary>,
 }
 
+/// The end of a signal path that still tells signals apart: the last name, with
+/// the array indices before it (`[2].speed` of `wheels[2].speed`).
+fn telling_end(name: &str) -> &str {
+    let Some((mut parent, _)) = name.rsplit_once('.') else {
+        return name;
+    };
+    let dot = parent.len();
+    while let Some(open) = parent
+        .strip_suffix(']')
+        .and_then(|_| parent.rfind('['))
+        .filter(|&open| open > 0)
+    {
+        parent = &parent[..open];
+    }
+    if parent.len() == dot {
+        &name[dot + 1..]
+    } else {
+        &name[parent.len()..]
+    }
+}
+
 /// Right-aligned legend cell of fixed width.
 fn legend_cell(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(
@@ -2884,6 +2909,15 @@ mod tests {
                 assert!(removed.unwrap().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_cut_legend_name_keeps_its_array_index() {
+        assert_eq!(telling_end("engine.speed"), "speed");
+        assert_eq!(telling_end("wheels[2].speed"), "[2].speed");
+        assert_eq!(telling_end("car.map[1][3].x"), "[1][3].x");
+        assert_eq!(telling_end("cells[7]"), "cells[7]");
+        assert_eq!(telling_end("a.cells[7]"), "cells[7]");
     }
 
     #[test]

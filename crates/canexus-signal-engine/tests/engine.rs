@@ -825,6 +825,7 @@ fn billion_element_array_search_and_explicit_indices_remain_bounded() {
         vec![1_000_000_000, 2]
     );
     let concrete = index.instantiate(template, &[999_999_999, 1]).unwrap();
+    assert_eq!(index.array_indices(concrete).unwrap(), [999_999_999, 1]);
     let metadata = index.metadata(concrete).unwrap();
     assert_eq!(metadata.path, "samples[999999999][1].rpm");
     assert_eq!(metadata.address, Some(0x1000 + 3_999_999_998));
