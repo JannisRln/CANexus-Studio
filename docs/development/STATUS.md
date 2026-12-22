@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-029 / DEV-025 — DBC files are found in the project folder (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: DBC management loads all DBC files from a standard folder in the project folder); branch `claude/peaceful-pasteur-9xu7y3`; base `09f322d`. Owned scope: `canexus-project/src/dbc_folder.rs` (new), DBC library draft in `project_ui.rs` and `project_ui/database.rs`. [DEV-DEC-073](DECISIONS.md); REQ-PROJ-010, REQ-DBC-001.
+- Implemented: opening a project loads the `.dbc` files of the project folder and of its `dbc` folder into the Database library. **Reload DBCs** also finds files added later. The manifest changes only when a found file is assigned to a channel and the project is saved. `canexus-cli project check` lists the found files.
+- Limits: subfolders and links are not searched. The existing limit of 16 imported DBC files applies; each further file shows an import error.
+- Tests: `canexus-project/tests/dbc_folder.rs`, `dbcs_in_the_project_folder_load_without_a_manifest_entry`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2937 passed, 0 failed, 64 ignored), project state. Manual (Xvfb, software GL): a project without DBC entries shows its three files as available and leaves `canexus.toml` unchanged.
+- Remaining: native Windows check, CI.
+
 ## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.
