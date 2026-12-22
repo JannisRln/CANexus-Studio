@@ -689,6 +689,8 @@ pub struct PlotState {
     /// Shows the "+ Signal" button (project plots that can take bindings).
     pub(crate) offers_add: bool,
     add_requested: bool,
+    /// Signal the user started to drag out of the legend.
+    dragged: Option<SignalKey>,
 }
 
 impl Default for PlotState {
@@ -718,6 +720,7 @@ impl Default for PlotState {
             manual_y: HashMap::new(),
             offers_add: false,
             add_requested: false,
+            dragged: None,
         }
     }
 }
@@ -737,6 +740,11 @@ impl PlotState {
     /// True once after the "+ Signal" button was pressed.
     pub(crate) fn take_add_request(&mut self) -> bool {
         std::mem::take(&mut self.add_requested)
+    }
+
+    /// The signal whose drag out of the legend started since the last call.
+    pub(crate) fn take_dragged(&mut self) -> Option<SignalKey> {
+        self.dragged.take()
     }
 
     pub(crate) fn set_selection(&mut self, keys: HashSet<SignalKey>) {
@@ -1936,7 +1944,9 @@ impl PlotState {
                     } else if active {
                         text = text.strong();
                     }
-                    let label = egui::Label::new(text).truncate().sense(Sense::click());
+                    let label = egui::Label::new(text)
+                        .truncate()
+                        .sense(Sense::click_and_drag());
                     let response = ui.add(label);
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(
@@ -1960,7 +1970,18 @@ impl PlotState {
                             egui::StrokeKind::Outside,
                         );
                     }
-                    if response.on_hover_ui(details).clicked() {
+                    if response.drag_started() {
+                        self.dragged = Some(entry.key.clone());
+                    }
+                    let hover = |ui: &mut egui::Ui| {
+                        details(ui);
+                        if self.offers_add {
+                            ui.weak(
+                                "Drag to another plot or value display to move; hold Ctrl to copy",
+                            );
+                        }
+                    };
+                    if response.on_hover_ui(hover).clicked() {
                         self.active = Some(entry.id());
                     }
                 });

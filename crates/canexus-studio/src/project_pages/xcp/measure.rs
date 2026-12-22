@@ -166,6 +166,14 @@ pub(crate) struct Inputs<'a> {
     pub(crate) generation: u64,
 }
 
+impl Inputs<'_> {
+    fn outdated_demo(&self) -> bool {
+        self.project.open_project().is_some_and(|project| {
+            crate::demo_project::is_outdated(project.instance.project_file())
+        })
+    }
+}
+
 const RETRY_MIN: Duration = Duration::from_secs(1);
 
 fn can_name(channel: ChannelId) -> String {
@@ -378,7 +386,14 @@ impl EcuMeasurements {
         ctx: &egui::Context,
         now: Instant,
     ) -> View {
-        let ready = assess(definition, inputs.project, &inputs.shown, inputs.generation);
+        let ready = assess(definition, inputs.project, &inputs.shown, inputs.generation).map_err(
+            |blocker| match blocker {
+                Blocker::Setup(text) if inputs.outdated_demo() => Blocker::Setup(format!(
+                    "{text} This demo project is from an older version: close it and choose Open demo project on the start page."
+                )),
+                blocker => blocker,
+            },
+        );
         let Some(link) = inputs.tx.filter(|_| inputs.generation != 0) else {
             // Measurement stopped: every runtime request ends with it.
             ecu.wanted = false;
@@ -497,7 +512,7 @@ impl EcuMeasurements {
             if at > now {
                 ctx.request_repaint_after(at - now);
                 return View::Waiting(format!(
-                    "No answer · retry in {} s",
+                    "DAQ not started · retry in {} s",
                     (at - now).as_secs() + 1
                 ));
             }
@@ -584,7 +599,7 @@ impl EcuMeasurements {
             if ecu.view == View::Idle {
                 continue;
             }
-            let (kind, icon, text) = summary(&definition.id, &ecu.view);
+            let (kind, _, text) = summary(&definition.id, &ecu.view);
             let color = kind.foreground(ui.visuals());
             let label = egui::RichText::new(text).color(color);
             ui.push_id(("ecu-measure", &definition.id), |ui| {
@@ -592,9 +607,16 @@ impl EcuMeasurements {
                     ui.set_min_width(280.0);
                     action = details(ui, definition, ecu, tx.is_some());
                 });
-                response
-                    .response
-                    .on_hover_text(format!("{icon:?} · ECU measurement · click for details"));
+                let reason = match &ecu.view {
+                    View::Blocked(blocker) => Some(blocker.text()),
+                    View::Failed(text) => Some(text.as_str()),
+                    View::Waiting(_) => ecu.note.as_deref(),
+                    _ => None,
+                };
+                response.response.on_hover_text(reason.map_or_else(
+                    || "ECU measurement · click for details".to_owned(),
+                    |reason| format!("{reason}\nClick for details"),
+                ));
             });
         }
         match action {
@@ -627,6 +649,11 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
             StatusKind::Neutral,
             ToolbarIcon::Stop,
             format!("{id} · not measuring"),
+        ),
+        View::Blocked(Blocker::NotTransmitting(_)) => (
+            StatusKind::Warning,
+            ToolbarIcon::Warning,
+            format!("{id} · transmission off"),
         ),
         View::Blocked(_) => (
             StatusKind::Warning,

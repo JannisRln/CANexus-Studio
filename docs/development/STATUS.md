@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-032 — Drag signals between displays, clearer ECU measurement errors (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: demo signals stay "unavailable", signals cannot be dragged between Graphics); branch `claude/zen-dijkstra-xg7n4k`; base `3cce342`. Owned scope: `DragPayload::Shown`, `transfer_binding` in `signals.rs`, legend drag source in `plot.rs`, blocker texts in `project_pages/xcp/measure.rs`, `demo_project::is_outdated`, event refusal in `send_engine/xcp.rs`.
+- Implemented: a signal name in a plot legend or value display can be dragged to another plot or value display of the page. It moves with its visibility and Y scale; Ctrl/Cmd copies it. Samples are kept because both displays change in one pass.
+- Implemented: a rate whose event channel the ECU does not have is named as the reason; the retry text no longer claims "No answer". The status bar ECU entry shows its reason on hover, "transmission off" is separate from "setup needed", and a demo project from an older version says so.
+- Tests: `dragged_signal_moves_or_copies_with_its_display_settings`, `xcp_dynamic_names_an_event_channel_the_ecu_does_not_have`, `only_older_demo_folders_are_outdated`.
+- Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
+
 ## DEV-025 / DEV-044 — "+ Signal" picker in plots and value displays (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: "+ Signal Auswahl in den Widgets"); branch `claude/beautiful-faraday-mgem9c`; base `59bb2577`. Owned scope: `signal_picker.rs` (new), `project_pages/xcp/variable_search.rs` (new), the "+ Signal" button in `plot.rs` and `signals.rs` (`show_numeric`, `dbc_candidates`, picker request), the shared firmware index in `project_pages/xcp.rs`, wiring in `main.rs`.
