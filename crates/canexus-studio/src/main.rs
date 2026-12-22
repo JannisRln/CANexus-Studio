@@ -1213,6 +1213,31 @@ impl DockContent<Panel> for Panels<'_> {
     }
 }
 
+impl craft_next_host::TabIcons for Panels<'_> {
+    fn tab_icon(&self, panel: &Panel) -> ToolbarIcon {
+        if let Some(binding) = self
+            .project_bindings
+            .as_deref()
+            .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel))
+        {
+            return binding.icon();
+        }
+        project_pages::widget_icon(match panel {
+            Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
+            Panel::Inspector => "builtin.inspector",
+            Panel::Diagnostics => "builtin.diagnostics",
+            Panel::Canopen => "builtin.canopen",
+            Panel::Signals => "builtin.signals",
+            Panel::Plot => "builtin.graphics",
+            Panel::Send => "builtin.send",
+            Panel::Trigger => "builtin.trigger",
+            Panel::BusStatistics => "builtin.bus_statistics",
+            Panel::AccessAudit => "builtin.access_audit",
+            Panel::ProjectWidget(_) => "",
+        })
+    }
+}
+
 /// Default share of the left column given to the primary Trace.
 const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 
