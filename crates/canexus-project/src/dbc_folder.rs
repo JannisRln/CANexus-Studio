@@ -16,14 +16,17 @@ const DBC_FOLDER: &str = "dbc";
 const MAX_ENTRIES: usize = 8192;
 const KEY_PATH: &str = "discovery.dbc";
 
-/// Identity of a path on the platform's default file system.
-fn identity(path: &Path) -> String {
+/// Identity of the file an expression names on the platform's default file
+/// system. Both sides of a comparison need the resolver: it also normalizes
+/// separators, which joining `dbc/a.dbc` to a Windows path does not.
+fn identity(instance: &ProjectInstance, expression: &str) -> Option<String> {
+    let path = expression::resolve(instance.context(), expression).ok()?;
     let text = path.to_string_lossy();
-    if cfg!(windows) {
+    Some(if cfg!(windows) {
         text.to_lowercase()
     } else {
         text.into_owned()
-    }
+    })
 }
 
 /// Collects the DBC files of `dir` and, at the project root, its DBC folders.
@@ -90,10 +93,9 @@ pub(crate) fn extend(instance: &ProjectInstance, list: &mut Vec<String>) -> Vec<
     files.sort();
     let known: BTreeSet<_> = list
         .iter()
-        .filter_map(|entry| expression::resolve(instance.context(), entry).ok())
-        .map(|path| identity(&path))
+        .filter_map(|entry| identity(instance, entry))
         .collect();
-    files.retain(|file| !known.contains(&identity(&project.join(file))));
+    files.retain(|file| identity(instance, file).is_none_or(|file| !known.contains(&file)));
     let room = MAX_RESOURCES_PER_KIND.saturating_sub(list.len());
     if files.len() > room {
         warn(
