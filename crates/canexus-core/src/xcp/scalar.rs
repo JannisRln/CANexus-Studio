@@ -5,7 +5,10 @@
 //! inferred from a symbol's address.
 
 use super::{AddressGranularity, ByteOrder, Command, Session, State, WriteAccess};
-use canexus_firmware_debug::types::{IntegerLayout, IntegerValue, LayoutError};
+use crate::dbc::import::DbcValueEntry;
+use canexus_firmware_debug::dwarf::{Catalog, Fact, Kind};
+use canexus_firmware_debug::selector::Resolved;
+use canexus_firmware_debug::types::{IntegerLayout, IntegerValue, LayoutError, TypeGraph};
 
 /// Supported integer storage widths in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +116,34 @@ fn integer_error(error: LayoutError) -> CodecError {
     }
 }
 
+/// Enumerator names, strictly ascending by raw value; empty for other types.
+/// Of several names with the same value, the first in the source is used.
+#[must_use]
+pub fn enum_labels(catalog: &Catalog<'_>, resolved: &Resolved<'_, '_>) -> Vec<DbcValueEntry> {
+    if resolved.ty().kind != Kind::Enumeration {
+        return Vec::new();
+    }
+    let Ok(layout) = TypeGraph::new(catalog).readable_enum(resolved.ty().id) else {
+        return Vec::new();
+    };
+    let mut labels: Vec<_> = layout
+        .variants
+        .iter()
+        .filter_map(|variant| {
+            Some(DbcValueEntry {
+                raw: match variant.value {
+                    IntegerValue::Signed(value) => value,
+                    IntegerValue::Unsigned(value) => i64::try_from(value).ok()?,
+                },
+                label: String::from_utf8_lossy(variant.name).into_owned(),
+            })
+        })
+        .collect();
+    labels.sort_by_key(|entry| entry.raw);
+    labels.dedup_by_key(|entry| entry.raw);
+    labels
+}
+
 impl Codec {
     fn integer_layout(self) -> Result<Option<IntegerLayout>, CodecError> {
         let (width, signed) = match self.kind {
@@ -148,6 +179,38 @@ impl Codec {
             _ => return Err(CodecError::UnsupportedRepresentation),
         };
         Ok(Self::new(kind, order))
+    }
+
+    /// Codec for reading a resolved base type or enum. An enum is read as its
+    /// integer storage; its names are separate (`TypeGraph::readable_enum`).
+    /// This does not permit writing an enum.
+    pub fn for_reading(
+        catalog: &Catalog<'_>,
+        resolved: &Resolved<'_, '_>,
+    ) -> Result<Self, CodecError> {
+        let ty = resolved.ty();
+        match (ty.kind, ty.encoding) {
+            (Kind::BaseType, Fact::Value(encoding)) => {
+                Self::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())
+            }
+            (Kind::Enumeration, _) => {
+                let storage = TypeGraph::new(catalog)
+                    .readable_enum(ty.id)
+                    .map_err(integer_error)?
+                    .storage;
+                if storage.bytes() as u64 != resolved.byte_size() {
+                    return Err(CodecError::UnsupportedRepresentation);
+                }
+                let width = Width::from_bytes(resolved.byte_size())?;
+                let kind = if storage.is_signed() {
+                    ScalarType::Signed(width)
+                } else {
+                    ScalarType::Unsigned(width)
+                };
+                Ok(Self::new(kind, storage.byte_order()))
+            }
+            _ => Err(CodecError::UnsupportedRepresentation),
+        }
     }
 
     #[must_use]

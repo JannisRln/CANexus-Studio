@@ -946,7 +946,8 @@ struct Panels<'a> {
     project: &'a mut project_ui::ProjectUi,
     measurement_configuration_locked: bool,
     measurement_model: Option<&'a canexus_project::WorkspaceDefinition>,
-    measurement_devices: &'a [hardware_source::ChannelRow],
+    hardware: &'a mut hardware_source::HardwareUi,
+    uses_hardware: bool,
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
@@ -1230,14 +1231,17 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.push_id(*panel, |ui| {
                         if binding.is_measurement_configuration() {
                             egui::ScrollArea::vertical().show(ui, |ui| {
+                                self.project.measurement_configuration(
+                                    ui,
+                                    project_ui::ChannelSetupContext {
+                                        hardware: self.hardware,
+                                        locked: self.measurement_configuration_locked,
+                                        uses_hardware: self.uses_hardware,
+                                    },
+                                );
                                 if let Some(model) = self.measurement_model {
                                     project_pages::measurement_widget_list(ui, model);
                                 }
-                                self.project.measurement_configuration(
-                                    ui,
-                                    self.measurement_devices,
-                                    self.measurement_configuration_locked,
-                                );
                             });
                         } else {
                             binding.render_extra(
@@ -4813,6 +4817,7 @@ struct App {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SetupSection {
     Device,
+    Channels,
     Project,
     Ecus,
     Recording,
@@ -4820,8 +4825,9 @@ enum SetupSection {
 }
 
 impl SetupSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Device,
+        Self::Channels,
         Self::Project,
         Self::Ecus,
         Self::Recording,
@@ -4831,6 +4837,7 @@ impl SetupSection {
     fn tab(self) -> &'static str {
         match self {
             Self::Device => "Device",
+            Self::Channels => "Channels",
             Self::Project => "Project",
             Self::Ecus => "ECUs",
             Self::Recording => "Recording",
@@ -4841,6 +4848,7 @@ impl SetupSection {
     fn icon(self) -> ToolbarIcon {
         match self {
             Self::Device => ToolbarIcon::Connect,
+            Self::Channels => ToolbarIcon::Pulse,
             Self::Project => ToolbarIcon::OpenProject,
             Self::Ecus => ToolbarIcon::Network,
             Self::Recording => ToolbarIcon::Record,
@@ -4852,6 +4860,7 @@ impl SetupSection {
     fn description(self) -> &'static str {
         match self {
             Self::Device => "Frame source and hardware channels of the next measurement.",
+            Self::Channels => "CAN and CAN FD channels, their bitrates and the connected hardware.",
             Self::Project => "Open, create, reload or close the ECU project.",
             Self::Ecus => "Firmware, XCP route, identity and DAQ defaults of each ECU.",
             Self::Recording => "Where and how measurements are recorded, and opening recordings.",
@@ -4863,6 +4872,9 @@ impl SetupSection {
     fn scope_note(self) -> &'static str {
         match self {
             Self::Device => "Applies to the next measurement.",
+            Self::Channels => {
+                "Hardware is stored on this computer, everything else in the project."
+            }
             Self::Project => "Opening a project never starts a measurement.",
             Self::Ecus => "Apply stages a change; Save Project writes it.",
             Self::Recording => "Applies to the next recording.",
@@ -4873,6 +4885,7 @@ impl SetupSection {
     fn action(self) -> &'static str {
         match self {
             Self::Device => "Device setup",
+            Self::Channels => "Channel setup",
             Self::Project => "Project setup",
             Self::Ecus => "ECU setup",
             Self::Recording => "Recording setup",
@@ -4909,7 +4922,7 @@ impl SourceChoice {
 }
 
 /// First-open size of the setup dialog; smaller screens clamp it.
-const SETUP_DEFAULT_SIZE: [f32; 2] = [880.0, 560.0];
+const SETUP_DEFAULT_SIZE: [f32; 2] = [980.0, 600.0];
 /// Width of the section list, and the dialog width below which it becomes tabs.
 const SETUP_NAV_WIDTH: f32 = 200.0;
 const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
@@ -5232,9 +5245,14 @@ const COMMANDS: &[Command] = &[
         keywords: "configure hardware channels adapter",
     },
     Command {
+        id: CommandId::OpenSetup(SetupSection::Channels),
+        label: "Channel setup",
+        keywords: "measurement configuration bitrate can fd hardware mapping assignment",
+    },
+    Command {
         id: CommandId::OpenSetup(SetupSection::Project),
         label: "Project setup",
-        keywords: "open project file channel mappings",
+        keywords: "open project file",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Ecus),
@@ -5633,6 +5651,11 @@ impl App {
                     ui,
                     CommandId::OpenSetup(SetupSection::Device),
                     "Configure device",
+                );
+                self.menu_command(
+                    ui,
+                    CommandId::OpenSetup(SetupSection::Channels),
+                    "Configure channels",
                 );
                 if self.project_first {
                     ui.separator();
@@ -7351,6 +7374,11 @@ impl App {
                 SourceChoice::VirtualVehicle => "Virtual vehicle".into(),
                 SourceChoice::Vector => "Vector (XL)".into(),
             },
+            SetupSection::Channels => match self.project.channel_count() {
+                0 => "None".into(),
+                1 => "1 channel".into(),
+                count => format!("{count} channels"),
+            },
             SetupSection::Project => match self.project.open_project() {
                 Some(project) if project_dirty => format!("{} *", project.definition.name),
                 Some(project) => project.definition.name.clone(),
@@ -7542,8 +7570,23 @@ impl App {
         project_dirty: bool,
         focus_tab: bool,
     ) {
+        // A low window drops the state line, so every section stays reachable
+        // without scrolling.
+        let gap = ui.spacing().item_spacing.y;
+        let children = if self.setup_ecus_open {
+            self.project.xcp_ecu_count() as f32
+        } else {
+            0.0
+        };
+        let needed = SetupSection::ALL.len() as f32 * (ds::nav_item_height(ui, true) + gap)
+            + children * (ui.spacing().interact_size.y + gap);
+        let with_detail = needed <= ui.available_height();
         for tab in SetupSection::ALL {
-            let detail = self.setup_detail(tab, project_dirty);
+            let detail = if with_detail {
+                self.setup_detail(tab, project_dirty)
+            } else {
+                String::new()
+            };
             let ecus = tab == SetupSection::Ecus;
             let has_children = ecus && self.project.xcp_ecu_count() > 0;
             // The child row carries the selection while the tree is open.
@@ -7551,7 +7594,7 @@ impl App {
             let response = if ecus {
                 let height = ui.spacing().interact_size.y;
                 let gap = ui.spacing().item_spacing.x;
-                let row = egui::vec2(ui.available_width(), ds::nav_item_height(ui));
+                let row = egui::vec2(ui.available_width(), ds::nav_item_height(ui, with_detail));
                 let layout = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
                     let actions = if has_children { 2.0 } else { 1.0 };
@@ -7624,6 +7667,17 @@ impl App {
     ) {
         match section {
             SetupSection::Device => self.device_setup(ui),
+            SetupSection::Channels => {
+                let locked = self.configuration_locked();
+                self.project.measurement_configuration(
+                    ui,
+                    project_ui::ChannelSetupContext {
+                        hardware: &mut self.hardware,
+                        locked,
+                        uses_hardware: self.source_choice == SourceChoice::Vector,
+                    },
+                );
+            }
             SetupSection::Project => {
                 let locked = self.capture.is_some()
                     && (self.project_first || self.source_choice == SourceChoice::Vector)
@@ -7660,7 +7714,6 @@ impl App {
                     self.project.setup(
                         ui,
                         self.signals.project_notes(),
-                        self.hardware.discovered_channels(),
                         project_dirty,
                         !self.project_first,
                     );
@@ -7677,6 +7730,11 @@ impl App {
                     .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
             }
         }
+    }
+
+    /// Whether channel edits must wait for the measurement, recording or replay.
+    fn configuration_locked(&self) -> bool {
+        self.capture.is_some() || self.recording.is_active() || self.recording.is_offline_open()
     }
 
     fn device_setup(&mut self, ui: &mut egui::Ui) {
@@ -9771,6 +9829,7 @@ impl eframe::App for App {
             .filter(|pages| pages.has_root_pages())
             .map(|pages| pages.model().active_page().to_owned());
         let mut widget_chrome_action = None;
+        let configuration_locked = self.configuration_locked();
         macro_rules! make_panels {
             ($bindings:expr, $model:expr, $page:expr, $max:expr, $chrome:expr, $inspector:expr, $canopen:expr) => {
                 Panels {
@@ -9779,11 +9838,10 @@ impl eframe::App for App {
                     raw_snapshot: &raw_snapshot,
                     plugins: &mut self.plugins,
                     project: &mut self.project,
-                    measurement_configuration_locked: self.capture.is_some()
-                        || self.recording.is_active()
-                        || self.recording.is_offline_open(),
+                    measurement_configuration_locked: configuration_locked,
                     measurement_model: $model,
-                    measurement_devices: self.hardware.discovered_channels(),
+                    hardware: &mut self.hardware,
+                    uses_hardware: self.source_choice == SourceChoice::Vector,
                     project_bindings: $bindings,
                     project_page: $page,
                     maximized_panel: $max,
@@ -11018,6 +11076,7 @@ mod tests {
             ([1260.0, 760.0], None),
             ([420.0, 420.0], Some(demo)),
             ([740.0, 420.0], Some(demo)),
+            ([1260.0, 760.0], Some(demo)),
         ] {
             for section in SetupSection::ALL {
                 let mut app = App::new(false, None);

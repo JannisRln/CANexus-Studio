@@ -880,13 +880,15 @@ pub fn icon_page_tab(
     .inner
 }
 
-/// Height of a [`nav_item`], for rows that place actions beside it.
-pub fn nav_item_height(ui: &egui::Ui) -> f32 {
-    ui.spacing().interact_size.y + 18.0
+/// Height of a [`nav_item`] with or without its second line, for rows that
+/// place actions beside it and for hosts that fit the list to their height.
+pub fn nav_item_height(ui: &egui::Ui, with_detail: bool) -> f32 {
+    ui.spacing().interact_size.y + if with_detail { 18.0 } else { 4.0 }
 }
 
 /// One entry of a vertical section list: icon, label and a muted second line
-/// with the current state. The accessible name is the label alone, so the
+/// with the current state; an empty `detail` gives a single-line entry. The
+/// accessible name is the label alone, so the
 /// changing detail never renames the control.
 pub fn nav_item(
     ui: &mut egui::Ui,
@@ -899,7 +901,7 @@ pub fn nav_item(
     let title_font = TypographyRole::LabelMd.font();
     let detail_font = TypographyRole::LabelSm.font();
     let pad = Spacing::GutterMd.points();
-    let height = nav_item_height(ui);
+    let height = nav_item_height(ui, !detail.is_empty());
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -957,7 +959,12 @@ pub fn nav_item(
         };
         let title = line(label, title_font, t.on_surface);
         let detail = line(detail, detail_font, t.on_surface_variant);
-        let top = rect.center().y - (title.size().y + detail.size().y) / 2.0;
+        let detail_height = if detail.is_empty() {
+            0.0
+        } else {
+            detail.size().y
+        };
+        let top = rect.center().y - (title.size().y + detail_height) / 2.0;
         let detail_pos = egui::pos2(left, top + title.size().y);
         painter.galley(egui::pos2(left, top), title, t.on_surface);
         painter.galley(detail_pos, detail, t.on_surface_variant);

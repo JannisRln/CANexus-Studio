@@ -4,7 +4,9 @@ Status: implementation increment, not yet accepted. Base: `2abaaed`.
 
 ## Operator workflow
 
-In Setup → Project, open an existing project and expand Measurement configuration.
+Open a project, then Measurement setup → **Channels** or the Measurement
+Configuration widget on a page; both show the same editor and draft
+([DEV-DEC-070](DECISIONS.md)). Each channel is one row; choose its hardware there.
 Add and remove logical CAN/CAN FD channels, choose nominal/data bitrates, and
 explicitly save or discard the draft. The project is not switched with a dirty
 channel draft; physical capture starts only with saved settings and current

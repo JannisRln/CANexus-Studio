@@ -749,7 +749,8 @@ impl<'a> CalibrationSession<'a> {
             return Err(Error::WriteDenied);
         }
         let ty = resolved.ty();
-        if ty.kind != Kind::BaseType
+        // Enum writes need a check of the written value (REQ-FW-009).
+        if !(ty.kind == Kind::BaseType || ty.kind == Kind::Enumeration && !write)
             || ty.address_class != Fact::Missing
             || ty.bit_size != Fact::Missing
             || ty.data_bit_offset != Fact::Missing
@@ -758,13 +759,15 @@ impl<'a> CalibrationSession<'a> {
         {
             return Err(Error::UnsupportedType);
         }
-        let Fact::Value(encoding) = ty.encoding else {
-            return Err(Error::UnsupportedType);
-        };
-        if !self.config.ieee754_and_canonical_bool && matches!(encoding, 2 | 4) {
-            return Err(Error::UnsupportedType);
+        if ty.kind == Kind::BaseType {
+            let Fact::Value(encoding) = ty.encoding else {
+                return Err(Error::UnsupportedType);
+            };
+            if !self.config.ieee754_and_canonical_bool && matches!(encoding, 2 | 4) {
+                return Err(Error::UnsupportedType);
+            }
         }
-        let codec = Codec::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())?;
+        let codec = Codec::for_reading(self.catalog.get(), &resolved)?;
         // IEEE float/canonical bool support is an explicit initial target
         // profile, not a generic inference for arbitrary processor ABIs.
         let mut last_error = MapError::OutsideRange;

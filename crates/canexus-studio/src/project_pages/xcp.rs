@@ -31,7 +31,7 @@ use std::{
 };
 
 use canexus_core::xcp::{
-    dwarf::{Catalog, Fact, Kind},
+    dwarf::{Catalog, Kind},
     identity::elf_build_id,
     metadata::{self, Step, SymbolKey},
     scalar::Codec,
@@ -146,22 +146,52 @@ struct ScalarFacts {
 }
 
 fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFacts, String> {
-    let resolved =
-        metadata::resolve(catalog, &selection.key()).map_err(|error| format!("{error:?}"))?;
-    let ty = resolved.ty();
-    if ty.kind != Kind::BaseType {
-        return Err(format!("{:?}: select a supported static scalar", ty.kind));
+    let root = metadata::Cursor::for_selector(catalog, &selection.key())
+        .map_err(resolution_reason)?
+        .resolved(catalog)
+        .map_err(resolution_reason)?
+        .root();
+    root_scalar_facts(catalog, root, selection)
+}
+
+/// Plain reason why a variable has no measurable address.
+fn resolution_reason(error: metadata::ResolutionError) -> String {
+    use metadata::ResolutionError as E;
+    match error {
+        E::UnavailableLocation => {
+            "No fixed address: the firmware only declares this variable here, keeps it on the stack or in a register, or it was optimized out".into()
+        }
+        E::AmbiguousVariable => {
+            "Several variables have this name, file and scope · cannot tell them apart".into()
+        }
+        error => format!("{error:?}"),
     }
-    let Fact::Value(encoding) = ty.encoding else {
-        return Err("Missing scalar encoding".into());
-    };
-    let codec = Codec::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())
-        .map_err(|error| format!("{error:?}"))?;
+}
+
+/// [`scalar_facts`] of a root variable already proven to be the only match
+/// of the selection.
+fn root_scalar_facts(
+    catalog: &Catalog<'_>,
+    root: &canexus_core::xcp::dwarf::Node<'_>,
+    selection: &Selection,
+) -> Result<ScalarFacts, String> {
+    let resolve =
+        |steps: &[Step]| metadata::resolve_root(catalog, root, steps).map_err(resolution_reason);
+    let resolved = resolve(&selection.steps)?;
+    let ty = resolved.ty();
+    if !matches!(ty.kind, Kind::BaseType | Kind::Enumeration) {
+        return Err(format!("{:?} values cannot be measured", ty.kind));
+    }
+    let codec = Codec::for_reading(catalog, &resolved).map_err(|error| {
+        if ty.kind == Kind::Enumeration {
+            "The firmware does not describe how this enum is stored".into()
+        } else {
+            format!("{error:?}")
+        }
+    })?;
     let mut layout = Vec::new();
-    let mut prefix = selection.key();
     for depth in (0..selection.steps.len()).rev() {
-        prefix.steps.truncate(depth);
-        let parent = metadata::resolve(catalog, &prefix).map_err(|e| format!("{e:?}"))?;
+        let parent = resolve(&selection.steps[..depth])?;
         layout.push(parent.byte_size());
         if parent.ty().kind == Kind::Array {
             let extents = catalog
@@ -188,6 +218,16 @@ fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFa
     };
     selection.compatible(&facts)?;
     Ok(facts)
+}
+
+/// Enumerator names of a measured enum; empty for other types.
+fn value_labels(
+    catalog: &Catalog<'_>,
+    selection: &Selection,
+) -> Vec<canexus_core::dbc::import::DbcValueEntry> {
+    metadata::resolve(catalog, &selection.key())
+        .map(|resolved| canexus_core::xcp::scalar::enum_labels(catalog, &resolved))
+        .unwrap_or_default()
 }
 
 use symbol_index::{Index, Page, Request};
@@ -3177,6 +3217,155 @@ mod tests {
         let scratch = row("control_task::scratch");
         assert!(scratch.facts.is_err() && shown.index.is_local(scratch.id));
         assert!(!shown.index.is_local(row("control_task::speed_filter").id));
+    }
+
+    /// Owner report: globals declared in a header, statics sharing their name
+    /// with many function locals, and enums could not be measured.
+    #[test]
+    fn header_globals_frequent_statics_and_enums_are_measurable() {
+        use canexus_signal_engine::fixture::{encoding, Fixture, Item, Ty};
+
+        let mut firmware = Fixture::default();
+        let u16_ty = firmware.base("short unsigned int", 2, encoding::UNSIGNED);
+        let state = firmware.add(Ty::Enum {
+            size: 4,
+            variants: vec![("ON".into(), 1), ("OFF".into(), 0), ("ALIAS".into(), 1)],
+        });
+        let engine = firmware.record("ENGINE_T", &[("e_State", state), ("u16_Rpm", u16_ty)]);
+        let external = |address| Item::Extern {
+            name: "t_Global".into(),
+            ty: engine,
+            address,
+        };
+        // One `static` in a header becomes one variable per including file.
+        for file in 0..70u64 {
+            let unit = firmware.unit(&format!("file{file}.c"));
+            let items = &mut firmware.units[unit].items;
+            items.push(external((file == 40).then_some(0x2000)));
+            items.push(Item::Variable {
+                name: "t_Engine".into(),
+                ty: engine,
+                address: Some(0x3000 + file * 8),
+            });
+            items.push(Item::Function {
+                name: "run".into(),
+                items: vec![Item::Block {
+                    items: vec![Item::Variable {
+                        name: "t_Engine".into(),
+                        ty: engine,
+                        address: None,
+                    }],
+                }],
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("firmware.elf"), firmware.elf()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let search = |filter: &str, locals: bool| {
+            let request = Request {
+                artifact: "firmware.elf".into(),
+                filter: filter.into(),
+                view: symbol_index::View {
+                    locals,
+                    access: if locals {
+                        symbol_index::Access::All
+                    } else {
+                        symbol_index::Access::Scalar
+                    },
+                    ..Default::default()
+                },
+                offset: 0,
+                selected: Vec::new(),
+            };
+            inspect(&project, request).unwrap()
+        };
+
+        // Listed once, at its definition, not once per including file.
+        let page = search("t_Global.e_State", false);
+        assert_eq!(page.total, 1);
+        let row = &page.candidates[0];
+        assert_eq!(row.facts.as_ref().unwrap().bytes, 4);
+        let selection = row.selection.as_ref().unwrap();
+        assert_eq!(selection.unit, "file40.c");
+        assert_eq!(page.index.row(row.id).unwrap().address, "0x2000");
+        let labels: Vec<_> = value_labels(page.index.catalog(), selection)
+            .into_iter()
+            .map(|entry| (entry.raw, entry.label))
+            .collect();
+        assert_eq!(labels, [(0, "OFF".into()), (1, "ON".into())]);
+
+        // The value can be measured, but not written.
+        {
+            use canexus_core::xcp::{calibration::*, metadata::*, scalar::*, *};
+            let bytes = firmware.elf();
+            let maps = [calibration::MemoryMap {
+                mapping: ElementMap::new(0x2000, 0x2000, 0, 0x2000, AddressGranularity::Byte)
+                    .unwrap(),
+                readable: true,
+                writable: true,
+            }];
+            let mut session = CalibrationSession::new(
+                &bytes,
+                Definitions::default(),
+                calibration::Config {
+                    endpoint: 1,
+                    maps: &maps,
+                    identity_contract: None,
+                    max_cto: 8,
+                    max_dto: 8,
+                    padding: Padding::AllowTrailing,
+                    dwarf_limits: Default::default(),
+                    ieee754_and_canonical_bool: false,
+                },
+            )
+            .unwrap();
+            let symbol = SymbolRef::Direct {
+                selector: selection.key(),
+            };
+            let signal = dynamic_daq::Signal {
+                id: 1,
+                symbol: &symbol,
+            };
+            session
+                .prepare_daq_with(&[signal], identity::DaqIdentity::Unverified, &bytes)
+                .unwrap();
+            let context = calibration::TxContext {
+                endpoint: 1,
+                revision: 1,
+                armed: true,
+            };
+            assert_eq!(
+                session.prepare_raw_write(&symbol, RawValue::Unsigned(1), context),
+                Err(calibration::Error::UnsupportedType)
+            );
+        }
+
+        // Every static keeps its own address, whatever else has its name, and
+        // is listed without any filter like other measurements.
+        let page = search("", false);
+        assert!(page.candidates.iter().any(|c| c.name == "t_Engine.u16_Rpm"));
+        let page = search("t_Engine.u16_Rpm", false);
+        assert_eq!(page.total, 70);
+        assert!(page.candidates.iter().all(|c| c.facts.is_ok()));
+
+        // Function locals stay unavailable and say why.
+        let page = search("t_Engine.e_State", true);
+        assert_eq!(page.total, 140);
+        let local = (page.candidates.iter())
+            .find(|c| page.index.is_local(c.id))
+            .unwrap();
+        assert!(local.selection.is_none());
+        assert!(local
+            .facts
+            .as_ref()
+            .unwrap_err()
+            .contains("without a fixed address"));
     }
 
     #[test]

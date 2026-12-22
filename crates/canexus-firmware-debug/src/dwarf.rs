@@ -81,7 +81,7 @@ pub enum Fact<T> {
 }
 
 /// Offset in the artifact's .debug_info section.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DieId(pub usize);
 
 /// Preserves signed bounds and unsigned target sizes without host casts.
@@ -317,6 +317,25 @@ fn type_ref(
     })
 }
 
+/// The entry whose name, type and scope this one inherits.
+fn completed_entry(
+    entry: &Entry<'_, '_, '_>,
+    unit: &gimli::Unit<Slice<'_>>,
+) -> Result<Option<DieId>, Error> {
+    for attribute in [gimli::DW_AT_specification, gimli::DW_AT_abstract_origin] {
+        match entry.attr_value(attribute)? {
+            Some(AttributeValue::UnitRef(offset)) => {
+                return Ok(offset
+                    .to_debug_info_offset(&unit.header)
+                    .map(|offset| DieId(offset.0)));
+            }
+            Some(AttributeValue::DebugInfoRef(offset)) => return Ok(Some(DieId(offset.0))),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 fn location(
     entry: &Entry<'_, '_, '_>,
     unit: &gimli::Unit<Slice<'_>>,
@@ -503,6 +522,8 @@ impl<'a> Catalog<'a> {
         let mut units = dwarf.units();
         let mut units_left = limits.max_units;
         let mut names_left = limits.max_total_name_bytes;
+        // Definitions that complete another entry, as (node index, target).
+        let mut completions: Vec<(usize, DieId)> = Vec::new();
         while let Some(header) = units.next()? {
             units_left = units_left.checked_sub(1).ok_or(Error::LimitExceeded)?;
             if !matches!(
@@ -644,6 +665,14 @@ impl<'a> Catalog<'a> {
                     .try_reserve(1)
                     .map_err(|_| Error::AllocationFailed)?;
                 stack.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                if node.kind == Kind::Variable && node.name.is_none() {
+                    if let Some(target) = completed_entry(entry, &unit)? {
+                        completions
+                            .try_reserve(1)
+                            .map_err(|_| Error::AllocationFailed)?;
+                        completions.push((catalog.nodes.len(), target));
+                    }
+                }
                 stack.push(catalog.nodes.len());
                 catalog.nodes.push(node);
             }
@@ -651,8 +680,65 @@ impl<'a> Catalog<'a> {
                 catalog.nodes[index].subtree_end = catalog.nodes.len();
             }
         }
+        catalog.complete_declarations(&completions);
         catalog.index_variables()?;
         Ok(catalog)
+    }
+
+    /// Moves the static location of unnamed defining entries to the named
+    /// entry they complete.
+    ///
+    /// For `extern T x;` in a header followed by `T x;`, compilers emit a
+    /// named declaration without a location, and a definition that has the
+    /// location but refers to the declaration for its name and scope. Both
+    /// describe one object. Contradictory definitions stay unavailable.
+    fn complete_declarations(&mut self, completions: &[(usize, DieId)]) {
+        let targets: std::collections::HashMap<DieId, DieId> = completions
+            .iter()
+            .map(|&(index, target)| (self.nodes[index].id, target))
+            .collect();
+        for &(index, mut target) in completions {
+            let location = self.nodes[index].location;
+            if !matches!(
+                location,
+                Location::StaticCandidate(_) | Location::RelocationRequired(_)
+            ) {
+                continue;
+            }
+            // Link-time optimization adds one more indirection.
+            for _ in 0..8 {
+                match targets.get(&target) {
+                    Some(&next) => target = next,
+                    None => break,
+                }
+            }
+            let Ok(named) = self.nodes.binary_search_by_key(&target, |node| node.id) else {
+                continue;
+            };
+            if self.nodes[named].kind != Kind::Variable || self.nodes[named].name.is_none() {
+                continue;
+            }
+            let definition = self.nodes[index].clone();
+            let node = &mut self.nodes[named];
+            node.location = match node.location {
+                Location::Missing => location,
+                known if known == location => known,
+                _ => Location::DynamicOrUnsupported,
+            };
+            if node.declaration == Fact::Value(true) {
+                node.declaration = Fact::Missing;
+            }
+            // The definition may complete the type (`extern int a[];`).
+            if definition.type_ref != Fact::Missing {
+                node.type_ref = definition.type_ref;
+            }
+            if definition.address_class != Fact::Missing {
+                node.address_class = definition.address_class;
+            }
+            if definition.endianity != Fact::Missing {
+                node.endianity = definition.endianity;
+            }
+        }
     }
 
     fn index_variables(&mut self) -> Result<(), Error> {
