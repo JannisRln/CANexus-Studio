@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-066.
+- Implemented: function variables without a fixed address are hidden until **Function locals** is ticked; static function variables stay listed. A search that matches only hidden locals offers to show them. Index cache format 3 (older caches are rebuilt).
+- Tests: `function_locals_are_excluded_on_request` (engine against the exhaustive reference, tree, cache round trip), `function_locals_need_an_explicit_opt_in` (Studio).
+- Local Linux (1.100.0): workspace Clippy with `-D warnings`, workspace tests (2878 passed), format and project-state checks.
+- Remaining: static variables in unnamed nested blocks are listed but cannot be selected, because the selector needs named scopes (unchanged); the "+ Signal" picker lists measurable variables only, so locals never appear there; no manual GUI check, no real firmware ELF.
+
 ## DEV-025 / DEV-044 — "+ Signal" picker in plots and value displays (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: "+ Signal Auswahl in den Widgets"); branch `claude/beautiful-faraday-mgem9c`; base `59bb2577`. Owned scope: `signal_picker.rs` (new), `project_pages/xcp/variable_search.rs` (new), the "+ Signal" button in `plot.rs` and `signals.rs` (`show_numeric`, `dbc_candidates`, picker request), the shared firmware index in `project_pages/xcp.rs`, wiring in `main.rs`.

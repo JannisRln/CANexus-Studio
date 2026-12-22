@@ -5,7 +5,7 @@ use super::{Access, Key, Prepared, ScoreInput, SearchOptions, SearchStats};
 use crate::annotations::{bit, Annotation};
 use crate::index::{
     nav::{ordinals, push_decimal},
-    SignalIndex, FLAG_ADDRESS, FLAG_KEY, FLAG_READ_ONLY, FLAG_SCALAR, NONE,
+    SignalIndex, FLAG_ADDRESS, FLAG_KEY, FLAG_LOCAL, FLAG_READ_ONLY, FLAG_SCALAR, NONE,
 };
 use crate::mask::{self, admits};
 use crate::matcher::{Fields, Hit};
@@ -218,6 +218,9 @@ impl<'a, 'q> Worker<'a, 'q> {
 
     fn access_subtree(&self, t: u32) -> bool {
         let flags = self.ix.subtree_flags[t as usize];
+        if flags & FLAG_LOCAL != 0 && !self.p.request.locals {
+            return false;
+        }
         match self.p.request.access {
             Access::All => true,
             Access::Static => flags & FLAG_ADDRESS != 0,
@@ -227,6 +230,9 @@ impl<'a, 'q> Worker<'a, 'q> {
 
     pub(crate) fn access_node(&self, t: u32) -> bool {
         let flags = self.ix.flags[t as usize];
+        if flags & FLAG_LOCAL != 0 && !self.p.request.locals {
+            return false;
+        }
         match self.p.request.access {
             Access::All => true,
             Access::Static => flags & FLAG_ADDRESS != 0,

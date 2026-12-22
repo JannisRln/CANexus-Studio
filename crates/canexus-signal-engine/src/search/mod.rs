@@ -66,6 +66,8 @@ pub struct SearchQuery<'q> {
     pub text: &'q str,
     pub options: &'q Options,
     pub access: Access,
+    /// Include function variables without a fixed address (stack, register).
+    pub locals: bool,
     /// Search array templates once, using [*] instead of concrete indices.
     /// Results represent definitions, not selected array elements.
     pub generic_arrays: bool,
@@ -84,6 +86,7 @@ impl<'q> SearchQuery<'q> {
             text,
             options,
             access: Access::All,
+            locals: true,
             generic_arrays: false,
             only: None,
             annotations: None,
@@ -105,6 +108,7 @@ impl std::fmt::Debug for SearchQuery<'_> {
             .field("text", &self.text)
             .field("options", self.options)
             .field("access", &self.access)
+            .field("locals", &self.locals)
             .field("generic_arrays", &self.generic_arrays)
             .field("only", &self.only.map(BTreeSet::len))
             .field("context", &self.context)

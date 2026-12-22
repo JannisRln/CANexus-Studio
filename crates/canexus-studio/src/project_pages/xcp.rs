@@ -3007,6 +3007,75 @@ mod tests {
     }
 
     #[test]
+    fn function_locals_need_an_explicit_opt_in() {
+        use canexus_signal_engine::fixture::{encoding, Fixture, Item};
+
+        let mut firmware = Fixture::default();
+        let ty = firmware.base("uint32_t", 4, encoding::UNSIGNED);
+        let unit = firmware.unit("motor.c");
+        firmware.variable(unit, "speed", ty, Some(0x2000));
+        firmware.units[unit].items.push(Item::Function {
+            name: "control_task".into(),
+            items: vec![
+                Item::Variable {
+                    name: "speed_filter".into(),
+                    ty,
+                    address: Some(0x2010),
+                },
+                Item::Variable {
+                    name: "scratch".into(),
+                    ty,
+                    address: None,
+                },
+            ],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("firmware.elf"), firmware.elf()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let search = |filter: &str, locals: bool| {
+            let request = Request {
+                artifact: "firmware.elf".into(),
+                filter: filter.into(),
+                view: symbol_index::View {
+                    locals,
+                    ..Default::default()
+                },
+                offset: 0,
+                selected: Vec::new(),
+            };
+            inspect(&project, request).unwrap()
+        };
+        let names = |page: &Page| -> Vec<String> {
+            page.candidates.iter().map(|c| c.name.clone()).collect()
+        };
+
+        // Browsing and searching list every variable with a fixed address,
+        // including static function variables, which are measurable.
+        let page = search("", false);
+        assert_eq!(names(&page), ["speed", "control_task::speed_filter"]);
+        assert!(page.candidates.iter().all(|c| c.facts.is_ok()));
+        assert_eq!(search("speed_filter", false).total, 1);
+        // Hidden matches are reported instead of a plain "no matches".
+        let hidden = search("scratch", false);
+        assert_eq!((hidden.total, hidden.hidden_locals), (0, 1));
+        assert_eq!(search("absent", false).hidden_locals, 0);
+
+        // The opt-in lists the stack variable, still without an address.
+        let shown = search("", true);
+        assert_eq!(shown.total, 3);
+        let row = |name: &str| shown.candidates.iter().find(|c| c.name == name).unwrap();
+        let scratch = row("control_task::scratch");
+        assert!(scratch.facts.is_err() && shown.index.is_local(scratch.id));
+        assert!(!shown.index.is_local(row("control_task::speed_filter").id));
+    }
+
+    #[test]
     fn vendor_note_does_not_block_offline_dwarf_search_or_resolution() {
         use canexus_core::xcp::identity::ElfIdentityError;
 

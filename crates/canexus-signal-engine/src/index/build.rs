@@ -9,7 +9,7 @@
 use super::*;
 use crate::mask;
 use crate::sync::CancellationToken;
-use canexus_firmware_debug::dwarf::{dimension_length, Catalog, DieId, Fact, Kind, Node};
+use canexus_firmware_debug::dwarf::{dimension_length, Catalog, DieId, Fact, Kind, Location, Node};
 use canexus_firmware_debug::selector::{self, Cursor, Resolved, Step, SymbolKey};
 use canexus_firmware_debug::ByteOrder;
 use std::time::Instant;
@@ -113,6 +113,33 @@ fn root_key(catalog: &Catalog<'_>, root: &Node<'_>) -> Option<SymbolKey> {
     None
 }
 
+/// True if the variable is declared inside a function, at any block depth,
+/// and has no fixed address. `static` function variables live as long as
+/// global ones and are treated like them.
+/// Independent of [`root_key`]: lexical blocks usually have no name.
+fn function_local(catalog: &Catalog<'_>, root: &Node<'_>) -> bool {
+    const LEXICAL_BLOCK: u16 = 0x0b;
+    const INLINED_SUBROUTINE: u16 = 0x1d;
+    const SUBPROGRAM: u16 = 0x2e;
+    if matches!(
+        root.location,
+        Location::StaticCandidate(_) | Location::RelocationRequired(_)
+    ) {
+        return false;
+    }
+    let mut parent = root.parent;
+    while let Some(node) = parent.and_then(|id| catalog.get(id)) {
+        if matches!(
+            node.kind,
+            Kind::Other(LEXICAL_BLOCK | INLINED_SUBROUTINE | SUBPROGRAM)
+        ) {
+            return true;
+        }
+        parent = node.parent;
+    }
+    false
+}
+
 // type_byte_size recursively inspects array subranges. Bound its work even
 // when malformed input shares a huge set of children across many roots.
 fn bounded_layout<'a, 'b>(catalog: &'a Catalog<'b>, mut ty: Option<&'a Node<'b>>) -> bool {
@@ -173,6 +200,8 @@ struct Walk<'c, 'e, 'o> {
     ix: SignalIndex,
     type_lookup: std::collections::HashMap<(Sym, u8, u16, u64), u32>,
     ancestors: Vec<DieId>,
+    /// The current root is a function variable without a fixed address.
+    local: bool,
     shape_scratch: Vec<u64>,
     /// Selector of the current item, extended and truncated in walk order
     /// so that no per-node selector clone is needed.
@@ -341,6 +370,9 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         }
         if class.read_only {
             flags |= FLAG_READ_ONLY;
+        }
+        if self.local {
+            flags |= FLAG_LOCAL;
         }
         self.ix.parent.push(item.parent);
         self.ix.name.push(item.name);
@@ -543,6 +575,7 @@ impl SignalIndex {
             ix: SignalIndex::empty(source, catalog.byte_order() == ByteOrder::BigEndian),
             type_lookup: std::collections::HashMap::new(),
             ancestors: Vec::new(),
+            local: false,
             shape_scratch: Vec::new(),
             key: SymbolKey {
                 root: String::new(),
@@ -554,6 +587,7 @@ impl SignalIndex {
         for node in catalog.nodes().iter().filter(|n| n.kind == Kind::Variable) {
             let Some(raw) = node.name else { continue };
             let key = root_key(catalog, node);
+            walk.local = function_local(catalog, node);
             let leaf = String::from_utf8_lossy(raw);
             let name = walk.intern(&leaf)?;
             let (scope, unit, parts) = match key.as_ref() {

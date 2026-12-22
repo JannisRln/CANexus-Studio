@@ -771,6 +771,14 @@ impl XcpView {
             {
                 go = Some(0)
             }
+            if ui
+                .checkbox(&mut explorer.view.locals, "Function locals")
+                .on_hover_text("Also list function variables on the stack or in registers. They have no fixed address and cannot be measured. Static function variables are always listed.")
+                .changed()
+            {
+                explorer.view.reveal = None;
+                go = Some(0)
+            }
             if let Some(page) = state.page.as_ref().filter(|_| ecu.is_none()) {
                 for ecu in &page.index.owners.ecus {
                     if ui
@@ -825,7 +833,19 @@ impl XcpView {
                 explorer.add_label = destination_controls(ui, &mut state.destination)
                     .unwrap_or("Show in plot".into());
                 measuring.destination = state.destination;
-                if page.total == 0 {
+                if page.hidden_locals > 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if page.hidden_locals == 1 {
+                            "1 match is a hidden function local.".to_owned()
+                        } else {
+                            format!("{} matches are hidden function locals.", page.hidden_locals)
+                        });
+                        if ui.button("Show function locals").clicked() {
+                            explorer.view.locals = true;
+                            go = Some(0);
+                        }
+                    });
+                } else if page.total == 0 {
                     ui.label(if index.complete {
                         "No matches. Check the search mode and filters."
                     } else {
@@ -884,6 +904,7 @@ impl XcpView {
                     explorer.view.tree = Some(true);
                     explorer.view.only_favorites = false;
                     explorer.view.access = Access::All;
+                    explorer.view.locals |= index.is_local(id);
                     explorer.view.expanded.extend(index.ancestors(id));
                     explorer.view.reveal = Some(id);
                     explorer.focus = None;
