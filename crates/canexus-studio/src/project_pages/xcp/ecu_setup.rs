@@ -3,6 +3,8 @@
 //! so they live here instead of on a page. Edits are staged as a project
 //! draft; Save Project publishes them. No ECU communication is started.
 
+use std::{collections::BTreeMap, path::PathBuf};
+
 use canexus_core::symbol_search::a2l;
 use canexus_project::{xcp_ecu, MAX_NAME_LEN};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
@@ -18,6 +20,12 @@ pub(crate) struct EcuSetup {
     /// ECU shown in the editor.
     selected: Option<String>,
     form: Option<Form>,
+    /// Whether `form` holds input that is not applied yet.
+    edited: bool,
+    /// Unapplied input of the ECUs not shown, by ECU ID.
+    parked: BTreeMap<String, Form>,
+    /// Project the forms belong to.
+    project: Option<PathBuf>,
     create: Option<ecu_create::Draft>,
     message: Option<(StatusKind, String)>,
 }
@@ -336,17 +344,96 @@ impl Form {
     }
 }
 
+/// Display name of an ECU, or its ID.
+fn display_name<'a>(id: &'a str, table: &'a Result<Table, String>) -> &'a str {
+    table
+        .as_ref()
+        .ok()
+        .and_then(|table| table.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(id)
+}
+
 impl EcuSetup {
-    /// Shows `ecu` the next time the tab is drawn.
+    /// Shows `ecu` the next time the tab is drawn. Unapplied input of the
+    /// previous ECU is kept and returns with its ECU.
     pub(crate) fn select(&mut self, ecu: String) {
-        if self.selected.as_ref() != Some(&ecu) {
-            self.selected = Some(ecu);
+        if self.selected.as_ref() == Some(&ecu) {
+            return;
+        }
+        if let Some(form) = self.form.take().filter(|_| self.edited) {
+            self.parked.insert(form.id.clone(), form);
+        }
+        self.form = self.parked.remove(&ecu);
+        self.edited = self.form.is_some();
+        self.selected = Some(ecu);
+        self.message = None;
+    }
+
+    /// Opens the Add ECU dialog the next time the tab is drawn.
+    pub(crate) fn begin_create(&mut self, project: &ProjectUi) {
+        self.create = project.open_project().map(ecu_create::Draft::new);
+    }
+
+    /// Drops forms of another project or of ECUs that no longer exist, and
+    /// selects the first ECU if none is.
+    fn sync(&mut self, project: &ProjectUi, tables: &[(String, Result<Table, String>)]) {
+        let file = project
+            .open_project()
+            .map(|opened| opened.instance.project_file().to_owned());
+        if self.project != file {
+            // A selection requested for the new project survives.
+            *self = Self {
+                project: file,
+                selected: self.selected.take(),
+                ..Self::default()
+            };
+        }
+        let exists = |id: &String| tables.iter().any(|(other, _)| other == id);
+        self.parked.retain(|id, _| exists(id));
+        if !self.selected.as_ref().is_some_and(exists) {
+            self.selected = tables.first().map(|(id, _)| id.clone());
             self.form = None;
-            self.message = None;
+            self.edited = false;
         }
     }
 
-    /// Shows the ECU list and the editor of the selected ECU.
+    /// The project's ECUs as tree rows; `active` marks the shown ECU. Returns
+    /// true when an ECU was chosen.
+    pub(crate) fn tree(&mut self, ui: &mut egui::Ui, project: &ProjectUi, active: bool) -> bool {
+        let tables = project.xcp_ecu_tables();
+        self.sync(project, &tables);
+        let mut chosen = None;
+        for (index, (id, table)) in tables.iter().enumerate() {
+            let selected = self.selected.as_ref() == Some(id);
+            let mut label = display_name(id, table).to_owned();
+            if self.parked.contains_key(id) || selected && self.edited {
+                label.push_str(" *");
+            }
+            let response = ui
+                .push_id(id, |ui| {
+                    let last = index + 1 == tables.len();
+                    components::nav_child(ui, active && selected, &label, last)
+                })
+                .inner;
+            if response
+                .on_hover_text(match table {
+                    Ok(_) => format!("{label}\nID: {id}"),
+                    Err(error) => format!("{id}: unreadable definition: {error}"),
+                })
+                .clicked()
+            {
+                chosen = Some(id.clone());
+            }
+        }
+        chosen.is_some_and(|id| {
+            self.select(id);
+            true
+        })
+    }
+
+    /// Shows the editor of the ECU selected in the tree.
     pub(crate) fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -361,71 +448,41 @@ impl EcuSetup {
         let channels: Vec<String> = opened.definition.channels.keys().cloned().collect();
         let directory = opened.instance.context().project_dir().to_owned();
         let tables = project.xcp_ecu_tables();
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|id| !tables.iter().any(|(other, _)| other == id))
-        {
-            self.selected = tables.first().map(|(id, _)| id.clone());
-            self.form = None;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("ECU");
-            let label = |id: &str| {
-                tables
-                    .iter()
-                    .find(|(other, _)| other == id)
-                    .and_then(|(_, table)| table.as_ref().ok())
-                    .and_then(|table| table.get("name"))
-                    .and_then(Value::as_str)
-                    .map_or_else(|| id.to_owned(), |name| format!("{name} ({id})"))
-            };
-            let before = self.selected.clone();
-            egui::ComboBox::from_id_salt("ecu-setup-select")
-                .selected_text(
-                    self.selected
-                        .as_deref()
-                        .map_or_else(|| "No ECU".to_owned(), label),
-                )
-                .show_ui(ui, |ui| {
-                    for (id, _) in &tables {
-                        ui.selectable_value(&mut self.selected, Some(id.clone()), label(id));
-                    }
-                });
-            if before != self.selected {
-                self.form = None;
-                self.message = None;
-            }
-            if ui
-                .add(crate::toolbar_icons::icon_button(
-                    ToolbarIcon::Add,
-                    "Add ECU…",
-                ))
-                .clicked()
-            {
-                if let Some(opened) = project.open_project() {
-                    self.create = Some(ecu_create::Draft::new(opened));
-                }
-            }
+        self.sync(project, &tables);
+        if !tables.is_empty() {
             let mut auto_reload = project.auto_reload_elf();
             if ui
                 .checkbox(&mut auto_reload, "Auto-reload firmware")
-                .on_hover_text("Reload ELF files automatically when they change on disk")
+                .on_hover_text(
+                    "Reload the ELF files of all ECUs automatically when they change on disk",
+                )
                 .changed()
             {
                 project.set_auto_reload_elf(auto_reload);
             }
-        });
+        }
         if let Some(draft) = &mut self.create {
             if draft.show(ui, project) {
                 self.create = None;
-                self.selected = None;
+                // Continue with the ECU that was just added, if any.
+                let added = project
+                    .xcp_ecu_tables()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .find(|id| !tables.iter().any(|(other, _)| other == id));
+                if let Some(id) = added {
+                    self.select(id);
+                    ui.ctx().request_repaint();
+                    return;
+                }
             }
         }
         if tables.is_empty() {
-            components::note(
+            components::empty_state_with_icon(
                 ui,
-                "No ECU yet. Add one with its firmware ELF and XCP route; pages then only need plots and value displays.",
+                ToolbarIcon::Network,
+                "No ECU yet",
+                "Add one with + next to ECUs: firmware ELF and XCP route. Pages then only need plots and value displays.",
             );
             return;
         }
@@ -478,10 +535,12 @@ impl EcuSetup {
                 .ok()
                 .and_then(|text| xcp_ecu::parse_ecu(&id, &text).ok())
         };
-        let changed = form
-            .table()
-            .ok()
-            .is_some_and(|edited| parsed(&edited) != parsed(&table));
+        let current = form.table();
+        let changed = current
+            .as_ref()
+            .is_ok_and(|edited| parsed(edited) != parsed(&table));
+        // Invalid input cannot be applied, but it is input worth keeping.
+        self.edited = changed || current.is_err();
         ui.add_space(4.0);
         let busy = project.workspace_busy();
         let (apply, revert) = ui
@@ -490,7 +549,7 @@ impl EcuSetup {
                     components::button(ui, ButtonKind::Primary, "Apply", changed && !busy)
                         .on_hover_text("Stage the change; Save Project writes the ECU file")
                         .clicked(),
-                    components::button(ui, ButtonKind::Secondary, "Revert", changed).clicked(),
+                    components::button(ui, ButtonKind::Secondary, "Revert", self.edited).clicked(),
                 )
             })
             .inner;
@@ -950,7 +1009,7 @@ fn form_ui(
                     );
                 };
             for (index, range) in form.ranges.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.small("ELF start");
                     field(ui, &mut range.elf_start, 96.0, 16, "70000000");
                     ui.small("bytes");
@@ -997,6 +1056,33 @@ mod tests {
         let table: Table = DEMO.parse().unwrap();
         let ecu = xcp_ecu::parse_ecu("demo_ecu", DEMO).unwrap();
         Form::new("demo_ecu", table, &ecu)
+    }
+
+    #[test]
+    fn unapplied_input_returns_with_its_ecu() {
+        let mut setup = EcuSetup::default();
+        setup.select("demo_ecu".into());
+        setup.form = Some(form());
+        setup.form.as_mut().unwrap().master = "123".into();
+        setup.edited = true;
+        setup.select("other".into());
+        assert!(setup.form.is_none() && !setup.edited);
+        setup.select("demo_ecu".into());
+        assert_eq!(setup.form.as_ref().unwrap().master, "123");
+        assert!(setup.edited && setup.parked.is_empty());
+
+        // An untouched form is rebuilt from the definition instead.
+        setup.edited = false;
+        setup.select("other".into());
+        assert!(setup.parked.is_empty());
+    }
+
+    #[test]
+    fn tree_names_fall_back_to_the_id() {
+        let named = Ok("name = 'Motor'".parse::<Table>().unwrap());
+        assert_eq!(display_name("motor", &named), "Motor");
+        assert_eq!(display_name("motor", &Ok(Table::new())), "motor");
+        assert_eq!(display_name("motor", &Err("broken".into())), "motor");
     }
 
     #[test]
