@@ -13,8 +13,8 @@ Status: In Progress, physical bench qualification pending. Owner requested TX si
 
 ## Using the generator
 
-1. Add a DBC message to the Send list. In **Signal generator**, select its row and set the sample interval, samples per cycle, initial delay and cycles. Zero cycles repeats until stopped.
-2. Select waveforms and build the preview. Choose a signal, then click or drag across the chart or edit the slot number to inspect the requested physical values, offset and encoded payload. Preview never transmits.
+1. In Send, open **Signal generator**. Select a row or choose **Add DBC message**. Choose the channel and enable the row in **Send list**. Set the sample interval, samples per cycle, start delay and number of cycles. **Continuous** repeats until stopped.
+2. Select a signal and waveform. The preview updates automatically after edits and never transmits. The chart shows one requested cycle. Click or drag the cursor or edit **Slot** to inspect the time, physical value and encoded payload. **Copy hex** copies the bytes for that slot. Expand **All signal values** to inspect the other signals encoded with it. Switching messages retains each row’s draft in memory while its DBC binding and initial signal values stay unchanged.
 3. For a dry run, start a Virtual CAN measurement. For live output, open the assigned hardware channel in Receive + Transmit mode and verify the device label and channel in the generator. Enable the row and start explicitly. Compare the Send log request ID, generator job ID and zero-based absolute slot with confirmations or failures. Slot numbers include skipped slots across cycles.
 4. Pause removes the deadline and withdraws pending requests. Issued slots remain consumed. Resume checks the original job and endpoint, then shifts the timeline by the pause duration. Edits take effect on the next start. Stop or measurement shutdown ends the run.
 
