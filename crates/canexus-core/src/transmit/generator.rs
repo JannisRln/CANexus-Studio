@@ -8,7 +8,10 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 mod output;
+mod tracks;
 pub use output::{OutputTarget, WaveformCycle};
+pub(super) use tracks::Playback;
+pub use tracks::{SignalAction, SignalState, SignalStatus, SignalTiming};
 
 use super::TxError;
 use crate::{
@@ -193,6 +196,8 @@ pub enum GeneratorError {
         /// Signal name.
         signal: String,
     },
+    /// Two independently clocked fields would write the same bit.
+    OverlappingSignal(String),
     /// DBC encoding failed at a particular slot; no partial program is returned.
     Encode {
         /// Zero-based sample slot.
@@ -232,6 +237,8 @@ pub struct CompiledGenerator {
     pub(super) frames: Arc<[CanFrame]>,
     signals: Arc<[GeneratorSignal]>,
     values: Arc<[f64]>,
+    tracks: Option<Arc<[tracks::Track]>>,
+    only: Option<usize>,
 }
 
 impl CompiledGenerator {
@@ -247,7 +254,23 @@ impl CompiledGenerator {
         slots: u32,
         waveforms: &[SignalWaveform],
     ) -> Result<Self, GeneratorError> {
-        let cycle = WaveformCycle::new(waveforms, slots)?;
+        Self::compile_inner(target, period, slots, waveforms, None)
+    }
+
+    fn compile_inner(
+        target: GeneratorTarget<'_>,
+        period: Duration,
+        slots: u32,
+        waveforms: &[SignalWaveform],
+        timings: Option<&[SignalTiming]>,
+    ) -> Result<Self, GeneratorError> {
+        let cycle = if timings.is_none() {
+            Some(WaveformCycle::new(waveforms, slots)?)
+        } else {
+            None
+        };
+        let mut occupied = [0; 8];
+        let mut tracks = Vec::new();
         if period.is_zero() || period.as_nanos() * u128::from(slots) > u128::from(u64::MAX) {
             return Err(GeneratorError::InvalidTiming);
         }
@@ -256,13 +279,29 @@ impl CompiledGenerator {
         }
         let mut definitions = Vec::with_capacity(waveforms.len());
         let mut signals = Vec::with_capacity(waveforms.len());
-        for wave in waveforms {
+        for (index, wave) in waveforms.iter().enumerate() {
             let definition = target
                 .message
                 .signals
                 .iter()
                 .find(|signal| signal.name == wave.name)
                 .ok_or_else(|| GeneratorError::UnknownSignal(wave.name.clone()))?;
+            if let Some(timings) = timings {
+                if waveforms[..index]
+                    .iter()
+                    .any(|other| other.name == wave.name)
+                {
+                    return Err(GeneratorError::DuplicateSignal(wave.name.clone()));
+                }
+                let timing = timings[index];
+                WaveformCycle::new(std::slice::from_ref(wave), timing.slots)?;
+                tracks.push(tracks::Track::new(
+                    timing,
+                    definition.layout.occupied_bits(),
+                    &mut occupied,
+                    &wave.name,
+                )?);
+            }
             signals.push(GeneratorSignal {
                 name: wave.name.clone(),
                 unit: definition.unit.clone(),
@@ -274,10 +313,21 @@ impl CompiledGenerator {
         let mut values = Vec::with_capacity(slots as usize * waveforms.len());
         let mut inputs = Vec::with_capacity(waveforms.len());
         for slot in 0..slots {
-            cycle.sample(slot, &mut inputs)?;
+            if let Some(cycle) = &cycle {
+                cycle.sample(slot, &mut inputs)?;
+            } else {
+                inputs.clear();
+                for (track, wave) in tracks.iter().zip(waveforms) {
+                    let local = track.preview_slot(slot);
+                    let value = wave.value_at(local, track.slots());
+                    inputs.push((wave.name.as_str(), value));
+                }
+            }
             for (&(name, value), definition) in inputs.iter().zip(&definitions) {
                 let unspecified = definition.minimum == 0.0 && definition.maximum == 0.0;
-                if !unspecified && !(definition.minimum..=definition.maximum).contains(&value) {
+                if !value.is_finite()
+                    || (!unspecified && !(definition.minimum..=definition.maximum).contains(&value))
+                {
                     return Err(GeneratorError::OutOfRange {
                         slot,
                         signal: name.to_owned(),
@@ -296,6 +346,8 @@ impl CompiledGenerator {
             frames: frames.into(),
             signals: signals.into(),
             values: values.into(),
+            tracks: timings.map(|_| tracks.into()),
+            only: None,
         })
     }
 
@@ -340,6 +392,9 @@ impl CompiledGenerator {
         run: GeneratorRun,
         now: Duration,
     ) -> Result<Option<u32>, GeneratorError> {
+        if self.tracks.is_some() {
+            return self.track_repetitions(now, run);
+        }
         let repetitions = match run.cycles {
             Some(cycles) => Some(
                 cycles
@@ -400,6 +455,110 @@ mod tests {
             waveform,
             phase_slots: 0,
         }
+    }
+
+    fn pair(cycles: Option<NonZeroU32>) -> CompiledGenerator {
+        let id = CanId::standard(123).unwrap();
+        let dbc = "BO_ 123 Pair: 12 ECU\n SG_ A : 88|4@1+ (1,0) [0|15] \"\" ECU\n SG_ B : 95|4@0+ (1,0) [0|15] \"\" ECU\n";
+        let source = parse_dbc_source(DbcSourceId::new(1), true, dbc).unwrap();
+        CompiledGenerator::compile_tracks(
+            GeneratorTarget {
+                channel: CHANNEL,
+                id,
+                flags: CanFrameFlags::FD,
+                message: source.message(id).unwrap(),
+            },
+            Duration::from_millis(10),
+            &[
+                wave("A", Waveform::Ramp { start: 1., end: 3. }),
+                wave("B", Waveform::Ramp { start: 4., end: 5. }),
+            ],
+            &[
+                SignalTiming { slots: 3, cycles },
+                SignalTiming { slots: 2, cycles },
+            ],
+        )
+        .unwrap()
+    }
+
+    fn assert_pair(s: &mut TxScheduler, t: u64, byte: u8) {
+        let now = Duration::from_millis(t);
+        let requests = s.poll(now).unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0];
+        assert_eq!(request.scheduled, now);
+        assert_eq!(request.frame.data()[11], byte);
+        s.confirm(
+            request.request,
+            now,
+            crate::time::TimestampOrigin::Synthetic,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn independent_fd_fields_share_one_frame_and_preserve_phase() {
+        let mut s = TxScheduler::new(TxConfig::default()).unwrap();
+        s.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
+        let auth = TxAuthorization::new([CHANNEL]);
+        let ms = Duration::from_millis;
+        let program = pair(None);
+        assert_eq!(program.sample(2).unwrap().frame.data()[11], 0x43);
+        let job = s
+            .start_generator(program, GeneratorRun::default(), &auth, ms(0))
+            .unwrap();
+        assert_pair(&mut s, 0, 0x41);
+        assert_pair(&mut s, 10, 0x52);
+        s.control_signal(job, 0, SignalAction::Pause, &auth, ms(11))
+            .unwrap();
+        assert_pair(&mut s, 20, 0x42);
+        assert_pair(&mut s, 30, 0x52);
+        assert!(s
+            .control_signal(
+                job,
+                0,
+                SignalAction::Resume,
+                &TxAuthorization::new([]),
+                ms(34)
+            )
+            .is_err());
+        s.control_signal(job, 0, SignalAction::Resume, &auth, ms(35))
+            .unwrap();
+        assert_pair(&mut s, 40, 0x43);
+        s.control_signal(job, 0, SignalAction::Stop, &auth, ms(41))
+            .unwrap();
+        assert_pair(&mut s, 50, 0x51);
+        s.control_signal(job, 0, SignalAction::Start, &auth, ms(51))
+            .unwrap();
+        assert_pair(&mut s, 60, 0x41);
+        assert_pair(&mut s, 70, 0x52);
+    }
+
+    #[test]
+    fn selected_start_and_finite_peer_leave_a_paused_track_resumable() {
+        let mut s = TxScheduler::new(TxConfig::default()).unwrap();
+        s.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
+        let auth = TxAuthorization::new([CHANNEL]);
+        let ms = Duration::from_millis;
+        let program = pair(NonZeroU32::new(1)).only_signal(0).unwrap();
+        let job = s
+            .start_generator(program, GeneratorRun::default(), &auth, ms(0))
+            .unwrap();
+        assert_eq!(s.generator_signals(job)[1].state, SignalState::Stopped);
+        assert_pair(&mut s, 0, 0x41);
+        s.control_signal(job, 1, SignalAction::Start, &auth, ms(1))
+            .unwrap();
+        assert_pair(&mut s, 10, 0x42);
+        s.control_signal(job, 0, SignalAction::Pause, &auth, ms(11))
+            .unwrap();
+        assert_pair(&mut s, 20, 0x52);
+        assert_eq!(s.generator_signals(job)[1].state, SignalState::Completed);
+        assert_eq!(s.next_due(), None);
+        assert!(s.poll(ms(99)).unwrap().is_empty());
+        s.control_signal(job, 0, SignalAction::Resume, &auth, ms(100))
+            .unwrap();
+        assert_pair(&mut s, 110, 0x53);
+        assert!(!s.is_generator(job));
     }
 
     fn ramp() -> CompiledGenerator {

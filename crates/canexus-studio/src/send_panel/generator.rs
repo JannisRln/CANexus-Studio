@@ -17,8 +17,8 @@ use std::{
 use canexus_core::{
     event::ChannelId,
     transmit::generator::{
-        CompiledGenerator, GeneratorRun, GeneratorTarget, SignalWaveform, Waveform,
-        MAX_GENERATOR_SIGNALS, MAX_GENERATOR_SLOTS,
+        CompiledGenerator, GeneratorRun, GeneratorTarget, SignalAction, SignalState, SignalTiming,
+        SignalWaveform, Waveform, MAX_GENERATOR_SIGNALS, MAX_GENERATOR_SLOTS,
     },
 };
 use eframe::egui;
@@ -75,6 +75,9 @@ struct WaveEdit {
     at: u32,
     phase: u32,
     samples: String,
+    slots: u32,
+    cycles: u32,
+    continuous: bool,
 }
 
 impl WaveEdit {
@@ -88,6 +91,9 @@ impl WaveEdit {
             at: 1,
             phase: 0,
             samples: value.to_string(),
+            slots: 100,
+            cycles: 1,
+            continuous: false,
         }
     }
 
@@ -233,10 +239,7 @@ type PreviewResult = Result<CompiledGenerator, String>;
 struct Draft {
     waves: Vec<WaveEdit>,
     period_ms: u64,
-    slots: u32,
-    cycles: u32,
     delay_ms: u64,
-    continuous: bool,
     preview_signal: usize,
     preview_slot: usize,
 }
@@ -246,10 +249,7 @@ impl Default for Draft {
         Self {
             waves: Vec::new(),
             period_ms: 10,
-            slots: 100,
-            cycles: 1,
             delay_ms: 0,
-            continuous: false,
             preview_signal: 0,
             preview_slot: 0,
         }
@@ -324,7 +324,15 @@ impl GeneratorPanel {
         let message = Arc::clone(&binding.message);
         let flags = row.flags();
         let period = Duration::from_millis(self.draft.period_ms);
-        let slots = self.draft.slots;
+        let timings = self
+            .draft
+            .waves
+            .iter()
+            .map(|edit| SignalTiming {
+                slots: edit.slots,
+                cycles: NonZeroU32::new(if edit.continuous { 0 } else { edit.cycles }),
+            })
+            .collect::<Vec<_>>();
         let waveforms = self
             .draft
             .waves
@@ -332,10 +340,11 @@ impl GeneratorPanel {
             .map(|edit| {
                 let wave = edit.waveform()?;
                 if let Waveform::Samples(values) = &wave.waveform {
-                    if values.len() != slots as usize {
+                    if values.len() != edit.slots as usize {
                         return Err(format!(
-                            "{} needs {slots} samples. Found {}.",
+                            "{} needs {} samples. Found {}.",
                             edit.name,
+                            edit.slots,
                             values.len()
                         ));
                     }
@@ -347,7 +356,7 @@ impl GeneratorPanel {
         thread::Builder::new()
             .name("signal-generator-preview".into())
             .spawn(move || {
-                let result = CompiledGenerator::compile(
+                let result = CompiledGenerator::compile_tracks(
                     GeneratorTarget {
                         channel,
                         id,
@@ -355,8 +364,8 @@ impl GeneratorPanel {
                         message: &message,
                     },
                     period,
-                    slots,
                     &waveforms,
+                    &timings,
                 )
                 .map_err(|error| {
                     use canexus_core::transmit::generator::GeneratorError;
@@ -365,7 +374,7 @@ impl GeneratorPanel {
                         GeneratorError::InvalidWaveform(name) => {
                             let wave = waveforms.iter().find(|wave| wave.name == name);
                             let reason = match wave.map(|wave| &wave.waveform) {
-                                Some(Waveform::Ramp { .. }) if slots < 2 => "Set at least two samples per cycle for a ramp.",
+                                Some(Waveform::Ramp { .. }) => "Set at least two samples per cycle for a ramp.",
                                 Some(Waveform::Sine { amplitude, .. }) if *amplitude < 0.0 => "Amplitude must be zero or greater.",
                                 Some(Waveform::Triangle { low, high } | Waveform::Square { low, high, .. }) if low > high => "Low must not exceed High.",
                                 _ => "Enter finite waveform values within the signal range.",
@@ -413,23 +422,16 @@ impl GeneratorPanel {
         self.selected = row;
     }
 
-    fn timing(&mut self, ui: &mut egui::Ui) -> bool {
-        ui.strong("Timing");
+    fn timing(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
+        ui.strong("Message timing");
         let mut changed = false;
         egui::Grid::new("timing").num_columns(2).show(ui, |ui| {
             changed |= components::numeric_field(
                 ui,
-                "Interval",
+                "Frame interval",
                 egui::DragValue::new(&mut self.draft.period_ms)
                     .range(1..=MAX_PERIOD_MS)
                     .suffix(" ms"),
-            )
-            .changed();
-            ui.end_row();
-            changed |= components::numeric_field(
-                ui,
-                "Samples / cycle",
-                egui::DragValue::new(&mut self.draft.slots).range(1..=MAX_GENERATOR_SLOTS),
             )
             .changed();
             ui.end_row();
@@ -441,17 +443,33 @@ impl GeneratorPanel {
                     .suffix(" ms"),
             );
             ui.end_row();
-            ui.label("Repeat");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !self.draft.continuous,
-                    egui::DragValue::new(&mut self.draft.cycles).range(1..=u32::MAX),
-                )
-                .on_hover_text("Number of cycles");
-                ui.checkbox(&mut self.draft.continuous, "Continuous");
-            });
-            ui.end_row();
         });
+        ui.separator();
+        let wave = &mut self.draft.waves[index];
+        ui.strong(format!("{} · signal timing", wave.name));
+        egui::Grid::new(("track-timing", index))
+            .num_columns(2)
+            .show(ui, |ui| {
+                changed |= components::numeric_field(
+                    ui,
+                    "Samples / cycle",
+                    egui::DragValue::new(&mut wave.slots).range(1..=MAX_GENERATOR_SLOTS),
+                )
+                .changed();
+                ui.end_row();
+                let repeat = ui.label("Cycles");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add_enabled(
+                            !wave.continuous,
+                            egui::DragValue::new(&mut wave.cycles).range(1..=u32::MAX),
+                        )
+                        .labelled_by(repeat.id)
+                        .changed();
+                    changed |= ui.checkbox(&mut wave.continuous, "Continuous").changed();
+                });
+                ui.end_row();
+            });
         match self.summary() {
             Ok(summary) => {
                 ui.monospace(summary);
@@ -464,47 +482,29 @@ impl GeneratorPanel {
     }
 
     fn summary(&self) -> Result<String, &'static str> {
+        let Some(wave) = self.draft.waves.get(self.draft.preview_signal) else {
+            return Err("Set at least one active signal in the Send list.");
+        };
         run_summary(
             self.draft.period_ms,
-            self.draft.slots,
-            self.cycle_count(),
+            wave.slots,
+            self.cycle_count(self.draft.preview_signal),
             self.draft.delay_ms,
         )
     }
 
-    fn cycle_count(&self) -> u32 {
-        if self.draft.continuous {
+    fn cycle_count(&self, index: usize) -> u32 {
+        if self.draft.waves[index].continuous {
             0
         } else {
-            self.draft.cycles
+            self.draft.waves[index].cycles
         }
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut changed = self.timing(ui);
-        ui.separator();
+        let mut changed = self.timing(ui, self.draft.preview_signal);
         ui.strong("Waveform");
         let index = &mut self.draft.preview_signal;
-        let width = ui.available_width();
-        let name = &self.draft.waves[*index].name;
-        egui::ComboBox::from_id_salt("edit-signal")
-            .width(width)
-            .truncate()
-            .selected_text(format!(
-                "{} / {}   {}",
-                *index + 1,
-                self.draft.waves.len(),
-                name
-            ))
-            .show_ui(ui, |ui| {
-                for (i, wave) in self.draft.waves.iter().enumerate() {
-                    ui.selectable_value(index, i, format!("{} · {}", wave.name, wave.kind.label()));
-                }
-            })
-            .response
-            .on_hover_text(
-                "Select a signal to edit and inspect. All signals are encoded together.",
-            );
         let wave = &mut self.draft.waves[*index];
         if let Some(def) = self
             .source
@@ -524,16 +524,15 @@ impl GeneratorPanel {
                 ));
             }
         }
-        changed |= ui
-            .push_id(*index, |ui| wave.show(ui, self.draft.slots))
-            .inner;
+        let slots = wave.slots;
+        changed |= ui.push_id(*index, |ui| wave.show(ui, slots)).inner;
         changed
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Cycle preview");
-            ui.weak("Requested values · one cycle");
+            ui.weak("All signals · longest cycle");
         });
         if let Some(error) = &self.error {
             components::status(ui, StatusKind::Error, error);
@@ -589,11 +588,11 @@ impl GeneratorPanel {
         let now = ui.input(|input| input.time);
         if changed {
             for wave in &mut self.draft.waves {
-                wave.phase = wave.phase.min(self.draft.slots - 1);
+                wave.phase = wave.phase.min(wave.slots - 1);
                 wave.at = wave.at.min(if wave.kind == Kind::Step {
-                    self.draft.slots - 1
+                    wave.slots - 1
                 } else {
-                    self.draft.slots
+                    wave.slots
                 });
             }
             self.invalidate();
@@ -679,7 +678,15 @@ impl GeneratorPanel {
             match link.target() {
                 crate::send_engine::TxTarget::Physical { channels } => {
                     if let Some(device) = channels.iter().find(|c| c.channel == channel) {
-                        components::status(ui, StatusKind::Warning, &format!("Live hardware · CAN {} · {} · Start and Resume transmit on the physical bus.", channel + 1, device.label));
+                        components::status(
+                            ui,
+                            StatusKind::Warning,
+                            &format!(
+                                "Live hardware · CAN {} · {} · Start and Resume transmit on the physical bus.",
+                                channel + 1,
+                                device.label
+                            ),
+                        );
                     }
                 }
                 crate::send_engine::TxTarget::Virtual => {
@@ -689,10 +696,31 @@ impl GeneratorPanel {
         }
         let mut command = None;
         let mut start = false;
-        let timing = self.summary();
+        let mut selected_only = false;
+        let invalid = self.draft.waves.iter().enumerate().find_map(|(i, w)| {
+            run_summary(
+                self.draft.period_ms,
+                w.slots,
+                self.cycle_count(i),
+                self.draft.delay_ms,
+            )
+            .err()
+            .map(|error| format!("{} · {error}", w.name))
+        });
+        if let Some(error) = &invalid {
+            components::status(ui, StatusKind::Error, error);
+        }
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = active {
-                let state = if job.paused { "Paused" } else { "Running" };
+                let advancing = job.signals.is_empty()
+                    || job.signals.iter().any(|s| s.state == SignalState::Running);
+                let state = if job.paused {
+                    "Paused"
+                } else if advancing {
+                    "Running"
+                } else {
+                    "Signals paused"
+                };
                 ui.strong(format!("{state} · #{}", job.id));
                 if job.paused {
                     if components::icon_button(
@@ -711,7 +739,7 @@ impl GeneratorPanel {
                     ButtonKind::Secondary,
                     ToolbarIcon::Freeze,
                     "Pause",
-                    link.is_some(),
+                    link.is_some() && advancing,
                 )
                 .clicked()
                 {
@@ -729,15 +757,29 @@ impl GeneratorPanel {
                     command = Some(TxCommand::Stop(row.id));
                 }
             } else {
-                let ready = reason.is_none() && self.preview.is_some() && timing.is_ok();
+                let ready = reason.is_none() && self.preview.is_some() && invalid.is_none();
                 start = components::icon_button(
                     ui,
                     ButtonKind::Primary,
                     ToolbarIcon::Start,
-                    "Start generator",
+                    "Start all",
                     ready,
                 )
                 .clicked();
+                if let Some(wave) = self.draft.waves.get(self.draft.preview_signal) {
+                    selected_only = components::icon_button(
+                        ui,
+                        ButtonKind::Secondary,
+                        ToolbarIcon::Start,
+                        "Start selected",
+                        ready,
+                    )
+                    .on_hover_text(format!(
+                        "Start {}. Other signals hold their first programmed value.",
+                        wave.name
+                    ))
+                    .clicked();
+                }
             }
             if let Some(reason) = reason {
                 ui.weak(reason);
@@ -755,8 +797,46 @@ impl GeneratorPanel {
         if let Some(error) = status.rows.get(&row.id).and_then(|s| s.error.as_ref()) {
             components::status(ui, StatusKind::Error, error);
         }
-        if active.is_some() {
-            ui.weak("Edits apply on the next start. Resume keeps the original waveform.");
+        if let Some(job) = active {
+            ui.weak("Live signals · edits apply on the next message start.");
+            for (index, signal) in job.signals.iter().enumerate() {
+                ui.push_id((job.id, index), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&signal.name);
+                        ui.monospace(format!("{:?} · slot {}", signal.state, signal.slot));
+                        let (label, action) = match signal.state {
+                            SignalState::Stopped | SignalState::Completed => {
+                                ("Start", SignalAction::Start)
+                            }
+                            SignalState::Running => ("Pause", SignalAction::Pause),
+                            SignalState::Paused => ("Resume", SignalAction::Resume),
+                        };
+                        let enabled = if action == SignalAction::Pause {
+                            link.is_some()
+                        } else {
+                            reason.is_none() && !job.paused
+                        };
+                        if components::button(ui, ButtonKind::Secondary, label, enabled).clicked() {
+                            command =
+                                Some(TxCommand::GeneratorSignal(row.id, job.id, index, action));
+                        }
+                        if signal.state != SignalState::Stopped
+                            && components::button(ui, ButtonKind::Quiet, "Stop", link.is_some())
+                                .clicked()
+                        {
+                            command = Some(TxCommand::GeneratorSignal(
+                                row.id,
+                                job.id,
+                                index,
+                                SignalAction::Stop,
+                            ));
+                        }
+                    });
+                });
+            }
+            ui.weak("Pause holds the last sample. Stop resets the signal to its first sample.");
+        } else if self.draft.waves.len() > 1 {
+            ui.weak("Start selected holds the other signals at their first programmed values.");
         }
         ui.separator();
         if self.draft.waves.is_empty() {
@@ -771,6 +851,34 @@ impl GeneratorPanel {
             self.preview = None;
             return command;
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Edit signal");
+            let index = &mut self.draft.preview_signal;
+            let name = &self.draft.waves[*index].name;
+            egui::ComboBox::from_id_salt("edit-signal")
+                .width(ui.available_width().clamp(120.0, 360.0))
+                .truncate()
+                .selected_text(format!(
+                    "{} / {}   {}",
+                    *index + 1,
+                    self.draft.waves.len(),
+                    name
+                ))
+                .show_ui(ui, |ui| {
+                    for (i, wave) in self.draft.waves.iter().enumerate() {
+                        ui.selectable_value(
+                            index,
+                            i,
+                            format!(
+                                "{} · {} · {} ms",
+                                wave.name,
+                                wave.kind.label(),
+                                u64::from(wave.slots) * self.draft.period_ms
+                            ),
+                        );
+                    }
+                });
+        });
         let layout = |editor: &mut Self, ui: &mut egui::Ui| {
             let changed = editor.editor(ui);
             editor.update_preview(ui, changed);
@@ -787,14 +895,20 @@ impl GeneratorPanel {
         }
         // Committing a focused value can invalidate the preview on the same
         // frame as the click. Only send the validated, still-visible draft.
-        if start && self.summary().is_ok() {
+        if (start || selected_only) && self.summary().is_ok() {
+            let program = self.preview.clone()?;
+            let program = if selected_only {
+                program.only_signal(self.draft.preview_signal).ok()?
+            } else {
+                program
+            };
             return Some(TxCommand::Start {
                 row: row.id,
                 job: RowJob::Generator {
-                    program: self.preview.clone()?,
+                    program,
                     run: GeneratorRun {
                         initial_delay: Duration::from_millis(self.draft.delay_ms),
-                        cycles: NonZeroU32::new(self.cycle_count()),
+                        cycles: None,
                     },
                 },
             });
@@ -917,18 +1031,18 @@ mod tests {
         let second = first.duplicate(2);
         let mut panel = GeneratorPanel::default();
         panel.bind(Some(&first));
-        panel.draft.slots = 15;
-        panel.draft.continuous = true;
+        panel.draft.waves[0].slots = 15;
+        panel.draft.waves[0].continuous = true;
         panel.draft.waves[0].kind = Kind::Samples;
         panel.draft.waves[0].samples = "1, 2".into();
         assert!(panel.begin_preview().unwrap_err().contains("15 samples"));
         panel.bind(Some(&second));
-        assert_eq!(panel.draft.slots, 100);
-        assert_eq!(panel.cycle_count(), 1);
+        assert_eq!(panel.draft.waves[0].slots, 100);
+        assert_eq!(panel.cycle_count(0), 1);
         first.enabled = false;
         panel.bind(Some(&first));
-        assert_eq!(panel.draft.slots, 15);
-        assert_eq!(panel.cycle_count(), 0);
+        assert_eq!(panel.draft.waves[0].slots, 15);
+        assert_eq!(panel.cycle_count(0), 0);
         assert_eq!(panel.draft.waves[0].samples, "1, 2");
         assert!(panel.preview.is_none());
         assert!(panel.error.is_none());

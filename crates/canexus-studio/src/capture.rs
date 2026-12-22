@@ -2256,6 +2256,28 @@ impl CaptureRuntime {
                     }
                 }
             }
+            TxCommand::GeneratorSignal(
+                row,
+                id,
+                index,
+                action @ (canexus_core::transmit::generator::SignalAction::Start
+                | canexus_core::transmit::generator::SignalAction::Resume),
+            ) => {
+                if let Some(channel) = engine.generator_channel(row, id) {
+                    match self
+                        .gate
+                        .check_start(&self.service.lock(), &[channel.get()])
+                    {
+                        Ok(()) => apply_command(
+                            hw,
+                            engine,
+                            TxCommand::GeneratorSignal(row, id, index, action),
+                            now,
+                        ),
+                        Err(reason) => engine.note(&reason),
+                    }
+                }
+            }
             // Live edits retain their job but still require current endpoint approval.
             TxCommand::Interactive(request) => {
                 let serial = request.serial;
