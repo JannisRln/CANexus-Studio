@@ -37,6 +37,13 @@ impl FilterKind {
             Self::Stop => "Stop",
         }
     }
+
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Pass => Self::Stop,
+            Self::Stop => Self::Pass,
+        }
+    }
 }
 
 /// A DBC interpretation is identified by its resource and configured scope,
@@ -134,6 +141,36 @@ impl Target {
         }
     }
 
+    /// Identifier as written in the Trace ID column; `x` marks a 29-bit ID.
+    pub(crate) fn id_text(&self) -> String {
+        format!("{:X}{}", self.id, if self.extended { "x" } else { "" })
+    }
+
+    /// `Message` or `Signal (Message)` of a database-bound rule: the name that
+    /// tells rules apart comes first and survives truncation.
+    pub(crate) fn object_name(&self) -> Option<String> {
+        let binding = self.dbc.as_ref()?;
+        Some(match &binding.signal {
+            Some(signal) => format!("{signal} ({})", binding.message),
+            None => binding.message.clone(),
+        })
+    }
+
+    /// Current DBC name of a plain ID rule, for display only: the first
+    /// enabled database that applies to the rule's channel.
+    pub(crate) fn known_name<'a>(&self, slots: &'a [DbcSlot]) -> Option<&'a str> {
+        let id = self.can_id()?;
+        slots
+            .iter()
+            .filter(|slot| slot.enabled)
+            .filter(|slot| match (scope(slot), self.channel) {
+                (Some(scope), Some(channel)) => scope == channel,
+                _ => true,
+            })
+            .find_map(|slot| slot.entry.message(id))
+            .map(|message| message.message.name.as_str())
+    }
+
     pub(crate) fn is_signal(&self) -> bool {
         self.dbc
             .as_ref()
@@ -158,6 +195,116 @@ impl Target {
                         .is_none_or(|channel| self.channel == Some(channel))
             })
     }
+}
+
+/// Parses a hexadecimal identifier: `123`, `0x123`, or `18FEF100x` for an
+/// extended one. Values above 11 bits are always extended.
+fn parse_id(text: &str) -> Option<CanId> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let (digits, extended) = match digits.strip_suffix(['x', 'X']) {
+        Some(digits) => (digits, true),
+        None => (digits, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let raw = u32::from_str_radix(digits, 16).ok()?;
+    match u16::try_from(raw) {
+        Ok(raw) if raw <= 0x7FF && !extended => CanId::standard(raw),
+        _ => CanId::extended(raw),
+    }
+}
+
+/// Resolves a comma-separated list typed into a filter group. Each entry is a
+/// message or `Message.Signal` name of an enabled DBC, or a hexadecimal ID that
+/// applies to all channels. Names win over IDs; `0x` always selects an ID.
+/// Nothing is returned unless every entry resolves.
+pub(crate) fn resolve_text(text: &str, slots: &[DbcSlot]) -> Result<Vec<Target>, String> {
+    let mut targets = Vec::new();
+    for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let before = targets.len();
+        for slot in slots.iter().filter(|slot| slot.enabled) {
+            for message in slot.entry.messages.iter() {
+                let name = message.message.name.as_str();
+                if name.eq_ignore_ascii_case(entry) {
+                    targets.push(Target::from_dbc(slot, message.can_id, None, None)?);
+                    continue;
+                }
+                // Names are ASCII identifiers; `get` keeps other input safe.
+                let Some(signal) = entry
+                    .get(..name.len())
+                    .filter(|head| head.eq_ignore_ascii_case(name))
+                    .and_then(|_| entry[name.len()..].strip_prefix('.'))
+                else {
+                    continue;
+                };
+                for candidate in &message.message.signals {
+                    if candidate.name.eq_ignore_ascii_case(signal) {
+                        targets.push(Target::from_dbc(
+                            slot,
+                            message.can_id,
+                            Some(&candidate.name),
+                            None,
+                        )?);
+                    }
+                }
+            }
+        }
+        if targets.len() == before {
+            let id = parse_id(entry)
+                .ok_or_else(|| format!("\"{entry}\" is no hex ID, message or Message.Signal"))?;
+            targets.push(Target {
+                id: id.raw(),
+                extended: id.is_extended(),
+                channel: None,
+                dbc: None,
+            });
+        }
+        if targets.len() > MAX_RULES {
+            return Err("Filter rule limit reached".to_owned());
+        }
+    }
+    Ok(targets)
+}
+
+/// Up to `limit` database names containing the last typed entry. Signals are
+/// offered once the entry contains a dot, so messages stay easy to find.
+pub(crate) fn suggest(text: &str, slots: &[DbcSlot], limit: usize) -> Vec<String> {
+    let entry = text.rsplit(',').next().unwrap_or_default().trim();
+    if entry.is_empty() {
+        return Vec::new();
+    }
+    let needle = entry.to_ascii_lowercase();
+    let mut names = Vec::new();
+    for message in slots
+        .iter()
+        .filter(|slot| slot.enabled)
+        .flat_map(|slot| slot.entry.messages.iter())
+    {
+        let name = &message.message.name;
+        if let Some((head, tail)) = needle.split_once('.') {
+            if name.eq_ignore_ascii_case(head) {
+                names.extend(
+                    message
+                        .message
+                        .signals
+                        .iter()
+                        .filter(|signal| signal.name.to_ascii_lowercase().contains(tail))
+                        .map(|signal| format!("{name}.{}", signal.name)),
+                );
+            }
+        } else if name.to_ascii_lowercase().contains(&needle) {
+            names.push(name.clone());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names.retain(|name| !name.eq_ignore_ascii_case(entry));
+    names.truncate(limit);
+    names
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -291,6 +438,51 @@ impl FilterGroups {
             rules: Vec::new(),
         });
         Ok(key)
+    }
+
+    /// Group that receives rules addressed to a filter type instead of a
+    /// group: the first enabled one, else an empty one, else a new one. It is
+    /// enabled, because the gesture asks for an immediate effect; a disabled
+    /// group with rules is never switched on implicitly.
+    pub(crate) fn destination(&mut self, kind: FilterKind) -> Result<u64, &'static str> {
+        let of_kind = || self.groups.iter().filter(|group| group.kind == kind);
+        let found = of_kind()
+            .find(|group| group.enabled)
+            .or_else(|| of_kind().find(|group| group.rules.is_empty()))
+            .map(|group| group.key);
+        let key = match found {
+            Some(key) => key,
+            None => self.add_group(kind)?,
+        };
+        for group in &mut self.groups {
+            group.enabled |= group.key == key;
+        }
+        Ok(key)
+    }
+
+    /// Adds rules to the [`Self::destination`] of `kind`, or changes nothing.
+    pub(crate) fn add_to_kind(
+        &mut self,
+        kind: FilterKind,
+        targets: &[Target],
+    ) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        let key = next.destination(kind)?;
+        next.add_targets(key, targets)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Turns a Pass group into a Stop group or back. A generated name follows
+    /// the type; a name chosen by the user is kept.
+    pub(crate) fn switch_kind(&mut self, key: u64) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.key == key) {
+            let generated = format!("{} filter ", group.kind.label());
+            group.kind = group.kind.other();
+            if let Some(rest) = group.name.strip_prefix(&generated) {
+                group.name = format!("{} filter {rest}", group.kind.label());
+            }
+        }
     }
 
     pub(crate) fn remove_group(&mut self, key: u64) {
@@ -580,6 +772,109 @@ mod tests {
         let compiled = groups.compile(&[]).unwrap();
         assert!(compiled.matches(&[], &first));
         assert!(!compiled.matches(&[], &second));
+    }
+
+    #[test]
+    fn typed_entries_resolve_ids_names_and_signals_or_nothing() {
+        use crate::dbc_library::{import_text, DEMO_DBC};
+        use canexus_core::dbc::DbcSourceId;
+        use std::sync::Arc;
+
+        let mut slots = [DbcSlot {
+            entry: Arc::new(
+                import_text(DbcSourceId::new(1), "demo".into(), None, DEMO_DBC, false).unwrap(),
+            ),
+            scope: ChannelScope::All,
+            enabled: true,
+        }];
+        let one = |text: &str, slots: &[DbcSlot]| {
+            let mut targets = resolve_text(text, slots).unwrap();
+            assert_eq!(targets.len(), 1, "{text}");
+            targets.remove(0)
+        };
+        for (text, id, extended) in [
+            ("123", 0x123, false),
+            ("0x7ff", 0x7FF, false),
+            ("123x", 0x123, true),
+            ("800", 0x800, true),
+            ("18FEF100", 0x18FE_F100, true),
+        ] {
+            let target = one(text, &slots);
+            assert_eq!((target.id, target.extended), (id, extended), "{text}");
+            assert_eq!((target.channel, target.dbc), (None, None));
+        }
+        for invalid in [
+            "20000000",
+            "xyz",
+            "0x",
+            "x",
+            "Nope.Signal",
+            "123, nope",
+            "ä.b",
+        ] {
+            assert!(resolve_text(invalid, &slots).is_err(), "{invalid}");
+        }
+        assert_eq!(resolve_text(" , ", &slots), Ok(Vec::new()));
+        assert_eq!(resolve_text("123, 456", &slots).unwrap().len(), 2);
+
+        let message = slots[0].entry.messages[0].message.clone();
+        let named = one(&message.name.to_lowercase(), &slots);
+        assert_eq!(named.object_name().as_deref(), Some(message.name.as_str()));
+        let full = format!("{}.{}", message.name, message.signals[0].name);
+        let signal = one(&full, &slots);
+        assert!(signal.is_signal());
+        assert_eq!(
+            signal.object_name(),
+            Some(format!("{} ({})", message.signals[0].name, message.name))
+        );
+
+        assert!(suggest(&message.name[..2], &slots, 5).contains(&message.name));
+        assert!(suggest(&format!("{}.", message.name), &slots, 99).contains(&full));
+        assert!(suggest("", &slots, 5).is_empty());
+        slots[0].enabled = false;
+        assert!(resolve_text(&full, &slots).is_err());
+        assert!(suggest(&message.name[..2], &slots, 5).is_empty());
+    }
+
+    #[test]
+    fn adding_to_a_filter_type_never_enables_existing_rules() {
+        let event = test_event(1);
+        let target = [Target::frame(&event)];
+        let mut groups = FilterGroups::starter();
+        // The empty starter group is reused and takes effect.
+        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
+        assert_eq!((groups.groups.len(), groups.active_count()), (1, 1));
+        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
+        assert_eq!(groups.groups[0].rules.len(), 1, "duplicates coalesce");
+        // A disabled group with rules stays untouched; a new one is created.
+        groups.groups[0].enabled = false;
+        groups.add_to_kind(FilterKind::Pass, &target).unwrap();
+        assert!(!groups.groups[0].enabled && groups.groups[1].enabled);
+        groups.add_to_kind(FilterKind::Stop, &target).unwrap();
+        assert_eq!(groups.groups[2].kind, FilterKind::Stop);
+        // A rejected batch changes nothing.
+        let before = groups.clone();
+        let mut invalid = target[0].clone();
+        invalid.id = u32::MAX;
+        assert!(groups.add_to_kind(FilterKind::Stop, &[invalid]).is_err());
+        assert_eq!(groups, before);
+    }
+
+    #[test]
+    fn switching_the_type_keeps_rules_and_user_names() {
+        let mut groups = FilterGroups::default();
+        let key = groups.add_group(FilterKind::Pass).unwrap();
+        let event = test_event(1);
+        groups.add_targets(key, &[Target::frame(&event)]).unwrap();
+        let rules = groups.groups[0].rules.clone();
+        groups.switch_kind(key);
+        assert_eq!(groups.groups[0].name, "Stop filter 1");
+        assert_eq!(groups.groups[0].rules, rules);
+        assert!(!groups.compile(&[]).unwrap().matches(&[], &event));
+        groups.groups[0].name = "Engine".into();
+        groups.switch_kind(key);
+        assert_eq!(groups.groups[0].name, "Engine");
+        assert!(groups.compile(&[]).unwrap().matches(&[], &event));
     }
 
     #[test]
