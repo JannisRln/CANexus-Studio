@@ -96,6 +96,7 @@ pub struct SendPanel {
     picker: crate::file_picker::FilePicker,
     sequences: SequencePanel,
     generator: generator::GeneratorPanel,
+    generator_open: bool,
     status: TxStatus,
     /// The rows as last published to the worker; any difference from the
     /// live rows is an unpublished edit.
@@ -138,6 +139,7 @@ impl SendPanel {
             picker: Default::default(),
             sequences: SequencePanel::new(),
             generator: generator::GeneratorPanel::default(),
+            generator_open: false,
             status: TxStatus::default(),
             published_rows: Vec::new(),
             bumped_generation: None,
@@ -512,7 +514,63 @@ impl SendPanel {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         self.controls(ui, link);
+        ui.horizontal_wrapped(|ui| {
+            use crate::toolbar_icons::ToolbarIcon;
+            if components::icon_toggle_button(
+                ui,
+                !self.generator_open,
+                ToolbarIcon::Table,
+                "Send list",
+                true,
+            )
+            .clicked()
+            {
+                self.generator_open = false;
+            }
+            if components::icon_toggle_button(
+                ui,
+                self.generator_open,
+                ToolbarIcon::Pulse,
+                "Signal generator",
+                true,
+            )
+            .clicked()
+            {
+                self.generator.select_initial(self.selected_row);
+                self.generator_open = true;
+            }
+            if self.generator_open {
+                let before = self.rows.len();
+                self.add_message_picker(ui, library);
+                if self.rows.len() != before {
+                    self.generator.select(self.selected_row);
+                    self.mark_rows_edited(link);
+                }
+            }
+        });
         ui.separator();
+        if self.generator_open {
+            egui::ScrollArea::vertical()
+                .id_salt("generator-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let command = self.generator.show(
+                        ui,
+                        link,
+                        library,
+                        &self.rows,
+                        self.armed,
+                        &self.status,
+                    );
+                    if let (Some(link), Some(command)) = (link, command) {
+                        self.send(link, command);
+                    }
+                    ui.separator();
+                    self.active_jobs(ui);
+                    self.event_log(ui);
+                });
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("send-scroll")
             .auto_shrink([false, false])
@@ -561,13 +619,6 @@ impl SendPanel {
                             self.mark_rows_edited(link);
                         }
                     }
-                }
-                ui.separator();
-                let command =
-                    self.generator
-                        .show(ui, link, library, &self.rows, self.armed, &self.status);
-                if let (Some(link), Some(command)) = (link, command) {
-                    self.send(link, command);
                 }
                 ui.separator();
                 self.sequences
@@ -768,25 +819,29 @@ impl SendPanel {
                     self.selected_row = Some(self.rows[index].id);
                 }
             }
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("send-dbc-picker")
-                .selected_text("Add DBC message")
-                .height(260.0)
-                .show_ui(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.picker_filter)
-                            .hint_text("Filter messages")
-                            .desired_width(180.0),
-                    );
-                    chosen = self.picker(ui, library);
-                });
-            if let Some(binding) = chosen {
-                if let Some(index) = self.add_dbc(binding) {
-                    self.selected_row = Some(self.rows[index].id);
-                }
-            }
+            self.add_message_picker(ui, library);
         });
         self.list_file_row(ui, link);
+    }
+
+    fn add_message_picker(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("send-dbc-picker")
+            .selected_text("Add DBC message")
+            .height(260.0)
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.picker_filter)
+                        .hint_text("Filter messages")
+                        .desired_width(180.0),
+                );
+                chosen = self.picker(ui, library);
+            });
+        if let Some(binding) = chosen {
+            if let Some(index) = self.add_dbc(binding) {
+                self.selected_row = Some(self.rows[index].id);
+            }
+        }
     }
 
     fn list_file_row(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
