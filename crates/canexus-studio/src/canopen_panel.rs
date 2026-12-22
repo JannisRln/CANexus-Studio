@@ -6,17 +6,19 @@ use canexus_plugin_canopen::canopen::{
 };
 use canexus_studio::design_system::{
     self,
-    components::{self, ButtonKind, StatusKind},
+    components::{self, StatusKind},
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 mod live_read;
 pub(crate) mod nmt_toolbar;
+mod simulation;
 
 use canexus_core::event::ChannelId;
-use nmt_toolbar::{Selection, Toolbar};
+use nmt_toolbar::Selection;
 
+use crate::canopen_live::text;
 use crate::capture::TxLink;
 use crate::send_engine::{canopen::SdoStatus, nmt, TxCommand};
 
@@ -24,9 +26,7 @@ use crate::canopen_description::{
     binding::{valid_bindings, DeviceBinding},
     DescriptionWorkbench,
 };
-use crate::canopen_network::{
-    emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
-};
+use crate::canopen_network::{Fault, Network, OperationError, POSITION};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,8 +85,6 @@ pub(crate) struct CanopenPanel {
     show_live: bool,
     live_timeout_ms: u32,
     live_read: live_read::Form,
-    virtual_nmt: Toolbar,
-    live_nmt: Toolbar,
     nmt_serial: u64,
     pending_nmt: Option<nmt::Request>,
     nmt_status: nmt::Status,
@@ -110,8 +108,6 @@ impl Default for CanopenPanel {
             show_live: true,
             live_timeout_ms: 1000,
             live_read: live_read::Form::default(),
-            virtual_nmt: Toolbar::default(),
-            live_nmt: Toolbar::default(),
             nmt_serial: 0,
             pending_nmt: None,
             nmt_status: nmt::Status::default(),
@@ -121,13 +117,7 @@ impl Default for CanopenPanel {
 }
 
 fn state(state: Option<Heartbeat>) -> &'static str {
-    match state {
-        Some(Heartbeat::BootUp) => "Boot-up",
-        Some(Heartbeat::Stopped) => "Stopped",
-        Some(Heartbeat::Operational) => "Operational",
-        Some(Heartbeat::PreOperational) => "Pre-operational",
-        None => "Unknown",
-    }
+    state.map_or("Unknown", text::heartbeat)
 }
 
 fn presence(presence: Presence) -> String {
@@ -145,7 +135,7 @@ fn outcome<T>(
 ) -> (bool, String) {
     match result {
         Ok(value) => (true, success(value)),
-        Err(error) => (false, format!("Not verified: {error:?}")),
+        Err(error) => (false, format!("Not verified: {error}")),
     }
 }
 
@@ -195,8 +185,6 @@ impl CanopenPanel {
         self.virtual_selection = Selection::default();
         self.live_selection = Selection::default();
         self.bound_selection = Selection::default();
-        self.virtual_nmt = Toolbar::default();
-        self.live_nmt = Toolbar::default();
         self.pending_nmt = None;
         self.nmt_status = nmt::Status::default();
         self.nmt_notice = None;
@@ -234,7 +222,7 @@ impl CanopenPanel {
         } else {
             "Require a healthy channel and fresh selected-node heartbeat"
         };
-        if let Some((target, command)) = self.live_nmt.show(
+        if let Some((target, command)) = nmt_toolbar::show(
             ui,
             (self.live_selection, name),
             active,
@@ -284,33 +272,44 @@ impl CanopenPanel {
         if let Some(notice) = &self.nmt_notice {
             ui.colored_label(ui.visuals().error_fg_color, notice);
         }
-        let request = self.pending_nmt.or(self.nmt_status.request);
-        if let Some(request) = request {
-            ui.label(format!(
-                "Last NMT: CAN {} / {:?} / {:?}",
-                request.channel.get() + 1,
-                request.target,
-                request.command
-            ));
-        }
-        if self.pending_nmt.is_some() {
-            ui.label("NMT queued — awaiting worker admission");
+        let Some(request) = self.pending_nmt.or(self.nmt_status.request) else {
+            return;
+        };
+        let (kind, icon, outcome) = if self.pending_nmt.is_some() {
+            (
+                StatusKind::Info,
+                ToolbarIcon::Info,
+                "queued — awaiting worker admission",
+            )
         } else {
             match &self.nmt_status.phase {
-                nmt::Phase::Idle => {}
-                nmt::Phase::Pending => {
-                    ui.label("NMT pending driver confirmation");
-                }
-                nmt::Phase::DriverAccepted => {
-                    ui.label(
-                        "NMT accepted by driver — check actual heartbeat; ECU state not verified",
-                    );
-                }
+                nmt::Phase::Idle => return,
+                nmt::Phase::Pending => (
+                    StatusKind::Info,
+                    ToolbarIcon::Info,
+                    "pending driver confirmation",
+                ),
+                nmt::Phase::DriverAccepted => (
+                    StatusKind::Success,
+                    ToolbarIcon::Success,
+                    "accepted by driver — check actual heartbeat; ECU state not verified",
+                ),
                 nmt::Phase::Failed(reason) => {
-                    ui.colored_label(ui.visuals().error_fg_color, reason);
+                    (StatusKind::Error, ToolbarIcon::Error, reason.as_str())
                 }
             }
-        }
+        };
+        components::status_with_icon(
+            ui,
+            kind,
+            icon,
+            &format!(
+                "NMT {} to CAN {} / {}: {outcome}",
+                text::command(request.command),
+                request.channel.get() + 1,
+                text::target(request.target),
+            ),
+        );
     }
 
     pub(crate) fn show(
@@ -342,12 +341,6 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
-        // Stopping a measurement invalidates pending NMT actions even while
-        // another explorer tab is visible.
-        if !active {
-            self.virtual_nmt.cancel();
-            self.live_nmt.cancel();
-        }
         if let Some(tx) = tx {
             let status = tx.nmt_status();
             if self.pending_nmt.is_none() || status.request == self.pending_nmt {
@@ -385,7 +378,6 @@ impl CanopenPanel {
                 .map(String::as_str);
             self.show_physical_nmt(ui, live, name, active, read_status, tx);
             if !self.show_live {
-                self.live_nmt.cancel();
                 self.bound_selection = Selection::default();
                 return;
             }
@@ -429,246 +421,21 @@ impl CanopenPanel {
             );
             return;
         }
+        if !self.show_descriptions {
+            self.show_simulation(ui, active, service);
+            return;
+        }
         if ui
             .add(icon_button(ToolbarIcon::Older, "Back to network"))
             .clicked()
         {
-            self.virtual_nmt.cancel();
             self.show_descriptions = false;
             self.show_live = true;
             return;
         }
-        if self.show_descriptions {
-            self.descriptions.show(ui);
-            return;
-        }
-        components::status(
-            ui,
-            StatusKind::Info,
-            "Virtual network only — no hardware transmission.",
-        );
-        if components::button(ui, ButtonKind::Secondary, "Reset virtual network", true).clicked() {
-            let descriptions = std::mem::take(&mut self.descriptions);
-            *self = Self::default();
-            self.descriptions = descriptions;
-            self.show_live = false;
-        }
-        let Ok(network) = &mut self.network else {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                "Unable to initialize the virtual CANopen fixture.",
-            );
-            return;
-        };
-        let service = service.filter(|_| active);
-        network.retain_service(service);
-        let available =
-            service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
-        let mut authorized = available && network.authorized();
-        if ui
-            .add_enabled(
-                available,
-                egui::Checkbox::new(&mut authorized, "Authorize virtual NMT and SDO"),
-            )
-            .changed()
-        {
-            self.message = network
-                .authorize(authorized, service)
-                .err()
-                .map(|reason| (false, format!("Not authorized: {reason}")));
-        }
-        let reachable = match self.virtual_selection.target() {
-            Some((_, NmtTarget::Node(node))) => {
-                network.rows().any(|row| row.id == node && row.connected)
-            }
-            Some((_, NmtTarget::All)) => network.rows().any(|row| row.connected),
-            None => false,
-        };
-        if let Some((target, command)) = self.virtual_nmt.show(
-            ui,
-            (self.virtual_selection, None),
-            active,
-            available && network.authorized() && reachable,
-            if !available {
-                "Start a virtual capture"
-            } else if !network.authorized() {
-                "Authorize virtual NMT and SDO"
-            } else if self.virtual_selection.channel.is_none() {
-                "Select a channel or node below"
-            } else {
-                "No selected destination is connected"
-            },
-            |_| {},
-        ) {
-            self.message = Some(outcome(network.nmt(target, command), |()| {
-                "NMT delivered to virtual network. Check reported heartbeats.".into()
-            }));
-        }
-        ui.separator();
-        egui::ScrollArea::both()
-            .id_salt("canopen-network-explorer")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Virtual time: {} ms", network.now().as_millis()));
-                    if ui.add(icon_button(ToolbarIcon::Newer, "Advance 100 ms")).clicked() {
-                        self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
-                    }
-                });
-                if ui.selectable_label(
-                    self.virtual_selection.channel.is_some() && self.virtual_selection.node.is_none(),
-                    "CAN 1 — all virtual nodes",
-                ).clicked() {
-                    self.virtual_selection.select_channel(ChannelId::new(0));
-                    self.message = None;
-                }
-                ui.strong("Network nodes");
-                components::table(ui, "canopen-nodes", true, |ui| {
-                        for heading in ["Node", "State (reported)", "Heartbeat", "NMT request", "SDO frames", "TPDO frames", "Last TPDO"] {
-                            components::table_header(ui, heading);
-                        }
-                        ui.end_row();
-                        for row in network.rows() {
-                            if ui.selectable_label(self.virtual_selection.node == Some(row.id), format!("Node {}", row.id.get())).clicked() {
-                                self.virtual_selection.select_node(ChannelId::new(0), row.id);
-                                self.message = None;
-                                self.write.clear();
-                                self.fault = Fault::None;
-                            }
-                            let heartbeat = row.snapshot.and_then(|snapshot| snapshot.heartbeat);
-                            ui.label(state(heartbeat.map(|report| report.value)));
-                            ui.label(presence(row.presence));
-                            ui.label(format!("{:?}", row.nmt_request));
-                            ui.label(row.sdo_frames.to_string());
-                            ui.label(row.pdo_frames.to_string());
-                            ui.label(format!("{:?}", row.last_pdo));
-                            ui.end_row();
-                        }
-                    });
-                if let Some((success, message)) = &self.message {
-                    if *success { ui.label(message); }
-                    else { ui.colored_label(ui.visuals().error_fg_color, message); }
-                }
-                let Some(node) = self.virtual_selection.node else {
-                    ui.label("Select a node for Object Dictionary, SDO and device details.");
-                    return;
-                };
-                let Some(row) = network.rows().find(|row| row.id == node) else { return; };
-                ui.separator();
-                ui.strong(format!("Selected node {}", node.get()));
-                ui.label(if row.connected { "Virtual device connected" } else { "Virtual device disconnected" });
-                if let Some(emergency) = row.snapshot.and_then(|snapshot| snapshot.emergency) {
-                    ui.label(format!("Last EMCY: {} · sequence {}", emergency_text(emergency.value), emergency.event.sequence));
-                } else {
-                    ui.label("Last EMCY: none observed");
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Warning, "Inject virtual EMCY")).clicked() {
-                        self.message = Some(outcome(network.emergency(node, false), |()| "Virtual emergency observed.".into()));
-                    }
-                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Reset, "Inject EMCY reset")).clicked() {
-                        self.message = Some(outcome(network.emergency(node, true), |()| "Virtual emergency reset observed.".into()));
-                    }
-                    if row.connected {
-                        if ui.add(icon_button(ToolbarIcon::Disconnect, "Disconnect virtual node")).clicked() {
-                            self.message = Some(outcome(network.disconnect(node), |()| "Disconnected; authorization revoked.".into()));
-                        }
-                    } else if ui.add(icon_button(ToolbarIcon::Connect, "Reconnect virtual node")).clicked() {
-                        self.message = Some(outcome(network.reconnect(node), |()| "Reconnected; authorize again.".into()));
-                    }
-                });
-                ui.separator();
-                ui.strong("Object Dictionary — bundled EDS");
-                components::text_field(ui, "Virtual object filter", egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128), false);
-                if let Some(description) = network.description(node) {
-                    components::table(ui, "canopen-dictionary", true, |ui| {
-                            for label in ["Address", "Name", "Type", "Access", "PDO", "EDS default"] {
-                                components::table_header(ui, label);
-                            }
-                            ui.end_row();
-                            let filter = self.filter.to_ascii_lowercase();
-                            for object in description.objects() {
-                                let address = format!("{:04X}:{:02X}", object.address.index, object.address.subindex);
-                                if !address.to_ascii_lowercase().contains(&filter) && !object.name.to_ascii_lowercase().contains(&filter) {
-                                    continue;
-                                }
-                                let editable = object.address == POSITION || object.address == IDENTITY;
-                                if ui.add_enabled(editable, egui::Button::selectable(self.address == object.address, &address)).clicked() {
-                                    self.address = object.address;
-                                    self.message = None;
-                                    self.write.clear();
-                                }
-                                ui.label(&object.name);
-                                ui.label(format!("0x{:04X}", object.type_code));
-                                ui.label(format!("{:?}", object.access));
-                                ui.label(format!("{:?}", object.pdo));
-                                ui.label(format!("{:?}", description.value(object.address)));
-                                ui.end_row();
-                            }
-                        });
-                }
-                ui.label("Communication and PDO mapping rows are descriptive. The virtual server exposes 2000:00 and 2001:00.");
-                ui.separator();
-                ui.strong(format!("SDO 0x{:04X}:{:02X}", self.address.index, self.address.subindex));
-                let enabled = available && network.ready_for_sdo(node);
-                ui.horizontal_wrapped(|ui| {
-                    if components::button(ui, ButtonKind::Primary, "Read SDO", enabled).clicked() {
-                        self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));
-                    }
-                    if ui.add_enabled(enabled, icon_button(ToolbarIcon::Warning, "Test unknown-object abort")).clicked() {
-                        self.message = Some(outcome(network.read(node, Address::new(0x2999, 0)), |value| format!("Unexpected read: {value}")));
-                    }
-                });
-                ui.label("Position range: 0–1000; identity is read-only.");
-                let label = ui.label("Virtual SDO value");
-                ui.add(egui::TextEdit::singleline(&mut self.write).hint_text("Unsigned decimal value").char_limit(10)).labelled_by(label.id);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Simulated fault:");
-                    ui.selectable_value(&mut self.fault, Fault::None, "None");
-                    ui.selectable_value(&mut self.fault, Fault::Disconnect, "Disconnect");
-                    ui.selectable_value(&mut self.fault, Fault::LostAck, "Lost ACK");
-                });
-                let value = self.write.parse::<u32>().ok().filter(|value| *value <= 1000);
-                if components::button(ui, ButtonKind::Primary, "Write SDO and verify readback", enabled && self.address == POSITION && value.is_some()).clicked() {
-                    if let Some(value) = value {
-                        self.message = Some(outcome(network.write(node, self.address, value, self.fault), |report| {
-                            format!("Node {} {:04X}:{:02X}: before {}, requested {}, verified {}", report.node.get(), report.address.index, report.address.subindex, report.before, report.requested, report.readback)
-                        }));
-                    }
-                }
-                if let Some((success, message)) = &self.message {
-                    if *success {
-                        ui.label(message);
-                    } else {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                        ui.label("A failed or lost acknowledgement does not prove that the value is unchanged. Read again before retrying.");
-                    }
-                }
-                ui.separator();
-                ui.strong("SDO session audit (latest 128 attempts)");
-                components::table(ui, "canopen-audit", true, |ui| {
-                    for label in ["Time (ms)", "Node", "Object", "Result"] {
-                        components::table_header(ui, label);
-                    }
-                    ui.end_row();
-                    for entry in network.history().rev() {
-                        ui.label(entry.at.as_millis().to_string());
-                        ui.label(entry.node.get().to_string());
-                        ui.label(format!("{:04X}:{:02X}", entry.address.index, entry.address.subindex));
-                        match entry.result {
-                            AuditResult::Read(Ok(value)) => { ui.label(format!("Read verified: {value}")); }
-                            AuditResult::Read(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, format!("Read failed: {error:?}")); }
-                            AuditResult::Write { result: Ok(report), .. } => {
-                                ui.label(format!("Write verified: {} → {}", report.before, report.readback));
-                            }
-                            AuditResult::Write { requested, fault, result: Err(error) } => {
-                                ui.colored_label(ui.visuals().error_fg_color, format!("Write {requested}, {fault:?}: not verified ({error:?})"));
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
+        egui::ScrollArea::vertical()
+            .id_salt("description-setup")
+            .show(ui, |ui| self.descriptions.show(ui));
     }
 }
 

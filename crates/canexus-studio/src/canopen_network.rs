@@ -14,9 +14,10 @@ use canexus_core::{
 use canexus_plugin_canopen::canopen::{
     dictionary::{Address, Value},
     eds::{Description, Format, Limits},
-    nmt,
+    emergency_description, nmt,
     pdo::{Kind, Mapping, Number},
     sdo::{
+        abort_description,
         client::{
             self, Authorization, Config, Endpoint, Permission, Poll, Request, Transfer, Update,
         },
@@ -48,6 +49,8 @@ pub(crate) enum Fault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperationError {
     Unauthorized,
+    /// The measurement service stayed busy; nothing was approved.
+    Busy,
     UnknownNode,
     InvalidValue,
     UnknownObject,
@@ -69,6 +72,46 @@ impl From<client::Error> for OperationError {
 impl From<virtual_node::Error> for OperationError {
     fn from(error: virtual_node::Error) -> Self {
         Self::Virtual(error)
+    }
+}
+
+/// A busy service is not a withdrawn approval; both refuse the operation.
+fn refusal(kind: ErrorKind) -> OperationError {
+    if kind == ErrorKind::Unavailable {
+        OperationError::Busy
+    } else {
+        OperationError::Unauthorized
+    }
+}
+
+impl std::fmt::Display for OperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use client::Error;
+        f.write_str(match self {
+            Self::Unauthorized => "the measurement no longer permits transmission",
+            Self::Busy => "the measurement was busy",
+            Self::UnknownNode => "unknown node",
+            Self::InvalidValue => "value outside the permitted range",
+            Self::UnknownObject => "object not in the device description",
+            Self::AccessDenied => "object is not writable",
+            Self::Offline => "node is disconnected",
+            Self::VerificationMismatch => "read-back differs from the written value",
+            Self::StepLimit => "transfer did not finish",
+            Self::InvalidFixture => "simulated device is invalid",
+            Self::Protocol(Error::Abort(code)) => {
+                return write!(
+                    f,
+                    "device aborted with 0x{:08X}: {}",
+                    code.value,
+                    abort_description(code.value).unwrap_or("unknown abort code")
+                );
+            }
+            Self::Protocol(Error::ResponseTimeout) => "no response from the node",
+            Self::Protocol(Error::Cancelled) => "node disconnected during the transfer",
+            Self::Protocol(Error::Unauthorized) => "node is stopped or its heartbeat is missing",
+            Self::Protocol(error) => return write!(f, "SDO protocol error ({error:?})"),
+            Self::Virtual(error) => return write!(f, "simulation error ({error:?})"),
+        })
     }
 }
 
@@ -129,8 +172,8 @@ pub(crate) struct Network {
     now: Duration,
     sequence: u64,
     generation: u64,
-    /// Explicit user approval and SDO operation registry (application
-    /// service); nothing is authorized until the user approves.
+    /// Approval and SDO operation registry (application service). Each user
+    /// action requests its approval; nothing is authorized before that.
     gate: SdoGate,
     history: VecDeque<Audit>,
 }
@@ -246,6 +289,7 @@ impl Network {
     }
 
     /// Whether the service still approves NMT (`Transmit`) now.
+    #[cfg(test)]
     pub(crate) fn authorized(&self) -> bool {
         self.gate.is_approved(false) && self.gate.is_approved(true)
     }
@@ -255,7 +299,7 @@ impl Network {
         self.gate.retain_session(live);
     }
 
-    /// The user's explicit authorization or its withdrawal. `live` is the
+    /// The approval requested by one user action, or its withdrawal (DEV-DEC-065). `live` is the
     /// running virtual capture's service session; without one the approval is
     /// refused with a readable reason and the network stays unauthorized.
     pub(crate) fn authorize(
@@ -290,9 +334,11 @@ impl Network {
     /// The observed heartbeat must be fresh and match the actual local
     /// simulator state. A previous report or an NMT request is insufficient.
     pub(crate) fn ready_for_sdo(&self, node: NodeId) -> bool {
-        if !self.gate.is_approved(true) {
-            return false;
-        }
+        self.gate.is_approved(true) && self.reachable(node)
+    }
+
+    /// Whether SDO can reach the node, independent of any approval.
+    pub(crate) fn reachable(&self, node: NodeId) -> bool {
         let Ok(index) = self.index(node) else {
             return false;
         };
@@ -516,17 +562,12 @@ impl Network {
         fault: Fault,
     ) -> Result<Option<u32>, OperationError> {
         self.index(node)?;
-        let ticket = self
-            .gate
-            .begin()
-            .map_err(|_| OperationError::Unauthorized)?;
+        let ticket = self.gate.begin().map_err(refusal)?;
         let result = self.exchange_inner(node, address, request, fault);
         match &result {
             Ok(value) => {
                 let bytes = value.map_or_else(Vec::new, |v| v.to_le_bytes().to_vec());
-                if self.gate.complete(ticket, bytes).is_err() {
-                    return Err(OperationError::Unauthorized);
-                }
+                self.gate.complete(ticket, bytes).map_err(refusal)?;
             }
             Err(_) => self.gate.fail(ticket, ErrorKind::ProviderFailure),
         }
@@ -715,8 +756,9 @@ impl Network {
 /// Formats the observed EMCY code and register without inferring active faults.
 pub(crate) fn emergency_text(value: Emergency) -> String {
     format!(
-        "0x{:04X}, register 0x{:02X}, manufacturer {:02X?}",
-        value.code, value.register, value.manufacturer
+        "0x{:04X} · {}",
+        value.code,
+        emergency_description(value.code)
     )
 }
 
