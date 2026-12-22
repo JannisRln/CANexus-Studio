@@ -19,7 +19,7 @@ The Interpretation column is not sortable or filterable (no total order over the
 
 ### Fixed Age and Status (same branch, 2026-12-15)
 
-> Since 2026-12-22 (DEV-DEC-070) Age has no column of its own in the built-in profiles; the **Age** button switches the Time column. Its calculation is unchanged.
+> Since 2026-12-22 (DEV-DEC-071) Age has no column of its own in the built-in profiles; the **Age** button switches the Time column. Its calculation is unchanged.
 
 Fixed Semantic adds **Age (s)** and **Status** (column order: Sequence, Name, Interpretation, Cycle, Age, Channel, Dir, Status, Count, CAN ID).
 

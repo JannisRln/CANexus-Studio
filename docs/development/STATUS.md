@@ -2,7 +2,7 @@
 
 ## DEV-008 / DEV-025 — Discard measurement data, clear one Trace, Age in the Time column (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request); branch `claude/cool-thompson-pix5dw`; base `1c094f9`. Owned scope: `TraceHistory::discard_through`, discard in Studio `capture.rs`, `trace_clear.rs`, Trace toolbar and `Column::Age` in the built-in profiles. DEV-DEC-070.
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/cool-thompson-pix5dw`; base `1c094f9`. Owned scope: `TraceHistory::discard_through`, discard in Studio `capture.rs`, `trace_clear.rs`, Trace toolbar and `Column::Age` in the built-in profiles. DEV-DEC-071.
 - Implemented: **Discard…** beside Record (also Measurement menu and command palette) deletes the captured frames, their disk history and the decoded signal history after a confirmation. While capturing, capture continues with an empty history. Recording files are kept. Not available during replay.
 - Implemented: the delete icon in a Trace toolbar hides everything captured so far in that Trace only; its context menu shows the frames again. It frees no RAM. Jumping to a cleared frame also shows them again.
 - Implemented: in Fixed mode the **Age** button switches the Time column between timestamp and age; saved per Trace. Sorting and filters still use the time. The separate Age column remains only for plugin views.
