@@ -55,6 +55,7 @@ mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_change;
 mod trace_change_marks;
+mod trace_clear;
 mod trace_controls;
 mod trace_export;
 mod trace_filter_groups;
@@ -224,11 +225,14 @@ fn profile_columns(
         .collect()
 }
 
+/// Header of a column that shows the age of Fixed rows.
+const AGE_LABEL: &str = "Age (s)";
+
 /// Header label of `column`.
 fn column_label(column: Column) -> &'static str {
     match column {
         Column::Interpretation => return "Interpretation",
-        Column::Age => return "Age (s)",
+        Column::Age => return AGE_LABEL,
         Column::Status => return "Status",
         Column::Change => return "Change",
         Column::Reference => return "vs Reference",
@@ -290,6 +294,8 @@ struct Trace {
     query: trace_query_view::ViewQuery,
     /// Whether the last frame was served by the query.
     query_active: bool,
+    /// Set while the user cleared this view; hides the earlier frames.
+    cleared: Option<trace_clear::ViewClear>,
     /// Bookmarks shared by both views (REQ-TRACE-020).
     bookmarks: trace_bookmarks::Shared,
     /// Trace View descriptors of the active plugins, refreshed by the
@@ -340,6 +346,7 @@ impl Default for Trace {
             expansion: Default::default(),
             query: Default::default(),
             query_active: false,
+            cleared: None,
             bookmarks: trace_bookmarks::BookmarkStore::shared(),
             provider_catalogs: Rc::from(Vec::new()),
             provider_request: None,
@@ -383,6 +390,14 @@ impl Trace {
                 &self.controls.layouts,
             ),
         };
+        // The age takes the place of the timestamp; it is not a second column.
+        if self.shows_age(mode) {
+            for (column, label, _) in &mut columns {
+                if *column == Column::Time {
+                    *label = AGE_LABEL;
+                }
+            }
+        }
         // A pinned comparison reference adds its column, after Change when
         // shown; clearing the reference removes it again (REQ-TRACE-069).
         if self.diff_reference.is_some() {
@@ -457,6 +472,50 @@ impl Trace {
             controls.follow = false;
         }
         self.jump_to_live_pending = false;
+    }
+
+    /// Whether the Time column shows ages. Only Fixed rows have one.
+    fn shows_age(&self, mode: TraceMode) -> bool {
+        mode == TraceMode::Fixed && self.controls.display.age
+    }
+
+    /// Hides everything `live` holds from this view and returns to the live
+    /// end. Capture, recording, the shared history, filters and columns stay.
+    fn clear_view(&mut self, live: &Snapshot) {
+        self.cleared = Some(trace_clear::ViewClear::at(live));
+        self.selected = None;
+        self.bus_events.selected = None;
+        self.tools.selection.reset();
+        self.change_marks.clear();
+        self.expansion.clear();
+        self.query.reset();
+        self.page_anchor = SequenceAnchor::Latest;
+        self.edge_landing = None;
+        self.reset_unseen();
+    }
+
+    /// Shows frames hidden by [`Self::clear_view`] again when the user
+    /// navigates to one of them.
+    fn reveal(&mut self, sequence: u64) {
+        if sequence < self.first_visible() {
+            self.cleared = None;
+        }
+    }
+
+    /// First sequence this view shows.
+    fn first_visible(&self) -> u64 {
+        self.cleared
+            .as_ref()
+            .map_or(0, trace_clear::ViewClear::first_visible)
+    }
+
+    /// Hides the cleared frames in this view's copy of the snapshot. A clear
+    /// of an earlier session or replay window is dropped.
+    fn apply_clear(&mut self, snapshot: &mut Snapshot) {
+        self.cleared.take_if(|clear| !clear.applies_to(snapshot));
+        if let Some(clear) = &mut self.cleared {
+            clear.apply(snapshot);
+        }
     }
 
     /// Whether this view is away from the live end: frozen, paged back, or
@@ -912,6 +971,8 @@ struct Panels<'a> {
     jump_to_live: &'a mut Option<Panel>,
     /// Trace panel whose header freeze button was clicked this frame.
     freeze_toggle: &'a mut Option<Panel>,
+    /// Trace panel whose clear button was used this frame.
+    clear_request: &'a mut Option<(Panel, ClearAction)>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
     canopen: &'a mut canopen_panel::CanopenPanel,
     canopen_live: &'a canopen_live::Snapshot,
@@ -945,6 +1006,21 @@ struct TableResources<'a> {
     /// The view is frozen, so scrolling must not load other pages.
     frozen: bool,
 }
+
+/// What the clear button of a Trace view asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearAction {
+    Clear,
+    ShowAll,
+}
+
+/// Requests a Trace toolbar hands back to the application: Jump to Live,
+/// freeze and clear.
+type TraceRequests<'a> = (
+    &'a mut Option<Panel>,
+    &'a mut Option<Panel>,
+    &'a mut Option<(Panel, ClearAction)>,
+);
 
 struct PresetUi<'a> {
     presets: &'a mut Vec<workspace_layout::ColumnPreset>,
@@ -1041,7 +1117,11 @@ impl DockContent<Panel> for Panels<'_> {
                                 panel,
                                 inspector_source,
                                 preset_ui,
-                                (&mut *self.jump_to_live, &mut *self.freeze_toggle),
+                                (
+                                    &mut *self.jump_to_live,
+                                    &mut *self.freeze_toggle,
+                                    &mut *self.clear_request,
+                                ),
                             )
                         },
                     );
@@ -1054,7 +1134,11 @@ impl DockContent<Panel> for Panels<'_> {
                             panel,
                             inspector_source,
                             preset_ui,
-                            (&mut *self.jump_to_live, &mut *self.freeze_toggle),
+                            (
+                                &mut *self.jump_to_live,
+                                &mut *self.freeze_toggle,
+                                &mut *self.clear_request,
+                            ),
                         )
                     });
                 }
@@ -1126,7 +1210,11 @@ impl DockContent<Panel> for Panels<'_> {
                             panel,
                             self.inspector_source,
                             preset_ui,
-                            (&mut *self.jump_to_live, &mut *self.freeze_toggle),
+                            (
+                                &mut *self.jump_to_live,
+                                &mut *self.freeze_toggle,
+                                &mut *self.clear_request,
+                            ),
                         );
                     });
                 } else if self.signals.has_project_graphics(*panel) {
@@ -1728,7 +1816,7 @@ impl Panels<'_> {
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
-        (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
+        (jump_to_live, freeze_toggle, clear_request): TraceRequests<'_>,
     ) {
         design_system::native_scope(ui, |ui| {
             trace_tools::TraceTools::note_hover(ui, *panel);
@@ -1737,7 +1825,7 @@ impl Panels<'_> {
                 (snapshot, page_index, frozen),
                 trace,
                 panel,
-                (jump_to_live, freeze_toggle),
+                (jump_to_live, freeze_toggle, clear_request),
             );
             Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
             let mode = trace.mode;
@@ -2091,7 +2179,7 @@ impl Panels<'_> {
         (snapshot, page_index, frozen): (&Snapshot, usize, bool),
         trace: &mut Trace,
         panel: &Panel,
-        (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
+        (jump_to_live, freeze_toggle, clear_request): TraceRequests<'_>,
     ) {
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
@@ -2126,6 +2214,33 @@ impl Panels<'_> {
                 } else {
                     TraceMode::Fixed
                 };
+            }
+            // Time and age share one column; this button switches between them.
+            let age_applies = is_fixed && {
+                let provider = trace.provider_view().and_then(Result::ok);
+                trace
+                    .drawn_columns(provider.as_ref(), TraceMode::Fixed)
+                    .iter()
+                    .any(|(column, _, _)| *column == Column::Time)
+            };
+            let age = trace.controls.display.age;
+            let age_button = ui
+                .add_enabled(age_applies, egui::Button::selectable(age, "Age"))
+                .on_hover_text(if age {
+                    "Age: the Time column shows the seconds since the newest frame of each \
+                     row. Click for the timestamp."
+                } else {
+                    "Timestamp: the Time column shows the time of the newest frame of each \
+                     row. Click for its age."
+                })
+                .on_disabled_hover_text(
+                    "Age needs the Fixed position display with a visible Time column.",
+                );
+            if *panel == Panel::ComparisonTrace {
+                age_button.clone().accessible_name("Comparison Age");
+            }
+            if age_button.clicked() {
+                trace.controls.display.age = !age;
             }
             Self::profile_controls(ui, trace, panel);
             let jump = toolbar_icon(
@@ -2162,6 +2277,35 @@ impl Panels<'_> {
             if toolbar_icon(ui, icon, label, tooltip, None, true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
+            let clear = toolbar_icon(
+                ui,
+                ToolbarIcon::Delete,
+                if *panel == Panel::ComparisonTrace {
+                    "Clear comparison view"
+                } else {
+                    "Clear view"
+                },
+                "Clear view — hide everything captured so far from this Trace only. Capture, \
+                 recording and other views continue. Right-click to show it again.",
+                None,
+                true,
+            );
+            if clear.clicked() {
+                *clear_request = Some((*panel, ClearAction::Clear));
+            }
+            clear.context_menu(|ui| {
+                if ds::button(
+                    ui,
+                    ButtonKind::Quiet,
+                    "Show cleared frames",
+                    trace.cleared.is_some(),
+                )
+                .clicked()
+                {
+                    *clear_request = Some((*panel, ClearAction::ShowAll));
+                    ui.close();
+                }
+            });
             let mode = trace.mode;
             // Always here: inside a short filter editor it could scroll away.
             let controls = trace.controls.get_mut(mode);
@@ -2631,12 +2775,14 @@ impl Panels<'_> {
                 let visible: Vec<_> = header_columns.iter().map(|&(column, _, _)| column).collect();
                 let other_filters = fields_without_header(mode, !dbc.is_empty(), &visible);
                 for (column, label, width) in header_columns {
-                    let filter_label = label;
+                    // Filtering an age column still filters by time.
+                    let filter_label = column_label(column);
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
                         provider
                             .as_ref()
+                            .filter(|_| column != Column::Time || !trace.shows_age(mode))
                             .and_then(|provider| provider.title(column))
                             .unwrap_or_else(|| label.to_owned())
                     };
@@ -2805,6 +2951,7 @@ impl Panels<'_> {
                 } else {
                     trace.controls.display.time_mode
                 },
+                age: trace.shows_age(mode),
                 base: trace.controls.display.base,
                 previous: None,
                 profile,
@@ -2833,10 +2980,10 @@ impl Panels<'_> {
                         .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
                 }
             }
-            // The Fixed Semantic Age and Status columns read the drawn page
+            // The Fixed age and Status columns read the drawn page
             // and, only at the live page, the current message timing.
             let age_reference = if mode == TraceMode::Fixed
-                && profile.is_semantic()
+                && (profile.is_semantic() || view.age)
             {
                 trace_profile::AgeReference::from_timestamps(
                     rows.iter().map(|row| &row.event.timestamp),
@@ -3939,7 +4086,7 @@ fn column_filter_menu(
 fn column_tooltip(column: Column) -> &'static str {
     match column {
         Column::Time => {
-            "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value is the time since the previous displayed frame row (bus event rows are skipped and show a dash); it follows display order and is negative when a later row is shown first.\n"
+            "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value is the time since the previous displayed frame row (bus event rows are skipped and show a dash); it follows display order and is negative when a later row is shown first. Fixed rows can show their age instead (Age button): seconds since the newest frame of the row, measured against the newest frame drawn in this view on the same clock. Sorting and filtering always use the time.\n"
         }
         Column::Delta => {
             "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
@@ -4008,6 +4155,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
     let event = row.event;
     match column {
         Column::Sequence => row.first_sequence.to_string(),
+        Column::Time if view.age => view.age_cell(&event.timestamp),
         Column::Time => view.time_cell(&event.timestamp),
         Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
         Column::Dir => trace_format::direction_name(event.direction).to_owned(),
@@ -4021,13 +4169,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Interpretation => {
             trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
         }
-        Column::Age => view
-            .newest
-            .and_then(|newest| newest.age_ns(&event.timestamp))
-            .map_or_else(
-                || "\u{2014}".to_owned(),
-                |ns| trace_format::format_seconds(i128::from(ns), 3),
-            ),
+        Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
         Column::Reference => reference_cell(view, event),
@@ -4738,6 +4880,8 @@ struct App {
     about_open: bool,
     about_focus_pending: bool,
     about_restore_focus: bool,
+    /// The Discard confirmation is open.
+    discard_open: bool,
 }
 
 /// User-local editor navigation, independent of capture and dock layout.
@@ -4856,6 +5000,8 @@ const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
 const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
+/// Opens the confirmation for releasing the captured data.
+const DISCARD_LABEL: &str = "Discard…";
 /// Widest Start label; reserved so the capture state never shifts the toolbar.
 const TOOLBAR_RUNNING_LABEL: &str = "Running";
 
@@ -4896,8 +5042,16 @@ enum CommandId {
     TraceSetReference,
     /// Clear the comparison reference of the followed Trace.
     TraceClearReference,
+    /// Hide everything captured so far from the followed Trace.
+    TraceClearView,
+    /// Show the frames hidden by `TraceClearView` again.
+    TraceShowCleared,
+    /// Switch the Time column of the followed Trace between time and age.
+    TraceToggleAge,
     StartCapture,
     StopCapture,
+    /// Ask, then release the captured data (RAM and temporary disk history).
+    DiscardMeasurement,
     SaveLayout,
     RestoreLayout,
     ResetPanels,
@@ -4932,6 +5086,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::StopCapture,
         label: "Stop capture",
         keywords: "capture stop virtual CAN hardware Vector",
+    },
+    Command {
+        id: CommandId::DiscardMeasurement,
+        label: "Discard measurement data",
+        keywords: "discard clear empty free release RAM memory capture trace history",
     },
     Command {
         id: CommandId::SaveLayout,
@@ -5025,6 +5184,21 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceClearReference,
         label: "Trace: Clear comparison reference",
         keywords: "trace compare reference unpin baseline difference diff clear",
+    },
+    Command {
+        id: CommandId::TraceClearView,
+        label: "Trace: Clear view",
+        keywords: "trace clear empty view hide frames",
+    },
+    Command {
+        id: CommandId::TraceShowCleared,
+        label: "Trace: Show cleared frames",
+        keywords: "trace clear undo restore view frames",
+    },
+    Command {
+        id: CommandId::TraceToggleAge,
+        label: "Trace: Toggle Age / Time",
+        keywords: "trace age time timestamp column switch fixed",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -5409,6 +5583,7 @@ impl App {
             setup_focus_pending: false,
             setup_restore_focus: None,
             about_open: false,
+            discard_open: false,
             about_focus_pending: false,
             about_restore_focus: false,
         };
@@ -5541,6 +5716,7 @@ impl App {
             ui.menu_button("Measurement", |ui| {
                 self.menu_command(ui, CommandId::StartCapture, "Start capture");
                 self.menu_command(ui, CommandId::StopCapture, "Stop capture");
+                self.menu_command(ui, CommandId::DiscardMeasurement, DISCARD_LABEL);
                 self.menu_command(ui, CommandId::StopAllTransmit, "Stop all transmission");
                 self.menu_command(
                     ui,
@@ -5637,6 +5813,7 @@ impl App {
     fn launcher_shortcuts(&mut self, ctx: &egui::Context) {
         // Never act behind a modal or while the user types in a field.
         if self.about_open
+            || self.discard_open
             || self.palette_open
             || self.shell_preferences.settings_open()
             || self.plugins.confirmation_open()
@@ -5769,6 +5946,11 @@ impl App {
             ToolbarGroup::Measurement => &[
                 (CommandId::StartCapture, ToolbarIcon::Start, "Start"),
                 (CommandId::StopCapture, ToolbarIcon::Stop, "Stop"),
+                (
+                    CommandId::DiscardMeasurement,
+                    ToolbarIcon::Delete,
+                    DISCARD_LABEL,
+                ),
             ],
             ToolbarGroup::Recording => {
                 self.recording
@@ -5798,8 +5980,9 @@ impl App {
                     &[TOOLBAR_RUNNING_LABEL],
                     accent,
                 );
-            } else if id == CommandId::StopCapture {
-                // Stop is a safety-relevant action: label it like Start.
+            } else if matches!(id, CommandId::StopCapture | CommandId::DiscardMeasurement) {
+                // Stop is a safety-relevant action and Discard deletes data:
+                // label both like Start.
                 self.toolbar_labeled_command(ui, (id, icon, label), label, &[], None);
             } else {
                 self.toolbar_command(ui, id, icon, label);
@@ -5832,10 +6015,11 @@ impl App {
         let save_width = toolbar_icons::labeled_width(ui, TOOLBAR_SAVE_DIRTY_LABEL, None);
         let start_width = toolbar_icons::labeled_width(ui, TOOLBAR_RUNNING_LABEL, None);
         let stop_width = toolbar_icons::labeled_width(ui, "Stop", None);
+        let discard_width = toolbar_icons::labeled_width(ui, DISCARD_LABEL, None);
         let palette_width = toolbar_icons::labeled_width(ui, "Command Palette…", Some("Ctrl+K"));
         let widths = [
             2.0 * button + save_width + 3.0 * gap,
-            stop_width + start_width + 2.0 * gap,
+            stop_width + start_width + discard_width + 3.0 * gap,
             recording_width,
         ];
         // Reserve the palette entry and the overflow menu on the right.
@@ -7791,18 +7975,7 @@ impl App {
                 return;
             }
         };
-        self.output = Arc::new(Mutex::new(Snapshot::default()));
-        self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
-        self.spill_pager.invalidate();
-        self.trace.query.reset();
-        self.comparison_trace.query.reset();
-        self.reset_session_view();
-        self.signals.reset_session();
-        self.trace.bookmarks.borrow_mut().begin_live_session();
-        self.bus_stats = bus_stats::BusStatsSnapshot::default();
-        self.canopen_live = canopen_live::Snapshot::default();
-        self.canopen_read = send_engine::canopen::SdoStatus::default();
-        self.canopen.reset_live_session();
+        self.release_measurement();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
@@ -7820,6 +7993,158 @@ impl App {
                 self.capture = Some(capture);
             }
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
+        }
+    }
+
+    /// Drops the captured data of the last measurement and everything derived
+    /// from it. The archive frees its RAM on its own thread, and the disk
+    /// history deletes its cache with the last handle.
+    fn release_measurement(&mut self) {
+        self.output = Arc::new(Mutex::new(Snapshot::default()));
+        self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
+        self.spill_pager.invalidate();
+        self.trace.query.reset();
+        self.comparison_trace.query.reset();
+        self.reset_session_view();
+        self.signals.reset_session();
+        self.trace.bookmarks.borrow_mut().begin_live_session();
+        self.bus_stats = bus_stats::BusStatsSnapshot::default();
+        self.canopen_live = canopen_live::Snapshot::default();
+        self.canopen_read = send_engine::canopen::SdoStatus::default();
+        self.canopen.reset_live_session();
+    }
+
+    /// Why the captured data cannot be discarded now.
+    fn discard_unavailable(&self) -> Option<&'static str> {
+        if self.recording.is_offline_open() {
+            return Some("Close the replay first.");
+        }
+        match &self.capture {
+            Some(capture) if capture.is_stopping() => Some("Wait until the capture has stopped."),
+            Some(_) => None,
+            None => {
+                let output = self.output.lock().expect("trace snapshot");
+                (output.archive.is_none() && output.spill.is_none() && output.retained == 0)
+                    .then_some("No captured data to discard.")
+            }
+        }
+    }
+
+    /// Releases the captured data. A running capture continues: its worker
+    /// frees everything up to the newest event shown now, and every view and
+    /// plot starts empty. Recording files are never touched.
+    fn discard_measurement(&mut self) {
+        if self.discard_unavailable().is_some() {
+            return;
+        }
+        let Some(capture) = &self.capture else {
+            self.release_measurement();
+            self.layout_message = Some("Measurement data discarded".into());
+            return;
+        };
+        let live = self.output.lock().expect("trace snapshot").clone();
+        if let Some(newest) = live.newest {
+            capture.discard_through(newest);
+        }
+        self.spill_pager.invalidate();
+        self.trace.clear_view(&live);
+        self.comparison_trace.clear_view(&live);
+        self.frozen = [None, None];
+        for trace in self.extra_traces.values_mut() {
+            trace.clear_view(&live);
+        }
+        self.pending_plot_jump = None;
+        for state in self.inspector_states.values_mut() {
+            state.pin = None;
+        }
+        self.signals.reset_session();
+        self.trace.bookmarks.borrow_mut().begin_live_session();
+        self.layout_message = Some("Measurement data discarded; capture continues".into());
+    }
+
+    /// Clears one Trace view or shows its cleared frames again.
+    fn clear_trace(&mut self, panel: Panel, action: ClearAction) {
+        let live = self
+            .recording
+            .offline_snapshot()
+            .unwrap_or_else(|| self.output.lock().expect("trace snapshot").clone());
+        if let Some(extra) = self.extra_traces.get_mut(&panel) {
+            match action {
+                ClearAction::Clear => extra.clear_view(&live),
+                ClearAction::ShowAll => extra.trace_mut().cleared = None,
+            }
+            return;
+        }
+        let (view, trace) = match panel {
+            Panel::Trace => (0, &mut self.trace),
+            Panel::ComparisonTrace => (1, &mut self.comparison_trace),
+            _ => {
+                self.layout_message = Some("No Trace is selected.".to_owned());
+                return;
+            }
+        };
+        match action {
+            ClearAction::Clear => {
+                trace.clear_view(&live);
+                self.frozen[view] = None;
+            }
+            ClearAction::ShowAll => trace.cleared = None,
+        }
+    }
+
+    /// Asks before the captured data is deleted; this cannot be undone.
+    fn discard_dialog(&mut self, ctx: &egui::Context) {
+        if !self.discard_open {
+            return;
+        }
+        if self
+            .command_availability(CommandId::DiscardMeasurement)
+            .is_some()
+        {
+            // The state changed behind the dialog, e.g. the capture stopped.
+            self.discard_open = false;
+            return;
+        }
+        let (retained, disk) = {
+            let output = self.output.lock().expect("trace snapshot");
+            (output.retained, output.spill.is_some())
+        };
+        let running = self.capture.is_some();
+        let response = ds::dialog(
+            ctx,
+            egui::Id::unique("discard-measurement"),
+            "Discard measurement data?",
+            |ui| {
+                ui.set_max_width(420.0);
+                ui.label(format!(
+                    "{retained} frames in RAM{} and the decoded signal history are deleted. \
+                     This cannot be undone.",
+                    if disk {
+                        ", the temporary disk history"
+                    } else {
+                        ""
+                    }
+                ));
+                ui.label(if running {
+                    "Capture continues with an empty history. Recording files are kept."
+                } else {
+                    "Recording files are kept."
+                });
+                ui.horizontal(|ui| {
+                    let discard =
+                        ds::button(ui, ButtonKind::Destructive, "Discard", true).clicked();
+                    let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                    (discard, cancel)
+                })
+                .inner
+            },
+        );
+        let (discard, cancel) = response.inner;
+        if discard {
+            self.discard_measurement();
+        }
+        if discard || cancel || response.should_close() {
+            self.discard_open = false;
         }
     }
 
@@ -7934,6 +8259,9 @@ impl App {
             if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
                 return Some(reason);
             }
+        }
+        if id == CommandId::DiscardMeasurement {
+            return self.discard_unavailable();
         }
         if id == CommandId::StopAllTransmit {
             return if self.capture.as_ref().is_some_and(|c| !c.is_stopping()) {
@@ -8132,6 +8460,29 @@ impl App {
                     None => "No Trace is selected.".to_owned(),
                 });
             }
+            CommandId::TraceClearView => {
+                self.clear_trace(self.inspector_source, ClearAction::Clear);
+            }
+            CommandId::TraceShowCleared => {
+                self.clear_trace(self.inspector_source, ClearAction::ShowAll);
+            }
+            CommandId::TraceToggleAge => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let age = !trace.controls.display.age;
+                        trace.controls.display.age = age;
+                        let shown = if age { "age" } else { "time" };
+                        let scope = if trace.mode == TraceMode::Fixed {
+                            ""
+                        } else {
+                            " (applies in Fixed)"
+                        };
+                        format!("{}: Time column shows {shown}{scope}", panel_label(&source))
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
             CommandId::TraceChangedOnly => {
                 let source = self.inspector_source;
                 self.layout_message = Some(match self.selected_trace_mut() {
@@ -8216,6 +8567,7 @@ impl App {
                     capture.stop();
                 }
             }
+            CommandId::DiscardMeasurement => self.discard_open = true,
             CommandId::SaveLayout => {
                 if self.project.open_project().is_some() {
                     self.save_project_workspace();
@@ -8520,11 +8872,12 @@ impl App {
         };
         // A freeze taken while a search runs keeps the last finished page.
         let trace = if view == 0 {
-            &self.trace
+            &mut self.trace
         } else {
-            &self.comparison_trace
+            &mut self.comparison_trace
         };
         trace.query.patch_frozen(&mut frozen, view);
+        trace.apply_clear(&mut frozen);
         self.frozen[view] = Some(frozen);
     }
 
@@ -8579,6 +8932,7 @@ impl App {
         } else {
             &mut self.trace
         };
+        trace.reveal(sequence);
         trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
         trace.controls.get_mut(trace.mode).follow = false;
         self.frozen[view] = None;
@@ -8877,6 +9231,8 @@ impl App {
         for state in self.inspector_states.values_mut() {
             state.pin = None;
         }
+        self.trace.cleared = None;
+        self.comparison_trace.cleared = None;
         self.trace.selected = None;
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
@@ -8939,6 +9295,7 @@ impl eframe::App for App {
             self.execute_command(CommandId::PluginManager);
         }
         if !self.about_open
+            && !self.discard_open
             && !self.shell_preferences.settings_open()
             && !self.plugins.confirmation_open()
             && (!self.project_first || self.project.open_project().is_some())
@@ -9161,6 +9518,9 @@ impl eframe::App for App {
                 trace.query_active = false;
                 continue;
             }
+            // The two views share the snapshot but are cleared separately.
+            let mut view = snapshot.clone();
+            trace.apply_clear(&mut view);
             let mode = trace.mode;
             let controls = trace.controls.get(mode);
             let input = trace_query_view::SyncInput {
@@ -9173,10 +9533,16 @@ impl eframe::App for App {
                     && controls.sort == Column::Sequence
                     && !controls.descending,
                 frozen: self.frozen[index].is_some(),
+                first_visible: trace.first_visible(),
             };
-            trace
-                .query
-                .sync(&input, &mut snapshot, index, Some(ui.ctx()));
+            trace.query.sync(&input, &mut view, index, Some(ui.ctx()));
+            if index == 0 {
+                snapshot.rows = view.rows;
+            } else {
+                snapshot.comparison_rows = view.comparison_rows;
+            }
+            snapshot.query[index] = view.query[index].take();
+            snapshot.gaps[index] = std::mem::take(&mut view.gaps[index]);
             // A query taking over replaces the sequence page and its
             // unseen-event reference.
             let active = snapshot.query[index].is_some();
@@ -9297,6 +9663,16 @@ impl eframe::App for App {
                     stop.on_disabled_hover_text(reason);
                 } else if stop.clicked() {
                     self.execute_command(CommandId::StopCapture);
+                }
+                let discard_reason = self.command_availability(CommandId::DiscardMeasurement);
+                let discard = ui.add_enabled(
+                    discard_reason.is_none(),
+                    icon_button(ToolbarIcon::Delete, DISCARD_LABEL),
+                );
+                if let Some(reason) = discard_reason {
+                    discard.on_disabled_hover_text(reason);
+                } else if discard.clicked() {
+                    self.execute_command(CommandId::DiscardMeasurement);
                 }
                 self.recording
                     .capture_controls(ui, capture_running, recorder_budget.clone());
@@ -9496,6 +9872,7 @@ impl eframe::App for App {
         let mut plot_jump = None;
         let mut jump_to_live = None;
         let mut freeze_toggle = None;
+        let mut clear_request = None;
         let frozen = [self.frozen[0].is_some(), self.frozen[1].is_some()];
         for (trace, frozen) in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -9503,10 +9880,20 @@ impl eframe::App for App {
         {
             trace.refresh_unseen(frozen, &snapshot);
         }
-        let shown = self.frozen[0].as_ref().unwrap_or(&snapshot);
-        let comparison_snapshot = self.frozen[1]
-            .clone()
-            .unwrap_or_else(|| snapshot.comparison_view());
+        let cleared_view = (self.frozen[0].is_none() && self.trace.cleared.is_some()).then(|| {
+            let mut view = snapshot.clone();
+            self.trace.apply_clear(&mut view);
+            view
+        });
+        let shown = self.frozen[0]
+            .as_ref()
+            .or(cleared_view.as_ref())
+            .unwrap_or(&snapshot);
+        let comparison_snapshot = self.frozen[1].clone().unwrap_or_else(|| {
+            let mut view = snapshot.comparison_view();
+            self.comparison_trace.apply_clear(&mut view);
+            view
+        });
         let has_detached_pages = self
             .project_pages
             .as_ref()
@@ -9562,6 +9949,7 @@ impl eframe::App for App {
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
                     freeze_toggle: &mut freeze_toggle,
+                    clear_request: &mut clear_request,
                     diagnostics: &mut self.diagnostics,
                     canopen: $canopen,
                     canopen_live: &self.canopen_live,
@@ -9852,6 +10240,10 @@ impl eframe::App for App {
             }
             ui.ctx().request_repaint();
         }
+        if let Some((panel, action)) = clear_request {
+            self.clear_trace(panel, action);
+            ui.ctx().request_repaint();
+        }
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
             ui.ctx().request_repaint();
@@ -9904,6 +10296,7 @@ impl eframe::App for App {
             eprintln!("CANexus Studio preview ready");
         }
         self.about_dialog(ui.ctx());
+        self.discard_dialog(ui.ctx());
         if self.smoke {
             assert!(self.error.is_none() && snapshot.error.is_none());
             if !self.smoke_stopped
@@ -10572,7 +10965,7 @@ mod tests {
                             (&snapshot, 0, false),
                             &mut trace,
                             &Panel::Trace,
-                            (&mut None, &mut None),
+                            (&mut None, &mut None, &mut None),
                         );
                         let toolbar_end = ui.label("Toolbar anchor").rect;
                         Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
@@ -12837,7 +13230,7 @@ mod tests {
                 &Panel::Trace,
                 &mut source,
                 preset_ui,
-                (&mut jump, &mut freeze),
+                (&mut jump, &mut freeze, &mut None),
             );
         });
         output.textures_delta.clear();
@@ -14027,7 +14420,7 @@ mod tests {
                 "Name",
                 "Interpretation",
                 "Cycle (ms)",
-                "Age (s)",
+                "Time (s)",
                 "Channel",
                 "Dir",
                 "Status",
@@ -14335,5 +14728,142 @@ mod tests {
         assert_eq!(rows[0].event.timestamp.ticks, 25);
         assert_eq!(trace_cell(&rows[0], Column::Time, &view), "0.015");
         assert!(trace.rows(&snapshot).unwrap().is_empty());
+    }
+
+    fn wait_for_rows(app: &App, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = app.output.lock().unwrap().clone();
+            assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+            if ready(&snapshot) {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "capture made no progress");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn discarding_releases_the_history_while_running_and_after_stop() {
+        let mut app = App::new(false, None);
+        let id = CommandId::DiscardMeasurement;
+        assert!(app.command_availability(id).is_some(), "nothing captured");
+        app.start();
+        let before = wait_for_rows(&app, |s| s.retained >= 40);
+        // The command only asks; nothing is deleted before the confirmation.
+        app.execute_command(id);
+        assert!(app.discard_open);
+        assert!(app.output.lock().unwrap().retained >= before.retained);
+        app.discard_measurement();
+        let boundary = app.trace.first_visible();
+        assert!(boundary > before.newest.unwrap());
+        let after = wait_for_rows(&app, |s| s.oldest.is_some_and(|oldest| oldest >= boundary));
+        assert!(after.retained < before.retained);
+        assert_eq!(after.evicted, 0, "a discard is not an eviction");
+        assert!(after.accepted > before.accepted, "capture continues");
+        assert_eq!(after.epoch, before.epoch);
+
+        stop_and_join(&mut app);
+        assert!(app.command_availability(id).is_some(), "still stopping");
+        app.capture = None;
+        assert!(app.command_availability(id).is_none());
+        let archive = Arc::downgrade(app.output.lock().unwrap().archive.as_ref().unwrap());
+        app.discard_measurement();
+        assert!(archive.upgrade().is_none(), "the archive is released");
+        assert_eq!(app.output.lock().unwrap().retained, 0);
+        assert_eq!(app.trace.first_visible(), 0);
+        assert!(app.command_availability(id).is_some());
+    }
+
+    #[test]
+    fn the_discard_dialog_deletes_only_after_confirmation() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let mut app = App::new(false, None);
+        app.output.lock().unwrap().retained = 5;
+        app.execute_command(CommandId::DiscardMeasurement);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            run_ui_frame(&context, input, |ui| app.discard_dialog(ui.ctx()));
+        };
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(app.discard_open);
+        let escape = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![escape(true), escape(false)]);
+        assert!(!app.discard_open);
+        assert_eq!(app.output.lock().unwrap().retained, 5);
+    }
+
+    #[test]
+    fn clear_commands_act_on_the_followed_trace_only() {
+        let mut app = App::new(false, None);
+        *app.output.lock().unwrap() = live_page(0, 99, 99, SequenceAnchor::Latest);
+        app.inspector_source = Panel::ComparisonTrace;
+        app.frozen[1] = Some(Snapshot::default());
+        app.execute_command(CommandId::TraceClearView);
+        assert_eq!(app.comparison_trace.first_visible(), 100);
+        assert!(app.trace.cleared.is_none());
+        assert!(app.frozen[1].is_none());
+        app.execute_command(CommandId::TraceShowCleared);
+        assert!(app.comparison_trace.cleared.is_none());
+    }
+
+    #[test]
+    fn age_replaces_the_timestamp_in_the_same_column() {
+        let (snapshot, older, _) = repeated_message();
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        for profile in trace_profile::TraceProfile::ALL {
+            trace.controls.display.profile = profile;
+            trace.controls.display.age = false;
+            let time = trace.drawn_columns(None, TraceMode::Fixed);
+            assert!(time.iter().all(|(column, _, _)| *column != Column::Age));
+            let at = time
+                .iter()
+                .position(|(column, _, _)| *column == Column::Time)
+                .expect("time column");
+            trace.controls.display.age = true;
+            let age = trace.drawn_columns(None, TraceMode::Fixed);
+            assert_eq!(age.len(), time.len());
+            assert_eq!((age[at].0, age[at].1), (Column::Time, "Age (s)"));
+            // Chronological rows have no age.
+            assert!(trace
+                .drawn_columns(None, TraceMode::Chronological)
+                .iter()
+                .all(|(_, label, _)| *label != "Age (s)"));
+        }
+        let reference = trace_profile::AgeReference::from_timestamps(
+            snapshot.rows.iter().map(|event| &event.timestamp),
+        );
+        let row = TraceRow::new(&older);
+        let view = ViewContext {
+            newest: Some(&reference),
+            age: true,
+            ..ViewContext::default()
+        };
+        assert_eq!(
+            trace_cell(&row, Column::Time, &view),
+            view.age_cell(&older.timestamp)
+        );
+        // The choice belongs to the view, is saved and keeps the time mode.
+        trace.controls.display.time_mode = TimeMode::Absolute;
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(trace.controls.preferences());
+        assert!(restored.display.age);
+        assert_eq!(restored.display.time_mode, TimeMode::Absolute);
     }
 }

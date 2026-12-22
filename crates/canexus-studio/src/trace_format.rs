@@ -351,6 +351,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) zone: Zone,
     pub(crate) dbc: &'a [DbcSlot],
     pub(crate) time_mode: TimeMode,
+    /// The Time column shows the age of each Fixed row instead.
+    pub(crate) age: bool,
     pub(crate) base: NumberBase,
     /// Timestamp of the previous displayed row (Delta time mode).
     pub(crate) previous: Option<EventTimestamp>,
@@ -358,7 +360,7 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) profile: crate::trace_profile::TraceProfile,
     /// Collapsed-row signal preview of the Interpretation column.
     pub(crate) summary: crate::trace_profile::SummaryPolicy,
-    /// Reference of the Fixed Age column, from the drawn rows.
+    /// Reference of the age of Fixed rows, from the drawn rows.
     pub(crate) newest: Option<&'a crate::trace_profile::AgeReference>,
     /// Message timing of the live position for the Status column; `None`
     /// while the view is frozen or paged back.
@@ -378,6 +380,7 @@ impl Default for ViewContext<'_> {
             zone: Zone::Utc,
             dbc: &[],
             time_mode: TimeMode::Relative,
+            age: false,
             base: NumberBase::Hex,
             previous: None,
             profile: crate::trace_profile::TraceProfile::default(),
@@ -420,6 +423,17 @@ impl ViewContext<'_> {
         } else {
             None
         }
+    }
+
+    /// Seconds from `timestamp` to the newest drawn frame of its clock, or a
+    /// dash when the two cannot be compared.
+    pub(crate) fn age_cell(&self, timestamp: &EventTimestamp) -> String {
+        self.newest
+            .and_then(|newest| newest.age_ns(timestamp))
+            .map_or_else(
+                || "\u{2014}".to_owned(),
+                |ns| format_seconds(i128::from(ns), 3),
+            )
     }
 
     /// Text of the Time column for `timestamp` in this view's time mode.

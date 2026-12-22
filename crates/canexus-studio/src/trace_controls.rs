@@ -39,8 +39,9 @@ pub(crate) enum Column {
     /// Decoded signal preview of the Semantic profile (REQ-TRACE-062/063);
     /// presentation only, neither sortable nor filterable.
     Interpretation,
-    /// Fixed Semantic: time since the row's newest frame, against the newest
-    /// drawn frame of the same clock.
+    /// Fixed, plugin views only: time since the row's newest frame, against the
+    /// newest drawn frame of the same clock. Built-in profiles show the age in
+    /// the Time column (`ViewDisplay::age`).
     Age,
     /// Fixed Semantic: message timing state from a configured timeout
     /// (DEV-032); never inferred from measured cycles alone.
@@ -107,6 +108,8 @@ impl Column {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ViewDisplay {
     pub(crate) time_mode: TimeMode,
+    /// Fixed rows show their age in the Time column instead of the time.
+    pub(crate) age: bool,
     pub(crate) base: NumberBase,
     /// Absolute time in UTC instead of the host's local zone.
     pub(crate) utc: bool,
@@ -158,6 +161,9 @@ pub(crate) struct TracePreferences {
     pub(crate) chronological: ModePreferences,
     pub(crate) fixed: ModePreferences,
     pub(crate) time_mode: TimeMode,
+    /// Age instead of time in Fixed rows; absent when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) time_age: bool,
     pub(crate) number_base: NumberBase,
     /// Absolute time in UTC (default: host local zone).
     pub(crate) time_utc: bool,
@@ -212,6 +218,7 @@ impl Default for TracePreferences {
             chronological: ModePreferences::default(),
             fixed: ModePreferences::default(),
             time_mode: TimeMode::default(),
+            time_age: false,
             number_base: NumberBase::default(),
             time_utc: false,
             // Missing version in older files still means the old time grammar.
@@ -314,6 +321,7 @@ impl TraceControls {
             chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
             fixed: ModePreferences::from(self.get(TraceMode::Fixed)),
             time_mode: self.display.time_mode,
+            time_age: self.display.age,
             number_base: self.display.base,
             time_utc: self.display.utc,
             time_filter_version: TIME_FILTER_VERSION,
@@ -347,6 +355,7 @@ impl TraceControls {
         self.set_groups(preferences.groups);
         self.display = ViewDisplay {
             time_mode: preferences.time_mode,
+            age: preferences.time_age,
             base: preferences.number_base,
             utc: preferences.time_utc,
             profile: preferences.profile,
