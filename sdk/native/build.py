@@ -19,6 +19,9 @@ EXAMPLES = {
         ("measurement.poll", "Poll bounded samples", 2, 8214),
         ("measurement.cancel", "Cancel virtual measurement", 8, 1)], 1),
     "panel": ("panel", False, [("panel.describe", "Describe panels", 0, 4096)], 1),
+    "trace-view": ("panel", True, [
+        ("trace_view.describe", "Describe Trace Views", 0, 4096),
+        ("trace_view.rows", "Compute Trace columns", 8192, 65536)], 2),
     "format": ("format", False, [
         ("format.encode", "Encode bytes", 4096, 4096),
         ("format.decode", "Decode bytes", 4096, 4096)], 1),
@@ -80,6 +83,8 @@ def build(example, destination):
             EXAMPLES[example][3], KINDS[manifest["kind"]])
         if example == "measurement":
             defines += "#define CX_EXAMPLE_MEASUREMENT 1\n"
+        if example == "trace-view":
+            defines += "#define CX_EXAMPLE_TRACE 1\n"
         if example == "fault-symbol":
             defines += "#define CX_OMIT_INVOKE 1\n"
         (work / "descriptor.h").write_text(

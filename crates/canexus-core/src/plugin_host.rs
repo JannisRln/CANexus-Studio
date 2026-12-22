@@ -7,6 +7,7 @@ pub mod capture;
 pub mod catalog;
 pub mod panel;
 pub mod trace_view;
+pub mod wire;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Permission, ProjectHandle, Reply, Scope,
@@ -336,7 +337,7 @@ pub trait Runtime: Send {
 
     /// Process a borrowed typed batch on the owner worker. No owned queue
     /// handle, producer or service context is exposed to the plugin.
-    /// Implement this method when declaring receive_capture.
+    /// Implement this method when declaring receive_capture for a feed.
     fn on_capture(&mut self, _delivery: capture::Delivery<'_>) -> Result<(), Fault> {
         Err(Fault(0))
     }

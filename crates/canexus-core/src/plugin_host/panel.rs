@@ -222,10 +222,19 @@ impl Catalog {
         if manifest.kind != Kind::Panel {
             return Err(Error::NotPanelPlugin);
         }
-        let action = *manifest
-            .actions
-            .iter()
-            .find(|a| a.id == DESCRIBE_ACTION)
+        let declares = |id| manifest.actions.iter().find(|action| action.id == id);
+        if declares(DESCRIBE_ACTION).is_none()
+            && declares(super::trace_view::DESCRIBE_ACTION).is_some()
+        {
+            // A plugin may contribute only Trace Views and no panel type.
+            return Ok(Self {
+                project,
+                instance,
+                plugin_id: manifest.id.to_owned(),
+                panels: Vec::new(),
+            });
+        }
+        let action = *declares(DESCRIBE_ACTION)
             .filter(|a| a.max_request_bytes == 0 && a.max_reply_bytes > 0)
             .ok_or(Error::MissingDescribeAction)?;
         let mut bytes = vec![0; action.max_reply_bytes];

@@ -1,9 +1,11 @@
-//! Non-blocking application adapter for a single explicitly activated,
-//! command-only native panel plugin. No toolkit or capture-thread dependency.
+//! Non-blocking application adapter for a single explicitly activated native
+//! panel plugin without capture subscriptions. No toolkit or capture-thread dependency.
 
 use crate::runtime::{self, Definition, IdleReservation, SharedTrust};
 use canexus_core::{
     app_service::{AppService, ProjectHandle},
+    can::CanFrame,
+    event::Observed,
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
         panel::{
@@ -78,6 +80,8 @@ pub enum Error {
     Host(HostError),
     Panel(panel::Error),
     TraceView(trace_view::Error),
+    /// The owner did not allow this activation to read Trace frames.
+    RowAccessDenied,
     ShutdownFailed,
 }
 impl From<HostError> for Error {
@@ -105,6 +109,10 @@ pub struct Prepared {
     pub trust_path: Option<PathBuf>,
     /// Explicit owner-local file, outside the ECU project.
     pub workspace_file: Option<PathBuf>,
+    /// Explicit user consent for this activation: the plugin may read the
+    /// frames a Trace View asks it to compute. A declared capability alone
+    /// never grants this.
+    pub trace_rows: bool,
 }
 
 #[derive(Debug)]
@@ -142,6 +150,11 @@ pub enum Operation {
         view: String,
         action: String,
     },
+    /// Compute the plugin columns of a Trace View for displayed frames.
+    TraceRows {
+        view: String,
+        rows: Vec<Observed<CanFrame>>,
+    },
     Save,
     Shutdown,
 }
@@ -154,6 +167,9 @@ impl Operation {
             Self::Invoke { control, .. } => id(control),
             Self::Show { view } | Self::Remove { view } | Self::Reset { view } => id(view),
             Self::TraceAction { view, action } => id(view) && id(action),
+            Self::TraceRows { view, rows } => {
+                id(view) && !rows.is_empty() && rows.len() <= trace_view::MAX_ROWS
+            }
             Self::State { bytes, .. } => bytes.len() <= MAX_STATE_BYTES,
             _ => true,
         }
@@ -183,7 +199,10 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub struct Update {
     pub result: Result<Option<Reply>, Error>,
+    /// Unchanged state is omitted, as in replies to `TraceRows`.
     pub snapshot: Option<Snapshot>,
+    /// Cells per requested frame, only for a successful `TraceRows`.
+    pub trace_rows: Option<Vec<Vec<trace_view::Value>>>,
     pub closed: bool,
 }
 
@@ -264,6 +283,7 @@ impl Session {
                     let _ = updates.send(Update {
                         result: Err(error),
                         snapshot: None,
+                        trace_rows: None,
                         closed: true,
                     });
                 }
@@ -315,6 +335,7 @@ impl Session {
                 Some(Update {
                     result: Err(Error::Worker),
                     snapshot: None,
+                    trace_rows: None,
                     closed: true,
                 })
             }
@@ -328,6 +349,18 @@ impl Drop for Session {
         self.cancelled.store(true, Ordering::Release);
         self.tx.take();
     }
+}
+
+/// Panel plugins without service access. `receive_capture` is accepted only
+/// for Trace View rows: this session never opens a capture subscription, and
+/// rows additionally need [`Prepared::trace_rows`].
+#[must_use]
+pub fn supported(kind: Kind, capabilities: Capabilities) -> bool {
+    kind == Kind::Panel
+        && Capabilities {
+            receive_capture: false,
+            ..capabilities
+        } == Capabilities::default()
 }
 
 fn snapshot(
@@ -427,7 +460,9 @@ fn apply(
             workspace.show(&view)?;
             workspace.bind(host, service, &view, catalog)?;
         }
-        Operation::Save | Operation::Shutdown => return Err(Error::InvalidRequest),
+        Operation::TraceRows { .. } | Operation::Save | Operation::Shutdown => {
+            return Err(Error::InvalidRequest)
+        }
     }
     Ok(None)
 }
@@ -451,13 +486,12 @@ where
         stage_root,
         trust_path,
         workspace_file,
+        trace_rows,
     } = prepare()?;
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    if image.manifest().kind() != Kind::Panel
-        || image.manifest().capabilities() != Capabilities::default()
-    {
+    if !supported(image.manifest().kind(), image.manifest().capabilities()) {
         return Err(Error::UnsupportedPlugin);
     }
     refresh_trust(&trust, trust_path.as_deref())?;
@@ -543,6 +577,7 @@ where
             .send(Update {
                 result: Ok(None),
                 snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
+                trace_rows: None,
                 closed: false,
             })
             .is_err()
@@ -559,6 +594,31 @@ where
             refresh_trust(&trust, trust_path.as_deref())?;
             if cancelled.load(Ordering::Acquire) {
                 return Ok(false);
+            }
+            if let Operation::TraceRows { view, rows } = &operation {
+                let computed = match traces.as_ref().ok().and_then(Option::as_ref) {
+                    _ if !trace_rows => Err(Error::RowAccessDenied),
+                    None => Err(trace_view::Error::UnknownView.into()),
+                    Some(traces) => traces
+                        .rows(&mut host, service.as_mut(), view, rows)
+                        .map_err(Error::from),
+                };
+                let (result, trace_rows) = match computed {
+                    Ok(rows) => (Ok(None), Some(rows)),
+                    Err(error) => (Err(error), None),
+                };
+                if updates
+                    .send(Update {
+                        result,
+                        snapshot: None,
+                        trace_rows,
+                        closed: false,
+                    })
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                continue;
             }
             workspace.prune(&host, service.as_ref());
             let result = if matches!(operation, Operation::Save) {
@@ -582,6 +642,7 @@ where
                 .send(Update {
                     result,
                     snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
+                    trace_rows: None,
                     closed: false,
                 })
                 .is_err()
@@ -601,6 +662,7 @@ where
         let _ = updates.send(Update {
             result: Ok(None),
             snapshot: None,
+            trace_rows: None,
             closed: true,
         });
     }

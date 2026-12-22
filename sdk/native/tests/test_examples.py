@@ -75,6 +75,30 @@ class Examples(unittest.TestCase):
                         status, _, reply = self.invoke(lib, a, b"panel.describe")
                         self.assertEqual(status, 0)
                         self.assertEqual(len(json.loads(reply)["panels"]), 2)
+                    elif name == "trace-view":
+                        import json
+                        status, _, reply = self.invoke(lib, a, b"trace_view.describe")
+                        self.assertEqual(status, 0)
+                        view = json.loads(reply)["views"][0]
+                        self.assertEqual(view["id"], "checksum")
+                        frames = [(0x123, bytes([0xB0, 0x04, 0xB4])),
+                                  (0x200, b"\x01\x02\x04"), (0x123, b"")]
+                        chunk = struct.pack("<4sB3x3Q4I9Q", b"CXB2", 1, 0, 0, 0,
+                                            len(frames), 0, len(frames), 0, *([0] * 9))
+                        for sequence, (can_id, data) in enumerate(frames):
+                            chunk += struct.pack(
+                                "<QI4B4Q2I4B", sequence, 1, 0, 2, 0, 0, 1, 1, 1, 1,
+                                len(data), can_id, 0, len(data), 0, 0) + data
+                        request = struct.pack("<H", 8) + b"checksum" + chunk
+                        status, _, reply = self.invoke(lib, a, b"trace_view.rows", request)
+                        self.assertEqual(status, 0)
+                        self.assertEqual(json.loads(reply)["rows"], [
+                            ["OK", 12.0], [{"invalid": "expected 03"}, None], [None, None]])
+                        for bad in (request[:-1], request[:5], b"",
+                                    struct.pack("<H", 5) + b"other" + chunk):
+                            self.assertEqual(self.invoke(lib, a, b"trace_view.rows", bad)[0], 1)
+                        self.assertEqual(
+                            self.invoke(lib, a, b"trace_view.rows", request, capacity=20)[:2], (2, 0))
                     elif name == "format":
                         status, _, encoded = self.invoke(lib, a, b"format.encode", b"test")
                         self.assertEqual(status, 0)

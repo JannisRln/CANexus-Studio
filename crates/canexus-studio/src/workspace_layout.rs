@@ -87,12 +87,21 @@ pub(crate) struct TraceColumns {
         skip_serializing_if = "is_default_change_width"
     )]
     pub(crate) width_reference: f32,
+    /// Shared by all plugin-computed columns, which exist only while their
+    /// provider is active; not part of a saved layout.
+    #[serde(skip, default = "default_plugin_width")]
+    pub(crate) width_plugin: f32,
 }
 
 const DEFAULT_INTERPRETATION_WIDTH: f32 = 320.0;
 const DEFAULT_AGE_WIDTH: f32 = 80.0;
 const DEFAULT_STATUS_WIDTH: f32 = 110.0;
 const DEFAULT_CHANGE_WIDTH: f32 = 260.0;
+const DEFAULT_PLUGIN_WIDTH: f32 = 130.0;
+
+fn default_plugin_width() -> f32 {
+    DEFAULT_PLUGIN_WIDTH
+}
 
 fn default_change_width() -> f32 {
     DEFAULT_CHANGE_WIDTH
@@ -255,6 +264,7 @@ impl Default for TraceColumns {
             width_status: DEFAULT_STATUS_WIDTH,
             width_change: DEFAULT_CHANGE_WIDTH,
             width_reference: DEFAULT_CHANGE_WIDTH,
+            width_plugin: DEFAULT_PLUGIN_WIDTH,
         }
     }
 }
@@ -302,7 +312,8 @@ impl TraceColumns {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => false,
+            | Column::Reference
+            | Column::Plugin { .. } => false,
         }
     }
 
@@ -330,7 +341,8 @@ impl TraceColumns {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => None,
+            | Column::Reference
+            | Column::Plugin { .. } => None,
         }
     }
 
@@ -355,6 +367,7 @@ impl TraceColumns {
             Column::Status => self.width_status,
             Column::Change => self.width_change,
             Column::Reference => self.width_reference,
+            Column::Plugin { .. } => self.width_plugin,
         }
     }
 
@@ -379,6 +392,7 @@ impl TraceColumns {
             Column::Status => &mut self.width_status,
             Column::Change => &mut self.width_change,
             Column::Reference => &mut self.width_reference,
+            Column::Plugin { .. } => &mut self.width_plugin,
         }
     }
 

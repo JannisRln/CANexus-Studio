@@ -3,10 +3,12 @@
 //! to the existing Craft project workspace after explicit activation.
 
 use canexus_core::{
+    can::CanFrame,
+    event::Observed,
     plugin_host::{
         catalog::{Catalog, Provider},
         panel::{Control, Reply, Status, MAX_VIEWS},
-        trace_view, Capabilities, Kind, Requirement,
+        trace_view, Requirement,
     },
     plugin_package::{
         self,
@@ -27,10 +29,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::service_link::{LiveService, ServiceLink};
+use crate::{
+    service_link::{LiveService, ServiceLink},
+    trace_values::SharedValues,
+};
 
 mod j1939;
 mod maintenance;
@@ -301,9 +306,9 @@ fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
                 })
                 .collect();
             // The single-image preparation path cannot activate dependencies.
-            let eligible = manifest.kind() == Kind::Panel
-                && manifest.capabilities() == Capabilities::default()
+            let eligible = panel_session::supported(manifest.kind(), manifest.capabilities())
                 && manifest.dependencies().is_empty();
+            let reads_frames = manifest.capabilities().receive_capture;
             let [a, b, c] = pin.version();
             Row {
                 id,
@@ -314,7 +319,9 @@ fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
                     } else {
                         "Unapproved"
                     },
-                    if eligible {
+                    if eligible && reads_frames {
+                        "Panel or Trace View, asks to read Trace frames"
+                    } else if eligible {
                         "Command-only panel"
                     } else {
                         "Runtime integration not available"
@@ -331,7 +338,12 @@ fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
     Ok(ScanResult { rows, inventory })
 }
 
-fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel_session::Error> {
+fn prepare(
+    project: Project,
+    config: Config,
+    pin: Pin,
+    trace_rows: bool,
+) -> Result<Prepared, panel_session::Error> {
     let fail = panel_session::Error::Preparation;
     let paths = paths(&project, &config).map_err(fail)?;
     let target = Target::current().ok_or_else(|| fail("Unsupported target".into()))?;
@@ -363,6 +375,7 @@ fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel
         trust: Arc::new(RwLock::new(trust)),
         stage_root: paths.stage,
         trust_path: Some(paths.trust),
+        trace_rows,
     })
 }
 
@@ -452,6 +465,17 @@ impl ViewChange {
     }
 }
 
+/// Shortest time between two row requests to one provider. Its worker also
+/// serves panel commands and rechecks the local trust file every time.
+const ROWS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Displayed frames of one Trace whose plugin columns are outstanding.
+pub(crate) struct RowRequest {
+    pub(crate) plugin: String,
+    pub(crate) view: String,
+    pub(crate) rows: Vec<Observed<CanFrame>>,
+}
+
 /// One independently scheduled provider. A busy native callback cannot
 /// consume another provider's command slot or overwrite its view replies.
 struct ActivePanel {
@@ -465,6 +489,12 @@ struct ActivePanel {
     dock_replies: BTreeMap<String, BTreeMap<String, String>>,
     dock_errors: BTreeMap<String, String>,
     view_change: Option<ViewChange>,
+    /// Row request in flight. It is not a user operation: controls stay
+    /// enabled and one user operation may wait for it in `queued`.
+    computing: Option<(String, Vec<Observed<CanFrame>>)>,
+    queued: Option<(Operation, Option<(String, String)>)>,
+    rows_at: Option<Instant>,
+    rows_view: Option<String>,
 }
 
 impl ActivePanel {
@@ -480,14 +510,70 @@ impl ActivePanel {
             dock_replies: BTreeMap::new(),
             dock_errors: BTreeMap::new(),
             view_change: None,
+            computing: None,
+            queued: None,
+            rows_at: None,
+            rows_view: None,
         }
     }
 
+    /// Whether a user operation is outstanding.
     fn busy(&self) -> bool {
-        self.session.as_ref().is_some_and(Session::busy)
+        self.queued.is_some()
+            || (self.computing.is_none() && self.session.as_ref().is_some_and(Session::busy))
     }
 
-    fn poll(&mut self, capture: Option<&ServiceLink>) -> bool {
+    /// Ask for the values of the frames the Traces show, one view at a time
+    /// in turn. Returns whether values remain outstanding.
+    fn request_rows(&mut self, wanted: &[&RowRequest]) -> bool {
+        if wanted.is_empty() {
+            return self.computing.is_some();
+        }
+        let now = Instant::now();
+        let ready = self
+            .rows_at
+            .is_none_or(|last| now.duration_since(last) >= ROWS_INTERVAL);
+        let Some(session) = self.session.as_mut().filter(|session| !session.busy()) else {
+            return true;
+        };
+        if !ready {
+            return true;
+        }
+        let views: BTreeSet<_> = wanted.iter().map(|request| request.view.as_str()).collect();
+        let last = self.rows_view.as_deref().unwrap_or_default();
+        let view = views
+            .iter()
+            .find(|view| **view > last)
+            .or_else(|| views.first())
+            .map(|view| (*view).to_owned())
+            .unwrap_or_default();
+        // Traces sharing a view alternate, so none starves behind a live one.
+        let sharing: Vec<_> = wanted
+            .iter()
+            .filter(|request| request.view == view)
+            .collect();
+        let longest = sharing.iter().map(|request| request.rows.len()).max();
+        let mut rows: Vec<Observed<CanFrame>> = Vec::new();
+        for index in 0..longest.unwrap_or(0) {
+            for row in sharing.iter().filter_map(|request| request.rows.get(index)) {
+                if rows.len() < trace_view::MAX_ROWS && !rows.contains(row) {
+                    rows.push(*row);
+                }
+            }
+        }
+        let operation = Operation::TraceRows {
+            view: view.clone(),
+            rows: rows.clone(),
+        };
+        if session.submit(operation).is_ok() {
+            self.rows_at = Some(now);
+            self.rows_view = Some(view.clone());
+            self.computing = Some((view, rows));
+        }
+        true
+    }
+
+    fn poll(&mut self, id: &str, capture: Option<&ServiceLink>, values: &SharedValues) -> bool {
         if let Some(bound) = &self.bound_capture {
             let current = capture.and_then(ServiceLink::live);
             if !current.is_some_and(|live| live.same_session(bound) && live.is_alive()) {
@@ -496,6 +582,20 @@ impl ActivePanel {
             }
         }
         if let Some(update) = self.session.as_mut().and_then(Session::poll) {
+            if let Some((view, rows)) = self.computing.take().filter(|_| !update.closed) {
+                let mut values = values.borrow_mut();
+                match (update.result, update.trace_rows) {
+                    (Ok(_), Some(cells)) => values.insert(id, &view, rows, cells),
+                    (Err(error), _) => values.fail(id, &view, rows, &format!("{error:?}")),
+                    (Ok(_), None) => values.fail(id, &view, rows, "No values"),
+                }
+                if let Some((operation, reply)) = self.queued.take() {
+                    self.submit(operation, reply);
+                }
+                return true;
+            }
+            // The command may have changed how the plugin computes values.
+            values.borrow_mut().invalidate(id);
             if let Some(snapshot) = update.snapshot {
                 // A reply belongs to a renderer incarnation, not just its
                 // persistent view ID. Hide/rebind/removal must discard it.
@@ -566,6 +666,10 @@ impl ActivePanel {
         }
         .filter(|view| view.starts_with("dock-"))
         .map(str::to_owned);
+        if self.computing.is_some() && self.queued.is_none() {
+            self.queued = Some((operation, reply));
+            return;
+        }
         if let Some(session) = self.session.as_mut() {
             match session.submit(operation) {
                 Ok(()) => {
@@ -609,7 +713,7 @@ impl ActivePanel {
     /// Drop removed dock presentations only, across all pages, never the
     /// plugin runtime or views owned by the independent manager.
     pub(crate) fn prune_docked(&mut self, model: &WorkspaceDefinition) {
-        if self.session.as_ref().is_none_or(Session::busy) {
+        if self.session.is_none() || self.busy() {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -685,7 +789,7 @@ impl ActivePanel {
             ui.label(format!("Schema {}", binding.state_version));
         });
         let id = dock_view_id(widget);
-        let busy = self.session.as_ref().is_some_and(Session::busy);
+        let busy = self.busy();
         let mut operation = None;
         let mut reply = None;
         if busy {
@@ -911,6 +1015,10 @@ pub(crate) struct PluginUi {
     selected: Option<String>,
     scanned: bool,
     consent: bool,
+    /// Exact binary the user allows to read displayed Trace frames; used by
+    /// the next activation only.
+    frame_access: Option<Pin>,
+    trace_values: SharedValues,
     job: Option<ScanJob>,
     location_pickers: [crate::file_picker::FilePicker; 3],
     maintenance: maintenance::Maintenance,
@@ -941,6 +1049,8 @@ impl PluginUi {
             selected: None,
             scanned: false,
             consent: false,
+            frame_access: None,
+            trace_values: SharedValues::default(),
             job: None,
             location_pickers: Default::default(),
             maintenance: maintenance::Maintenance::default(),
@@ -973,8 +1083,10 @@ impl PluginUi {
     }
     fn retire_session(&mut self) {
         self.active.clear();
+        self.trace_values.borrow_mut().close_all();
         self.provider_messages.clear();
         self.consent = false;
+        self.frame_access = None;
     }
 
     /// Called by the application on capture start and final stop.
@@ -1053,9 +1165,11 @@ impl PluginUi {
         }
         let capture = self.capture.as_ref();
         let messages = &mut self.provider_messages;
+        let values = &self.trace_values;
         self.active.retain(|id, panel| {
-            let alive = panel.poll(capture);
+            let alive = panel.poll(id, capture, values);
             if !alive {
+                values.borrow_mut().close(id);
                 if let Some(message) = panel.message.take() {
                     messages.insert(id.clone(), message);
                 }
@@ -1101,14 +1215,17 @@ impl PluginUi {
         });
         let config = self.config.clone();
         let id = pin.id().to_owned();
+        let frames = self.frame_access.take().as_ref() == Some(&pin);
         // SAFETY: explicit local-owner consent is tied to the exact approved
         // pin; preparation rechecks identity and external protected staging.
         // Native code and its dependencies are trusted, not sandboxed.
-        match unsafe { Session::start_bound(move || prepare(project, config, pin), None, binding) }
-        {
+        match unsafe {
+            Session::start_bound(move || prepare(project, config, pin, frames), None, binding)
+        } {
             Ok(session) => {
                 self.active
                     .insert(id.clone(), ActivePanel::new(session, live));
+                self.trace_values.borrow_mut().open(&id, frames);
                 self.provider_messages.remove(&id);
                 self.message = None;
             }
@@ -1134,6 +1251,25 @@ impl PluginUi {
             .values()
             .filter_map(|panel| panel.snapshot.as_ref()?.trace_views.as_ref().ok()?.as_ref())
             .collect()
+    }
+
+    /// Computed plugin column values for drawing.
+    pub(crate) fn trace_values(&self) -> SharedValues {
+        SharedValues::clone(&self.trace_values)
+    }
+
+    /// Ask the providers for outstanding values of displayed frames. Returns
+    /// whether the caller should look again soon.
+    pub(crate) fn request_rows(&mut self, wanted: &[RowRequest]) -> bool {
+        let mut outstanding = false;
+        for (id, panel) in &mut self.active {
+            let own: Vec<_> = wanted
+                .iter()
+                .filter(|request| &request.plugin == id)
+                .collect();
+            outstanding |= panel.request_rows(&own);
+        }
+        outstanding
     }
 
     /// Explicit user request for a checked Trace View context action. The
@@ -1422,7 +1558,7 @@ impl PluginUi {
         if let Some(message) = &self.message {
             ds::status(ui, StatusKind::Error, message);
         }
-        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No capture or transmit permissions are available here.");
+        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No transmit permission or capture subscription is available here; reading displayed Trace frames needs separate consent.");
         ds::search_field(
             ui,
             "plugin-search",
@@ -1532,6 +1668,15 @@ impl PluginUi {
                             &mut self.consent,
                             "I trust this exact native binary, its dependencies and ABI, and control the protected local stage directory.",
                         );
+                        if manifest.capabilities().receive_capture {
+                            let mut allowed = self.frame_access.as_ref() == Some(pin);
+                            ds::checkbox(
+                                ui,
+                                &mut allowed,
+                                "Optional: until it is deactivated, this plugin may read the frames shown in Traces that use its view.",
+                            );
+                            self.frame_access = allowed.then(|| pin.clone());
+                        }
                     });
                     if ds::button(
                         ui,
@@ -2201,5 +2346,211 @@ mod tests {
         assert!(manager.widget_types().is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn plugin_columns_need_consent_and_never_block_user_commands() {
+        use canexus_core::{
+            can::{CanFrameFlags, CanId},
+            event::{ChannelId, EventDirection, RawEventId},
+            plugin_host::CONTRACT_VERSION,
+            time::{
+                ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality,
+                TimestampResolution,
+            },
+            SourceId,
+        };
+        use std::{fs, process::Command};
+
+        fn until(manager: &mut PluginUi, ctx: &egui::Context, done: impl Fn(&PluginUi) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                manager.poll(ctx);
+                if done(manager) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no response");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let frame = |sequence| Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            timestamp: EventTimestamp::new(
+                sequence,
+                ClockDomainId::new(1),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(0x100).unwrap(),
+                CanFrameFlags::CLASSIC,
+                2,
+                &[3, 4],
+            )
+            .unwrap(),
+        };
+
+        let base = tempfile::tempdir().unwrap();
+        let [checkout, package, stage, build] =
+            ["ecu", "plugins/example.echo", "stage", "build"].map(|name| base.path().join(name));
+        for directory in [&checkout, &package, &stage, &build] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = checkout.join("canexus.toml");
+        fs::write(
+            &file,
+            "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.\"example.echo\"]\nminimum=[1,0,0]\n",
+        )
+        .unwrap();
+        let target = Target::current().unwrap();
+        let library = build.join(target.filename());
+        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../canexus-plugin-native/tests/fixtures/trace_rows.rs"),
+            )
+            .arg("-o")
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&library).unwrap();
+        fs::write(package.join(target.filename()), &bytes).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 2,
+            "id": "example.echo",
+            "version": [1, 0, 0],
+            "host_contract": CONTRACT_VERSION,
+            "kind": "panel",
+            "capabilities": {
+                "discover_capture": false,
+                "read_capture_health": false,
+                "receive_capture": true
+            },
+            "actions": [
+                {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "trace_view.rows", "title": "Trace values", "max_request_bytes": 8192, "max_reply_bytes": 65536},
+                {"id": "about", "title": "About", "max_request_bytes": 0, "max_reply_bytes": 16}
+            ],
+            "artifacts": [{
+                "target": match target {
+                    Target::LinuxX86_64 => "linux-x86_64",
+                    Target::LinuxAarch64 => "linux-aarch64",
+                    Target::WindowsX86_64 => "windows-x86_64",
+                    Target::WindowsAarch64 => "windows-aarch64",
+                },
+                "size": bytes.len(),
+                "sha256": Sha256Digest::of(&bytes).to_string()
+            }]
+        });
+        fs::write(
+            package.join(plugin_package::MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let pin =
+            Pin::candidate(&plugin_package::inspect_package(&package).unwrap(), target).unwrap();
+        let mut store = Store::default();
+        store.approve(pin.clone()).unwrap();
+        let trust = base.path().join("trust.json");
+        fs::write(&trust, store.encode().unwrap()).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut manager = PluginUi::new();
+        manager.set_project(Some(&canexus_project::load(&file).unwrap()));
+        manager.config = Config {
+            root: base.path().join("plugins").display().to_string(),
+            trust: trust.display().to_string(),
+            stage: stage.display().to_string(),
+        };
+        manager.start_scan();
+        until(&mut manager, &ctx, |manager| manager.job.is_none());
+        assert!(manager.rows[0].activatable, "{}", manager.rows[0].status);
+        let request = |sequences: &[u64]| {
+            vec![RowRequest {
+                plugin: "example.echo".into(),
+                view: "values".into(),
+                rows: sequences.iter().map(|&sequence| frame(sequence)).collect(),
+            }]
+        };
+        for allowed in [false, true] {
+            manager.consent = true;
+            manager.frame_access = allowed.then(|| pin.clone());
+            manager.activate(pin.clone());
+            // Consent covers one activation only.
+            assert!(manager.frame_access.is_none());
+            until(&mut manager, &ctx, |manager| {
+                !manager.active["example.echo"].busy()
+            });
+            let view = manager.trace_catalogs()[0].views()[0].clone();
+            let values = manager.trace_values();
+            assert_eq!(
+                values
+                    .borrow()
+                    .cells("example.echo", &view)
+                    .wanted(&frame(1)),
+                allowed
+            );
+            assert_eq!(values.borrow().problem("example.echo").is_some(), !allowed);
+            if allowed {
+                assert!(manager.request_rows(&request(&[1, 2])));
+                // Computing is no user operation; a click meanwhile is kept.
+                assert!(!manager.active["example.echo"].busy());
+                assert!(manager.invoke_trace_action("example.echo", "values", "about"));
+                assert!(manager.active["example.echo"].busy());
+                until(&mut manager, &ctx, |manager| {
+                    !manager.active["example.echo"].busy()
+                });
+                assert_eq!(
+                    manager
+                        .trace_action_reply("example.echo", "values")
+                        .as_deref(),
+                    Some("about: Computed")
+                );
+                // The command discarded the values; ask again.
+                let shown = |manager: &PluginUi| {
+                    let values = manager.trace_values();
+                    let values = values.borrow();
+                    let cells = values.cells("example.echo", &view);
+                    (cells.text(0, &frame(1)), cells.text(1, &frame(1)))
+                };
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while shown(&manager).0 != "7" {
+                    manager.request_rows(&request(&[1]));
+                    manager.poll(&ctx);
+                    assert!(Instant::now() < deadline, "{:?}", shown(&manager));
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(shown(&manager), ("7".to_owned(), "1.50".to_owned()));
+                assert!(manager.active["example.echo"].last_reply.is_some());
+            }
+            manager
+                .active
+                .get_mut("example.echo")
+                .unwrap()
+                .submit(Operation::Shutdown, None);
+            until(&mut manager, &ctx, |manager| manager.active.is_empty());
+            assert!(!manager
+                .trace_values()
+                .borrow()
+                .cells("example.echo", &view)
+                .wanted(&frame(9)));
+        }
     }
 }

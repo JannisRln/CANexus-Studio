@@ -367,6 +367,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
     /// Pinned comparison reference of the view (REQ-TRACE-069).
     pub(crate) reference: Option<&'a canexus_core::event::Observed<canexus_core::can::CanFrame>>,
+    /// Computed columns of the drawn plugin view (REQ-TRACE-067).
+    pub(crate) plugin: Option<crate::trace_values::PluginCells<'a>>,
 }
 
 impl Default for ViewContext<'_> {
@@ -384,6 +386,7 @@ impl Default for ViewContext<'_> {
             timing: None,
             choices: &[],
             reference: None,
+            plugin: None,
         }
     }
 }

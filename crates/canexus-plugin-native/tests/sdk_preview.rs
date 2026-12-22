@@ -436,3 +436,85 @@ fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
         Err(AdapterError::Wire(wire::Error::Retired))
     );
 }
+
+#[test]
+#[ignore = "requires externally built SDK packages; run in native SDK CI"]
+fn sdk_trace_view_computes_columns_through_the_panel_session() {
+    use canexus_core::{
+        can::{CanFrame, CanFrameFlags, CanId},
+        event::{ChannelId, EventDirection, Observed, RawEventId},
+        plugin_host::trace_view::Value,
+        time::{EventTimestamp, TimestampOrigin, TimestampQuality},
+    };
+    use canexus_plugin_native::panel_session::{Operation, Prepared, Session, Update};
+
+    fn poll(session: &mut Session) -> Update {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(update) = session.poll() {
+                return update;
+            }
+            assert!(Instant::now() < deadline, "panel owner did not respond");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("installed");
+    fs::create_dir(&root).unwrap();
+    let stage_root = stage(directory.path());
+    let (store, image) = prepare("trace-view", &root);
+    let prepared = Prepared {
+        image: Arc::new(image),
+        trust: Arc::new(RwLock::new(store)),
+        stage_root,
+        trust_path: None,
+        workspace_file: None,
+        trace_rows: true,
+    };
+    // SAFETY: independently built repository-owned fixture and private stage.
+    let mut session = unsafe { Session::start(move || Ok(prepared), None) }.unwrap();
+    let catalog = poll(&mut session)
+        .snapshot
+        .unwrap()
+        .trace_views
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.views()[0].value_columns().count(), 2);
+    let data = [0xB0, 0x04, 0xB4];
+    let frame = Observed {
+        id: RawEventId {
+            source: SourceId::new(1),
+            sequence: 1,
+        },
+        channel: ChannelId::new(0),
+        timestamp: EventTimestamp::new(
+            1,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: CanFrame::new(
+            CanId::standard(0x123).unwrap(),
+            CanFrameFlags::CLASSIC,
+            3,
+            &data,
+        )
+        .unwrap(),
+    };
+    session
+        .submit(Operation::TraceRows {
+            view: "checksum".into(),
+            rows: vec![frame],
+        })
+        .unwrap();
+    let update = poll(&mut session);
+    assert_eq!(update.result, Ok(None));
+    assert_eq!(
+        update.trace_rows,
+        Some(vec![vec![Value::Text("OK".into()), Value::Number(12.0)]])
+    );
+    session.submit(Operation::Shutdown).unwrap();
+    assert!(poll(&mut session).closed);
+}
