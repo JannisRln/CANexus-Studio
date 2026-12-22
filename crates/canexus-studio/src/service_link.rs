@@ -26,11 +26,16 @@ use canexus_core::{
         TraceSelector, TxEndpoint, MAX_TRACE_PAGE, SERVICE_VERSION,
     },
     can::CanFrame,
+    dbc::{import::DbcMessage, DbcCatalog, DbcChannel, DbcSource},
+    event::ChannelId,
     plugin_host::ServiceAccess,
+    script_ipc::{ScriptAccess, ScriptCanChannel, ScriptTransmit, MAX_SCRIPT_CAN_CHANNELS},
     trace_history::TraceHistory,
     trace_query::RetainedView,
 };
 
+use crate::dbc_library::DbcSet;
+use crate::script_tx::ScriptTxQueue;
 use crate::tx_service::{describe, TraceView};
 
 /// Most requests the UI may have queued for the worker.
@@ -62,7 +67,7 @@ const ACTION_WAIT: Duration = Duration::from_millis(20);
 /// for short non-blocking calls.
 pub struct SharedService(Arc<SharedState>);
 
-struct SharedState {
+pub(crate) struct SharedState {
     service: Arc<Mutex<AppService>>,
     // Only the virtual explorer's existing client handles enter here. Each
     // service acquisition drains them before admitting another client, so
@@ -82,6 +87,13 @@ impl SharedState {
         for client in pending {
             service.disconnect(client);
         }
+    }
+}
+
+#[cfg(test)]
+impl SharedState {
+    pub(crate) fn app(&self) -> &Mutex<AppService> {
+        &self.service
     }
 }
 
@@ -118,7 +130,7 @@ impl SharedService {
 /// upgrades and every call then fails as a stale handle.
 #[derive(Clone)]
 pub struct LiveService {
-    service: Weak<SharedState>,
+    pub(crate) service: Weak<SharedState>,
     /// The project instance of the capture.
     pub project: ProjectHandle,
     /// The capture session (generation) of the worker.
@@ -126,6 +138,71 @@ pub struct LiveService {
     /// The virtual transmit endpoint of the session, `None` for a hardware
     /// capture (the virtual explorer never arms a real bus).
     pub virtual_endpoint: Option<TxEndpoint>,
+    pub scripts: Option<Arc<ScriptPort>>,
+}
+
+/// What the capture worker offers to scripts.
+pub struct ScriptPort {
+    /// Desktop channels with their transmit endpoint, if they can send.
+    pub channels: Vec<(u32, Option<TxEndpoint>)>,
+    /// The queue behind `canexus.send`.
+    pub transmit: Arc<ScriptTxQueue>,
+}
+
+/// Project facts that give measurement channels their names and DBCs.
+#[derive(Clone, Default)]
+pub(crate) struct ScriptChannels {
+    /// Logical project channels; the index is the desktop channel.
+    pub logical: Vec<String>,
+    /// Loaded DBCs in priority order.
+    pub dbcs: Arc<DbcSet>,
+}
+
+impl ScriptChannels {
+    /// Unique names of `channels`: the project's logical name, otherwise
+    /// `CAN1`, `CAN2`, … as in the rest of the application.
+    fn names(&self, channels: &[u32]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::with_capacity(channels.len());
+        for &channel in channels {
+            let mut name = usize::try_from(channel)
+                .ok()
+                .and_then(|index| self.logical.get(index))
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 128
+                        && name.trim() == *name
+                        && !name.chars().any(char::is_control)
+                })
+                .cloned()
+                .unwrap_or_else(|| format!("CAN{}", channel + 1));
+            while names.contains(&name) {
+                name = format!("CAN{}_{}", channel + 1, names.len());
+            }
+            names.push(name);
+        }
+        names
+    }
+}
+
+/// The enabled DBCs of one channel, in the priority order of the Trace.
+fn script_dbc(slots: &DbcSet, channel: ChannelId) -> Option<Arc<DbcCatalog<DbcMessage>>> {
+    let sources: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
+        .filter_map(|slot| {
+            let messages = slot.entry.messages.iter();
+            let messages = messages.map(|entry| (entry.can_id, (*entry.message).clone()));
+            DbcSource::new(slot.entry.id, true, messages).ok()
+        })
+        .collect();
+    if sources.is_empty() {
+        return None;
+    }
+    let scope = DbcChannel {
+        source: crate::capture::SOURCE,
+        channel,
+    };
+    DbcCatalog::new(scope, sources).ok().map(Arc::new)
 }
 
 impl LiveService {
@@ -142,6 +219,7 @@ impl LiveService {
             project,
             session,
             virtual_endpoint,
+            scripts: None,
         }
     }
 
@@ -151,22 +229,26 @@ impl LiveService {
         self.service.strong_count() > 0
     }
 
-    /// Supplies a read-only script binding to the existing capture service.
-    /// This does not start a capture, grant TX or keep the capture owner alive.
-    /// Only the known virtual fixture mapping is supported in this increment.
+    /// Adds the script route of the capture worker.
+    #[must_use]
+    pub fn with_scripts(mut self, scripts: ScriptPort) -> Self {
+        self.scripts = Some(Arc::new(scripts));
+        self
+    }
+
+    /// Binds one script to every channel of this measurement, with its DBC
+    /// and, where the channel can transmit, the approval to send
+    /// (DEV-DEC-072). Builds DBC indexes, so call it off the GUI thread. The
+    /// binding never starts a capture or keeps the capture owner alive.
     pub(crate) fn script_access(
         &self,
         expires_at: Instant,
-    ) -> Result<canexus_core::script_ipc::ScriptAccess, ErrorKind> {
-        use canexus_core::{
-            event::ChannelId,
-            script_ipc::{ScriptAccess, ScriptCanChannel},
-        };
-
-        if self.virtual_endpoint.is_none() {
-            return Err(ErrorKind::InvalidScope);
-        }
+        project: &ScriptChannels,
+    ) -> Result<ScriptAccess, ErrorKind> {
+        let port = self.scripts.as_ref().ok_or(ErrorKind::InvalidScope)?;
         let state = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
+        let numbers: Vec<u32> = port.channels.iter().map(|(channel, _)| *channel).collect();
+        let names = project.names(&numbers);
         Ok(ScriptAccess {
             service: Arc::clone(&state.service),
             project: self.project,
@@ -174,14 +256,22 @@ impl LiveService {
             expires_at,
             project_info: false,
             trace: false,
-            can_channels: (0..2)
-                .map(|channel| ScriptCanChannel {
-                    name: format!("virtual{channel}"),
+            can_channels: port
+                .channels
+                .iter()
+                .zip(names)
+                // A script binds at most eight channels; the first ones win.
+                .take(MAX_SCRIPT_CAN_CHANNELS)
+                .map(|(&(channel, transmit), name)| ScriptCanChannel {
+                    name,
                     source: crate::capture::SOURCE,
                     channel: ChannelId::new(channel),
-                    dbc: None,
+                    dbc: script_dbc(&project.dbcs, ChannelId::new(channel)),
+                    transmit,
                 })
                 .collect(),
+            queue_batches: crate::capture::SCRIPT_QUEUE_BATCHES,
+            transmit: Some(Arc::clone(&port.transmit) as Arc<dyn ScriptTransmit>),
         })
     }
 
@@ -1206,5 +1296,22 @@ mod tests {
         let service = &host.rig.service;
         host.worker.close(service);
         assert!(host.link.live().is_none());
+    }
+
+    #[test]
+    fn script_channels_use_project_names_and_stay_unique() {
+        let project = ScriptChannels {
+            logical: vec!["CAN2".into(), String::new()],
+            ..ScriptChannels::default()
+        };
+        let names = project.names(&[0, 1, 2]);
+        assert_eq!(names[0], "CAN2");
+        assert_ne!(names[1], "CAN2");
+        assert_eq!(names[2], "CAN3");
+        assert_eq!(
+            ScriptChannels::default().names(&[0, 1]),
+            ["CAN1".to_owned(), "CAN2".to_owned()]
+        );
+        assert!(script_dbc(&project.dbcs, ChannelId::new(0)).is_none());
     }
 }

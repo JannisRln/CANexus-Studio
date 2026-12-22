@@ -1,5 +1,6 @@
 //! User-local script selections and interpreter/editor paths.
-//! This store never contains trust grants, live handles or auto-run flags.
+//! Scripts of the project configuration run by default; this store only
+//! remembers which ones this user switched off (DEV-DEC-072).
 
 use canexus_project::{ProjectKey, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ const MAX_BYTES: u64 = 512 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Preferences {
-    pub enabled: Vec<String>,
+    pub disabled: Vec<String>,
     pub interpreter: String,
     pub editor: String,
 }
@@ -37,9 +38,9 @@ fn valid(value: &Preferences) -> bool {
             && !path.chars().any(char::is_control)
             && (path.is_empty() || Path::new(path).is_absolute())
     };
-    value.enabled.len() <= MAX_RESOURCES_PER_KIND
+    value.disabled.len() <= MAX_RESOURCES_PER_KIND
         && value
-            .enabled
+            .disabled
             .iter()
             .all(|entry| !entry.is_empty() && entry.len() <= MAX_RESOURCE_LEN)
         && path_valid(&value.interpreter)
@@ -96,7 +97,10 @@ fn location(dir: &Path, project: &Path) -> io::Result<(PathBuf, String)> {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    Ok((dir.join(format!("{hash:016x}.json")), key.as_str().into()))
+    Ok((
+        dir.join(format!("{hash:016x}.scripts.json")),
+        key.as_str().into(),
+    ))
 }
 
 pub(super) fn load(dir: &Path, project: &Path) -> io::Result<Option<Preferences>> {
@@ -165,7 +169,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preferences_are_local_project_scoped_and_never_grants() {
+    fn preferences_are_local_and_project_scoped() {
         let root = tempfile::tempdir().unwrap();
         let a = root.path().join("a");
         let b = root.path().join("b");
@@ -177,7 +181,7 @@ mod tests {
         fs::write(&pa, "project A").unwrap();
         fs::write(&pb, "project B").unwrap();
         let prefs = Preferences {
-            enabled: vec!["a.py".into()],
+            disabled: vec!["a.py".into()],
             ..Preferences::default()
         };
         save(&local, &pa, &prefs).unwrap();
@@ -186,8 +190,6 @@ mod tests {
         assert_eq!(fs::read_dir(&a).unwrap().count(), 1);
         assert!(save(&a.join("local"), &pa, &prefs).is_err());
         let (file, _) = location(&local, &pa).unwrap();
-        let original = fs::read_to_string(&file).unwrap();
-        assert!(!original.contains("approval"));
         fs::write(&file, "{}").unwrap();
         assert!(save(&local, &pa, &prefs).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{}");

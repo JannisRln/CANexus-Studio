@@ -3,10 +3,11 @@
 
 mod can_buffer;
 mod data_transport;
+mod transmit;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
-    SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
+    SessionHandle, TraceQuery, TraceSelector, TxEndpoint, SERVICE_VERSION,
 };
 use crate::can::{CanFormat, CanFrame, CanId};
 use crate::dbc::{
@@ -37,6 +38,8 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub use transmit::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+
 /// Internal IPC revision; independent of the application service revision.
 pub const IPC_VERSION: u16 = 1;
 /// Maximum request bytes, including the newline.
@@ -52,8 +55,9 @@ pub const MAX_SCRIPT_TRACE_ROWS: u32 = 64;
 /// Maximum logical CAN channels per managed worker.
 pub const MAX_SCRIPT_CAN_CHANNELS: usize = 8;
 
-/// Owner-selected access for one script process. No active operations exist
-/// in this version. All access is scoped to the supplied project/session.
+/// Owner-selected access for one script process. All access is scoped to the
+/// supplied project/session. Transmission exists only on channels whose
+/// `transmit` endpoint the owner approved, and only through `transmit`.
 pub struct ScriptAccess {
     pub service: Arc<Mutex<AppService>>,
     pub project: ProjectHandle,
@@ -63,6 +67,12 @@ pub struct ScriptAccess {
     pub trace: bool,
     /// Owner-selected logical CAN channels of the exact capture generation.
     pub can_channels: Vec<ScriptCanChannel>,
+    /// Batches each channel queue may hold before the newest are dropped and
+    /// counted for this worker only; must not exceed the session's limit.
+    pub queue_batches: usize,
+    /// Transmit queue of the measurement host; `None` makes every channel
+    /// receive-only.
+    pub transmit: Option<Arc<dyn ScriptTransmit>>,
 }
 
 /// A portable name mapped by the trusted host to one runtime CAN channel.
@@ -71,6 +81,8 @@ pub struct ScriptCanChannel {
     pub source: SourceId,
     pub channel: ChannelId,
     pub dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
+    /// Endpoint the owner approves for `canexus.send`; `None` is receive-only.
+    pub transmit: Option<TxEndpoint>,
 }
 
 struct PreparedState {
@@ -299,6 +311,8 @@ pub(super) struct Binding {
     tests: Option<Arc<Mutex<TestRun>>>,
     prepared: Option<PreparedControl>,
     messages: Mutex<MessageQueue>,
+    queue_batches: usize,
+    transmit: Option<Arc<dyn ScriptTransmit>>,
 }
 
 impl Binding {
@@ -360,6 +374,22 @@ impl Binding {
                     Permission::ReceiveCapture(channel.source),
                 )?;
             }
+            if access.transmit.is_some() {
+                for (index, channel) in access.can_channels.iter().enumerate() {
+                    let Some(endpoint) = channel.transmit.filter(|endpoint| {
+                        !access.can_channels[..index]
+                            .iter()
+                            .any(|prior| prior.transmit == Some(*endpoint))
+                    }) else {
+                        continue;
+                    };
+                    service.grant(
+                        client,
+                        Scope::Session(access.session.expect("validated CAN scope")),
+                        Permission::Transmit(endpoint),
+                    )?;
+                }
+            }
             Ok::<(), crate::app_service::ServiceError>(())
         })();
         if let Err(error) = grants {
@@ -368,11 +398,12 @@ impl Binding {
         }
         let requires_channel = access.can_channels.len() > 1;
         let mut events = Vec::with_capacity(access.can_channels.len());
+        let queue_batches = access.queue_batches.max(1);
         for channel in access.can_channels {
             let session = access.session.expect("validated CAN scope");
             let subscription = match service.capture(session) {
                 Some(StartedProvider::Can(capture)) => {
-                    capture.subscribe_channel(channel.source, channel.channel, 1)
+                    capture.subscribe_channel(channel.source, channel.channel, queue_batches)
                 }
                 _ => {
                     service.disconnect(client);
@@ -405,6 +436,8 @@ impl Binding {
             tests,
             prepared,
             messages: Mutex::new(MessageQueue::default()),
+            queue_batches,
+            transmit: access.transmit,
         })
     }
 
@@ -650,12 +683,12 @@ impl Binding {
     }
 
     fn receive_page(&self, query: CanQuery<'_>) -> Result<ReceivedCanPage, &'static str> {
-        let session = self.session.ok_or("invalid_scope")?;
+        let session = self.session.ok_or("no_measurement")?;
         let shared_service = self.service.upgrade().ok_or("unavailable")?;
         let began = Instant::now();
         let mut first = true;
         loop {
-            let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+            let service = transmit::lock_service(&shared_service)?;
             if self.closed.load(Ordering::Acquire) {
                 return Err("unknown_client");
             }
@@ -792,12 +825,12 @@ impl Binding {
         )? as usize;
         let wait = self.live_wait(params.timeout_ms)?;
         let began = Instant::now();
-        let session = self.session.ok_or("invalid_scope")?;
+        let session = self.session.ok_or("no_measurement")?;
         let shared_service = self.service.upgrade().ok_or("unavailable")?;
 
         let mut first = true;
         loop {
-            let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+            let service = transmit::lock_service(&shared_service)?;
             if self.closed.load(Ordering::Acquire) {
                 return Err("unknown_client");
             }
@@ -902,7 +935,7 @@ impl Binding {
     /// Inspect an authorized consumer without advancing its live cursor.
     /// The control stream remains usable during a blocking data wait.
     fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
-        let session = self.session.ok_or("invalid_scope")?;
+        let session = self.session.ok_or("no_measurement")?;
         let shared_service = self.service.upgrade().ok_or("unavailable")?;
         let service = shared_service.try_lock().map_err(|_| "unavailable")?;
         if self.closed.load(Ordering::Acquire) {
@@ -935,7 +968,7 @@ impl Binding {
             "capture_queue_occupied": status.pending_events != 0,
             "retained_events": retained,
             "peak_pending_batches": status.peak_pending_batches,
-            "queue_capacity_batches": 1,
+            "queue_capacity_batches": self.queue_batches,
         }))
     }
 
@@ -944,7 +977,8 @@ impl Binding {
             return Ok(json!([]));
         };
         let service = self.service.upgrade().ok_or("unavailable")?;
-        let service = service.try_lock().map_err(|_| "unavailable")?;
+        // Every run() starts with this query: ride out a short contention.
+        let service = transmit::lock_service(&service)?;
         if self.closed.load(Ordering::Acquire) {
             return Err("unknown_client");
         }
@@ -966,10 +1000,30 @@ impl Binding {
                     "source": state.channel.source.get(),
                     "channel": state.channel.channel.get(),
                     "dbc": state.channel.dbc.is_some(),
+                    "transmit": self.transmit.is_some() && state.channel.transmit.is_some(),
                 })
             })
             .collect();
         Ok(json!(channels))
+    }
+
+    /// Names of the channels whose DBC defines one signal, for handlers that
+    /// do not name a channel.
+    fn signal_channels(&self, key: &SignalSelector) -> Result<Value, &'static str> {
+        let events = self.events.lock().map_err(|_| "unavailable")?;
+        let selected = std::slice::from_ref(key);
+        let names: Vec<&str> = events
+            .iter()
+            .filter(|state| {
+                state
+                    .channel
+                    .dbc
+                    .as_ref()
+                    .is_some_and(|dbc| validate_signal_selection(dbc, selected).is_ok())
+            })
+            .map(|state| state.channel.name.as_str())
+            .collect();
+        Ok(json!(names))
     }
 
     fn execute(&self, request: &Request) -> Result<Value, &'static str> {
@@ -1008,6 +1062,18 @@ impl Binding {
                     .push(level, &params.text);
                 Ok(json!({}))
             }
+            "send" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.send(&params)?;
+                Ok(json!({}))
+            }
+            "send_signals" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.send_signals(&params)?;
+                Ok(json!({}))
+            }
             "project_info" => {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
@@ -1030,7 +1096,7 @@ impl Binding {
                 if !(1..=MAX_SCRIPT_TRACE_ROWS).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                let session = self.session.ok_or("invalid_scope")?;
+                let session = self.session.ok_or("no_measurement")?;
                 let selector =
                     params
                         .after
@@ -1067,6 +1133,11 @@ impl Binding {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
                 self.channels()
+            }
+            "signal_channels" => {
+                let key: SignalSelector =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.signal_channels(&key)
             }
             "subscription_stats" => {
                 let params: SubscriptionStatsParams =
@@ -2027,9 +2098,7 @@ mod tests {
                                 .unwrap()],
                             )
                             .unwrap(),
-                        )),
-                    }],
-                },
+                        )),transmit: None, }],queue_batches: 1, transmit: None, },
                 None,
             )
             .unwrap(),
@@ -2189,7 +2258,10 @@ mod tests {
                         source,
                         channel: ChannelId::new(1),
                         dbc: None,
+                        transmit: None,
                     }],
+                    queue_batches: 1,
+                    transmit: None,
                 },
                 None,
             )
@@ -2325,8 +2397,7 @@ mod tests {
                         name: "first".into(),
                         source: first,
                         channel: ChannelId::new(1),
-                        dbc: None,
-                    },
+                        dbc: None,transmit: None, },
                     ScriptCanChannel {
                         name: "second".into(),
                         source: second,
@@ -2345,10 +2416,8 @@ mod tests {
                                 .unwrap()],
                             )
                             .unwrap(),
-                        )),
-                    },
-                ],
-            },
+                        )),transmit: None, },
+                ],queue_batches: 1, transmit: None, },
             None,
         )
         .unwrap();

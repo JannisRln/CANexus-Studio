@@ -33,11 +33,25 @@ if not _offline:
     sys.stdin = open(os.devnull, encoding="utf-8")
 
 
+_ERROR_HINTS = {
+    "no_measurement": "no measurement is running; start it, then run the script",
+    "unknown_channel": "the measurement has no channel with this name; see canexus.channels()",
+    "channel_required": "several channels are possible; name one with channel=...",
+    "missing_dbc": "no DBC is assigned to this channel",
+    "unknown_signal": "no assigned DBC defines this message and signal",
+    "unknown_message": "the assigned DBC does not define this message",
+    "receive_only_channel": "the channel is not opened with Receive + Transmit",
+    "tx_stopped": "transmission was stopped; start the script again to send",
+    "tx_queue_full": "frames are sent faster than they can be transmitted",
+}
+
+
 class ScriptApiError(RuntimeError):
     """Stable error code returned by the host or detected by the SDK."""
 
     def __init__(self, code):
-        super().__init__(code)
+        hint = _ERROR_HINTS.get(code)
+        super().__init__(f"{code}: {hint}" if hint else code)
         self.code = code
 
 
@@ -359,6 +373,64 @@ def write(text, level="info"):
     _call("write", {"text": text, "level": level})
 
 
+_FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
+
+
+def _send_params(can_id, channel, extended, fd, brs):
+    signal_key(can_id, "_", extended=extended)
+    if type(fd) is not bool or type(brs) is not bool:
+        raise TypeError("fd and brs must be bool")
+    if brs and not fd:
+        raise ValueError("brs requires fd=True")
+    return {"can_id": can_id, "extended": extended, "fd": fd, "brs": brs,
+            **_channel_params(channel)}
+
+
+def send(can_id, data=b"", *, channel=None, extended=False, fd=False, brs=False,
+         remote=False, dlc=None):
+    """Send one CAN frame on a channel of the running measurement.
+
+    data is bytes or a list of integers (8 bytes, or a CAN FD length with
+    fd=True). dlc is only for remote frames. The channel is optional when only
+    one channel of the measurement can transmit. The call queues the frame and returns; the
+    sent frame is observed by handlers registered with direction="tx".
+
+    Raises ScriptApiError: "no_measurement", "receive_only_channel" (the channel is not opened
+    for transmission), "tx_stopped" (Stop all or disarm; start the script
+    again to send), "tx_queue_full" (sending faster than the bus).
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    if type(remote) is not bool:
+        raise TypeError("remote must be bool")
+    if isinstance(data, (str, int)):
+        raise TypeError("data must be bytes or a list of integers")
+    payload = list(bytes(data))
+    if len(payload) not in _FD_LENGTHS or (not fd and len(payload) > 8):
+        raise ValueError(f"invalid payload length {len(payload)}")
+    if remote and (fd or payload):
+        raise ValueError("a remote frame has no data and is never CAN FD")
+    if dlc is not None and (not remote or type(dlc) is not int or not 0 <= dlc <= 8):
+        raise ValueError("dlc must be 0..8 and is only valid for remote frames")
+    _call("send", {**params, "remote": remote, "dlc": dlc, "data": payload})
+
+
+def send_signals(can_id, signals, *, channel=None, extended=False, fd=False, brs=False):
+    """Send one DBC message from physical signal values, e.g. {"Speed": 50}.
+
+    The channel needs an assigned DBC. Bits of signals that are not named are
+    zero. Raises ScriptApiError like send, plus "missing_dbc",
+    "unknown_message", "unknown_signal" and "invalid_signal_value".
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    if not isinstance(signals, dict) or not 1 <= len(signals) <= 64:
+        raise ValueError("signals must be a dict with 1..64 values")
+    values = []
+    for name, value in signals.items():
+        signal_key(can_id, name, extended=extended)
+        values.append((name, float(value)))
+    _call("send_signals", {**params, "signals": values})
+
+
 def trace(limit=64, *, after=None):
     """Read a bounded trace page from the host-selected capture generation."""
     if type(limit) is not int or not 1 <= limit <= 64:
@@ -371,6 +443,11 @@ def trace(limit=64, *, after=None):
 def channels():
     """List currently authorized logical CAN channels and their runtime mapping."""
     return _call("channels", {})
+
+
+def _signal_channels(key):
+    can_id, extended, name = key
+    return _call("signal_channels", {"can_id": can_id, "extended": extended, "name": name})
 
 
 def _channel_params(channel):
@@ -851,9 +928,43 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
-    def __init__(self):
+    def __init__(self, list_channels=None, find_signal=None):
         self._handlers = []
         self._running = False
+        # Host queries that let handlers without a channel observe all of them.
+        self._list_channels = list_channels
+        self._find_signal = find_signal
+
+    def _available(self):
+        """Names of all measurement channels, or None if there is no choice."""
+        if self._list_channels is None:
+            return None
+        names = tuple(entry["name"] for entry in self._list_channels())
+        return names if len(names) > 1 else None
+
+    def _run_explicit(self, kwargs):
+        """Explicit frame callbacks without a channel receive every channel."""
+        single = ("signals", "cache", "on_signal", "on_signal_loss")
+        live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
+        names = None
+        if (live and kwargs.get("channel") is None
+                and all(kwargs.get(name) is None for name in single)):
+            names = self._available()
+        if names is None:
+            return run(**kwargs)
+        options = {key: value for key, value in kwargs.items()
+                   if key not in ("channel", *single)}
+        options["stop_check_ms"] = options.pop("poll_ms", 20)
+        on_loss = options.pop("on_loss", None)
+        if on_loss is not None:
+            totals = {}
+
+            def total_loss(name, total):
+                totals[name] = total
+                return on_loss(sum(totals.values()))
+
+            options["on_loss"] = total_loss
+        return run_can_channels(names, **options)
 
     @staticmethod
     def _validate_handler(function):
@@ -934,9 +1045,27 @@ class _EventRegistry:
                               self._period(timeout_ms))
 
     def run(self, **kwargs):
-        """Run registered handlers, or delegate unchanged to the legacy API."""
+        """Dispatch events until the measurement ends or stop() returns true.
+
+        See _run. The end of the measurement is a normal return, so code
+        after canexus.run() can clean up.
+        """
+        try:
+            return self._run(**kwargs)
+        except ScriptApiError as error:
+            if error.code != "stale_handle":
+                raise
+            return None
+
+    def _run(self, **kwargs):
+        """Dispatch events until the measurement ends or stop() returns true.
+
+        Handlers without a channel observe every channel of the measurement;
+        run(channel=...) restricts them to one. Without registered handlers
+        the explicit callbacks of the call are used.
+        """
         if not self._handlers:
-            return run(**kwargs)
+            return self._run_explicit(kwargs)
         if self._running:
             raise RuntimeError("event loop already running")
         allowed = {"channel", "stop", "poll_ms", "batch_size", "max_bytes",
@@ -955,11 +1084,35 @@ class _EventRegistry:
         channels = tuple(dict.fromkeys(h[1] for h in handlers if h[1] is not None))
         if channel is not None and any(name != channel for name in channels):
             raise ValueError("run(channel=...) conflicts with registered channels")
+        available = None
+        if channel is None and any(h[0] != "timer" and h[1] is None for h in handlers):
+            available = self._available()
+
+        def route(handler):
+            kind, name, key = handler[:3]
+            if kind == "timer":
+                return ()
+            if name is not None or available is None:
+                return (name,)
+            if kind in ("signal", "change"):
+                found = tuple(self._find_signal(key))
+                if not found:
+                    raise ScriptApiError("unknown_signal")
+                return found
+            return available
+
+        routes = tuple(route(handler) for handler in handlers)
+        # Callback arguments follow the script, not the number of channels
+        # the measurement happens to have.
+        loss_by_channel = len(channels) > 1
+        channels = tuple(dict.fromkeys(
+            name for names in routes for name in names if name is not None))
         multi = len(channels) > 1
+        losses = {}
         if multi:
             if len(channels) > 8:
                 raise ValueError("select at most 8 logical channels")
-            if any(h[0] != "timer" and h[1] is None for h in handlers):
+            if any(None in names for names in routes):
                 raise ValueError("multi-channel handlers require explicit logical channels")
         else:
             channel = channel if channel is not None else next(iter(channels), None)
@@ -968,7 +1121,8 @@ class _EventRegistry:
             return (name, key) if multi else key
 
         signal_keys = tuple(dict.fromkeys(
-            identity(h[1], h[2]) for h in handlers if h[0] in ("signal", "change")
+            identity(name, h[2]) for h, names in zip(handlers, routes)
+            if h[0] in ("signal", "change") for name in names
         ))
         if len(signal_keys) > 16:
             raise ValueError("at most 16 distinct selected signals")
@@ -981,12 +1135,10 @@ class _EventRegistry:
         frame_handlers = {}
         signal_handlers = {}
         for i, handler in enumerate(handlers):
-            kind, name, key, _, _, _ = handler
-            key = identity(name, key)
-            if kind in ("message", "timeout"):
-                frame_handlers.setdefault(key, []).append(i)
-            elif kind in ("signal", "change"):
-                signal_handlers.setdefault(key, []).append(i)
+            kind = handler[0]
+            index = frame_handlers if kind in ("message", "timeout") else signal_handlers
+            for name in routes[i]:
+                index.setdefault(identity(name, handler[2]), []).append(i)
         periods = {i: h[4] / 1000 for i, h in enumerate(handlers)
                    if h[4] is not None}
         if loss_handler is not None and not (frame_handlers or signal_keys):
@@ -1062,13 +1214,14 @@ class _EventRegistry:
             reset_previous(name)
             now = time.monotonic()
             for i in tuple(deadlines):
-                if handlers[i][0] == "timeout" and (not multi or handlers[i][1] == name):
+                if handlers[i][0] == "timeout" and (not multi or name in routes[i]):
                     deadlines[i] = now + periods[i]
             if loss_handler is not None and not stopped():
-                if multi:
+                if loss_by_channel:
                     self._invoke(loss_handler, name, total)
                 else:
-                    self._invoke(loss_handler, total)
+                    losses[name] = total
+                    self._invoke(loss_handler, sum(losses.values()))
 
         def dispatch_loss(total):
             dispatch_channel_loss(channel, total)
@@ -1120,7 +1273,7 @@ class _EventRegistry:
             self._running = False
 
 
-_events = _EventRegistry()
+_events = _EventRegistry(channels, _signal_channels)
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -1130,6 +1283,8 @@ sdk.ScriptApiError = ScriptApiError
 sdk.ping = ping
 sdk.project_info = project_info
 sdk.write = write
+sdk.send = send
+sdk.send_signals = send_signals
 sdk.trace = trace
 sdk.channels = channels
 sdk.subscription_stats = subscription_stats

@@ -274,6 +274,8 @@ Tests: fixed-width serialization of full 64-byte FD, remote frame, exact u64 met
 
 ## Desktop Script Manager (DEV-042, twelfth increment)
 
+> Approval, live mode, auto-start and saving of local settings are superseded by [scripts as measurement nodes](#scripts-as-measurement-nodes-2026-12-22).
+
 Owner request 2026-12-09: implement desktop script integration, enable/disable and useful controls. The built-in catalog exposes `builtin.scripts` ("Script Manager"). The project-wide controller is owned by ProjectUi, not the widget. Multiple views refer to the same controller, and closing/moving/duplicating the widget does not start, stop, or duplicate a worker. No default page or widget is created. Source references come from the existing portable `[resources].scripts` array. The manager adds/removes references through the existing format-preserving WorkspaceEdit service, with exact manifest conflict checks and no source creation/deletion. Only existing project-local Python files can be added; reference edits are disabled while scripts or measurement run. Retained script selections/results survive reference changes. The source path is resolved from the opened project and checked on the background control thread before launch/editor invocation; unresolved or non-Python paths cannot execute. No filesystem scan automatically discovers/executes scripts.
 
 - Enable/disable individual scripts or all scripts; disable and Stop all fence queued launches and request cancellation through per-run atomic flags, independent of bounded command queue capacity.
@@ -526,3 +528,70 @@ combined registry d4d64bf0 (12072 chars), combined wait/loop 8dcb82cf (7457 char
 No local full checkout/Cargo/Rustfmt, hardware, independent review or measured
 performance claim. #453 remains draft and depends on #443, #448 and #451.
 Fresh combined-head CI and integration reconciliation are required.
+
+## Scripts as measurement nodes (2026-12-22)
+
+[DEV-DEC-072](DECISIONS.md). A script listed in `[resources].scripts` behaves
+like a CAPL node: it starts with the measurement, reacts to events, may send
+and ends with the measurement. Opening a project starts nothing.
+
+```python
+import canexus
+
+@canexus.on_message(can_id=0x123)
+def received(frame):
+    canexus.send(0x321, frame["data"], channel=frame["logical_channel"])
+
+@canexus.on_timer(interval_ms=100)
+def cyclic():
+    canexus.send_signals(0x200, {"Speed": 50}, channel="CAN1")
+
+canexus.run()
+```
+
+**Channels.** `canexus.channels()` lists all channels of the measurement with
+their logical project names (`CAN1`, `CAN2`, … without a project mapping),
+whether a DBC is assigned and whether they can transmit. A handler without
+`channel` observes every channel; a signal handler every channel whose DBC
+defines the signal; a timeout handler reports a message seen on no channel.
+`canexus.run(channel=...)` only narrows this. `on_loss(total)` is one sum
+unless the script itself names several channels. A script sees the first
+eight channels of a larger measurement.
+
+**Sending.** `send(can_id, data)` and `send_signals(can_id, values)` queue one
+frame. The channel may be omitted when exactly one can transmit. Hardware
+channels need the mode "Receive + Transmit" in the measurement setup. The
+frame passes three checks: the script's approval when it is queued, the same
+approval again in the capture worker, and the ordinary transmit engine with
+its exclusive CANopen and XCP phases. All scripts share a queue of 256 frames
+of their own, so they cannot block the Send panel; the worker starts at most
+16 per pass. A frame refused by the engine is reported in the transmit log.
+
+| `ScriptApiError.code` | Meaning |
+|---|---|
+| `no_measurement` | The script runs without a measurement |
+| `receive_only_channel` | The channel is not opened for transmission |
+| `channel_required` | Several channels can transmit; name one |
+| `tx_stopped` | Stop all or disarm; start the script again to send |
+| `tx_queue_full` | Sending faster than the bus accepts |
+| `missing_dbc`, `unknown_message`, `unknown_signal`, `invalid_signal_value` | `send_signals` cannot encode the message |
+
+**Stopping.** Stop all and disarm discard queued frames and withdraw the
+transmit approval of running scripts; receiving continues. `canexus.run()`
+returns normally when the measurement ends.
+
+**Editors.** The module `canexus` exists only inside a running script.
+`canexus.pyi` describes it for VS Code (Pylance) and other editors. Studio
+writes it to `scripts/` of a new project, and next to the scripts when the
+script list is saved or a script is opened in the editor. It contains no code
+and is never used by a run. Pyright resolves it without a message for scripts in a
+subfolder of the opened folder; directly in the opened folder it adds the
+harmless hint `reportMissingModuleSource`. A file without the generated first line is the
+user's and is not touched. `test_script_stub.py` keeps names and parameters
+equal to the worker's.
+
+**Local settings.** Interpreter, editor and switched-off scripts are stored per
+user and project, outside the project, half a second after a change.
+
+**Limits.** Scripts are ordinary Python with the rights of the user, not a
+sandbox. Timers are Python timers without a real-time guarantee.

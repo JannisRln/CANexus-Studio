@@ -37,12 +37,13 @@ use std::{
 };
 
 use crate::file_picker::{browse_button, project_relative, FileFilter, FilePicker};
-use crate::service_link::LiveService;
+use crate::service_link::{LiveService, ScriptChannels};
 use crate::trigger_host::ScriptOutcome;
 use crate::write_console::{RunLines, Severity};
 
 mod preferences;
 use preferences::Preferences;
+pub(crate) mod stub;
 
 /// Python scripts only; the chosen file must lie inside the project folder.
 const PYTHON_FILTER: FileFilter = FileFilter {
@@ -52,7 +53,13 @@ const PYTHON_FILTER: FileFilter = FileFilter {
 const QUEUE: usize = 16;
 const LOG_BYTES: usize = 32 * 1024;
 const TICK: Duration = Duration::from_millis(50);
+/// Quiet time before changed local settings are stored.
+const PREFERENCE_DELAY: Duration = Duration::from_millis(500);
+/// Lease of a run without measurement.
 const LEASE: Duration = Duration::from_secs(3600);
+/// Lease of a run in a measurement. The end of the measurement ends the
+/// script; the lease only bounds a lost owner.
+const LIVE_LEASE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RunView {
@@ -124,7 +131,7 @@ struct Start {
     input: ProjectInput,
     relative: String,
     interpreter: PathBuf,
-    live: Option<LiveService>,
+    live: Option<(LiveService, ScriptChannels)>,
     tests: Option<TestSelection>,
     limits: TestLimits,
     ticket: Ticket,
@@ -156,11 +163,15 @@ struct PreferenceRequest {
 enum Request {
     Start(Box<Start>),
     Edit(Edit),
+    /// Places `canexus.pyi` next to these project scripts.
+    Stubs(Arc<AtomicBool>, Vec<ProjectInput>),
     Preferences(PreferenceRequest),
 }
 
 struct Running {
     ticket: Ticket,
+    /// The measurement of a live run; its end is no script failure.
+    live: Option<LiveService>,
     view: RunView,
     /// Write Console source name, `Script: <file>`.
     source: String,
@@ -299,6 +310,8 @@ impl ControllerScope {
             project_info: false,
             trace: false,
             can_channels: Vec::new(),
+            queue_batches: 1,
+            transmit: None,
         }
     }
 }
@@ -310,9 +323,10 @@ fn launch(scope: &mut ControllerScope, start: Start) -> Result<Running, String> 
     // Revalidate the actual project input on the control worker, including
     // symlinks/reparse points, immediately before core path validation.
     start.input.open().map_err(|error| error.to_string())?;
+    let live = start.live.as_ref().map(|(live, _)| live.clone());
     let access = match &start.live {
-        Some(live) => live
-            .script_access(Instant::now() + LEASE)
+        Some((live, channels)) => live
+            .script_access(Instant::now() + LIVE_LEASE, channels)
             .map_err(|error| format!("Live measurement: {error:?}"))?,
         None => scope.offline_access(),
     };
@@ -355,19 +369,21 @@ fn launch(scope: &mut ControllerScope, start: Start) -> Result<Running, String> 
         ..RunView::default()
     };
     start.ticket.publish(&view);
-    let name = start
-        .relative
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(start.relative.as_str());
     Ok(Running {
         ticket: start.ticket,
+        live,
         view,
-        source: format!("Script: {name}"),
+        source: script_source(&start.relative),
         lines: RunLines::default(),
         end_reported: false,
         messages_dropped: 0,
     })
+}
+
+/// Write Console source name of a script.
+fn script_source(relative: &str) -> String {
+    let name = relative.rsplit(['/', '\\']).next().unwrap_or(relative);
+    format!("Script: {name}")
 }
 
 fn append_tail(buffer: &mut Vec<u8>, chunk: &[u8], evicted: &mut u64) {
@@ -488,6 +504,11 @@ fn update_run(
         Ok(state) => {
             run.view.state = match state {
                 ScriptState::Exited { success: true, .. } => "Finished".into(),
+                ScriptState::Exited { .. }
+                    if run.live.as_ref().is_some_and(|live| !live.is_alive()) =>
+                {
+                    "Stopped (measurement ended)".into()
+                }
                 ScriptState::Exited { code, .. } => format!("Failed (exit {code:?})"),
                 ScriptState::Cancelled => {
                     format!("Stopped ({:?})", engine.stop_reason(id).ok().flatten())
@@ -536,6 +557,18 @@ fn update_run(
     !run.view.busy
 }
 
+/// Gives editors the script API. Failing only costs completion.
+fn install_stub(input: &ProjectInput, outbox: &ConsoleOutbox) {
+    // The same containment check as a launch: never follow a link outside.
+    if input.open().is_err() {
+        return;
+    }
+    if let Some(Err(error)) = input.path().parent().map(stub::install) {
+        let text = format!("Editor information (canexus.pyi) not written: {error}");
+        outbox.push(Severity::Warning, "Script", text, true);
+    }
+}
+
 fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbox: &ConsoleOutbox) {
     let mut scope: Option<ControllerScope> = None;
     let mut runs = BTreeMap::<u64, Running>::new();
@@ -545,6 +578,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
             Ok(Request::Start(start)) => {
                 let ticket = start.ticket.clone();
                 let id = start.id;
+                let source = script_source(&start.relative);
                 if runs.len() >= MAX_SCRIPT_SESSIONS {
                     ticket.fail("Worker limit reached (16); stop another script");
                 } else {
@@ -566,7 +600,13 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
                         Ok(run) => {
                             runs.insert(id, run);
                         }
-                        Err(error) => ticket.fail(error),
+                        Err(error) => {
+                            if !ticket.stopped() {
+                                let text = format!("Not started: {error}");
+                                outbox.push(Severity::Error, &source, text, true);
+                            }
+                            ticket.fail(error);
+                        }
                     }
                 }
             }
@@ -586,6 +626,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
                             if !edit.project_open.load(Ordering::Acquire) {
                                 return Err("Project was closed before editor launch".into());
                             }
+                            install_stub(&edit.input, outbox);
                             Command::new(&edit.editor)
                                 .arg(edit.input.path())
                                 .spawn()
@@ -600,6 +641,13 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
                     Err(error) => format!("Editor: {error}"),
                 };
                 *edit.ticket.lock().unwrap_or_else(PoisonError::into_inner) = notice;
+            }
+            Ok(Request::Stubs(project_open, inputs)) => {
+                for input in inputs {
+                    if project_open.load(Ordering::Acquire) {
+                        install_stub(&input, outbox);
+                    }
+                }
             }
             Ok(Request::Preferences(request)) => {
                 let result = if !request.project_open.load(Ordering::Acquire) {
@@ -725,7 +773,11 @@ pub(crate) struct ScriptUi {
     project_file: Option<PathBuf>,
     preferences_dir: Option<PathBuf>,
     preference_job: Option<(bool, mpsc::Receiver<PreferenceResult>)>,
+    /// Last loaded or stored state; `None` until the record was read, so an
+    /// unreadable record is never replaced.
     saved_preferences: Option<Preferences>,
+    /// A change waiting to settle before it is stored.
+    changed_preferences: Option<(Preferences, Instant)>,
     rows: Vec<Row>,
     selected: Option<usize>,
     filter: String,
@@ -741,9 +793,11 @@ pub(crate) struct ScriptUi {
     interpreter: String,
     editor: String,
     editor_picker: crate::file_picker::FilePicker,
-    approved: bool,
-    use_live: bool,
     live: Option<LiveService>,
+    /// Names and DBCs of the measurement channels.
+    channels: ScriptChannels,
+    /// Scripts still to start with the current measurement.
+    autostart: BTreeSet<String>,
     blocked_live: Option<LiveService>,
     worker: Option<Worker>,
     console: Arc<ConsoleOutbox>,
@@ -772,13 +826,13 @@ impl ScriptUi {
         self.editor_picker = Default::default();
         self.browse_error = None;
         self.blocked_live = self.live.take().or(self.blocked_live.take());
-        self.approved = false;
-        self.use_live = false;
+        self.autostart.clear();
         self.selected = None;
         self.notice.clear();
         self.editor_notice = None;
         self.preference_job = None;
         self.saved_preferences = None;
+        self.changed_preferences = None;
         self.interpreter.clear();
         self.editor.clear();
         self.project_file = project.map(|project| project.instance.project_file().to_path_buf());
@@ -814,11 +868,13 @@ impl ScriptUi {
                             .collect();
                         Some(parts?.join("/"))
                     });
+                    let input_ok = input.is_some() && relative.is_some();
                     rows.push(Row {
                         expression: expression.clone(),
                         input,
                         relative,
-                        enabled: false,
+                        // Listing a script in canexus.toml approves it.
+                        enabled: input_ok,
                         run: None,
                         cases: BTreeSet::new(),
                     });
@@ -869,14 +925,24 @@ impl ScriptUi {
         }
         self.new_reference.clear();
         self.saving_references = false;
-        self.approved = false;
         self.notice = notice;
+        let inputs: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.runnable())
+            .filter_map(|row| row.input.clone())
+            .collect();
+        if !inputs.is_empty() {
+            let request = Request::Stubs(Arc::clone(&self.project_open), inputs);
+            if let Err(error) = self.worker().and_then(|worker| worker.send(request)) {
+                self.notice = error;
+            }
+        }
     }
 
     fn queue_references(&mut self, references: Vec<String>) {
         self.pending_references = Some(references);
         self.saving_references = true;
-        self.approved = false;
         self.notice =
             "Unsaved script references — use Save Project or Discard Project Changes".into();
     }
@@ -886,7 +952,7 @@ impl ScriptUi {
     }
 
     pub(crate) fn set_live(&mut self, live: Option<LiveService>) {
-        let live = live.filter(|live| live.virtual_endpoint.is_some() && live.is_alive());
+        let live = live.filter(LiveService::is_alive);
         if self
             .blocked_live
             .as_ref()
@@ -908,17 +974,72 @@ impl ScriptUi {
                     }
                 }
             }
-            self.approved = false;
+            // Scripts run with the measurement, like CAPL nodes.
+            self.autostart = if live.is_some() {
+                self.enabled_expressions()
+            } else {
+                BTreeSet::new()
+            };
             self.live = live;
+        }
+    }
+
+    pub(crate) fn set_channels(&mut self, channels: ScriptChannels) {
+        self.channels = channels;
+    }
+
+    fn enabled_expressions(&self) -> BTreeSet<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| row.expression.clone())
+            .collect()
+    }
+
+    /// Starts the enabled scripts of a new measurement once the local
+    /// preferences are known and workers of the previous one are gone.
+    fn poll_autostart(&mut self, ctx: &egui::Context) {
+        if self.autostart.is_empty() {
+            return;
+        }
+        let loading = self.preference_job.as_ref().is_some_and(|job| job.0);
+        let ending = self
+            .rows
+            .iter()
+            .filter_map(|row| row.run.as_ref())
+            .any(|run| run.stopped() && run.busy());
+        if loading || ending || self.saving_references {
+            ctx.request_repaint_after(TICK);
+            return;
+        }
+        for expression in std::mem::take(&mut self.autostart) {
+            let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| row.expression == expression && row.enabled)
+            else {
+                continue;
+            };
+            let result = if self.rows[index].busy() {
+                Err("already running without the measurement; run it again".into())
+            } else {
+                self.start(index, None)
+            };
+            if let Err(error) = result {
+                let text = format!("Not started with the measurement: {error}");
+                self.console
+                    .push(Severity::Error, &script_source(&expression), text, true);
+                self.notice = format!("{expression}: {error}");
+            }
         }
     }
 
     fn current_preferences(&self) -> Preferences {
         Preferences {
-            enabled: self
+            disabled: self
                 .rows
                 .iter()
-                .filter(|row| row.enabled)
+                .filter(|row| row.runnable() && !row.enabled)
                 .map(|row| row.expression.clone())
                 .collect(),
             interpreter: self.interpreter.trim().into(),
@@ -969,17 +1090,47 @@ impl ScriptUi {
                     self.interpreter.clone_from(&value.interpreter);
                     self.editor.clone_from(&value.editor);
                     for row in &mut self.rows {
-                        row.enable(value.enabled.contains(&row.expression));
+                        row.enable(!value.disabled.contains(&row.expression));
                     }
                 }
-                self.saved_preferences = value;
-                self.approved = false;
+                self.saved_preferences = Some(value.unwrap_or_default());
             }
-            Ok(value) => {
-                self.saved_preferences = value;
-                self.notice = "Local script preferences saved (no trust or auto-run)".into();
-            }
+            Ok(value) => self.saved_preferences = value,
             Err(error) => self.notice = format!("Script preferences: {error}"),
+        }
+    }
+
+    /// Stores local changes by themselves shortly after the last edit.
+    fn save_changed_preferences(&mut self, ctx: &egui::Context) {
+        let Some(saved) = &self.saved_preferences else {
+            return;
+        };
+        if self.preference_job.is_some() {
+            return;
+        }
+        let current = self.current_preferences();
+        if current == *saved {
+            self.changed_preferences = None;
+            return;
+        }
+        match &self.changed_preferences {
+            Some((changed, since)) if *changed == current => {
+                let settled = since.elapsed();
+                if settled < PREFERENCE_DELAY {
+                    ctx.request_repaint_after(PREFERENCE_DELAY - settled);
+                    return;
+                }
+                self.changed_preferences = None;
+                // One attempt per change; a failure is shown, not repeated.
+                self.saved_preferences = Some(current.clone());
+                if let Err(error) = self.request_preferences(PreferenceAction::Save(current)) {
+                    self.notice = format!("Script preferences: {error}");
+                }
+            }
+            _ => {
+                self.changed_preferences = Some((current, Instant::now()));
+                ctx.request_repaint_after(PREFERENCE_DELAY);
+            }
         }
     }
 
@@ -990,13 +1141,13 @@ impl ScriptUi {
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         self.poll_preferences(ctx);
+        self.save_changed_preferences(ctx);
         if self
             .worker
             .as_ref()
             .is_some_and(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished))
         {
             self.worker = None;
-            self.approved = false;
             for row in &self.rows {
                 if let Some(ticket) = &row.run {
                     if ticket.busy() {
@@ -1008,6 +1159,7 @@ impl ScriptUi {
         if self.rows.iter().any(Row::busy) {
             ctx.request_repaint_after(TICK);
         }
+        self.poll_autostart(ctx);
         if let Some(notice) = &self.editor_notice {
             let ready = notice
                 .try_lock()
@@ -1044,26 +1196,28 @@ impl ScriptUi {
                 .preference_job
                 .as_ref()
                 .is_some_and(|(loading, _)| *loading)
-            || !self.approved
-            || !row.enabled
-            || row.busy()
         {
-            return Err("Enable the script and explicitly approve this launch".into());
+            return Err("Script settings are still being loaded or saved".into());
+        }
+        if !row.enabled {
+            return Err("The script is disabled".into());
+        }
+        if row.busy() {
+            return Err("The script is already running".into());
         }
         let interpreter = PathBuf::from(self.interpreter.trim());
         if !interpreter.is_absolute() {
-            return Err("Choose an absolute CPython executable path".into());
+            return Err(
+                "Choose the CPython executable (absolute path) in the Script Manager".into(),
+            );
         }
         let discovery = matches!(&tests, Some(TestSelection::Discover));
-        let live = if self.use_live && !discovery {
-            Some(
-                self.live
-                    .clone()
-                    .ok_or("Start a virtual measurement first")?,
-            )
-        } else {
-            None
-        };
+        // Every run uses the running measurement; without one it is offline.
+        let live = self
+            .live
+            .clone()
+            .filter(|_| !discovery)
+            .map(|live| (live, self.channels.clone()));
         let ticket = Ticket::new(live.is_some());
         let id = self.next_id.checked_add(1).ok_or("Script ID exhausted")?;
         let request = Request::Start(Box::new(Start {
@@ -1094,7 +1248,7 @@ impl ScriptUi {
 
     /// Starts a project script for a trigger action (DEV-041). Uses exactly
     /// the gates and run semantics of the manager's own Run: the row must be
-    /// enabled, the launch approved and the interpreter set. A running script
+    /// enabled and the interpreter set. A running script
     /// is not started twice.
     pub(crate) fn start_for_trigger(&mut self, expression: &str) -> ScriptOutcome {
         let Some(index) = self
@@ -1158,10 +1312,12 @@ impl ScriptUi {
     ) {
         components::status(
             ui,
-            StatusKind::Warning,
-            "Trusted CPython is not an OS sandbox. No application TX, calibration or diagnostic write grants.",
+            StatusKind::Info,
+            "Scripts listed in canexus.toml start and stop with the measurement and may send on its transmit channels.",
         )
-        .on_hover_text("Enable selects scripts for explicit execution; project open is passive.");
+        .on_hover_text(
+            "Scripts are ordinary Python with your user rights, not a sandbox. Opening a project starts nothing. Stop all TX also ends sending of running scripts.",
+        );
         if self.context.is_none() {
             components::empty_state(ui, "Open a project to manage its scripts.");
             return;
@@ -1328,26 +1484,20 @@ impl ScriptUi {
             return;
         }
         components::toolbar_group(ui, |ui| {
-            if components::text_field(
+            components::text_field(
                 ui,
                 "CPython executable",
                 egui::TextEdit::singleline(&mut self.interpreter)
                     .char_limit(4096)
                     .hint_text("Absolute path to python / python.exe"),
                 false,
-            )
-            .changed()
-            {
-                self.approved = false;
-            }
-            if self.interpreter_picker.browse(
+            );
+            self.interpreter_picker.browse(
                 ui,
                 &mut self.interpreter,
                 "Choose CPython executable",
                 craft_dialogs::FileDialog::open,
-            ) {
-                self.approved = false;
-            }
+            );
         });
         components::toolbar_group(ui, |ui| {
             components::text_field(
@@ -1365,33 +1515,21 @@ impl ScriptUi {
                 craft_dialogs::FileDialog::open,
             );
         });
-        let previous_mode = self.use_live;
-        ui.horizontal_wrapped(|ui| {
-            components::radio(ui, &mut self.use_live, false, "Offline SDK / tests");
-            ui.add_enabled_ui(self.live.is_some(), |ui| {
-                components::radio(ui, &mut self.use_live, true, "Live virtual CAN (read-only)");
-            });
-        });
-        if previous_mode != self.use_live {
-            self.approved = false;
-        }
-        if self.live.is_none() {
-            ui.small("Live mode requires a running virtual measurement. Hardware channel mapping is not available in this increment.");
-        } else if self.use_live {
-            ui.small("Read-only SDK channels: virtual0, virtual1. Stops with this measurement. No auto-start.");
+        if self.live.is_some() {
+            ui.small("Measurement running: scripts use its channels, DBCs and transmit channels.");
+        } else {
+            ui.small("No measurement: Run starts a script without CAN channels.");
         }
         let enabled = self.rows.iter().filter(|row| row.enabled).count();
         let busy = self.rows.iter().filter(|row| row.busy()).count();
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong(format!("{enabled} enabled · {busy} active"));
             if components::button(ui, ButtonKind::Secondary, "Enable all", true).clicked() {
-                self.approved = false;
                 for row in &mut self.rows {
                     row.enable(true);
                 }
             }
             if components::button(ui, ButtonKind::Secondary, "Disable all", true).clicked() {
-                self.approved = false;
                 for row in &mut self.rows {
                     row.enable(false);
                 }
@@ -1402,38 +1540,8 @@ impl ScriptUi {
                 self.stop_all();
             }
         });
-        let current = self.current_preferences();
-        let prefs_dirty = self.saved_preferences.as_ref() != Some(&current);
-        ui.horizontal_wrapped(|ui| {
-            if components::button(
-                ui,
-                ButtonKind::Secondary,
-                "Save local script preferences",
-                self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
-            )
-            .clicked()
-            {
-                if let Err(error) = self.request_preferences(PreferenceAction::Save(current)) {
-                    self.notice = error;
-                }
-            }
-            ui.small(if self.preferences_dir.is_none() {
-                "Session-only selection; no local state directory"
-            } else if prefs_dirty {
-                "Local selection changed"
-            } else {
-                "Local selection saved"
-            });
-        });
-        components::checkbox(
-            ui,
-            &mut self.approved,
-            "I trust the Python code launched by the next action",
-        );
-        let can_launch = self.approved
-            && !self.saving_references
-            && PathBuf::from(self.interpreter.trim()).is_absolute()
-            && (!self.use_live || self.live.is_some());
+        let can_launch =
+            !self.saving_references && PathBuf::from(self.interpreter.trim()).is_absolute();
         if components::button(
             ui,
             ButtonKind::Primary,
@@ -1456,7 +1564,6 @@ impl ScriptUi {
                     Err(error) => errors.push(error),
                 }
             }
-            self.approved = false;
             self.notice = format!(
                 "{started} queued; {} refused{}",
                 errors.len(),
@@ -1496,7 +1603,6 @@ impl ScriptUi {
                                 .changed()
                             {
                                 row.enable(enabled);
-                                self.approved = false;
                             }
                             if components::toggle_button(
                                 ui,
@@ -1507,7 +1613,6 @@ impl ScriptUi {
                             .clicked()
                             {
                                 self.selected = Some(index);
-                                self.approved = false;
                             }
                             let status = row.run.as_ref().and_then(Ticket::snapshot);
                             if !row.runnable() {
@@ -1532,7 +1637,6 @@ impl ScriptUi {
         let Some(index) = self.selected.filter(|index| *index < self.rows.len()) else {
             return;
         };
-        let can_launch = can_launch && self.approved;
         let mut launch = None;
         let mut edit = false;
         {
@@ -1711,7 +1815,6 @@ impl ScriptUi {
                 Ok(()) => "Script queued".into(),
                 Err(error) => error,
             };
-            self.approved = false;
         }
         if edit {
             self.notice = match self.open_editor(index) {
@@ -1770,6 +1873,7 @@ mod tests {
     fn running(name: &str) -> Running {
         Running {
             ticket: Ticket::new(false),
+            live: None,
             view: RunView::default(),
             source: format!("Script: {name}"),
             lines: RunLines::default(),
@@ -1945,7 +2049,6 @@ mod tests {
                     assert_eq!(ui.visuals().panel_fill, parent_fill);
                 });
                 output.textures_delta.clear();
-                assert!(!panel.approved);
                 assert!(panel.worker.is_none());
                 assert!(panel.pending_references.is_none());
                 assert!(panel.rows[0].enabled);
@@ -2001,9 +2104,12 @@ mod tests {
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
         assert_eq!(ui.rows.len(), 1);
-        assert!(!ui.rows[0].enabled);
+        // Listing the script approves it, but opening starts nothing.
+        assert!(ui.rows[0].enabled);
+        ui.poll(&egui::Context::default());
+        assert!(ui.rows[0].run.is_none());
         assert!(ui.worker.is_none());
-        ui.rows[0].enable(true);
+        // No interpreter is configured.
         assert!(ui.start(0, None).is_err());
         let ticket = Ticket::new(false);
         ui.rows[0].run = Some(ticket.clone());
@@ -2011,12 +2117,11 @@ mod tests {
         assert!(ticket.stopped());
         ui.set_project(None);
         assert!(ui.rows.is_empty());
-        assert!(!ui.approved);
         assert!(ui.worker.is_none());
     }
 
     #[test]
-    fn trigger_starts_use_the_manager_gates_and_never_launch_unapproved() {
+    fn trigger_starts_use_the_manager_gates() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
         std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"test.py\"]\n").unwrap();
@@ -2030,7 +2135,8 @@ mod tests {
         ui.set_project(Some(&project));
         assert_eq!(ui.expressions(), vec!["test.py".to_owned()]);
         assert_eq!(ui.start_for_trigger("other.py"), ScriptOutcome::NotFound);
-        // Not enabled and not approved: refused, no worker is created.
+        // Switched off: refused, no worker is created.
+        ui.rows[0].enable(false);
         assert!(matches!(
             ui.start_for_trigger("test.py"),
             ScriptOutcome::Refused(name, _) if name == "test.py"
@@ -2089,7 +2195,6 @@ mod tests {
         ui.set_project(Some(&project));
         ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
         ui.rows[0].enable(true);
-        ui.approved = true;
         ui.start(0, None).unwrap();
         let view = wait_for(ui.rows[0].run.as_ref().unwrap(), |view| !view.busy);
         assert_eq!(view.state, "Finished", "{view:?}");
@@ -2126,9 +2231,6 @@ mod tests {
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
         ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
-        ui.rows[0].enable(true);
-        assert!(ui.start(0, None).is_err());
-        ui.approved = true;
         ui.start(0, Some(TestSelection::Discover)).unwrap();
         let ticket = ui.rows[0].run.as_ref().unwrap().clone();
         let view = wait_for(&ticket, |view| !view.busy);
@@ -2158,6 +2260,165 @@ mod tests {
         assert!(view.state.starts_with("Stopped"), "{view:?}");
         ui.set_project(None);
         assert!(ui.rows.is_empty());
-        assert!(!ui.approved);
+    }
+
+    #[test]
+    fn local_switches_survive_and_new_scripts_run_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"a.py\", \"b.py\"]\n").unwrap();
+        for name in ["a.py", "b.py"] {
+            std::fs::write(dir.path().join(name), "pass\n").unwrap();
+        }
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        assert!(ui.current_preferences().disabled.is_empty());
+        ui.rows[1].enable(false);
+        assert_eq!(ui.current_preferences().disabled, ["b.py"]);
+        assert_eq!(
+            ui.enabled_expressions().into_iter().collect::<Vec<_>>(),
+            ["a.py"]
+        );
+        // A measurement without a configured interpreter says so, once.
+        ui.autostart = ui.enabled_expressions();
+        ui.poll(&egui::Context::default());
+        ui.poll(&egui::Context::default());
+        let messages = drained(&ui.console);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].0, Severity::Error);
+        assert!(messages[0].2.contains("CPython executable"));
+    }
+
+    #[test]
+    #[ignore = "requires CPython on PATH; exercised by the desktop workflow"]
+    fn real_python_script_runs_with_the_measurement_and_sends_until_stop_all() {
+        use crate::capture::{Capture, PageRequests, Snapshot};
+        let python = Command::new("python")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("CPython is installed in desktop CI");
+        assert!(python.status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+        std::fs::write(
+            dir.path().join("node.py"),
+            r#"import canexus
+
+canexus.write("channels " + ",".join(c["name"] for c in canexus.channels()))
+seen = set()
+
+@canexus.on_message(can_id=0x7A5, direction="tx")
+def confirmed(frame):
+    text = f"sent on {frame['logical_channel']}: {bytes(frame['data']).hex()}"
+    if text not in seen:
+        seen.add(text)
+        canexus.write(text)
+
+@canexus.on_timer(interval_ms=20)
+def cyclic():
+    try:
+        canexus.send(0x7A5, [1, 2, 3], channel="Chassis")
+    except canexus.ScriptApiError as error:
+        if error.code == "tx_stopped" and error.code not in seen:
+            seen.add(error.code)
+            canexus.write(error.code)
+
+canexus.run()
+"#,
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        ui.set_channels(ScriptChannels {
+            logical: project.definition.channels.keys().cloned().collect(),
+            ..ScriptChannels::default()
+        });
+        let mut capture = Capture::start(
+            Arc::new(Mutex::new(Snapshot::default())),
+            canexus_core::ingest::ResourceManager::new(crate::capture::manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            crate::recording_controller::RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut log: Vec<String> = Vec::new();
+        let mut wait_line = |ui: &mut ScriptUi, live: Option<LiveService>, line: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !log.iter().any(|text| text == line) {
+                assert!(Instant::now() < deadline, "no `{line}` in {log:?}");
+                ui.set_live(live.clone());
+                ui.poll(&ctx);
+                log.extend(drained(&ui.console).into_iter().map(|entry| entry.2));
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while capture.live_service().is_none() {
+            assert!(Instant::now() < deadline, "measurement did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Nobody presses Run: the measurement starts the script.
+        let live = capture.live_service();
+        wait_line(&mut ui, live.clone(), "channels Body,Chassis");
+        wait_line(&mut ui, live.clone(), "sent on Chassis: 010203");
+        capture.tx().request_stop_all();
+        wait_line(&mut ui, live.clone(), "tx_stopped");
+        // The end of the measurement ends the script.
+        let ticket = ui.rows[0].run.as_ref().unwrap().clone();
+        assert!(ticket.busy());
+        capture.stop();
+        ui.set_live(None);
+        let view = wait_for(&ticket, |view| !view.busy);
+        assert!(
+            view.state == "Finished" || view.state.starts_with("Stopped"),
+            "{view:?}"
+        );
+        let errors = drained(&ui.console);
+        assert!(
+            errors.iter().all(|entry| entry.0 != Severity::Error),
+            "{errors:?}"
+        );
+        ui.set_project(None);
+    }
+
+    #[test]
+    fn local_settings_are_stored_without_a_save_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"a.py\"]\n").unwrap();
+        std::fs::write(dir.path().join("a.py"), "pass\n").unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let store = local.path().join("scripts");
+        let project = canexus_project::load(&file).unwrap();
+        let ctx = egui::Context::default();
+        let settle = |ui: &mut ScriptUi, done: &dyn Fn(&ScriptUi) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(ui) {
+                assert!(Instant::now() < deadline, "{}", ui.notice);
+                ui.poll(&ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut ui = ScriptUi::with_store(Some(store.clone()));
+        ui.set_project(Some(&project));
+        settle(&mut ui, &|ui| ui.saved_preferences.is_some());
+        assert!(!store.exists(), "opening a project stores nothing");
+        ui.interpreter = "/usr/bin/python3".into();
+        ui.rows[0].enable(false);
+        settle(&mut ui, &|ui| {
+            ui.preference_job.is_none()
+                && ui.changed_preferences.is_none()
+                && ui.saved_preferences.as_ref() == Some(&ui.current_preferences())
+        });
+        let mut again = ScriptUi::with_store(Some(store));
+        again.set_project(Some(&project));
+        settle(&mut again, &|ui| ui.saved_preferences.is_some());
+        assert_eq!(again.interpreter, "/usr/bin/python3");
+        assert!(!again.rows[0].enabled);
     }
 }

@@ -181,6 +181,12 @@ impl ProjectJob {
                                 &names,
                             )
                         };
+                        if let Ok(file) = &candidate {
+                            // Only helps editors; the project works without it.
+                            if let Some(folder) = file.parent() {
+                                let _ = crate::script_ui::stub::install_for_new_project(folder);
+                            }
+                        }
                         (candidate, assignments, discovery, request.mapping_store)
                     }
                     None if typed.is_dir() => {
@@ -776,9 +782,19 @@ impl ProjectUi {
         &self,
         live: Option<crate::service_link::LiveService>,
         measurement_active: bool,
+        dbcs: &crate::dbc_library::DbcLibrary,
         ctx: &egui::Context,
     ) {
         let mut scripts = self.scripts.borrow_mut();
+        if live.is_some() {
+            scripts.set_channels(crate::service_link::ScriptChannels {
+                // Same order as the desktop channels, see logical_channel_scope.
+                logical: self.open_project().map_or_else(Vec::new, |project| {
+                    project.definition.channels.keys().cloned().collect()
+                }),
+                dbcs: dbcs.snapshot(),
+            });
+        }
         scripts.set_live(live);
         scripts.set_measurement_active(measurement_active);
         scripts.poll(ctx);
@@ -4093,7 +4109,7 @@ mod tests {
     }
 
     #[test]
-    fn create_and_open_project_worker_creates_only_root_manifest() {
+    fn create_and_open_project_worker_creates_only_manifest_and_editor_file() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("fresh");
         let store = root.path().join("local").join("channel-map.toml");
@@ -4109,8 +4125,21 @@ mod tests {
         let project = ui.open_project().unwrap();
         assert_eq!(project.definition.name, "Fresh ECU");
         assert!(project.definition.workspace.is_none());
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert_only_manifest_and_editor_file(&directory);
         assert_eq!(ui.recent.entries[0].name, "Fresh ECU");
+    }
+
+    fn assert_only_manifest_and_editor_file(directory: &Path) {
+        let names = |directory: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(directory), ["canexus.toml", "scripts"]);
+        assert_eq!(names(&directory.join("scripts")), ["canexus.pyi"]);
     }
 
     #[test]
@@ -4179,7 +4208,7 @@ mod tests {
         let manifest = std::fs::read_to_string(directory.join("canexus.toml")).unwrap();
         assert!(!manifest.contains("4711"));
         assert!(!manifest.contains("controller:"));
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert_only_manifest_and_editor_file(&directory);
         assert!(store.is_file());
     }
 

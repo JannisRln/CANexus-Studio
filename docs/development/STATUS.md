@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-042 — Scripts run with the measurement, on hardware, and can send (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: scripts as in CANalyzer/CAPL, but in Python); branch `claude/inspiring-mccarthy-iy8sst`; base `09f322d`. Owned scope: `script_ipc/transmit.rs`, `script_engine/{worker.py,canexus.pyi}`, Studio `script_ui`, `script_tx.rs`, script binding in `service_link.rs`/`capture.rs`. [DEV-DEC-072](DECISIONS.md); partial REQ-SCR-003/006/008/010/011/013/017/023.
+- Implemented: scripts bind to virtual and hardware measurements with logical channel names and DBCs; enabled scripts start and end with the measurement; `canexus.send` and `canexus.send_signals`; handlers without `channel` observe all channels; readable API errors; `canexus.run()` returns when the measurement ends. The trust checkbox, the offline/live choice and the save button are gone. `canexus.pyi` gives VS Code completion and help. See [scripts as measurement nodes](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22).
+- Fixed: a capture accepted only two receivers, so a script with two channels could not start next to J1939.
+- Tests: `script_ipc::transmit`, `script_frames_need_their_own_live_approval`, `real_python_script_runs_with_the_measurement_and_sends_until_stop_all`, `local_settings_are_stored_without_a_save_action`, `test_script_stub.py`, `test_script_event_decorators.py`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, build of all targets, all library, binary, integration and example tests (2941 passed, 0 failed, 66 ignored), the ignored script tests with real CPython, Python worker tests, project state. Benchmarks were built, not run to the end. A script start under load failed in 4 of 60 runs during development (channel query during a short service contention); fixed, 0 of 60 afterwards.
+- Remaining: Vector hardware on Windows, native look of the Script Manager, CI. Cyclic native jobs, replay time and calibration/diagnostic access from scripts stay open.
+
 ## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.

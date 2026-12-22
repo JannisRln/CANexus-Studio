@@ -239,6 +239,7 @@ fn execute(options: Options) -> Result<u8, String> {
                 source: SOURCE,
                 channel: ChannelId::new(channel),
                 dbc: None,
+                transmit: None,
             })
             .collect()
     } else {
@@ -262,6 +263,8 @@ fn execute(options: Options) -> Result<u8, String> {
                     project_info: false,
                     trace: false,
                     can_channels: channels,
+                    queue_batches: 1,
+                    transmit: None,
                 },
                 limits: options.limits,
                 selection: options.selection,
