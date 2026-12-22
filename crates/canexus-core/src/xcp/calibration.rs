@@ -194,6 +194,8 @@ pub struct PreparedDaq {
     endpoint: u64,
     identity: PreparedIdentity,
     targets: Vec<super::dynamic_daq::Target>,
+    /// Targets read with SHORT_UPLOAD instead of being assigned to a list.
+    polled: Vec<u64>,
     token: std::sync::Arc<()>,
 }
 
@@ -296,13 +298,78 @@ impl PreparedDaq {
         for target in &self.targets {
             target.mapped.check_session(session)?;
         }
-        let command = session.begin_dynamic_daq(lists, &self.targets)?;
+        let listed: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|target| !self.polled.contains(&target.id))
+            .copied()
+            .collect();
+        let command = session.begin_dynamic_daq(lists, &listed)?;
         let transaction = session
             .dynamic_daq
             .as_mut()
             .ok_or(super::Error::DaqConfigurationUnverified)?;
         transaction.owner = Some(self.token.clone());
         Ok(command)
+    }
+
+    /// Reads these targets with SHORT_UPLOAD instead of measuring them in a
+    /// DAQ list. Refuses unknown IDs and values larger than one response of
+    /// `max_cto` bytes: such a value could tear between two reads.
+    pub fn with_polled(mut self, polled: Vec<u64>, max_cto: usize) -> Result<Self, Error> {
+        for id in &polled {
+            let target = self
+                .targets
+                .iter()
+                .find(|target| target.id == *id)
+                .ok_or(Error::UnexpectedResponse)?;
+            let requested = target.mapped.codec().kind().bytes();
+            let maximum = max_cto.saturating_sub(1);
+            if requested > maximum {
+                return Err(super::Error::ReadTooLarge { requested, maximum }.into());
+            }
+        }
+        self.polled = polled;
+        Ok(self)
+    }
+
+    /// Target IDs read by polling.
+    #[must_use]
+    pub fn polled(&self) -> &[u64] {
+        &self.polled
+    }
+
+    /// Begins the read of one polled target. Like [`Self::begin`], this needs
+    /// matching identity evidence of the exact session; it changes nothing in
+    /// the ECU and does not touch a running DAQ list.
+    pub fn poll(
+        &self,
+        session: &mut Session,
+        id: u64,
+        identity: IdentityEvidence<'_>,
+    ) -> Result<Command, Error> {
+        if self.compare(identity) != Compatibility::Match {
+            return Err(Error::DynamicDaqIdentityRequired);
+        }
+        Ok(self.polled_target(id)?.mapped.read(session)?)
+    }
+
+    /// Decodes the bytes of a completed [`Self::poll`] read.
+    pub fn decode_poll(&self, id: u64, bytes: &[u8]) -> Result<super::daq::Sample, Error> {
+        let target = self.polled_target(id)?;
+        Ok(super::daq::Entry {
+            signal: id,
+            codec: target.mapped.codec(),
+            conversion: target.conversion,
+        }
+        .decode_sample(bytes))
+    }
+
+    fn polled_target(&self, id: u64) -> Result<&super::dynamic_daq::Target, Error> {
+        self.targets
+            .iter()
+            .find(|target| target.id == id && self.polled.contains(&id))
+            .ok_or(Error::UnexpectedResponse)
     }
 
     /// One list with every prepared signal, in preparation order.
@@ -619,6 +686,7 @@ impl<'a> CalibrationSession<'a> {
                 artifact_id: artifact_id.into(),
             },
             targets: self.daq_targets(signals, None)?,
+            polled: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -671,6 +739,7 @@ impl<'a> CalibrationSession<'a> {
             endpoint: self.config.endpoint,
             identity,
             targets: self.daq_targets(signals, None)?,
+            polled: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -1057,6 +1126,7 @@ mod prepared_tests {
                 mapped: map.map(0x1000, codec).unwrap(),
                 conversion: Default::default(),
             }],
+            polled: Vec::new(),
             token: std::sync::Arc::new(()),
         }
     }
@@ -1074,6 +1144,25 @@ mod prepared_tests {
         session.get_status().unwrap();
         session.receive(&[0xff, 0, 0, 0, 0, 0]).unwrap();
         session
+    }
+
+    #[test]
+    fn polled_targets_need_one_response_and_matching_identity() {
+        assert!(prepared().with_polled(vec![9], 8).is_err(), "unknown ID");
+        // Four bytes do not fit in one response of four bytes with its PID.
+        assert!(prepared().with_polled(vec![8], 4).is_err());
+        let plan = prepared().with_polled(vec![8], 8).unwrap();
+        let mut session = session();
+        assert!(plan
+            .poll(&mut session, 8, IdentityEvidence::Epk(b"abcd"))
+            .is_err());
+        let command = plan.poll(&mut session, 8, ID).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf4, 4, 0, 2, 4, 1, 0, 0]);
+        let sample = plan.decode_poll(8, &[1, 0, 0, 0]).unwrap();
+        assert_eq!(sample.signal, 8);
+        assert!(sample.physical.is_ok());
+        // A target that is not polled is never read this way.
+        assert!(prepared().poll(&mut self::session(), 8, ID).is_err());
     }
 
     #[test]

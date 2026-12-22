@@ -343,6 +343,18 @@ pub enum SampleProvenance {
         /// Validated DAQ field and independent ECU clock facts.
         origin: XcpDaqOrigin,
     },
+    /// XCP value read with SHORT_UPLOAD (polling) from a validated response.
+    /// The timestamp is the arrival of the response, not an ECU sample time.
+    XcpPoll {
+        /// Original captured event of the response.
+        event_id: RawEventId,
+        /// Original logical channel.
+        channel: ChannelId,
+        /// Original slave response CAN ID.
+        message: CanId,
+        /// Plan-local signal identity, never an address or persistent selector.
+        signal: u64,
+    },
     /// Passive external measurement observation, not a fabricated CAN event.
     External {
         source: SourceId,
@@ -359,7 +371,9 @@ impl SampleProvenance {
     #[must_use]
     pub fn can_event_id(self) -> Option<RawEventId> {
         match self {
-            Self::CanFrame { event_id, .. } | Self::XcpDaq { event_id, .. } => Some(event_id),
+            Self::CanFrame { event_id, .. }
+            | Self::XcpDaq { event_id, .. }
+            | Self::XcpPoll { event_id, .. } => Some(event_id),
             Self::External { .. } => None,
         }
     }
@@ -448,6 +462,12 @@ impl<'a> MeasurementSample<'a> {
             (
                 MeasurementObjectKey::Xcp(object),
                 SampleProvenance::XcpDaq {
+                    event_id,
+                    channel,
+                    message,
+                    ..
+                }
+                | SampleProvenance::XcpPoll {
                     event_id,
                     channel,
                     message,
