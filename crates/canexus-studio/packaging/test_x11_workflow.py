@@ -134,6 +134,36 @@ def entry_focused(nodes, label):
     return False
 
 
+# Entry name of each column filter row and its item in the add filter menu.
+COLUMN_FILTER_ITEMS = {
+    "CAN ID": "Add CAN ID filter",
+    "Comparison CAN ID": "Add CAN ID filter",
+    "Sequence filter": "Add Sequence filter",
+    "Time (ms) filter": "Add Time (ms) filter",
+    "Channel filter": "Add Channel filter",
+    "Data filter": "Add Data filter",
+    "Count filter": "Add Count filter",
+    "Cycle (ms) filter": "Add Cycle (ms) filter",
+}
+
+
+def show_column_filter(label):
+    """Open the row of a column filter; the editor only lists used filters."""
+    if label not in COLUMN_FILTER_ITEMS:
+        return
+    # The tuple keeps "absent" distinct from "poll again".
+    shown = poll(
+        lambda nodes: (any((r, n) == ("entry", label) for r, n, _ in nodes),) if nodes else None,
+        "application accessibility tree is empty",
+    )
+    if shown[0]:
+        return
+    prefix = "Comparison " if label.startswith("Comparison ") else ""
+    click(f"{prefix}Add column filter")
+    click(COLUMN_FILTER_ITEMS[label])
+    find(label, "entry")
+
+
 def enter(label, value):
     """Replace an entry's text and confirm it, instead of assuming focus moved.
 
@@ -141,6 +171,7 @@ def enter(label, value):
     went to the previously focused field, leaving the target with only the
     tail of the typed value (seen as an intermittent folder picker failure).
     """
+    show_column_filter(label)
     for attempt in range(3):
         assert find(label, "entry").grab_focus(), f"cannot focus {label}"
         poll(lambda nodes: True if entry_focused(nodes, label) else None,
@@ -192,6 +223,8 @@ def verify_workflow():
     click("Resume view")
     click("Stop")
     find("Stopped", "label")
+    click("Add column filter")
+    click("Add Format filter")
     click("FD", "toggle button")
     poll(lambda nodes: True if [(i, fmt) for i, fmt, _ in fixed_rows(nodes)] == [("1ABCDE", "FD")] else None,
          "FD format filter should leave only 1ABCDE")
@@ -322,6 +355,7 @@ def wait_for_clipboard(check, description, timeout=5):
 
 def enter_at_screen_position(label, value):
     print(f"Enter {value!r} in {label!r}", flush=True)
+    show_column_filter(label)
     click_at_screen_position(label, "entry")
     subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], check=True, timeout=5)
     subprocess.run(["xdotool", "type", value], check=True, timeout=5)
@@ -432,7 +466,7 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
 
 def verify_keyboard_column_filter(assert_ids, all_ids):
     """Check column help and validation in a keyboard-opened filter popover."""
-    tab_to_accessible("Active filters: 0", "CAN ID")
+    tab_to_accessible("Clear filters", "CAN ID")
     subprocess.run(["xdotool", "key", "shift+F10"], check=True, timeout=5)
     poll(
         lambda nodes: True if ("entry", "Column filter expression")
@@ -460,6 +494,20 @@ def verify_keyboard_column_filter(assert_ids, all_ids):
         "Escape did not return keyboard focus to the CAN ID header",
     )
     assert_ids({"123"})
+    click("Clear filters")
+    assert_ids(all_ids)
+
+    # The add filter menu works by keyboard and hands the focus to the new row.
+    tab_to_accessible("Add filter group", "Add column filter")
+    for item in ("button", "Add CAN ID filter"), ("entry", "CAN ID"):
+        subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+        if item[0] == "button":
+            find(item[1], "button")
+            subprocess.run(["xdotool", "key", "Tab"], check=True, timeout=5)
+        poll(lambda nodes: True if item in focused_accessibles(nodes) else None,
+             f"keyboard did not reach {item}")
+    subprocess.run(["xdotool", "type", "456"], check=True, timeout=5)
+    assert_ids({"456"})
     click("Clear filters")
     assert_ids(all_ids)
     print("Passed column syntax help, inline validation, keyboard filter apply and Escape focus restore")
@@ -505,12 +553,17 @@ def verify_trace_filters():
     all_ids = {"123", "1ABCDE", "456", "0"}
     assert_ids(all_ids)
 
+    # Unused filters take no space; their row opens from the add filter menu.
+    poll(lambda nodes: True if nodes and not any(r == "entry" and n == "CAN ID"
+                                                 for r, n, _ in nodes) else None,
+         "an unused column filter is listed")
+    show_column_filter("CAN ID")
     # Commands must stay above the filter form even in the short dock.
     def filter_commands_above_form(nodes):
         bounds = {}
         for role, name, node in nodes:
             if (role, name) in (("button", "Clear filters"),
-                                ("button", "Active filters: 0"), ("entry", "CAN ID")):
+                                ("button", "Add column filter"), ("entry", "CAN ID")):
                 rect = node.get_extents(Atspi.CoordType.SCREEN)
                 if rect.width > 0 and rect.height > 0:
                     bounds[name] = rect
@@ -518,7 +571,7 @@ def verify_trace_filters():
             return None
         entry_y = bounds["CAN ID"].y
         return True if all(bounds[name].y + bounds[name].height <= entry_y
-                           for name in ("Clear filters", "Active filters: 0")) else None
+                           for name in ("Clear filters", "Add column filter")) else None
 
     poll(filter_commands_above_form, "filter commands must be above the scrolling form")
 
@@ -560,6 +613,21 @@ def verify_trace_filters():
     click_at_screen_position("Clear filters", "button")
     assert_ids(all_ids)
 
+    # The header menu also reaches filters without a header, here hidden DLC,
+    # and opens the editor for them.
+    click("Filters", "toggle button")
+    poll(lambda nodes: True if nodes and not any(n == "Add column filter" for _, n, _ in nodes)
+         else None, "the filter editor did not close")
+    click_at_screen_position("CAN ID", "button", 3)
+    click_at_screen_position("Other filter", "button")
+    click_at_screen_position("Add DLC filter", "button")
+    poll(lambda nodes: True if ("entry", "DLC filter") in focused_accessibles(nodes) else None,
+         "the DLC filter did not open with keyboard focus")
+    enter_at_screen_position("DLC filter", "2")
+    assert_ids({"123"})
+    click_at_screen_position("Clear filters", "button")
+    assert_ids(all_ids)
+
     # Real pointer input targets the ID cell, not a row index or toolbar.
     click_at_screen_position("123", "label", 3)
     click_at_screen_position("Copy cell", "button")
@@ -590,7 +658,6 @@ def verify_trace_filters():
     # Clear one active filter without clearing another active column.
     enter_at_screen_position("Channel filter", "1")
     assert_ids({"456"})
-    click_at_screen_position("Active filters: 2", "button")
     find("Clear CAN ID filter", "button")
     find("Clear Channel filter", "button")
     click_at_screen_position("Clear CAN ID filter", "button")
@@ -626,24 +693,36 @@ def verify_trace_filters():
         click_at_screen_position(f"Dock filters {edge}", "toggle button")
         poll(lambda nodes: dock_geometry(nodes, edge), f"filter dock not {edge}")
         assert_ids({"123"})
-    click_at_screen_position("Pass / Stop", "toggle button")
-    find("Add Pass filter", "button")
-    click_at_screen_position("Add Stop filter", "button")
-    find("Enable Stop filter 2", "check box")
+    click_at_screen_position("Clear CAN ID filter", "button")
+    assert_ids(all_ids)
+    # One group holds a Pass and a Stop list and is switched as a whole.
+    for kind, expected in (("Pass", {"123"}), ("Stop", all_ids - {"123"})):
+        enter_at_screen_position(f"Add {kind} ID, message or signal", "123")
+        subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+        find("Remove rule", "button")
+        assert_ids(all_ids)
+        click_at_screen_position("Enable Filter 1", "check box")
+        assert_ids(expected)
+        click_at_screen_position("Enable Filter 1", "check box")
+        assert_ids(all_ids)
+        click_at_screen_position("Remove rule", "button")
+        poll(lambda nodes: True if not any(n == "Remove rule" for _, n, _ in nodes) else None,
+             f"{kind} rule was not removed")
+    enter_at_screen_position("CAN ID", "123")
+    click_at_screen_position("Add filter group", "button")
+    find("Enable Filter 2", "check box")
     assert_ids({"123"})
-    # The collapsed shortcuts distinguish field expressions from bypassed groups.
+    # The collapsed shortcuts distinguish column filters from bypassed groups.
     click_at_screen_position("Bypass", "check box")
     click("Filters", "toggle button")
-    find("Fields (1)", "button")
+    find("Column filters (1)", "button")
     click_at_screen_position("Pass / Stop · Off", "button")
     click_at_screen_position("Bypass", "check box")
     click("Filters", "toggle button")
-    click_at_screen_position("Fields (1)", "button")
+    click_at_screen_position("Column filters (1)", "button")
     assert_ids({"123"})
-    click_at_screen_position("Pass / Stop", "toggle button")
-    click_at_screen_position("Fields", "toggle button")
     poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
-         "switching from Pass / Stop lost the expression")
+         "reopening from the summary lost the expression")
     # Closing is presentation-only: the active query and marker must survive.
     click("Filters", "toggle button")
     poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
@@ -1540,6 +1619,11 @@ def verify_floating_panels(app):
 
     # Open the Trace editor explicitly before testing external input focus.
     click("Filters", "toggle button")
+    show_column_filter("CAN ID")
+    # The added field takes the focus, and text fields keep Ctrl+K.
+    assert find("Clear filters", "button").grab_focus(), "cannot leave the filter field"
+    poll(lambda nodes: True if ("button", "Clear filters") in focused_accessibles(nodes) else None,
+         "focus did not leave the filter field", process=app)
 
     # Escape must dismiss the palette even after an unrelated widget receives focus.
     hint = "Search commands - Up/Down to select - Enter to run - Esc to close"

@@ -1986,6 +1986,21 @@ impl SignalWorkspace {
         self.install_graphics_bindings(panel, bindings)
     }
 
+    /// Takes an ECU signal out of a project plot or value display.
+    pub(crate) fn remove_project_signal(
+        &mut self,
+        panel: Panel,
+        key: &canexus_core::measurement::xcp::XcpSignalKey,
+    ) -> Result<(), &'static str> {
+        let removed = key.binding();
+        let bindings = self
+            .appended_bindings(panel, &[])?
+            .into_iter()
+            .filter(|binding| !matches!(binding, SignalBinding::Xcp(xcp) if *xcp == removed))
+            .collect();
+        self.install_graphics_bindings(panel, bindings)
+    }
+
     fn install_graphics_bindings(
         &mut self,
         panel: Panel,

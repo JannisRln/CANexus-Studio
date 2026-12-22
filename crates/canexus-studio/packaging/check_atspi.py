@@ -334,6 +334,11 @@ def verify_trace_control_names(find_app, click_app):
     click_app(
         re.compile(r"^Comparison Filters( \(\d+ active\))?$"), pyatspi.ROLE_TOGGLE_BUTTON
     )
+    # Column filters take a row only once they are added.
+    for prefix in ("", "Comparison "):
+        click_app(f"{prefix}Add column filter", pyatspi.ROLE_PUSH_BUTTON)
+        click_app("Add CAN ID filter", pyatspi.ROLE_PUSH_BUTTON)
+        find_app(f"{prefix}CAN ID", pyatspi.ROLE_ENTRY)
     for name, role in (
         ("CAN ID", pyatspi.ROLE_ENTRY),
         ("Comparison CAN ID", pyatspi.ROLE_ENTRY),

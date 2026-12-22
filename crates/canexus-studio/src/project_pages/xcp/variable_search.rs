@@ -2,7 +2,7 @@
 //! displays: one ECU's firmware, searched through the shared symbol index
 //! off the GUI thread, results turned into measurement bindings.
 
-use std::{collections::BTreeSet, sync::mpsc, time::Duration};
+use std::{sync::mpsc, time::Duration};
 
 use canexus_project::{xcp_ecu, FileRevision, LoadedProject};
 use eframe::egui;
@@ -149,7 +149,6 @@ impl VariableSearch {
             },
             offset: 0,
             selected: Vec::new(),
-            marked: BTreeSet::new(),
         };
         match Job::start(snapshot, request, ctx.clone(), cache) {
             Ok(job) => {

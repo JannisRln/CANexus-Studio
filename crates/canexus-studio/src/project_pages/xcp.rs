@@ -10,6 +10,7 @@ mod link;
 mod link_check;
 mod measure;
 mod resolution;
+mod signal_list;
 mod simulation;
 mod symbol_index;
 mod trend;
@@ -50,6 +51,9 @@ use crate::{capture::Snapshot, project_ui::ProjectUi};
 
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest};
+pub(crate) use signal_list::{
+    set_measured_signals, take_setup_request, take_signal_removals, Place as SignalPlace,
+};
 pub(crate) use variable_search::{
     searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,
 };
@@ -1337,47 +1341,47 @@ impl XcpView {
         // The variable browser shows no session controls: the status bar
         // owns starting and stopping the measurement.
         let session = session.filter(|_| state.tab != Tab::Symbols);
-        components::toolbar_group(ui, |ui| {
-            if let Some((link, status)) = session {
-                components::status_chip(
-                    ui,
-                    if simulated {
-                        StatusKind::Info
-                    } else {
-                        StatusKind::Warning
-                    },
-                    ToolbarIcon::Connect,
-                    if simulated {
-                        "Simulated XCP session active"
-                    } else {
-                        "Physical XCP session active"
-                    },
-                );
-                state.check.toolbar(ui, link, &status);
-            } else if state.tab == Tab::Link && simulated {
-                components::status_chip(
-                    ui,
-                    StatusKind::Info,
-                    ToolbarIcon::Network,
-                    "Virtual CAN · simulated ECU",
-                );
-            } else if state.tab == Tab::Link && tx.is_some() {
-                components::status_chip(
-                    ui,
-                    StatusKind::Warning,
-                    ToolbarIcon::Warning,
-                    "Physical CAN",
-                );
-            } else if state.simulation.active() {
-                components::status_chip(
-                    ui,
-                    StatusKind::Success,
-                    ToolbarIcon::Gauge,
-                    state.simulation.label(),
-                );
-            }
-        });
         if state.tab != Tab::Symbols {
+            components::toolbar_group(ui, |ui| {
+                if let Some((link, status)) = session {
+                    components::status_chip(
+                        ui,
+                        if simulated {
+                            StatusKind::Info
+                        } else {
+                            StatusKind::Warning
+                        },
+                        ToolbarIcon::Connect,
+                        if simulated {
+                            "Simulated XCP session active"
+                        } else {
+                            "Physical XCP session active"
+                        },
+                    );
+                    state.check.toolbar(ui, link, &status);
+                } else if state.tab == Tab::Link && simulated {
+                    components::status_chip(
+                        ui,
+                        StatusKind::Info,
+                        ToolbarIcon::Network,
+                        "Virtual CAN · simulated ECU",
+                    );
+                } else if state.tab == Tab::Link && tx.is_some() {
+                    components::status_chip(
+                        ui,
+                        StatusKind::Warning,
+                        ToolbarIcon::Warning,
+                        "Physical CAN",
+                    );
+                } else if state.simulation.active() {
+                    components::status_chip(
+                        ui,
+                        StatusKind::Success,
+                        ToolbarIcon::Gauge,
+                        state.simulation.label(),
+                    );
+                }
+            });
             self.context_line(ui, project);
         }
         let adopt = self.link_status(ui, &state);
@@ -1393,7 +1397,9 @@ impl XcpView {
                 self.use_route(&route);
             }
         }
-        ui.separator();
+        if state.tab != Tab::Symbols {
+            ui.separator();
+        }
         if matches!(state.tab, Tab::Setup | Tab::Link) {
             self.ecu_creation_controls(ui, &mut state, project);
         }
@@ -1420,8 +1426,10 @@ impl XcpView {
         }
         match state.tab {
             Tab::Setup | Tab::Symbols => {
+                let height = ui.available_height();
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
+                        state.explorer.viewport = (ui.cursor().top(), height);
                         // Browsing and adding signals stays possible while
                         // DAQ runs: the measurement follows the plots.
                         let locked = dynamic_active && state.tab == Tab::Setup;
@@ -1514,13 +1522,15 @@ impl XcpView {
             && state.page.as_ref().is_none_or(|page| page.index.current());
         let current = same_firmware && state.symbol_generation == project.symbol_generation();
         if !current {
-            let had_results = state.page.take().is_some();
+            let page = state.page.take();
+            let had_results = page.is_some();
             let had_job = state.job.take().is_some();
             if had_results || had_job || state.elf_revision.is_some() {
-                state.explorer.reset_results();
                 if same_firmware {
+                    state.explorer.refresh(page.as_ref());
                     state.message = None;
                 } else {
+                    state.explorer.reset_results();
                     state.message = Some(
                         "ELF selection or resource changed. Waiting for current firmware.".into(),
                     );
@@ -1600,7 +1610,6 @@ impl XcpView {
             return;
         };
         let request = Request {
-            marked: state.explorer.marked.clone(),
             artifact,
             filter: state.search.clone(),
             view: state.explorer.view.clone(),
@@ -1872,7 +1881,7 @@ impl XcpView {
                     state.page = None;
                     state.job = None;
                     state.checked.clear();
-                    state.explorer = Default::default();
+                    state.explorer.reset_results();
                     state.message = None;
                 }
             }
@@ -2021,7 +2030,7 @@ impl XcpView {
                             state.page = None;
                             state.job = None;
                             state.checked.clear();
-                            state.explorer = Default::default();
+                            state.explorer.reset_results();
                             state.message = None;
                         }
                     }
@@ -2724,7 +2733,6 @@ mod tests {
         };
         wait(&mut ui);
         let request = Request {
-            marked: Default::default(),
             artifact: "motor.elf".into(),
             filter: "speed".into(),
             view: Default::default(),
@@ -2893,6 +2901,112 @@ mod tests {
     }
 
     #[test]
+    fn explorer_shows_and_changes_the_rate_of_measured_signals() {
+        use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(&manifest, "schema_version=1\n[project]\nname='Motor'").unwrap();
+        std::fs::write(dir.path().join("motor.elf"), fixture::dwarf_fixture(0x2000)).unwrap();
+        let ecus = dir.path().join("canexus/ecus");
+        std::fs::create_dir_all(&ecus).unwrap();
+        std::fs::write(
+            ecus.join("motor.toml"),
+            "schema_version=1\nid='motor'\nelf='motor.elf'\n[daq]\nevent=0\n\
+             [[daq.events]]\nid=0\nname='10 ms'\n[[daq.events]]\nid=1\nname='100 ms'\n",
+        )
+        .unwrap();
+        let mut project = ProjectUi::with_store_path(None);
+        project.request_open(&manifest.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while project.is_loading() {
+            let _ = project.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let panel = crate::Panel::ProjectWidget(1);
+        let selection = Selection {
+            root: "speed".into(),
+            unit: "motor.c".into(),
+            ..Default::default()
+        };
+        let key = XcpSignalKey::new(
+            "motor.elf".into(),
+            Some(canexus_core::xcp::sessions::EcuKey::new("motor").unwrap()),
+            ChannelId::new(0),
+            CanId::standard(0x600).unwrap(),
+            CanId::standard(0x601).unwrap(),
+            selection.key(),
+        )
+        .unwrap();
+        set_graphics_targets(vec![(panel, "Plot".into(), false)]);
+        set_measured_signals(vec![(
+            SignalPlace {
+                title: "Plot".into(),
+                page: None,
+                panel: Some(panel),
+            },
+            vec![key],
+        )]);
+        let ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let mut view = XcpView::default();
+        view.runtime.borrow_mut().tab = Tab::Symbols;
+        let mut render = |project: &mut ProjectUi, measured: bool| {
+            view.runtime.borrow_mut().explorer.measured = measured;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_min_size(egui::vec2(440.0, 700.0));
+                    view.show(ui, "page", &snapshot, project, None);
+                });
+                output.textures_delta.clear();
+                let state = view.runtime.borrow();
+                if state.page.is_some() && state.job.is_none() {
+                    let texts: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    if texts.iter().any(|text| text == "10 ms" || text == "100 ms") {
+                        return texts;
+                    }
+                }
+                drop(state);
+                assert!(Instant::now() < deadline, "no rate shown");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+        let browse = render(&mut project, false);
+        assert!(has(&browse, "Measured (1)"), "{browse:?}");
+        assert!(has(&browse, "10 ms"), "{browse:?}");
+        let list = render(&mut project, true);
+        assert!(has(&list, "1 of 32 signals · 1 of 8 rates"), "{list:?}");
+        assert!(has(&list, "Plot"), "{list:?}");
+
+        // A new rate is staged for saving and keeps the loaded symbols.
+        let generation = project.symbol_generation();
+        signal_list::stage_rate(&mut project, "motor", &["speed".into()], Some(1)).unwrap();
+        assert_eq!(project.symbol_generation(), generation);
+        assert!(project.configuration_dirty());
+        let list = render(&mut project, true);
+        assert!(has(&list, "100 ms"), "{list:?}");
+        assert!(
+            list.iter()
+                .any(|t| t.starts_with("Changed rates are not saved")),
+            "{list:?}"
+        );
+        // An ECU outside the project is refused.
+        signal_list::stage_rate(&mut project, "other", &["speed".into()], Some(1)).unwrap_err();
+        set_graphics_targets(Vec::new());
+        set_measured_signals(Vec::new());
+    }
+
+    #[test]
     fn vendor_note_does_not_block_offline_dwarf_search_or_resolution() {
         use canexus_core::xcp::identity::ElfIdentityError;
 
@@ -2915,7 +3029,6 @@ mod tests {
             ..Default::default()
         };
         let request = Request {
-            marked: Default::default(),
             artifact: "firmware.elf".into(),
             filter: "speed".into(),
             view: Default::default(),
@@ -2972,7 +3085,6 @@ mod tests {
             ..Default::default()
         };
         let request = Request {
-            marked: Default::default(),
             artifact: "firmware.elf".into(),
             filter: String::new(),
             view: Default::default(),

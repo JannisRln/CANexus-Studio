@@ -1493,6 +1493,12 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Focus-TargetByTab -Process $Process -Name 'Filters' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
+    # The editor lists used column filters only; add one from its menu.
+    foreach ($name in @('Add column filter', 'Add CAN ID filter')) {
+        [void] (Focus-TargetByTab -Process $Process -Name $name `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+        Send-TargetKey -Process $Process -Keys ' '
+    }
     [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
     # Reset focus to egui's first interested widget before moving into Trace.
@@ -1716,7 +1722,8 @@ function Invoke-TraceClipboardOnlyAcceptance {
     $filterButton = Wait-ForApplicationElement -Process $Process -Name 'Filters' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $filterButton -Name 'Filters'
-    [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Add column filter' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
     [void] (Assert-ClipboardWindowForeground -Process $Process)
@@ -1890,6 +1897,12 @@ public static class CanexusKeyboardNative {
     $filterButton = Wait-ForApplicationElement -Process $application -Name 'Filters' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $filterButton -Name 'Filters'
+    # The editor lists used column filters only; add one from its menu.
+    foreach ($name in @('Add column filter', 'Add CAN ID filter')) {
+        $filterItem = Wait-ForApplicationElement -Process $application -Name $name `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+        Invoke-WindowElement -Element $filterItem -Name $name
+    }
     $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
     $window = $canIdResult.Window
     $canId = $canIdResult.Element

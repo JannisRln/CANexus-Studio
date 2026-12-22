@@ -84,7 +84,6 @@ pub(super) struct Request {
     pub view: View,
     pub offset: usize,
     pub selected: Vec<Selection>,
-    pub marked: BTreeSet<usize>,
 }
 
 /// Presentation row, materialized on demand from engine metadata.
@@ -252,6 +251,11 @@ impl Index {
             generation: self.signals().generation(),
             ordinal: ordinal as u64,
         }
+    }
+
+    /// Whether a row exists only as an A2L or metadata description.
+    pub fn is_description(&self, id: usize) -> bool {
+        self.annotations.descriptive(id as u64).is_some()
     }
 
     /// Ancestors of a row, from its parent up to the root.
@@ -708,7 +712,6 @@ pub(super) fn inspect(
     };
     retained.extend(candidates.iter().map(|(id, _)| *id));
     retained.extend(outline.iter().copied());
-    retained.extend(request.marked.iter().copied());
     let mut rows = BTreeMap::new();
     for id in retained {
         if progress.cancel.is_cancelled() {

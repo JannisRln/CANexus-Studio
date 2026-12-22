@@ -1779,11 +1779,13 @@ mod tests {
             None,
         )
         .unwrap();
-        pass.groups.add_targets(key, &[target]).unwrap();
-        pass.groups.groups[0].rules[0].condition = ">= 128".into();
+        pass.groups
+            .add_targets(key, FilterKind::Pass, &[target])
+            .unwrap();
+        pass.groups.groups[0].pass[0].condition = ">= 128".into();
         let mut stop = ModeControls::default();
         stop.groups = pass.groups.clone();
-        stop.groups.groups[0].kind = FilterKind::Stop;
+        stop.groups.groups[0].stop = std::mem::take(&mut stop.groups.groups[0].pass);
         let expected = (0..count)
             .map(traffic)
             .filter(|event| {
