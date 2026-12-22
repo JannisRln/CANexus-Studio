@@ -111,6 +111,7 @@ pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> Quer
         need_delta: controls.sort == Column::Delta,
         max_results: cap,
         keep_last: false,
+        first_visible: 0,
     }
 }
 
