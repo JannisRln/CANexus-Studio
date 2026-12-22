@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-070](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
+- Before: each channel appeared three times (overview table, property bar, mapping form), and hardware needed raw IDs plus a separate Save mapping.
+- Implemented: one row per channel with type, bitrate, data bitrate, hardware and status, edited in place; cards in narrow docks. Choosing hardware stores it at once in the per-user store. Discovered endpoints that are in use, ambiguous or not FD capable are disabled with the reason. **Other device…** keeps manual entry. An empty name adds the next free `CANn`. Capture plan, timing, discovery list, topology and store path are under **Details**.
+- The same editor and draft are shown in the page widget and in the new Measurement setup › **Channels** section (Tools › Channel setup, command palette). The older copy in the Project section of standalone preview mode is removed. The setup navigation drops its state line in low windows so all sections stay reachable.
+- Hardware can now be assigned to a saved channel while other channel edits are unsaved; starting a physical capture still requires a saved draft.
+- Fixed: drawing the discovery controls could consume the completed discovery, which skipped the automatic assignment.
+- Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1223 passed, 9 ignored in the binary), project state; other crates unchanged. Native Xvfb walkthrough: add channel, bitrate popup, manual device assignment, Save Project, 1280x800 and 740x420.
+- Remaining: Vector hardware on Windows, desktop workflow (`test_x11_workflow.py`) and CI.
+
 ## DEV-025 — One product icon everywhere (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: title bar and start page show different icons, executable and taskbar have none); branch `claude/nifty-shannon-detrkr`; base `b896553`. Owned scope: `app_icon.rs` (new), `assets/icon/`, Windows resources in `build.rs`, icon entries in `packaging/`.
@@ -8,7 +19,8 @@
 - Implemented: one geometry with the V2 `primary-container` colours draws the start page mark, the icon of main and detached windows, `canexus-studio.ico` (executable, installer) and `canexus-studio.svg` (Linux desktop entry). The executable also carries product name and version. New Windows-only build dependency `winresource` (MIT).
 - Tests: `icon_files_match_the_product_mark`, `every_window_kind_has_the_icon_and_desktop_identity`, `the_mark_has_the_same_colours_in_both_themes`. Windows packaging refuses an executable without the icon images. After changing the mark, run the ignored test `write_icon_files`.
 - Local Linux (1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1221 passed, 9 ignored in the binary) with main `1c094f9` merged, project state; other crates unchanged. Manual (Xvfb, software GL): start page, window icon and class, `--craft-next-window-smoke`, `.deb` contents. The Windows resource script was compiled with MinGW `windres` only.
-- Remaining: MSVC build, installer, Explorer and taskbar on Windows; CI.
+- CI on `ee7c0e6`: all jobs passed on Windows and Linux, including the MSVC release build, the embedded icon check and the installer.
+- Remaining: visual check of Explorer, taskbar and detached windows on Windows.
 
 ## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
