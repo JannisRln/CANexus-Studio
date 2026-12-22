@@ -2439,28 +2439,30 @@ def verify_canopen_descriptions():
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
     verify_canopen_virtual_network()
     click("Back to network")
-    find("Passive monitoring — no automatic CANopen transmission.", "label")
-    find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
+    find("Measurement stopped · start one to observe the network", "label")
+    find("No nodes yet", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
-    click("EMCY history", "toggle button")
+    click("History", "toggle button")
+    find("No matching events.", "label")
+    click("EMCY", "toggle button")
     find("No capture history available.", "label")
     click("Errors / aborts only", "check box")
     poll(lambda nodes: True if any(
         name == "Errors / aborts only" and node.get_state_set().contains(Atspi.StateType.CHECKED)
         for role, name, node in nodes if role == "check box"
     ) else None, "EMCY history error filter did not activate")
-    click("SDO history", "toggle button")
+    click("SDO", "toggle button")
     find("No capture history available.", "label")
     assert not find("Errors / aborts only", "check box").get_state_set().contains(Atspi.StateType.CHECKED), "EMCY filter leaked into SDO history"
-    click("EMCY history", "toggle button")
+    click("EMCY", "toggle button")
     assert find("Errors / aborts only", "check box").get_state_set().contains(Atspi.StateType.CHECKED), "EMCY history lost filter"
     click("Reset history filters")
     poll(lambda nodes: True if any(
         name == "Errors / aborts only" and not node.get_state_set().contains(Atspi.StateType.CHECKED)
         for role, name, node in nodes if role == "check box"
     ) else None, "history filter reset failed")
-    click("Nodes", "toggle button")
-    find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
+    click("Overview", "toggle button")
+    find("No nodes yet", "label")
     print("Passed CANopen native diagnostic tabs, independent filters and empty-capture state", flush=True)
 
 

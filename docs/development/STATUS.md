@@ -2,7 +2,7 @@
 
 ## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-068](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
+- In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-070](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.
 - Before: each channel appeared three times (overview table, property bar, mapping form), and hardware needed raw IDs plus a separate Save mapping.
 - Implemented: one row per channel with type, bitrate, data bitrate, hardware and status, edited in place; cards in narrow docks. Choosing hardware stores it at once in the per-user store. Discovered endpoints that are in use, ambiguous or not FD capable are disabled with the reason. **Other device…** keeps manual entry. An empty name adds the next free `CANn`. Capture plan, timing, discovery list, topology and store path are under **Details**.
 - The same editor and draft are shown in the page widget and in the new Measurement setup › **Channels** section (Tools › Channel setup, command palette). The older copy in the Project section of standalone preview mode is removed. The setup navigation drops its state line in low windows so all sections stay reachable.
@@ -27,6 +27,14 @@
 - Tests: `only_the_front_tab_of_each_group_counts_as_shown`, `tab_icon_slot_stays_inside_the_tab_in_both_densities`.
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, its library and binary tests (1219 passed, 9 ignored), project state, `--craft-next-window-smoke`. Manual (Xvfb, software GL): light and dark, hover, tab change, dragging a tab to another group, demo project.
 - Remaining: native Windows check. A Craft update that changes the tab layout needs a visual check of the icon position.
+
+## DEV-025 — CANopen Monitor merged into the Network Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/festive-ptolemy-58ghf7`; base `4a4a40b`. Owned scope: Studio `canopen_live*`, the CANopen entries in `project_pages.rs`, the CANopen phase of `packaging/test_x11_workflow.py`. REQ-OPEN-006/007 partial, DEV-DEC-069.
+- Implemented: the network tree starts with **All channels**: device overview, heartbeat timeout, faults named per channel, and Events / SDO / EMCY history of all channels with channel and node filters. The monitor widget, its renderer and its separate filters are removed. The event history has a CAN column, and capture loss shows its count.
+- Tests: `all_channels_view_keeps_channel_identity_and_reports_faults`, `independent_display_instances_and_unknown_plugin_payload_survive_capture` (now with value displays).
+- Local Linux (1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, all test targets of `canexus-studio` (1216 passed, 9 ignored in the binary), `canexus-project` and `canexus-plugin-canopen`. Native X11 `--canopen-descriptions` passed once (debug build, software GL, phase limit raised locally from 60 to 200 s). It covers the empty and virtual states, not a multi-channel hardware capture; that is covered by the synthetic render test only.
+- Remaining: native Windows check, real bus.
 
 ## DEV-025 / DEV-029 — Arrays and structs by drag, simpler Symbol Explorer (2026-12-22)
 
