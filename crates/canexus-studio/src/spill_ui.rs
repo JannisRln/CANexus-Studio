@@ -7,8 +7,9 @@
 //! when the spill handle is dropped, including at application exit.
 
 use crate::capture::SpillRequest;
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::trace_spill::{SpillStats, TraceSpill};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
+use canexus_studio::toolbar_icons::ToolbarIcon;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -494,58 +495,88 @@ impl SpillUi {
         capturing: bool,
         spill: Option<&Arc<TraceSpill>>,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            let mut commit = false;
+        if capturing {
+            ds::note(ui, "Settings are locked while measuring.");
+        }
+        let mut commit = false;
+        ds::section(ui, None, ToolbarIcon::Table, "Trace cache", None, |ui| {
             let toggle = ui
                 .add_enabled(
                     !capturing,
                     egui::Checkbox::new(&mut self.settings.enabled, "Temporary disk history"),
                 )
-                .on_hover_text(
-                    "Keeps events older than the RAM window in a disposable cache so the \
-                     Trace can page back. Independent of file logging; deleted on exit.",
-                );
+                .on_hover_text("Independent of file logging.");
             self.edits_pending |= toggle.changed();
             commit |= toggle.changed();
-            let hint = self
-                .default_dir
-                .as_deref()
-                .map_or_else(|| "cache directory".to_owned(), |d| d.display().to_string());
-            let directory = ui.add_enabled(
-                !capturing,
-                egui::TextEdit::singleline(&mut self.settings.directory)
-                    .desired_width(220.0)
-                    .hint_text(hint),
+            ui.weak(
+                "Keeps events older than the RAM window so the Trace can page back. Deleted on exit.",
             );
-            self.edits_pending |= directory.changed();
-            commit |= directory.lost_focus();
-            if !capturing
-                && self.picker.browse(
-                    ui,
-                    &mut self.settings.directory,
-                    "Choose disk history directory",
-                    craft_dialogs::FileDialog::folder,
-                )
-            {
-                self.edits_pending = true;
-                commit = true;
+            ds::form_row(ui, "Cache directory", |ui, label| {
+                let hint = self
+                    .default_dir
+                    .as_deref()
+                    .map_or_else(|| "cache directory".to_owned(), |d| d.display().to_string());
+                let width = ds::path_field_width(ui);
+                let directory = ui
+                    .add_enabled(
+                        !capturing,
+                        egui::TextEdit::singleline(&mut self.settings.directory)
+                            .desired_width(width)
+                            .hint_text(hint),
+                    )
+                    .labelled_by(label);
+                self.edits_pending |= directory.changed();
+                commit |= directory.lost_focus();
+                if !capturing
+                    && self.picker.browse(
+                        ui,
+                        &mut self.settings.directory,
+                        "Choose disk history directory",
+                        craft_dialogs::FileDialog::folder,
+                    )
+                {
+                    self.edits_pending = true;
+                    commit = true;
+                }
+            });
+            ds::form_row(ui, "Quota (MiB)", |ui, label| {
+                let quota = ui
+                    .add_enabled(
+                        !capturing,
+                        egui::TextEdit::singleline(&mut self.quota_text).desired_width(70.0),
+                    )
+                    .labelled_by(label);
+                if quota.changed() {
+                    self.edits_pending = true;
+                    self.settings.quota_mib = self.quota_text.trim().parse().unwrap_or(0);
+                }
+                commit |= quota.lost_focus();
+                ui.weak(format!("{MIN_QUOTA_MIB}–{MAX_QUOTA_MIB}"));
+            });
+            if let Err(error) = self.settings.validate(self.default_dir.as_deref()) {
+                ds::status(ui, StatusKind::Error, &error);
             }
-            ui.label("Quota MiB");
-            let quota = ui.add_enabled(
-                !capturing,
-                egui::TextEdit::singleline(&mut self.quota_text).desired_width(70.0),
-            );
-            if quota.changed() {
-                self.edits_pending = true;
-                self.settings.quota_mib = self.quota_text.trim().parse().unwrap_or(0);
-            }
-            commit |= quota.lost_focus();
-            if commit {
-                self.finish_edit();
-                ui.ctx().request_repaint();
-            }
-            self.clear_controls(ui, capturing, spill);
         });
+        if commit {
+            self.finish_edit();
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(6.0);
+        ds::section(ui, None, ToolbarIcon::Delete, "Stored events", None, |ui| {
+            self.clear_controls(ui, capturing, spill);
+            if let Some(message) = &self.message {
+                ui.label(message);
+            }
+        });
+    }
+
+    /// Short state for the setup section list.
+    pub(crate) fn summary(&self) -> String {
+        if self.settings.enabled {
+            format!("On · {} MiB", self.settings.quota_mib)
+        } else {
+            "Off".into()
+        }
     }
 
     fn clear_controls(
@@ -565,29 +596,26 @@ impl SpillUi {
         };
         if self.confirm_clear && reason.is_none() {
             ui.label("Delete all spilled Trace history?");
-            if ui
-                .add(icon_button(ToolbarIcon::Delete, "Confirm clear"))
-                .clicked()
-            {
-                self.confirm_clear = false;
-                if let Some(spill) = spill {
-                    if let Err(error) = self.begin_clear(capturing, spill) {
-                        self.message = Some(error.into());
+            ui.horizontal_wrapped(|ui| {
+                if ds::button(ui, ButtonKind::Destructive, "Confirm clear", true).clicked() {
+                    self.confirm_clear = false;
+                    if let Some(spill) = spill {
+                        if let Err(error) = self.begin_clear(capturing, spill) {
+                            self.message = Some(error.into());
+                        }
                     }
                 }
-            }
-            if ui.add(icon_button(ToolbarIcon::Close, "Cancel")).clicked() {
-                self.confirm_clear = false;
-            }
+                if ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
+                    self.confirm_clear = false;
+                }
+            });
             return;
         }
         self.confirm_clear = false;
-        let response = ui.add_enabled(
-            reason.is_none(),
-            icon_button(ToolbarIcon::Delete, "Clear cache…"),
-        );
+        let response = ds::button(ui, ButtonKind::Secondary, "Clear cache…", reason.is_none());
         if let Some(reason) = reason {
-            response.on_disabled_hover_text(reason);
+            // Say why the action is unavailable without requiring a hover.
+            ui.weak(reason);
         } else if response.clicked() {
             self.confirm_clear = true;
         }
