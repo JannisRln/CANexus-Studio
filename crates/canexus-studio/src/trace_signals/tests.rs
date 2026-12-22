@@ -203,9 +203,7 @@ fn comparison_header_counts_as_one_virtual_line_without_changing_cached_count() 
     expansion.toggle(key);
     expansion.record_count(&key, 3);
 
-    let plain = build_layout(&expansion, &rows, &merged, &dbc, false);
-    let compared = build_layout(&expansion, &rows, &merged, &dbc, true);
-    assert_eq!(plain.total(1), 4);
+    let compared = build_layout(&expansion, &rows, &merged, &dbc);
     assert_eq!(compared.total(1), 5);
     assert_eq!(
         compared.visible_lines(1, 1..3),
@@ -626,4 +624,52 @@ fn inspector_renders_collapsed_and_open_alternatives() {
         });
         output.textures_delta.clear();
     }
+}
+
+#[test]
+fn raw_cells_show_exact_signal_bits_and_position() {
+    use canexus_core::dbc::signal::{DbcSignedness, DbcValueType};
+
+    let layout = |start, length, order, sign| DbcSignalLayout::new(start, length, order, sign);
+    let cells = |layout: DbcSignalLayout, data: &[u8]| {
+        let raw = layout.decode_signal_payload(data).unwrap();
+        raw_cells(&SignalEntry {
+            name: "Signal".into(),
+            unit: String::new(),
+            layout,
+            outcome: Ok(SignalValue {
+                physical: String::new(),
+                numeric: 0.0,
+                raw: format_raw(raw),
+                raw_hex: format_raw_hex(raw, layout),
+                label: None,
+            }),
+        })
+        .map(|(text, _)| text)
+    };
+    let intel = layout(0, 16, DbcByteOrder::Intel, DbcSignedness::Unsigned).unwrap();
+    assert_eq!(cells(intel, &[0x51, 0x06]), ["0x0651", "0|16"]);
+    let motorola = layout(7, 12, DbcByteOrder::Motorola, DbcSignedness::Unsigned).unwrap();
+    assert_eq!(cells(motorola, &[0x12, 0x34]), ["0x123", "7|12"]);
+    // Only the signal's own bits, not the sign extension.
+    let signed = layout(4, 5, DbcByteOrder::Intel, DbcSignedness::Signed).unwrap();
+    assert_eq!(cells(signed, &[0xF0, 0x01]), ["0x1F", "4|5"]);
+    let wide = layout(0, 64, DbcByteOrder::Intel, DbcSignedness::Signed).unwrap();
+    assert_eq!(cells(wide, &[0xFF; 8])[0], "0xFFFFFFFFFFFFFFFF");
+    let float = layout(0, 32, DbcByteOrder::Intel, DbcSignedness::Signed)
+        .unwrap()
+        .with_value_type(DbcValueType::Float32)
+        .unwrap();
+    assert_eq!(cells(float, &1.5f32.to_le_bytes())[0], "0x3FC00000");
+
+    let failed = SignalEntry {
+        name: "Signal".into(),
+        unit: String::new(),
+        layout: intel,
+        outcome: Err("payload too short".into()),
+    };
+    let [raw, bits] = raw_cells(&failed);
+    assert_eq!(raw.0, "—");
+    assert!(raw.1.contains("payload too short"));
+    assert_eq!(bits.0, "0|16");
 }

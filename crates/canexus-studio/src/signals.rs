@@ -1781,6 +1781,39 @@ impl SignalWorkspace {
         self.apply_graphics_targets(panel, &targets)
     }
 
+    /// Graphics and Numeric widgets on screen, in display order.
+    pub(crate) fn measurement_widgets(&self) -> &crate::trace_signals::MeasurementWidgets {
+        self.project_graphics
+            .as_ref()
+            .map_or(&[], |graphics| graphics.active.as_slice())
+    }
+
+    /// Adds signals chosen in a Trace menu; same checks and notice as a drop.
+    pub(crate) fn add_from_trace(&mut self, panel: Panel, targets: Vec<Target>) {
+        let result = self.add_trace_signal_targets(panel, &targets);
+        self.report_drop(panel, &DragPayload::Add(targets), result);
+    }
+
+    /// Shows the outcome of a drop or menu action in the destination widget.
+    fn report_drop(
+        &mut self,
+        panel: Panel,
+        payload: &DragPayload,
+        result: Result<(), &'static str>,
+    ) {
+        if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
+            graphics
+                .instances
+                .iter_mut()
+                .find(|view| view.panel == panel)
+        }) {
+            view.drop_notice = Some(match result {
+                Ok(()) => (StatusKind::Success, Self::drop_success(payload).to_owned()),
+                Err(error) => (StatusKind::Error, error.to_owned()),
+            });
+        }
+    }
+
     fn apply_graphics_targets(
         &mut self,
         panel: Panel,
@@ -1987,17 +2020,7 @@ impl SignalWorkspace {
                     Err("Drop measurement signals from the Signal Explorer or a Trace signal line.")
                 }
             };
-            if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
-                graphics
-                    .instances
-                    .iter_mut()
-                    .find(|view| view.panel == panel)
-            }) {
-                view.drop_notice = Some(match result {
-                    Ok(()) => (StatusKind::Success, Self::drop_success(&payload).to_owned()),
-                    Err(error) => (StatusKind::Error, error.to_owned()),
-                });
-            }
+            self.report_drop(panel, &payload, result);
         }
         request
     }
@@ -3537,6 +3560,27 @@ mod tests {
             panic!("expected DBC binding");
         };
         assert_eq!(binding.channel, scope);
+
+        // The Trace menu takes the same path and reports in the widget.
+        assert_eq!(
+            workspace.measurement_widgets(),
+            [(a, "A".into(), false), (b, "B".into(), true)]
+        );
+        workspace.add_from_trace(b, vec![signal.clone()]);
+        assert_eq!(
+            workspace.project_graphics_preferences(),
+            preferences,
+            "no duplicate"
+        );
+        let notice = |workspace: &SignalWorkspace, index: usize| {
+            workspace.project_graphics.as_ref().unwrap().instances[index]
+                .drop_notice
+                .as_ref()
+                .map(|(kind, _)| *kind)
+        };
+        assert_eq!(notice(&workspace, 1), Some(StatusKind::Success));
+        workspace.add_from_trace(a, vec![frame.clone()]);
+        assert_eq!(notice(&workspace, 0), Some(StatusKind::Error));
 
         // Frames, empty and unknown signals are refused and change nothing.
         for refused in [

@@ -27,6 +27,9 @@ const MAX_DEPTH: usize = 8;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TraceColumns {
+    /// Opt-in; omitted while hidden, so older saved views stay unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) sequence: bool,
     pub(crate) time: bool,
     pub(crate) channel: bool,
     pub(crate) id: bool,
@@ -89,7 +92,7 @@ pub(crate) struct TraceColumns {
 const DEFAULT_INTERPRETATION_WIDTH: f32 = 320.0;
 const DEFAULT_AGE_WIDTH: f32 = 80.0;
 const DEFAULT_STATUS_WIDTH: f32 = 110.0;
-const DEFAULT_CHANGE_WIDTH: f32 = 220.0;
+const DEFAULT_CHANGE_WIDTH: f32 = 260.0;
 
 fn default_change_width() -> f32 {
     DEFAULT_CHANGE_WIDTH
@@ -216,6 +219,7 @@ pub(crate) fn save_preset(
 impl Default for TraceColumns {
     fn default() -> Self {
         Self {
+            sequence: false,
             time: true,
             channel: true,
             id: true,
@@ -256,6 +260,15 @@ impl Default for TraceColumns {
 }
 
 impl TraceColumns {
+    /// Defaults of the standalone fixture workspace, whose native checks
+    /// identify rows by their sequence number.
+    pub(crate) fn fixture() -> Self {
+        Self {
+            sequence: true,
+            ..Self::default()
+        }
+    }
+
     /// An engineering-oriented layout with decoded names, direction and DLC.
     /// The existing column preset and persistence contracts remain unchanged.
     pub(crate) fn analysis() -> Self {
@@ -270,7 +283,7 @@ impl TraceColumns {
     pub(crate) fn visible(&self, column: crate::trace_controls::Column) -> bool {
         use crate::trace_controls::Column;
         match column {
-            Column::Sequence => true,
+            Column::Sequence => self.sequence,
             Column::Time => self.time,
             Column::Channel => self.channel,
             Column::Id => self.id,
@@ -299,7 +312,7 @@ impl TraceColumns {
     ) -> Option<&mut bool> {
         use crate::trace_controls::Column;
         match column {
-            Column::Sequence => None,
+            Column::Sequence => Some(&mut self.sequence),
             Column::Time => Some(&mut self.time),
             Column::Channel => Some(&mut self.channel),
             Column::Id => Some(&mut self.id),
