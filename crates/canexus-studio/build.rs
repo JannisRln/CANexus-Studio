@@ -36,7 +36,25 @@ fn main() {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
         "Invalid CANEXUS_BUILD_COMMIT"
     );
+    #[cfg(windows)]
+    embed_windows_resources(&number);
     println!("cargo:rustc-env=CANEXUS_EMBEDDED_BUILD_NUMBER={number}");
     println!("cargo:rustc-env=CANEXUS_EMBEDDED_BUILD_CHANNEL={channel}");
     println!("cargo:rustc-env=CANEXUS_EMBEDDED_BUILD_COMMIT={commit}");
+}
+
+/// Explorer, the taskbar and shortcuts read the icon and name from the executable.
+#[cfg(windows)]
+fn embed_windows_resources(number: &str) {
+    const ICON: &str = "assets/icon/canexus-studio.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    let version = format!("{}.{number}", env!("CARGO_PKG_VERSION"));
+    winresource::WindowsResource::new()
+        .set_icon(ICON)
+        .set("ProductName", "CANexus Studio")
+        .set("FileDescription", "CANexus Studio")
+        .set("FileVersion", &version)
+        .set("ProductVersion", &version)
+        .compile()
+        .expect("Cannot embed the Windows application icon");
 }

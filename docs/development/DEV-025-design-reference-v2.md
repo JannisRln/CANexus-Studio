@@ -42,6 +42,7 @@ All six projected normal/semantic text colors reach >=4.5:1 on the five tested o
 | Native button states | Tonal neutral selection with accent outline, shared egui style and existing vector icons | Mapping and contrast tests added; keyboard focus and disabled composite verification open |
 | Density | Common control/icon/font spacing applied in both styles; expose explicit engineering geometry metrics | Production table rows, shell heights, page tab dimensions and local preference persistence still need per-owner migration |
 | Craft components | Central Craft DockStyle projection and interactive showcase fixture | Full shared component audit/adaptation, real plugin integration, notifications and DnD qualification open |
+| Product mark (`hub` symbol in welcome and title bar) | Own "C" mark shaped like a dominant CAN bit, defined in `app_icon.rs` and used for all windows, executables and packages | Owner decision 2026-12-22; Windows shell check and trademark search open |
 
 ## Traceability
 

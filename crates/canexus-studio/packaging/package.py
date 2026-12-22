@@ -4,12 +4,14 @@ from collections import Counter
 import hashlib
 import json
 import shutil
+import struct
 import subprocess
 from build_identity import read_identity
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1]
 REPO = APP.parents[1]
+ICONS = APP / "assets" / "icon"
 
 # These registry releases omit their upstream license files. The notice
 # directory names are shared across packages from the same source revision.
@@ -81,16 +83,28 @@ def notices(destination, target):
     shutil.copyfile(REPO / "LICENSE", destination / "LICENSE.txt")
 
 
+def require_embedded_icon(binary):
+    """Fail when the executable lacks an image of the application icon."""
+    icon = (ICONS / "canexus-studio.ico").read_bytes()
+    payload = Path(binary).read_bytes()
+    for index in range(int.from_bytes(icon[4:6], "little")):
+        size, offset = struct.unpack_from("<II", icon, 6 + 16 * index + 8)
+        if icon[offset:offset + size] not in payload:
+            raise ValueError(f"application icon image {index} is not embedded in {binary}")
+
+
 def linux(binary, output, version):
     staging = output / "linux-stage"
     control = staging / "DEBIAN"
     docs = staging / "usr/share/doc/canexus-studio"
     desktop = staging / "usr/share/applications"
+    icons = staging / "usr/share/icons/hicolor/scalable/apps"
     bin_dir = staging / "usr/bin"
-    for directory in (control, docs, desktop, bin_dir):
+    for directory in (control, docs, desktop, icons, bin_dir):
         directory.mkdir(parents=True)
     installed = bin_dir / "canexus-studio"
     shutil.copyfile(binary, installed)
+    shutil.copyfile(ICONS / "canexus-studio.svg", icons / "canexus-studio.svg")
     notices(docs, "x86_64-unknown-linux-gnu")
     (control / "control").write_text(
         "Package: canexus-studio\n"
@@ -104,7 +118,7 @@ def linux(binary, output, version):
     )
     (desktop / "canexus-studio.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=CANexus Studio\n"
-        "Exec=canexus-studio\nTerminal=false\nCategories=Development;Engineering;\n", encoding="utf-8",
+        "Exec=canexus-studio\nIcon=canexus-studio\nStartupWMClass=canexus-studio\nTerminal=false\nCategories=Development;Engineering;\n", encoding="utf-8",
     )
     # Archive modes must make the application and notices readable after a
     # root-owned install, even when the builder uses a private umask.
@@ -118,6 +132,7 @@ def linux(binary, output, version):
 
 
 def windows(binary, output, iscc, version):
+    require_embedded_icon(binary)
     staging = output / "windows-stage"
     staging.mkdir()
     shutil.copyfile(binary, staging / "canexus-studio.exe")

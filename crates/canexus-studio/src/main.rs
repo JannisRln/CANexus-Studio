@@ -91,7 +91,7 @@ use canexus_core::{
     plugin_host::trace_view,
     trace_history::SequenceAnchor,
 };
-use canexus_studio::{design_system, toolbar_icons};
+use canexus_studio::{app_icon, design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockContent, Layout, Node, Permissions, Placement, Target},
@@ -9578,7 +9578,7 @@ impl eframe::App for App {
                 let area = egui::Id::unique((namespace, window_id, &page));
                 let size = window.initial_size.unwrap_or([900, 600]);
                 let title = format!("CANexus Studio | Window {window_id}");
-                let mut builder = egui::ViewportBuilder::default()
+                let mut builder = app_icon::detached_window(egui::ViewportBuilder::default())
                     .with_title(title)
                     .with_inner_size([size[0] as f32, size[1] as f32])
                     .with_min_inner_size([320.0, 240.0]);
@@ -10176,7 +10176,7 @@ fn main() -> eframe::Result {
         })
     };
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: app_icon::main_window(egui::ViewportBuilder::default())
             .with_inner_size([1260.0, 760.0])
             .with_min_inner_size([740.0, 420.0]),
         ..Default::default()
