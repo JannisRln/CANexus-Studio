@@ -1,10 +1,12 @@
 //! The sans-IO scheduler itself.
 
-use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, collections::VecDeque, time::Duration};
 
 use super::{
     event::{StopReason, TxEvent, TxEventKind, TxFailure, TxTimestampKind},
-    generator::{CompiledGenerator, GeneratorError, GeneratorRun},
+    generator::{
+        CompiledGenerator, GeneratorError, GeneratorRun, Playback, SignalAction, SignalStatus,
+    },
     job::{Runtime, TxJobKind, TxJobSpec},
     ns, DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxDenial, TxError,
 };
@@ -89,6 +91,7 @@ struct JobEntry {
     kind: TxJobKind,
     started_at: u64,
     paused_at: Option<u64>,
+    group_paused: bool,
     frames: u64,
     physical: bool,
 }
@@ -245,7 +248,7 @@ impl TxScheduler {
             period: program.period,
             repetitions,
         };
-        self.start_with_pattern(spec, auth, now, Some(program.frames))
+        self.start_with_pattern(spec, auth, now, Some(Playback::new(program)))
             .map_err(GeneratorError::Scheduler)
     }
 
@@ -254,7 +257,7 @@ impl TxScheduler {
         spec: TxJobSpec,
         auth: &TxAuthorization,
         now: Duration,
-        pattern: Option<Arc<[CanFrame]>>,
+        pattern: Option<Playback>,
     ) -> Result<JobId, TxError> {
         self.advance(now)?;
         let result = self.start_inner(spec, auth, pattern);
@@ -275,7 +278,7 @@ impl TxScheduler {
         &mut self,
         spec: TxJobSpec,
         auth: &TxAuthorization,
-        pattern: Option<Arc<[CanFrame]>>,
+        pattern: Option<Playback>,
     ) -> Result<JobId, TxError> {
         if self.disposed {
             return Err(TxError::Disposed);
@@ -301,6 +304,7 @@ impl TxScheduler {
                 kind,
                 started_at: self.now,
                 paused_at: None,
+                group_paused: false,
                 frames: 0,
                 physical,
             },
@@ -359,7 +363,13 @@ impl TxScheduler {
         let max_catch_up = self.config.max_catch_up;
         let max_lag = ns(self.config.max_sequence_lag);
         let outcome = match self.jobs.get_mut(&id) {
-            Some(entry) => entry.runtime.step(now_ns, max_catch_up, max_lag),
+            Some(entry) => {
+                let outcome = entry.runtime.step(now_ns, max_catch_up, max_lag);
+                if !outcome.completed && entry.runtime.signals_idle() {
+                    entry.paused_at = Some(now_ns);
+                }
+                outcome
+            }
             None => return Ok(()),
         };
         if let Some(lag) = outcome.resync_lag {
@@ -868,6 +878,7 @@ impl TxScheduler {
         if !entry.runtime.is_generator() {
             return Err(TxError::NotGenerator(job));
         }
+        entry.group_paused = true;
         entry.paused_at.get_or_insert(self.now);
         self.cancel_pending_for(job);
         Ok(())
@@ -890,13 +901,64 @@ impl TxScheduler {
         for channel in entry.runtime.channels() {
             self.authorize_channel(channel, auth)?;
         }
-        if let Some(paused_at) = entry.paused_at {
-            let entry = self.jobs.get_mut(&job).ok_or(TxError::UnknownJob(job))?;
+        let entry = self.jobs.get_mut(&job).ok_or(TxError::UnknownJob(job))?;
+        if let Some(paused_at) = entry.paused_at.filter(|_| !entry.runtime.signals_idle()) {
             entry
                 .runtime
                 .shift_generator(self.now - paused_at)
                 .ok_or(TxError::GeneratorTimeOverflow(job))?;
             entry.paused_at = None;
+        }
+        entry.group_paused = false;
+        Ok(())
+    }
+
+    /// Snapshot of independently controlled signals in compilation order.
+    #[must_use]
+    pub fn generator_signals(&self, job: JobId) -> Vec<SignalStatus> {
+        self.jobs
+            .get(&job)
+            .map_or_else(Vec::new, |entry| entry.runtime.generator_signals())
+    }
+
+    /// Change one column without creating another frame job. Paused signals
+    /// retain their last sample. When all columns are idle, suspend the bus
+    /// deadline until a column resumes. Group pause takes precedence.
+    pub fn control_signal(
+        &mut self,
+        job: JobId,
+        index: usize,
+        action: SignalAction,
+        auth: &TxAuthorization,
+        now: Duration,
+    ) -> Result<(), TxError> {
+        self.advance(now)?;
+        let entry = self.jobs.get(&job).ok_or(TxError::UnknownJob(job))?;
+        let enable = matches!(action, SignalAction::Start | SignalAction::Resume);
+        if enable {
+            if entry.group_paused {
+                return Err(TxError::InvalidGeneratorSignal(job, index));
+            }
+            for channel in entry.runtime.channels() {
+                self.authorize_channel(channel, auth)?;
+            }
+        }
+        let entry = self.jobs.get_mut(&job).ok_or(TxError::UnknownJob(job))?;
+        let shift = if enable {
+            entry.paused_at.map_or(0, |t| self.now - t)
+        } else {
+            0
+        };
+        if entry.runtime.control_signal(job, index, action, shift)? {
+            return self.stop(job);
+        }
+        if entry.runtime.signals_idle() {
+            entry.paused_at.get_or_insert(self.now);
+        } else if !entry.group_paused {
+            entry.paused_at = None;
+        }
+        if !enable {
+            self.cancel_pending_for(job);
         }
         Ok(())
     }
@@ -904,7 +966,7 @@ impl TxScheduler {
     /// Whether a generator is active with its timeline frozen.
     #[must_use]
     pub fn is_generator_paused(&self, job: JobId) -> bool {
-        self.jobs.get(&job).is_some_and(|e| e.paused_at.is_some())
+        self.jobs.get(&job).is_some_and(|e| e.group_paused)
     }
 
     /// Whether an active cyclic job owns a compiled generator pattern.
