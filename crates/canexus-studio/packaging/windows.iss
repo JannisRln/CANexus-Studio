@@ -11,6 +11,8 @@ OutputBaseFilename=CANexus-Studio-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\icon\canexus-studio.ico
+UninstallDisplayIcon={app}\canexus-studio.exe
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

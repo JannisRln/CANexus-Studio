@@ -8,13 +8,21 @@
 //! `BA_` (see [`super::attributes`]). Other directives are ignored because they
 //! do not change the supported signal layout.
 //!
-//! Syntax errors, duplicate message IDs, duplicate signal names within a
-//! message and exceeded resource limits abort the import with a typed
-//! [`DbcImportError`]. Semantic problems (overlapping bits, signals beyond the
-//! DLC, unknown references, conflicting definitions) are collected as
-//! [`DbcDiagnostic`] values bound to one message, so other messages remain
+//! Syntax errors, duplicate message IDs and exceeded resource limits abort the
+//! import with a typed [`DbcImportError`]. Semantic problems (overlapping bits,
+//! signals beyond the DLC, unknown references, conflicting definitions) are
+//! collected as [`DbcDiagnostic`] values bound to one message, so other messages remain
 //! usable. A signal with an error-severity diagnostic is excluded from the
 //! imported message rather than decoded ambiguously.
+//!
+//! A signal name repeated within a message occurs when long names were cut to
+//! 32 characters. The first signal keeps the name; later ones are renamed to
+//! `<name>_bit<start bit>` and reported. Statements using the name apply to the
+//! first signal.
+//!
+//! Vector tools store signals that belong to no message in the pseudo message
+//! `VECTOR__INDEPENDENT_SIG_MSG`. It never appears on a bus, so it, its signals
+//! and statements about them are skipped without a diagnostic.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -29,7 +37,8 @@ use crate::{
             DbcAttributeValue, CYCLE_TIME_ATTRIBUTE, MAX_ATTRIBUTE_DEFINITIONS,
         },
         signal::{
-            DbcByteOrder, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness, DbcValueType,
+            DbcByteOrder, DbcDecodeError, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness,
+            DbcValueType,
         },
         DbcSource, DbcSourceId,
     },
@@ -54,6 +63,71 @@ pub const MAX_DIAGNOSTICS: usize = 1_024;
 /// Upper bound on elementary steps spent on overlap analysis per message.
 const OVERLAP_WORK_BUDGET: usize = 2_000_000;
 const MAX_STATEMENT_BYTES: usize = 1024 * 1024;
+/// Packed ID and name of Vector's container for signals without a message.
+/// The ID (`0xC0000000`) lies outside the 29-bit range of real identifiers.
+const INDEPENDENT_SIGNALS_ID: u32 = 0xc000_0000;
+const INDEPENDENT_SIGNALS_NAME: &str = "VECTOR__INDEPENDENT_SIG_MSG";
+
+/// Characters of the Windows-1252 bytes `0x80..=0x9f`; `None` is unassigned.
+const WINDOWS_1252_HIGH: [Option<char>; 32] = [
+    Some('€'),
+    None,
+    Some('‚'),
+    Some('ƒ'),
+    Some('„'),
+    Some('…'),
+    Some('†'),
+    Some('‡'),
+    Some('ˆ'),
+    Some('‰'),
+    Some('Š'),
+    Some('‹'),
+    Some('Œ'),
+    None,
+    Some('Ž'),
+    None,
+    None,
+    Some('‘'),
+    Some('’'),
+    Some('“'),
+    Some('”'),
+    Some('•'),
+    Some('–'),
+    Some('—'),
+    Some('˜'),
+    Some('™'),
+    Some('š'),
+    Some('›'),
+    Some('œ'),
+    None,
+    Some('ž'),
+    Some('Ÿ'),
+];
+
+/// Decodes DBC file bytes: UTF-8 if valid, otherwise Windows-1252, the usual
+/// encoding of files written by Vector tools.
+///
+/// The flag is `true` if the bytes are neither; bytes without a Windows-1252
+/// character then become U+FFFD and other text may be wrong as well.
+#[must_use]
+pub fn decode_dbc_text(bytes: Vec<u8>) -> (String, bool) {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return (text, false),
+        Err(error) => error.into_bytes(),
+    };
+    let mut lossy = false;
+    let text = bytes
+        .into_iter()
+        .map(|byte| match byte {
+            0x80..=0x9f => WINDOWS_1252_HIGH[usize::from(byte - 0x80)].unwrap_or_else(|| {
+                lossy = true;
+                char::REPLACEMENT_CHARACTER
+            }),
+            _ => char::from(byte),
+        })
+        .collect();
+    (text, lossy)
+}
 
 /// One raw-value label from `VAL_` or `VAL_TABLE_`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,6 +210,9 @@ pub enum DbcSeverity {
 pub enum DbcDiagnosticKind {
     /// Signal geometry exceeds the message's declared payload length.
     SignalOutOfMessage,
+    /// A signal name repeats within a message; the signal was renamed to
+    /// [`DbcDiagnostic::related_signal`].
+    DuplicateSignalName,
     /// Two signals that can be active together share payload bits.
     OverlappingSignals,
     /// A float value type does not match the signal width (32 or 64 bits).
@@ -295,8 +372,6 @@ pub enum DbcImportErrorKind {
     InvalidSignal,
     /// The frame contains the same CAN identifier more than once.
     DuplicateMessage,
-    /// The message contains a duplicate signal name.
-    DuplicateSignal,
     /// Signal geometry exceeds the message's declared payload length.
     SignalOutOfMessage,
     /// Retained for source compatibility; multiplexing is now supported.
@@ -338,6 +413,8 @@ struct ExtendedMux {
 struct PendingSignal {
     signal: DbcSignal,
     line: usize,
+    /// Beyond any CAN payload; `signal.layout` is then only a placeholder.
+    out_of_frame: bool,
     marker: Marker,
     value_type: Option<u8>,
     extended: Option<ExtendedMux>,
@@ -449,6 +526,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     let mut open: Option<OpenStatement> = None;
     let mut diagnostics = Diagnostics::default();
     let mut in_namespace_symbols = false;
+    let mut in_independent_signals = false;
     let mut attribute_statements: Vec<(usize, AttributeStatement)> = Vec::new();
 
     for (line_index, raw_line) in text.lines().enumerate() {
@@ -556,6 +634,10 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
             continue;
         }
         if directive(trimmed, "BO_") {
+            in_independent_signals = is_independent_signals_header(trimmed);
+            if in_independent_signals {
+                continue;
+            }
             let (can_id, name, length) = parse_message_header(trimmed).ok_or(DbcImportError {
                 line,
                 kind: DbcImportErrorKind::InvalidMessage,
@@ -584,19 +666,28 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
             continue;
         }
         if directive(trimmed, "SG_") {
+            if in_independent_signals {
+                continue;
+            }
             let Some(current) = messages.last_mut() else {
                 return Err(DbcImportError {
                     line,
                     kind: DbcImportErrorKind::MissingMessage,
                 });
             };
-            let (signal, marker) =
+            let (mut signal, marker, out_of_frame) =
                 parse_signal(trimmed).map_err(|kind| DbcImportError { line, kind })?;
             if current.names.contains_key(&signal.name) {
-                return Err(DbcImportError {
+                let unique = unique_signal_name(&current.names, &signal.name, trimmed);
+                diagnostics.push(
                     line,
-                    kind: DbcImportErrorKind::DuplicateSignal,
-                });
+                    Some(current.id),
+                    Some(&signal.name),
+                    Some(&unique),
+                    DbcSeverity::Warning,
+                    DbcDiagnosticKind::DuplicateSignalName,
+                );
+                signal.name = unique;
             }
             if current.signals.len() >= MAX_SIGNALS_PER_MESSAGE {
                 return Err(DbcImportError {
@@ -610,6 +701,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
             current.signals.push(PendingSignal {
                 signal,
                 line,
+                out_of_frame,
                 marker,
                 value_type: None,
                 extended: None,
@@ -623,6 +715,9 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
                     line,
                     kind: DbcImportErrorKind::InvalidSignal,
                 })?;
+            if message_id == INDEPENDENT_SIGNALS_ID {
+                continue;
+            }
             let can_id = decode_dbc_id(message_id).ok_or(DbcImportError {
                 line,
                 kind: DbcImportErrorKind::InvalidMessage,
@@ -893,6 +988,9 @@ fn handle_statement(
                 // Environment-variable value descriptions are not signal labels.
                 return Ok(());
             };
+            if packed == INDEPENDENT_SIGNALS_ID {
+                return Ok(());
+            }
             let signal = tokens
                 .get(2)
                 .ok_or(error(DbcImportErrorKind::InvalidValueTable))?;
@@ -959,6 +1057,9 @@ fn handle_statement(
                 .get(1)
                 .and_then(|t| t.parse::<u32>().ok())
                 .ok_or(error(DbcImportErrorKind::InvalidMultiplex))?;
+            if packed == INDEPENDENT_SIGNALS_ID {
+                return Ok(());
+            }
             let (Some(signal), Some(multiplexor)) = (tokens.get(2), tokens.get(3)) else {
                 return Err(error(DbcImportErrorKind::InvalidMultiplex));
             };
@@ -1036,7 +1137,11 @@ fn apply_comment(
             return;
         }
     };
-    let id = packed.parse::<u32>().ok().and_then(decode_dbc_id);
+    let packed = packed.parse::<u32>().ok();
+    if packed == Some(INDEPENDENT_SIGNALS_ID) {
+        return;
+    }
+    let id = packed.and_then(decode_dbc_id);
     let Some(description) = unquote(description) else {
         warn(diagnostics, id, signal, DbcDiagnosticKind::InvalidComment);
         return;
@@ -1203,7 +1308,7 @@ fn finish_message(pending: PendingMessage, diagnostics: &mut Diagnostics) -> Dbc
             Some(2) => DbcValueType::Float64,
             _ => DbcValueType::Integer,
         };
-        let problem = if entry.signal.layout.required_bytes() > length {
+        let problem = if entry.out_of_frame || entry.signal.layout.required_bytes() > length {
             Some(DbcDiagnosticKind::SignalOutOfMessage)
         } else {
             match entry.signal.layout.with_value_type(value_type) {
@@ -1507,6 +1612,15 @@ fn parse_message_header(line: &str) -> Option<(CanId, &str, u8)> {
     Some((can_id, name, length))
 }
 
+fn is_independent_signals_header(line: &str) -> bool {
+    let mut fields = line
+        .split(|character: char| character.is_whitespace() || character == ':')
+        .filter(|field| !field.is_empty())
+        .skip(1);
+    fields.next().and_then(|id| id.parse().ok()) == Some(INDEPENDENT_SIGNALS_ID)
+        && fields.next() == Some(INDEPENDENT_SIGNALS_NAME)
+}
+
 fn decode_dbc_id(encoded_id: u32) -> Option<CanId> {
     let extended = encoded_id & 0x8000_0000 != 0;
     let raw_id = encoded_id & 0x7fff_ffff;
@@ -1535,7 +1649,9 @@ fn parse_marker(token: &str) -> Option<Marker> {
     })
 }
 
-fn parse_signal(line: &str) -> Result<(DbcSignal, Marker), DbcImportErrorKind> {
+/// The flag is `true` if the signal lies beyond the longest CAN payload. J1939
+/// files declare such signals for transport-protocol messages.
+fn parse_signal(line: &str) -> Result<(DbcSignal, Marker, bool), DbcImportErrorKind> {
     let invalid = DbcImportErrorKind::InvalidSignal;
     let (header, body) = line.split_once(':').ok_or(invalid)?;
     let mut fields = header.split_whitespace();
@@ -1567,8 +1683,15 @@ fn parse_signal(line: &str) -> Result<(DbcSignal, Marker), DbcImportErrorKind> {
     let unit = quoted_prefix(unit_start).ok_or(DbcImportErrorKind::UnterminatedString)?;
     let unit = unquote(unit).ok_or(invalid)?;
 
-    let layout =
-        DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness).map_err(|_| invalid)?;
+    let (layout, out_of_frame) =
+        match DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness) {
+            Ok(layout) => (layout, false),
+            Err(DbcDecodeError::OutOfFrame) => (
+                DbcSignalLayout::new(0, 1, byte_order, signedness).map_err(|_| invalid)?,
+                true,
+            ),
+            Err(_) => return Err(invalid),
+        };
     let conversion = DbcPhysicalConversion::new(factor, offset).map_err(|_| invalid)?;
 
     Ok((
@@ -1584,7 +1707,22 @@ fn parse_signal(line: &str) -> Result<(DbcSignal, Marker), DbcImportErrorKind> {
             value_table: Vec::new(),
         },
         marker,
+        out_of_frame,
     ))
+}
+
+/// Derives a name from the declared start bit, which stays the same when other
+/// signals are added to or removed from the file.
+fn unique_signal_name(names: &HashMap<String, usize>, name: &str, declaration: &str) -> String {
+    let start_bit = declaration
+        .split_once(':')
+        .and_then(|(_, body)| body.split_once('|'))
+        .map_or("", |(start, _)| start.trim());
+    let mut unique = format!("{name}_bit{start_bit}");
+    while names.contains_key(&unique) {
+        unique.push('_');
+    }
+    unique
 }
 
 /// Finds a complete leading quoted string, including the quotes.
@@ -1680,7 +1818,15 @@ fn collect_attribute(
         .filter(|end| raw_line[end + 1..].trim().is_empty())
         .ok_or(AttributeIssue::Invalid)
         .and_then(|end| tokenize(&raw_line[..end]).map_err(|_| AttributeIssue::Invalid))
-        .and_then(|tokens| attributes::parse_statement(&tokens, decode_dbc_id));
+        .and_then(|tokens| {
+            // `BA_ "name" BO_ id value`: the pseudo message has no real target.
+            if matches!(tokens.as_slice(), [_, _, scope, id, ..]
+                if scope == "BO_" && id.parse() == Ok(INDEPENDENT_SIGNALS_ID))
+            {
+                return Ok(AttributeStatement::Ignored);
+            }
+            attributes::parse_statement(&tokens, decode_dbc_id)
+        });
     match parsed {
         Ok(AttributeStatement::Ignored) => {}
         Ok(statement) => statements.push((line, statement)),
@@ -1764,6 +1910,9 @@ fn resolve_attributes(
                         AttributeIssue::Duplicate,
                         diagnostics,
                     );
+                    continue;
+                }
+                if attributes::is_unset_enum_default(&definitions[index].kind, &value) {
                     continue;
                 }
                 match attributes::check_value(&definitions[index].kind, &value) {

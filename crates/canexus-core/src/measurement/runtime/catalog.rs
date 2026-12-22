@@ -106,7 +106,7 @@ pub struct DbcEntry {
     pub diagnostics: Arc<[DbcDiagnostic]>,
     /// More findings existed than were retained.
     pub diagnostics_truncated: bool,
-    /// The file was not valid UTF-8 and was decoded lossily.
+    /// The file is neither UTF-8 nor Windows-1252; some text was replaced.
     pub lossy_text: bool,
     /// Process-unique number of this import; a reload or re-import never
     /// reuses it, unlike an `Arc` address. Keys derived caches.

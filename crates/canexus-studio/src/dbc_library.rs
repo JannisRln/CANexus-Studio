@@ -18,7 +18,10 @@ use std::{
     thread,
 };
 
-use canexus_core::dbc::{import::MAX_DBC_TEXT_BYTES, DbcSourceId};
+use canexus_core::dbc::{
+    import::{decode_dbc_text, MAX_DBC_TEXT_BYTES},
+    DbcSourceId,
+};
 pub use canexus_core::measurement::runtime::catalog::*;
 #[cfg(test)]
 use canexus_core::{can::CanId, event::ChannelId, SourceId};
@@ -52,11 +55,7 @@ fn read_open_file(file: impl Read, path: &Path) -> Result<(String, bool), String
             MAX_DBC_TEXT_BYTES / (1024 * 1024)
         ));
     }
-    Ok(match String::from_utf8(bytes) {
-        Ok(text) => (text, false),
-        // DBC files are frequently Windows-1252; keep ASCII structure intact.
-        Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
-    })
+    Ok(decode_dbc_text(bytes))
 }
 
 /// Result of a background import.
