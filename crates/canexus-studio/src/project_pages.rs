@@ -101,8 +101,9 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.write_console", "Write Console"),
 ];
 
-/// Shared icon for a built-in widget kind, used wherever widgets are offered.
-fn widget_icon(kind: &str) -> ToolbarIcon {
+/// Shared icon for a built-in widget kind, used wherever widgets are offered
+/// and on their dock tabs.
+pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
     match kind {
         "builtin.trace" => ToolbarIcon::Table,
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
@@ -316,6 +317,10 @@ impl Binding {
     }
     pub(crate) fn title(&self) -> &str {
         &self.instance.title
+    }
+
+    pub(crate) fn icon(&self) -> ToolbarIcon {
+        widget_icon(&self.instance.kind)
     }
 
     pub(crate) fn is_inspector(&self) -> bool {
