@@ -89,7 +89,7 @@ Requirement to implementation to tests:
   start frame may be due at the same wrap instant. Frames inside the overshoot are emitted
   exactly once; a stall longer than one range length skips whole iterations (no catch-up burst;
   each skipped iteration is counted). At most one wrap per poll; `Speed::Unbounded` wraps once
-  per poll. Iterations: `loop_iterations()`.
+  per poll. Iterations: `loop_iterations()`. `last_poll_wrap()` gives the batch offset of the first frame after a wrap.
 - Source timestamps are never modified; frames are the recorded values.
 - Tests: `tests/replay_loop.rs` (range, loop wrap, stall, speed change, pause across wrap, seek,
   invalid range, cancellation, unbounded).
