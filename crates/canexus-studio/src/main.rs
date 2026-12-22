@@ -8856,6 +8856,10 @@ impl eframe::App for App {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
+        if self.project.is_creating() {
+            self.project
+                .set_folder_registrations(self.plugins.folder_registrations());
+        }
         self.sync_trace_providers();
         self.sync_trace_measurements();
         let discovery_completed = self.hardware.poll();

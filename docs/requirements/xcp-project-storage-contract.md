@@ -4,7 +4,7 @@
 
 ## 1. Discovery and authoritative ownership
 
-Only root `canexus.toml` is mandatory. A project may contain only a manifest and explicit existing resources, no folders or generated inventory. A typed directory is created only on explicit save. All paths, including paths in fragment files, resolve relative to the manifest directory. Existing resource references keep their ordering and meaning.
+Only root `canexus.toml` is mandatory. A project may contain only a manifest and explicit existing resources, no folders or generated inventory. A typed directory is created on explicit save, or empty with a new project (DEV-DEC-071). All paths, including paths in fragment files, resolve relative to the manifest directory. Existing resource references keep their ordering and meaning.
 
 | Kind | Default directory | File granularity |
 |---|---|---|

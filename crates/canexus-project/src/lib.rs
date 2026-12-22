@@ -21,6 +21,7 @@ pub mod objects;
 mod page_storage;
 mod parse;
 mod plugin_requirements;
+mod project_folders;
 mod revision;
 mod workspace;
 mod workspace_commands;
@@ -59,6 +60,9 @@ pub use parse::{
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,
+};
+pub use project_folders::{
+    create_project_folders, standard_folders, ProjectFolderError, PROJECT_FOLDER_ROOT,
 };
 pub use revision::{
     FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput,

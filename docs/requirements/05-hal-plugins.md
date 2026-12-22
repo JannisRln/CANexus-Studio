@@ -42,6 +42,7 @@
 | REQ-PLG-007 | P1 | Accepted | Per-plugin logging, health status and diagnostics are available. |
 | REQ-PLG-008 | P2 | Accepted | Support optional isolated plugin execution when stronger fault containment is required. |
 | REQ-PLG-009 | P2 | Accepted | Expose safe UI extension and automation APIs, with explicit compatibility contracts. |
+| REQ-PLG-015 | P1 | Accepted | Plugins can register project folders in their manifest. The host creates them with a new project (REQ-PROJ-015). Registration runs no plugin code and grants no file access (owner request 2026-12-22, DEV-DEC-071). |
 
 ## Open decisions
 

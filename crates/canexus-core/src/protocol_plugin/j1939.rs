@@ -119,6 +119,7 @@ impl ProtocolPlugin for J1939 {
         contract_version: CONTRACT_VERSION,
         input: Input::CanObservation,
         request_planning: false,
+        project_folders: &[],
     };
     type Config = Config;
     type Instance = Monitor;
