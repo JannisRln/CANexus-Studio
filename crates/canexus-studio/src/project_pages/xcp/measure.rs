@@ -48,7 +48,6 @@ pub(crate) enum Request {
     Setup(String),
 }
 
-/// What the user confirmed for one ECU in this application session.
 /// Everything needed to measure one ECU right now.
 #[derive(Clone, Debug)]
 struct Ready {
@@ -56,6 +55,32 @@ struct Ready {
     channel: ChannelId,
     signals: Vec<XcpSignalKey>,
 }
+
+/// The DAQ session this controller started, with its signals and their rates.
+#[derive(Clone, Debug)]
+struct Sent {
+    probe: Probe,
+    signals: Vec<XcpSignalKey>,
+    events: Vec<u16>,
+}
+
+/// Quiet time before changed signals or rates restart a running DAQ, so
+/// ticking several variables restarts it once.
+const SETTLE: Duration = Duration::from_millis(700);
+
+/// Whether `wanted` stayed the same for [`SETTLE`]; a new value starts over.
+fn settled<T: PartialEq>(pending: &mut Option<(T, Instant)>, wanted: T, now: Instant) -> bool {
+    match pending {
+        Some((value, since)) if *value == wanted => now.duration_since(*since) >= SETTLE,
+        _ => {
+            *pending = Some((wanted, now));
+            false
+        }
+    }
+}
+
+/// Signals and event channels a restart would measure.
+type Wanted = (Vec<XcpSignalKey>, Vec<u16>);
 
 /// Why an ECU cannot measure yet; shown with a pointer to the setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,8 +109,10 @@ struct Ecu {
     wanted: bool,
     /// Auto mode: the user stopped DAQ in this capture generation.
     stopped: Option<u64>,
-    /// The session this controller started, with its signals.
-    sent: Option<(Probe, Vec<XcpSignalKey>)>,
+    /// The session this controller started.
+    sent: Option<Sent>,
+    /// Changed signals or rates waiting to settle before a restart.
+    pending: Option<(Wanted, Instant)>,
     /// This controller asked the session to end (stop or restart).
     ending: bool,
     retry_at: Option<Instant>,
@@ -143,6 +170,18 @@ const RETRY_MIN: Duration = Duration::from_secs(1);
 
 fn can_name(channel: ChannelId) -> String {
     format!("CAN {}", channel.get() + 1)
+}
+
+/// Applies unsaved rates like unsaved signals: at once. Everything else that
+/// decides what may be sent to which ECU (route, firmware, identity, address
+/// ranges, start mode) is used only as saved.
+fn use_staged_rates(definitions: &mut [EcuDefinition], staged: Vec<EcuDefinition>) {
+    for staged in staged {
+        if let Some(definition) = definitions.iter_mut().find(|d| d.id == staged.id) {
+            definition.daq.rates = staged.daq.rates;
+            definition.daq.events = staged.daq.events;
+        }
+    }
 }
 
 /// Checks the ECU definition and collects its shown signals.
@@ -311,14 +350,17 @@ impl EcuMeasurements {
                 ..Self::default()
             };
         }
-        self.definitions = project
-            .map(|p| {
-                xcp_ecu::ecu_definitions(&p.objects)
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let read = |catalog: &canexus_project::objects::Catalog| -> Vec<EcuDefinition> {
+            xcp_ecu::ecu_definitions(catalog)
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        self.definitions = project.map(|p| read(&p.objects)).unwrap_or_default();
+        if inputs.project.has_symbol_draft() {
+            let staged = inputs.project.symbol_catalog().map(read);
+            use_staged_rates(&mut self.definitions, staged.unwrap_or_default());
+        }
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
         self.shown.clone_from(&inputs.shown);
@@ -357,21 +399,26 @@ impl EcuMeasurements {
         let ours = ecu
             .sent
             .as_ref()
-            .is_some_and(|(probe, _)| status.probe == Some(*probe));
+            .is_some_and(|sent| status.probe == Some(sent.probe));
         if ours && status.busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
-            let signals = ecu
+            let (signals, events) = ecu
                 .sent
                 .as_ref()
-                .map(|(_, s)| s.clone())
+                .map(|sent| (sent.signals.clone(), sent.events.clone()))
                 .unwrap_or_default();
             return match &status.phase {
                 Phase::Measuring { packets, .. } => {
                     ecu.backoff = Duration::ZERO;
                     ecu.note = None;
-                    let changed = !matches!(&ready, Ok(r) if r.signals == signals);
-                    if changed && auto {
-                        // Apply the new signal set: stop, then start again.
+                    let wanted: Wanted = ready
+                        .map(|ready| (ready.signals, ready.key.events))
+                        .unwrap_or_default();
+                    let changed = wanted.0 != signals || wanted.1 != events;
+                    if !changed {
+                        ecu.pending = None;
+                    } else if auto && settled(&mut ecu.pending, wanted, now) {
+                        // Apply the new signals or rates: stop, then start again.
                         Self::end(ecu, link);
                     }
                     View::Measuring {
@@ -386,7 +433,8 @@ impl EcuMeasurements {
                 _ => View::Connecting("Connecting"),
             };
         }
-        if let Some((probe, _)) = ecu.sent.take() {
+        if let Some(Sent { probe, .. }) = ecu.sent.take() {
+            ecu.pending = None;
             // Our session ended. Only a stop or restart we asked for is not
             // a failure; a refusal can end as a verified disconnect.
             let requested = std::mem::take(&mut ecu.ending);
@@ -477,7 +525,11 @@ impl EcuMeasurements {
         };
         match link.send(TxCommand::XcpDynamic(probe, plan)) {
             Ok(()) => {
-                ecu.sent = Some((probe, ready.signals));
+                ecu.sent = Some(Sent {
+                    probe,
+                    signals: ready.signals,
+                    events: ready.key.events,
+                });
                 ecu.note = None;
                 ctx.request_repaint_after(Duration::from_millis(100));
                 View::Connecting("Connecting")
@@ -487,7 +539,7 @@ impl EcuMeasurements {
     }
 
     fn end(ecu: &mut Ecu, link: &TxLink) {
-        if let Some((probe, _)) = &ecu.sent {
+        if let Some(Sent { probe, .. }) = &ecu.sent {
             ecu.ending = true;
             if let Err(error) = link.send(TxCommand::XcpEnd(*probe)) {
                 ecu.note = Some(format!("Stop not queued: {error:?}"));
@@ -603,7 +655,7 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
         } => (
             StatusKind::Warning,
             ToolbarIcon::Pulse,
-            format!("{id} · DAQ {signals} · signals changed"),
+            format!("{id} · DAQ {signals} · changes pending"),
         ),
         View::Measuring {
             signals,
@@ -666,7 +718,12 @@ fn details(
         } => {
             let mut text = format!("Measuring {signals} signals · {packets} packets.");
             if *changed {
-                text.push_str(" The shown signals changed: restart DAQ to apply them.");
+                text.push_str(match definition.daq.start {
+                    DaqStart::WithMeasurement => {
+                        " The signals or rates changed: DAQ restarts to apply them."
+                    }
+                    DaqStart::Manual => " The signals or rates changed: restart DAQ to apply them.",
+                });
             }
             if *unverified {
                 text.push_str(" No identity check is configured: the ECU could run other firmware. Set the EPK in the ECU setup.");
@@ -684,20 +741,17 @@ fn details(
     {
         ui.small(format!("Last attempt: {note}"));
     }
-    if let Some((_, signals)) = &ecu.sent {
+    if let Some(Sent {
+        signals, events, ..
+    }) = &ecu.sent
+    {
         ui.collapsing(format!("{} signals", signals.len()), |ui| {
             egui::Grid::new(("ecu-signal-rates", &definition.id))
                 .num_columns(2)
                 .show(ui, |ui| {
-                    for key in signals {
+                    for (key, event) in signals.iter().zip(events) {
                         ui.monospace(key.name());
-                        ui.weak(
-                            definition
-                                .daq
-                                .event_of(key.name())
-                                .map(|event| definition.daq.event_name(event))
-                                .unwrap_or_default(),
-                        );
+                        ui.weak(definition.daq.event_name(*event));
                         ui.end_row();
                     }
                 });
@@ -739,6 +793,38 @@ fn details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_rates_apply_before_they_are_saved() {
+        let demo = include_str!("../../../assets/demo-project/canexus/ecus/demo_ecu.toml");
+        let saved = xcp_ecu::parse_ecu("demo_ecu", demo).unwrap();
+        let mut staged = saved.clone();
+        staged.daq.rates.insert("vehicle_speed_kmh".into(), 1);
+        staged.daq.ranges.clear();
+        staged.daq.event = Some(2);
+        staged.identity = IdentityContract::None;
+        staged.transport.as_mut().unwrap().master_id = 1;
+        let mut used = [saved.clone()];
+        use_staged_rates(&mut used, vec![staged]);
+        let mut expected = saved;
+        expected.daq.rates.insert("vehicle_speed_kmh".into(), 1);
+        assert_eq!(used, [expected]);
+    }
+
+    #[test]
+    fn several_quick_changes_restart_daq_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pending = None;
+        assert!(!settled(&mut pending, 1, at(0)));
+        assert!(!settled(&mut pending, 1, at(500)));
+        assert!(
+            !settled(&mut pending, 2, at(600)),
+            "a new change waits again"
+        );
+        assert!(!settled(&mut pending, 2, at(1_200)));
+        assert!(settled(&mut pending, 2, at(1_300)));
+    }
 
     #[test]
     fn summaries_never_claim_measurement_without_a_running_session() {

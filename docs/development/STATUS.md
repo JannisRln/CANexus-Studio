@@ -1504,3 +1504,8 @@ Linux CPython 3.12.14 passed 18 Python worker tests, 44 core script tests and 6 
 
 ## DEV-042 offline preflight
 Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python tool, worker bootstrap and regression tests (REQ-SCR-014/028/030). Linux CPython 3.12 passed 22 Python tests including DBC decoding with cantools 46.0.0, 44 core script tests and 6 CLI tests. The offline example decoded 22 and 31 km/h. Pending review and Windows CI. Manual fixture-based CLI only, with no automatic desktop gate or hardware qualification.
+
+## DEV-025 / DEV-029 Symbol Explorer: choose and configure measured signals
+Claude Code on `claude/practical-davinci-deka34`, base `1f0d60e` (per-signal rates from [#527](https://github.com/JannisRln/CANexus-Studio/pull/527)). Owns `project_pages/xcp/explorer.rs`, the new `signal_list.rs` and the restart logic in `measure.rs` (DEV-DEC-062; REQ-XCP-UX-005/013/016/017, statuses unchanged). Reconciled with the ECU tree of [#534](https://github.com/JannisRln/CANexus-Studio/pull/534) in `ecu_setup.rs`.
+
+Linux, Rust from `rust-toolchain.toml`: fmt, workspace Clippy `-D warnings`, workspace tests (2841 passed, 0 failed; Studio rerun after the last layout change) and state validation pass. Manual with the simulated demo ECU under Xvfb: tick, remove and change rates while DAQ runs, save after stop with the tree still expanded, array details, search, 1260 and 1600 px width, maximized, dark and light. Not tested: Windows, real ECU hardware, screen reader, two ECUs sharing one ELF. The expert DAQ Configuration widget still has no way to add signals to its own draft (since DEV-DEC-056).
