@@ -161,7 +161,7 @@ The Trace funnel opens a resizable editor. It has no tabs: commands on top, then
 
 Filter a visible column from the funnel in its header (or right-click, Shift+F10); an active funnel is highlighted. The editor lists a column filter only while it is active or being edited. The funnel-plus icon adds one for any column, also a hidden one, or for a signal value. A header context menu offers those without a visible header under Other filter and opens the editor. Captions and fields align in equal cells: one column in a side editor, several above or below the table. A bar marks an active filter, an error colour an invalid one, and × removes it.
 
-Each named group has a Pass and a Stop list with a rule table (ID, Name, Channel), side by side in a wide editor (DEV-DEC-062). Pass rules of all enabled groups combine; Stop applies across groups. Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
+Each named group has a Pass and a Stop list with a rule table (ID, Name, Channel), side by side in a wide editor (DEV-DEC-063). Pass rules of all enabled groups combine; Stop applies across groups. Plain ID rules show the DBC name as a reading aid only; they stay ID rules. Rules arrive by
 
 - drag and drop, or Add selection after selecting source rows,
 - the entry field: hex ID (`123`, `18FEF100x`), message or `Message.Signal`, comma-separated, with DBC name suggestions; an unresolved entry adds nothing,
