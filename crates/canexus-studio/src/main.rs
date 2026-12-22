@@ -1213,7 +1213,6 @@ impl DockContent<Panel> for Panels<'_> {
     }
 }
 
-#[cfg(feature = "craft-next")]
 impl craft_next_host::TabIcons for Panels<'_> {
     fn tab_icon(&self, panel: &Panel) -> ToolbarIcon {
         if let Some(binding) = self
