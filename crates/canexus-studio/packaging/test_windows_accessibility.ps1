@@ -1897,6 +1897,12 @@ public static class CanexusKeyboardNative {
     $filterButton = Wait-ForApplicationElement -Process $application -Name 'Filters' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $filterButton -Name 'Filters'
+    # The editor lists used column filters only; add one from its menu.
+    foreach ($name in @('Add column filter', 'Add CAN ID filter')) {
+        $filterItem = Wait-ForApplicationElement -Process $application -Name $name `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+        Invoke-WindowElement -Element $filterItem -Name $name
+    }
     $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
     $window = $canIdResult.Window
     $canId = $canIdResult.Element
