@@ -2536,6 +2536,54 @@ impl ProjectPages {
             .collect()
     }
 
+    /// Project folder that portable references are relative to.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// EDS/DCF assignments of the CANopen Network Explorers on every page.
+    /// `main` are those shown in the main window; detached windows give their
+    /// own, and hidden pages the ones in the page model.
+    pub(crate) fn canopen_device_bindings(
+        &self,
+        main: &[crate::canopen_description::binding::DeviceBinding],
+    ) -> Vec<crate::canopen_description::binding::DeviceBinding> {
+        fn shown(bindings: &[Binding]) -> Option<&str> {
+            bindings
+                .iter()
+                .find(|binding| matches!(binding.view, View::Canopen(_)))
+                .map(|binding| binding.instance.id.as_str())
+        }
+        let mut result = Vec::new();
+        let mut live = HashSet::new();
+        if let Some(id) = shown(&self.bindings) {
+            live.insert(id);
+            result.extend_from_slice(main);
+        }
+        for page in &self.detached {
+            if let Some(id) = shown(&page.bindings) {
+                live.insert(id);
+                result.extend_from_slice(page.canopen.device_bindings());
+            }
+        }
+        let hidden = self
+            .model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|widget| {
+                widget.kind == "builtin.canopen" && !live.contains(widget.id.as_str())
+            });
+        for widget in hidden {
+            if let Ok(view) = decode::<CanopenPreferences>(&widget.configuration) {
+                if view.valid() {
+                    result.extend(view.bindings);
+                }
+            }
+        }
+        result
+    }
+
     pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
         self.bindings
             .iter()
@@ -3770,6 +3818,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.panel(), moved.panel());
+    }
+
+    #[test]
+    fn device_assignments_of_hidden_pages_count_and_visible_ones_come_from_the_view() {
+        use crate::canopen_description::binding::DeviceBinding;
+
+        let device = |node| DeviceBinding {
+            channel: 0,
+            node,
+            path: "drive.eds".into(),
+        };
+        let sample = sample_project_workspace().unwrap();
+        let mut stored = sample.pages().to_vec();
+        for widget in stored.iter_mut().flat_map(|page| &mut page.widgets) {
+            if widget.kind == "builtin.canopen" {
+                widget.configuration = encode(&CanopenPreferences {
+                    bindings: vec![device(5)],
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let open = |active: &str| {
+            let model = WorkspaceDefinition::new(active.into(), stored.clone()).unwrap();
+            ProjectPages::open(Some(model), directory.path().to_path_buf())
+                .unwrap()
+                .0
+        };
+        // The panel of the main window is stale while no page shows it.
+        let hidden = open(sample.active_page());
+        assert_eq!(hidden.canopen_device_bindings(&[device(9)]), [device(5)]);
+        // An unsaved assignment in the visible explorer replaces the saved one.
+        let visible = open("canopen");
+        assert_eq!(visible.canopen_device_bindings(&[device(9)]), [device(9)]);
     }
 
     #[test]

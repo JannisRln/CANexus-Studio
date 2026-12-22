@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The official Docker library image, pulled from its public ECR mirror: shared
-# CI runner addresses are often refused by Docker Hub's anonymous pull limits.
-# The pinned digest makes both registries serve the identical image.
-image="public.ecr.aws/docker/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
+# The official Docker library image. Shared CI runner addresses are often
+# refused by the anonymous pull limits of a registry, so the image is pulled
+# from the public ECR mirror or Docker Hub, whichever answers. The pinned
+# digest makes both registries serve the identical image.
+digest="sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
+registries=(public.ecr.aws/docker/library docker.io/library)
 
 if [[ $# -ne 1 || ! -f "$1" ]]; then
   echo "Usage: $0 /path/to/CANexus-Studio-linux-amd64.deb" >&2
@@ -28,6 +30,21 @@ if [[ ! -r "$host_ca_bundle" ]]; then
 fi
 
 package=$(realpath "$1")
+
+image=""
+for delay in 0 15 45; do
+  sleep "$delay"
+  for registry in "${registries[@]}"; do
+    if timeout --foreground 120s docker pull --platform linux/amd64 "$registry/ubuntu@$digest"; then
+      image="$registry/ubuntu@$digest"
+      break 2
+    fi
+  done
+done
+if [[ -z "$image" ]]; then
+  echo "No registry served the pinned Ubuntu image $digest" >&2
+  exit 1
+fi
 
 # Allow slow Ubuntu mirrors to finish installing dependencies. The GUI
 # smoke itself retains its independent 20-second deadline.

@@ -17,7 +17,9 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
     measurement::{
-        runtime::Bus, MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar,
+        frame_source::{CanopenSignal, CanopenSignalKey},
+        runtime::Bus,
+        MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar,
     },
     statistics::{summarize, SampleStatistics},
     time::{EventTimestamp, TimestampQuality},
@@ -428,13 +430,14 @@ impl DbcSignalBinding {
     }
 }
 
-/// A portable provider-specific object selection. DBC and XCP have distinct,
-/// strict field sets; neither uses the other provider's IDs as placeholders.
+/// A portable provider-specific object selection. Providers have distinct,
+/// strict field sets; none uses another provider's IDs as placeholders.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum SignalBinding {
     Dbc(DbcSignalBinding),
     Xcp(canexus_core::measurement::xcp::XcpSignalBinding),
+    Canopen(CanopenSignal),
 }
 
 impl SignalBinding {
@@ -442,6 +445,7 @@ impl SignalBinding {
         match self {
             Self::Dbc(binding) => binding.valid(),
             Self::Xcp(binding) => binding.resolve().is_some(),
+            Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
         }
     }
 
@@ -466,6 +470,15 @@ impl SignalBinding {
                 binding.signal,
             ),
             Self::Xcp(binding) => binding.label(),
+            Self::Canopen(signal) => format!(
+                "{} · channel {} · node {} · {:04X}:{:02X} {}",
+                signal.resource,
+                signal.channel,
+                signal.node,
+                signal.index,
+                signal.subindex,
+                signal.name
+            ),
         }
     }
 }
@@ -551,7 +564,7 @@ impl PlotPreferences {
             .iter()
             .filter_map(|binding| match binding {
                 SignalBinding::Xcp(binding) => binding.resolve(),
-                SignalBinding::Dbc(_) => None,
+                SignalBinding::Dbc(_) | SignalBinding::Canopen(_) => None,
             })
             .collect()
     }
@@ -2826,7 +2839,7 @@ mod tests {
         .unwrap();
         let event = observed(frame, 0, 0, 0);
         Sample {
-            observation: MeasurementObservation::from_dbc_frame(&event, reading(value)),
+            observation: MeasurementObservation::from_frame(&event, reading(value)),
             t,
             label: NO_LABEL,
         }
