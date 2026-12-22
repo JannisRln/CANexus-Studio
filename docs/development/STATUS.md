@@ -6,6 +6,8 @@
 - Implemented: a signal name in a plot legend or value display can be dragged to another plot or value display of the page. It moves with its visibility and Y scale; Ctrl/Cmd copies it. Samples are kept because both displays change in one pass.
 - Implemented: a rate whose event channel the ECU does not have is named as the reason; the retry text no longer claims "No answer". The status bar ECU entry shows its reason on hover, "transmission off" is separate from "setup needed", and a demo project from an older version says so.
 - Tests: `dragged_signal_moves_or_copies_with_its_display_settings`, `xcp_dynamic_names_an_event_channel_the_ecu_does_not_have`, `only_older_demo_folders_are_outdated`.
+- The drop hint now follows the pointer; the line below a full-size display was cut off.
+- Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1213 passed, 9 ignored in the binary), project state. Manual (Xvfb, software GL, bundled demo, real pointer input, DAQ running): plot to values, values to plot, Ctrl copy.
 - Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
 
 ## DEV-025 / DEV-044 — "+ Signal" picker in plots and value displays (2026-12-22)

@@ -1946,6 +1946,7 @@ impl PlotState {
                     }
                     let label = egui::Label::new(text)
                         .truncate()
+                        .selectable(false)
                         .sense(Sense::click_and_drag());
                     let response = ui.add(label);
                     response.widget_info(|| {

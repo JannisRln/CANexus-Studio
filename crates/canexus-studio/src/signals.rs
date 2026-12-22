@@ -2237,10 +2237,20 @@ impl SignalWorkspace {
                     }
                     _ => Err("Incompatible or stale selection"),
                 };
-                match result {
-                    Ok(()) => ds::status(ui, StatusKind::Success, ready),
-                    Err(error) => ds::status(ui, StatusKind::Error, error),
-                };
+                // At the pointer: the display fills the panel, so a line below
+                // it would be cut off.
+                if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
+                    egui::Area::new(ui.scope_id().with("drop-hint"))
+                        .order(egui::Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(pointer + egui::vec2(16.0, 16.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| match result {
+                                Ok(()) => ds::status(ui, StatusKind::Success, ready),
+                                Err(error) => ds::status(ui, StatusKind::Error, error),
+                            });
+                        });
+                }
             }
             (request, payload)
         })
@@ -2699,7 +2709,7 @@ fn show_numeric(
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width().max(0.0));
                         ui.horizontal_wrapped(|ui| {
-                            let id = ui.id().with(("numeric-drag", &row.key, &row.bus));
+                            let id = ui.scope_id().with(("numeric-drag", &row.key, &row.bus));
                             let name = ui
                                 .add(
                                     egui::Label::new(egui::RichText::new(&row.name).strong())
