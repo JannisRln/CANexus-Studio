@@ -24,6 +24,7 @@ use canexus_core::{
     },
     event::{Observed, RawEventId},
     measurement::{
+        frame_source::{CanopenSignalKey, FrameSource, FrameSources},
         service::ConsumerId,
         subscriptions::{DeliveryMode, Request, RequestedRate},
         MeasurementObjectKey as SignalKey,
@@ -375,6 +376,9 @@ fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> 
     if let Some(key) = key.as_xcp() {
         return Some(SignalBinding::Xcp(key.binding()));
     }
+    if let Some(key) = key.as_canopen() {
+        return Some(SignalBinding::Canopen(key.signal().clone()));
+    }
     let slot = slots
         .iter()
         .find(|slot| Some(slot.entry.id) == key.dbc_source())?;
@@ -388,6 +392,16 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
             return Some(SeriesMeta {
                 key: xcp.resolve()?.into_object(),
                 message_name: "XCP".into(),
+                unit: String::new(),
+                labels: Vec::new(),
+                color: 0,
+            });
+        }
+        SignalBinding::Canopen(signal) => {
+            let key = CanopenSignalKey::new(signal.clone())?;
+            return Some(SeriesMeta {
+                message_name: format!("Node {} {}", signal.node, key.pdo_label()),
+                key: key.into_object(),
                 unit: String::new(),
                 labels: Vec::new(),
                 color: 0,
@@ -717,6 +731,9 @@ pub struct SignalWorkspace {
     rows_key: Option<(u64, String)>,
     revision: u64,
     plot: PlotState,
+    /// Passive frame sources installed in the decoder.
+    frame_sources: FrameSources,
+    frame_notes: Vec<String>,
     pending_bindings: Vec<SignalBinding>,
     pending_display: HashMap<SignalBinding, SignalDisplay>,
     project_graphics: Option<ProjectGraphics>,
@@ -764,6 +781,8 @@ impl SignalWorkspace {
             rows_key: None,
             revision: 0,
             plot: PlotState::default(),
+            frame_sources: Arc::new([]),
+            frame_notes: Vec::new(),
             pending_bindings: Vec::new(),
             pending_display: HashMap::new(),
             project_graphics: None,
@@ -1343,62 +1362,116 @@ impl SignalWorkspace {
                     "Acquisition stopped · saved bindings remain available"
                 });
                 for meta in catalog {
-                    let mut checked = latest.selected.contains(&meta.key);
-                    ui.horizontal_wrapped(|ui| {
-                        let checkbox = ds::checkbox(ui, &mut checked, "")
-                            .on_hover_text("Acquire and bind this measurement");
-                        let name = meta.key.name();
-                        checkbox.widget_info(|| {
-                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name)
-                        });
-                        if checkbox.changed() {
-                            if checked {
-                                selected.push(meta.clone());
-                            } else {
-                                removed.push(Action::Deselect(meta.key.clone()));
-                            }
-                        }
-                        let response = ui.add(
-                            egui::Button::selectable(checked, meta.key.name())
-                                .sense(egui::Sense::click_and_drag()),
-                        );
-                        if response.clicked() {
-                            if checked {
-                                removed.push(Action::Deselect(meta.key.clone()));
-                            } else {
-                                selected.push(meta.clone());
-                            }
-                        }
-                        if let Some(binding) = binding_for_key(self.library.slots(), &meta.key) {
-                            response.dnd_set_drag_payload(DragPayload::Measurement {
-                                binding,
-                                generation: self.project_generation,
-                                revision: self.revision,
-                                data_generation,
-                            });
-                        }
-                        ui.weak(meta.key.source_label());
-                        if let Some(key) = meta.key.as_xcp() {
-                            ui.weak(format!("ch{}", key.channel().get()));
-                        }
-                        if !meta.unit.is_empty() {
-                            ui.weak(format!("[{}]", meta.unit));
-                        }
-                        if let Some(views) = latest.views.get(&meta.key) {
-                            for (bus, view) in views {
-                                ui.monospace(format!("{bus} · {}", view.text));
-                                match view.freshness {
-                                    Freshness::Stale => {
-                                        ds::status(ui, StatusKind::Warning, "Stale");
-                                    }
-                                    Freshness::Unavailable => {
-                                        ds::status(ui, StatusKind::Warning, "Unavailable");
-                                    }
-                                    Freshness::Fresh | Freshness::NoData => {}
-                                }
-                            }
+                    let detail = meta.key.as_xcp().map_or_else(
+                        || meta.key.source_label(),
+                        |key| format!("{} ch{}", key.source_label(), key.channel().get()),
+                    );
+                    let drag = binding_for_key(self.library.slots(), &meta.key).map(|binding| {
+                        DragPayload::Measurement {
+                            binding,
+                            generation: self.project_generation,
+                            revision: self.revision,
+                            data_generation,
                         }
                     });
+                    let hint = "Acquire and bind this measurement";
+                    match catalog_row(ui, &meta, &detail, hint, latest, drag) {
+                        Some(true) => selected.push(meta),
+                        Some(false) => removed.push(Action::Deselect(meta.key)),
+                        None => {}
+                    }
+                }
+            });
+        for meta in selected {
+            let binding = binding_for_key(self.library.slots(), &meta.key);
+            self.select_meta(meta, binding);
+        }
+        self.apply(removed);
+        matches
+    }
+
+    /// Replaces the passive frame sources, such as CANopen PDO mappings.
+    /// Saved bindings stay and resolve against the new sources.
+    pub(crate) fn set_frame_sources(&mut self, sources: FrameSources, notes: Vec<String>) {
+        self.frame_notes = notes;
+        let Some(hub) = &self.hub else { return };
+        match hub.with_state(|state| state.set_frame_sources(Arc::clone(&sources))) {
+            Ok(()) => {
+                self.frame_sources = sources;
+                self.revision += 1;
+            }
+            Err(error) => self
+                .frame_notes
+                .push(format!("PDO signals not updated: {error:?}")),
+        }
+    }
+
+    /// Lists the PDO signals of the assigned device descriptions, by PDO.
+    fn show_canopen_signals(&mut self, ui: &mut egui::Ui, latest: &Live) -> usize {
+        let query = tokens(&self.search);
+        let groups: Vec<(&dyn FrameSource, Vec<&SeriesMeta>)> = self
+            .frame_sources
+            .iter()
+            .filter_map(|source| {
+                let id = format!("0x{:X}", source.can_id().raw());
+                let signals: Vec<_> = source
+                    .signals()
+                    .iter()
+                    .filter(|meta| query.is_empty() || canopen_matches(meta, &id, &query))
+                    .collect();
+                (!signals.is_empty()).then_some((source.as_ref(), signals))
+            })
+            .collect();
+        let matches = groups.iter().map(|(_, signals)| signals.len()).sum();
+        if matches == 0 && self.frame_notes.is_empty() {
+            return 0;
+        }
+        let data_generation = self.data_generation().unwrap_or_default();
+        let mut selected = Vec::new();
+        let mut removed = Vec::new();
+        egui::CollapsingHeader::new("CANopen PDO signals")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak("Described by EDS/DCF · not verified against the device");
+                for note in &self.frame_notes {
+                    ds::status(ui, StatusKind::Warning, note);
+                }
+                for (source, signals) in groups {
+                    let Some(first) = signals[0].key.as_canopen() else {
+                        continue;
+                    };
+                    let title = format!("{} · 0x{:X}", first.source_label(), source.can_id().raw());
+                    egui::CollapsingHeader::new(title)
+                        .id_salt((
+                            "canopen-pdo",
+                            &first.signal().resource,
+                            first.source_label(),
+                        ))
+                        .open((!query.is_empty()).then_some(true))
+                        .show(ui, |ui| {
+                            for meta in signals {
+                                let Some(key) = meta.key.as_canopen() else {
+                                    continue;
+                                };
+                                let drag = DragPayload::Measurement {
+                                    binding: SignalBinding::Canopen(key.signal().clone()),
+                                    generation: self.project_generation,
+                                    revision: self.revision,
+                                    data_generation,
+                                };
+                                let detail = object_address(key);
+                                let hint = "Show this object in the measurement widget";
+                                match catalog_row(ui, meta, &detail, hint, latest, Some(drag)) {
+                                    Some(true) => selected.push(meta.clone()),
+                                    Some(false) => {
+                                        removed.push(Action::Deselect(meta.key.clone()));
+                                    }
+                                    None => {}
+                                }
+                            }
+                        })
+                        .header_response
+                        .on_hover_text(&first.signal().resource);
                 }
             });
         for meta in selected {
@@ -1482,7 +1555,8 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        let xcp_matches = self.show_xcp_signals(ui, &latest);
+        let provider_matches =
+            self.show_xcp_signals(ui, &latest) + self.show_canopen_signals(ui, &latest);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -1499,12 +1573,12 @@ impl SignalWorkspace {
             self.rows_key = Some(key.clone());
         }
         if self.library.slots().is_empty() {
-            if xcp_matches == 0 {
+            if provider_matches == 0 {
                 ds::empty_state(ui, "No matching measurement objects.");
             }
             return;
         }
-        if self.rows.is_empty() && xcp_matches == 0 {
+        if self.rows.is_empty() && provider_matches == 0 {
             ds::empty_state(ui, "No signal matches the search.");
         }
         let mut actions = Vec::new();
@@ -1840,7 +1914,13 @@ impl SignalWorkspace {
         }
         let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
         let catalog = hub.with_state(|state| {
-            (state.data_generation() == data_generation).then(|| state.xcp_catalog())
+            (state.data_generation() == data_generation).then(|| {
+                if matches!(binding, SignalBinding::Canopen(_)) {
+                    state.frame_catalog()
+                } else {
+                    state.xcp_catalog()
+                }
+            })
         });
         let catalog = catalog.ok_or("Measurement session changed; select the signals again.")?;
         self.project_graphics
@@ -2179,6 +2259,78 @@ impl SignalWorkspace {
     }
 }
 
+/// One selectable provider signal with its latest values. Returns the new
+/// selection when the user changed it.
+fn catalog_row(
+    ui: &mut egui::Ui,
+    meta: &SeriesMeta,
+    detail: &str,
+    hint: &str,
+    latest: &Live,
+    drag: Option<DragPayload>,
+) -> Option<bool> {
+    let selected = latest.selected.contains(&meta.key);
+    let mut change = None;
+    ui.horizontal_wrapped(|ui| {
+        let mut checked = selected;
+        let checkbox = ds::checkbox(ui, &mut checked, "").on_hover_text(hint);
+        let name = meta.key.name();
+        checkbox
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
+        if checkbox.changed() {
+            change = Some(checked);
+        }
+        let response =
+            ui.add(egui::Button::selectable(selected, name).sense(egui::Sense::click_and_drag()));
+        if response.clicked() {
+            change = Some(!selected);
+        }
+        if let Some(drag) = drag {
+            response.dnd_set_drag_payload(drag);
+        }
+        ui.weak(detail);
+        if !meta.unit.is_empty() {
+            ui.weak(format!("[{}]", meta.unit));
+        }
+        for (bus, view) in latest.views.get(&meta.key).into_iter().flatten() {
+            ui.monospace(format!("{bus} · {}", view.text));
+            match view.freshness {
+                Freshness::Stale => {
+                    ds::status(ui, StatusKind::Warning, "Stale");
+                }
+                Freshness::Unavailable => {
+                    ds::status(ui, StatusKind::Warning, "Unavailable");
+                }
+                Freshness::Fresh | Freshness::NoData => {}
+            }
+        }
+    });
+    change
+}
+
+fn object_address(key: &CanopenSignalKey) -> String {
+    format!("{:04X}:{:02X}", key.signal().index, key.signal().subindex)
+}
+
+/// Matches a PDO signal by name, address, node, PDO, COB-ID or description.
+fn canopen_matches(meta: &SeriesMeta, can_id: &str, query: &[String]) -> bool {
+    let Some(key) = meta.key.as_canopen() else {
+        return false;
+    };
+    let address = object_address(key);
+    let source = key.source_label();
+    token_mask(
+        query,
+        [
+            meta.key.name(),
+            source.as_str(),
+            address.as_str(),
+            can_id,
+            key.signal().resource.as_str(),
+        ],
+    ) == full_mask(query.len())
+}
+
 /// Match the same bounded token semantics as the DBC Explorer against
 /// verified XCP catalog metadata, not against an alternate symbol index.
 fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
@@ -2365,7 +2517,7 @@ fn show_numeric(
                             if let Some(slot) = source {
                                 ui.weak(&slot.entry.label);
                                 ui.weak(slot.scope.label());
-                            } else if row.key.as_xcp().is_some() {
+                            } else if row.key.dbc_source().is_none() {
                                 ui.weak(row.key.source_label());
                             } else {
                                 ds::status(ui, StatusKind::Error, "Missing database");
@@ -3211,6 +3363,116 @@ mod tests {
             workspace.project_graphics_preferences(),
             vec![(a, saved.clone()), (b, saved)]
         );
+    }
+
+    #[test]
+    fn assigned_pdo_objects_are_plotted_saved_and_retired_with_their_description() {
+        use crate::canopen_sources::{tests as eds, CanopenSources};
+        use std::time::{Duration, Instant};
+
+        let dir = eds::project();
+        let device = [eds::binding(5, "drive.eds")];
+        let mut loader = CanopenSources::default();
+        let loaded = eds::finish(&mut loader, dir.path(), &device);
+        let meta = loaded.sources[0].signals()[0].clone();
+        let binding = binding_for_key(&[], &meta.key).unwrap();
+        assert_eq!(resolve_binding(&[], &binding).unwrap().key, meta.key);
+        assert!(binding.label().contains("drive.eds"));
+
+        let mut workspace = SignalWorkspace::new();
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, PlotPreferences::default())],
+            vec![(panel, "Numeric".into(), true)],
+            |_| true,
+            false,
+        );
+        workspace.set_frame_sources(loaded.sources, loaded.notes);
+        let (generation, revision) = workspace.selection_scope();
+        let bindings = workspace
+            .measurement_drop_bindings(
+                panel,
+                &binding,
+                generation,
+                revision,
+                workspace.data_generation().unwrap(),
+            )
+            .unwrap();
+        workspace
+            .install_graphics_bindings(panel, bindings)
+            .unwrap();
+
+        // The saved form round-trips without runtime or COB-ID data.
+        let saved = workspace.project_graphics_preferences().remove(0).1;
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert!(!encoded.contains("generation") && !encoded.contains("can_id"));
+        let decoded = serde_json::from_str::<PlotPreferences>(&encoded).unwrap();
+        assert!(decoded.valid());
+        assert_eq!(decoded, saved);
+
+        let (_service, feed) = crate::signal_store::live_fixture(workspace.hub.as_ref().unwrap());
+        let frame = CanFrame::new(
+            CanId::standard(0x185).unwrap(),
+            canexus_core::can::CanFrameFlags::CLASSIC,
+            2,
+            &[0xfe, 0xff],
+        )
+        .unwrap();
+        feed.submit(&[crate::signal_store::test_support::observed(frame, 0, 1, 1)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !feed.drain(Duration::from_millis(100)) {
+            assert!(Instant::now() < deadline, "decoder timed out");
+        }
+        let keys = HashSet::from([meta.key]);
+        let row = |workspace: &SignalWorkspace| {
+            let hub = workspace.hub.as_ref().unwrap();
+            hub.with_state(|state| numeric_rows(state, &keys, None).remove(0))
+        };
+        let shown = row(&workspace);
+        assert_eq!(shown.name, "Node 5 TPDO1.Speed");
+        assert_eq!((shown.raw.as_str(), shown.valid), ("-2", true));
+
+        let context = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                workspace.show_explorer(ui);
+            });
+            text = format!("{:?}", output.shapes);
+            output.textures_delta.clear();
+        }
+        assert!(text.contains("CANopen PDO signals"));
+        assert!(text.contains("CANopen node 5 TPDO1"));
+
+        // Without the assignment the saved signal stays, but has no data.
+        let removed = loader.update(None, Vec::new()).unwrap();
+        workspace.set_frame_sources(removed.sources, removed.notes);
+        let shown = row(&workspace);
+        assert_eq!(shown.freshness, Freshness::Unavailable);
+        assert_eq!(shown.value, "unavailable");
+        assert_eq!(workspace.project_graphics_preferences()[0].1, saved);
+    }
+
+    #[test]
+    fn pdo_signals_match_by_name_address_node_and_identifier() {
+        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
+            "resource": "devices/drive.eds", "channel": 1, "node": 5,
+            "direction": "transmit", "pdo": 2, "index": 0x6041, "subindex": 0,
+            "name": "Statusword"
+        }))
+        .unwrap();
+        let meta = resolve_binding(&[], &binding).unwrap();
+        for query in [
+            "status",
+            "6041",
+            "node 5",
+            "tpdo2 ch1",
+            "0x285",
+            "drive.eds",
+        ] {
+            assert!(canopen_matches(&meta, "0x285", &tokens(query)), "{query}");
+        }
+        assert!(!canopen_matches(&meta, "0x285", &tokens("rpdo")));
     }
 
     #[test]

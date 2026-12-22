@@ -6,6 +6,7 @@ mod canopen_description;
 mod canopen_live;
 mod canopen_network;
 mod canopen_panel;
+mod canopen_sources;
 mod capture;
 mod channel_map_ui;
 mod craft_next_host;
@@ -4512,6 +4513,7 @@ struct App {
     pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     canopen: canopen_panel::CanopenPanel,
+    canopen_sources: canopen_sources::CanopenSources,
     canopen_live: canopen_live::Snapshot,
     canopen_read: send_engine::canopen::SdoStatus,
     signals: signals::SignalWorkspace,
@@ -5180,6 +5182,7 @@ impl App {
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             canopen: canopen_panel::CanopenPanel::default(),
+            canopen_sources: canopen_sources::CanopenSources::default(),
             canopen_live: canopen_live::Snapshot::default(),
             canopen_read: send_engine::canopen::SdoStatus::default(),
             signals: signals::SignalWorkspace::new(),
@@ -6105,6 +6108,27 @@ impl App {
         }
     }
 
+    /// Keeps the PDO signals of all device descriptions assigned in the
+    /// project available to plots and value displays. Decoding is passive.
+    fn update_canopen_sources(&mut self) {
+        let mut reimported = self.canopen.take_reimported();
+        let mut project = None;
+        let mut bindings = Vec::new();
+        if let Some(pages) = &mut self.project_pages {
+            for page in &mut pages.detached {
+                reimported |= page.canopen.take_reimported();
+            }
+            bindings = pages.canopen_device_bindings(self.canopen.device_bindings());
+            project = Some(pages.directory());
+        }
+        if reimported {
+            self.canopen_sources.refresh();
+        }
+        if let Some(loaded) = self.canopen_sources.update(project, bindings) {
+            self.signals.set_frame_sources(loaded.sources, loaded.notes);
+        }
+    }
+
     /// Starts, retries and stops ECU DAQ for the signals shown in the
     /// project's plots and value displays, and shows its confirmation.
     fn update_ecu_measurements(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
@@ -6130,7 +6154,7 @@ impl App {
             .flat_map(|(_, preferences)| preferences.bindings)
             .filter_map(|binding| match binding {
                 plot::SignalBinding::Xcp(binding) => binding.resolve(),
-                plot::SignalBinding::Dbc(_) => None,
+                plot::SignalBinding::Dbc(_) | plot::SignalBinding::Canopen(_) => None,
             })
             .collect();
         if let Some(pages) = &self.project_pages {
@@ -8698,6 +8722,7 @@ impl eframe::App for App {
         // Decode either the live capture or the open replay, never both.
         let project_changed = if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
+            self.canopen_sources.refresh();
             self.plugins.set_project(self.project.open_project());
             self.install_open_project_workspace();
             if self.project_first && self.setup_section == Some(SetupSection::Project) {
@@ -8818,6 +8843,7 @@ impl eframe::App for App {
             self.signals.set_project_dbc_overrides(disabled);
         }
         self.signals.poll();
+        self.update_canopen_sources();
         self.signals
             .set_active_origin(if self.recording.is_offline_open() {
                 signal_store::FeedOrigin::Replay
@@ -9587,6 +9613,7 @@ impl eframe::App for App {
         if self.capture.is_some()
             || self.recording.is_active()
             || self.signals.is_loading()
+            || self.canopen_sources.is_loading()
             || self.project.is_loading()
             || self.pending_plot_jump.is_some()
         {

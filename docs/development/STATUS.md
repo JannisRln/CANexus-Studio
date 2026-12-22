@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the measurement engine); branch `claude/trusting-carson-8onwgf`; base `59bb257`. Owned scope: Core `measurement.rs`, `measurement/{frame_source,runtime}.rs`; `canexus-plugin-canopen` `canopen/{measurement,pdo}.rs`; Studio `canopen_sources.rs`, `signals.rs` provider lists, `plot.rs` binding type, assignment hooks in `canopen_description.rs`, `canopen_panel.rs`, `project_pages.rs`, `main.rs`. Decision DEV-DEC-064; partial REQ-MEAS-001–003, 020, 024, 028.
+- Implemented: objects mapped into PDOs by an assigned EDS/DCF are measurement signals for Graphics and Numeric, live and in replay. [Behavior and limits](DEV-044-service.md#canopen-pdo-signals).
+- Tests: `canopen_measurement` (9, plugin crate), `canopen_identity_is_bounded_and_keeps_every_field` (Core), and in Studio `assigned_pdo_objects_are_plotted_saved_and_retired_with_their_description`, `pdo_signals_match_by_name_address_node_and_identifier`, `assignments_load_once_and_a_broken_file_does_not_hide_the_others`, `device_assignments_of_hidden_pages_count_and_visible_ones_come_from_the_view`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2878 passed, 63 ignored), project-state check. Manual under Xvfb with the virtual vehicle: assignment on a hidden page, restored Graphics and Numeric signals, selection while running, page switch without losing samples, note for a missing EDS.
+- Remaining: units, scaling and value names, SDO and UDS providers, check against a real CANopen device, manual check on Windows.
+
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
 - In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
