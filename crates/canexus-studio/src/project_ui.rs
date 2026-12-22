@@ -890,7 +890,23 @@ impl ProjectUi {
     fn dbc_draft_dirty(&self) -> bool {
         self.open
             .as_ref()
-            .is_some_and(|project| self.dbc_draft != project.definition.dbcs())
+            .is_some_and(|project| self.portable_dbcs() != project.definition.dbcs())
+    }
+
+    /// The DBC draft as saved in the manifest: files found in the project
+    /// folder are written only once they are assigned to a channel.
+    fn portable_dbcs(&self) -> ProjectDbcConfiguration {
+        let mut dbcs = self.dbc_draft.clone();
+        if let Some(project) = &self.open {
+            dbcs.library.retain(|path| {
+                !is_discovered_dbc(project, path)
+                    || dbcs
+                        .assignments
+                        .values()
+                        .any(|entries| entries.contains(path))
+            });
+        }
+        dbcs
     }
 
     /// DBC inputs to decode with after a saved DBC list or scope edit.
@@ -944,7 +960,7 @@ impl ProjectUi {
         }
         if let Some(project) = &self.open {
             self.channel_draft.clone_from(&project.definition.channels);
-            self.dbc_draft = project.definition.dbcs();
+            self.dbc_draft = library_draft(project);
         }
         self.dbc_message = None;
         self.channel_history = ChannelHistory::default();
@@ -996,7 +1012,7 @@ impl ProjectUi {
         if self.workspace_merge_pending {
             return Some("Restore the saved merged layout before saving another draft".into());
         }
-        if let Err(error) = self.dbc_draft.validate(&self.channel_draft) {
+        if let Err(error) = self.portable_dbcs().validate(&self.channel_draft) {
             return Some(error);
         }
         if self.channel_draft_dirty() {
@@ -1039,7 +1055,7 @@ impl ProjectUi {
                 .channel_draft_dirty()
                 .then(|| self.channel_draft.clone()),
             scripts: self.script_draft.clone(),
-            dbcs: self.dbc_draft_dirty().then(|| self.dbc_draft.clone()),
+            dbcs: self.dbc_draft_dirty().then(|| self.portable_dbcs()),
         };
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -1116,7 +1132,7 @@ impl ProjectUi {
         self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
         self.changes
             .retain(|(kind, _), _| *kind != ResourceKind::Dbc);
-        self.dbc_draft = project.definition.dbcs();
+        self.dbc_draft = library_draft(project);
         self.dbc_disabled.retain(|(channel, path)| {
             self.dbc_draft
                 .assignments
@@ -1587,7 +1603,7 @@ impl ProjectUi {
                     self.channel_draft = project.definition.channels.clone();
                     self.dbc_picker = Default::default();
                     self.dbc_replace = None;
-                    self.dbc_draft = project.definition.dbcs();
+                    self.dbc_draft = library_draft(&project);
                     self.dbc_disabled.clear();
                     self.dbc_disabled_files.clear();
                     self.dbc_activation_dirty = true;
@@ -2472,6 +2488,25 @@ pub(crate) fn logical_channel_scope(
         .map(ChannelScope::Channel)
 }
 
+/// Whether the library knows `path` only from the project folder.
+fn is_discovered_dbc(project: &LoadedProject, path: &str) -> bool {
+    project
+        .discovered_dbcs()
+        .any(|resource| resource.expression == path)
+}
+
+/// Editable DBC library: saved references, then files found in the project
+/// folder.
+fn library_draft(project: &LoadedProject) -> ProjectDbcConfiguration {
+    let mut dbcs = project.definition.dbcs();
+    dbcs.library.extend(
+        project
+            .discovered_dbcs()
+            .map(|resource| resource.expression.clone()),
+    );
+    dbcs
+}
+
 /// Present assigned resources in independent per-channel priority order.
 /// Unassigned library entries never decode frames.
 fn present_dbcs(project: &LoadedProject) -> Vec<ProjectDbcInput> {
@@ -3291,6 +3326,56 @@ mod tests {
         assert!(!ui.configuration_dirty());
         assert_eq!(fs::read(&file).unwrap(), baseline);
         assert_eq!(load(&file).unwrap().definition.dbcs(), ui.dbc_draft);
+    }
+
+    #[test]
+    fn dbcs_in_the_project_folder_load_without_a_manifest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{}{TWO_CHANNELS}", toml("ecu", &[]));
+        fs::create_dir(dir.path().join("dbc")).unwrap();
+        let file = write_project(dir.path(), &text, &["a.dbc", "dbc/b.dbc"]);
+        let before = fs::read(&file).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        assert_eq!(ui.dbc_draft.library, ["a.dbc", "dbc/b.dbc"]);
+        assert_eq!(signals.project_dbc_count(), 2);
+        assert!(!ui.configuration_dirty());
+
+        // Undoing an assignment leaves nothing to save.
+        ui.dbc_draft.assign("CAN1", "dbc/b.dbc");
+        assert!(ui.configuration_dirty());
+        ui.dbc_draft.unassign("CAN1", "dbc/b.dbc");
+        assert!(!ui.configuration_dirty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Only the assigned file is written; the other stays available.
+        ui.dbc_draft.assign("CAN1", "dbc/b.dbc");
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline, "save timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!ui.configuration_dirty());
+        assert_eq!(
+            load(&file).unwrap().definition.dbcs().library,
+            ["dbc/b.dbc"]
+        );
+        assert_eq!(ui.dbc_draft.library, ["dbc/b.dbc", "a.dbc"]);
+
+        // "Reload DBCs" picks up a file added while the project is open.
+        fs::write(dir.path().join("dbc/c.dbc"), DEMO_DBC).unwrap();
+        ui.request_database_reload();
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline, "reload timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.dbc_draft.library, ["dbc/b.dbc", "a.dbc", "dbc/c.dbc"]);
+        assert_eq!(ui.take_saved_dbcs().unwrap().len(), 3);
+        assert!(!ui.configuration_dirty());
     }
 
     #[test]

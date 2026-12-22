@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-029 / DEV-025 — DBC files are found in the project folder (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: DBC management loads all DBC files from a standard folder in the project folder); branch `claude/peaceful-pasteur-9xu7y3`; base `09f322d`. Owned scope: `canexus-project/src/dbc_folder.rs` (new), DBC library draft in `project_ui.rs` and `project_ui/database.rs`. [DEV-DEC-074](DECISIONS.md); REQ-PROJ-010, REQ-DBC-001.
+- Implemented: opening a project loads the `.dbc` files of the project folder and of its `dbc` folder into the Database library. **Reload DBCs** also finds files added later. The manifest changes only when a found file is assigned to a channel and the project is saved. `canexus-cli project check` lists the found files.
+- Limits: subfolders and links are not searched. The existing limit of 16 imported DBC files applies; each further file shows an import error.
+- Tests: `canexus-project/tests/dbc_folder.rs`, `dbcs_in_the_project_folder_load_without_a_manifest_entry`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2937 passed, 0 failed, 64 ignored), project state. Manual (Xvfb, software GL): a project without DBC entries shows its three files as available and leaves `canexus.toml` unchanged.
+- Remaining: native Windows check, CI.
+
 ## DEV-025 / DEV-044 — XCP on multi-channel hardware, connection test, polling (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: no XCP connection with real hardware and no reason shown; request for a connection test button and polling); branch `claude/admiring-cori-stz2hb`; base `df2bb17`. Owned scope: `send_engine/xcp.rs`, XCP evidence in `capture.rs`, `project_pages/xcp/*`, `PreparedDaq` polling and `poll_observation` in the Core, `elf_writable_ranges`. REQ-XCP-UX-013 (partial), REQ-XCP-UX-019 unchanged; [DEV-DEC-072/073](DECISIONS.md).
