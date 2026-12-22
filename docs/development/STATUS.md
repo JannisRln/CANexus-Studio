@@ -24,12 +24,19 @@ Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `287
 
 ## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the measurement engine); branch `claude/trusting-carson-8onwgf`; base `59bb257`. Owned scope: Core `measurement.rs`, `measurement/{frame_source,runtime}.rs`; `canexus-plugin-canopen` `canopen/{measurement,pdo}.rs`; Studio `canopen_sources.rs`, `signals.rs` provider lists, `plot.rs` binding type, assignment hooks in `canopen_description.rs`, `canopen_panel.rs`, `project_pages.rs`, `main.rs`. Decision DEV-DEC-064; partial REQ-MEAS-001–003, 020, 024, 028.
+- In Progress; owner/session: Claude Code session (owner request: continue the measurement engine); branch `claude/trusting-carson-8onwgf`, merged with #539 as `8e2bfe48`; all 10 checks on that main commit passed. Base `59bb257`. Owned scope: Core `measurement.rs`, `measurement/{frame_source,runtime}.rs`; `canexus-plugin-canopen` `canopen/{measurement,pdo}.rs`; Studio `canopen_sources.rs`, `signals.rs` provider lists, `plot.rs` binding type, assignment hooks in `canopen_description.rs`, `canopen_panel.rs`, `project_pages.rs`, `main.rs`. Decision DEV-DEC-064; partial REQ-MEAS-001–003, 020, 024, 028.
 - Implemented: objects mapped into PDOs by an assigned EDS/DCF are measurement signals for Graphics and Numeric, live and in replay. [Behavior and limits](DEV-044-service.md#canopen-pdo-signals).
 - Tests: `canopen_measurement` (9, plugin crate), `canopen_identity_is_bounded_and_keeps_every_field` (Core), and in Studio `assigned_pdo_objects_are_plotted_saved_and_retired_with_their_description`, `pdo_signals_match_by_name_address_node_and_identifier`, `assignments_load_once_and_a_broken_file_does_not_hide_the_others`, `device_assignments_of_hidden_pages_count_and_visible_ones_come_from_the_view`.
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests with main `95ac17ef` merged (2888 passed, 63 ignored), project-state check. Manual under Xvfb with the virtual vehicle: assignment on a hidden page, restored Graphics and Numeric signals, selection while running, page switch without losing samples, note for a missing EDS.
 - CI: `packaging/check_clean_ubuntu.sh` retries the pinned Ubuntu image pull and falls back to Docker Hub (same digest) after registry rate limits failed the clean Ubuntu check.
 - Remaining: units, scaling and value names, SDO and UDS providers, check against a real CANopen device, manual check on Windows.
+
+## DEV-044 — Measurements in loop playback (2026-12-22)
+
+- In Progress; owner/session: Claude Code session; branch `claude/trusting-carson-8onwgf`; base `8e2bfe48`. Owned scope: `recording/replay.rs` wrap report, loop handling in Studio `offline_source.rs`. Partial REQ-MEAS-028, REQ-TX-016.
+- Fixed: after the first loop wrap every DBC, CANopen and XCP sample was rejected as out of order, and an earlier XCP acquisition as outdated, so plots and values froze. A wrap now restarts signals and message timing like a seek.
+- Tests: `loop_playback_decodes_every_pass_of_a_multi_acquisition_recording` (fails without the fix), `a_wrap_is_reported_at_the_first_frame_of_the_next_pass`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2892 passed, 63 ignored), project-state check. Not checked by hand in the desktop app.
 
 ## DEV-014 — Signal Generator usability (In Progress)
 
