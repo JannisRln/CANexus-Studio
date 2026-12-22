@@ -10,6 +10,7 @@ use canexus_core::{
 use canexus_hardware::{worker::Health, BusState};
 use canexus_plugin_canopen::{
     canopen::{
+        emergency_description,
         pdo::{Decoded, Mapping},
         sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence,
     },
@@ -26,6 +27,8 @@ use std::{
 };
 
 mod diagnostic_history;
+pub(crate) mod grid;
+pub(crate) mod text;
 mod workspace;
 pub(crate) use workspace::{workspace, Tool};
 
@@ -39,6 +42,13 @@ fn pdo_counts(counts: &[u64; 8]) -> String {
     )
 }
 
+const fn direction(direction: EventDirection) -> &'static str {
+    match direction {
+        EventDirection::Rx => "RX",
+        EventDirection::Tx => "TX",
+    }
+}
+
 /// Latest SDO frame interpretation, without claiming transaction correlation.
 #[derive(Clone, Copy, Debug)]
 struct SdoObservation {
@@ -49,18 +59,13 @@ struct SdoObservation {
 
 fn sdo_text(observation: SdoObservation) -> String {
     let detail = match observation.message {
-        Ok(sdo::Message::Abort(object, code)) => format!(
-            "Abort {:04X}:{:02X} 0x{code:08X}: {}",
-            object.index,
-            object.subindex,
-            sdo::abort_description(code).unwrap_or("Unknown abort code")
-        ),
-        Ok(message) => format!("{message:?}"),
+        Ok(message) => text::sdo_message(message),
         Err(error) => format!("Invalid SDO frame: {error:?}"),
     };
     format!(
-        "seq {} {:?} · {detail}",
-        observation.sequence, observation.direction
+        "{detail} · {} seq {}",
+        direction(observation.direction),
+        observation.sequence
     )
 }
 
@@ -744,7 +749,7 @@ fn show_contents(
                                     monitor_cell(ui, MONITOR_COLUMNS[0].0, height, label, StatusKind::Neutral);
                                 }
                                 let heartbeat = row.report.and_then(|report| report.heartbeat);
-                                let state = heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?} · {} ms", report.value, report.observed_at.as_millis()));
+                                let state = heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{} · {} ms", text::heartbeat(report.value), report.observed_at.as_millis()));
                                 let (kind, text) = match presence(snapshot, channel, row, timeout) {
                                     Presence::Unknown => (StatusKind::Neutral, "Unknown".into()),
                                     Presence::Uncertain => (StatusKind::Warning, "Uncertain".into()),
@@ -755,14 +760,14 @@ fn show_contents(
                                 let values = [
                                     (StatusKind::Neutral, state),
                                     (kind, text),
-                                    (StatusKind::Neutral, row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}"))),
+                                    (StatusKind::Neutral, row.command.map_or_else(|| "None observed".into(), |command| text::command(command).into())),
                                     (StatusKind::Neutral, format!("{} / {}", row.sdo_requests, row.sdo_responses)),
                                     (StatusKind::Neutral, row.sdo_last.map_or_else(|| "None observed".into(), sdo_text)),
-                                    (StatusKind::Neutral, row.transfer.text().to_string()),
+                                    (StatusKind::Neutral, row.transfer.text()),
                                     (StatusKind::Neutral, pdo_counts(row.pdo.rx())),
                                     (StatusKind::Neutral, pdo_counts(row.pdo.tx())),
-                                    (StatusKind::Neutral, row.pdo.last().map_or_else(|| "None observed".into(), |last| format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()))),
-                                    (StatusKind::Neutral, row.report.and_then(|report| report.emergency).map_or_else(|| "None observed".into(), |report| format!("0x{:04X} / reg 0x{:02X} / seq {} / mfr {:02X?}", report.value.code, report.value.register, report.event.sequence, report.value.manufacturer))),
+                                    (StatusKind::Neutral, row.pdo.last().map_or_else(|| "None observed".into(), |last| format!("0x{:03X} {} · {} · seq {}", last.event.value.id().raw(), direction(last.event.direction), text::hex(last.event.value.data()), last.event.id.sequence))),
+                                    (StatusKind::Neutral, row.report.and_then(|report| report.emergency).map_or_else(|| "None observed".into(), |report| format!("0x{:04X} {} · register 0x{:02X} · manufacturer {} · seq {}", report.value.code, emergency_description(report.value.code), report.value.register, text::hex(&report.value.manufacturer), report.event.sequence))),
                                 ];
                                 for ((width, _), (kind, value)) in MONITOR_COLUMNS.iter().skip(1).zip(values) {
                                     monitor_cell(ui, *width, height, value, kind);
@@ -952,6 +957,91 @@ mod tests {
             });
             output.textures_delta.clear();
             assert!(shown == expected, "{tab}");
+        }
+    }
+
+    #[test]
+    fn overview_and_history_render_operator_wording_in_every_theme_and_width() {
+        use crate::canopen_panel::nmt_toolbar::Selection;
+        let output = Mutex::new(Snapshot::default());
+        let ch = ChannelId::new(0);
+        let mut collector = Collector::new(SOURCE, vec![(ch, "A".into())], &output);
+        collector.observe(
+            &[
+                event(0, 0, 0x703, &[127]),
+                event(0, 1, 0x83, &[0x10, 0x23, 1, 0, 0, 0, 0, 0]),
+                event(0, 2, 0x183, &[1, 2]),
+                event(0, 3, 0x583, &[0x4B, 0x17, 0x10, 0, 0xF4, 1, 0, 0]),
+            ],
+            ms(1),
+        );
+        drop(collector);
+        let snapshot = output.lock().unwrap();
+        fn collect(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(shape) => {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, text)),
+                _ => {}
+            }
+        }
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for width in [420.0, 1200.0] {
+                for (node, tab, expected) in [
+                    (false, "Overview", "Pre-operational"),
+                    (true, "Overview", "Current, device output side"),
+                    (true, "Overview", "Read response 1017:00 · F4 01"),
+                    (true, "Overview", "01 02"),
+                    (true, "EMCY", "0x083"),
+                    (true, "History", "Pre-operational"),
+                ] {
+                    let ctx = egui::Context::default();
+                    design_system::configure_theme(&ctx);
+                    ctx.set_theme(theme);
+                    let mut selection = Selection::default();
+                    if node {
+                        selection.select_node(ch, NodeId::new(3).unwrap());
+                    } else {
+                        selection.select_channel(ch);
+                    }
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 2000.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut text = String::new();
+                    // Panels and grids settle their measured sizes first.
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(input.clone(), |ui| {
+                            let id = ui.make_persistent_id(("canopen-workspace-tab", node));
+                            ui.ctx().data_mut(|d| d.insert_temp(id, tab));
+                            workspace(
+                                ui,
+                                &snapshot,
+                                true,
+                                &mut 1000,
+                                &mut selection,
+                                (None, &[]),
+                                |_, _, _, _| {},
+                            );
+                        });
+                        text.clear();
+                        output
+                            .shapes
+                            .iter()
+                            .for_each(|s| collect(&s.shape, &mut text));
+                        output.textures_delta.clear();
+                    }
+                    assert!(text.contains(expected), "{tab} {width}: {expected}\n{text}");
+                    for debug in ["Some(", "NodeId", "PreOperational", "Object {"] {
+                        assert!(!text.contains(debug), "{debug} in {tab}:\n{text}");
+                    }
+                }
+            }
         }
     }
 

@@ -1,15 +1,18 @@
 # Implementation status
 
-## DEV-044 — Measurements in loop playback (2026-12-22)
+## DEV-025 — CANopen workspace UX (2026-12-22)
 
-- In Progress; owner/session: Claude Code session; branch `claude/trusting-carson-8onwgf`; base `8e2bfe48`. Owned scope: `recording/replay.rs` wrap report, loop handling in Studio `offline_source.rs`. Partial REQ-MEAS-028, REQ-TX-016.
-- Fixed: after the first loop wrap every DBC, CANopen and XCP sample was rejected as out of order, and an earlier XCP acquisition as outdated, so plots and values froze. A wrap now restarts signals and message timing like a seek.
-- Tests: `loop_playback_decodes_every_pass_of_a_multi_acquisition_recording` (fails without the fix), `a_wrap_is_reported_at_the_first_frame_of_the_next_pass`.
-- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2892 passed, 63 ignored), project-state check. Not checked by hand in the desktop app.
+- In Progress; owner/session: Claude Code session (owner request: CANopen plugin UI/UX); branch `claude/eloquent-ritchie-5cpacl`; base `59bb257`. Owned scope: Studio `canopen_live*`, `canopen_panel*`, `canopen_description.rs`, wording helpers in `canexus-plugin-canopen`. REQ-OPEN-006/007 partial; no requirement promotion. Owner decision DEV-DEC-065: a click on an SDO/NMT action is its approval; worker admission checks unchanged.
+- Implemented: Node-ID-ordered tree with filter, state in words and alive count; overview lists assigned but unseen devices and shows all channels while nothing is selected; node cards (state, EMCY, PDO 1–4 with last data, SDO); shared virtualized rows (`canopen_live/grid.rs`) for overview, history and Object Dictionary with "Copy row"; Object Dictionary list uses the full height and names CiA types; CiA 301 EMCY classes and error-register bits; Rust debug output replaced by operator wording (`canopen_live/text.rs`). State colours apply only while measuring. PDO tab, EDS / DCF tab, mapping workbench and simulation follow the same cards and tables; the PDO mapping is applied automatically.
+- Fixed: virtual NMT/SDO was sometimes refused as `Unauthorized` because the capture worker held the service lock at that moment (`Unavailable`). User actions now wait at most 20 ms (`LiveService::with_action`) and still fail closed; a busy service has its own message. Tests: `a_click_waits_for_a_short_worker_pass`, `a_busy_service_is_an_explicit_failure_not_an_approval`, `a_click_approves_itself_only_on_a_running_virtual_measurement`, `simulation_renders_in_both_themes_and_narrow_docks`.
+- Verified locally (Linux, Rust 1.100.0) after merging main `2870655`: fmt, workspace Clippy `-D warnings`, project state, all Studio and `canexus-plugin-canopen` test targets (Studio binary 1203 passed, 9 ignored). Other crates' tests: branch CI.
+- Native X11 `--canopen-descriptions` (debug build, software GL, phase limit raised locally from 60 to 200 s): 10 of 10 runs passed (two at a time), the last two on the final code with main `8e2bfe4` merged. Before the fix 3 of 5 runs passed.
+- Remaining: Windows by hand, keyboard/accessibility and real-bus review. Details: [CANopen Network Explorer](CANopen-network-explorer.md#workspace-ux-2026-12-22).
 
 ## DEV-014 — Independent signal control (In Progress)
 
 Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `2870655`), owns generator compilation, shared scheduler, Send engine and editor for REQ-GEN-001–007. Reuses DEV-011/012 codec and HAL. Linux tests covered shared-byte Intel and Motorola CAN FD output, selected starts, finite completion, pause/resume authorization, row state and mock HAL transmission. Native and bench gates remain separate.
+
 
 ## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
 
@@ -19,6 +22,13 @@ Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `287
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests with main `95ac17ef` merged (2888 passed, 63 ignored), project-state check. Manual under Xvfb with the virtual vehicle: assignment on a hidden page, restored Graphics and Numeric signals, selection while running, page switch without losing samples, note for a missing EDS.
 - CI: `packaging/check_clean_ubuntu.sh` retries the pinned Ubuntu image pull and falls back to Docker Hub (same digest) after registry rate limits failed the clean Ubuntu check.
 - Remaining: units, scaling and value names, SDO and UDS providers, check against a real CANopen device, manual check on Windows.
+
+## DEV-044 — Measurements in loop playback (2026-12-22)
+
+- In Progress; owner/session: Claude Code session; branch `claude/trusting-carson-8onwgf`; base `8e2bfe48`. Owned scope: `recording/replay.rs` wrap report, loop handling in Studio `offline_source.rs`. Partial REQ-MEAS-028, REQ-TX-016.
+- Fixed: after the first loop wrap every DBC, CANopen and XCP sample was rejected as out of order, and an earlier XCP acquisition as outdated, so plots and values froze. A wrap now restarts signals and message timing like a seek.
+- Tests: `loop_playback_decodes_every_pass_of_a_multi_acquisition_recording` (fails without the fix), `a_wrap_is_reported_at_the_first_frame_of_the_next_pass`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2892 passed, 63 ignored), project-state check. Not checked by hand in the desktop app.
 
 ## DEV-014 — Signal Generator usability (In Progress)
 

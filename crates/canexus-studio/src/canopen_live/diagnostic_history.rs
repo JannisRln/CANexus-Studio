@@ -1,8 +1,11 @@
 //! Per-widget diagnostic history view of the shared immutable capture snapshot.
 
-use super::Snapshot;
+use super::{
+    grid::{self, Cell},
+    text, Snapshot,
+};
 use canexus_core::event::{ChannelId, EventDirection};
-use canexus_plugin_canopen::monitor::history::{Entry, EMCY_CAPACITY, SDO_CAPACITY};
+use canexus_plugin_canopen::monitor::history::{Entry, Kind, EMCY_CAPACITY, SDO_CAPACITY};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
@@ -80,7 +83,8 @@ fn show_history(
     filter: &mut Filter,
     scoped: bool,
 ) {
-    ui.label(
+    components::note(
+        ui,
         "Raw observed candidates on default identifiers, not verified device or transfer results.",
     );
     if snapshot.capture_loss > 0 {
@@ -163,7 +167,7 @@ fn show_history(
         } else {
             matching.extend(entries.iter().rev().filter(|entry| filter.matches(entry)));
         }
-        ui.label(format!(
+        ui.weak(format!(
             "CAN {} — {}: {} matching / {} retained (limit {capacity}); {evicted} evicted",
             channel.channel.get() + 1,
             channel.label,
@@ -178,40 +182,76 @@ fn show_history(
             );
         }
     }
-    ui.label("Grouped by channel; ordering within each channel is delivery order.");
-    ui.label("CAN | Delivery ms | Sequence | Node | RX/TX | COB-ID | Raw bytes | Interpretation");
     if matching.is_empty() {
         components::empty_state(ui, "No matching observations.");
         return;
     }
-    let row_height = components::table_row_content_height(ui);
-    egui::ScrollArea::both()
-        .id_salt(("canopen-history", tab as u8))
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, matching.len(), |ui, rows| {
-            for entry in &matching[rows] {
-                let event = entry.event;
-                let label = format!(
-                    "{} | {:>10.3} | {:>8} | {:>3} | {:?} | 0x{:03X} | {:02X?} | {}",
-                    event.channel.get() + 1,
-                    entry.observed_at.as_secs_f64() * 1000.0,
-                    event.id.sequence,
-                    entry.node.get(),
-                    event.direction,
-                    event.value.id().raw(),
-                    event.value.data(),
-                    entry.detail()
-                );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).monospace())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                )
-                .on_hover_text(format!(
-                    "Original timestamp: {:?}\\nSource: {:?}",
-                    event.timestamp, event.id.source
-                ));
-            }
-        });
+    const COLUMNS: [grid::Column; 8] = [
+        grid::column("CAN", 30.0, 0.0),
+        grid::column("Time (ms)", 90.0, 0.0),
+        grid::column("Sequence", 70.0, 0.0),
+        grid::column("Node", 36.0, 0.0),
+        grid::column("Dir", 28.0, 0.0),
+        grid::column("COB-ID", 50.0, 0.0),
+        grid::column("Raw bytes", 176.0, 0.0),
+        grid::column("Interpretation", 260.0, 1.0),
+    ];
+    grid::table(
+        ui,
+        ("canopen-history", tab as u8),
+        &COLUMNS,
+        matching.len(),
+        |_| false,
+        |index| {
+            let entry = matching[index];
+            let event = entry.event;
+            let detail = detail(entry);
+            let cells = vec![
+                Cell::mono((event.channel.get() + 1).to_string()),
+                Cell::mono(format!("{:.3}", entry.observed_at.as_secs_f64() * 1000.0)),
+                Cell::mono(event.id.sequence.to_string()),
+                Cell::mono(format!("{:02}", entry.node.get())),
+                Cell::text(super::direction(event.direction)),
+                Cell::mono(format!("0x{:03X}", event.value.id().raw())),
+                Cell::mono(text::hex(event.value.data())),
+                if entry.is_error() {
+                    Cell::state(StatusKind::Error, detail.clone())
+                } else {
+                    Cell::text(detail.clone())
+                },
+            ];
+            let hint = format!(
+                "{detail}\nOriginal timestamp: {:?}\nSource: {:?}\nGrouped by channel, in delivery order.",
+                event.timestamp, event.id.source
+            );
+            (cells, Some(hint))
+        },
+    );
+}
+
+/// Operator wording; malformed frames keep the decoder's own diagnosis.
+fn detail(entry: &Entry) -> String {
+    match entry.kind {
+        Kind::Emergency => match canopen::decode(&entry.event.value) {
+            Ok(Some(Message::Emergency(_, e))) => emergency(e),
+            _ => entry.detail(),
+        },
+        Kind::Sdo => match canopen::sdo::decode(&entry.event.value) {
+            Ok(Some(frame)) => text::sdo_message(frame.message),
+            _ => entry.detail(),
+        },
+    }
+}
+
+fn emergency(e: canopen::Emergency) -> String {
+    format!(
+        "0x{:04X} {} · register 0x{:02X} ({}) · manufacturer {}",
+        e.code,
+        canopen::emergency_description(e.code),
+        e.register,
+        canopen::error_register_text(e.register),
+        text::hex(&e.manufacturer)
+    )
 }
 
 pub(super) fn scoped(
@@ -320,53 +360,61 @@ pub(super) fn record_change(
 }
 
 fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
-    ui.weak(
+    components::note(
+        ui,
         "Last 256 channel events · repeated heartbeats omitted · NMT requests do not confirm state",
     );
     if !c.events.iter().any(|e| e.matches(node)) {
         components::empty_state(ui, "No matching events.");
         return;
     }
-    egui::ScrollArea::both()
-        .id_salt("network-events")
-        .show(ui, |ui| {
-            egui::Grid::new("network-event-table")
-                .striped(true)
-                .show(ui, |ui| {
-                    for label in [
-                        "Time (ms)",
-                        "Sequence",
-                        "Node",
-                        "Direction",
-                        "Type",
-                        "Details",
-                    ] {
-                        ui.strong(label);
-                    }
-                    ui.end_row();
-                    for e in c.events.iter().rev().filter(|e| e.matches(node)) {
-                        ui.monospace(format!("{:.3}", e.observed.as_secs_f64() * 1000.));
-                        ui.monospace(e.sequence.to_string());
-                        ui.label(if e.node() == 0 {
-                            "All".into()
-                        } else {
-                            format!("{:02}", e.node())
-                        });
-                        ui.label(format!("{:?}", e.direction));
-                        let (kind, detail) = match e.message {
-                            Message::Heartbeat(_, state) => ("Heartbeat", format!("{state:?}")),
-                            Message::Nmt(_, cmd) => ("NMT", format!("{cmd:?}")),
-                            Message::Emergency(_, error) => (
-                                "EMCY",
-                                format!("0x{:04X} · register 0x{:02X}", error.code, error.register),
-                            ),
-                        };
-                        ui.label(kind);
-                        ui.label(detail);
-                        ui.end_row();
-                    }
-                });
-        });
+    const COLUMNS: [grid::Column; 6] = [
+        grid::column("Time (ms)", 90.0, 0.0),
+        grid::column("Sequence", 70.0, 0.0),
+        grid::column("Node", 36.0, 0.0),
+        grid::column("Dir", 28.0, 0.0),
+        grid::column("Type", 76.0, 0.0),
+        grid::column("Details", 260.0, 1.0),
+    ];
+    let events: Vec<_> = c.events.iter().rev().filter(|e| e.matches(node)).collect();
+    grid::table(
+        ui,
+        "network-events",
+        &COLUMNS,
+        events.len(),
+        |_| false,
+        |index| {
+            let e = events[index];
+            let (kind, detail) = match e.message {
+                Message::Heartbeat(_, state) => ("Heartbeat", Cell::text(text::heartbeat(state))),
+                Message::Nmt(_, command) => (
+                    "NMT",
+                    Cell::text(format!("Request: {}", text::command(command))),
+                ),
+                Message::Emergency(_, error) => (
+                    "EMCY",
+                    if error.code < 0x0100 {
+                        Cell::text(emergency(error))
+                    } else {
+                        Cell::state(StatusKind::Error, emergency(error))
+                    },
+                ),
+            };
+            let cells = vec![
+                Cell::mono(format!("{:.3}", e.observed.as_secs_f64() * 1000.)),
+                Cell::mono(e.sequence.to_string()),
+                Cell::mono(if e.node() == 0 {
+                    "All".into()
+                } else {
+                    format!("{:02}", e.node())
+                }),
+                Cell::text(super::direction(e.direction)),
+                Cell::text(kind),
+                detail,
+            ];
+            (cells, None)
+        },
+    );
 }
 
 #[cfg(test)]

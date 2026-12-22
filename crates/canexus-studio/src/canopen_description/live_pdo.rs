@@ -2,9 +2,13 @@
 
 use super::{address_text, value_text, Loaded};
 use crate::canopen_live::Snapshot;
-use canexus_core::event::ChannelId;
+use crate::toolbar_icons::ToolbarIcon;
+use canexus_core::event::{ChannelId, EventDirection};
 use canexus_plugin_canopen::canopen::pdo::{Kind, Mapping, Number, Route};
-use canexus_studio::design_system::reference_signal_color;
+use canexus_studio::design_system::{
+    components::{self, StatusKind},
+    reference_signal_color,
+};
 use eframe::egui;
 
 pub(super) struct View {
@@ -49,17 +53,34 @@ impl View {
         let mapping = loaded
             .description
             .compile_pdo(source, channel, self.kind, number, revision)
-            .map_err(|error| format!("Mapping: {error:?}"))?
-            .ok_or("PDO disabled or mapping empty")?;
+            .map_err(|error| format!("Invalid mapping: {error:?}"))?
+            .ok_or("The EDS / DCF disables this PDO or maps no objects")?;
         let route = mapping.route();
         let predefined = Route::predefined(source, channel, route.node, self.kind, number)
-            .ok_or("Only default PDO1–4 are retained")?;
+            .ok_or("Only default PDO 1–4 are monitored")?;
         if route.id != predefined.id {
-            return Err("Custom COB-ID is not retained by this monitor".into());
+            return Err("The EDS / DCF uses a custom COB-ID, which is not monitored".into());
         }
         self.revision = revision;
         self.mapping = Some(mapping);
         Ok(())
+    }
+
+    /// Decoding is local and read only, so the mapping follows the selection
+    /// and the capture without a separate step.
+    fn refresh(&mut self, loaded: &Loaded, snapshot: &Snapshot, channel: Option<ChannelId>) {
+        if self.channel != channel
+            || self
+                .mapping
+                .as_ref()
+                .is_some_and(|mapping| snapshot.source() != Some(mapping.route().source))
+        {
+            self.invalidate();
+        }
+        self.channel = channel;
+        if self.mapping.is_none() {
+            self.error = self.compile(loaded, snapshot).err();
+        }
     }
 
     pub(super) fn show(
@@ -70,83 +91,98 @@ impl View {
         active: bool,
         assigned_channel: Option<ChannelId>,
     ) {
-        ui.label("EDS/DCF mapping · unverified against the device");
-        ui.weak("Read only · predefined PDO 1–4 · no bus transmission");
-        let Some(node) = loaded.description.node() else {
-            self.invalidate();
-            ui.label("Import a description bound to an explicit Node ID.");
-            return;
-        };
-        ui.label(format!(
-            "Description: {} · node {}",
-            loaded.path.display(),
-            node.get()
-        ));
         if snapshot.source().is_none() {
             self.invalidate();
-            ui.label("No capture available.");
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Bars,
+                "No measurement data",
+                "Start a measurement to decode process data with the assigned EDS / DCF.",
+            );
             return;
         }
-        let old = (self.channel, self.kind, self.number);
-        self.channel = assigned_channel;
+        let old = (self.kind, self.number);
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.kind, Kind::Transmit, "TPDO");
-            ui.selectable_value(&mut self.kind, Kind::Receive, "RPDO");
-            ui.separator();
-            for number in 1..=4 {
-                ui.selectable_value(&mut self.number, number, number.to_string());
+            for (kind, name) in [(Kind::Transmit, "TPDO"), (Kind::Receive, "RPDO")] {
+                for number in 1..=4 {
+                    if ui
+                        .selectable_label(
+                            (self.kind, self.number) == (kind, number),
+                            format!("{name} {number}"),
+                        )
+                        .clicked()
+                    {
+                        (self.kind, self.number) = (kind, number);
+                    }
+                }
+                if kind == Kind::Transmit {
+                    ui.separator();
+                }
             }
         });
-        if old != (self.channel, self.kind, self.number) {
+        if old != (self.kind, self.number) {
             self.invalidate();
         }
-        if ui
-            .button("Apply imported PDO mapping")
-            .on_hover_text("Decode locally with this EDS/DCF. No device write.")
-            .clicked()
-        {
-            self.invalidate();
-            if let Err(error) = self.compile(loaded, snapshot) {
-                self.error = Some(error);
-            }
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
+        self.refresh(loaded, snapshot, assigned_channel);
+        components::note(
+            ui,
+            "Decoded locally with the EDS / DCF mapping, which is not checked against the device. Default COB-IDs only.",
+        );
         let Some(mapping) = &self.mapping else {
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Info,
+                "Cannot decode this PDO",
+                self.error.as_deref().unwrap_or("No mapping"),
+            );
             return;
         };
-        if snapshot.source() != Some(mapping.route().source) {
-            ui.label("Capture source changed; apply the mapping again.");
-            return;
-        }
         if snapshot.pdo_uncertain(mapping.route().channel) {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                "Capture uncertain — the retained observation may be stale.",
+            components::status_with_icon(
+                ui,
+                StatusKind::Warning,
+                ToolbarIcon::Warning,
+                "Frames were lost — the latest value may be outdated.",
             );
         }
-        if ui.available_width() >= 700.0 {
-            ui.columns(2, |panes| {
-                show_layout(&mut panes[0], loaded, mapping);
-                show_observation(&mut panes[1], loaded, snapshot, active, mapping);
+        egui::ScrollArea::vertical()
+            .id_salt("live-pdo")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                components::card_columns(ui, 2, 380.0, |ui, card| {
+                    if card == 0 {
+                        show_observation(ui, loaded, snapshot, active, mapping);
+                    } else {
+                        show_layout(ui, loaded, mapping);
+                    }
+                });
             });
-        } else {
-            show_layout(ui, loaded, mapping);
-            ui.separator();
-            show_observation(ui, loaded, snapshot, active, mapping);
-        }
     }
+}
+
+fn pdo_name(kind: Kind, number: u16) -> String {
+    let kind = match kind {
+        Kind::Transmit => "TPDO",
+        Kind::Receive => "RPDO",
+    };
+    format!("{kind} {number}")
 }
 
 /// Show the complete 64-bit envelope, including dummy slots and unused bits.
 /// A mapping is useful even before the first matching frame arrives.
 fn show_layout(ui: &mut egui::Ui, loaded: &Loaded, mapping: &Mapping) {
-    ui.strong(format!(
-        "COB-ID 0x{:03X} · {} / 64 bits",
-        mapping.route().id.raw(),
-        mapping.payload_bits()
-    ));
+    let bits = format!("{} / 64 bits", mapping.payload_bits());
+    components::section(
+        ui,
+        None,
+        ToolbarIcon::Table,
+        "Mapping",
+        Some((StatusKind::Neutral, &bits)),
+        |ui| layout(ui, loaded, mapping),
+    );
+}
+
+fn layout(ui: &mut egui::Ui, loaded: &Loaded, mapping: &Mapping) {
     let (area, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
     let x = |bit: u8| area.left() + area.width() * f32::from(bit) / 64.0;
@@ -190,9 +226,10 @@ fn show_layout(ui: &mut egui::Ui, loaded: &Loaded, mapping: &Mapping) {
     if let Some(text) = hover {
         response.on_hover_text(text);
     }
-    egui::Grid::new("pdo-layout").striped(true).show(ui, |ui| {
+    ui.spacing_mut().item_spacing.x = 16.0;
+    components::table(ui, "pdo-layout", true, |ui| {
         for heading in ["Slot", "Bits", "Object", "Name"] {
-            ui.strong(heading);
+            components::table_header(ui, heading);
         }
         ui.end_row();
         for (slot, field) in mapping.fields().enumerate() {
@@ -212,8 +249,7 @@ fn show_layout(ui: &mut egui::Ui, loaded: &Loaded, mapping: &Mapping) {
                 .entry
                 .and_then(|_| loaded.description.object(field.descriptor.address))
                 .map_or("Dummy", |object| object.name.as_str());
-            ui.add(egui::Label::new(name).truncate())
-                .on_hover_text(name);
+            ui.label(name);
             ui.end_row();
         }
     });
@@ -226,33 +262,34 @@ fn show_observation(
     active: bool,
     mapping: &Mapping,
 ) {
-    ui.strong(if active {
-        "Latest retained observation"
-    } else {
-        "Historical observation — capture stopped"
-    });
-    match snapshot.latest_pdo(mapping) {
-        Ok(Some(decoded)) => {
-            ui.label(format!(
-                "COB-ID 0x{:03X} · sequence {} · {:?} · mapping revision {}",
-                decoded.route.id.raw(),
-                decoded.evidence.event.sequence,
-                decoded.evidence.direction,
-                decoded.revision
-            ));
-            ui.label(format!(
-                "Original timestamp: {:?}",
-                decoded.evidence.timestamp
-            ));
-            egui::Grid::new("live-pdo-values")
-                .striped(true)
-                .show(ui, |ui| {
-                    for heading in ["Slot", "Object", "Name", "Value"] {
-                        ui.strong(heading);
+    let route = mapping.route();
+    let title = format!(
+        "{} · COB-ID 0x{:03X}",
+        pdo_name(route.kind, route.number.get()),
+        route.id.raw()
+    );
+    let result = snapshot.latest_pdo(mapping);
+    let summary = match &result {
+        Ok(Some(_)) if active => (StatusKind::Success, "Receiving"),
+        Ok(Some(_)) => (StatusKind::Neutral, "At stop"),
+        Ok(None) => (StatusKind::Neutral, "Not seen"),
+        Err(_) => (StatusKind::Error, "Decode error"),
+    };
+    components::section(
+        ui,
+        None,
+        ToolbarIcon::Bars,
+        &title,
+        Some(summary),
+        |ui| match result {
+            Ok(Some(decoded)) => {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                components::table(ui, "live-pdo-values", true, |ui| {
+                    for heading in ["Object", "Name", "Value"] {
+                        components::table_header(ui, heading);
                     }
                     ui.end_row();
                     for sample in decoded.samples() {
-                        ui.label(sample.slot.to_string());
                         ui.monospace(address_text(sample.entry.address));
                         ui.label(
                             loaded
@@ -264,17 +301,39 @@ fn show_observation(
                         ui.end_row();
                     }
                 });
-        }
-        Ok(None) => {
-            ui.label("No matching PDO frame retained for this route.");
-        }
-        Err(error) => {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("PDO decode: {error:?}"),
-            );
-        }
-    }
+                components::property_rows(
+                    ui,
+                    &[
+                        (
+                            "Direction",
+                            match decoded.evidence.direction {
+                                EventDirection::Tx => "Sent here".into(),
+                                _ => "Received".into(),
+                            },
+                        ),
+                        (
+                            "Frame",
+                            format!(
+                                "seq {} · {} ticks",
+                                decoded.evidence.event.sequence, decoded.evidence.timestamp.ticks
+                            ),
+                        ),
+                    ],
+                );
+            }
+            Ok(None) => {
+                ui.weak("No frame of this PDO in this measurement.");
+            }
+            Err(error) => {
+                components::status_with_icon(
+                    ui,
+                    StatusKind::Error,
+                    ToolbarIcon::Error,
+                    &format!("Frame does not match the mapping: {error:?}"),
+                );
+            }
+        },
+    );
 }
 
 #[derive(Default)]
@@ -352,13 +411,15 @@ impl View {
         snapshot: &Snapshot,
         loaded: &Loaded,
         favorites: &std::collections::BTreeSet<super::Address>,
+        channel: ChannelId,
     ) {
         if favorites.is_empty() {
             return;
         }
         ui.strong("Favorites");
+        self.refresh(loaded, snapshot, Some(channel));
         let Some(mapping) = &self.mapping else {
-            ui.weak("Apply a PDO mapping to see sampled favorite values.");
+            ui.weak("Select a decodable PDO in the PDO tab to see favorite values.");
             return;
         };
         let Ok(Some(decoded)) = snapshot.latest_pdo(mapping) else {
@@ -366,9 +427,9 @@ impl View {
             return;
         };
         ui.weak(format!(
-            "Sampled PDO observations · 0x{:03X} · {:?} · unverified mapping",
-            decoded.route.id.raw(),
-            decoded.evidence.direction
+            "{} · 0x{:03X} · mapping from EDS / DCF",
+            pdo_name(decoded.route.kind, decoded.route.number.get()),
+            decoded.route.id.raw()
         ));
         self.trends.retain(|a, _| favorites.contains(a));
         let mut count = 0;

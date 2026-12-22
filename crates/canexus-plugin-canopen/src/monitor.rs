@@ -95,6 +95,12 @@ impl PdoActivity {
         self.last_slot.is_some()
     }
 
+    /// Latest frame of one alternating TPDO/RPDO slot (0–7), if observed.
+    #[must_use]
+    pub fn latest(&self, slot: usize) -> Option<LatestPdo> {
+        self.latest.get(slot).copied().flatten()
+    }
+
     /// Most recently delivered PDO, regardless of slot.
     #[must_use]
     pub fn last(&self) -> Option<LatestPdo> {
