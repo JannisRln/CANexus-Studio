@@ -2468,6 +2468,7 @@ pub(crate) mod tests {
                 queue_empty: true,
                 capture_loss: 0,
                 virtual_bus: false,
+                relay: false,
                 health: Health {
                     phase: WorkerPhase::Running,
                     tx_armed: true,

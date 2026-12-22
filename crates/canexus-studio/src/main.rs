@@ -6459,6 +6459,9 @@ impl App {
                 self.layout_message = Some(format!("Signal not removed: {error}"));
             }
         }
+        // Shown signals follow a changed XCP route of their ECU.
+        let routes = project_pages::Routes::load(self.project.open_project());
+        self.signals.follow_routes(&routes);
         let targets: Vec<_> = self
             .project_pages
             .as_ref()
@@ -6483,7 +6486,12 @@ impl App {
             }
         }
         if let Some(pages) = &self.project_pages {
-            for (place, signals) in pages.xcp_signals_outside(&panels) {
+            for (place, mut signals) in pages.xcp_signals_outside(&panels) {
+                for key in &mut signals {
+                    if let Some(current) = routes.follow(key) {
+                        *key = current;
+                    }
+                }
                 shown.extend(signals.iter().cloned());
                 places.push((place, signals));
             }
@@ -6614,6 +6622,12 @@ impl App {
             if self.frozen[1].is_some() {
                 ui.label("Comparison view frozen");
             }
+            // Before the hardware lines: several channels fill the whole strip.
+            {
+                let tx = self.capture.as_ref().map(Capture::tx);
+                let generation = if tx.is_some() { snapshot.epoch } else { 0 };
+                self.ecu_measure.status(ui, tx.as_ref(), generation);
+            }
             // Hardware status shares the non-wrapping measurement line.
             for status in self
                 .capture
@@ -6627,11 +6641,6 @@ impl App {
                 } else {
                     ui.label(line);
                 }
-            }
-            {
-                let tx = self.capture.as_ref().map(Capture::tx);
-                let generation = if tx.is_some() { snapshot.epoch } else { 0 };
-                self.ecu_measure.status(ui, tx.as_ref(), generation);
             }
             match &self.resource_manager {
                 Ok(_) if self.project_first => {}

@@ -531,7 +531,7 @@ Fresh combined-head CI and integration reconciliation are required.
 
 ## Scripts as measurement nodes (2026-12-22)
 
-[DEV-DEC-072](DECISIONS.md). A script listed in `[resources].scripts` behaves
+[DEV-DEC-074](DECISIONS.md). A script listed in `[resources].scripts` behaves
 like a CAPL node: it starts with the measurement, reacts to events, may send
 and ends with the measurement. Opening a project starts nothing.
 

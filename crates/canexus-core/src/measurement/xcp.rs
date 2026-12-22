@@ -370,6 +370,32 @@ pub fn daq_observation(
     })
 }
 
+/// Converts a value polled with SHORT_UPLOAD. `None` in `sample` records that
+/// the ECU refused the read. The timestamp is that of the response frame.
+#[must_use]
+pub fn poll_observation(
+    frame: &Observed<CanFrame>,
+    signal: u64,
+    sample: Option<daq::Sample>,
+) -> Option<MeasurementObservation> {
+    if frame.direction != EventDirection::Rx || sample.is_some_and(|s| s.signal != signal) {
+        return None;
+    }
+    Some(MeasurementObservation {
+        timestamp: frame.timestamp,
+        uncertainty_ns: None,
+        provenance: SampleProvenance::XcpPoll {
+            event_id: frame.id,
+            channel: frame.channel,
+            message: frame.value.id(),
+            signal,
+        },
+        reading: sample.map_or(MeasurementReading::Invalid, |sample| {
+            reading(sample.raw.ok(), sample.physical.ok())
+        }),
+    })
+}
+
 /// Projects the actual validated decoder packet without heap allocation.
 /// Each output carries its plan-local signal ID; the owner resolves it to
 /// the exact logical object and current acquisition generation.

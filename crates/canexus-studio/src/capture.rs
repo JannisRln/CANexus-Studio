@@ -1263,6 +1263,7 @@ impl VirtualEvidence {
             queue_empty: true,
             capture_loss,
             virtual_bus: true,
+            relay: false,
         }
     }
 }
@@ -1372,6 +1373,34 @@ struct ChannelRuntime {
     /// feeds the main session directly (single channel).
     relay: Option<RelayLeg>,
     bus_reports: u64,
+    evidence: RelayEvidence,
+}
+
+/// Maps a channel's frames in the main session back to the sequence numbers
+/// of its own worker, which are what the driver's drain reports refer to.
+#[derive(Clone, Copy, Debug, Default)]
+struct RelayEvidence {
+    /// Frames relayed into the merge; equals the worker sequence expected next.
+    relayed: u64,
+    /// A worker sequence was missing, so counting no longer identifies frames.
+    gap: bool,
+    /// Frames of the channel the capture thread took from the main session.
+    delivered: u64,
+}
+
+impl RelayEvidence {
+    fn relay(&mut self, events: &[Observed<CanFrame>]) {
+        for event in events {
+            self.gap |= event.id.sequence != self.relayed;
+            self.relayed = self.relayed.saturating_add(1);
+        }
+    }
+
+    /// Newest delivered worker sequence. The merge keeps the order within a
+    /// channel; callers separately require that no queue lost frames.
+    fn delivered(self) -> Option<u64> {
+        self.delivered.checked_sub(1)
+    }
 }
 
 impl ChannelRuntime {
@@ -1699,6 +1728,7 @@ fn start_hardware(
             request: *channel,
             relay: leg,
             bus_reports: 0,
+            evidence: RelayEvidence::default(),
         });
     }
     let bridge = TxBridge::with_channels(
@@ -1760,7 +1790,7 @@ impl HardwareRuntime {
         input: &canexus_core::session::TypedCaptureInput<CanFrame>,
         now: Duration,
     ) -> Result<(), String> {
-        for (index, channel) in self.channels.iter().enumerate() {
+        for (index, channel) in self.channels.iter_mut().enumerate() {
             let Some(leg) = channel.relay.as_ref() else {
                 continue;
             };
@@ -1768,6 +1798,7 @@ impl HardwareRuntime {
             while let Ok(delivery) = leg.receiver.recv_timeout(Duration::ZERO) {
                 events.extend_from_slice(delivery.batch.events());
             }
+            channel.evidence.relay(&events);
             self.merge.push(index, &events, now);
         }
         let ready = self.merge.release(now);
@@ -1804,6 +1835,46 @@ impl HardwareRuntime {
         // All legs collected: one timestamp-ordered submission.
         let rest = self.merge.drain_all();
         submit_relayed(input, &mut self.relay_sequence, rest).map(drop)
+    }
+
+    /// Counts the frames of each relayed channel taken from the main session.
+    fn note_delivered(&mut self, events: &[Observed<CanFrame>]) {
+        for event in events {
+            if let Some(channel) = self
+                .channels
+                .iter_mut()
+                .find(|c| c.request.desktop_channel == event.channel.get())
+            {
+                channel.evidence.delivered = channel.evidence.delivered.saturating_add(1);
+            }
+        }
+    }
+
+    /// Gives the engine the actual state of one channel of a multi-channel
+    /// capture before it admits or continues an XCP session there.
+    fn refresh_xcp(&self, engine: &mut TxEngine, channel: ChannelId, epoch: u64, upstream: u64) {
+        let Some(runtime) = self
+            .channels
+            .iter()
+            .find(|c| c.request.desktop_channel == channel.get())
+        else {
+            return;
+        };
+        engine.update_xcp_relay(
+            crate::send_engine::canopen::Context {
+                source: SOURCE,
+                channel,
+                generation: epoch,
+                health: runtime.worker.health(),
+                queue_empty: runtime.worker.tx().queued() == 0,
+                capture_loss: upstream
+                    .saturating_add(self.relay_loss())
+                    .saturating_add(u64::from(runtime.evidence.gap)),
+                virtual_bus: false,
+                relay: true,
+            },
+            runtime.evidence.delivered(),
+        );
     }
 
     /// Latest health of every channel.
@@ -2650,6 +2721,7 @@ fn run(
                     queue_empty: channel.worker.tx().queued() == 0,
                     capture_loss: 0,
                     virtual_bus: false,
+                    relay: false,
                 });
         }
     }
@@ -2726,6 +2798,21 @@ fn run(
         }
     }
     runtime.publish(clock.elapsed(), true);
+    // Without this, a silent bus would leave the snapshot without an epoch
+    // and nothing bound to the running capture, such as XCP, could start.
+    publish(
+        output,
+        &history,
+        &capture_runtime.status(),
+        &receiver,
+        &budget,
+        pages,
+        epoch,
+        spill.as_ref(),
+        &time_origins,
+        bus_store.current(),
+        &probe,
+    )?;
     // Published after TX readiness, so a script that starts with the
     // measurement can send its first frame.
     service_worker.set_live(Some(capture_runtime.live_service(source, tx.scripts)));
@@ -2833,6 +2920,15 @@ fn run(
         trigger_runtime.publish(now, false);
         if runtime.engine.canopen_busy() || runtime.engine.probe_status().busy() {
             if let Some(hw) = hw.as_deref() {
+                if let Some(probe) = hw
+                    .relays()
+                    .then(|| runtime.engine.probe_status())
+                    .filter(|status| status.busy())
+                    .and_then(|status| status.probe)
+                {
+                    let upstream = capture_runtime.upstream_loss(&receiver);
+                    hw.refresh_xcp(&mut runtime.engine, probe.channel, epoch, upstream);
+                }
                 if let [channel] = hw.channels.as_slice() {
                     runtime
                         .engine
@@ -2844,6 +2940,7 @@ fn run(
                             queue_empty: channel.worker.tx().queued() == 0,
                             capture_loss: capture_runtime.upstream_loss(&receiver),
                             virtual_bus: false,
+                            relay: false,
                         });
                 }
             }
@@ -3037,6 +3134,9 @@ fn run(
                 trigger_runtime.feed(&delivery.batch);
                 let checking = runtime.engine.probe_status().busy();
                 virtual_evidence.delivered(delivery.batch.events());
+                if let Some(hw) = hw.as_deref_mut().filter(|hw| hw.relays()) {
+                    hw.note_delivered(delivery.batch.events());
+                }
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 if checking && !runtime.engine.probe_status().busy() {
                     if let Some(hw) = hw.as_deref() {
@@ -3123,6 +3223,17 @@ fn run(
                     } else {
                         false
                     };
+                    if let (
+                        Some(hw),
+                        TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _),
+                    ) = (hw.as_deref().filter(|hw| hw.relays()), &request)
+                    {
+                        // A command during a session never replaces its evidence.
+                        if !runtime.engine.probe_status().busy() {
+                            let upstream = capture_runtime.upstream_loss(&receiver);
+                            hw.refresh_xcp(&mut runtime.engine, probe.channel, epoch, upstream);
+                        }
+                    }
                     capture_runtime.apply_tx(
                         hw.as_deref(),
                         &mut runtime.engine,
@@ -5667,6 +5778,46 @@ mod tests {
         )
     }
 
+    /// Delivered frames of a relayed channel map to its worker sequence; a
+    /// missing worker frame ends that mapping.
+    #[test]
+    fn relay_evidence_follows_the_worker_sequence_and_reports_gaps() {
+        let frames = |sequences: &[u64]| -> Vec<Observed<CanFrame>> {
+            sequences
+                .iter()
+                .map(|&sequence| Observed {
+                    id: canexus_core::event::RawEventId {
+                        source: SOURCE,
+                        sequence,
+                    },
+                    channel: ChannelId::new(4),
+                    timestamp: canexus_core::time::EventTimestamp::new(
+                        0,
+                        canexus_core::time::ClockDomainId::new(1),
+                        canexus_core::time::TimestampResolution::new(1_000_000, 1).unwrap(),
+                        canexus_core::time::TimestampOrigin::Hardware,
+                        canexus_core::time::TimestampQuality::Uncorrelated,
+                    ),
+                    direction: canexus_core::event::EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(1).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        0,
+                        &[],
+                    )
+                    .unwrap(),
+                })
+                .collect()
+        };
+        let mut evidence = RelayEvidence::default();
+        assert_eq!(evidence.delivered(), None);
+        evidence.relay(&frames(&[0, 1, 2]));
+        evidence.delivered = 2;
+        assert_eq!((evidence.delivered(), evidence.gap), (Some(1), false));
+        evidence.relay(&frames(&[4]));
+        assert!(evidence.gap);
+    }
+
     #[test]
     fn hardware_start_goes_through_the_service_hook_and_is_audited() {
         let request = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::Transmit]);
@@ -6221,6 +6372,44 @@ mod tests {
         assert!(handles.iter().all(|h| h.is_armed()));
         tx.request_disarm();
         assert!(handles.iter().all(|h| !h.is_armed()));
+        stop_and_wait(&mut capture);
+    }
+
+    /// A connection test reaches the health check of the second channel on a
+    /// silent bus, where the capture has not received a single frame. The mock
+    /// driver never reports a controller state, so nothing may be sent.
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn xcp_on_the_second_channel_of_a_silent_bus_requires_a_controller_state() {
+        use crate::send_engine::xcp::{Mode, Phase as XcpPhase, Probe};
+        let (mut capture, snapshot) =
+            start_multi_capture(&[OpenMode::Transmit, OpenMode::Transmit]);
+        let tx = capture.tx();
+        wait_until("armed", || {
+            tx.status().armed && snapshot.lock().unwrap().epoch != 0
+        });
+        let probe = Probe {
+            mode: Mode::Check,
+            identity: None,
+            generation: snapshot.lock().unwrap().epoch,
+            source: SOURCE,
+            channel: ChannelId::new(1),
+            master: CanId::extended(0x7FD).unwrap(),
+            slave: CanId::extended(0x7FE).unwrap(),
+            exclusive_confirmed: true,
+            allocation_confirmed: false,
+        };
+        tx.send(TxCommand::XcpProbe(probe)).unwrap();
+        let mut last = XcpPhase::Idle;
+        wait_until("the test result", || {
+            last = tx.probe_status().1.phase;
+            matches!(last, XcpPhase::Failed(_))
+        });
+        assert!(
+            matches!(&last, XcpPhase::Failed(reason) if reason.contains("controller state is not known")),
+            "{last:?}"
+        );
+        assert!(snapshot.lock().unwrap().rows.is_empty());
         stop_and_wait(&mut capture);
     }
 
