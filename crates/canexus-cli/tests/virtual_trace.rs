@@ -62,14 +62,17 @@ fn virtual_signals_reports_read_and_import_errors_before_capture() {
     std::fs::write(&path, "BO_ invalid\n").unwrap();
     let path_text = path.to_str().unwrap();
     let invalid = cli(&["virtual-signals", path_text, "0"]);
-    std::fs::write(&path, [0xff]).unwrap();
-    let invalid_utf8 = cli(&["virtual-signals", path_text, "0"]);
+    std::fs::write(
+        &path,
+        b"BO_ 291 Engine: 8 ECU\n SG_ Temp : 0|8@1+ (1,0) [0|1] \"\xb0C\" ECU\n",
+    )
+    .unwrap();
+    let windows_1252 = cli(&["virtual-signals", path_text, "0"]);
     let _ = std::fs::remove_file(path);
-    assert!(!invalid_utf8.status.success());
-    assert!(invalid_utf8.stdout.is_empty());
-    assert!(String::from_utf8(invalid_utf8.stderr)
+    assert!(windows_1252.status.success());
+    assert!(String::from_utf8(windows_1252.stdout)
         .unwrap()
-        .contains("input is not valid UTF-8"));
+        .contains("°C"));
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8(invalid.stderr)
@@ -97,14 +100,14 @@ fn virtual_signals_distinguishes_decode_errors_and_enforces_input_limit() {
     );
 
     let large_path = std::env::temp_dir().join(format!("canexus-large-{}.dbc", std::process::id()));
-    std::fs::write(&large_path, vec![b' '; 1_048_577]).unwrap();
+    std::fs::write(&large_path, vec![b' '; 16 * 1024 * 1024 + 1]).unwrap();
     let large_output = cli(&["virtual-signals", large_path.to_str().unwrap(), "0"]);
     let _ = std::fs::remove_file(large_path);
     assert!(!large_output.status.success());
     assert!(large_output.stdout.is_empty());
     assert!(String::from_utf8(large_output.stderr)
         .unwrap()
-        .contains("1 MiB input limit"));
+        .contains("16 MiB input limit"));
 }
 
 #[test]
