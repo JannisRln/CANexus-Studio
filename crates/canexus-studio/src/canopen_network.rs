@@ -299,7 +299,7 @@ impl Network {
         self.gate.retain_session(live);
     }
 
-    /// The approval requested by one user action, or its withdrawal (DEV-DEC-064). `live` is the
+    /// The approval requested by one user action, or its withdrawal (DEV-DEC-065). `live` is the
     /// running virtual capture's service session; without one the approval is
     /// refused with a readable reason and the network stays unauthorized.
     pub(crate) fn authorize(

@@ -976,7 +976,7 @@ const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 2] = |endpoint| {
 ///
 /// The explorer has no service of its own: it needs the running virtual
 /// capture and shares its service, session and virtual endpoint. A click on an
-/// NMT or SDO action is the explicit user action (DEV-DEC-064): it grants
+/// NMT or SDO action is the explicit user action (DEV-DEC-065): it grants
 /// `Transmit` (NMT) and `DiagnosticRequest` (SDO) for the already-ready
 /// virtual endpoint. This client cannot establish TX readiness. Stop all
 /// cancels operations and revokes diagnostic approval, and each SDO request is an

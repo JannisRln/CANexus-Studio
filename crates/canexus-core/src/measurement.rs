@@ -6,6 +6,7 @@
 
 pub mod external;
 pub mod external_wire;
+pub mod frame_source;
 pub mod history;
 pub mod runtime;
 pub mod service;
@@ -50,6 +51,8 @@ pub enum MeasurementObjectKey {
     Dbc(DbcSignalKey),
     /// A resolved logical XCP measurement object, independent of ECU addresses.
     Xcp(xcp::XcpSignalKey),
+    /// An object mapped into a CANopen PDO, decoded passively.
+    Canopen(frame_source::CanopenSignalKey),
     /// A separately versioned, host-qualified external provider object.
     External(external::ExternalSignalKey),
 }
@@ -70,7 +73,7 @@ impl MeasurementObjectKey {
     pub fn as_dbc(&self) -> Option<&DbcSignalKey> {
         match self {
             Self::Dbc(key) => Some(key),
-            Self::Xcp(_) | Self::External(_) => None,
+            Self::Xcp(_) | Self::Canopen(_) | Self::External(_) => None,
         }
     }
 
@@ -78,8 +81,17 @@ impl MeasurementObjectKey {
     #[must_use]
     pub fn as_xcp(&self) -> Option<&xcp::XcpSignalKey> {
         match self {
-            Self::Dbc(_) | Self::External(_) => None,
+            Self::Dbc(_) | Self::Canopen(_) | Self::External(_) => None,
             Self::Xcp(key) => Some(key),
+        }
+    }
+
+    /// Returns the CANopen-specific identity only for mapped PDO objects.
+    #[must_use]
+    pub fn as_canopen(&self) -> Option<&frame_source::CanopenSignalKey> {
+        match self {
+            Self::Canopen(key) => Some(key),
+            Self::Dbc(_) | Self::Xcp(_) | Self::External(_) => None,
         }
     }
 
@@ -95,6 +107,7 @@ impl MeasurementObjectKey {
         match self {
             Self::Dbc(key) => &key.signal,
             Self::Xcp(key) => key.name(),
+            Self::Canopen(key) => &key.signal().name,
             Self::External(key) => &key.object,
         }
     }
@@ -105,6 +118,7 @@ impl MeasurementObjectKey {
         match self {
             Self::Dbc(key) => format!("DBC #{}", key.dbc.get()),
             Self::Xcp(key) => key.source_label(),
+            Self::Canopen(key) => key.source_label(),
             Self::External(key) => format!("{} / {}", key.provider, key.resource),
         }
     }
@@ -367,7 +381,7 @@ pub struct MeasurementObservation {
 impl MeasurementObservation {
     /// Preserves the original CAN observation facts while deriving a reading.
     #[must_use]
-    pub fn from_dbc_frame(event: &Observed<CanFrame>, reading: MeasurementReading) -> Self {
+    pub fn from_frame(event: &Observed<CanFrame>, reading: MeasurementReading) -> Self {
         Self {
             timestamp: event.timestamp,
             uncertainty_ns: None,
@@ -418,6 +432,18 @@ impl<'a> MeasurementSample<'a> {
                 event_id.source == observed_source.source
                     && channel == observed_source.channel
                     && message == object.message
+            }
+            // The COB-ID is device configuration rather than identity. The
+            // artifact revision fences a layout with another COB-ID.
+            (
+                MeasurementObjectKey::Canopen(object),
+                SampleProvenance::CanFrame {
+                    event_id, channel, ..
+                },
+            ) => {
+                event_id.source == observed_source.source
+                    && channel == observed_source.channel
+                    && channel == object.channel()
             }
             (
                 MeasurementObjectKey::Xcp(object),
@@ -574,7 +600,7 @@ mod tests {
         };
         let reading =
             MeasurementReading::dbc(DbcSignalRaw::Integer(DbcRawValue::Unsigned(u64::MAX)), 12.5);
-        let observation = MeasurementObservation::from_dbc_frame(&event, reading);
+        let observation = MeasurementObservation::from_frame(&event, reading);
         let sample = MeasurementSample::bind(&key, &key, &observation).unwrap();
         assert_eq!(sample.key(), &key);
         assert_eq!(sample.observation(), &observation);
@@ -616,11 +642,11 @@ mod tests {
 
         let mut wrong_event = event;
         wrong_event.channel = ChannelId::new(99);
-        let wrong = MeasurementObservation::from_dbc_frame(&wrong_event, reading);
+        let wrong = MeasurementObservation::from_frame(&wrong_event, reading);
         assert!(MeasurementSample::bind(&key, &key, &wrong).is_none());
         wrong_event = event;
         wrong_event.id.source = SourceId::new(99);
-        let wrong = MeasurementObservation::from_dbc_frame(&wrong_event, reading);
+        let wrong = MeasurementObservation::from_frame(&wrong_event, reading);
         assert!(MeasurementSample::bind(&key, &key, &wrong).is_none());
     }
 
@@ -643,8 +669,7 @@ mod tests {
             assert_eq!(reading.physical(), None);
         }
         let event = frame();
-        let observation =
-            MeasurementObservation::from_dbc_frame(&event, MeasurementReading::Invalid);
+        let observation = MeasurementObservation::from_frame(&event, MeasurementReading::Invalid);
         assert_eq!(observation.timestamp, event.timestamp);
         assert_eq!(observation.provenance.can_event_id(), Some(event.id));
     }

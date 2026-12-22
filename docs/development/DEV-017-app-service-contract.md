@@ -241,7 +241,7 @@ Additive over contract v2; `SERVICE_VERSION` stays 1.
   capture worker owns the `AppService` behind a `SharedService`
   (`Arc<Mutex<_>>`, `service_link.rs`) and publishes a `LiveService` (project,
   session, virtual endpoint, weak handle) while a capture runs. A click on
-  an NMT or SDO action in the simulation (DEV-DEC-064) connects a GUI client to that service,
+  an NMT or SDO action in the simulation (DEV-DEC-065) connects a GUI client to that service,
   grants `ArmTransmit`, `Transmit` and `DiagnosticRequest` for the session's
   virtual endpoint and arms it; each SDO request is an operation under
   `DiagnosticRequest`. The approvals appear in `active_approvals()`; the

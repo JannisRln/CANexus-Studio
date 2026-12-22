@@ -424,7 +424,7 @@ impl Form {
         } else {
             "Read live SDO"
         };
-        // The click approves exactly the plan shown above (DEV-DEC-064).
+        // The click approves exactly the plan shown above (DEV-DEC-065).
         if components::button(ui, components::ButtonKind::Primary, action, enabled).clicked() {
             if let (Some(link), Some(Ok(plan))) = (tx, plan) {
                 let command = TxCommand::CanopenSdo(SdoRequest {

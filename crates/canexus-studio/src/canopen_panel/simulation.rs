@@ -1,5 +1,5 @@
 //! Virtual CANopen network view. A click on an action is its approval
-//! (DEV-DEC-064); the running virtual measurement still decides on it.
+//! (DEV-DEC-065); the running virtual measurement still decides on it.
 
 use super::{outcome, presence, state, CanopenPanel, ChannelId};
 use crate::{

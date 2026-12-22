@@ -25,6 +25,18 @@ The desktop submits passive widget demand to `StoreState::replace_views`. The Co
 | 027 | Separate #516 scope | External API review and qualification |
 | 028 | Replay producer and explicit timeline tests; XCP DAQ samples decoded from recorded raw frames with the saved decode context (`measurement::xcp_replay`, Studio round trip and live/replay agreement tests) | Further offline record classes; multi-acquisition recordings in loop playback |
 
+## CANopen PDO signals
+
+A CANopen Network Explorer assigns EDS/DCF files to a logical channel and node. The desktop loads the assignments of all pages on a worker thread and installs every enabled PDO with mapped objects as a passive `FrameSource`. The Signal Explorer lists the objects under **CANopen PDO signals**; tick or drag them into Graphics or Numeric like DBC signals. Live capture and replay use the same path. Nothing is transmitted.
+
+- **Boundary:** `measurement::frame_source` in the Core defines the trait and the portable identity `CanopenSignalKey` (description path, channel, node, PDO direction and number, object address and name). `canopen::measurement` in `canexus-plugin-canopen` implements it with the existing PDO decoder, so the Core has no CANopen decoder of its own.
+- **Not verified:** the layout comes from the file, not the device. A remapped PDO of the same length is decoded with the wrong layout.
+- **Quality:** a wrong payload length or an invalid BOOLEAN makes all objects of that PDO invalid. A NaN or infinite float is invalid and keeps its raw bits. Lost frames leave a gap marker.
+- **Freshness:** a TPDO of transmission type 254 or 255 with an event timer is stale after three periods. All other PDOs have no deadline.
+- **Replacement:** changed assignments replace the whole set atomically and drop the old CANopen samples. DBC and XCP samples stay. A saved signal without a loaded description is shown as unavailable.
+- **Limits:** 128 device assignments, 1,024 PDOs and 16,384 objects per context. An unreadable description or unusable PDO is named in the Signal Explorer and does not affect the others. An object mapped twice in one PDO is read from its first slot.
+- **Open:** units and scaling, value names, SDO polling, a check against the device's actual mapping, CANopen FD.
+
 ## Raw recording and XCP replay
 
 Per DEV-DEC-049 a recording stores raw bus traffic only. A dynamic XCP DAQ acquisition contributes its decode context: route, source and channel, START response sequence, ODT layout, timestamp mode, conversions, logical signal bindings and build identity. The capture worker takes the context once per acquisition and hands it to the `RecordingTap`; no file I/O runs on the capture or GUI thread. The finalizer appends every context to `xcp-daq-contexts.jsonl` in the run directory before the completion marker. A missing or unwritable context fails the recording visibly and leaves it without a completion marker.

@@ -341,6 +341,20 @@ impl Loaded {
     }
 }
 
+/// Reads a project description for passive decoding. One with errors is
+/// refused, as it is for an assignment made in the workbench.
+pub(crate) fn load_project_description(
+    input: canexus_project::ProjectInput,
+    node: Option<NodeId>,
+) -> Result<Description, String> {
+    let loaded = Loaded::read_project(input, node)?;
+    if loaded.errors == 0 {
+        Ok(loaded.description)
+    } else {
+        Err(format!("{} description errors", loaded.errors))
+    }
+}
+
 struct LoadJob {
     receiver: Receiver<Result<Loaded, String>>,
 }
@@ -797,11 +811,20 @@ pub(crate) struct DescriptionWorkbench {
     binding_channel: u32,
     pending_binding: Option<DeviceBinding>,
     loaded_binding: Option<DeviceBinding>,
+    /// The running import was requested with the Import action.
+    explicit_import: bool,
+    /// An explicit import finished; its file may have new contents.
+    reimported: bool,
 }
 
 impl DescriptionWorkbench {
     pub(crate) fn bindings(&self) -> &[DeviceBinding] {
         &self.bindings
+    }
+
+    /// Whether the user imported an assigned description since the last call.
+    pub(crate) fn take_reimported(&mut self) -> bool {
+        std::mem::take(&mut self.reimported)
     }
 
     pub(crate) fn project_dir(&self) -> Option<PathBuf> {
@@ -916,6 +939,7 @@ impl DescriptionWorkbench {
                 node: node.get(),
                 path: self.path.trim().to_owned(),
             });
+            self.explicit_import = self.job.is_some();
             return;
         }
         let result = if self.path.len() > MAX_PATH || self.path.trim().is_empty() {
@@ -936,9 +960,11 @@ impl DescriptionWorkbench {
         };
         self.job = None;
         let binding = self.pending_binding.take();
+        let explicit = std::mem::take(&mut self.explicit_import);
         match result {
             Ok(loaded) => {
                 if let Some(binding) = binding.filter(|_| loaded.errors == 0) {
+                    self.reimported |= explicit;
                     self.bindings.retain(|entry| {
                         (entry.channel, entry.node) != (binding.channel, binding.node)
                     });

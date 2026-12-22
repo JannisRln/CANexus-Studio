@@ -14,7 +14,7 @@ and the integrated #244, #247, #249 and #265. No independent adapter or schedule
 3. In CANopen > Live CANopen > Active SDO read (bench), choose the node and a
    nonzero hexadecimal object index/subindex, or use the selected readable
    EDS/DCF entry. Press Read live SDO; the click is the
-   approval (DEV-DEC-064).
+   approval (DEV-DEC-065).
 4. The nonblocking command enters the existing TX owner. It binds the plan to
    the actual capture generation, waits for a new driver-empty observation
    and matching original subscriber sequence, a fresh operational or

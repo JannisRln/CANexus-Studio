@@ -19,7 +19,7 @@ retry, NMT change, or implicit arming. Pre-operational heartbeat is required
 throughout a write. Read-only and constant entries cannot be written.
 
 Check the displayed destination, object and encoded value, then press Write live
-SDO. The click approves exactly this plan (DEV-DEC-064); there is no separate
+SDO. The click approves exactly this plan (DEV-DEC-065); there is no separate
 consent checkbox.
 The GUI sends an immutable plan, not an adapter handle. The worker binds the
 plan to its actual capture generation. The app-service grants an ephemeral
