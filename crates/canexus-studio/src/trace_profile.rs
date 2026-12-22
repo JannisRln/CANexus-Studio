@@ -89,7 +89,7 @@ impl TraceProfile {
                 Column::Name,
                 Column::Interpretation,
                 Column::Cycle,
-                Column::Age,
+                Column::Time,
                 Column::Channel,
                 Column::Dir,
                 Column::Status,
@@ -125,7 +125,6 @@ impl TraceProfile {
                 Column::Data,
                 Column::Interpretation,
                 Column::Change,
-                Column::Age,
                 Column::Status,
                 Column::Count,
             ]),
@@ -160,8 +159,8 @@ impl TraceProfile {
         }
     }
 
-    /// Whether the view has semantic rows: interpretation summary, Age and
-    /// Status references, pinned signals and per-message summary choices
+    /// Whether the view has semantic rows: interpretation summary, Status
+    /// references, pinned signals and per-message summary choices
     /// (Semantic and Combined; Combined only adds raw-evidence columns).
     pub(crate) const fn is_semantic(self) -> bool {
         matches!(self, Self::Semantic | Self::Combined)
@@ -335,7 +334,6 @@ pub(crate) const fn opt_in_columns(profile: TraceProfile) -> &'static [Column] {
             Column::Length,
             Column::Interpretation,
             Column::Change,
-            Column::Age,
             Column::Status,
             Column::Count,
         ],
@@ -673,7 +671,7 @@ fn bounded(text: String) -> String {
 const MAX_AGE_CLOCKS: usize = 16;
 
 /// Newest timestamp per clock among the drawn Fixed rows: the reference of
-/// the Age column. Ages of different clocks are never compared.
+/// their age. Ages of different clocks are never compared.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct AgeReference {
     newest: Vec<EventTimestamp>,

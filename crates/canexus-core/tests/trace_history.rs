@@ -920,3 +920,44 @@ fn managed_history_retains_ten_million_frames() {
 fn managed_history_retains_one_hundred_million_frames() {
     exercise_managed_history(100_000_000);
 }
+
+#[test]
+fn a_discard_is_neither_eviction_nor_loss_and_later_batches_continue() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let mut history = TraceHistory::new(SourceId::new(7), limits(100, 50, 4));
+    let sunk = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::clone(&sunk);
+    history.set_eviction_sink(Some(Box::new(move |_| {
+        sink.fetch_add(1, Ordering::SeqCst);
+    })));
+    for first in [0, 2, 4] {
+        history
+            .append(batch_of((first..first + 2).map(can_event)))
+            .unwrap();
+    }
+    // Sequence 2 ends inside the second batch, which stays complete.
+    let version = history.version();
+    assert_eq!(history.discard_through(2).unwrap().len(), 1);
+    assert_eq!(history.oldest().unwrap().sequence, 2);
+    assert_eq!(history.version(), version + 1);
+    let stats = history.stats();
+    assert_eq!((stats.retained_events, stats.discarded_events), (4, 2));
+    assert_eq!(stats.retained_event_bytes, 4 * event_size());
+
+    assert_eq!(history.discard_through(5).unwrap().len(), 2);
+    assert!(history.discard_through(5).unwrap().is_empty());
+    let stats = history.stats();
+    assert_eq!((stats.retained_events, stats.retained_batches), (0, 0));
+    assert_eq!(stats.retained_event_bytes, 0);
+    assert_eq!((stats.admitted_events, stats.discarded_events), (6, 6));
+    assert_eq!((stats.evicted_events, stats.evicted_batches), (0, 0));
+    assert_eq!(sunk.load(Ordering::SeqCst), 0);
+
+    // Sequences stay monotonic across the discard.
+    assert!(history.append(batch_of([can_event(5)])).is_err());
+    history.append(batch_of([can_event(6)])).unwrap();
+    assert_eq!(history.oldest().unwrap().sequence, 6);
+}
