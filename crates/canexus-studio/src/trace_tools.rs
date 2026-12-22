@@ -715,6 +715,7 @@ impl TraceTools {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::mem::discriminant(&input.view.time_mode).hash(&mut hasher);
+            input.view.age.hash(&mut hasher);
             std::mem::discriminant(&input.view.base).hash(&mut hasher);
             std::mem::discriminant(&input.view.zone).hash(&mut hasher);
             if let crate::trace_format::Zone::Fixed(seconds) = input.view.zone {
@@ -825,14 +826,15 @@ impl TraceTools {
                             ExportScope::AllRetained,
                             format!(
                                 "All retained history ({} in RAM{})",
-                                snapshot.retained,
+                                // Frames cleared from the view are exported too.
+                                snapshot.retained + snapshot.cleared,
                                 if snapshot.spill.is_some() { " + disk" } else { "" }
                             ),
                         )
                     })
                     .response
                     .on_hover_text(
-                        "Every retained event up to the newest one when the export starts, in capture order, independent of this view's filters unless \"matching rows only\" is ticked. While the capture runs, evicted events that are not on disk are reported as gaps; capture is not affected.",
+                        "Every retained event up to the newest one when the export starts, in capture order, including frames cleared from this view and independent of its filters unless \"matching rows only\" is ticked. While the capture runs, evicted events that are not on disk are reported as gaps; capture is not affected.",
                     )
                     .on_disabled_hover_text(
                         "No capture history is available in this view.",

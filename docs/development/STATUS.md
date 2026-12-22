@@ -9,6 +9,16 @@
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2937 passed, 0 failed, 64 ignored), project state. Manual (Xvfb, software GL): a project without DBC entries shows its three files as available and leaves `canexus.toml` unchanged.
 - Remaining: native Windows check, CI.
 
+## DEV-008 / DEV-025 — Discard measurement data, clear one Trace, Age in the Time column (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/cool-thompson-pix5dw`; base `1c094f9`. Owned scope: `TraceHistory::discard_through`, discard in Studio `capture.rs`, `trace_clear.rs`, Trace toolbar and `Column::Age` in the built-in profiles. DEV-DEC-071.
+- Implemented: **Discard…** beside Record (also Measurement menu and command palette) deletes the captured frames, their disk history and the decoded signal history after a confirmation. While capturing, capture continues with an empty history. Recording files are kept. Not available during replay.
+- Implemented: the delete icon in a Trace toolbar hides everything captured so far in that Trace only; its context menu shows the frames again. It frees no RAM. Jumping to a cleared frame also shows them again.
+- Implemented: in Fixed mode the **Age** button switches the Time column between timestamp and age; saved per Trace. Sorting and filters still use the time. The separate Age column remains only for plugin views.
+- Tests: `a_discard_is_neither_eviction_nor_loss_and_later_batches_continue`, `discarding_releases_the_history_while_running_and_after_stop`, `the_discard_dialog_deletes_only_after_confirmation`, `clear_commands_act_on_the_followed_trace_only`, `clearing_one_view_leaves_the_other_and_can_be_undone`, `a_query_skips_frames_cleared_from_the_view`, `a_cleared_live_view_restarts_its_counts_and_stays_incremental`, `age_replaces_the_timestamp_in_the_same_column`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests with all targets (1232 passed, 9 ignored after merging main `df2bb17` in the Studio binary; no failures), project state. Manual (Xvfb, software GL, `--demo-workspace`): Age switch, clearing one Trace, discarding while capturing and after Stop.
+- Remaining: manual check with disk history and a real bus, native Windows check, CI.
+
 ## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.
