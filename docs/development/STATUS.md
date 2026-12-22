@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-011 / DEV-025 — DBC files from Vector tools, plain bytes in Trace (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: five DBC files work in CANalyzer but not here); branch `claude/adoring-pasteur-dn4jom`; base `1c094f9`. Owned scope: `canexus-core/src/dbc/{import,attributes}.rs`, DBC reading in Studio `dbc_library.rs` and CLI `main.rs`, payload text in `trace_profile.rs`. REQ-DBC-001/002/004.
+- Implemented: Vector's pseudo message, Windows-1252 text, empty enum defaults, repeated signal names and signals beyond 64 bytes no longer block or flag a file wrongly; see the [import register](DEV-011-dbc-text-import.md#files-written-by-vector-tools-2026-12-22). In Trace, the interpretation of a frame without a definition shows only its bytes, without the word "Data" (owner request).
+- Tests: `dbc_vector_files.rs`, `virtual_signals_reports_read_and_import_errors_before_capture`, `unknown_frames_show_payload_without_dbc_notice`.
+- Owner files (not in the repository): four import without a finding. The J1939 file imports 546 messages and 3734 signals; it reports 110 signals beyond their message length and 35 repeated names.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2925 passed, 0 failed, 63 ignored), project state. No manual check in the running application.
+- Remaining: PGN matching for J1939 DBCs in Trace (DEV-046), native Windows check, CI.
+
 ## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: the UI/UX of Measurement Configuration is not good, and it may also belong in Measurement setup); branch `claude/nifty-franklin-q4zrs0`; base `b896553`. Owned scope: `project_ui/channels.rs` (new), assignment UI in `channel_map_ui.rs`, setup sections in `main.rs`, `nav_item` in the design system. [DEV-DEC-070](DECISIONS.md); REQ-UX-016/023, REQ-PROJ-012, REQ-HAL-008.

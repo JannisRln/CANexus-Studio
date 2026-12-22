@@ -653,11 +653,7 @@ fn fallback(event: &Observed<CanFrame>) -> String {
     if data.len() > FALLBACK_BYTES {
         bytes.push_str(" …");
     }
-    if bytes.is_empty() {
-        String::new()
-    } else {
-        format!("Data {bytes}")
-    }
+    bytes
 }
 
 fn bounded(text: String) -> String {
@@ -966,7 +962,7 @@ mod tests {
         let unknown = frame(0x7FF, &[1, 2, 3, 4, 5, 6, 7, 8], CanFrameFlags::CLASSIC);
         assert_eq!(
             interpretation(&slots, &unknown, SummaryPolicy::Selected, &[]),
-            "Data 01 02 03 04 05 06 07 08"
+            "01 02 03 04 05 06 07 08"
         );
         let empty = frame(0x7FF, &[], CanFrameFlags::CLASSIC);
         assert_eq!(
@@ -986,10 +982,7 @@ mod tests {
         let text = interpretation(&slots, &short, SummaryPolicy::Selected, &[]);
         assert!(text.contains("unavailable"), "{text}");
         // Without a DBC every frame shows only its payload.
-        assert_eq!(
-            interpretation(&[], &short, SummaryPolicy::All, &[]),
-            "Data 01"
-        );
+        assert_eq!(interpretation(&[], &short, SummaryPolicy::All, &[]), "01");
     }
 
     #[test]
@@ -997,7 +990,7 @@ mod tests {
         let data = [0xAB; 64];
         let fd = frame(0x7FF, &data, CanFrameFlags::FD);
         let text = interpretation(&[], &fd, SummaryPolicy::Selected, &[]);
-        assert_eq!(text, "Data AB AB AB AB AB AB AB AB …");
+        assert_eq!(text, "AB AB AB AB AB AB AB AB …");
         assert!(text.chars().count() <= MAX_SUMMARY_CHARS);
     }
 

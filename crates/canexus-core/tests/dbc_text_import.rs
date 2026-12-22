@@ -107,21 +107,11 @@ fn extended_and_standard_ids_with_equal_bits_remain_distinct() {
 }
 
 #[test]
-fn rejects_duplicate_message_and_signal_definitions() {
+fn rejects_duplicate_message_definitions() {
     let duplicate_message = concat!("BO_ 291 One: 1 ECU\n", "BO_ 291 Two: 1 ECU\n");
     assert_eq!(
         parse(duplicate_message).unwrap_err().kind,
         DbcImportErrorKind::DuplicateMessage
-    );
-
-    let duplicate_signal = concat!(
-        "BO_ 291 One: 1 ECU\n",
-        " SG_ X : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
-        " SG_ X : 1|1@1+ (1,0) [0|1] \"\" ECU\n"
-    );
-    assert_eq!(
-        parse(duplicate_signal).unwrap_err().kind,
-        DbcImportErrorKind::DuplicateSignal
     );
 }
 

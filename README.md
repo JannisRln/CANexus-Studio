@@ -103,7 +103,7 @@ start providers or probe physical devices.
 cargo run --locked -p canexus-cli -- virtual-signals crates/canexus-cli/tests/fixtures/virtual_signals.dbc 0
 ```
 
-The command imports up to 1 MiB of UTF-8 DBC definitions and decodes matching plain integer signals from the bundled virtual fixture on the requested channel. The TSV output includes the capture event identity, CAN ID, message and signal names, exact raw integer, scaled physical value and unit.
+The command imports up to 16 MiB of UTF-8 or Windows-1252 DBC definitions and decodes matching plain integer signals from the bundled virtual fixture on the requested channel. The TSV output includes the capture event identity, CAN ID, message and signal names, exact raw integer, scaled physical value and unit.
 
 ## Headless virtual recording
 

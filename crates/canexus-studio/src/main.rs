@@ -13154,7 +13154,10 @@ mod tests {
             trace_cell(&rows[0], Column::Name, &semantic),
             semantic.id_cell(rows[0].event.value.id())
         );
-        assert!(trace_cell(&rows[0], Column::Interpretation, &semantic).starts_with("Data "));
+        assert_eq!(
+            trace_cell(&rows[0], Column::Interpretation, &semantic),
+            trace_cell(&rows[0], Column::Data, &semantic)
+        );
         let decoded = ViewContext {
             profile: trace_profile::TraceProfile::Semantic,
             ..view
