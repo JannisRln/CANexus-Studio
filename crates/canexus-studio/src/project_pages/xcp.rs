@@ -13,6 +13,7 @@ mod resolution;
 mod simulation;
 mod symbol_index;
 mod trend;
+mod variable_search;
 mod workflow;
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
@@ -49,6 +50,9 @@ use crate::{capture::Snapshot, project_ui::ProjectUi};
 
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest};
+pub(crate) use variable_search::{
+    searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,
+};
 
 const PAGE_SIZE: usize = 64;
 const MAX_SELECTIONS: usize = 32;
@@ -516,6 +520,46 @@ thread_local! {
     static LINKS: RefCell<link::Registry<WorkingSet, Runtime>> =
         RefCell::new(link::Registry::default());
     static INDEX_USERS: RefCell<Vec<Weak<RefCell<Runtime>>>> = const { RefCell::new(Vec::new()) };
+    /// Firmware indices in use, so another consumer (Symbol Explorer or
+    /// "+ Signal" picker) reuses one instead of building a second.
+    static SHARED_INDICES: RefCell<Vec<SharedIndex>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A firmware index held by some consumer, with the project generations it
+/// was built for.
+struct SharedIndex {
+    artifact: String,
+    elf_generation: u64,
+    symbol_generation: u64,
+    index: std::sync::Weak<Index>,
+}
+
+/// Offers `index` of `artifact` to other consumers.
+fn share_index(artifact: &str, project: &ProjectUi, index: &Arc<Index>) {
+    SHARED_INDICES.with_borrow_mut(|shared| {
+        shared.retain(|entry| entry.index.strong_count() > 0 && entry.artifact != artifact);
+        shared.push(SharedIndex {
+            artifact: artifact.to_owned(),
+            elf_generation: project.elf_generation(),
+            symbol_generation: project.symbol_generation(),
+            index: Arc::downgrade(index),
+        });
+    });
+}
+
+/// A current index of `artifact` that another consumer still holds.
+fn shared_index(artifact: &str, project: &ProjectUi) -> Option<Arc<Index>> {
+    SHARED_INDICES.with_borrow(|shared| {
+        shared
+            .iter()
+            .filter(|entry| {
+                entry.artifact == artifact
+                    && entry.elf_generation == project.elf_generation()
+                    && entry.symbol_generation == project.symbol_generation()
+            })
+            .find_map(|entry| entry.index.upgrade())
+            .filter(|index| index.current())
+    })
 }
 
 /// Publishes the project's plots and value displays for this frame.
@@ -1511,6 +1555,7 @@ impl XcpView {
                     .iter()
                     .filter_map(|s| page.facts(s).map(|facts| (s.clone(), facts.clone())))
                     .collect();
+                share_index(&page.request.artifact, project, &page.index);
                 state.page = Some(page);
                 state.message = None;
             }
@@ -1547,6 +1592,10 @@ impl XcpView {
         let generation = project.elf_generation();
         let generation_symbols = project.symbol_generation();
         let objects = project.symbol_catalog();
+        let shared = self
+            .artifact
+            .as_deref()
+            .and_then(|artifact| shared_index(artifact, project));
         let Some((project, artifact)) = project.open_project().zip(self.artifact.clone()) else {
             return;
         };
@@ -1568,7 +1617,8 @@ impl XcpView {
                     && p.index.current()
                     && state.symbol_generation == generation_symbols
             })
-            .map(|p| p.index.clone());
+            .map(|p| p.index.clone())
+            .or(shared);
         let project = cache.is_none().then(|| {
             let mut snapshot = project.clone();
             if let Some(objects) = objects {

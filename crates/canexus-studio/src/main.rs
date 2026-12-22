@@ -45,6 +45,7 @@ mod sequence_model;
 mod sequence_panel;
 mod service_link;
 mod shell_preferences;
+mod signal_picker;
 mod signal_store;
 mod signals;
 mod spill_pages;
@@ -4536,6 +4537,8 @@ struct App {
     /// DAQ of project ECUs, derived from the shown signals (DEV-DEC-056).
     ecu_measure: project_pages::EcuMeasurements,
     ecu_setup: project_pages::EcuSetup,
+    /// Open "+ Signal" picker of a plot or value display.
+    signal_picker: Option<signal_picker::SignalPicker>,
     standalone_workspace: Option<(Layout<Panel>, project_pages::Views)>,
     workspace_exit_pending: bool,
     workspace_allow_close: bool,
@@ -5198,6 +5201,7 @@ impl App {
             project_pages: None,
             ecu_measure: project_pages::EcuMeasurements::default(),
             ecu_setup: project_pages::EcuSetup::default(),
+            signal_picker: None,
             standalone_workspace: None,
             workspace_exit_pending: false,
             workspace_allow_close: false,
@@ -6102,6 +6106,23 @@ impl App {
                 manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
             ),
             Err(error) => error.to_string(),
+        }
+    }
+
+    /// Opens the "+ Signal" picker a plot or value display asked for and
+    /// draws the open one.
+    fn signal_picker_window(&mut self, ctx: &egui::Context) {
+        if let Some(panel) = self.signals.take_picker_request() {
+            self.signal_picker = Some(signal_picker::SignalPicker::new(
+                panel,
+                &self.signals,
+                &self.project,
+            ));
+        }
+        if let Some(picker) = &mut self.signal_picker {
+            if !picker.show(ctx, &mut self.signals, &self.project) {
+                self.signal_picker = None;
+            }
         }
     }
 
@@ -9078,6 +9099,7 @@ impl eframe::App for App {
         }
         self.plugins.window(ui.ctx());
         self.update_ecu_measurements(ui.ctx(), &snapshot);
+        self.signal_picker_window(ui.ctx());
         self.setup_window(ui.ctx(), &snapshot);
         self.recording.dialogs(ui.ctx());
         self.developer_diagnostics_window(ui.ctx(), &snapshot);

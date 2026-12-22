@@ -348,6 +348,83 @@ enum Action {
     ToggleDiagnostics(u64),
 }
 
+/// A DBC signal offered by the "+ Signal" picker of a plot or value display.
+#[derive(Clone, Debug)]
+pub(crate) struct DbcCandidate {
+    pub signal: String,
+    pub message: String,
+    pub unit: String,
+    /// DBC file name (or label), telling duplicate signals apart.
+    pub source: String,
+    pub binding: SignalBinding,
+}
+
+/// DBC signals matching every token of `query` in the signal or its
+/// message (name, ID, unit, description, value labels), at most `limit`,
+/// and the number of matches. Signals matching on their own come before
+/// those found through their message. An empty query matches nothing.
+pub(crate) fn dbc_candidates(
+    slots: &[DbcSlot],
+    query: &str,
+    limit: usize,
+) -> (Vec<DbcCandidate>, usize) {
+    let tokens = tokens(query);
+    if tokens.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let full = full_mask(tokens.len());
+    let mut own = Vec::new();
+    let mut by_message = Vec::new();
+    let mut total = 0;
+    for slot in slots {
+        let source = slot.entry.path.as_deref().map_or_else(
+            || slot.entry.label.clone(),
+            |path| {
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            },
+        );
+        for message_ref in slot.entry.messages.iter() {
+            let fields = message_fields(message_ref);
+            let message_tokens = token_mask(&tokens, fields.iter().map(String::as_str));
+            for (index, signal) in message_ref.message.signals.iter().enumerate() {
+                let signal_tokens = signal_mask(&tokens, signal, message_ref.signal_doc(index));
+                if (message_tokens | signal_tokens) & full != full {
+                    continue;
+                }
+                let found = if signal_tokens & full == full {
+                    &mut own
+                } else {
+                    &mut by_message
+                };
+                let key = SignalKey::dbc(slot.entry.id, message_ref.can_id, signal.name.clone());
+                let Some(binding) = binding_for(slot, &key) else {
+                    continue;
+                };
+                total += 1;
+                if found.len() < limit {
+                    found.push(DbcCandidate {
+                        signal: signal.name.clone(),
+                        message: format!(
+                            "{} · {:#x}",
+                            message_ref.message.name,
+                            message_ref.can_id.raw()
+                        ),
+                        unit: signal.unit.clone(),
+                        source: source.clone(),
+                        binding,
+                    });
+                }
+            }
+        }
+    }
+    own.extend(by_message);
+    own.truncate(limit);
+    (own, total)
+}
+
 /// Returns an exact machine-local resource identity. Failure to resolve an
 /// absolute path is not a match for the bundled demo.
 fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
@@ -720,6 +797,8 @@ pub struct SignalWorkspace {
     pending_bindings: Vec<SignalBinding>,
     pending_display: HashMap<SignalBinding, SignalDisplay>,
     project_graphics: Option<ProjectGraphics>,
+    /// Plot or value display whose "+ Signal" button was pressed.
+    picker_request: Option<Panel>,
 }
 
 impl Default for SignalWorkspace {
@@ -767,6 +846,7 @@ impl SignalWorkspace {
             pending_bindings: Vec::new(),
             pending_display: HashMap::new(),
             project_graphics: None,
+            picker_request: None,
         }
     }
 
@@ -1880,6 +1960,23 @@ impl SignalWorkspace {
 
     /// Adds measurement bindings to a project plot or value display, for
     /// example ELF variables chosen in the Symbol Explorer.
+    /// The plot or value display whose "+ Signal" button was pressed.
+    pub(crate) fn take_picker_request(&mut self) -> Option<Panel> {
+        self.picker_request.take()
+    }
+
+    /// Title and current bindings of a project plot or value display.
+    pub(crate) fn graphics_bindings(&self, panel: Panel) -> Option<(String, Vec<SignalBinding>)> {
+        let graphics = self.project_graphics.as_ref()?;
+        let view = graphics.instances.iter().find(|view| view.panel == panel)?;
+        let title = graphics
+            .active
+            .iter()
+            .find(|(id, ..)| *id == panel)
+            .map(|(_, title, _)| title.clone())?;
+        Some((title, view.bindings.clone()))
+    }
+
     pub(crate) fn add_project_bindings(
         &mut self,
         panel: Panel,
@@ -2054,6 +2151,7 @@ impl SignalWorkspace {
             ui.label("Signal decoder unavailable.");
             return None;
         };
+        let mut add = false;
         let (removed, request) = if numeric {
             show_numeric(
                 ui,
@@ -2061,9 +2159,12 @@ impl SignalWorkspace {
                 &view.resolved,
                 self.library.slots(),
                 &mut view.numeric_precision,
+                &mut add,
             )
         } else {
+            view.plot.offers_add = true;
             let removed = view.plot.show(ui, hub);
+            add = view.plot.take_add_request();
             view.update_display();
             (removed, view.plot.take_inspection(hub))
         };
@@ -2076,6 +2177,9 @@ impl SignalWorkspace {
                 view.bindings.retain(|candidate| candidate != &binding);
                 changed = true;
             }
+        }
+        if add {
+            self.picker_request = Some(panel);
         }
         if request.is_some() {
             graphics.navigation_target = Some(panel);
@@ -2287,15 +2391,25 @@ fn numeric_rows(
     rows
 }
 
+/// The "+ Signal" button of a plot or value display toolbar.
+pub(crate) fn add_signal_button(ui: &mut egui::Ui) -> bool {
+    ds::button(ui, ButtonKind::Primary, "+ Signal", true)
+        .on_hover_text("Add a DBC signal or an ECU variable to this display")
+        .clicked()
+}
+
 fn show_numeric(
     ui: &mut egui::Ui,
     hub: &SignalHub,
     keys: &HashSet<SignalKey>,
     slots: &[DbcSlot],
     precision: &mut Option<usize>,
+    add: &mut bool,
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
     design_system::native_scope(ui, |ui| {
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            *add = add_signal_button(ui);
+            ui.separator();
             ui.label("Latest decoded values");
             let mut automatic = precision.is_none();
             ds::checkbox(ui, &mut automatic, "Auto precision");
@@ -2320,7 +2434,10 @@ fn show_numeric(
         let mut removed = Vec::new();
         let mut inspect = None;
         if rows.is_empty() {
-            ds::empty_state(ui, "No resolved signal bindings.");
+            ds::empty_state(
+                ui,
+                "No signals yet. Choose + Signal, or drop signals from an explorer here.",
+            );
         }
         let tokens = design_system::theme_for(ui.visuals());
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2889,6 +3006,51 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn picker_lists_own_signal_matches_first_and_is_bounded() {
+        const DBC: &str = "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+BO_ 256 SpeedFrame: 8 ECU\n \
+SG_ Counter : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n \
+SG_ WheelSpeed : 8|16@1+ (0.1,0) [0|300] \"km/h\" Vector__XXX\n\n\
+BO_ 512 Body: 8 ECU\n \
+SG_ VehicleSpeed : 0|16@1+ (0.1,0) [0|300] \"km/h\" Vector__XXX\n \
+SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        let entry = import_text(id, "picker".into(), None, DBC, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        let slots = library.slots();
+        assert!(dbc_candidates(slots, "  ", 10).0.is_empty());
+        assert!(dbc_candidates(slots, "no-such-signal", 10).0.is_empty());
+        let (found, total) = dbc_candidates(slots, "speed", 64);
+        let names: Vec<_> = found.iter().map(|c| c.signal.as_str()).collect();
+        // Own matches first (in DBC order), then those found via the message.
+        assert_eq!(names, ["WheelSpeed", "VehicleSpeed", "Counter"]);
+        assert_eq!(total, 3);
+        assert_eq!(found[0].source, "picker");
+        assert_eq!(found[0].unit, "km/h");
+        assert_eq!(found[0].message, "SpeedFrame · 0x100");
+        let SignalBinding::Dbc(binding) = &found[0].binding else {
+            panic!("a DBC signal binds to its DBC");
+        };
+        assert_eq!(binding.signal, "WheelSpeed");
+        assert!(resolve_binding(slots, &found[0].binding).is_some());
+        // Every token must match: unit and message name together.
+        let (both, _) = dbc_candidates(slots, "km/h body", 64);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].signal, "VehicleSpeed");
+        // The limit keeps the ranking and still reports all matches.
+        let (bounded, all) = dbc_candidates(slots, "speed", 2);
+        assert_eq!(
+            bounded
+                .iter()
+                .map(|c| c.signal.as_str())
+                .collect::<Vec<_>>(),
+            ["WheelSpeed", "VehicleSpeed"]
+        );
+        assert_eq!(all, 3);
     }
 
     #[test]
