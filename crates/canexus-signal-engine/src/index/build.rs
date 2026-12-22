@@ -12,6 +12,8 @@ use crate::sync::CancellationToken;
 use canexus_firmware_debug::dwarf::{dimension_length, Catalog, DieId, Fact, Kind, Location, Node};
 use canexus_firmware_debug::selector::{self, Cursor, Resolved, Step, SymbolKey};
 use canexus_firmware_debug::ByteOrder;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 /// Maximum selector steps (and hierarchy depth below a root).
@@ -47,6 +49,9 @@ impl Default for IndexLimits {
 /// template share type, layout and access facts.
 pub struct TemplateFacts<'c, 'e> {
     pub catalog: &'c Catalog<'e>,
+    /// The root variable, present only if `key` selects it uniquely and it
+    /// has a static location.
+    pub root: Option<&'c Node<'e>>,
     pub key: Option<&'c SymbolKey>,
     pub address: Option<u64>,
     pub depth: usize,
@@ -113,6 +118,38 @@ fn root_key(catalog: &Catalog<'_>, root: &Node<'_>) -> Option<SymbolKey> {
     None
 }
 
+fn fixed_address(node: &Node<'_>) -> bool {
+    matches!(
+        node.location,
+        Location::StaticCandidate(_) | Location::RelocationRequired(_)
+    )
+}
+
+/// Declared directly in its compilation unit, not in a function or namespace.
+fn in_unit(catalog: &Catalog<'_>, node: &Node<'_>) -> bool {
+    node.parent
+        .and_then(|id| catalog.get(id))
+        .is_some_and(|parent| parent.kind == Kind::CompilationUnit)
+}
+
+fn selector_hash(key: &SymbolKey) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (&key.root, &key.unit, &key.scope).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// How often each exact selector occurs among all variables of one name, in
+/// one pass. A hash collision can only make a selector look ambiguous.
+fn selector_counts(catalog: &Catalog<'_>, name: &[u8]) -> HashMap<u64, u32> {
+    let mut counts = HashMap::new();
+    for node in catalog.variables(name) {
+        if let Some(key) = root_key(catalog, node) {
+            *counts.entry(selector_hash(&key)).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 /// True if the variable is declared inside a function, at any block depth,
 /// and has no fixed address. `static` function variables live as long as
 /// global ones and are treated like them.
@@ -121,10 +158,7 @@ fn function_local(catalog: &Catalog<'_>, root: &Node<'_>) -> bool {
     const LEXICAL_BLOCK: u16 = 0x0b;
     const INLINED_SUBROUTINE: u16 = 0x1d;
     const SUBPROGRAM: u16 = 0x2e;
-    if matches!(
-        root.location,
-        Location::StaticCandidate(_) | Location::RelocationRequired(_)
-    ) {
+    if fixed_address(root) {
         return false;
     }
     let mut parent = root.parent;
@@ -203,6 +237,7 @@ struct Walk<'c, 'e, 'o> {
     /// The current root is a function variable without a fixed address.
     local: bool,
     shape_scratch: Vec<u64>,
+    root: Option<&'c Node<'e>>,
     /// Selector of the current item, extended and truncated in walk order
     /// so that no per-node selector clone is needed.
     key: SymbolKey,
@@ -290,6 +325,7 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         if let Some(classify) = self.options.classify {
             return classify(&TemplateFacts {
                 catalog: self.catalog,
+                root: self.root,
                 key,
                 address: resolved.map(Resolved::address_candidate),
                 depth,
@@ -302,8 +338,8 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         };
         let ty = resolved.ty();
         TemplateClass {
-            scalar: ty.kind == Kind::BaseType
-                && matches!(ty.encoding, Fact::Value(_))
+            scalar: (ty.kind == Kind::Enumeration
+                || ty.kind == Kind::BaseType && matches!(ty.encoding, Fact::Value(_)))
                 && matches!(resolved.byte_size(), 1 | 2 | 4 | 8),
             read_only: resolved.read_only(),
         }
@@ -576,6 +612,7 @@ impl SignalIndex {
             type_lookup: std::collections::HashMap::new(),
             ancestors: Vec::new(),
             local: false,
+            root: None,
             shape_scratch: Vec::new(),
             key: SymbolKey {
                 root: String::new(),
@@ -584,8 +621,23 @@ impl SignalIndex {
                 steps: Vec::new(),
             },
         };
+        let defined: HashSet<&[u8]> = catalog
+            .named_variables()
+            .filter(|node| fixed_address(node) && in_unit(catalog, node))
+            .filter_map(|node| node.name)
+            .collect();
+        let mut frequent = HashMap::new();
         for node in catalog.nodes().iter().filter(|n| n.kind == Kind::Variable) {
             let Some(raw) = node.name else { continue };
+            // Every file using an `extern` variable repeats its declaration.
+            // List the variable once, where it is defined.
+            if node.declaration == Fact::Value(true)
+                && !fixed_address(node)
+                && in_unit(catalog, node)
+                && defined.contains(raw)
+            {
+                continue;
+            }
             let key = root_key(catalog, node);
             walk.local = function_local(catalog, node);
             let leaf = String::from_utf8_lossy(raw);
@@ -611,10 +663,21 @@ impl SignalIndex {
                 None => (Sym::NONE, Sym::NONE, Vec::new()),
             };
             let few = catalog.variables(raw).nth(64).is_none();
-            let cursor = key
-                .as_ref()
-                .filter(|_| few)
-                .and_then(|k| Cursor::for_selector(catalog, k).ok());
+            // Most variables of one name are function locals. Only the ones
+            // with a fixed address need the uniqueness check.
+            let cursor = key.as_ref().filter(|_| fixed_address(node)).and_then(|k| {
+                if few {
+                    Cursor::for_selector(catalog, k).ok()
+                } else {
+                    let counts = frequent
+                        .entry(raw)
+                        .or_insert_with(|| selector_counts(catalog, raw));
+                    (counts.get(&selector_hash(k)) == Some(&1))
+                        .then(|| Cursor::root(catalog, node).ok())
+                        .flatten()
+                }
+            });
+            walk.root = cursor.is_some().then_some(node);
             let keyed = key.is_some();
             walk.key = key.unwrap_or_else(|| SymbolKey {
                 root: String::new(),
@@ -626,7 +689,7 @@ impl SignalIndex {
                 keyed,
                 cursor,
                 reference: node.type_ref,
-                resolve_address: few,
+                resolve_address: few || cursor.is_some(),
                 kind: KIND_ROOT,
                 name,
                 parent: NONE,

@@ -573,6 +573,7 @@ mod tests {
                 )
                 .unwrap(),
                 unit: String::new(),
+                labels: Vec::new(),
             })
             .collect();
         let plan = if split {

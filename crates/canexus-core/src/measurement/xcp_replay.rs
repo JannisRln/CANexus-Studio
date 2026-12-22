@@ -455,6 +455,7 @@ impl XcpDaqDecodeContext {
             descriptors.push(XcpSignalDescriptor {
                 key,
                 unit: signal.unit.clone(),
+                labels: Vec::new(),
             });
         }
         if let Some(timestamp) = self.timestamp {

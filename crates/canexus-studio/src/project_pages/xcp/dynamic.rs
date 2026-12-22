@@ -333,6 +333,7 @@ impl Key {
                 Ok::<_, &str>(XcpSignalDescriptor {
                     key,
                     unit: String::new(),
+                    labels: super::value_labels(catalog.borrow_dependent(), selection),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
