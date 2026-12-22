@@ -35,7 +35,7 @@ use canexus_core::{
     session::Generation,
     time::TimestampOrigin,
     transmit::{
-        generator::{CompiledGenerator, GeneratorRun},
+        generator::{CompiledGenerator, GeneratorRun, SignalAction, SignalStatus},
         interactive::{
             InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot,
         },
@@ -341,6 +341,8 @@ pub enum TxCommand {
     PauseGenerator(RowId, u64),
     /// Resume that same run after endpoint authorization.
     ResumeGenerator(RowId, u64),
+    /// Control one signal in a specific compiled generator run.
+    GeneratorSignal(RowId, u64, usize, SignalAction),
     /// Central stop (REQ-TX-007).
     StopAll,
     /// Atomically replaces the active signal set of a running DBC row.
@@ -440,6 +442,8 @@ pub struct ActiveRow {
     pub kind: TxJobKind,
     /// Whether this cyclic job is a compiled signal generator.
     pub generator: bool,
+    /// Current independently controlled signal states for generator jobs.
+    pub signals: Vec<SignalStatus>,
     /// Frames requested so far.
     pub frames_requested: u64,
     /// Time remaining until the next slot (zero when due).
@@ -870,6 +874,7 @@ impl TxEngine {
                     | TxCommand::StopAll
                     | TxCommand::Stop(_)
                     | TxCommand::PauseGenerator(..)
+                    | TxCommand::GeneratorSignal(_, _, _, SignalAction::Pause | SignalAction::Stop)
                     | TxCommand::SeqStop(_)
             )
         {
@@ -906,6 +911,9 @@ impl TxEngine {
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::PauseGenerator(row, id) => self.set_generator_paused(row, id, true),
             TxCommand::ResumeGenerator(row, id) => self.set_generator_paused(row, id, false),
+            TxCommand::GeneratorSignal(row, id, index, action) => {
+                self.control_generator_signal(row, id, index, action)
+            }
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values),
             TxCommand::Interactive(request) => self.apply_interactive(*request, self.now),
@@ -1139,6 +1147,11 @@ impl TxEngine {
                     row,
                     kind: job.kind,
                     generator: self.scheduler.is_generator(job.id),
+                    signals: if self.scheduler.is_generator(job.id) {
+                        self.scheduler.generator_signals(job.id)
+                    } else {
+                        Vec::new()
+                    },
                     frames_requested: job.frames_requested,
                     next_due: job.next_due.saturating_sub(self.now),
                 })
@@ -1299,6 +1312,41 @@ impl TxEngine {
             }
         };
         self.push_log(self.now, TxTimestampKind::Report, Some(row), message);
+    }
+
+    fn control_generator_signal(
+        &mut self,
+        row: RowId,
+        id: u64,
+        index: usize,
+        action: SignalAction,
+    ) {
+        let Some(channel) = self.generator_channel(row, id) else {
+            return;
+        };
+        let job = self.running[&row].job;
+        if matches!(action, SignalAction::Start | SignalAction::Resume)
+            && (!self.is_armed() || self.canopen.busy() || self.nmt.status().busy())
+        {
+            self.note("Generator signal start requires a ready TX channel");
+            return;
+        }
+        if matches!(action, SignalAction::Start | SignalAction::Resume) {
+            if let Some(reason) = self.target.channel_problem(channel.get()) {
+                self.note(&reason);
+                return;
+            }
+        }
+        let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
+        let result = self
+            .scheduler
+            .control_signal(job, index, action, &auth, self.now);
+        self.purge_cancelled();
+        if let Err(error) = result {
+            self.status_mut(row).error =
+                Some(format!("Generator signal command refused: {error:?}"));
+        }
+        self.dirty = true;
     }
 
     fn stop_row(&mut self, row: RowId) {
@@ -1518,6 +1566,10 @@ impl TxEngine {
             }
             TxEventKind::JobStopped { job, reason } => {
                 if let Some(row) = row_of(self, *job) {
+                    if self.running.get(&row).is_some_and(|r| r.job == *job) {
+                        self.running.remove(&row);
+                        self.status_mut(row).state = RowState::Stopped;
+                    }
                     self.push_log(at, stamp, Some(row), format!("stopped ({reason:?})"));
                 }
             }
@@ -1909,6 +1961,129 @@ mod tests {
             assert_eq!(denied.snapshot().rows[&1].state, RowState::Rejected);
             assert!(denied.step(at(0), 16).is_empty());
         }
+    }
+
+    #[test]
+    fn generator_signal_actions_are_scoped_to_row_job_and_index() {
+        use canexus_core::{
+            dbc::{import::parse_dbc_source, DbcSourceId},
+            transmit::generator::{GeneratorTarget, SignalTiming, SignalWaveform, Waveform},
+        };
+        let id = CanId::standard(0x321).unwrap();
+        let dbc = parse_dbc_source(
+            DbcSourceId::new(1), true,
+            "BO_ 801 Wave: 2 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" ECU\n SG_ B : 8|8@1+ (1,0) [0|255] \"\" ECU\n",
+        ).unwrap();
+        let program = CompiledGenerator::compile_tracks(
+            GeneratorTarget {
+                channel: ChannelId::new(0),
+                id,
+                flags: CanFrameFlags::CLASSIC,
+                message: dbc.message(id).unwrap(),
+            },
+            at(10),
+            &[
+                SignalWaveform {
+                    name: "A".into(),
+                    waveform: Waveform::Ramp {
+                        start: 1.0,
+                        end: 3.0,
+                    },
+                    phase_slots: 0,
+                },
+                SignalWaveform {
+                    name: "B".into(),
+                    waveform: Waveform::Ramp {
+                        start: 4.0,
+                        end: 5.0,
+                    },
+                    phase_slots: 0,
+                },
+            ],
+            &[
+                SignalTiming {
+                    slots: 3,
+                    cycles: None,
+                },
+                SignalTiming {
+                    slots: 2,
+                    cycles: None,
+                },
+            ],
+        )
+        .unwrap();
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 9,
+                job: RowJob::Generator {
+                    program,
+                    run: GeneratorRun::default(),
+                },
+            },
+            at(0),
+        );
+        let job = engine.snapshot().active[0].id;
+        assert_eq!(engine.snapshot().active[0].signals.len(), 2);
+        engine.apply(
+            TxCommand::GeneratorSignal(8, job, 0, SignalAction::Pause),
+            at(1),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Running
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job + 1, 0, SignalAction::Pause),
+            at(1),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Running
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 0, SignalAction::Pause),
+            at(1),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Paused
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 0, SignalAction::Resume),
+            at(2),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Running
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 0, SignalAction::Stop),
+            at(3),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Stopped
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 0, SignalAction::Start),
+            at(4),
+        );
+        assert_eq!(
+            engine.snapshot().active[0].signals[0].state,
+            canexus_core::transmit::generator::SignalState::Running
+        );
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 1, SignalAction::Stop),
+            at(5),
+        );
+        assert_eq!(engine.snapshot().active.len(), 1);
+        engine.apply(
+            TxCommand::GeneratorSignal(9, job, 0, SignalAction::Stop),
+            at(6),
+        );
+        assert!(engine.snapshot().active.is_empty());
+        assert_eq!(engine.snapshot().rows[&9].state, RowState::Stopped);
     }
 
     #[test]

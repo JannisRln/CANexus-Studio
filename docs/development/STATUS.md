@@ -8,6 +8,10 @@
 - Manual (Xvfb, Linux): demo project, DBC and ECU tabs, add `lambda_ppm` to the plot, "Added" marks; local copy of the owner's TriCore project (not committed): picker search "u32_Now" answered from the Symbol Explorer's index of the 191 MB ELF, variable added to XCP Values, ECU chip appears.
 - Remaining: keyboard navigation of the result list (arrow keys/Enter), native Windows check.
 
+## DEV-014 — Independent signal control (In Progress)
+
+Codex on `feat/DEV-014-independent-signals`, base `8e2bfe4` (refreshed from `2870655`), owns generator compilation, shared scheduler, Send engine and editor for REQ-GEN-001–007. Reuses DEV-011/012 codec and HAL. Linux tests covered shared-byte Intel and Motorola CAN FD output, selected starts, finite completion, pause/resume authorization, row state and mock HAL transmission. Native and bench gates remain separate.
+
 ## DEV-044 — CANopen PDO signals in the measurement engine (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the measurement engine); branch `claude/trusting-carson-8onwgf`; base `59bb257`. Owned scope: Core `measurement.rs`, `measurement/{frame_source,runtime}.rs`; `canexus-plugin-canopen` `canopen/{measurement,pdo}.rs`; Studio `canopen_sources.rs`, `signals.rs` provider lists, `plot.rs` binding type, assignment hooks in `canopen_description.rs`, `canopen_panel.rs`, `project_pages.rs`, `main.rs`. Decision DEV-DEC-064; partial REQ-MEAS-001–003, 020, 024, 028.

@@ -163,6 +163,8 @@ pub enum TxError {
     UnknownJob(JobId),
     /// Only active signal generators support pause and resume.
     NotGenerator(JobId),
+    /// Unknown column or invalid state transition for the admitted program.
+    InvalidGeneratorSignal(JobId, usize),
     /// Resuming would exceed the scheduler's nanosecond time base.
     GeneratorTimeOverflow(JobId),
     /// The job is not signal-driven.
