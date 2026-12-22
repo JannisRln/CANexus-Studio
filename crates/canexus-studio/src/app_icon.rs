@@ -1,9 +1,8 @@
-//! The product mark: one bus hub connected to five participants.
+//! The product mark: a "C" shaped like a dominant CAN bit around one participant.
 //!
-//! The geometry follows the `hub` mark of the welcome and title bar design
-//! reference. It is the single source of the launcher mark, the window icon and
-//! the files in `assets/icon`, which the Windows executable, the installer and
-//! the Linux desktop entry use.
+//! This is the single source of the launcher mark, the window icon and the files
+//! in `assets/icon`, which the Windows executable, the installer and the Linux
+//! desktop entry use. It replaces the generic `hub` symbol of the design reference.
 
 use std::sync::{Arc, LazyLock};
 
@@ -14,21 +13,27 @@ use crate::design_system;
 /// Desktop entry and X11/Wayland identity; matches `canexus-studio.desktop`.
 pub const APP_ID: &str = "canexus-studio";
 
-// All lengths are fractions of the icon side.
-const CORNER: f32 = 0.1;
-const HUB: [f32; 2] = [0.5, 0.53];
-/// Outer radius of the hub ring.
-const HUB_RADIUS: f32 = 0.125;
-const NODE_RADIUS: f32 = 0.08;
-const STROKE: f32 = 0.055;
-/// Participants on a regular pentagon around the hub, the first one on top.
-const NODES: [[f32; 2]; 5] = [
-    [0.5, 0.22],
-    [0.795, 0.434],
-    [0.6825, 0.781],
-    [0.3175, 0.781],
-    [0.205, 0.434],
+/// Side of the square grid that all lengths below refer to.
+const GRID: f32 = 64.0;
+const CORNER: f32 = 6.4;
+/// Centre line of the "C": the outline of a dominant CAN bit, open to the right.
+const PULSE: [[f32; 2]; 7] = [
+    [48.0, 21.0],
+    [43.0, 14.0],
+    [26.0, 14.0],
+    [14.0, 32.0],
+    [26.0, 50.0],
+    [43.0, 50.0],
+    [48.0, 43.0],
 ];
+const PULSE_WIDTH: f32 = 7.0;
+/// The participant and its stub line, which leaves through the opening.
+const NODE: [f32; 2] = [33.0, 32.0];
+const NODE_RADIUS: f32 = 6.0;
+const STUB_END: [f32; 2] = [53.0, 32.0];
+const STUB_WIDTH: f32 = 6.0;
+/// Colour of the participant; brand artwork, so it is not a theme token.
+const ACCENT: Color32 = Color32::from_rgb(0x93, 0xc5, 0xfd);
 
 /// Icon for the main window; the toolkit derives the title bar and taskbar sizes.
 static MAIN: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| Arc::new(icon_data(128)));
@@ -48,23 +53,21 @@ pub fn detached_window(builder: egui::ViewportBuilder) -> egui::ViewportBuilder 
 /// Paints the product mark into the square `rect`.
 pub fn paint(painter: &egui::Painter, visuals: &egui::Visuals, rect: egui::Rect) {
     let tokens = design_system::theme_for(visuals);
-    let side = rect.width();
-    let at = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * side;
-    let ink = tokens.on_primary_container;
-    let stroke = egui::Stroke::new(STROKE * side, ink);
-    painter.rect_filled(rect, CORNER * side, tokens.primary_container);
-    for node in NODES {
-        painter.line_segment([at(spoke_start(node)), at(node)], stroke);
-        painter.circle_filled(at(node), NODE_RADIUS * side, ink);
-    }
-    painter.circle_stroke(at(HUB), (HUB_RADIUS - STROKE / 2.0) * side, stroke);
-}
-
-/// Start of a spoke on the centre line of the hub ring.
-fn spoke_start(node: [f32; 2]) -> [f32; 2] {
-    let [dx, dy] = [node[0] - HUB[0], node[1] - HUB[1]];
-    let scale = (HUB_RADIUS - STROKE / 2.0) / length(dx, dy);
-    [HUB[0] + dx * scale, HUB[1] + dy * scale]
+    let scale = rect.width() / GRID;
+    let at = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * scale;
+    let line = |points: &[[f32; 2]], width: f32, color| {
+        for pair in points.windows(2) {
+            let stroke = egui::Stroke::new(width * scale, color);
+            painter.line_segment([at(pair[0]), at(pair[1])], stroke);
+        }
+        for &point in points {
+            painter.circle_filled(at(point), width / 2.0 * scale, color);
+        }
+    };
+    painter.rect_filled(rect, CORNER * scale, tokens.primary_container);
+    line(&PULSE, PULSE_WIDTH, tokens.on_primary_container);
+    line(&[NODE, STUB_END], STUB_WIDTH, ACCENT);
+    painter.circle_filled(at(NODE), NODE_RADIUS * scale, ACCENT);
 }
 
 /// Uses only exactly rounded operations, so every platform draws equal pixels.
@@ -72,48 +75,59 @@ fn length(x: f32, y: f32) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-/// Signed distance from `point` to the white part of the mark.
-fn ink_distance(point: [f32; 2]) -> f32 {
-    let from = |[x, y]: [f32; 2]| length(point[0] - x, point[1] - y);
-    let mut distance = (from(HUB) - (HUB_RADIUS - STROKE / 2.0)).abs() - STROKE / 2.0;
-    for node in NODES {
-        let start = spoke_start(node);
-        let spoke = [node[0] - start[0], node[1] - start[1]];
-        let along = ((point[0] - start[0]) * spoke[0] + (point[1] - start[1]) * spoke[1])
-            / (spoke[0] * spoke[0] + spoke[1] * spoke[1]);
-        let along = along.clamp(0.0, 1.0);
-        let nearest = [start[0] + spoke[0] * along, start[1] + spoke[1] * along];
-        distance = distance
-            .min(from(nearest) - STROKE / 2.0)
-            .min(from(node) - NODE_RADIUS);
-    }
-    distance
+/// Signed distance from `point` to a line with round ends and joins.
+fn line_distance(point: [f32; 2], points: &[[f32; 2]], width: f32) -> f32 {
+    points
+        .windows(2)
+        .map(|pair| {
+            let [start, end] = [pair[0], pair[1]];
+            let line = [end[0] - start[0], end[1] - start[1]];
+            let offset = [point[0] - start[0], point[1] - start[1]];
+            let along = (offset[0] * line[0] + offset[1] * line[1])
+                / (line[0] * line[0] + line[1] * line[1]);
+            let along = along.clamp(0.0, 1.0);
+            length(offset[0] - line[0] * along, offset[1] - line[1] * along)
+        })
+        .fold(f32::INFINITY, f32::min)
+        - width / 2.0
+}
+
+/// Signed distance from `point` to the participant and its stub line.
+fn node_distance(point: [f32; 2]) -> f32 {
+    (length(point[0] - NODE[0], point[1] - NODE[1]) - NODE_RADIUS).min(line_distance(
+        point,
+        &[NODE, STUB_END],
+        STUB_WIDTH,
+    ))
 }
 
 /// Signed distance from `point` to the rounded container.
 fn container_distance(point: [f32; 2]) -> f32 {
-    let [x, y] = point.map(|value| (value - 0.5).abs() - (0.5 - CORNER));
+    let [x, y] = point.map(|value| (value - GRID / 2.0).abs() - (GRID / 2.0 - CORNER));
     length(x.max(0.0), y.max(0.0)) + x.max(y).min(0.0) - CORNER
 }
 
 /// Renders the mark as straight-alpha RGBA rows, top to bottom.
 fn icon_data(side: u32) -> egui::IconData {
     let tokens = design_system::theme_tokens(egui::Theme::Light);
-    let coverage = |distance: f32| (0.5 - distance * side as f32).clamp(0.0, 1.0);
+    let coverage = |distance: f32| (0.5 - distance * side as f32 / GRID).clamp(0.0, 1.0);
     let mut rgba = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {
         for x in 0..side {
-            let point = [x, y].map(|value| (value as f32 + 0.5) / side as f32);
-            let ink = coverage(ink_distance(point));
-            let mix = |back: u8, front: u8| {
-                (f32::from(back) + (f32::from(front) - f32::from(back)) * ink).round() as u8
+            let point = [x, y].map(|value| (value as f32 + 0.5) * GRID / side as f32);
+            let pulse = coverage(line_distance(point, &PULSE, PULSE_WIDTH));
+            let node = coverage(node_distance(point));
+            let mix = |back: u8, pulse_color: u8, node_color: u8| {
+                let blend = |from: f32, to: u8, amount: f32| from + (f32::from(to) - from) * amount;
+                let color = blend(f32::from(back), pulse_color, pulse);
+                blend(color, node_color, node).round() as u8
             };
             let [back, front]: [Color32; 2] =
                 [tokens.primary_container, tokens.on_primary_container];
             rgba.extend([
-                mix(back.r(), front.r()),
-                mix(back.g(), front.g()),
-                mix(back.b(), front.b()),
+                mix(back.r(), front.r(), ACCENT.r()),
+                mix(back.g(), front.g(), ACCENT.g()),
+                mix(back.b(), front.b(), ACCENT.b()),
                 (coverage(container_distance(point)) * 255.0).round() as u8,
             ]);
         }
@@ -128,7 +142,7 @@ fn icon_data(side: u32) -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fmt::Write as _, fs, path::PathBuf};
+    use std::{fs, path::PathBuf};
 
     /// Shell sizes at 100–200 % scaling, plus the large Explorer views.
     const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
@@ -180,56 +194,27 @@ mod tests {
     fn svg() -> String {
         let tokens = design_system::theme_tokens(egui::Theme::Light);
         let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
-        let u = |value: f32| format!("{:.2}", value * 64.0);
-        let ink = hex(tokens.on_primary_container);
-        let mut out = String::from(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\">\n",
-        );
-        writeln!(
-            out,
-            "  <rect width=\"64\" height=\"64\" rx=\"{}\" fill=\"{}\"/>",
-            u(CORNER),
-            hex(tokens.primary_container)
+        let path = |points: &[[f32; 2]]| {
+            let points: Vec<_> = points.iter().map(|[x, y]| format!("{x} {y}")).collect();
+            format!("M{}", points.join("L"))
+        };
+        let [node_x, node_y] = NODE;
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{GRID}" height="{GRID}" viewBox="0 0 {GRID} {GRID}">
+  <rect width="{GRID}" height="{GRID}" rx="{CORNER}" fill="{back}"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="{pulse}" stroke="{front}" stroke-width="{PULSE_WIDTH}"/>
+    <path d="{stub}" stroke="{accent}" stroke-width="{STUB_WIDTH}"/>
+  </g>
+  <circle cx="{node_x}" cy="{node_y}" r="{NODE_RADIUS}" fill="{accent}"/>
+</svg>
+"#,
+            back = hex(tokens.primary_container),
+            front = hex(tokens.on_primary_container),
+            accent = hex(ACCENT),
+            pulse = path(&PULSE),
+            stub = path(&[NODE, STUB_END]),
         )
-        .unwrap();
-        writeln!(
-            out,
-            "  <g fill=\"none\" stroke=\"{ink}\" stroke-width=\"{}\">",
-            u(STROKE)
-        )
-        .unwrap();
-        for node in NODES {
-            let start = spoke_start(node);
-            writeln!(
-                out,
-                "    <path d=\"M{} {}L{} {}\"/>",
-                u(start[0]),
-                u(start[1]),
-                u(node[0]),
-                u(node[1])
-            )
-            .unwrap();
-        }
-        writeln!(
-            out,
-            "    <circle cx=\"{}\" cy=\"{}\" r=\"{}\"/>\n  </g>\n  <g fill=\"{ink}\">",
-            u(HUB[0]),
-            u(HUB[1]),
-            u(HUB_RADIUS - STROKE / 2.0)
-        )
-        .unwrap();
-        for [x, y] in NODES {
-            writeln!(
-                out,
-                "    <circle cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
-                u(x),
-                u(y),
-                u(NODE_RADIUS)
-            )
-            .unwrap();
-        }
-        out.push_str("  </g>\n</svg>\n");
-        out
     }
 
     #[test]
