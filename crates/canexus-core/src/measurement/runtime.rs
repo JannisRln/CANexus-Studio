@@ -609,7 +609,7 @@ impl StoreState {
                     key: descriptor.key.clone().into_object(),
                     message_name: "XCP".into(),
                     unit: descriptor.unit.clone(),
-                    labels: Vec::new(),
+                    labels: descriptor.labels.clone(),
                     color: 0,
                 })
                 .collect()
@@ -1112,10 +1112,26 @@ impl StoreState {
                 self.counters.foreign_samples += 1;
                 continue;
             }
+            // A saved selection has no names; the verified firmware does.
+            if series.meta.labels.is_empty() && !descriptor.labels.is_empty() {
+                series.meta.labels.clone_from(&descriptor.labels);
+                if !series.meta.fits_budget() {
+                    series.meta.labels = Vec::new();
+                }
+            }
+            let label = observation
+                .reading
+                .raw()
+                .and_then(MeasurementScalar::integer_key)
+                .and_then(|key| {
+                    let labels = &series.meta.labels;
+                    labels.binary_search_by_key(&key, |entry| entry.raw).ok()
+                })
+                .map_or(NO_LABEL, |index| index as u32);
             let sample = Sample {
                 observation,
                 t,
-                label: NO_LABEL,
+                label,
             };
             if !sample.valid() {
                 self.counters.decode_errors += 1;

@@ -55,12 +55,24 @@ pub enum Ty {
     Const(TypeId),
     Volatile(TypeId),
     Pointer(TypeId),
+    /// Unnamed enum without an underlying type, as in DWARF 2.
+    Enum {
+        size: u8,
+        variants: Vec<(String, u64)>,
+    },
 }
 
 /// A variable or a scope in a compilation unit.
 #[derive(Clone, Debug)]
 pub enum Item {
     Variable {
+        name: String,
+        ty: TypeId,
+        address: Option<u64>,
+    },
+    /// An `extern` declaration, and with an address also its separate,
+    /// unnamed definition as emitted by GCC and Clang.
+    Extern {
         name: String,
         ty: TypeId,
         address: Option<u64>,
@@ -122,7 +134,7 @@ impl Fixture {
     #[must_use]
     pub fn size_of(&self, ty: TypeId) -> u64 {
         match &self.types[ty.0] {
-            Ty::Base { size, .. } => u64::from(*size),
+            Ty::Base { size, .. } | Ty::Enum { size, .. } => u64::from(*size),
             Ty::Struct { size, .. } | Ty::Union { size, .. } => *size,
             Ty::Array { element, dims } => self.size_of(*element) * dims.iter().product::<u64>(),
             Ty::Typedef { target, .. } | Ty::Const(target) | Ty::Volatile(target) => {
@@ -219,6 +231,10 @@ const A_UNION: u8 = 16;
 const A_UNION_ANON: u8 = 17;
 const A_FUNCTION: u8 = 18;
 const A_BLOCK: u8 = 19;
+const A_ENUM: u8 = 20;
+const A_ENUMERATOR: u8 = 21;
+const A_VAR_DECLARATION: u8 = 22;
+const A_VAR_DEFINITION: u8 = 23;
 
 fn abbrevs() -> Vec<u8> {
     const STRP: u8 = 0x0e;
@@ -270,6 +286,20 @@ fn abbrevs() -> Vec<u8> {
         (A_UNION_ANON, 0x17, true, &[(SIZE, UDATA)]),
         (A_FUNCTION, 0x2e, true, &[(NAME, STRP)]),
         (A_BLOCK, 0x0b, true, &[]),
+        (A_ENUM, 0x04, true, &[(SIZE, DATA1)]),
+        (A_ENUMERATOR, 0x28, false, &[(NAME, STRP), (0x1c, UDATA)]),
+        (
+            A_VAR_DECLARATION,
+            0x34,
+            false,
+            &[(NAME, STRP), (TYPE, REF_ADDR), (0x3c, 0x19)],
+        ),
+        (
+            A_VAR_DEFINITION,
+            0x34,
+            false,
+            &[(0x47, REF_ADDR), (0x02, EXPRLOC)],
+        ),
     ];
     let mut out = Vec::new();
     for &(code, tag, children, attributes) in table {
@@ -393,6 +423,16 @@ impl Writer {
                     self.info.push(A_VOLATILE);
                     self.type_ref(*target);
                 }
+                Ty::Enum { size, variants } => {
+                    self.info.push(A_ENUM);
+                    self.info.push(*size);
+                    for (name, value) in variants {
+                        self.info.push(A_ENUMERATOR);
+                        self.strp(name);
+                        uleb(&mut self.info, *value);
+                    }
+                    self.info.push(0);
+                }
                 Ty::Pointer(target) => {
                     self.info.push(A_POINTER);
                     self.type_ref(*target);
@@ -422,6 +462,21 @@ impl Writer {
                         self.type_ref(*ty);
                     }
                 },
+                Item::Extern { name, ty, address } => {
+                    let declaration = self.info.len() as u32;
+                    self.info.push(A_VAR_DECLARATION);
+                    self.strp(name);
+                    self.type_ref(*ty);
+                    if let Some(address) = address {
+                        self.info.push(A_VAR_DEFINITION);
+                        self.info.extend_from_slice(&declaration.to_le_bytes());
+                        self.info.push(9);
+                        self.info.push(0x03);
+                        self.info.extend_from_slice(&address.to_le_bytes());
+                        self.symbols
+                            .push((name.clone(), *address, fixture.size_of(*ty)));
+                    }
+                }
                 Item::Namespace { name, items } => {
                     self.info.push(A_NAMESPACE);
                     self.strp(name);
@@ -850,7 +905,7 @@ pub fn dataset(shape: Shape, signals: u64, seed: u64) -> Fixture {
 #[must_use]
 pub fn count_signals(f: &Fixture, ty: TypeId) -> u64 {
     match &f.types[ty.0] {
-        Ty::Base { .. } | Ty::Pointer(_) => 1,
+        Ty::Base { .. } | Ty::Pointer(_) | Ty::Enum { .. } => 1,
         Ty::Struct { members, .. } | Ty::Union { members, .. } => {
             1 + members
                 .iter()

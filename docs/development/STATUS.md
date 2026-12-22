@@ -43,6 +43,16 @@
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1213 passed, 9 ignored in the binary), project state. Manual (Xvfb, software GL, bundled demo, real pointer input, DAQ running): plot to values, values to plot, Ctrl copy.
 - Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
 
+## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
+- Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
+- Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
+- Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
+- Tests: `compiled_header_globals_and_enums_resolve` (GCC, DWARF 2/4/5 against printed addresses), `header_globals_frequent_statics_and_enums_are_measurable` (Studio search, DAQ plan, refused write), enum name in `typed_xcp_catalog_drop_shares_samples_and_rejects_stale_session`.
+- Verified locally (Linux, Rust 1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2914 passed, 63 ignored), project state.
+- Remaining: not checked with the owner's ELF or an ECU; no manual GUI check; enum names are not stored in recordings, so replay shows raw numbers; bitfields and statics in unnamed nested blocks still cannot be selected.
+
 ## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/nice-volta-sticz9`; base `2870655`. Owned scope: `canexus-signal-engine` local flag and query option, Studio `project_pages/xcp/{symbol_index,explorer}.rs`; REQ-XCP-UX-004/005, DEV-DEC-066.
