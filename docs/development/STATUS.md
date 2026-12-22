@@ -8,6 +8,14 @@
 - Local Linux (1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, all test targets of `canexus-studio` (1216 passed, 9 ignored in the binary), `canexus-project` and `canexus-plugin-canopen`. Native X11 `--canopen-descriptions` passed once (debug build, software GL, phase limit raised locally from 60 to 200 s). It covers the empty and virtual states, not a multi-channel hardware capture; that is covered by the synthetic render test only.
 - Remaining: native Windows check, real bus.
 
+## DEV-025 — Widget icons on dock tabs (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: widgets show their icon in the tabs); branch `claude/vibrant-galileo-xp5xlm`; base `4a4a40b`. Owned scope: `craft_next_host.rs` tab icons, `widget_icon` in `project_pages.rs`, `TabIcons` for `Panels` in `main.rs`.
+- Implemented: every dock tab shows the icon its widget has in the widget menus, in the tab's text colour. Craft tabs only offer a colour swatch, so the swatch reserves the slot and the host paints the icon over it at the tab rectangle Craft reports.
+- Tests: `only_the_front_tab_of_each_group_counts_as_shown`, `tab_icon_slot_stays_inside_the_tab_in_both_densities`.
+- Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, its library and binary tests (1219 passed, 9 ignored), project state, `--craft-next-window-smoke`. Manual (Xvfb, software GL): light and dark, hover, tab change, dragging a tab to another group, demo project.
+- Remaining: native Windows check. A Craft update that changes the tab layout needs a visual check of the icon position.
+
 ## DEV-025 / DEV-029 — Arrays and structs by drag, simpler Symbol Explorer (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: Symbol Explorer UI/UX); branch `claude/gracious-noether-vcha3s`; base `2cd63ea`. Owned scope: Studio `project_pages/xcp/{explorer,symbol_index,signal_list}.rs`, `design_system/symbol_search.rs`, widget limit in `signal_store.rs`, legend names in `plot.rs`; `SignalIndex::array_indices`. REQ-XCP-UX-004/005, DEV-DEC-067.
