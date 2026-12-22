@@ -126,6 +126,8 @@ pub struct ReplayEngine<S> {
     after_skip: bool,
     /// Batch offsets of the last poll's frames that follow a skip.
     poll_gaps: Vec<usize>,
+    /// Batch offset at which the last poll wrapped to the range start.
+    poll_wrap: Option<usize>,
     range: Option<(u64, u64)>,
     looping: bool,
     loop_iterations: u64,
@@ -156,6 +158,7 @@ impl<S: FrameSource> ReplayEngine<S> {
             skipped_invalid: 0,
             after_skip: false,
             poll_gaps: Vec::new(),
+            poll_wrap: None,
             range: None,
             looping: false,
             loop_iterations: 0,
@@ -202,6 +205,16 @@ impl<S: FrameSource> ReplayEngine<S> {
     #[must_use]
     pub fn last_poll_gaps(&self) -> &[usize] {
         &self.poll_gaps
+    }
+
+    /// Offset, within the frames the last [`Self::poll`] appended, of the
+    /// first frame after a loop wrap. The timeline jumps back there, so a
+    /// consumer must treat it like a seek. It equals the number of appended
+    /// frames when the wrap was not followed by a frame yet. A poll wraps at
+    /// most once.
+    #[must_use]
+    pub const fn last_poll_wrap(&self) -> Option<usize> {
+        self.poll_wrap
     }
 
     /// True if the source ended in a truncated block (incomplete recording).
@@ -531,6 +544,7 @@ impl<S: FrameSource> ReplayEngine<S> {
             self.playing = false;
         }
         self.poll_gaps.clear();
+        self.poll_wrap = None;
         let mut emitted = 0;
         let mut next_due_in = None;
         if self.playing && !self.cancelled && !self.failed {
@@ -542,6 +556,7 @@ impl<S: FrameSource> ReplayEngine<S> {
                 self.fill(&mut reads)?;
                 if self.pending.is_none() && !wrapped && self.try_wrap(now)? {
                     wrapped = true;
+                    self.poll_wrap = Some(emitted);
                     position = self.scaled(now);
                     continue;
                 }

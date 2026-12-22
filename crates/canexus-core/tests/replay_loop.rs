@@ -231,6 +231,30 @@ fn loop_wraps_without_loss_duplication_or_burst() {
 }
 
 #[test]
+fn a_wrap_is_reported_at_the_first_frame_of_the_next_pass() {
+    let mut e = looped(16);
+    e.set_loop(at(0), true).unwrap();
+    e.play(at(0)).unwrap();
+    let mut wraps = Vec::new();
+    for ms in [0, 10, 25, 30, 55] {
+        let mut out = Vec::new();
+        e.poll(at(ms), &mut out).unwrap();
+        let ids: Vec<_> = out.iter().map(|f| f.observed.id.sequence).collect();
+        wraps.push((ids, e.last_poll_wrap()));
+    }
+    assert_eq!(
+        wraps,
+        vec![
+            (vec![1], None),
+            (vec![2], None),
+            (vec![3, 1], Some(1)),
+            (vec![2], None),
+            (vec![3, 1, 2], Some(1)),
+        ]
+    );
+}
+
+#[test]
 fn large_stall_skips_iterations_instead_of_bursting() {
     let mut e = looped(16);
     e.set_loop(at(0), true).unwrap();
