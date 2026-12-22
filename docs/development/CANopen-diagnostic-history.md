@@ -11,6 +11,10 @@ direction and payload are preserved. Publish immutable Arc slices only
 when changed at the existing snapshot cadence; no extra receiver or TX.
 History is session-local and resets on the next capture.
 
+Update 2026-12-22 (DEV-DEC-069): the CANopen Monitor widget is removed. The
+Network Explorer shows these histories per node, per channel and, under
+**All channels**, for the whole network. The next paragraph is historical.
+
 Both independent CANopen Monitor widgets and Network Explorer expose Nodes,
 EMCY history and SDO history tabs. Each tab has independent per-widget
 channel, node, direction, error and delivery-order filters. Render visible

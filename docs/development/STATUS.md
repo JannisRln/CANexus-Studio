@@ -17,6 +17,14 @@
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, its library and binary tests (1219 passed, 9 ignored), project state, `--craft-next-window-smoke`. Manual (Xvfb, software GL): light and dark, hover, tab change, dragging a tab to another group, demo project.
 - Remaining: native Windows check. A Craft update that changes the tab layout needs a visual check of the icon position.
 
+## DEV-025 — CANopen Monitor merged into the Network Explorer (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request); branch `claude/festive-ptolemy-58ghf7`; base `4a4a40b`. Owned scope: Studio `canopen_live*`, the CANopen entries in `project_pages.rs`, the CANopen phase of `packaging/test_x11_workflow.py`. REQ-OPEN-006/007 partial, DEV-DEC-069.
+- Implemented: the network tree starts with **All channels**: device overview, heartbeat timeout, faults named per channel, and Events / SDO / EMCY history of all channels with channel and node filters. The monitor widget, its renderer and its separate filters are removed. The event history has a CAN column, and capture loss shows its count.
+- Tests: `all_channels_view_keeps_channel_identity_and_reports_faults`, `independent_display_instances_and_unknown_plugin_payload_survive_capture` (now with value displays).
+- Local Linux (1.100.0): formatting, Clippy with `-D warnings` for `canexus-studio`, all test targets of `canexus-studio` (1216 passed, 9 ignored in the binary), `canexus-project` and `canexus-plugin-canopen`. Native X11 `--canopen-descriptions` passed once (debug build, software GL, phase limit raised locally from 60 to 200 s). It covers the empty and virtual states, not a multi-channel hardware capture; that is covered by the synthetic render test only.
+- Remaining: native Windows check, real bus.
+
 ## DEV-025 / DEV-029 — Arrays and structs by drag, simpler Symbol Explorer (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: Symbol Explorer UI/UX); branch `claude/gracious-noether-vcha3s`; base `2cd63ea`. Owned scope: Studio `project_pages/xcp/{explorer,symbol_index,signal_list}.rs`, `design_system/symbol_search.rs`, widget limit in `signal_store.rs`, legend names in `plot.rs`; `SignalIndex::array_indices`. REQ-XCP-UX-004/005, DEV-DEC-067.
@@ -37,7 +45,7 @@
 
 ## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
+- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-069.
 - Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
 - Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
 - Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
