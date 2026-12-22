@@ -73,6 +73,8 @@ pub(crate) const J1939_QUEUE_BATCHES: usize = 16;
 const SPILL_QUEUE_BATCHES: usize = 8;
 /// Longest wait for the spill writer to drain and seal at capture stop.
 const SPILL_STOP_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for the disk writer to let go of its file on a discard.
+const SPILL_CLEAR_WAIT: Duration = Duration::from_secs(10);
 /// Commands the UI may queue for the transmit engine; the UI never blocks.
 const TX_COMMAND_QUEUE: usize = 64;
 /// Commands the UI may queue for the trigger host; the UI never blocks.
@@ -283,6 +285,12 @@ pub struct Snapshot {
     /// Latest receiver delivery loss with original observation timestamps.
     pub last_receiver_loss: Option<canexus_core::ingest::BatchLoss>,
     pub evicted: u64,
+    /// Events ever admitted to the RAM history of this session; 0 when the
+    /// producer does not count them.
+    pub admitted: u64,
+    /// RAM events this view hides because the user cleared it; included in
+    /// neither `retained` nor `rows`.
+    pub(crate) cleared: usize,
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
@@ -734,6 +742,8 @@ pub struct Capture {
     stop: Option<mpsc::SyncSender<()>>,
     /// Also seen by a device open that is still waiting (see `start_hardware`).
     stop_flag: Arc<AtomicBool>,
+    /// Pending discard request, see [`Capture::discard_through`].
+    discard: Arc<AtomicU64>,
     thread: JoinHandle<()>,
     tx: TxLink,
     triggers: TriggerLink,
@@ -809,6 +819,8 @@ impl Capture {
         let (stop, command) = mpsc::sync_channel(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop_flag = Arc::clone(&stop_flag);
+        let discard = Arc::new(AtomicU64::new(0));
+        let worker_discard = Arc::clone(&discard);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
         let worker_status = Arc::clone(&tx_status);
@@ -850,6 +862,7 @@ impl Capture {
                     &worker_canopen_live,
                     &command,
                     &worker_stop_flag,
+                    &worker_discard,
                     &output,
                     &manager,
                     &pages,
@@ -869,6 +882,7 @@ impl Capture {
         Ok(Self {
             stop: Some(stop),
             stop_flag,
+            discard,
             thread,
             tx: TxLink {
                 commands: tx_commands,
@@ -971,6 +985,14 @@ impl Capture {
             self.tx.request_disarm();
             let _ = stop.try_send(());
         }
+    }
+
+    /// Asks the worker to release the captured events up to and including
+    /// `sequence` from RAM and to delete the temporary disk history. Capture,
+    /// recording and transmission continue.
+    pub(crate) fn discard_through(&self, sequence: u64) {
+        self.discard
+            .fetch_max(sequence.saturating_add(1), Ordering::SeqCst);
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -2456,6 +2478,7 @@ fn run(
     canopen_output: &Mutex<canopen_live::Snapshot>,
     command: &mpsc::Receiver<()>,
     stop_flag: &Arc<AtomicBool>,
+    discard: &AtomicU64,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
     pages: &Mutex<PageRequests>,
@@ -2720,6 +2743,9 @@ fn run(
             probe.serve(&history);
         }
         probe.serve_pages(&history);
+        if apply_discard(discard, &mut history, spill.as_ref())? {
+            publish_at.get_or_insert(now);
+        }
         if let Some(bus) = vehicle.as_mut() {
             let fan_on_c = virtual_xcp.as_ref().map_or(
                 crate::virtual_xcp::DEFAULT_FAN_ON_C,
@@ -3254,6 +3280,8 @@ fn run(
         // timeout is reported by the health counters.
         spill.stop(SPILL_STOP_WAIT);
     }
+    // A discard requested just before Stop still applies.
+    apply_discard(discard, &mut history, spill.as_ref())?;
     publish(
         output,
         &history,
@@ -3277,6 +3305,34 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Serves a pending [`Capture::discard_through`] request. The batches and the
+/// disk segments are released on their own thread: freeing a large history or
+/// waiting for the disk must not delay capture. Returns whether one was served.
+fn apply_discard(
+    request: &AtomicU64,
+    history: &mut TraceHistory<CanFrame>,
+    spill: Option<&Arc<TraceSpill>>,
+) -> Result<bool, String> {
+    let Some(sequence) = request.swap(0, Ordering::SeqCst).checked_sub(1) else {
+        return Ok(false);
+    };
+    let released = history
+        .discard_through(sequence)
+        .map_err(|error| format!("Trace discard: {error:?}"))?;
+    let spill = spill.cloned();
+    // If spawning fails, Rust drops the moved closure and its batches. A disk
+    // error is counted by the health counters of the disk history.
+    let _ = thread::Builder::new()
+        .name("trace-release".into())
+        .spawn(move || {
+            drop(released);
+            if let Some(spill) = spill {
+                let _ = spill.clear(SPILL_CLEAR_WAIT);
+            }
+        });
+    Ok(true)
 }
 
 /// Releases waiting queries when the worker ends, also on an early error.
@@ -3462,6 +3518,8 @@ fn publish(
         last_rejection: status.sources[0].ingest.last_rejection,
         last_receiver_loss: receiver_status.delivery.last_loss,
         evicted: history.stats().evicted_events,
+        admitted: history.stats().admitted_events,
+        cleared: 0,
         pressure: Some(CapturePressure {
             queue_pending_batches: pending_batches,
             queue_pending_events: receiver_status.pending_events,

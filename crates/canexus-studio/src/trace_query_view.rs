@@ -204,6 +204,8 @@ pub(crate) struct SyncInput<'a> {
     pub(crate) follow_tail: bool,
     /// A frozen view never refreshes by itself.
     pub(crate) frozen: bool,
+    /// First sequence the view shows, see [`crate::trace_clear`].
+    pub(crate) first_visible: u64,
 }
 
 /// What a result was computed for; any difference starts a new query.
@@ -218,6 +220,7 @@ struct SpecKey {
     /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
     dbc: Vec<(u64, bool, crate::dbc_library::ChannelScope)>,
     max_results: usize,
+    first_visible: u64,
 }
 
 struct Running {
@@ -409,6 +412,7 @@ impl ViewQuery {
             controls,
             groups: input.controls.groups.query_key(),
             max_results: self.max_results,
+            first_visible: input.first_visible,
         }
     }
 
@@ -526,6 +530,7 @@ impl ViewQuery {
                 need_delta: key.need_delta,
                 max_results: self.max_results,
                 keep_last: input.follow_tail,
+                first_visible: input.first_visible,
             };
             let dbc = if key.dbc.is_empty() {
                 Vec::new()
@@ -942,6 +947,7 @@ mod tests {
             dbc: &[],
             follow_tail: false,
             frozen: false,
+            first_visible: 0,
         }
     }
 
@@ -1882,5 +1888,69 @@ mod tests {
         assert!(controls
             .signal_filter_error(&disabled)
             .is_some_and(|error| error.contains("no enabled DBC")));
+    }
+
+    #[test]
+    fn a_query_skips_frames_cleared_from_the_view() {
+        for mode in [TraceMode::Fixed, TraceMode::Chronological] {
+            let mut spec = crate::trace_query::tests::spec(mode, &ModeControls::default(), 1_000);
+            spec.first_visible = 250;
+            let request =
+                crate::trace_query::tests::request(spec, archive_source(history_of(300, 100)));
+            let result = trace_query::run(request).unwrap();
+            assert_eq!(result.scanned_events, 50, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_cleared_live_view_restarts_its_counts_and_stays_incremental() {
+        use crate::{
+            capture::{Capture, PageRequests},
+            recording_controller::RecordingTap,
+            trace_clear::ViewClear,
+        };
+        use canexus_core::ingest::ResourceManager;
+        use std::sync::Mutex;
+
+        let output = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start(
+            Arc::clone(&output),
+            ResourceManager::new(crate::capture::manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let controls = ModeControls::default();
+        let mut view = ViewQuery::default();
+        let mut clear: Option<ViewClear> = None;
+        loop {
+            assert!(Instant::now() < deadline, "no incremental result");
+            thread::sleep(Duration::from_millis(2));
+            let mut snapshot = output.lock().unwrap().clone();
+            if snapshot.retained < 50 {
+                continue;
+            }
+            let clear = clear.get_or_insert_with(|| ViewClear::at(&snapshot));
+            clear.apply(&mut snapshot);
+            let first_visible = clear.first_visible();
+            let sync_input = SyncInput {
+                first_visible,
+                ..input(&controls, TraceMode::Fixed)
+            };
+            view.sync(&sync_input, &mut snapshot, 0, None);
+            let query = snapshot.query[0].as_ref().unwrap();
+            assert!(query
+                .stats
+                .iter()
+                .all(|stat| stat.first_sequence >= first_visible));
+            if query.state.incremental_events.is_some() {
+                let counted: u64 = query.stats.iter().map(|stat| stat.count).sum();
+                assert_eq!(counted, query.state.scanned);
+                break;
+            }
+        }
+        capture.stop();
     }
 }

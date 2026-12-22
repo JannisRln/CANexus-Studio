@@ -1442,6 +1442,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             comparison_rows,
             anchors,
             retained: self.window.len(),
+            admitted: self.engine.emitted(),
             oldest: self.window.front().map(|event| event.id.sequence),
             newest: self.window.back().map(|event| event.id.sequence),
             accepted: self.engine.emitted(),

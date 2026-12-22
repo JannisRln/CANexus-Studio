@@ -95,6 +95,8 @@ pub(crate) struct QuerySpec {
     /// instead of the first in sort order. For a view that follows the live
     /// end in ascending sequence order.
     pub(crate) keep_last: bool,
+    /// First sequence the view shows; earlier frames were cleared from it.
+    pub(crate) first_visible: u64,
 }
 
 /// Where the history comes from.
@@ -609,7 +611,8 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         progress,
         ram_oldest: u64::MAX,
         in_spill: true,
-        last_sequence: None,
+        // Frames cleared from the view count as already seen.
+        last_sequence: spec.first_visible.checked_sub(1),
         cands: Vec::new(),
         spilled: Vec::new(),
         total: 0,
@@ -633,7 +636,8 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     if let Some(spill) = &source.spill {
         spill_events = spill.stats().written_events;
         progress.total.store(spill_events, Ordering::Relaxed);
-        spill_ok = scanner.scan_spill(spill, 0, u64::MAX, &mut gaps, &mut notes)?;
+        spill_ok =
+            scanner.scan_spill(spill, spec.first_visible, u64::MAX, &mut gaps, &mut notes)?;
     }
     if let Some(observer) = observer {
         observer(QueryPhase::BeforeRamView);
@@ -686,7 +690,10 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     }
     finish_scan(
         scanner,
-        (oldest_sequence, newest_sequence),
+        (
+            oldest_sequence.map(|oldest| oldest.max(spec.first_visible)),
+            newest_sequence,
+        ),
         gaps,
         notes,
         source.spill.is_none() && matches!(source.ram, RamSource::Live(_)),
