@@ -1,14 +1,13 @@
 # Implementation status
 
-## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
+## DEV-008 / DEV-025 — Trace Follow returns to the live end (2026-12-22)
 
-- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
-- Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
-- Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
-- Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
-- Tests: `compiled_header_globals_and_enums_resolve` (GCC, DWARF 2/4/5 against printed addresses), `header_globals_frequent_statics_and_enums_are_measurable` (Studio search, DAQ plan, refused write), enum name in `typed_xcp_catalog_drop_shares_samples_and_rejects_stale_session`.
-- Verified locally (Linux, Rust 1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2914 passed, 63 ignored), project state.
-- Remaining: not checked with the owner's ELF or an ECU; no manual GUI check; enum names are not stored in recordings, so replay shows raw numbers; bitfields and statics in unnamed nested blocks still cannot be selected.
+- In Progress; owner/session: Claude Code session (owner report: chronological Trace stops and Follow no longer follows); branch `claude/vibrant-cori-a7rk65`; base `4a4a40b`. Owned scope: Trace paging, scrolling and Follow in Studio `main.rs`; REQ-TRACE-054, ADR-009.
+- Cause: scrolling past a page end pins the view to one 2048-row page. Ticking Follow kept that page, a manual sort or a freeze, so the view stayed still. Scrolling down at the live end while rows arrived also switched Follow off.
+- Implemented: ticking Follow does the same as Jump to Live (filters stay). Scrolling down on the newest page resumes following, also after Follow was unticked. Only scrolling up pauses Follow. Scrolling a frozen view no longer changes its page.
+- Tests (all four failed before the fix): `scrolling_down_at_the_live_end_keeps_following_a_growing_trace`, `scrolling_down_to_the_newest_page_resumes_following`, `scrolling_a_frozen_trace_never_changes_its_page`, `ticking_follow_returns_to_the_live_end`. The test of the removed `should_queue_follow_scroll` is dropped.
+- Local Linux: formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1220 passed, 9 ignored in the binary), project state; other crates unchanged.
+- Remaining: manual check in the running application, native Windows check, CI.
 
 ## DEV-025 — Widget icons on dock tabs (2026-12-22)
 
@@ -35,6 +34,16 @@
 - The drop hint now follows the pointer; the line below a full-size display was cut off.
 - Verified locally (Linux, Rust 1.100.0): formatting, Clippy with `-D warnings` and all test targets of `canexus-studio` (1213 passed, 9 ignored in the binary), project state. Manual (Xvfb, software GL, bundled demo, real pointer input, DAQ running): plot to values, values to plot, Ctrl copy.
 - Remaining: keyboard alternative for moving a signal, reordering within a legend, native Windows check.
+
+## DEV-025 / DEV-043 / DEV-045 — Header globals, frequent statics and enums measurable (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner report: signals of a real ELF cannot be added); branch `claude/eager-curie-w5gzbx`; base `2cd63ea`. Owned scope: `canexus-firmware-debug` declaration completion and `readable_enum`, `canexus-signal-engine` index build, Core `Codec::for_reading`/`enum_labels` and XCP descriptor labels, Studio `project_pages/xcp.rs` and `xcp/symbol_index.rs`; REQ-XCP-UX-004/005, REQ-FW-004/008/016, DEV-DEC-068.
+- Fixed: a global declared `extern` in a header has its name and its address in two debug entries. They are now joined, so the variable is measurable. It is listed once, at its definition, not once per including file.
+- Fixed: a variable lost its address when more than 64 variables shared its name, for example a file `static` with many function-local copies, or a `static` defined in a header. Uniqueness is now checked for the exact file and scope without that limit.
+- Implemented: enums can be measured and show the enumerator name with live values. Enum writes stay refused. Unavailable rows state their reason instead of "Select a supported static scalar". Index cache format 4 (older caches are rebuilt).
+- Tests: `compiled_header_globals_and_enums_resolve` (GCC, DWARF 2/4/5 against printed addresses), `header_globals_frequent_statics_and_enums_are_measurable` (Studio search, DAQ plan, refused write), enum name in `typed_xcp_catalog_drop_shares_samples_and_rejects_stale_session`.
+- Verified locally (Linux, Rust 1.100.0): formatting, workspace Clippy with `-D warnings`, workspace tests (2914 passed, 63 ignored), project state.
+- Remaining: not checked with the owner's ELF or an ECU; no manual GUI check; enum names are not stored in recordings, so replay shows raw numbers; bitfields and statics in unnamed nested blocks still cannot be selected.
 
 ## DEV-025 / DEV-029 — Function locals in the Symbol Explorer (2026-12-22)
 
