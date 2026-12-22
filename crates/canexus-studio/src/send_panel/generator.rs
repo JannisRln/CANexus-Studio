@@ -4,7 +4,9 @@
 //! The immutable result is sent through the ordinary row start command,
 //! never a separate scheduler or hardware route.
 
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
+mod chart;
+use super::{components, ButtonKind, StatusKind};
+use crate::toolbar_icons::ToolbarIcon;
 use std::{
     num::NonZeroU32,
     sync::{mpsc, Arc},
@@ -143,63 +145,82 @@ impl WaveEdit {
     fn show(&mut self, ui: &mut egui::Ui, slots: u32) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} [{}]", self.name, self.unit));
-            egui::ComboBox::from_id_salt("kind")
-                .selected_text(self.kind.label())
-                .show_ui(ui, |ui| {
-                    for kind in Kind::ALL {
-                        changed |= ui
-                            .selectable_value(&mut self.kind, kind, kind.label())
-                            .changed();
-                    }
-                });
-            let fields = match self.kind {
-                Kind::Constant => Some(("Value", None)),
-                Kind::Step => Some(("Before", Some("After"))),
-                Kind::Ramp => Some(("Start", Some("End"))),
-                Kind::Sine => Some(("Offset", Some("Amplitude"))),
-                Kind::Triangle | Kind::Square => Some(("Low", Some("High"))),
-                Kind::Samples => None,
-            };
-            if let Some((first, second)) = fields {
-                ui.label(first);
+            for kind in Kind::ALL {
                 changed |= ui
-                    .add(egui::DragValue::new(&mut self.a).speed(0.1))
+                    .selectable_value(&mut self.kind, kind, kind.label())
                     .changed();
-                if let Some(second) = second {
-                    ui.label(second);
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.b).speed(0.1))
-                        .changed();
-                }
-            } else {
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.samples)
-                            .char_limit(65536)
-                            .hint_text("Comma- or space-separated samples"),
+            }
+        });
+        let fields = match self.kind {
+            Kind::Constant => Some(("Value", None)),
+            Kind::Step => Some(("Before", Some("After"))),
+            Kind::Ramp => Some(("Start", Some("End"))),
+            Kind::Sine => Some(("Offset", Some("Amplitude"))),
+            Kind::Triangle | Kind::Square => Some(("Low", Some("High"))),
+            Kind::Samples => None,
+        };
+        let suffix = if self.unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.unit)
+        };
+        if fields.is_none() {
+            ui.label(format!(
+                "Enter {slots} values separated by commas or spaces."
+            ));
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.samples)
+                        .desired_rows(2)
+                        .desired_width(ui.available_width())
+                        .char_limit(65536),
+                )
+                .changed();
+        }
+        egui::Grid::new("parameters").num_columns(2).show(ui, |ui| {
+            if let Some((first, second)) = fields {
+                changed |= components::numeric_field(
+                    ui,
+                    first,
+                    egui::DragValue::new(&mut self.a).speed(0.1).suffix(&suffix),
+                )
+                .changed();
+                ui.end_row();
+                if let Some(label) = second {
+                    changed |= components::numeric_field(
+                        ui,
+                        label,
+                        egui::DragValue::new(&mut self.b).speed(0.1).suffix(&suffix),
                     )
                     .changed();
+                    ui.end_row();
+                }
             }
             if matches!(self.kind, Kind::Step | Kind::Square) {
-                ui.label(if self.kind == Kind::Step {
-                    "Step slot"
+                let (label, max) = if self.kind == Kind::Step {
+                    ("Step slot", slots - 1)
                 } else {
-                    "High slots"
-                });
-                let max = if self.kind == Kind::Step {
-                    slots - 1
-                } else {
-                    slots
+                    ("High slots", slots)
                 };
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.at).range(0..=max))
-                    .changed();
-            }
-            ui.label("Phase slots");
-            changed |= ui
-                .add(egui::DragValue::new(&mut self.phase).range(0..=slots - 1))
+                changed |= components::numeric_field(
+                    ui,
+                    label,
+                    egui::DragValue::new(&mut self.at).range(0..=max),
+                )
                 .changed();
+                ui.end_row();
+            }
+            if self.kind != Kind::Constant {
+                changed |= components::numeric_field(
+                    ui,
+                    "Phase advance",
+                    egui::DragValue::new(&mut self.phase)
+                        .range(0..=slots - 1)
+                        .suffix(" slots"),
+                )
+                .changed();
+                ui.end_row();
+            }
         });
         changed
     }
@@ -207,49 +228,51 @@ impl WaveEdit {
 
 type PreviewResult = Result<CompiledGenerator, String>;
 
-/// Session-independent editor. It never stores or restores TX authorization.
-pub(super) struct GeneratorPanel {
-    selected: Option<RowId>,
-    source: Option<SendRow>,
+/// Configuration is retained only for live Send rows. Compiled frames and
+/// runtime permissions are never cached with a draft.
+struct Draft {
     waves: Vec<WaveEdit>,
     period_ms: u64,
     slots: u32,
     cycles: u32,
     delay_ms: u64,
-    revision: u64,
-    pending: Option<(u64, mpsc::Receiver<PreviewResult>)>,
-    preview: Option<CompiledGenerator>,
+    continuous: bool,
     preview_signal: usize,
     preview_slot: usize,
-    error: Option<String>,
 }
 
-impl Default for GeneratorPanel {
+impl Default for Draft {
     fn default() -> Self {
         Self {
-            selected: None,
-            source: None,
             waves: Vec::new(),
             period_ms: 10,
             slots: 100,
             cycles: 1,
             delay_ms: 0,
-            revision: 0,
-            pending: None,
-            preview: None,
+            continuous: false,
             preview_signal: 0,
             preview_slot: 0,
-            error: None,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct GeneratorPanel {
+    selected: Option<RowId>,
+    source: Option<SendRow>,
+    draft: Draft,
+    saved: std::collections::BTreeMap<RowId, (SendRow, Draft)>,
+    due: f64,
+    revision: u64,
+    pending: Option<(u64, mpsc::Receiver<PreviewResult>)>,
+    preview: Option<CompiledGenerator>,
+    error: Option<String>,
 }
 
 impl GeneratorPanel {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.preview = None;
-        self.preview_signal = 0;
-        self.preview_slot = 0;
         self.error = None;
     }
 
@@ -258,8 +281,23 @@ impl GeneratorPanel {
             return;
         }
         self.invalidate();
+        self.due = 0.0;
+        if let Some(previous) = self.source.take() {
+            if !self.draft.waves.is_empty() {
+                self.saved
+                    .insert(previous.id, (previous, std::mem::take(&mut self.draft)));
+            }
+        }
         self.source = row.cloned();
-        self.waves.clear();
+        if let Some(row) = row {
+            if let Some((old, draft)) = self.saved.remove(&row.id) {
+                if old.dbc == row.dbc {
+                    self.draft = draft;
+                    return;
+                }
+            }
+        }
+        self.draft = Draft::default();
         if let Some(binding) = row.and_then(|row| row.dbc.as_ref()) {
             let values = active_values(&binding.message, &binding.values);
             if values.len() > MAX_GENERATOR_SIGNALS {
@@ -273,7 +311,7 @@ impl GeneratorPanel {
                     .iter()
                     .find(|signal| signal.name == name)
                     .map_or_else(String::new, |signal| signal.unit.clone());
-                self.waves.push(WaveEdit::new(name, unit, value));
+                self.draft.waves.push(WaveEdit::new(name, unit, value));
             }
         }
     }
@@ -285,12 +323,25 @@ impl GeneratorPanel {
         let id = binding.can_id;
         let message = Arc::clone(&binding.message);
         let flags = row.flags();
-        let period = Duration::from_millis(self.period_ms);
-        let slots = self.slots;
+        let period = Duration::from_millis(self.draft.period_ms);
+        let slots = self.draft.slots;
         let waveforms = self
+            .draft
             .waves
             .iter()
-            .map(WaveEdit::waveform)
+            .map(|edit| {
+                let wave = edit.waveform()?;
+                if let Waveform::Samples(values) = &wave.waveform {
+                    if values.len() != slots as usize {
+                        return Err(format!(
+                            "{} needs {slots} samples. Found {}.",
+                            edit.name,
+                            values.len()
+                        ));
+                    }
+                }
+                Ok(wave)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let (send, receive) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -307,7 +358,24 @@ impl GeneratorPanel {
                     slots,
                     &waveforms,
                 )
-                .map_err(|error| format!("{error:?}"));
+                .map_err(|error| {
+                    use canexus_core::transmit::generator::GeneratorError;
+                    match error {
+                        GeneratorError::OutOfRange {slot, signal} => format!("{signal} exceeds the DBC range at slot {slot}. Adjust the waveform values."),
+                        GeneratorError::InvalidWaveform(name) => {
+                            let wave = waveforms.iter().find(|wave| wave.name == name);
+                            let reason = match wave.map(|wave| &wave.waveform) {
+                                Some(Waveform::Ramp { .. }) if slots < 2 => "Set at least two samples per cycle for a ramp.",
+                                Some(Waveform::Sine { amplitude, .. }) if *amplitude < 0.0 => "Amplitude must be zero or greater.",
+                                Some(Waveform::Triangle { low, high } | Waveform::Square { low, high, .. }) if low > high => "Low must not exceed High.",
+                                _ => "Enter finite waveform values within the signal range.",
+                            };
+                            format!("{name} · {reason}")
+                        }
+                        GeneratorError::Encode {slot, error} => format!("Cannot encode slot {slot}. {error:?}"),
+                        _ => format!("Cannot build preview. {error:?}"),
+                    }
+                });
                 let _ = send.send(result);
             })
             .map_err(|error| error.to_string())?;
@@ -335,6 +403,216 @@ impl GeneratorPanel {
         }
     }
 
+    pub(super) fn select_initial(&mut self, row: Option<RowId>) {
+        if self.selected.is_none() {
+            self.select(row);
+        }
+    }
+
+    pub(super) fn select(&mut self, row: Option<RowId>) {
+        self.selected = row;
+    }
+
+    fn timing(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.strong("Timing");
+        let mut changed = false;
+        egui::Grid::new("timing").num_columns(2).show(ui, |ui| {
+            changed |= components::numeric_field(
+                ui,
+                "Interval",
+                egui::DragValue::new(&mut self.draft.period_ms)
+                    .range(1..=MAX_PERIOD_MS)
+                    .suffix(" ms"),
+            )
+            .changed();
+            ui.end_row();
+            changed |= components::numeric_field(
+                ui,
+                "Samples / cycle",
+                egui::DragValue::new(&mut self.draft.slots).range(1..=MAX_GENERATOR_SLOTS),
+            )
+            .changed();
+            ui.end_row();
+            components::numeric_field(
+                ui,
+                "Start delay",
+                egui::DragValue::new(&mut self.draft.delay_ms)
+                    .range(0..=MAX_DELAY_MS)
+                    .suffix(" ms"),
+            );
+            ui.end_row();
+            ui.label("Repeat");
+            ui.horizontal(|ui| {
+                ui.add_enabled(
+                    !self.draft.continuous,
+                    egui::DragValue::new(&mut self.draft.cycles).range(1..=u32::MAX),
+                )
+                .on_hover_text("Number of cycles");
+                ui.checkbox(&mut self.draft.continuous, "Continuous");
+            });
+            ui.end_row();
+        });
+        match self.summary() {
+            Ok(summary) => {
+                ui.monospace(summary);
+            }
+            Err(reason) => {
+                ui.colored_label(ui.visuals().error_fg_color, reason);
+            }
+        }
+        changed
+    }
+
+    fn summary(&self) -> Result<String, &'static str> {
+        run_summary(
+            self.draft.period_ms,
+            self.draft.slots,
+            self.cycle_count(),
+            self.draft.delay_ms,
+        )
+    }
+
+    fn cycle_count(&self) -> u32 {
+        if self.draft.continuous {
+            0
+        } else {
+            self.draft.cycles
+        }
+    }
+
+    fn editor(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = self.timing(ui);
+        ui.separator();
+        ui.strong("Waveform");
+        let index = &mut self.draft.preview_signal;
+        let width = ui.available_width();
+        let name = &self.draft.waves[*index].name;
+        egui::ComboBox::from_id_salt("edit-signal")
+            .width(width)
+            .truncate()
+            .selected_text(format!(
+                "{} / {}   {}",
+                *index + 1,
+                self.draft.waves.len(),
+                name
+            ))
+            .show_ui(ui, |ui| {
+                for (i, wave) in self.draft.waves.iter().enumerate() {
+                    ui.selectable_value(index, i, format!("{} · {}", wave.name, wave.kind.label()));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Select a signal to edit and inspect. All signals are encoded together.",
+            );
+        let wave = &mut self.draft.waves[*index];
+        if let Some(def) = self
+            .source
+            .as_ref()
+            .and_then(|row| row.dbc.as_ref())
+            .and_then(|dbc| {
+                dbc.message
+                    .signals
+                    .iter()
+                    .find(|signal| signal.name == wave.name)
+            })
+        {
+            if def.minimum != 0.0 || def.maximum != 0.0 {
+                ui.weak(format!(
+                    "DBC range  {} … {} {}",
+                    def.minimum, def.maximum, wave.unit
+                ));
+            }
+        }
+        changed |= ui
+            .push_id(*index, |ui| wave.show(ui, self.draft.slots))
+            .inner;
+        changed
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Cycle preview");
+            ui.weak("Requested values · one cycle");
+        });
+        if let Some(error) = &self.error {
+            components::status(ui, StatusKind::Error, error);
+            return;
+        }
+        let Some(program) = &self.preview else {
+            ui.spinner();
+            ui.label("Validating samples…");
+            return;
+        };
+        chart::show(
+            ui,
+            program,
+            self.draft.preview_signal,
+            &mut self.draft.preview_slot,
+        );
+        if let Some(sample) = program.sample(self.draft.preview_slot) {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Payload");
+                ui.monospace(format!(
+                    "DLC {} · {} bytes",
+                    sample.frame.dlc(),
+                    sample.frame.data_len()
+                ));
+                if components::icon_button(
+                    ui,
+                    ButtonKind::Quiet,
+                    ToolbarIcon::Copy,
+                    "Copy hex",
+                    true,
+                )
+                .clicked()
+                {
+                    ui.ctx().copy_text(hex(sample.frame.data()));
+                }
+            });
+            ui.monospace(hex(sample.frame.data()));
+            ui.collapsing("All signal values", |ui| {
+                for (signal, value) in program.signals().iter().zip(sample.values) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&signal.name);
+                        ui.monospace(format!("{value} {}", signal.unit));
+                    });
+                }
+            });
+        }
+    }
+
+    // Only the latest draft may become startable. A pending compile finishes
+    // normally and poll_preview discards its result if the revision changed.
+    fn update_preview(&mut self, ui: &egui::Ui, changed: bool) {
+        let now = ui.input(|input| input.time);
+        if changed {
+            for wave in &mut self.draft.waves {
+                wave.phase = wave.phase.min(self.draft.slots - 1);
+                wave.at = wave.at.min(if wave.kind == Kind::Step {
+                    self.draft.slots - 1
+                } else {
+                    self.draft.slots
+                });
+            }
+            self.invalidate();
+            self.due = now + 0.15;
+        }
+        if self.pending.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        } else if self.preview.is_none() && self.error.is_none() {
+            if now < self.due {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(self.due - now));
+            } else if let Err(error) = self.begin_preview() {
+                self.error = Some(error);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -345,161 +623,183 @@ impl GeneratorPanel {
         status: &TxStatus,
     ) -> Option<TxCommand> {
         self.poll_preview();
-        if self.pending.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        self.saved
+            .retain(|id, _| rows.iter().any(|row| row.id == *id));
+        let Some(first) = rows.iter().find(|row| row.dbc.is_some()) else {
+            self.bind(None);
+            ui.strong("Choose a DBC message");
+            ui.label("Use Add DBC message above to create a signal generator. Preview works without a measurement.");
+            return None;
+        };
+        if !rows
+            .iter()
+            .any(|r| r.dbc.is_some() && self.selected == Some(r.id))
+        {
+            self.selected = Some(first.id);
         }
-        ui.collapsing("Signal generator", |ui| {
-            ui.label("Select a DBC send row and build a preview. Preview does not transmit.");
-            let label = rows
-                .iter()
-                .find(|row| Some(row.id) == self.selected && row.dbc.is_some())
-                .map_or("Select DBC row", |row| row.name.as_str());
-            egui::ComboBox::from_id_salt("generator-row")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for row in rows.iter().filter(|row| row.dbc.is_some()) {
-                        ui.selectable_value(&mut self.selected, Some(row.id), &row.name);
-                    }
-                });
-            let row = rows.iter().find(|row| Some(row.id) == self.selected && row.dbc.is_some());
-            self.bind(row);
-            let Some(row) = row else {
-                if !rows.iter().any(|row| row.dbc.is_some()) {
-                    ui.label("Add a DBC message to the Send list first.");
+        let label =
+            |row: &SendRow| format!("{} · 0x{} · CAN {}", row.name, row.id_text, row.channel + 1);
+        let selected = rows.iter().find(|r| self.selected == Some(r.id))?;
+        egui::ComboBox::from_id_salt("generator-row")
+            .width(ui.available_width().min(440.0))
+            .truncate()
+            .selected_text(label(selected))
+            .show_ui(ui, |ui| {
+                for row in rows.iter().filter(|row| row.dbc.is_some()) {
+                    ui.selectable_value(&mut self.selected, Some(row.id), label(row));
                 }
-                return None;
-            };
-            let current = binding_current(row, library);
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Sample interval");
-                changed |= ui.add(egui::DragValue::new(&mut self.period_ms)
-                    .range(1..=MAX_PERIOD_MS).suffix(" ms")).changed();
-                ui.label("Samples/cycle");
-                changed |= ui.add(egui::DragValue::new(&mut self.slots)
-                    .range(1..=MAX_GENERATOR_SLOTS)).changed();
-                ui.label("Cycles (0 = continuous)");
-                ui.add(egui::DragValue::new(&mut self.cycles));
-                ui.label("Initial delay");
-                ui.add(egui::DragValue::new(&mut self.delay_ms).range(0..=MAX_DELAY_MS).suffix(" ms"));
             });
-            let timing = run_summary(self.period_ms, self.slots, self.cycles, self.delay_ms);
-            match &timing {
-                Ok(summary) => { ui.monospace(summary.as_str()); }
-                Err(reason) => { ui.colored_label(ui.visuals().error_fg_color, *reason); }
-            }
-            for (index, wave) in self.waves.iter_mut().enumerate() {
-                ui.push_id(index, |ui| {
-                    changed |= wave.show(ui, self.slots);
-                });
-            }
-            if changed {
-                self.invalidate();
-            }
-            if !current {
-                self.preview = None;
-                ui.colored_label(ui.visuals().error_fg_color, "DBC binding changed, was disabled, or is outside this channel. Add the current DBC row again.");
-            }
-            if self.waves.is_empty() {
-                ui.label("No usable active signals. Set the DBC multiplexor and active signals in the Send row.");
-            }
-            if ui.add_enabled(
-                current && self.pending.is_none() && !self.waves.is_empty(),
-                icon_button(ToolbarIcon::Reveal, "Build generator preview"),
-            ).clicked() {
-                self.invalidate();
-                if let Err(error) = self.begin_preview() {
-                    self.error = Some(error);
-                }
-            }
-            if self.pending.is_some() {
-                ui.label("Compiling preview…");
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if let Some(program) = &self.preview {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{} validated samples", program.len()));
-                    ui.label("Preview slot");
-                    ui.add(egui::DragValue::new(&mut self.preview_slot).range(0..=program.len()-1));
-                });
-                preview_chart(ui, program, &mut self.preview_signal, &mut self.preview_slot);
-                if let Some(sample) = program.sample(self.preview_slot) {
-                    ui.label(format!("Offset {:.3} ms · DLC {} · {} bytes", sample.offset.as_secs_f64()*1000.0, sample.frame.dlc(), sample.frame.data_len()));
-                    ui.monospace(hex(sample.frame.data()));
-                    for (signal, value) in program.signals().iter().zip(sample.values) {
-                        ui.label(format!("{}: {value:.6} {}", signal.name, signal.unit));
+        let row = rows.iter().find(|r| self.selected == Some(r.id))?;
+        self.bind(Some(row));
+        let current = binding_current(row, library);
+        let active = status
+            .active
+            .iter()
+            .find(|job| job.row == row.id && job.generator);
+        let channel = active.map_or(row.channel, |job| job.channel);
+        let problem = link.and_then(|link| link.target().channel_problem(channel));
+        let running = status
+            .rows
+            .get(&row.id)
+            .is_some_and(|s| s.state == RowState::Running);
+        let reason = if !current {
+            Some("DBC unavailable for this channel. Check the message in the Send list.")
+        } else if !row.enabled {
+            Some("Enable this row in the Send list.")
+        } else if let Some(reason) = problem.as_deref() {
+            Some(reason)
+        } else if link.is_none() || !armed {
+            Some("Start a measurement to send.")
+        } else if running && active.is_none() {
+            Some("Stop the existing Send job before starting this generator.")
+        } else {
+            None
+        };
+        if let Some(link) = link {
+            match link.target() {
+                crate::send_engine::TxTarget::Physical { channels } => {
+                    if let Some(device) = channels.iter().find(|c| c.channel == channel) {
+                        components::status(ui, StatusKind::Warning, &format!("Live hardware · CAN {} · {} · Start and Resume transmit on the physical bus.", channel + 1, device.label));
                     }
                 }
-            }
-            let running = status.rows.get(&row.id).is_some_and(|s| s.state == RowState::Running);
-            let active = status.active.iter().find(|job| job.row == row.id && job.generator);
-            let channel = active.map_or(row.channel, |job| job.channel);
-            let problem = link.and_then(|link| link.target().channel_problem(channel));
-            let ready = armed && row.enabled && current && link.is_some() && problem.is_none();
-            if let Some(reason) = problem {
-                ui.colored_label(ui.visuals().error_fg_color, reason);
-            } else if let Some(link) = link {
-                match link.target() {
-                    crate::send_engine::TxTarget::Physical { channels } => {
-                        if let Some(device) = channels.iter().find(|c| c.channel == channel) {
-                            ui.colored_label(ui.visuals().warn_fg_color, format!("Live hardware · CAN {} · {} · Start and Resume transmit on the physical bus.", channel + 1, device.label));
-                        }
-                    }
-                    crate::send_engine::TxTarget::Virtual => {
-                        ui.label(format!("Virtual CAN {}", channel + 1));
-                    }
+                crate::send_engine::TxTarget::Virtual => {
+                    ui.label(format!("Virtual CAN {}", channel + 1));
                 }
             }
-            let startable = ready && !running && active.is_none() && self.preview.is_some() && timing.is_ok();
+        }
+        let mut command = None;
+        let mut start = false;
+        let timing = self.summary();
+        ui.horizontal_wrapped(|ui| {
             if let Some(job) = active {
                 let state = if job.paused { "Paused" } else { "Running" };
-                ui.strong(format!("{state} · generator #{}", job.id));
-                ui.label("Edits apply on the next start. Resume continues the original pattern.");
-            } else if self.preview.is_some() && !ready {
-                ui.label("Enable the row and start a measurement with TX available on its channel.");
-            }
-            let mut command = None;
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(startable, icon_button(ToolbarIcon::Start, "Start generator")).clicked() {
-                    if let Some(program) = &self.preview {
-                        command = Some(TxCommand::Start {
-                            row: row.id,
-                            job: RowJob::Generator {
-                                program: program.clone(),
-                                run: GeneratorRun {
-                                    initial_delay: Duration::from_millis(self.delay_ms),
-                                    cycles: NonZeroU32::new(self.cycles),
-                                },
-                            },
-                        });
+                ui.strong(format!("{state} · #{}", job.id));
+                if job.paused {
+                    if components::icon_button(
+                        ui,
+                        ButtonKind::Primary,
+                        ToolbarIcon::Resume,
+                        "Resume",
+                        reason.is_none(),
+                    )
+                    .clicked()
+                    {
+                        command = Some(TxCommand::ResumeGenerator(row.id, job.id));
                     }
+                } else if components::icon_button(
+                    ui,
+                    ButtonKind::Secondary,
+                    ToolbarIcon::Freeze,
+                    "Pause",
+                    link.is_some(),
+                )
+                .clicked()
+                {
+                    command = Some(TxCommand::PauseGenerator(row.id, job.id));
                 }
-                if let Some(job) = active {
-                    if job.paused {
-                        if ui.add_enabled(ready, icon_button(ToolbarIcon::Resume, "Resume generator")).clicked() {
-                            command = Some(TxCommand::ResumeGenerator(row.id, job.id));
-                        }
-                    } else if ui.add_enabled(link.is_some(), icon_button(ToolbarIcon::Freeze, "Pause generator")).clicked() {
-                        command = Some(TxCommand::PauseGenerator(row.id, job.id));
-                    }
-                }
-                if ui.add_enabled(link.is_some(), icon_button(ToolbarIcon::Stop, "Stop row")).clicked() {
+                if components::icon_button(
+                    ui,
+                    ButtonKind::Destructive,
+                    ToolbarIcon::Stop,
+                    "Stop",
+                    link.is_some(),
+                )
+                .clicked()
+                {
                     command = Some(TxCommand::Stop(row.id));
                 }
-            });
-            if let Some(status) = status.rows.get(&row.id) {
-                if active.is_none() {
-                    ui.label(format!("Row {:?}", status.state));
-                }
-                ui.monospace(format!("Requested {} · confirmed {} · late {} · skipped {} · failed {}", status.requested, status.confirmed, status.late, status.missed, status.failed));
-                if let Some(error) = &status.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+            } else {
+                let ready = reason.is_none() && self.preview.is_some() && timing.is_ok();
+                start = components::icon_button(
+                    ui,
+                    ButtonKind::Primary,
+                    ToolbarIcon::Start,
+                    "Start generator",
+                    ready,
+                )
+                .clicked();
             }
-            command
-        }).body_returned.flatten()
+            if let Some(reason) = reason {
+                ui.weak(reason);
+            }
+            if let Some(s) = status.rows.get(&row.id) {
+                if active.is_none() {
+                    ui.label(format!("{:?}", s.state));
+                }
+                ui.monospace(format!(
+                    "{} requested · {} confirmed · {} late · {} skipped · {} failed",
+                    s.requested, s.confirmed, s.late, s.missed, s.failed
+                ));
+            }
+        });
+        if let Some(error) = status.rows.get(&row.id).and_then(|s| s.error.as_ref()) {
+            components::status(ui, StatusKind::Error, error);
+        }
+        if active.is_some() {
+            ui.weak("Edits apply on the next start. Resume keeps the original waveform.");
+        }
+        ui.separator();
+        if self.draft.waves.is_empty() {
+            ui.label(
+                self.error
+                    .as_deref()
+                    .unwrap_or("Set active signals in the Send list."),
+            );
+            return command;
+        }
+        if !current {
+            self.preview = None;
+            return command;
+        }
+        let layout = |editor: &mut Self, ui: &mut egui::Ui| {
+            let changed = editor.editor(ui);
+            editor.update_preview(ui, changed);
+        };
+        if ui.available_width() >= 660.0 {
+            ui.columns(2, |cols| {
+                layout(self, &mut cols[0]);
+                self.preview_ui(&mut cols[1]);
+            });
+        } else {
+            layout(self, ui);
+            ui.separator();
+            self.preview_ui(ui);
+        }
+        // Committing a focused value can invalidate the preview on the same
+        // frame as the click. Only send the validated, still-visible draft.
+        if start && self.summary().is_ok() {
+            return Some(TxCommand::Start {
+                row: row.id,
+                job: RowJob::Generator {
+                    program: self.preview.clone()?,
+                    run: GeneratorRun {
+                        initial_delay: Duration::from_millis(self.draft.delay_ms),
+                        cycles: NonZeroU32::new(self.cycle_count()),
+                    },
+                },
+            });
+        }
+        command
     }
 }
 
@@ -522,70 +822,8 @@ fn run_summary(
     if duration_ms + delay_ms > u64::MAX / 1_000_000 {
         return Err("Run exceeds the scheduler clock range. Reduce the interval or cycles.");
     }
-    Ok(format!(
-        "{cycle_ms} ms/cycle · {count} samples · {duration_ms} ms plus delay"
-    ))
-}
-
-/// Plot one requested column from the validated cycle, never live TX results.
-/// The keyboard-editable slot field and the chart share one cursor.
-fn preview_chart(
-    ui: &mut egui::Ui,
-    program: &CompiledGenerator,
-    column: &mut usize,
-    slot: &mut usize,
-) {
-    let signals = program.signals();
-    egui::ComboBox::from_id_salt("preview-signal")
-        .selected_text(&signals[*column].name)
-        .show_ui(ui, |ui| {
-            for (i, signal) in signals.iter().enumerate() {
-                ui.selectable_value(column, i, &signal.name);
-            }
-        });
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(1.0), 80.0),
-        egui::Sense::click_and_drag(),
-    );
-    let last = program.len() - 1;
-    if let Some(pos) = response.interact_pointer_pos() {
-        let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        *slot = (fraction * last as f32).round() as usize;
-    }
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let values = (0..program.len()).filter_map(|i| program.sample(i).map(|s| s.values[*column]));
-    let (low, high) = values
-        .clone()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), value| {
-            (lo.min(value), hi.max(value))
-        });
-    let x = |i: usize| rect.left() + rect.width() * i as f32 / last.max(1) as f32;
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-    painter.vline(
-        x(*slot),
-        rect.y_range(),
-        egui::Stroke::new(1.0, ui.visuals().text_color()),
-    );
-    let stroke = egui::Stroke::new(1.5, ui.visuals().hyperlink_color);
-    if low == high {
-        painter.hline(rect.x_range(), rect.center().y, stroke);
-    } else if (high - low).is_finite() {
-        let points = values
-            .enumerate()
-            .map(|(i, value)| {
-                let frac = ((value - low) / (high - low)) as f32;
-                egui::pos2(x(i), rect.bottom() - 2.0 - frac * (rect.height() - 4.0))
-            })
-            .collect();
-        painter.add(egui::Shape::line(points, stroke));
-    }
-    ui.monospace(format!(
-        "Requested range {low} … {high} {}",
-        signals[*column].unit
-    ));
+    let total = duration_ms + delay_ms;
+    Ok(format!("{count} samples · {total} ms total"))
 }
 
 fn binding_current(row: &SendRow, library: &DbcLibrary) -> bool {
@@ -613,7 +851,7 @@ mod tests {
     #[test]
     fn run_summary_handles_continuous_and_rejects_counter_or_clock_overflow() {
         assert!(run_summary(10, 100, 0, 0).unwrap().contains("continuous"));
-        assert!(run_summary(10, 100, 3, 5).unwrap().contains("3000 ms"));
+        assert!(run_summary(10, 100, 3, 5).unwrap().contains("3005 ms"));
         assert!(run_summary(1, 2, u32::MAX, 0).is_err());
         assert!(run_summary(MAX_PERIOD_MS, 1, u32::MAX, 0).is_err());
     }
@@ -660,5 +898,109 @@ mod tests {
         assert!(!binding_current(&row, &library));
         library.remove(id);
         assert!(!binding_current(&row, &library));
+    }
+    #[test]
+    fn switching_messages_keeps_each_draft_but_never_reuses_a_compiled_run() {
+        let entry = import_text(
+            DbcLibrary::default().allocate_id(),
+            "demo".into(),
+            None,
+            DEMO_DBC,
+            false,
+        )
+        .unwrap();
+        let message = &entry.messages[0];
+        let mut first = SendRow::from_dbc(
+            1,
+            DbcBinding::new("demo".into(), message.can_id, Arc::clone(&message.message)),
+        );
+        let second = first.duplicate(2);
+        let mut panel = GeneratorPanel::default();
+        panel.bind(Some(&first));
+        panel.draft.slots = 15;
+        panel.draft.continuous = true;
+        panel.draft.waves[0].kind = Kind::Samples;
+        panel.draft.waves[0].samples = "1, 2".into();
+        assert!(panel.begin_preview().unwrap_err().contains("15 samples"));
+        panel.bind(Some(&second));
+        assert_eq!(panel.draft.slots, 100);
+        assert_eq!(panel.cycle_count(), 1);
+        first.enabled = false;
+        panel.bind(Some(&first));
+        assert_eq!(panel.draft.slots, 15);
+        assert_eq!(panel.cycle_count(), 0);
+        assert_eq!(panel.draft.waves[0].samples, "1, 2");
+        assert!(panel.preview.is_none());
+        assert!(panel.error.is_none());
+        first.dbc.as_mut().unwrap().values[0].1 = 4.0;
+        panel.bind(Some(&first));
+        assert_eq!(panel.draft.waves[0].kind, Kind::Constant);
+        assert_eq!(panel.draft.waves[0].a, 4.0);
+    }
+
+    #[test]
+    fn generator_layout_supports_compact_and_wide_offline_previews() {
+        use crate::design_system::{self, Density};
+        let mut library = DbcLibrary::default();
+        let entry =
+            import_text(library.allocate_id(), "demo".into(), None, DEMO_DBC, false).unwrap();
+        let message = &entry.messages[0];
+        let row = SendRow::from_dbc(
+            1,
+            DbcBinding::new("demo".into(), message.can_id, Arc::clone(&message.message)),
+        );
+        library.add(entry, ChannelScope::All).unwrap();
+        let mut panel = GeneratorPanel::default();
+        panel.bind(Some(&row));
+        panel.draft.waves[0].kind = Kind::Sine;
+        panel.draft.waves[0].a = 55.0;
+        panel.draft.waves[0].b = 35.0;
+        panel.begin_preview().unwrap();
+        let (_, rx) = panel.pending.take().unwrap();
+        panel.preview = Some(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap());
+        panel.draft.preview_slot = 25;
+        for (width, theme, density) in [
+            (340, egui::Theme::Light, Density::Comfortable),
+            (820, egui::Theme::Dark, Density::Compact),
+        ] {
+            let ctx = egui::Context::default();
+            design_system::configure_theme(&ctx);
+            ctx.set_theme(theme);
+            design_system::configure_density(&ctx, density);
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width as f32, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                        design_system::native_scope(ui, |ui| {
+                            let available = ui.available_width();
+                            assert!(panel
+                                .show(
+                                    ui,
+                                    None,
+                                    &library,
+                                    std::slice::from_ref(&row),
+                                    false,
+                                    &TxStatus::default()
+                                )
+                                .is_none());
+                            assert!(
+                                ui.min_rect().width() <= available + 1.0,
+                                "width {} exceeded {available}",
+                                ui.min_rect().width()
+                            );
+                        });
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            assert!(panel.preview.is_some());
+            assert_eq!(panel.draft.preview_slot, 25);
+        }
     }
 }

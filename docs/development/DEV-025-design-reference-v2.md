@@ -239,3 +239,9 @@ Evidence: `canexus-project` tests (new minimize/restore/delete and persistence/v
 ## Database widget production polish (DEV-025 / DEV-029)
 
 PR #500 replaces the initial form list with the production Database workspace, channel-local priority table, library metadata, shared native chrome, search and status filters, and Inspector integration. UI state belongs to the widget; the project draft and runtime activation remain shared. Unassigned resources are imported for inspection without a decoder slot. Collision indicators use the enabled draft's independent channel priority, keyed by immutable parsed generations; no raw traffic is mutated. File replacement retains assignment priority; reload is explicit and refuses dirty database/channel drafts. All persistent edits still use Save Project. The native X11 evidence fixture runs the production binary with real project/page/DBC files and checks scoped/global activation without manifest writes; the screenshot sidecars record exact build, theme, density, scale, dimensions and fixture state. Native visual review, keyboard/DPI and platform gates must pass before any qualification claim.
+
+### DEV-014 Signal Generator
+
+The Send panel uses shared V2 controls, density, typography and signal colors. The Generator view pairs one signal editor with its requested waveform and encoded bytes. Below 660 logical points the editor stacks above the chart. The generator and Send list share a DBC picker and measurement controls. Compared with the Interactive Generator reference, this waveform editor uses the available panel width and keeps the message list in the adjacent view.
+
+Linux headless egui checks covered 340-point light/comfortable and 820-point dark/compact layouts with the demo DBC. The editor fit both widths. These checks cover component geometry and offline behavior. Native DPI, detached windows and assistive technology still need manual qualification.

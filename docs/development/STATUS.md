@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-014 — Signal Generator usability (In Progress)
+
+Codex on `feat/DEV-014-generator-workbench`, base `59bb257` (refreshed from `bbec13c`), owns Send panel generator editor and preview for REQ-GEN-001/002/005/006. Reuses the existing DEV-012/014 scheduler, HAL and V2 Send theme. Linux headless egui checks covered narrow light and wide dark rendering, cursor selection, separate drafts and stale preview rejection. Native qualification pending.
+
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
 - In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
@@ -25,7 +29,7 @@
 
 ## DEV-014 — Hardware signal generator (In Progress)
 
-Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Physical bench acceptance remains open.
+Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Merged in #530 at `24c84ba` with passing Windows and Linux PR and main checks. Physical bench acceptance remains open.
 
 ## DEV-014 — Signal Generator lifecycle (In Progress)
 

@@ -556,6 +556,7 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             for (icon, label, enabled) in [
+                (ToolbarIcon::Pulse, "Signal generator", true),
                 (ToolbarIcon::Older, "Older", true),
                 (ToolbarIcon::Newer, "Newer", true),
                 (ToolbarIcon::Refresh, "Refresh", true),
