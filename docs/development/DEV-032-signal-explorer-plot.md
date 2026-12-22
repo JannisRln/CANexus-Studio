@@ -16,7 +16,7 @@ First increment of DBC import -> decoding -> signal store -> plot in the egui de
 ## Design
 
 - Hooks: `capture.rs` offers each delivered batch next to the recorder tap; `OfflinePlayer::poll` offers replayed frames and resets the store on seek. Only the active origin (live or replay) is decoded; switching clears samples. A new capture or replay source also resets.
-- Bounds: 16 signals, 16384 samples each, 64 queued chunks, 16 DBC files, 20000 tree rows. Counters: queue-dropped frames, ring-evicted samples, decode errors (stored as invalid samples), out-of-order frames, clock mismatches.
+- Bounds: 32 signals per display, 16384 samples each, 64 queued chunks, 16 DBC files, 20000 tree rows. Counters: queue-dropped frames, ring-evicted samples, decode errors (stored as invalid samples), out-of-order frames, clock mismatches.
 - Time is seconds since the first frame of the epoch in one clock domain; other domains are counted, not plotted.
 - Channel scope: the selection names a signal; one series is created per observed (source, channel), so frames of different channels never interleave (REQ-DBC-008). The Explorer lists each bus as `@srcN/chM`; at most 64 series.
 - Replay time is the recording timeline relative to its start, so it stays stable across seeks. Samples older than 1 s of data time or an idle source (wall clock) are stale.

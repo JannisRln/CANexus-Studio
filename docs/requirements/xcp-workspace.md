@@ -37,6 +37,8 @@ Signal picker (2026-12-22, follows [DEV-DEC-056](../development/DECISIONS.md)): 
 
 Owner amendment 2026-12-22 ([DEV-DEC-066](../development/DECISIONS.md)): in REQ-XCP-UX-004/005, function variables without a fixed address (stack, register) are listed only after an explicit opt-in in the Symbol Explorer. Static function variables stay listed like global ones; other non-addressable symbols remain visible with reasons.
 
+Owner amendment 2026-12-22 ([DEV-DEC-067](../development/DECISIONS.md)): in REQ-XCP-UX-004/005, an array or struct can be added to a plot or value display as a whole. Array elements are chosen as checked index ranges and resolved to exact paths before any binding is created; selections beyond the signal limit are refused. The search options are shown inside the search field.
+
 ## Accepted modular project requirements (cross-module, P0)
 
 Extend ADR-014's page discovery to optional ECU definitions, alias groups, semantic metadata groups, calibration datasets and measurement profiles, with script/test discovery coordinated through their existing approved runtime/discovery contracts. Other modules use the same typed resource/discovery and persistence infrastructure where applicable.
