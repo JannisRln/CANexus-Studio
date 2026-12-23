@@ -163,9 +163,22 @@ impl DbcEntry {
         if self.j1939.is_empty() {
             return FrameMatch::None;
         }
-        let Some((pgn, sender)) = parameter_group(can_id) else {
-            return FrameMatch::None;
-        };
+        match parameter_group(can_id) {
+            Some((pgn, sender)) => self.group_match(pgn, sender),
+            None => FrameMatch::None,
+        }
+    }
+
+    /// Whether the DBC declares at least one J1939 message.
+    #[must_use]
+    pub fn is_j1939(&self) -> bool {
+        !self.j1939.is_empty()
+    }
+
+    /// Finds the J1939 message for a parameter group from `sender`, e.g. of a
+    /// reassembled payload, which has no CAN identifier of its own.
+    #[must_use]
+    pub fn group_match(&self, pgn: Pgn, sender: u8) -> FrameMatch<'_> {
         let start = self.j1939.partition_point(|entry| entry.0 < pgn.raw());
         let group = &self.j1939[start..];
         let group = &group[..group.partition_point(|entry| entry.0 == pgn.raw())];
