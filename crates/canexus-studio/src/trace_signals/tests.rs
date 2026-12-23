@@ -673,3 +673,99 @@ fn raw_cells_show_exact_signal_bits_and_position() {
     assert!(raw.1.contains("payload too short"));
     assert_eq!(bits.0, "0|16");
 }
+
+fn j1939_slot(id: u64, messages: &[(u32, &str)]) -> DbcSlot {
+    let mut text: String = messages
+        .iter()
+        .map(|(id, name)| {
+            format!(
+                "BO_ {} {name}: 8 ECU\n SG_ Speed : 0|8@1+ (2,0) [0|500] \"rpm\" ECU\n\n",
+                id | 0x8000_0000
+            )
+        })
+        .collect();
+    text.push_str("BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n");
+    DbcSlot {
+        entry: Arc::new(
+            import_text(
+                DbcSourceId::new(id),
+                format!("j{id}.dbc"),
+                None,
+                &text,
+                false,
+            )
+            .unwrap(),
+        ),
+        scope: ChannelScope::All,
+        enabled: true,
+    }
+}
+
+fn extended_event(id: u32) -> Observed<CanFrame> {
+    let mut event = event(0x100, 0, &[5; 8]);
+    event.value = CanFrame::new(
+        CanId::extended(id).unwrap(),
+        CanFrameFlags::CLASSIC,
+        8,
+        &[5; 8],
+    )
+    .unwrap();
+    event
+}
+
+#[test]
+fn a_j1939_frame_of_another_sender_decodes_and_names_its_definition() {
+    let set = vec![j1939_slot(1, &[(0x18F0_0400, "Eec1")])];
+    let own = extended_event(0x18F0_0400);
+    let other = extended_event(0x0CF0_0421);
+    for frame in [&own, &other] {
+        let (message, _, signals) = entries(decode_frame(&set, frame, 8));
+        assert_eq!(message, "Eec1");
+        assert_eq!(signals[0].line(), "Speed = 10 rpm");
+    }
+    assert_eq!(pgn_note(&set, &own), None);
+    assert_eq!(not_measured(&set, &own), None);
+    assert_eq!(
+        pgn_note(&set, &other).unwrap(),
+        "Matched by PGN 0xF004; the DBC defines 0x18F00400x"
+    );
+    assert!(not_measured(&set, &other).unwrap().contains("0x18F00400x"));
+    assert!(signal_hint(&set, &own).ends_with("Graphics or Numeric"));
+    assert!(signal_hint(&set, &other).ends_with("only the DBC identifier"));
+
+    // A filter or focus made from the frame refers to the definition.
+    let target = signal_target(&other, &set, "Speed").unwrap();
+    assert_eq!((target.id, target.extended), (0x18F0_0400, true));
+    let focus = SignalFocus::new(&other, &set, "Speed").unwrap();
+    assert_eq!(focus.resolve(&other, &set).unwrap().1.name, "Speed");
+    assert!(focus.resolve(&own, &[]).is_none());
+}
+
+#[test]
+fn an_ambiguous_parameter_group_falls_through_to_the_next_dbc() {
+    let frame = extended_event(0x18F0_0421);
+    let mut set = vec![j1939_slot(
+        1,
+        &[(0x18F0_0400, "Engine"), (0x18F0_040F, "Retarder")],
+    )];
+    assert!(matches!(
+        decode_frame(&set, &frame, 8),
+        FrameSignals::NoMatch
+    ));
+    assert_eq!(
+        pgn_note(&set, &frame).unwrap(),
+        "j1.dbc has 2 messages for PGN 0xF004, but not exactly one for this sender"
+    );
+    set.push(j1939_slot(2, &[(0x18F0_0403, "Transmission")]));
+    assert_eq!(entries(decode_frame(&set, &frame, 8)).0, "Transmission");
+    assert_eq!(alternative_count(&set, &frame), 0);
+
+    // An unambiguous sender keeps the higher priority, with an alternative.
+    let engine = extended_event(0x0CF0_0400);
+    assert_eq!(entries(decode_frame(&set, &engine, 8)).0, "Engine");
+    let alternatives = alternative_frames(&set, &engine, 8);
+    assert_eq!(
+        entries(alternatives.into_iter().next().unwrap()).0,
+        "Transmission"
+    );
+}

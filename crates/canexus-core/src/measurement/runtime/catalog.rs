@@ -6,6 +6,7 @@ use crate::{
         DbcCatalog, DbcChannel, DbcSource, DbcSourceId,
     },
     event::ChannelId,
+    protocol_plugin::j1939::{Header, Pgn},
     SourceId,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -64,6 +65,9 @@ pub struct DbcMessageRef {
     /// Validated `GenMsgCycleTime` period, if the DBC declares one
     /// (DEV-032 message timing).
     pub cycle_time: Option<std::time::Duration>,
+    /// Parameter group of a message the DBC declares as J1939. Frames of the
+    /// same group from other senders use this definition too (DEV-046).
+    pub pgn: Option<Pgn>,
     /// One-based line of the `BO_` declaration; 0 when unknown.
     pub line: usize,
     /// Description from the first valid `CM_ BO_` declaration.
@@ -90,6 +94,32 @@ impl DbcMessageRef {
     }
 }
 
+/// How one DBC defines a received frame.
+#[derive(Clone, Copy, Debug)]
+pub enum FrameMatch<'a> {
+    /// The DBC does not define the frame.
+    None,
+    /// A message with exactly this identifier.
+    Exact(&'a DbcMessageRef),
+    /// The only J1939 message for this parameter group, or for this group and
+    /// sender; priority, sender or destination differ.
+    Pgn(&'a DbcMessageRef),
+    /// Several J1939 messages share the parameter group and none is the only
+    /// one for this sender, so no definition is chosen.
+    AmbiguousPgn(Pgn, usize),
+}
+
+impl<'a> FrameMatch<'a> {
+    /// The chosen definition, if any.
+    #[must_use]
+    pub const fn message(self) -> Option<&'a DbcMessageRef> {
+        match self {
+            Self::Exact(message) | Self::Pgn(message) => Some(message),
+            Self::None | Self::AmbiguousPgn(..) => None,
+        }
+    }
+}
+
 /// Immutable result of importing one DBC file.
 #[derive(Clone, Debug)]
 pub struct DbcEntry {
@@ -101,6 +131,9 @@ pub struct DbcEntry {
     pub path: Option<PathBuf>,
     /// Messages sorted by identifier.
     pub messages: Arc<[DbcMessageRef]>,
+    /// Parameter group, sender and message index of every J1939 message,
+    /// sorted for lookup by group and by group and sender.
+    j1939: Arc<[(u32, u8, usize)]>,
     signal_count: usize,
     /// Import findings, at most the core limit.
     pub diagnostics: Arc<[DbcDiagnostic]>,
@@ -120,7 +153,38 @@ impl DbcEntry {
         self.signal_count
     }
 
-    /// Finds a message by identifier.
+    /// Finds the definition of a received frame: the exact identifier first,
+    /// then the parameter group of messages the DBC declares as J1939.
+    #[must_use]
+    pub fn frame_match(&self, can_id: CanId) -> FrameMatch<'_> {
+        if let Some(message) = self.message(can_id) {
+            return FrameMatch::Exact(message);
+        }
+        if self.j1939.is_empty() {
+            return FrameMatch::None;
+        }
+        let Some((pgn, sender)) = parameter_group(can_id) else {
+            return FrameMatch::None;
+        };
+        let start = self.j1939.partition_point(|entry| entry.0 < pgn.raw());
+        let group = &self.j1939[start..];
+        let group = &group[..group.partition_point(|entry| entry.0 == pgn.raw())];
+        let same_sender = &group[group.partition_point(|entry| entry.1 < sender)..];
+        let same_sender = &same_sender[..same_sender.partition_point(|entry| entry.1 == sender)];
+        match (group, same_sender) {
+            ([], _) => FrameMatch::None,
+            ([only], _) | (_, [only]) => FrameMatch::Pgn(&self.messages[only.2]),
+            _ => FrameMatch::AmbiguousPgn(pgn, group.len()),
+        }
+    }
+
+    /// Definition chosen by [`frame_match`](Self::frame_match).
+    #[must_use]
+    pub fn frame_message(&self, can_id: CanId) -> Option<&DbcMessageRef> {
+        self.frame_match(can_id).message()
+    }
+
+    /// Finds a message by its declared identifier.
     #[must_use]
     pub fn message(&self, can_id: CanId) -> Option<&DbcMessageRef> {
         self.messages
@@ -128,6 +192,15 @@ impl DbcEntry {
             .ok()
             .map(|index| &self.messages[index])
     }
+}
+
+/// Parameter group and sender of a J1939 identifier. Identifiers with the
+/// extended data page belong to other protocols and have none.
+fn parameter_group(id: CanId) -> Option<(Pgn, u8)> {
+    const EXTENDED_DATA_PAGE: u32 = 0x2_0000;
+    Header::decode(id)
+        .filter(|header| header.pgn.raw() & EXTENDED_DATA_PAGE == 0)
+        .map(|header| (header.pgn, header.source))
 }
 
 fn sort_key(id: CanId) -> (bool, u32) {
@@ -246,20 +319,25 @@ impl DbcLibrary {
     }
 }
 
-/// Index of the highest-priority enabled slot before `index` that defines
-/// `can_id` on an overlapping channel scope; its message hides this one.
+/// Index of the highest-priority enabled slot before `index` that interprets
+/// frames of `can_id` on an overlapping channel scope, by identifier or J1939
+/// parameter group; its message hides this one.
 #[must_use]
 pub fn shadowed_by(slots: &[DbcSlot], index: usize, can_id: CanId) -> Option<usize> {
     let scope = slots.get(index)?.scope;
     slots[..index].iter().position(|earlier| {
-        earlier.enabled && earlier.scope.overlaps(scope) && earlier.entry.message(can_id).is_some()
+        earlier.enabled
+            && earlier.scope.overlaps(scope)
+            && earlier.entry.frame_message(can_id).is_some()
     })
 }
 
 /// Index only the selected message identifiers for one runtime channel.
 ///
 /// Only DBCs whose scope applies to `channel` participate; disabled ones keep
-/// their position so priority is preserved.
+/// their position so priority is preserved. A higher-priority DBC that defines
+/// a selected identifier only by its J1939 parameter group takes precedence,
+/// as in the Trace.
 pub fn build_catalog(
     slots: &[DbcSlot],
     source: SourceId,
@@ -270,8 +348,8 @@ pub fn build_catalog(
     for slot in slots.iter().filter(|slot| slot.scope.applies_to(channel)) {
         let messages = selected
             .clone()
-            .filter_map(|id| slot.entry.message(id))
-            .map(|message| (message.can_id, Arc::clone(&message.message)));
+            .filter_map(|id| Some((id, slot.entry.frame_message(id)?)))
+            .map(|(id, message)| (id, Arc::clone(&message.message)));
         sources.push(
             DbcSource::new(slot.entry.id, slot.enabled, messages)
                 .map_err(|error| format!("{error:?}"))?,
@@ -313,6 +391,10 @@ pub fn import_text(
             DbcMessageRef {
                 can_id,
                 cycle_time: meta.and_then(|meta| meta.cycle_time),
+                pgn: meta
+                    .filter(|meta| meta.j1939)
+                    .and_then(|_| parameter_group(can_id))
+                    .map(|(pgn, _)| pgn),
                 line: meta.map_or(0, |meta| meta.line),
                 description: meta
                     .and_then(|meta| meta.description.as_deref())
@@ -323,6 +405,15 @@ pub fn import_text(
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
+    let mut j1939: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            let pgn = message.pgn?;
+            Some((pgn.raw(), Header::decode(message.can_id)?.source, index))
+        })
+        .collect();
+    j1939.sort_unstable();
     let signal_count = messages
         .iter()
         .map(|message| message.message.signals.len())
@@ -332,6 +423,7 @@ pub fn import_text(
         label,
         path,
         messages: messages.into(),
+        j1939: j1939.into(),
         signal_count,
         diagnostics: diagnostics.into(),
         diagnostics_truncated,
