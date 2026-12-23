@@ -26,6 +26,10 @@ pub const MAX_CYCLE_TIME_MS: i64 = 3_600_000;
 
 /// Name of the conventional message cycle-time attribute (milliseconds).
 pub const CYCLE_TIME_ATTRIBUTE: &str = "GenMsgCycleTime";
+/// Name of the conventional message frame-format attribute.
+pub const FRAME_FORMAT_ATTRIBUTE: &str = "VFrameFormat";
+/// Name of the conventional network protocol attribute.
+pub const PROTOCOL_ATTRIBUTE: &str = "ProtocolType";
 
 /// Object kind an attribute definition applies to.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -385,6 +389,26 @@ pub(crate) fn check_value(
                 label: labels[index].clone(),
             })
         }
+    }
+}
+
+/// Whether `VFrameFormat` or, for a message without one, `ProtocolType`
+/// declares a J1939 parameter group. The message attribute decides alone, so
+/// a J1939 network may still contain proprietary 29-bit messages.
+#[must_use]
+pub fn declares_j1939(
+    frame_format: Option<&DbcAttributeValue>,
+    protocol: Option<&DbcAttributeValue>,
+) -> bool {
+    let is = |value: &DbcAttributeValue, wanted: &str| match value {
+        DbcAttributeValue::Text(text) | DbcAttributeValue::Enum { label: text, .. } => {
+            text.eq_ignore_ascii_case(wanted)
+        }
+        _ => false,
+    };
+    match frame_format {
+        Some(format) => is(format, "J1939PG"),
+        None => protocol.is_some_and(|protocol| is(protocol, "J1939")),
     }
 }
 

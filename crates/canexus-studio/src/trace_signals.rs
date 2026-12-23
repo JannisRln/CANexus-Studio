@@ -27,7 +27,7 @@ use canexus_core::{
     SourceId,
 };
 
-use crate::dbc_library::{DbcMessageRef, DbcSlot};
+use crate::dbc_library::{DbcMessageRef, DbcSlot, FrameMatch};
 
 /// Most frames expanded at once in one view; the oldest expansion is dropped.
 pub(crate) const MAX_EXPANDED: usize = 64;
@@ -58,8 +58,8 @@ pub(crate) const DISCLOSURE_WIDTH: f32 = 22.0;
 pub(crate) type FrameKey = (SourceId, u64);
 
 /// First enabled DBC in priority order whose scope covers `channel` and that
-/// defines `id`; the one rule shared by the Name column, the Signals catalog,
-/// the Inspector and expanded rows.
+/// defines `id`, by identifier or J1939 parameter group; the one rule shared
+/// by the Name column, the Signals catalog, the Inspector and expanded rows.
 pub(crate) fn find_message(
     slots: &[DbcSlot],
     channel: ChannelId,
@@ -68,7 +68,68 @@ pub(crate) fn find_message(
     slots
         .iter()
         .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
-        .find_map(|slot| slot.entry.message(id).map(|message| (slot, message)))
+        .find_map(|slot| slot.entry.frame_message(id).map(|message| (slot, message)))
+}
+
+/// `0x18F00400x` or `0x123`.
+fn id_text(id: CanId) -> String {
+    let suffix = if id.is_extended() { "x" } else { "" };
+    format!("0x{:X}{suffix}", id.raw())
+}
+
+/// Inspector note on how a J1939 parameter group matched `event`, or why it
+/// did not; `None` for an exact identifier or without a J1939 definition.
+pub(crate) fn pgn_note(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
+    let mut ambiguous = None;
+    for slot in slots
+        .iter()
+        .filter(|slot| slot.enabled && slot.scope.applies_to(event.channel))
+    {
+        match slot.entry.frame_match(event.value.id()) {
+            FrameMatch::Exact(_) => return None,
+            FrameMatch::Pgn(found) => {
+                return found.pgn.map(|pgn| {
+                    format!(
+                        "Matched by PGN 0x{:04X}; the DBC defines {}",
+                        pgn.raw(),
+                        id_text(found.can_id),
+                    )
+                });
+            }
+            FrameMatch::AmbiguousPgn(pgn, count) if ambiguous.is_none() => {
+                ambiguous = Some(format!(
+                    "{} has {count} messages for PGN 0x{:04X}, but not exactly one for this sender",
+                    slot.entry.label,
+                    pgn.raw()
+                ));
+            }
+            FrameMatch::AmbiguousPgn(..) | FrameMatch::None => {}
+        }
+    }
+    ambiguous
+}
+
+/// Hover text of a decoded signal; Graphics and Numeric are named as drop
+/// targets only when they decode this frame.
+fn signal_hint(slots: &[DbcSlot], event: &Observed<CanFrame>) -> &'static str {
+    let id = event.value.id();
+    if find_message(slots, event.channel, id).is_some_and(|(_, found)| found.can_id != id) {
+        "Ctrl/Shift to select signals; drag to a Trace filter. Graphics and Numeric decode only the DBC identifier"
+    } else {
+        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric"
+    }
+}
+
+/// Why the signals of `event` cannot be added to Graphics or Numeric: both
+/// decode the identifier the DBC defines, not the whole parameter group.
+fn not_measured(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
+    let (_, found) = find_message(slots, event.channel, event.value.id())?;
+    (found.can_id != event.value.id()).then(|| {
+        format!(
+            "Graphics and Numeric decode only the DBC identifier {}, not this frame",
+            id_text(found.can_id)
+        )
+    })
 }
 
 /// One decoded (or failed) signal ready for display.
@@ -241,7 +302,7 @@ pub(crate) fn decode_frame(
 
 /// Lower-priority interpretations of `event` (REQ-DBC-007): every other
 /// enabled DBC whose scope covers the channel and that defines the
-/// identifier, in priority order. The default interpretation of
+/// frame, in priority order. The default interpretation of
 /// [`decode_frame`] is excluded. Decodes only when called, so a view can
 /// keep it behind an explicit disclosure.
 pub(crate) fn alternative_frames(
@@ -254,7 +315,11 @@ pub(crate) fn alternative_frames(
         .iter()
         .enumerate()
         .filter(|(_, slot)| slot.enabled && slot.scope.applies_to(event.channel))
-        .filter_map(|(index, slot)| slot.entry.message(id).map(|found| (index, slot, found)))
+        .filter_map(|(index, slot)| {
+            slot.entry
+                .frame_message(id)
+                .map(|found| (index, slot, found))
+        })
         .skip(1)
         .map(|(index, slot, found)| {
             let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
@@ -280,7 +345,9 @@ pub(crate) fn alternative_count(slots: &[DbcSlot], event: &Observed<CanFrame>) -
     slots
         .iter()
         .filter(|slot| {
-            slot.enabled && slot.scope.applies_to(event.channel) && slot.entry.message(id).is_some()
+            slot.enabled
+                && slot.scope.applies_to(event.channel)
+                && slot.entry.frame_message(id).is_some()
         })
         .count()
         .saturating_sub(1)
@@ -384,15 +451,14 @@ impl SignalFocus {
         event: &Observed<CanFrame>,
         slots: &'a [DbcSlot],
     ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
-        if self.observation != event.id
-            || self.target.channel != Some(event.channel.get())
-            || self.target.id != event.value.id().raw()
-            || self.target.extended != event.value.id().is_extended()
-        {
+        if self.observation != event.id || self.target.channel != Some(event.channel.get()) {
             return None;
         }
         let (slot, message) = find_message(slots, event.channel, event.value.id())?;
-        if self.revision != InterpretationRevision::of(slot) {
+        if self.revision != InterpretationRevision::of(slot)
+            || self.target.id != message.can_id.raw()
+            || self.target.extended != message.can_id.is_extended()
+        {
             return None;
         }
         let name = self.target.dbc.as_ref()?.signal.as_deref()?;
@@ -755,17 +821,22 @@ pub(crate) struct SignalTable<'a> {
 pub(crate) type AddRequest = (Panel, Vec<Target>);
 
 /// "Add to Graphics/Numeric" submenu: one entry per widget on screen. `pick`
-/// draws the content of an entry and returns the chosen signals.
+/// draws the content of an entry and returns the chosen signals. The menu is
+/// disabled with the reason in `unavailable`.
 fn widget_menu(
     ui: &mut egui::Ui,
     widgets: &MeasurementWidgets,
+    unavailable: Option<&str>,
     mut pick: impl FnMut(&mut egui::Ui, &str) -> Option<Vec<Target>>,
 ) -> Option<AddRequest> {
     const LABEL: &str = "Add to Graphics/Numeric";
     let mut request = None;
-    if widgets.is_empty() {
+    let unavailable = unavailable.or(widgets
+        .is_empty()
+        .then_some("Open a Graphics or Numeric widget on this page first"));
+    if let Some(reason) = unavailable {
         ui.add_enabled(false, egui::Button::new(LABEL))
-            .on_disabled_hover_text("Open a Graphics or Numeric widget on this page first");
+            .on_disabled_hover_text(reason);
         return None;
     }
     ui.menu_button(LABEL, |ui| {
@@ -804,7 +875,8 @@ pub(crate) fn add_message_menu(
     if names.is_empty() {
         return None;
     }
-    widget_menu(ui, widgets, |ui, label| {
+    let unavailable = not_measured(slots, event);
+    widget_menu(ui, widgets, unavailable.as_deref(), |ui, label| {
         let mut chosen = None;
         ui.menu_button(label, |ui| {
             egui::ScrollArea::vertical()
@@ -1107,9 +1179,7 @@ pub(crate) fn draw_children(
                         .frame_when_inactive(selected)
                         .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text(
-                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
-                    )
+                    .on_hover_text(signal_hint(slots, event))
                     .accessible_name(line);
                 if response.clicked() || response.drag_started() {
                     selection.reset_if_changed(revision);
@@ -1117,7 +1187,8 @@ pub(crate) fn draw_children(
                 }
                 response.context_menu(|ui| {
                     // A click inside the multi-selection adds all of it.
-                    let request = widget_menu(ui, widgets, |ui, label| {
+                    let unavailable = not_measured(slots, event);
+                    let request = widget_menu(ui, widgets, unavailable.as_deref(), |ui, label| {
                         ui.button(label).clicked().then(|| {
                             if selection.revision == revision && selection.contains(index) {
                                 selection.targets(target)
@@ -1193,22 +1264,21 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
     hasher.finish()
 }
 
+/// Target of a decoded signal: the DBC definition, whose identifier differs
+/// from the frame's after a parameter-group match.
 fn signal_target(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Target> {
-    let (slot, _) = find_message(slots, event.channel, event.value.id())?;
-    Target::from_dbc(
-        slot,
-        event.value.id(),
-        Some(name),
-        Some(event.channel.get()),
-    )
-    .ok()
+    let (slot, found) = find_message(slots, event.channel, event.value.id())?;
+    Target::from_dbc(slot, found.can_id, Some(name), Some(event.channel.get())).ok()
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).
-/// DBC cycle time and description of a matched message for the Inspector
-/// (DEV-011/032); empty when the DBC declares neither.
+/// J1939 parameter group, DBC cycle time and description of a matched message
+/// for the Inspector (DEV-011/032/046); empty when the DBC declares none.
 pub(crate) fn message_doc_lines(message: &DbcMessageRef) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(pgn) = message.pgn {
+        lines.push(format!("J1939 PGN 0x{:04X} ({})", pgn.raw(), pgn.raw()));
+    }
     if let Some(cycle) = message.cycle_time {
         lines.push(format!("DBC cycle time {} ms", cycle.as_millis()));
     }
@@ -1226,6 +1296,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
             ui.label(
                 "No DBC message matches this frame (no enabled DBC defines it for this channel).",
             );
+            if let Some(note) = pgn_note(slots, event) {
+                ui.add(egui::Label::new(note).wrap());
+            }
         }
         FrameSignals::Matched {
             message,
@@ -1236,6 +1309,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
         } => {
             ui.label(format!("DBC message {message}"));
             ui.label(format!("DBC origin {origin}"));
+            if let Some(note) = pgn_note(slots, event) {
+                ui.add(egui::Label::new(note).wrap());
+            }
             if let Some((_, message_ref)) = find_message(slots, event.channel, event.value.id()) {
                 for line in message_doc_lines(message_ref) {
                     ui.add(egui::Label::new(line).wrap());
@@ -1278,9 +1354,7 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                         egui::Button::selectable(selection.contains(index), text)
                             .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text(
-                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
-                    );
+                    .on_hover_text(signal_hint(slots, event));
                 selection.respond(ui, &response, index, |index| {
                     signal_target(event, slots, entries.get(index)?.name.as_str())
                 });

@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-046 / DEV-011 / DEV-025 — J1939 DBC matching by PGN in Trace (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: implement a missing feature); branch `feat/DEV-046-trace-pgn-dbc`; base `27c79377`. Owned scope: J1939 marker in `canexus-core/src/dbc/{attributes,import}.rs`, frame lookup in `measurement/runtime/catalog.rs`, `trace_signals.rs`, `trace_filter_groups.rs`, `trace_signal_filter.rs`. Part of work package C; REQ-J1939-005/008 (partial); [DEV-DEC-077](DECISIONS.md).
+- Implemented: a J1939 frame with another priority, source address or PDU1 destination than the DBC gets the message name, signals, filters and pins of its PGN. The Inspector shows the PGN and the DBC identifier, or why no message was chosen. See the [DEV-046 register](DEV-046-j1939-integration.md#pgn-matching-in-trace-2026-12-23).
+- Limits: Graphics, Numeric and cycle-time monitoring decode only the identifier in the DBC. **Add to Graphics/Numeric** is disabled with this reason for other frames; dragging such a signal binds the identifier in the DBC. A series gets no data while a DBC with higher priority interprets its identifier by PGN, as for an exact match.
+- Tests: `canexus-core/tests/dbc_j1939_match.rs`, `a_j1939_frame_of_another_sender_decodes_and_names_its_definition`, `an_ambiguous_parameter_group_falls_through_to_the_next_dbc`, `a_j1939_message_rule_covers_its_group_and_an_id_rule_only_its_id`.
+- Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2940 passed, 0 failed, 60 ignored. An independent agent review of the diff found only wording issues, which are fixed. No manual GUI check.
+- Remaining: series per sender in the measurement decoder, reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+
 ## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-075](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.
@@ -44,7 +53,7 @@
 - Tests: `dbc_vector_files.rs`, `virtual_signals_reports_read_and_import_errors_before_capture`, `unknown_frames_show_payload_without_dbc_notice`.
 - Owner files (not in the repository): four import without a finding. The J1939 file imports 546 messages and 3734 signals; it reports 110 signals beyond their message length and 35 repeated names.
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, all workspace test targets (2925 passed, 0 failed, 63 ignored), project state. No manual check in the running application.
-- Remaining: PGN matching for J1939 DBCs in Trace (DEV-046), native Windows check, CI.
+- Remaining: native Windows check, CI. PGN matching for J1939 DBCs in Trace: see DEV-046 above.
 
 ## DEV-025 / DEV-029 — Channel editor redesign, also in Measurement setup (2026-12-22)
 

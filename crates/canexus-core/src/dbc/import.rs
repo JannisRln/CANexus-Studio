@@ -34,7 +34,8 @@ use crate::{
     dbc::{
         attributes::{
             self, AttributeIssue, AttributeStatement, DbcAttributeDefinition, DbcAttributeScope,
-            DbcAttributeValue, CYCLE_TIME_ATTRIBUTE, MAX_ATTRIBUTE_DEFINITIONS,
+            DbcAttributeValue, CYCLE_TIME_ATTRIBUTE, FRAME_FORMAT_ATTRIBUTE,
+            MAX_ATTRIBUTE_DEFINITIONS, PROTOCOL_ATTRIBUTE,
         },
         signal::{
             DbcByteOrder, DbcDecodeError, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness,
@@ -311,6 +312,9 @@ pub struct DbcMessageMetadata {
     /// is a positive integer number of milliseconds within
     /// [`attributes::MAX_CYCLE_TIME_MS`].
     pub cycle_time: Option<Duration>,
+    /// The file declares this 29-bit message as a J1939 parameter group
+    /// (see [`attributes::declares_j1939`]).
+    pub j1939: bool,
 }
 
 /// Result of [`import_dbc`].
@@ -891,6 +895,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
                     signals,
                     attributes: BTreeMap::new(),
                     cycle_time: None,
+                    j1939: false,
                 },
             )
         })
@@ -1929,6 +1934,7 @@ fn resolve_attributes(
             AttributeStatement::Definition { .. } | AttributeStatement::Ignored => {}
         }
     }
+    let mut protocol = None;
     for (line, name, scope, message, value) in assignments {
         let definition = by_name
             .get(&name)
@@ -1951,6 +1957,10 @@ fn resolve_attributes(
                 continue;
             }
         };
+        if scope == DbcAttributeScope::Network && name == PROTOCOL_ATTRIBUTE && protocol.is_none() {
+            protocol = Some(checked);
+            continue;
+        }
         // Only message values are retained; other scopes are checked only.
         let Some(id) = message else {
             continue;
@@ -1977,19 +1987,31 @@ fn resolve_attributes(
         }
         entry.attributes.insert(name, checked);
     }
-    let default_cycle = definitions
-        .iter()
-        .find(|definition| {
-            definition.scope == DbcAttributeScope::Message
-                && definition.name == CYCLE_TIME_ATTRIBUTE
-        })
-        .and_then(|definition| definition.default.as_ref());
-    for entry in metadata.values_mut() {
+    let default = |scope: DbcAttributeScope, name: &str| {
+        definitions
+            .iter()
+            .find(|definition| definition.scope == scope && definition.name == name)
+            .and_then(|definition| definition.default.as_ref())
+    };
+    let default_cycle = default(DbcAttributeScope::Message, CYCLE_TIME_ATTRIBUTE);
+    let default_format = default(DbcAttributeScope::Message, FRAME_FORMAT_ATTRIBUTE);
+    let protocol = protocol
+        .as_ref()
+        .or(default(DbcAttributeScope::Network, PROTOCOL_ATTRIBUTE));
+    for (id, entry) in metadata.iter_mut() {
         entry.cycle_time = entry
             .attributes
             .get(CYCLE_TIME_ATTRIBUTE)
             .or(default_cycle)
             .and_then(attributes::cycle_time);
+        entry.j1939 = id.is_extended()
+            && attributes::declares_j1939(
+                entry
+                    .attributes
+                    .get(FRAME_FORMAT_ATTRIBUTE)
+                    .or(default_format),
+                protocol,
+            );
     }
     definitions
 }

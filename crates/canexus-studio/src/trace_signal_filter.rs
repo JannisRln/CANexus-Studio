@@ -577,9 +577,6 @@ impl SignalFilter {
     /// counted.
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
         let this = &self.resolved;
-        if this.exact_id.is_some_and(|id| id != event.value.id()) {
-            return false;
-        }
         let found = match this.source_generation {
             Some(generation) => slots
                 .iter()
@@ -588,13 +585,14 @@ impl SignalFilter {
                         && slot.enabled
                         && slot.scope.applies_to(event.channel)
                 })
-                .and_then(|slot| slot.entry.message(event.value.id())),
+                .and_then(|slot| slot.entry.frame_message(event.value.id())),
             None => find_message(slots, event.channel, event.value.id()).map(|(_, found)| found),
         };
         let Some(found) = found else {
             return false;
         };
-        if found.message.name != this.message {
+        if found.message.name != this.message || this.exact_id.is_some_and(|id| id != found.can_id)
+        {
             return false;
         }
         let outcomes = match found.message.decode_signals(&event.value) {

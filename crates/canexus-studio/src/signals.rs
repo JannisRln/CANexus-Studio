@@ -145,11 +145,17 @@ fn signal_mask(tokens: &[String], signal: &DbcSignal, doc: Option<&SignalDoc>) -
     )
 }
 
-/// Hover text of a message row: source location, cycle time and the DBC
-/// description (DEV-011), without truncating the description.
+/// Hover text of a message row: source location, J1939 parameter group, cycle
+/// time and the DBC description (DEV-011), without truncating the description.
 #[must_use]
 pub fn message_tooltip(source: &str, message: &DbcMessageRef) -> String {
     let mut text = location_text(source, message.line);
+    if let Some(pgn) = message.pgn {
+        text.push_str(&format!(
+            "\nJ1939 PGN 0x{:04X}; the Trace also decodes other senders if one message fits",
+            pgn.raw()
+        ));
+    }
     if let Some(cycle) = message.cycle_time {
         text.push_str(&format!("\nCycle time {} ms", cycle.as_millis()));
     }

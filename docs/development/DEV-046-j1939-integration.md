@@ -19,6 +19,23 @@ Packages A–F are increments of DEV-046, not competing DEV tasks. Before implem
 
 Reuse DEV-DEC-048: project `resources.dbc`, ordered logical-channel `dbc` assignments, first matching enabled definition wins per channel, session-local temporary activation reset on project open/reload. PGN-aware matching extends that resolver; no parallel J1939 assignment store. Unassigned resources do not decode. Coordinate with the Database widget.
 
+## PGN matching in Trace (2026-12-23)
+
+First increment of work package C ([DEV-DEC-077](DECISIONS.md)). It extends the common DBC resolver; there is no separate J1939 assignment.
+
+| Case | Result |
+|---|---|
+| The DBC marks the message as J1939 (`VFrameFormat` = `J1939PG`, or `ProtocolType` = `J1939` without a `VFrameFormat` value) | Frames match by PGN. Priority, source address and PDU1 destination may differ. |
+| 29-bit message without this mark, 11-bit message | Exact identifier only. |
+| Extended data page set | No PGN match; not J1939. |
+| Several messages with the same PGN in one DBC | The exact identifier, then the only message for the same source address. Otherwise this DBC is skipped and the next one is tried. |
+| Several DBCs | The first enabled DBC of the channel that interprets the frame wins. |
+| No definition | Raw bytes, as before. |
+
+The match applies to the message name, expanded signals, Inspector, summary, pins, signal filter and filter groups. Frames are not changed. Graphics and Numeric decode only the identifier in the DBC. They follow the same DBC order: a series gets no data while a DBC with higher priority interprets its identifier by PGN.
+
+Open in package C: senders as separate series in Graphics and Numeric, cycle-time monitoring by PGN, BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
+
 ## Acceptance and evidence matrix
 
 | Requirement | Baseline / gap | Required test evidence (not run) |
@@ -26,7 +43,7 @@ Reuse DEV-DEC-048: project `resources.dbc`, ordered logical-channel `dbc` assign
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
 | 002/006 | Passive BAM/directed TP present; source refs first/last only in Message | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
 | 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
-| 005/008 | PGN-aware Core DBC catalog; normal Trace integration gap | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
+| 005/008 | PGN-aware Core DBC catalog; single-frame PGN matching in the normal Trace present; transport payloads open | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Request decode exists; generator service integration gap | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
