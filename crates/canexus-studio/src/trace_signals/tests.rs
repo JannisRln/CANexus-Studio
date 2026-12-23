@@ -724,14 +724,10 @@ fn a_j1939_frame_of_another_sender_decodes_and_names_its_definition() {
         assert_eq!(signals[0].line(), "Speed = 10 rpm");
     }
     assert_eq!(pgn_note(&set, &own), None);
-    assert_eq!(not_measured(&set, &own), None);
     assert_eq!(
         pgn_note(&set, &other).unwrap(),
         "Matched by PGN 0xF004; the DBC defines 0x18F00400x"
     );
-    assert!(not_measured(&set, &other).unwrap().contains("0x18F00400x"));
-    assert!(signal_hint(&set, &own).ends_with("Graphics or Numeric"));
-    assert!(signal_hint(&set, &other).ends_with("only the DBC identifier"));
 
     // A filter or focus made from the frame refers to the definition.
     let target = signal_target(&other, &set, "Speed").unwrap();
@@ -739,6 +735,68 @@ fn a_j1939_frame_of_another_sender_decodes_and_names_its_definition() {
     let focus = SignalFocus::new(&other, &set, "Speed").unwrap();
     assert_eq!(focus.resolve(&other, &set).unwrap().1.name, "Speed");
     assert!(focus.resolve(&own, &[]).is_none());
+}
+
+/// Drags at growing heights until `draw` starts a drag, and returns its payload.
+fn drag_payload(
+    mut draw: impl FnMut(&mut egui::Ui),
+) -> Option<Arc<crate::trace_filter_ui::DragPayload>> {
+    (0..60).find_map(|step| {
+        let context = egui::Context::default();
+        let start = egui::pos2(60.0, step as f32 * 6.0);
+        let end = start + egui::vec2(40.0, 0.0);
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            Vec::new(),
+            vec![egui::Event::PointerMoved(start)],
+            vec![press],
+            vec![egui::Event::PointerMoved(end)],
+            Vec::new(),
+        ] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, &mut draw);
+            output.textures_delta.clear();
+        }
+        egui::DragAndDrop::payload(&context)
+    })
+}
+
+#[test]
+fn dragged_signals_carry_the_observed_identifier_and_the_definition() {
+    use crate::trace_filter_ui::DragPayload;
+
+    let set = vec![j1939_slot(1, &[(0x18F0_0400, "Eec1")])];
+    let other = extended_event(0x0CF0_0421);
+    let check = |payload: Option<Arc<DragPayload>>| match payload.as_deref() {
+        Some(DragPayload::Signals { frame, targets }) => {
+            assert_eq!(*frame, other.value.id());
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].id, 0x18F0_0400);
+        }
+        _ => panic!("expected decoded signals"),
+    };
+    check(drag_payload(|ui| inspector_section(ui, &other, &set)));
+
+    let row = TraceRow::new(&other);
+    let mut expansion = Expansion::default();
+    expansion.toggle((other.id.source, row.first_sequence));
+    let lines = [0, 1].map(|index| Line::Child { item: 0, index });
+    let table = SignalTable {
+        width: 600.0,
+        compare: false,
+        widgets: &[],
+    };
+    check(drag_payload(|ui| {
+        draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+    }));
 }
 
 #[test]

@@ -1,13 +1,23 @@
 # Implementation status
 
+## DEV-046 / DEV-011 / DEV-025 — Graphics and Numeric series per J1939 sender (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-series-per-sender`; base `41398890`. Owned scope: Trace signal drag and menu in `trace_signals.rs` and `trace_filter_ui.rs`, DBC bindings in `signals.rs`, series names and freshness in `measurement/runtime.rs`. Part of work package C; REQ-J1939-005/008 (partial); [DEV-DEC-078](DECISIONS.md).
+- Implemented: dragging a decoded signal from the Trace, or **Add to Graphics/Numeric**, binds the CAN identifier of that frame. Each sender of a J1939 message is its own series. If the DBC matches the frame only by PGN, the legend and Numeric show the CAN identifier after the signal name. Dropped on a Trace filter, the same signal still covers every sender.
+- Limits: the Signal Explorer offers only the identifier in the DBC. Another priority or PDU1 destination is a separate series. A series gets no data while a DBC with higher priority interprets its identifier.
+- Tests: `j1939_senders_of_one_definition_are_separate_series`, `a_j1939_signal_from_the_trace_binds_the_observed_sender`, `signals_of_a_frame_keep_the_observed_identifier_for_displays`, `dragged_signals_carry_the_observed_identifier_and_the_definition`.
+- Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2944 passed, 0 failed, 60 ignored. An independent agent review found no blocking issue; the missing drag test it named was added. No manual GUI check.
+- Remaining: cycle-time monitoring by PGN, reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+
 ## DEV-046 / DEV-011 / DEV-025 — J1939 DBC matching by PGN in Trace (2026-12-23)
 
 - In Progress; owner/session: Claude Code session (owner request: implement a missing feature); branch `feat/DEV-046-trace-pgn-dbc`; base `27c79377`. Owned scope: J1939 marker in `canexus-core/src/dbc/{attributes,import}.rs`, frame lookup in `measurement/runtime/catalog.rs`, `trace_signals.rs`, `trace_filter_groups.rs`, `trace_signal_filter.rs`. Part of work package C; REQ-J1939-005/008 (partial); [DEV-DEC-077](DECISIONS.md).
 - Implemented: a J1939 frame with another priority, source address or PDU1 destination than the DBC gets the message name, signals, filters and pins of its PGN. The Inspector shows the PGN and the DBC identifier, or why no message was chosen. See the [DEV-046 register](DEV-046-j1939-integration.md#pgn-matching-in-trace-2026-12-23).
-- Limits: Graphics, Numeric and cycle-time monitoring decode only the identifier in the DBC. **Add to Graphics/Numeric** is disabled with this reason for other frames; dragging such a signal binds the identifier in the DBC. A series gets no data while a DBC with higher priority interprets its identifier by PGN, as for an exact match.
+- Limits: cycle-time monitoring uses only the identifier in the DBC. Graphics and Numeric: see the section above.
 - Tests: `canexus-core/tests/dbc_j1939_match.rs`, `a_j1939_frame_of_another_sender_decodes_and_names_its_definition`, `an_ambiguous_parameter_group_falls_through_to_the_next_dbc`, `a_j1939_message_rule_covers_its_group_and_an_id_rule_only_its_id`.
 - Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2940 passed, 0 failed, 60 ignored. An independent agent review of the diff found only wording issues, which are fixed. No manual GUI check.
-- Remaining: series per sender in the measurement decoder, reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+- Integrated: [PR #560](https://github.com/JannisRln/canexus-studio/pull/560), merge `41398890`; CI on the PR head and on `main` passed.
+- Remaining: see the section above.
 
 ## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
 

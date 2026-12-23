@@ -8239,8 +8239,8 @@ impl App {
             )
         {
             trace.measurement_widgets = Rc::clone(&shared);
-            if let Some((panel, targets)) = trace.add_to_widget.take() {
-                self.signals.add_from_trace(panel, targets);
+            if let Some((panel, frame, targets)) = trace.add_to_widget.take() {
+                self.signals.add_from_trace(panel, frame, targets);
             }
         }
     }

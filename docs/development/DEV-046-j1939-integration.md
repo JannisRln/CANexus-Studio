@@ -32,9 +32,21 @@ First increment of work package C ([DEV-DEC-077](DECISIONS.md)). It extends the 
 | Several DBCs | The first enabled DBC of the channel that interprets the frame wins. |
 | No definition | Raw bytes, as before. |
 
-The match applies to the message name, expanded signals, Inspector, summary, pins, signal filter and filter groups. Frames are not changed. Graphics and Numeric decode only the identifier in the DBC. They follow the same DBC order: a series gets no data while a DBC with higher priority interprets its identifier by PGN.
+The match applies to the message name, expanded signals, Inspector, summary, pins, signal filter and filter groups. Frames are not changed.
 
-Open in package C: senders as separate series in Graphics and Numeric, cycle-time monitoring by PGN, BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
+## Series per sender (2026-12-23)
+
+A Graphics or Numeric series is one CAN identifier ([DEV-DEC-078](DECISIONS.md)).
+
+| Action | Bound identifier |
+|---|---|
+| Drag a signal from a Trace line or the Inspector, or **Add to Graphics/Numeric** | Identifier of the frame, so each sender is its own series |
+| Drag the same signal to a Trace filter | Definition in the DBC, which covers every sender |
+| Signal Explorer | Identifier in the DBC |
+
+If the DBC matches the identifier only by PGN, the name shows it: `Speed (0xCF00421x)`. The DBC cycle time then also sets when the series becomes stale. A frame with another priority or PDU1 destination is a separate series. The DBC order is the same as in Trace: a series gets no data while a DBC with higher priority interprets its identifier.
+
+Open in package C: cycle-time monitoring by PGN, BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
 
 ## Acceptance and evidence matrix
 

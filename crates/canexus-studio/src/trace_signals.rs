@@ -109,28 +109,9 @@ pub(crate) fn pgn_note(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<
     ambiguous
 }
 
-/// Hover text of a decoded signal; Graphics and Numeric are named as drop
-/// targets only when they decode this frame.
-fn signal_hint(slots: &[DbcSlot], event: &Observed<CanFrame>) -> &'static str {
-    let id = event.value.id();
-    if find_message(slots, event.channel, id).is_some_and(|(_, found)| found.can_id != id) {
-        "Ctrl/Shift to select signals; drag to a Trace filter. Graphics and Numeric decode only the DBC identifier"
-    } else {
-        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric"
-    }
-}
-
-/// Why the signals of `event` cannot be added to Graphics or Numeric: both
-/// decode the identifier the DBC defines, not the whole parameter group.
-fn not_measured(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
-    let (_, found) = find_message(slots, event.channel, event.value.id())?;
-    (found.can_id != event.value.id()).then(|| {
-        format!(
-            "Graphics and Numeric decode only the DBC identifier {}, not this frame",
-            id_text(found.can_id)
-        )
-    })
-}
+/// Hover text of a decoded signal.
+const SIGNAL_HINT: &str =
+    "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric";
 
 /// One decoded (or failed) signal ready for display.
 #[derive(Clone, Debug, PartialEq)]
@@ -817,26 +798,23 @@ pub(crate) struct SignalTable<'a> {
     pub(crate) widgets: &'a MeasurementWidgets,
 }
 
-/// Signals to bind to one Graphics or Numeric widget.
-pub(crate) type AddRequest = (Panel, Vec<Target>);
+/// Signals of a frame with this identifier to bind to one Graphics or Numeric
+/// widget.
+pub(crate) type AddRequest = (Panel, CanId, Vec<Target>);
 
 /// "Add to Graphics/Numeric" submenu: one entry per widget on screen. `pick`
-/// draws the content of an entry and returns the chosen signals. The menu is
-/// disabled with the reason in `unavailable`.
+/// draws the content of an entry and returns the chosen signals of `frame`.
 fn widget_menu(
     ui: &mut egui::Ui,
     widgets: &MeasurementWidgets,
-    unavailable: Option<&str>,
+    frame: CanId,
     mut pick: impl FnMut(&mut egui::Ui, &str) -> Option<Vec<Target>>,
 ) -> Option<AddRequest> {
     const LABEL: &str = "Add to Graphics/Numeric";
     let mut request = None;
-    let unavailable = unavailable.or(widgets
-        .is_empty()
-        .then_some("Open a Graphics or Numeric widget on this page first"));
-    if let Some(reason) = unavailable {
+    if widgets.is_empty() {
         ui.add_enabled(false, egui::Button::new(LABEL))
-            .on_disabled_hover_text(reason);
+            .on_disabled_hover_text("Open a Graphics or Numeric widget on this page first");
         return None;
     }
     ui.menu_button(LABEL, |ui| {
@@ -849,7 +827,7 @@ fn widget_menu(
             };
             ui.push_id(panel, |ui| {
                 if let Some(targets) = pick(ui, &label).filter(|targets| !targets.is_empty()) {
-                    request = Some((*panel, targets));
+                    request = Some((*panel, frame, targets));
                     ui.close();
                 }
             });
@@ -875,8 +853,7 @@ pub(crate) fn add_message_menu(
     if names.is_empty() {
         return None;
     }
-    let unavailable = not_measured(slots, event);
-    widget_menu(ui, widgets, unavailable.as_deref(), |ui, label| {
+    widget_menu(ui, widgets, event.value.id(), |ui, label| {
         let mut chosen = None;
         ui.menu_button(label, |ui| {
             egui::ScrollArea::vertical()
@@ -1179,16 +1156,16 @@ pub(crate) fn draw_children(
                         .frame_when_inactive(selected)
                         .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text(signal_hint(slots, event))
+                    .on_hover_text(SIGNAL_HINT)
                     .accessible_name(line);
                 if response.clicked() || response.drag_started() {
                     selection.reset_if_changed(revision);
+                    selection.frame = Some(event.value.id());
                     selection.respond(ui, &response, index, target);
                 }
                 response.context_menu(|ui| {
                     // A click inside the multi-selection adds all of it.
-                    let unavailable = not_measured(slots, event);
-                    let request = widget_menu(ui, widgets, unavailable.as_deref(), |ui, label| {
+                    let request = widget_menu(ui, widgets, event.value.id(), |ui, label| {
                         ui.button(label).clicked().then(|| {
                             if selection.revision == revision && selection.contains(index) {
                                 selection.targets(target)
@@ -1328,6 +1305,7 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                 .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
                 .unwrap_or_default();
             selection.reset_if_changed(source_revision(event, slots));
+            selection.frame = Some(event.value.id());
             for (index, entry) in entries.iter().enumerate() {
                 let text = match &entry.outcome {
                     Ok(value) => {
@@ -1354,7 +1332,7 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                         egui::Button::selectable(selection.contains(index), text)
                             .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text(signal_hint(slots, event));
+                    .on_hover_text(SIGNAL_HINT);
                 selection.respond(ui, &response, index, |index| {
                     signal_target(event, slots, entries.get(index)?.name.as_str())
                 });
