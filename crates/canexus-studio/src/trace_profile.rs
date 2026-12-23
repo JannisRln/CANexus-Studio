@@ -18,7 +18,7 @@ use crate::dbc_library::DbcSlot;
 use crate::msg_timing::TimingSnapshot;
 use crate::trace_controls::Column;
 use crate::trace_projection::TraceMode;
-use crate::trace_signals::{decode_frame, FrameSignals};
+use crate::trace_signals::{decode_frame, decode_transfer, FrameSignals};
 
 /// Presentation profile of one Trace view; independent of the
 /// Chronological/Fixed mode.
@@ -534,7 +534,7 @@ fn chosen_summary(slots: &[DbcSlot], event: &Observed<CanFrame>, choice: &Summar
         ..
     } = decode_frame(slots, event, usize::MAX)
     else {
-        return fallback(event);
+        return fallback(event.value.data());
     };
     if let Some(error) = frame_error {
         return format!("Undecodable: {error}");
@@ -608,8 +608,34 @@ pub(crate) fn interpretation(
     // One more signal than shown tells whether to report an overflow even
     // when the policy shows none.
     let limit = policy.limit();
-    let text = match decode_frame(slots, event, limit.max(1)) {
-        FrameSignals::NoMatch => fallback(event),
+    let decoded = decode_frame(slots, event, limit.max(1));
+    bounded(signals_text(decoded, limit).unwrap_or_else(|| fallback(event.value.data())))
+}
+
+/// [`interpretation`] of a frame of a finished J1939 multi-frame message: the
+/// signals on its last frame, otherwise what the frame belongs to.
+pub(crate) fn transfer_interpretation(
+    view: &crate::trace_format::ViewContext<'_>,
+    event: &Observed<CanFrame>,
+) -> Option<String> {
+    let transfer = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event)?;
+    let text = match transfer.completed_by(event) {
+        Some(payload) => {
+            let limit = view.summary.limit();
+            let decoded = decode_transfer(view.dbc, &transfer, payload, limit.max(1));
+            signals_text(decoded, limit).unwrap_or_else(|| {
+                format!("{}: {}", transfer.note(view.dbc, event), fallback(payload))
+            })
+        }
+        None => transfer.note(view.dbc, event),
+    };
+    Some(bounded(text))
+}
+
+/// The first `limit` signals as text; `None` without a message.
+fn signals_text(decoded: FrameSignals, limit: usize) -> Option<String> {
+    Some(match decoded {
+        FrameSignals::NoMatch => return None,
         FrameSignals::Matched {
             frame_error: Some(error),
             ..
@@ -636,12 +662,10 @@ pub(crate) fn interpretation(
                 text
             }
         }
-    };
-    bounded(text)
+    })
 }
 
-fn fallback(event: &Observed<CanFrame>) -> String {
-    let data = event.value.data();
+fn fallback(data: &[u8]) -> String {
     let mut bytes = data
         .iter()
         .take(FALLBACK_BYTES)

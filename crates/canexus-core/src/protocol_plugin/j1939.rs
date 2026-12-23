@@ -263,7 +263,7 @@ pub struct Message<'a> {
     pub last: Provenance,
     pub payload: Cow<'a, [u8]>,
     /// Source frames of a reassembled message; `None` for a single frame.
-    pub transport: Option<Transport>,
+    pub transport: Option<Box<Transport>>,
 }
 
 impl Message<'_> {
@@ -956,7 +956,7 @@ impl Monitor {
             first: transfer.first,
             last: event.into(),
             payload: Cow::Owned(transfer.payload),
-            transport: Some(transfer.transport),
+            transport: Some(Box::new(transfer.transport)),
         })
     }
 }

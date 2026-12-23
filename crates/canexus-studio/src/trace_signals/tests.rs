@@ -142,9 +142,8 @@ fn no_match_follows_enabled_scope_and_id() {
 #[test]
 fn name_column_and_inspector_share_one_lookup() {
     let slots = slots(ChannelScope::All, true);
-    let id = CanId::standard(256).unwrap();
     assert_eq!(
-        crate::trace_format::dbc_message_name(&slots, ChannelId::new(0), id),
+        crate::trace_format::dbc_message_name(&slots, None, &event(256, 0, &[0; 8])),
         Some("Scaled")
     );
 }
@@ -203,7 +202,7 @@ fn comparison_header_counts_as_one_virtual_line_without_changing_cached_count() 
     expansion.toggle(key);
     expansion.record_count(&key, 3);
 
-    let compared = build_layout(&expansion, &rows, &merged, &dbc);
+    let compared = build_layout(&expansion, &rows, &merged, &dbc, None);
     assert_eq!(compared.total(1), 5);
     assert_eq!(
         compared.visible_lines(1, 1..3),
@@ -289,11 +288,11 @@ fn line_layout_maps_display_lines_to_items() {
 fn estimate_uses_signal_count_or_one() {
     let slots = slots(ChannelScope::All, true);
     assert_eq!(
-        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(256).unwrap()),
+        estimated_child_lines(&slots, None, &event(256, 0, &[0; 8])),
         3
     );
     assert_eq!(
-        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(7).unwrap()),
+        estimated_child_lines(&slots, None, &event(7, 0, &[0; 8])),
         1
     );
 }
@@ -793,6 +792,7 @@ fn dragged_signals_carry_the_observed_identifier_and_the_definition() {
         width: 600.0,
         compare: false,
         widgets: &[],
+        transfers: None,
     };
     check(drag_payload(|ui| {
         draw_children(ui, &lines, &row, &set, &mut expansion, &table);
@@ -826,4 +826,35 @@ fn an_ambiguous_parameter_group_falls_through_to_the_next_dbc() {
         entries(alternatives.into_iter().next().unwrap()).0,
         "Transmission"
     );
+}
+
+#[test]
+fn reassembled_signals_are_listed_but_cannot_be_dragged() {
+    use crate::j1939_transport::{
+        tests::{broadcast, config_dbc},
+        TransferCollector,
+    };
+
+    let set = vec![config_dbc(1)];
+    let events = broadcast(1, 0);
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let log = Some(collector.log());
+    assert_eq!(estimated_child_lines(&set, log, &events[2]), 2);
+    assert_eq!(estimated_child_lines(&set, log, &events[1]), 1);
+
+    let row = TraceRow::new(&events[2]);
+    let mut expansion = Expansion::default();
+    expansion.toggle((events[2].id.source, row.first_sequence));
+    let lines = [0, 1].map(|index| Line::Child { item: 0, index });
+    let table = SignalTable {
+        width: 600.0,
+        compare: true,
+        widgets: &[],
+        transfers: log,
+    };
+    let payload = drag_payload(|ui| {
+        draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+    });
+    assert!(payload.is_none());
 }

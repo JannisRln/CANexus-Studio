@@ -1029,6 +1029,8 @@ pub struct OfflinePlayer<S: FrameSource> {
     /// DBC message timing of the replayed frames (DEV-032).
     timing: crate::msg_timing::TimingCollector,
     timing_dirty: bool,
+    /// J1939 multi-frame messages of the replayed frames (DEV-046).
+    transfers: crate::j1939_transport::TransferCollector,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -1084,6 +1086,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             triggers: None,
             timing: crate::msg_timing::TimingCollector::default(),
             timing_dirty: false,
+            transfers: crate::j1939_transport::TransferCollector::default(),
         })
     }
 
@@ -1215,6 +1218,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
         }
         self.timing.restart();
         self.timing_dirty = true;
+        self.transfers.restart();
     }
 
     /// Seeks to `relative_ns` after the first frame and clears the Trace window.
@@ -1314,8 +1318,11 @@ impl<S: FrameSource> OfflinePlayer<S> {
             for (index, frame) in self.scratch.iter().enumerate().skip(start) {
                 if gaps.next_if_eq(&index).is_some() {
                     self.timing.note_gap();
+                    self.transfers.note_gap();
                 }
                 self.timing.observe(std::slice::from_ref(&frame.observed));
+                self.transfers
+                    .observe(std::slice::from_ref(&frame.observed));
             }
             self.timing_dirty = true;
             for frame in self.scratch.drain(..) {
@@ -1453,6 +1460,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             original_provenance: Arc::new(self.original_provenance.clone()),
             bus_event_correlations: Arc::clone(&self.bus_event_correlations),
             bus_events: self.bus_events.clone(),
+            transfers: self.transfers.log().clone(),
             ..Snapshot::default()
         }
     }
