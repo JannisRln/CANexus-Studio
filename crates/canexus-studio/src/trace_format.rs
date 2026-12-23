@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::dbc_library::DbcSlot;
+use crate::xcp_names::FrameName;
 
 /// Most clock domains whose measurement start a view tracks.
 const MAX_ORIGINS: usize = 8;
@@ -369,6 +370,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
     /// Pinned comparison reference of the view (REQ-TRACE-069).
     pub(crate) reference: Option<&'a canexus_core::event::Observed<canexus_core::can::CanFrame>>,
+    /// XCP routes of the project's ECUs, for names without a DBC message.
+    pub(crate) xcp: &'a [crate::xcp_names::Route],
 }
 
 impl Default for ViewContext<'_> {
@@ -387,11 +390,12 @@ impl Default for ViewContext<'_> {
             timing: None,
             choices: &[],
             reference: None,
+            xcp: &[],
         }
     }
 }
 
-impl ViewContext<'_> {
+impl<'a> ViewContext<'a> {
     /// Nanoseconds since the capture's first frame and whether that value is
     /// trustworthy. Without an origin the value counts from the clock's zero
     /// tick and is flagged inexact; a discontinuous clock is flagged too.
@@ -553,6 +557,14 @@ impl ViewContext<'_> {
     /// DBC message name of a frame, from the enabled DBCs in priority order.
     pub(crate) fn message_name(&self, channel: ChannelId, id: CanId) -> Option<&str> {
         dbc_message_name(self.dbc, channel, id)
+    }
+
+    /// Name of a frame: its DBC message or, on the XCP route of a project
+    /// ECU, the ECU with its XCP packet.
+    pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
+        dbc_message_name(self.dbc, event.channel, event.value.id())
+            .map(FrameName::message)
+            .or_else(|| crate::xcp_names::name(self.xcp, event))
     }
 }
 

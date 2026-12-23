@@ -2,6 +2,7 @@
 //!
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+pub(crate) mod calibration;
 mod dynamic;
 mod ecu_create;
 mod ecu_setup;
@@ -544,8 +545,8 @@ impl Default for WorkingSet {
     }
 }
 
-/// A plot or value display of the open project: panel, title, numeric.
-pub(crate) type GraphicsTarget = (crate::Panel, String, bool);
+/// A plot, value display or calibration table of the open project.
+pub(crate) type GraphicsTarget = (crate::Panel, String, crate::signals::DisplayKind);
 
 thread_local! {
     /// Plots and value displays of the open project, set by the host before
@@ -2977,7 +2978,11 @@ mod tests {
             selection.key(),
         )
         .unwrap();
-        set_graphics_targets(vec![(panel, "Plot".into(), false)]);
+        set_graphics_targets(vec![(
+            panel,
+            "Plot".into(),
+            crate::signals::DisplayKind::Graphics,
+        )]);
         set_measured_signals(vec![(
             SignalPlace {
                 title: "Plot".into(),

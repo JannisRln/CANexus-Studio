@@ -63,6 +63,101 @@ impl ScalarType {
     }
 }
 
+/// Why typed text is not a value of a scalar type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParseError {
+    Empty,
+    /// Not a number, or a fraction for an integer type.
+    Syntax,
+    /// Outside the range of the target type; nothing is clipped.
+    OutOfRange,
+}
+
+impl ScalarType {
+    /// Reads a value typed by a user: decimal or `0x` hexadecimal for
+    /// integers, decimal for floats, and `0`/`1`/`true`/`false` for booleans.
+    /// A decimal fraction becomes the nearest value of the float type, which
+    /// is what the text means; integers are never rounded or clipped.
+    pub fn parse(self, text: &str) -> Result<RawValue, ParseError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ParseError::Empty);
+        }
+        match self {
+            Self::Unsigned(_) | Self::Signed(_) => {
+                let (negative, digits) = match text.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, text.strip_prefix('+').unwrap_or(text)),
+                };
+                let hex = digits.strip_prefix("0x").or(digits.strip_prefix("0X"));
+                let (digits, radix) = hex.map_or((digits, 10), |digits| (digits, 16));
+                if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                    return Err(ParseError::Syntax);
+                }
+                let magnitude =
+                    i128::from_str_radix(digits, radix).map_err(|_| ParseError::OutOfRange)?;
+                let value = if negative { -magnitude } else { magnitude };
+                let (min, max) = self.integer_range().ok_or(ParseError::Syntax)?;
+                if !(min..=max).contains(&value) {
+                    return Err(ParseError::OutOfRange);
+                }
+                match self {
+                    Self::Signed(_) => i64::try_from(value).map(RawValue::Signed),
+                    _ => u64::try_from(value).map(RawValue::Unsigned),
+                }
+                .map_err(|_| ParseError::OutOfRange)
+            }
+            Self::Float32 => {
+                let value: f32 = text.parse().map_err(|_| ParseError::Syntax)?;
+                if value.is_finite() {
+                    Ok(RawValue::Float32Bits(value.to_bits()))
+                } else {
+                    Err(ParseError::OutOfRange)
+                }
+            }
+            Self::Float64 => {
+                let value: f64 = text.parse().map_err(|_| ParseError::Syntax)?;
+                if value.is_finite() {
+                    Ok(RawValue::Float64Bits(value.to_bits()))
+                } else {
+                    Err(ParseError::OutOfRange)
+                }
+            }
+            Self::Bool => match text.to_ascii_lowercase().as_str() {
+                "0" | "false" => Ok(RawValue::Bool(false)),
+                "1" | "true" => Ok(RawValue::Bool(true)),
+                _ => Err(ParseError::Syntax),
+            },
+        }
+    }
+
+    /// Smallest and largest value of an integer type.
+    #[must_use]
+    pub const fn integer_range(self) -> Option<(i128, i128)> {
+        match self {
+            Self::Unsigned(width) => Some((0, (1 << (width.bytes() * 8)) - 1)),
+            Self::Signed(width) => {
+                let half = 1 << (width.bytes() * 8 - 1);
+                Some((-half, half - 1))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RawValue {
+    /// Shortest decimal text that [`ScalarType::parse`] reads back unchanged.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Unsigned(value) => write!(f, "{value}"),
+            Self::Signed(value) => write!(f, "{value}"),
+            Self::Float32Bits(bits) => write!(f, "{}", f32::from_bits(bits)),
+            Self::Float64Bits(bits) => write!(f, "{}", f64::from_bits(bits)),
+            Self::Bool(value) => write!(f, "{}", u8::from(value)),
+        }
+    }
+}
+
 /// Lossless raw value; float bit patterns retain NaN payloads and signed zero.
 /// Numeric/physical conversion is a separate, finite-only operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -532,5 +627,53 @@ impl MappedScalar {
         self.check_session(session)?;
         let encoded = self.codec.encode(value)?;
         Ok(session.prepare_write(self.address, self.extension, encoded.as_bytes(), access)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_becomes_an_exact_value_or_is_refused() {
+        let byte = ScalarType::Unsigned(Width::One);
+        let signed = ScalarType::Signed(Width::Two);
+        assert_eq!(byte.parse(" 255 "), Ok(RawValue::Unsigned(255)));
+        assert_eq!(byte.parse("0xfF"), Ok(RawValue::Unsigned(255)));
+        assert_eq!(byte.parse("256"), Err(ParseError::OutOfRange));
+        assert_eq!(byte.parse("-1"), Err(ParseError::OutOfRange));
+        assert_eq!(signed.parse("-32768"), Ok(RawValue::Signed(-32768)));
+        assert_eq!(signed.parse("32768"), Err(ParseError::OutOfRange));
+        for text in ["1.5", "1e3", "0x", "+-1", "--1", "1 2", "FF"] {
+            assert_eq!(byte.parse(text), Err(ParseError::Syntax), "{text}");
+        }
+        assert_eq!(byte.parse("  "), Err(ParseError::Empty));
+        let wide = ScalarType::Unsigned(Width::Eight);
+        let max = RawValue::Unsigned(u64::MAX);
+        assert_eq!(wide.parse(&max.to_string()), Ok(max));
+        assert_eq!(wide.parse(&"9".repeat(60)), Err(ParseError::OutOfRange));
+        let min = RawValue::Signed(i64::MIN);
+        assert_eq!(
+            ScalarType::Signed(Width::Eight).parse(&min.to_string()),
+            Ok(min)
+        );
+        assert_eq!(ScalarType::Bool.parse("TRUE"), Ok(RawValue::Bool(true)));
+        assert_eq!(ScalarType::Bool.parse("2"), Err(ParseError::Syntax));
+    }
+
+    #[test]
+    fn typed_floats_are_finite_and_round_trip() {
+        for value in [0.1_f32, -95.5, f32::MIN_POSITIVE, f32::MAX] {
+            let raw = RawValue::Float32Bits(value.to_bits());
+            assert_eq!(ScalarType::Float32.parse(&raw.to_string()), Ok(raw));
+        }
+        for text in ["nan", "inf", "1e39"] {
+            assert_eq!(
+                ScalarType::Float32.parse(text),
+                Err(ParseError::OutOfRange),
+                "{text}"
+            );
+        }
+        assert_eq!(ScalarType::Float64.parse("95,5"), Err(ParseError::Syntax));
     }
 }

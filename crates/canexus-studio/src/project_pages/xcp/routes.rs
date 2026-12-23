@@ -12,6 +12,7 @@ use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey}
 use canexus_project::xcp_ecu::{self, EcuDefinition};
 
 use super::LoadedProject;
+use crate::xcp_names::XcpNames;
 
 /// CAN route of an ECU on the desktop's channels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +70,8 @@ pub(super) fn use_current_firmware(ecu: &str) {
 #[derive(Debug, Default)]
 pub(crate) struct Routes {
     ecus: Vec<(String, String, Route)>,
+    /// Every XCP route, also of ECUs without firmware.
+    names: XcpNames,
     /// ECU whose signals also take over the firmware, once.
     firmware: Option<String>,
 }
@@ -79,17 +82,32 @@ impl Routes {
         let Some(project) = project else {
             return Self::default();
         };
+        let routes: Vec<_> = xcp_ecu::ecu_definitions(&project.objects)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|ecu| Some((route_of(&ecu, project).ok()?, ecu)))
+            .collect();
         Self {
-            ecus: xcp_ecu::ecu_definitions(&project.objects)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter_map(|ecu| {
-                    let route = route_of(&ecu, project).ok()?;
-                    Some((ecu.id, ecu.elf?, route))
+            names: routes
+                .iter()
+                .map(|(route, ecu)| crate::xcp_names::Route {
+                    ecu: ecu.id.clone(),
+                    channel: route.channel,
+                    master: route.master,
+                    slave: route.slave,
                 })
+                .collect(),
+            ecus: routes
+                .into_iter()
+                .filter_map(|(route, ecu)| Some((ecu.id, ecu.elf?, route)))
                 .collect(),
             firmware: USE_FIRMWARE.take(),
         }
+    }
+
+    /// Routes that name XCP frames in the Trace.
+    pub(crate) fn names(&self) -> &XcpNames {
+        &self.names
     }
 
     /// The identity `key` should have now, if it differs.
@@ -143,6 +161,7 @@ mod tests {
     #[test]
     fn signals_follow_a_changed_route_but_not_silently_another_firmware() {
         let mut routes = Routes {
+            names: XcpNames::default(),
             ecus: vec![(
                 "motor".into(),
                 "new.elf".into(),

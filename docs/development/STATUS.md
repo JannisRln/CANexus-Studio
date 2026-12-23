@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-025 / DEV-044 — Calibration Table, compact values, XCP names in Trace (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: improve UI and UX, compare the Trace with CANalyzer and the XCP features with CANape); branch `claude/eager-hawking-n4qttj`; base `ef3663f`. Owned scope: `value_table.rs`, `xcp_names.rs`, `project_pages/xcp/calibration.rs`, `send_engine/xcp/write.rs` (all new), the write path in `xcp/calibration.rs` and `xcp/scalar.rs` of the Core, demo page `xcp.toml` (`demo-project-v7`). [DEV-DEC-081](DECISIONS.md); REQ-XCP-UX-006/007/012 (partial), REQ-CAL-001/002/008/010/012/013/014/015, REQ-CAL-011 (type, range and session; no A2L limits), REQ-TRACE-016/062 (partial). [Comparison](DEV-025-canalyzer-canape-comparison.md).
+- Implemented: **Calibration Table** with staged values, explicit write, read back and result per parameter ([use](xcp-daq-workspace-ui.md#calibration-table)). Numeric Display shows one row per signal; source, clock and age are in the tooltip, Inspect sample and Remove in the row menu. The Trace names XCP frames of project ECUs, for example `demo_ecu SHORT_UPLOAD`; Name filter, sort, search and export use the same names.
+- Limits: scalars up to 6 bytes; raw values without conversion; no limits, data sets, undo, curves or maps. New values are not saved. XCP commands in the Trace are named, not decoded.
+- Tests: `writes_need_verified_identity_authorization_and_an_acknowledged_address`, `typed_text_becomes_an_exact_value_or_is_refused`, `typed_floats_are_finite_and_round_trip`, `a_parameter_is_written_and_read_back_while_daq_runs` and `an_unverified_ecu_is_never_written` (simulated ECU), the unit tests of the new modules, `measurement_widgets_render_without_mutating_preferences_across_view_profiles` with a calibration table.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, `--no-default-features` check, all workspace test targets except benchmarks (2984 passed, 0 failed, 65 ignored), project state. Manual (Xvfb, software GL, demo project): invalid input, staged value, Write, Ctrl+Enter, Write all, start value, stop with an unwritten value, the simulated fan reacting to `cal_fan_on_temp_c`, Name filter over the whole history.
+- Remaining: test with a real ECU, native Windows check, CI, the gaps listed in the comparison.
+
 ## DEV-046 / DEV-032 — Cycle-time monitoring per J1939 sender (2026-12-23)
 
 - In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-cycle-time-by-pgn`; base `69cd099c`. Owned scope: `msg_timing.rs`, the limit message in `bus_stats_panel.rs`, `MessageTimingMonitor` in `canexus-core/src/statistics/message_timing.rs`. Part of work package C; REQ-J1939-005/008, REQ-CAN-013 (partial); [DEV-DEC-079](DECISIONS.md).

@@ -16,16 +16,21 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use canexus_core::{event::ChannelId, measurement::xcp::XcpSignalKey, xcp::daq::ListSpec};
+use canexus_core::{
+    event::ChannelId,
+    measurement::xcp::XcpSignalKey,
+    xcp::{calibration::WriteBlock, daq::ListSpec},
+};
 use canexus_project::xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
 use super::{
-    artifact_index,
+    artifact_index, calibration,
     dynamic::{self, Build},
     routes, signal_list, Selection, MAX_SELECTIONS,
 };
@@ -60,6 +65,9 @@ struct Sent {
     probe: Probe,
     signals: Vec<XcpSignalKey>,
     events: Vec<Option<u16>>,
+    /// Plan of the session and which of its signals can be written.
+    plan: u64,
+    access: calibration::Access,
 }
 
 /// Quiet time before changed signals or rates restart a running DAQ, so
@@ -381,6 +389,7 @@ impl EcuMeasurements {
                 project: path,
                 ..Self::default()
             };
+            calibration::reset();
         }
         let read = |catalog: &canexus_project::objects::Catalog| -> Vec<EcuDefinition> {
             xcp_ecu::ecu_definitions(catalog)
@@ -409,6 +418,7 @@ impl EcuMeasurements {
                 .map_or(0, |link| link.probe_status().1.refused);
             ecu.text = view_text(definition, ecu);
         }
+        self.sync_writes(ctx, inputs.tx);
         signal_list::set_states(
             inputs.tx.is_some() && inputs.generation != 0,
             self.definitions
@@ -427,6 +437,31 @@ impl EcuMeasurements {
                 })
                 .collect(),
         );
+    }
+
+    /// Publishes which variables can be written now and exchanges the writes
+    /// of the Calibration Table with the capture worker.
+    fn sync_writes(&self, ctx: &egui::Context, link: Option<&TxLink>) {
+        let sessions = self
+            .ecus
+            .values()
+            .filter(|ecu| matches!(ecu.view, View::Measuring { .. }) && !ecu.ending)
+            .filter_map(|ecu| ecu.sent.as_ref())
+            .map(|sent| calibration::Session {
+                probe: sent.probe,
+                plan: sent.plan,
+                access: Arc::clone(&sent.access),
+            })
+            .collect();
+        let status = link.map(|link| link.probe_status().1);
+        let waiting = calibration::sync(sessions, status.as_ref(), |probe, request| {
+            link.ok_or("The measurement is not running")?
+                .send(TxCommand::XcpWrite(probe, request))
+                .map_err(|_| "The capture worker is busy")
+        });
+        if waiting {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     /// Advances a requested connection test. Returns the view while the test
@@ -729,12 +764,27 @@ impl EcuMeasurements {
             ctx.request_repaint_after(Duration::from_millis(50));
             return View::Connecting("Connecting");
         }
+        let access = ready
+            .signals
+            .iter()
+            .zip(1..)
+            .map(|(key, signal)| {
+                let access = plan
+                    .write_type(signal)
+                    .unwrap_or(Err(WriteBlock::NotMapped))
+                    .map_err(|block| block.to_string());
+                (key.clone(), access)
+            })
+            .collect();
+        let id = plan.id;
         match link.send(TxCommand::XcpDynamic(probe, plan)) {
             Ok(()) => {
                 ecu.sent = Some(Sent {
                     probe,
                     signals: ready.signals,
                     events: ready.key.events,
+                    plan: id,
+                    access,
                 });
                 ecu.note = None;
                 ctx.request_repaint_after(Duration::from_millis(100));

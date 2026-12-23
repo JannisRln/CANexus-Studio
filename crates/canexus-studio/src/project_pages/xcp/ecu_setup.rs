@@ -899,7 +899,7 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
     }
 }
 
-/// Fills the readable ranges with the RAM of the chosen ELF.
+/// Fills the address ranges with the RAM of the chosen ELF.
 fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path) {
     if let Some(receiver) = &form.elf_ranges {
         match receiver.try_recv() {
@@ -1144,8 +1144,8 @@ fn form_ui(
                 components::checkbox(ui, &mut form.timestamp, "ECU timestamps");
                 components::checkbox(ui, &mut form.ieee754, "IEEE-754 floats and 0/1 booleans");
             });
-            ui.label("Readable address ranges").on_hover_text(
-            "Only variables inside these ranges are measured. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
+            ui.label("Address ranges").on_hover_text(
+            "Only variables inside these ranges are measured, or written from a Calibration Table. Constants and read-only memory of the ELF are never written. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
         );
             elf_ranges_ui(ui, form, directory);
             let mut remove = None;

@@ -219,6 +219,8 @@ struct SpecKey {
     keep_last: bool,
     /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
     dbc: Vec<(u64, bool, crate::dbc_library::ChannelScope)>,
+    /// XCP routes, under the same condition.
+    xcp: crate::xcp_names::XcpNames,
     max_results: usize,
     first_visible: u64,
 }
@@ -408,6 +410,11 @@ impl ViewQuery {
                 crate::dbc_library::set_key(input.dbc)
             } else {
                 Vec::new()
+            },
+            xcp: if name_used {
+                input.controls.xcp.clone()
+            } else {
+                Default::default()
             },
             controls,
             groups: input.controls.groups.query_key(),

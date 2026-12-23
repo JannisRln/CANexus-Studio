@@ -1,0 +1,910 @@
+//! Value tables of the Numeric Display and the Calibration Table.
+//!
+//! Both show one compact row per signal and bus with the latest value. The
+//! Calibration Table adds a new value, an explicit write and its result; the
+//! drafts and writes live in [`crate::project_pages::calibration`].
+
+use std::collections::HashSet;
+
+use canexus_core::{
+    event::RawEventId,
+    measurement::{
+        xcp::XcpSignalKey, MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar,
+    },
+    time::{EventTimestamp, TimestampQuality},
+    xcp::scalar::{ParseError, RawValue, ScalarType},
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    TypographyRole,
+};
+use eframe::egui;
+
+use crate::{
+    dbc_library::DbcSlot,
+    plot::{clock_text, reading_text},
+    project_pages::calibration::{self, Entry},
+    send_engine::xcp::WriteState,
+    signal_store::{Freshness, SignalHub, StoreState},
+    signals::{add_signal_button, DisplayKind},
+    toolbar_icons::{compact_icon, compact_icon_width, icon_button, ToolbarIcon},
+};
+
+/// A latest-value projection contains no historical sample copies.
+pub(crate) struct NumericRow {
+    pub(crate) key: SignalKey,
+    pub(crate) name: String,
+    pub(crate) bus: String,
+    /// Value with its label, or why there is none.
+    pub(crate) value: String,
+    pub(crate) unit: String,
+    pub(crate) raw: String,
+    /// Exact target value, for writing.
+    exact: Option<RawValue>,
+    pub(crate) freshness: Freshness,
+    pub(crate) valid: bool,
+    pub(crate) age_s: Option<f64>,
+    pub(crate) sample: Option<(RawEventId, f64)>,
+    pub(crate) timestamp: Option<(EventTimestamp, f64)>,
+}
+
+fn exact(raw: MeasurementScalar) -> Option<RawValue> {
+    Some(match raw {
+        MeasurementScalar::Signed(value) => RawValue::Signed(value),
+        MeasurementScalar::Unsigned(value) => RawValue::Unsigned(value),
+        MeasurementScalar::Float32Bits(bits) => RawValue::Float32Bits(bits),
+        MeasurementScalar::Float64Bits(bits) => RawValue::Float64Bits(bits),
+        MeasurementScalar::Bool(value) => RawValue::Bool(value),
+        MeasurementScalar::Float(_) => return None,
+    })
+}
+
+fn ecu_name(key: &XcpSignalKey) -> &str {
+    key.ecu().map_or("XCP", |ecu| ecu.as_str())
+}
+
+/// Text of an integer that was not converted: it has no decimals to show.
+fn whole_number(reading: MeasurementReading) -> Option<String> {
+    let MeasurementReading::Valid {
+        raw: Some(raw),
+        physical,
+    } = reading
+    else {
+        return None;
+    };
+    let text = match raw {
+        MeasurementScalar::Signed(value) => value.to_string(),
+        MeasurementScalar::Unsigned(value) => value.to_string(),
+        _ => return None,
+    };
+    (raw.as_f64() == physical.as_f64()).then_some(text)
+}
+
+pub(crate) fn numeric_rows(
+    state: &StoreState,
+    keys: &HashSet<SignalKey>,
+    precision: Option<usize>,
+) -> Vec<NumericRow> {
+    let mut rows = Vec::new();
+    let xcp = state.xcp_catalog();
+    let mut ecus = keys.iter().filter_map(SignalKey::as_xcp).map(ecu_name);
+    let first = ecus.next();
+    let several_ecus = ecus.any(|ecu| Some(ecu) != first);
+    for meta in state
+        .selection()
+        .iter()
+        .filter(|meta| keys.contains(&meta.key))
+    {
+        let start = rows.len();
+        let name = match meta.key.as_xcp() {
+            Some(key) if !several_ecus => key.name().to_owned(),
+            Some(key) => format!("{} · {}", ecu_name(key), key.name()),
+            None => format!("{}.{}", meta.message_name, state.signal_name(&meta.key)),
+        };
+        let unit = xcp
+            .iter()
+            .find(|entry| entry.key == meta.key)
+            .map_or(meta.unit.as_str(), |entry| entry.unit.as_str());
+        for series in state
+            .series()
+            .iter()
+            .filter(|series| series.meta.key == meta.key)
+        {
+            let sample = series.latest().copied();
+            let valid = sample.is_some_and(|sample| sample.valid() && sample.value().is_finite());
+            let mut value = sample.map_or_else(
+                || "no data".to_owned(),
+                |sample| {
+                    whole_number(sample.observation.reading)
+                        .unwrap_or_else(|| reading_text(sample.observation.reading, precision))
+                },
+            );
+            if let Some(label) = sample.as_ref().and_then(|sample| series.label_of(sample)) {
+                if valid {
+                    value.push_str(&format!(" ({label})"));
+                }
+            }
+            rows.push(NumericRow {
+                key: meta.key.clone(),
+                name: name.clone(),
+                bus: series.bus.label(),
+                value,
+                unit: unit.to_owned(),
+                raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
+                exact: sample
+                    .filter(|_| valid)
+                    .and_then(|sample| exact(sample.observation.reading.raw()?)),
+                freshness: state.freshness(series),
+                valid,
+                age_s: state.effective_age(series),
+                sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
+                timestamp: sample.map(|sample| (sample.observation.timestamp, sample.t)),
+            });
+        }
+        if rows.len() == start {
+            let available = state.object_available(&meta.key);
+            rows.push(NumericRow {
+                key: meta.key.clone(),
+                name,
+                bus: String::new(),
+                value: if available { "no data" } else { "unavailable" }.into(),
+                unit: unit.to_owned(),
+                raw: String::new(),
+                exact: None,
+                freshness: if available {
+                    Freshness::NoData
+                } else {
+                    Freshness::Unavailable
+                },
+                valid: false,
+                age_s: None,
+                sample: None,
+                timestamp: None,
+            });
+        }
+    }
+    rows
+}
+
+/// What the user did in a table; applied by the owner of the view.
+#[derive(Default)]
+struct Actions {
+    removed: Vec<SignalKey>,
+    inspect: Option<RawEventId>,
+    dragged: Option<SignalKey>,
+}
+
+/// A fixed-width table cell; its content is truncated, never wrapped.
+fn cell<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    align_right: bool,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let layout = if align_right {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let size = egui::vec2(width, ds::table_row_content_height(ui));
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        contents(ui)
+    })
+    .inner
+}
+
+fn text(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    ui.add(egui::Label::new(text).truncate())
+}
+
+fn mono(value: &str) -> egui::RichText {
+    egui::RichText::new(value).font(TypographyRole::MonoMd.font())
+}
+
+/// Shares of the width that is left after the fixed columns.
+struct Columns {
+    name: f32,
+    value: f32,
+    /// Hidden (0) without any unit or when the table is narrow; the value
+    /// then has its unit.
+    unit: f32,
+    raw: f32,
+    edit: f32,
+    start: f32,
+    write: f32,
+    /// Hidden (0) when narrow; the calibration result is then on a line of
+    /// its own.
+    state: f32,
+    menu: f32,
+}
+
+impl Columns {
+    fn new(ui: &egui::Ui, calibration: bool, units: bool) -> Self {
+        let width = ui.available_width();
+        let wide = width >= if calibration { 640.0 } else { 520.0 };
+        let mut columns = Self {
+            name: 0.0,
+            value: 90.0,
+            unit: if wide && units { 48.0 } else { 0.0 },
+            raw: if !calibration && width >= 680.0 {
+                150.0
+            } else {
+                0.0
+            },
+            edit: match (calibration, wide) {
+                (true, true) => 100.0,
+                (true, false) => 72.0,
+                _ => 0.0,
+            },
+            start: if calibration && wide { 70.0 } else { 0.0 },
+            write: if calibration { 52.0 } else { 0.0 },
+            state: match (calibration, wide) {
+                (true, true) => (width * 0.2).clamp(140.0, 320.0),
+                (true, false) => 0.0,
+                (false, true) => 100.0,
+                (false, false) => 72.0,
+            },
+            menu: compact_icon_width(ui),
+        };
+        let fixed = [
+            columns.value,
+            columns.unit,
+            columns.raw,
+            columns.edit,
+            columns.start,
+            columns.write,
+            columns.state,
+            columns.menu,
+        ];
+        let gaps = fixed.iter().filter(|width| **width > 0.0).count() as f32;
+        columns.name =
+            (width - fixed.iter().sum::<f32>() - gaps * ui.spacing().item_spacing.x).max(60.0);
+        columns
+    }
+
+    fn header(&self, ui: &mut egui::Ui, calibration: bool) {
+        let names = if calibration {
+            ["Parameter", "ECU value"]
+        } else {
+            ["Signal", "Value"]
+        };
+        ui.horizontal(|ui| {
+            for (width, label, right) in [
+                (self.name, names[0], false),
+                (self.value, names[1], true),
+                (self.unit, "Unit", false),
+                (self.raw, "Raw", false),
+                (self.edit, "New value", false),
+                (self.write, "", false),
+                (self.start, "Start value", true),
+                (self.state, "State", false),
+            ] {
+                if width > 0.0 {
+                    cell(ui, width, right, |ui| ds::table_header(ui, label));
+                }
+            }
+        });
+    }
+}
+
+/// Draws the table of a Numeric Display or a Calibration Table. Returns the
+/// signals to remove and a sample to inspect.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    kind: DisplayKind,
+    hub: &SignalHub,
+    keys: &HashSet<SignalKey>,
+    slots: &[DbcSlot],
+    precision: &mut Option<usize>,
+    add: &mut bool,
+    dragged: &mut Option<SignalKey>,
+) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
+    let calibration = kind == DisplayKind::Calibration;
+    design_system::native_scope(ui, |ui| {
+        let (generation, rows) = hub.with_state(|state| {
+            let digits = precision.filter(|_| !calibration);
+            (state.data_generation(), numeric_rows(state, keys, digits))
+        });
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            *add = add_signal_button(ui);
+            ui.separator();
+            if calibration {
+                write_all(ui, &rows);
+            } else {
+                precision_controls(ui, precision);
+            }
+        });
+        let mut actions = Actions::default();
+        if rows.is_empty() {
+            ds::empty_state(
+                ui,
+                if calibration {
+                    "No parameters yet. Choose + Signal, or drop ECU variables from the Symbol Explorer here."
+                } else {
+                    "No signals yet. Choose + Signal, or drop signals from an explorer here."
+                },
+            );
+        } else {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let units = rows.iter().any(|row| !row.unit.is_empty());
+            let columns = Columns::new(ui, calibration, units);
+            columns.header(ui, calibration);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let editors: Vec<egui::Id> = rows
+                        .iter()
+                        .map(|row| ui.scope_id().with(("new-value", &row.key, &row.bus)))
+                        .collect();
+                    for (index, row) in rows.iter().enumerate() {
+                        ui.push_id((&row.key, &row.bus), |ui| {
+                            let striped = index % 2 == 1;
+                            let fill = if striped {
+                                ui.visuals().faint_bg_color
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            egui::Frame::new().fill(fill).show(ui, |ui| {
+                                show_row(
+                                    ui,
+                                    row,
+                                    slots,
+                                    &columns,
+                                    calibration
+                                        .then(|| (editors[index], editors.get(index + 1).copied())),
+                                    &mut actions,
+                                );
+                            });
+                        });
+                    }
+                });
+        }
+        *dragged = actions.dragged;
+        (
+            actions.removed,
+            actions.inspect.map(|sample| (generation, sample)),
+        )
+    })
+    .inner
+}
+
+fn precision_controls(ui: &mut egui::Ui, precision: &mut Option<usize>) {
+    let mut automatic = precision.is_none();
+    ds::checkbox(ui, &mut automatic, "Auto precision");
+    if automatic {
+        *precision = None;
+    } else {
+        let mut digits = precision.unwrap_or(3);
+        ds::numeric_field(
+            ui,
+            "Decimals",
+            egui::DragValue::new(&mut digits).range(0..=9),
+        );
+        *precision = Some(digits);
+    }
+}
+
+/// Commands for every new value of the table.
+fn write_all(ui: &mut egui::Ui, rows: &[NumericRow]) {
+    let mut drafts = Vec::new();
+    for key in rows.iter().filter_map(|row| row.key.as_xcp()) {
+        let entry = calibration::entry(key);
+        if !entry.draft.is_empty() && !drafts.iter().any(|(k, _)| *k == key) {
+            drafts.push((key, entry.ready()));
+        }
+    }
+    let ready = drafts.iter().filter(|(_, value)| value.is_some()).count();
+    if ds::button(
+        ui,
+        ButtonKind::Secondary,
+        &format!("Write all ({ready})"),
+        ready > 0,
+    )
+    .on_hover_text("Write every new value of this table to the ECU, one after the other")
+    .on_disabled_hover_text("Enter a new value first")
+    .clicked()
+    {
+        for (key, value) in &drafts {
+            if let Some(value) = value {
+                calibration::write(key, *value);
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    if ds::button(ui, ButtonKind::Quiet, "Discard all", !drafts.is_empty())
+        .on_hover_text("Drop the new values of this table; the ECU keeps its values")
+        .clicked()
+    {
+        for (key, _) in &drafts {
+            calibration::set_draft(key, String::new());
+        }
+    }
+}
+
+/// Source and clock facts of a row that are not needed at a glance.
+fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
+    let mut lines = vec![row.name.clone()];
+    match slots
+        .iter()
+        .find(|slot| Some(slot.entry.id) == row.key.dbc_source())
+    {
+        Some(slot) => lines.push(format!("{} · {}", slot.entry.label, slot.scope.label())),
+        None if row.key.dbc_source().is_none() => lines.push(row.key.source_label()),
+        None => {}
+    }
+    if !row.bus.is_empty() {
+        lines.push(row.bus.clone());
+    }
+    if !row.raw.is_empty() {
+        lines.push(format!("Raw {}", row.raw));
+    }
+    if let (Some(age), Some((timestamp, time))) = (row.age_s, row.timestamp) {
+        lines.push(format!("Sample at {time:.6} s · age {age:.3} s"));
+        lines.push(clock_text(timestamp));
+    }
+    lines.push("Drag to another display to move; hold Ctrl to copy".to_owned());
+    lines.join("\n")
+}
+
+fn measurement_state(row: &NumericRow, slots: &[DbcSlot]) -> (StatusKind, String) {
+    let missing = row
+        .key
+        .dbc_source()
+        .is_some_and(|source| !slots.iter().any(|slot| slot.entry.id == source));
+    if missing {
+        return (StatusKind::Error, "Missing database".into());
+    }
+    if row
+        .timestamp
+        .is_some_and(|(timestamp, _)| timestamp.quality == TimestampQuality::Discontinuous)
+    {
+        return (StatusKind::Warning, "Clock jump".into());
+    }
+    match row.freshness {
+        Freshness::Fresh if row.valid => (StatusKind::Neutral, "Fresh".into()),
+        // The value already says what is wrong with the reading.
+        Freshness::Fresh => (StatusKind::Neutral, String::new()),
+        Freshness::Stale => (
+            StatusKind::Warning,
+            row.age_s.map_or_else(
+                || "Stale".into(),
+                |age| format!("Stale · {}", age_text(age)),
+            ),
+        ),
+        Freshness::NoData if row.value == "no data" => (StatusKind::Neutral, String::new()),
+        Freshness::NoData => (StatusKind::Neutral, "No data".into()),
+        Freshness::Unavailable if row.value == "unavailable" => {
+            (StatusKind::Neutral, String::new())
+        }
+        Freshness::Unavailable => (StatusKind::Warning, "Unavailable".into()),
+    }
+}
+
+fn age_text(age_s: f64) -> String {
+    if age_s < 60.0 {
+        format!("{age_s:.0} s")
+    } else {
+        format!("{:.0} min", age_s / 60.0)
+    }
+}
+
+fn row_menu(
+    ui: &mut egui::Ui,
+    row: &NumericRow,
+    entry: Option<&Entry>,
+    current: Option<RawValue>,
+    actions: &mut Actions,
+) {
+    if let (Some(entry), Some(key)) = (entry, row.key.as_xcp()) {
+        let start = entry.start.filter(|start| current != Some(*start));
+        if ui
+            .add_enabled(
+                start.is_some() && entry.kind.is_some(),
+                icon_button(ToolbarIcon::Reset, "Take start value"),
+            )
+            .on_hover_text("Enter the start value as new value; it is written only with Write")
+            .clicked()
+        {
+            if let Some(start) = start {
+                calibration::set_draft(key, start.to_string());
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !entry.draft.is_empty(),
+                icon_button(ToolbarIcon::Close, "Discard new value"),
+            )
+            .clicked()
+        {
+            calibration::set_draft(key, String::new());
+            ui.close();
+        }
+        ui.separator();
+    }
+    if ui
+        .add_enabled(row.valid, icon_button(ToolbarIcon::Copy, "Copy value"))
+        .clicked()
+    {
+        ui.ctx().copy_text(row.value.clone());
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            row.sample.is_some(),
+            icon_button(ToolbarIcon::Reveal, "Inspect sample"),
+        )
+        .on_hover_text("Show the frame of this value in the Trace")
+        .clicked()
+    {
+        actions.inspect = row.sample.map(|(id, _)| id);
+        ui.close();
+    }
+    if ui
+        .add(icon_button(ToolbarIcon::Delete, "Remove"))
+        .on_hover_text("Remove this signal from the table")
+        .clicked()
+    {
+        actions.removed.push(row.key.clone());
+        ui.close();
+    }
+}
+
+/// `editor` holds the IDs of this and the next New value field, in a
+/// Calibration Table.
+fn show_row(
+    ui: &mut egui::Ui,
+    row: &NumericRow,
+    slots: &[DbcSlot],
+    columns: &Columns,
+    editor: Option<(egui::Id, Option<egui::Id>)>,
+    actions: &mut Actions,
+) {
+    let entry = editor.map(|_| match row.key.as_xcp() {
+        Some(key) => {
+            if let Some(value) = row.exact.filter(|_| row.freshness == Freshness::Fresh) {
+                calibration::observe(key, value);
+            }
+            calibration::entry(key)
+        }
+        None => Entry {
+            kind: None,
+            blocked: Some("Only ECU variables can be written".to_owned()),
+            draft: String::new(),
+            start: None,
+            write: None,
+        },
+    });
+    // Parameters are written as raw values, so the exact one is shown.
+    let value = match (editor.is_some(), row.exact) {
+        (true, Some(exact)) => match row.value.split_once(" (") {
+            Some((_, label)) => format!("{exact} ({label}"),
+            None => exact.to_string(),
+        },
+        _ => row.value.clone(),
+    };
+    let (measured, measured_text) = measurement_state(row, slots);
+    let state = entry
+        .as_ref()
+        .and_then(|entry| calibration_state(entry, row))
+        .unwrap_or((measured, measured_text));
+    let written = state.0 == StatusKind::Success;
+    ui.horizontal(|ui| {
+        cell(ui, columns.name, false, |ui| {
+            let name = ui
+                .add(
+                    egui::Label::new(&row.name)
+                        .truncate()
+                        .selectable(false)
+                        .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text(details(row, slots));
+            if name.drag_started() {
+                actions.dragged = Some(row.key.clone());
+            }
+            if name.double_clicked() && editor.is_none() {
+                actions.inspect = row.sample.map(|(id, _)| id);
+            }
+            ds::context_menu(&name, |ui| {
+                row_menu(ui, row, entry.as_ref(), row.exact, actions);
+            });
+        });
+        cell(ui, columns.value, true, |ui| {
+            let changed = entry
+                .as_ref()
+                .and_then(|entry| entry.start.filter(|_| row.exact.is_some()))
+                .filter(|start| row.exact != Some(*start));
+            let shown = if columns.unit > 0.0 || row.unit.is_empty() || !row.valid {
+                value.clone()
+            } else {
+                format!("{value} {}", row.unit)
+            };
+            let mut styled = mono(&shown).strong();
+            if !row.valid || row.freshness != Freshness::Fresh {
+                styled = mono(&shown).weak();
+            } else if changed.is_some() {
+                styled = styled.color(StatusKind::Info.foreground(ui.visuals()));
+            }
+            let hover = match changed {
+                Some(start) => format!("{shown}\nChanged; the start value was {start}"),
+                None => shown,
+            };
+            text(ui, styled).on_hover_text(hover);
+        });
+        if columns.unit > 0.0 {
+            cell(ui, columns.unit, false, |ui| {
+                text(ui, egui::RichText::new(&row.unit).weak())
+            });
+        }
+        if columns.raw > 0.0 {
+            cell(ui, columns.raw, false, |ui| {
+                text(ui, mono(&row.raw).weak()).on_hover_text(&row.raw)
+            });
+        }
+        if let (Some(entry), Some((id, next))) = (&entry, editor) {
+            edit_cells(ui, row, entry, columns, id, next);
+        }
+        if columns.start > 0.0 {
+            cell(ui, columns.start, true, |ui| {
+                let start = entry.as_ref().and_then(|entry| entry.start);
+                text(
+                    ui,
+                    mono(&start.map_or_else(String::new, |start| start.to_string())).weak(),
+                );
+            });
+        }
+        if columns.state > 0.0 {
+            cell(ui, columns.state, false, |ui| {
+                state_label(ui, &state, written);
+            });
+        }
+        let menu = compact_icon(
+            ui,
+            ToolbarIcon::More,
+            &format!("Actions for {}", row.name),
+            "Actions",
+        );
+        egui::Popup::menu(&menu).show(|ui| {
+            row_menu(ui, row, entry.as_ref(), row.exact, actions);
+        });
+    });
+    if editor.is_some() && columns.state == 0.0 && state.0 != StatusKind::Neutral {
+        state_label(ui, &state, written);
+    }
+}
+
+fn state_label(ui: &mut egui::Ui, (kind, label): &(StatusKind, String), written: bool) {
+    let color = match kind {
+        StatusKind::Neutral => ui.visuals().weak_text_color(),
+        kind => kind.foreground(ui.visuals()),
+    };
+    let shown = text(ui, egui::RichText::new(label).color(color));
+    if written {
+        // REQ-CAL-015: a verified write is no permanent storage.
+        shown.on_hover_text(
+            "The ECU returned the written value. It is in the ECU's working memory and is lost on a reset.",
+        );
+    } else {
+        shown.on_hover_text(label);
+    }
+}
+
+/// What the State column says about writing a parameter; `None` leaves it to
+/// the state of the measured value.
+fn calibration_state(entry: &Entry, row: &NumericRow) -> Option<(StatusKind, String)> {
+    let problem = match (entry.kind, entry.parsed()) {
+        (Some(kind), Some(Err(error))) => Some(parse_error_text(kind, error)),
+        _ => None,
+    };
+    if let Some(problem) = problem {
+        return Some((StatusKind::Error, problem));
+    }
+    if let Some((value, state)) = entry.write {
+        let kind = match state {
+            WriteState::Queued | WriteState::Writing => StatusKind::Info,
+            WriteState::Verified => StatusKind::Success,
+            WriteState::Unread | WriteState::NotSent(_) => StatusKind::Warning,
+            WriteState::Differs(_) | WriteState::Rejected(_) | WriteState::Unknown => {
+                StatusKind::Error
+            }
+        };
+        return Some((kind, calibration::state_text(value, state)));
+    }
+    if let Some(reason) = &entry.blocked {
+        return Some((StatusKind::Neutral, reason.clone()));
+    }
+    if !entry.draft.is_empty() {
+        return Some((StatusKind::Info, "Not written yet".to_owned()));
+    }
+    (row.freshness == Freshness::Fresh && row.valid).then(|| (StatusKind::Neutral, String::new()))
+}
+
+/// Why a new value cannot be used, with what is allowed instead.
+fn parse_error_text(kind: ScalarType, error: ParseError) -> String {
+    match (error, kind.integer_range()) {
+        (_, None) if kind == ScalarType::Bool => "Enter 0 or 1".to_owned(),
+        (ParseError::OutOfRange, Some((min, max))) => format!("Allowed: {min} to {max}"),
+        (ParseError::OutOfRange, None) => "Too large for this variable".to_owned(),
+        (_, Some(_)) => "Whole numbers or 0x… only".to_owned(),
+        (_, None) => "Not a number".to_owned(),
+    }
+}
+
+fn edit_cells(
+    ui: &mut egui::Ui,
+    row: &NumericRow,
+    entry: &Entry,
+    columns: &Columns,
+    id: egui::Id,
+    next: Option<egui::Id>,
+) {
+    let Some((key, kind)) = row.key.as_xcp().zip(entry.kind) else {
+        cell(ui, columns.edit, false, |ui| {
+            text(ui, egui::RichText::new("Read-only").weak());
+        });
+        cell(ui, columns.write, false, |_| {});
+        return;
+    };
+    let mut draft = entry.draft.clone();
+    let mut write = false;
+    cell(ui, columns.edit, false, |ui| {
+        if ui.memory(|memory| memory.has_focus(id)) {
+            // Take the keys before the text field moves its cursor with them.
+            let by = ui.input_mut(|input| {
+                write = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+                [
+                    (egui::Key::ArrowUp, 1),
+                    (egui::Key::ArrowDown, -1),
+                    (egui::Key::PageUp, 10),
+                    (egui::Key::PageDown, -10),
+                ]
+                .into_iter()
+                .find(|(key, _)| input.consume_key(egui::Modifiers::NONE, *key))
+                .map(|(_, by)| by)
+            });
+            if let Some(stepped) = by.and_then(|by| calibration::step(kind, &draft, row.exact, by))
+            {
+                draft = stepped;
+            }
+        }
+        if matches!(entry.parsed(), Some(Err(_))) {
+            ds::mark_invalid(ui);
+        }
+        let hint = row
+            .exact
+            .map_or_else(String::new, |value| value.to_string());
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(&mut draft)
+                    .id(id)
+                    .font(TypographyRole::MonoMd.font())
+                    .hint_text(hint)
+                    .char_limit(calibration::MAX_DRAFT_BYTES)
+                    .desired_width(f32::INFINITY),
+            )
+            .on_hover_text(
+                "Enter keeps the new value and goes to the next row\nCtrl+Enter writes it to the ECU\nArrow and Page keys change it in steps · Esc discards it",
+            );
+        let name = format!("New value of {}", row.name);
+        edit.clone().accessible_name(name);
+        if edit.lost_focus() {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                draft.clear();
+            } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                if let Some(next) = next {
+                    ui.memory_mut(|memory| memory.request_focus(next));
+                }
+            }
+        }
+    });
+    if draft != entry.draft {
+        calibration::set_draft(key, draft);
+    }
+    // The value may have changed in this frame.
+    let ready = calibration::entry(key).ready();
+    cell(ui, columns.write, false, |ui| {
+        let button = ui
+            .add_enabled(ready.is_some(), egui::Button::new("Write").small())
+            .on_hover_text("Write this value to the ECU and read it back")
+            .on_disabled_hover_text(match &entry.blocked {
+                Some(reason) => reason.as_str(),
+                None if entry.writing() => "The last value is still being written",
+                None => "Enter a new value first",
+            });
+        button
+            .clone()
+            .accessible_name(format!("Write {}", row.name));
+        write |= button.clicked();
+    });
+    if let Some(value) = ready.filter(|_| write) {
+        calibration::write(key, value);
+        ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::xcp::scalar::Width;
+
+    #[test]
+    fn refused_input_says_what_is_allowed() {
+        let kind = ScalarType::Unsigned(Width::One);
+        let text = |input: &str| parse_error_text(kind, kind.parse(input).unwrap_err());
+        assert_eq!(text("256"), "Allowed: 0 to 255");
+        assert_eq!(text("1.5"), "Whole numbers or 0x… only");
+        assert_eq!(
+            parse_error_text(ScalarType::Bool, ParseError::Syntax),
+            "Enter 0 or 1"
+        );
+    }
+
+    #[test]
+    fn unconverted_integers_have_no_decimals() {
+        let valid = |raw, physical| MeasurementReading::Valid {
+            raw: Some(raw),
+            physical,
+        };
+        let raw = MeasurementScalar::Unsigned(800);
+        assert_eq!(
+            whole_number(valid(raw, MeasurementScalar::Float(800.0))).as_deref(),
+            Some("800")
+        );
+        assert_eq!(
+            whole_number(valid(raw, MeasurementScalar::Float(80.0))),
+            None
+        );
+        let float = MeasurementScalar::Float32Bits(1.0_f32.to_bits());
+        assert_eq!(
+            whole_number(valid(float, MeasurementScalar::Float(1.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_error_is_shown_before_an_older_write_result() {
+        let row = NumericRow {
+            key: canexus_core::measurement::MeasurementObjectKey::dbc(
+                canexus_core::dbc::DbcSourceId::new(1),
+                canexus_core::can::CanId::standard(1).unwrap(),
+                "S".into(),
+            ),
+            name: "S".into(),
+            bus: String::new(),
+            value: "1".into(),
+            unit: String::new(),
+            raw: "1".into(),
+            exact: Some(RawValue::Unsigned(1)),
+            freshness: Freshness::Fresh,
+            valid: true,
+            age_s: None,
+            sample: None,
+            timestamp: None,
+        };
+        let mut entry = Entry {
+            kind: Some(ScalarType::Unsigned(Width::One)),
+            blocked: None,
+            draft: "300".into(),
+            start: None,
+            write: Some((RawValue::Unsigned(2), WriteState::Rejected(0x22))),
+        };
+        assert_eq!(
+            calibration_state(&entry, &row).unwrap().1,
+            "Allowed: 0 to 255"
+        );
+        entry.draft = "2".into();
+        let (kind, text) = calibration_state(&entry, &row).unwrap();
+        assert_eq!(kind, StatusKind::Error);
+        assert_eq!(text, "ECU refused: value out of range (0x22)");
+        entry.write = None;
+        assert_eq!(
+            calibration_state(&entry, &row).unwrap().1,
+            "Not written yet"
+        );
+    }
+}

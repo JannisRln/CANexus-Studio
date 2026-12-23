@@ -33,6 +33,7 @@ use crate::{
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
+    signals::DisplayKind,
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
@@ -85,6 +86,9 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.xcp.calibration", "Calibration Table")
+        .in_measurement()
+        .in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
@@ -111,6 +115,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.graphics" => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
+        "builtin.xcp.calibration" => ToolbarIcon::Edit,
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
@@ -265,7 +270,7 @@ pub(crate) struct Views {
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
-    release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
+    calibration, release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
     take_graphics_additions, take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup,
     MeasureInputs, MeasureRequest, Routes, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
@@ -275,6 +280,7 @@ enum View {
     Trace(Box<TraceView>),
     Plot(PlotPreferences),
     Numeric(PlotPreferences),
+    Calibration(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
     Inspector,
@@ -285,6 +291,16 @@ enum View {
     WriteConsole,
     Native(NativeWidget),
     Unavailable(String),
+}
+
+/// Presentation of a view with signal bindings.
+fn display_kind(view: &View) -> Option<DisplayKind> {
+    match view {
+        View::Plot(_) => Some(DisplayKind::Graphics),
+        View::Numeric(_) => Some(DisplayKind::Numeric),
+        View::Calibration(_) => Some(DisplayKind::Calibration),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -507,6 +523,7 @@ fn read_view(
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
+        "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
             let mut value: CanopenPreferences = decode(config)?;
             value.project_dir = Some(directory.to_path_buf());
@@ -551,7 +568,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             }
             encode(&value)
         }
-        View::Plot(value) | View::Numeric(value) => {
+        View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
         View::Canopen(value) => {
@@ -630,7 +647,8 @@ fn projected_binding(
         | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
-        | View::Numeric(_) => slots.panel(&instance.id)?,
+        | View::Numeric(_)
+        | View::Calibration(_) => slots.panel(&instance.id)?,
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
@@ -943,7 +961,7 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value) | View::Numeric(value), panel) => {
+            (View::Plot(value) | View::Numeric(value) | View::Calibration(value), panel) => {
                 views.graphics.push((panel, value.clone()))
             }
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
@@ -1051,13 +1069,14 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
         widgets.push(instance);
         Ok(id)
     };
-    // Pages hold what is looked at: variables, plots and values. ECU
+    // Pages hold what is looked at: variables, plots, values and parameters. ECU
     // setup lives in the Measurement setup dialog, the DAQ list follows the
     // plots, and session, packet and DAQ widgets are optional expert tools
     // from the widget catalog (DEV-DEC-056).
     let symbols = add("builtin.xcp.symbols")?;
     let plot = add("builtin.graphics")?;
     let values = add("builtin.numeric")?;
+    let calibration = add("builtin.xcp.calibration")?;
     let group = |id: &str, widgets: Vec<String>| DockNode::Tabs {
         id: id.into(),
         widgets,
@@ -1080,10 +1099,18 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
                 axis: DockAxis::Vertical,
                 ratio_per_mille: 680,
                 first: "plot".into(),
-                second: "values".into(),
+                second: "lower".into(),
             },
             group("plot", vec![plot]),
+            DockNode::Split {
+                id: "lower".into(),
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 400,
+                first: "values".into(),
+                second: "calibration".into(),
+            },
             group("values", vec![values]),
+            group("calibration", vec![calibration]),
         ],
         ..empty_page(id, "XCP Workspace")
     })
@@ -1238,6 +1265,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         "builtin.inspector"
         | "builtin.graphics"
         | "builtin.numeric"
+        | "builtin.xcp.calibration"
         | "builtin.xcp.symbols"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
@@ -2164,17 +2192,17 @@ fn capture_projection(
             }
             Panel::Plot => binding.view = View::Plot(views.plot.clone()),
             Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-            Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_) | View::Numeric(_)) => {
+            Panel::ProjectWidget(_) if display_kind(&binding.view).is_some() => {
                 if let Some((_, settings)) = views
                     .graphics
                     .iter()
                     .find(|(panel, _)| *panel == binding.panel)
                 {
-                    binding.view = if matches!(binding.view, View::Numeric(_)) {
-                        View::Numeric(settings.clone())
-                    } else {
-                        View::Plot(settings.clone())
-                    };
+                    if let View::Plot(value) | View::Numeric(value) | View::Calibration(value) =
+                        &mut binding.view
+                    {
+                        value.clone_from(settings);
+                    }
                 }
             }
             Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
@@ -2501,7 +2529,10 @@ impl ProjectPages {
             .flat_map(|page| page.widgets.iter().map(move |widget| (page, widget)))
             .filter(|(_, widget)| !shown.contains(widget.id.as_str()))
             .filter(|(_, widget)| {
-                matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric")
+                matches!(
+                    widget.kind.as_str(),
+                    "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration"
+                )
             })
             .filter_map(|(page, widget)| {
                 let preferences = decode_plot(&widget.configuration, &self.directory).ok()?;
@@ -2563,17 +2594,15 @@ impl ProjectPages {
         result
     }
 
-    pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
+    pub(crate) fn graphics_panels(
+        &self,
+    ) -> impl Iterator<Item = (Panel, String, DisplayKind)> + '_ {
         self.bindings
             .iter()
             .chain(self.detached.iter().flat_map(|page| &page.bindings))
-            .filter(|binding| matches!(binding.view, View::Plot(_) | View::Numeric(_)))
-            .map(|binding| {
-                (
-                    binding.panel,
-                    binding.title().to_owned(),
-                    matches!(binding.view, View::Numeric(_)),
-                )
+            .filter_map(|binding| {
+                let kind = display_kind(&binding.view)?;
+                Some((binding.panel, binding.title().to_owned(), kind))
             })
     }
 
@@ -3626,11 +3655,16 @@ mod tests {
         let model = WorkspaceDefinition::new("xcp".into(), vec![page.clone()]).unwrap();
         assert_eq!(model.pages()[0].name, "XCP Workspace");
         let kinds: Vec<_> = page.widgets.iter().map(|w| w.kind.as_str()).collect();
-        // Variables, a plot and values only; expert XCP widgets stay in the
+        // Variables, a plot, values and parameters only; expert XCP widgets stay in the
         // catalog (DEV-DEC-056).
         assert_eq!(
             kinds,
-            ["builtin.xcp.symbols", "builtin.graphics", "builtin.numeric"]
+            [
+                "builtin.xcp.symbols",
+                "builtin.graphics",
+                "builtin.numeric",
+                "builtin.xcp.calibration"
+            ]
         );
         assert!(kinds.iter().all(|kind| builtin(kind).is_some()));
         let ids: HashSet<_> = page.widgets.iter().map(|w| w.id.as_str()).collect();
@@ -4464,7 +4498,7 @@ mod tests {
         assert_eq!(views.graphics.len(), 3);
         assert!(pages
             .graphics_panels()
-            .any(|(panel, _, numeric)| numeric && panel == views.graphics[2].0));
+            .any(|(panel, _, kind)| kind == DisplayKind::Numeric && panel == views.graphics[2].0));
         let first = views.graphics[0].0;
         let second = views.graphics[1].0;
         assert_ne!(first, second);
@@ -5151,7 +5185,7 @@ mod demo_page_tests {
     use super::*;
 
     /// Every bundled demo widget configuration decodes, including the XCP
-    /// plot and numeric display bound to the dynamic DAQ signals.
+    /// plot, values and calibration table bound to the dynamic DAQ signals.
     #[test]
     fn bundled_demo_pages_decode_every_widget() {
         let dir = tempfile::tempdir().unwrap();
@@ -5164,7 +5198,10 @@ mod demo_page_tests {
                 let slot = candidate(&widget.kind, &HashSet::new());
                 let view = read_view(widget, dir.path(), slot)
                     .unwrap_or_else(|error| panic!("{}: {error}", widget.kind));
-                if let View::Plot(preferences) | View::Numeric(preferences) = view {
+                if let View::Plot(preferences)
+                | View::Numeric(preferences)
+                | View::Calibration(preferences) = view
+                {
                     xcp_bindings += preferences
                         .bindings
                         .iter()
@@ -5173,6 +5210,7 @@ mod demo_page_tests {
                 }
             }
         }
-        assert_eq!(xcp_bindings, 8);
+        // Four plotted, five shown as values and one parameter.
+        assert_eq!(xcp_bindings, 10);
     }
 }

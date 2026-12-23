@@ -151,6 +151,7 @@ impl ExportFilter {
         let ctx = ViewContext {
             origins: Some(&self.origins),
             dbc: &self.dbc,
+            xcp: &self.filters.xcp,
             ..ViewContext::default()
         };
         self.filters.matches(&TraceRow::new(event), &ctx)

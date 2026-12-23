@@ -418,6 +418,26 @@ mod tests {
         );
     }
 
+    /// A calibration write is verified by readback next to running DAQ.
+    #[test]
+    fn a_parameter_is_written_and_read_back_while_daq_runs() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::VirtualVehicle,
+            true,
+            Layout::Calibrated,
+        );
+    }
+
+    /// Without an identity check, measuring works but writing does not.
+    #[test]
+    fn an_unverified_ecu_is_never_written() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            false,
+            Layout::Calibrated,
+        );
+    }
+
     /// Without any rate the session polls and configures no DAQ list.
     #[test]
     fn variables_without_any_rate_are_only_polled() {
@@ -436,6 +456,8 @@ mod tests {
         /// The first variable in a DAQ list, the second polled.
         Mixed,
         Polled,
+        /// One DAQ list plus a polled parameter that is written.
+        Calibrated,
     }
 
     fn dynamic_daq_against_the_demo_elf(
@@ -517,7 +539,7 @@ mod tests {
             )
             .unwrap(),
             readable: true,
-            writable: false,
+            writable: true,
         }];
         let session = CalibrationSession::new(
             artifact.bytes(),
@@ -536,7 +558,7 @@ mod tests {
         .unwrap();
         // A float first: it does not fit next to the timestamp in the first
         // 8-byte DTO, so the packer must lead with the 16-bit value.
-        let keys = [
+        let mut keys = vec![
             SymbolKey {
                 root: "vehicle_speed_kmh".into(),
                 unit: Some("demo_ecu.c".into()),
@@ -552,6 +574,14 @@ mod tests {
                 }],
             },
         ];
+        if layout == Layout::Calibrated {
+            keys.push(SymbolKey {
+                root: "cal_fan_on_temp_c".into(),
+                unit: Some("demo_ecu.c".into()),
+                scope: Some(vec![]),
+                steps: vec![],
+            });
+        }
         let symbols: Vec<_> = keys
             .iter()
             .map(|key| SymbolRef::Direct {
@@ -624,6 +654,7 @@ mod tests {
             .collect();
         let prepared = match layout {
             Layout::Mixed => prepared.with_polled(vec![2], 8).unwrap(),
+            Layout::Calibrated => prepared.with_polled(vec![3], 8).unwrap(),
             Layout::Polled => prepared.with_polled(vec![1, 2], 8).unwrap(),
             _ => prepared,
         };
@@ -633,6 +664,12 @@ mod tests {
             let lists = vec![ListRequest {
                 spec,
                 signals: vec![1],
+            }];
+            DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
+        } else if layout == Layout::Calibrated {
+            let lists = vec![ListRequest {
+                spec,
+                signals: vec![1, 2],
             }];
             DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
         } else if layout == Layout::Split {
@@ -712,6 +749,83 @@ mod tests {
                     status.refused == 0
                         && status.signals[1].1.is_some_and(|v| (v - rpm).abs() > 0.5)
                 }),
+            );
+        }
+        if layout == Layout::Calibrated {
+            use crate::send_engine::xcp::{WriteRequest, WriteState};
+            use canexus_core::xcp::scalar::{RawValue, ScalarType};
+            let request = |signal, value: f32, token| WriteRequest {
+                plan: plan.id,
+                signal,
+                value: RawValue::Float32Bits(value.to_bits()),
+                token,
+            };
+            let result = |signal, token| {
+                let mut state = WriteState::Queued;
+                wait(
+                    "write result",
+                    Box::new(|| {
+                        let (_, status) = link.probe_status();
+                        assert!(status.busy(), "{:?}", status.phase);
+                        match status.writes.get(&signal) {
+                            Some((request, now)) if request.token == token => state = *now,
+                            _ => return false,
+                        }
+                        state.finished()
+                    }),
+                );
+                state
+            };
+            if epk {
+                assert_eq!(plan.write_type(3), Some(Ok(ScalarType::Float32)));
+                link.send(TxCommand::XcpWrite(target, request(3, 87.5, 1)))
+                    .unwrap();
+                assert_eq!(result(3, 1), WriteState::Verified);
+                // The polled value follows, and DAQ keeps running.
+                let Phase::Measuring { packets, .. } = link.probe_status().1.phase else {
+                    panic!("DAQ ended with the write");
+                };
+                wait(
+                    "written value and further DAQ packets",
+                    Box::new(|| {
+                        let (_, status) = link.probe_status();
+                        status.signals[2].1 == Some(87.5)
+                            && matches!(status.phase, Phase::Measuring { packets: now, .. }
+                                if now > packets + 5)
+                    }),
+                );
+                // The engine model overwrites the speed after every write.
+                link.send(TxCommand::XcpWrite(target, request(1, 999.0, 2)))
+                    .unwrap();
+                assert!(matches!(
+                    result(1, 2),
+                    WriteState::Differs(_) | WriteState::Verified
+                ));
+            } else {
+                assert!(matches!(plan.write_type(3), Some(Err(_))));
+            }
+            // A write of another type or plan is refused without a command.
+            link.send(TxCommand::XcpWrite(
+                target,
+                WriteRequest {
+                    value: RawValue::Unsigned(1),
+                    ..request(3, 0.0, 3)
+                },
+            ))
+            .unwrap();
+            assert!(matches!(result(3, 3), WriteState::NotSent(_)));
+            link.send(TxCommand::XcpWrite(
+                target,
+                WriteRequest {
+                    plan: plan.id + 1000,
+                    ..request(3, 80.0, 4)
+                },
+            ))
+            .unwrap();
+            assert!(matches!(result(3, 4), WriteState::NotSent(_)));
+            assert_eq!(
+                link.probe_status().1.signals[2].1,
+                Some(if epk { 87.5 } else { 95.0 })
             );
         }
         link.send(TxCommand::XcpEnd(target)).unwrap();

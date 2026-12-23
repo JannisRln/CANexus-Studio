@@ -29,12 +29,11 @@ use canexus_core::{
         subscriptions::{DeliveryMode, Request, RequestedRate},
         MeasurementObjectKey as SignalKey,
     },
-    time::EventTimestamp,
 };
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    Spacing, TypographyRole,
+    Spacing,
 };
 use eframe::egui;
 
@@ -45,8 +44,8 @@ use crate::{
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        clock_text, sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState,
-        SignalBinding, SignalDisplay,
+        sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
+        SignalDisplay,
     },
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
@@ -514,6 +513,30 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
     ))
 }
 
+/// How a measurement widget presents its signals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayKind {
+    Graphics,
+    Numeric,
+    /// Values of ECU variables with drafts and explicit writes.
+    Calibration,
+}
+
+impl DisplayKind {
+    pub(crate) fn is_plot(self) -> bool {
+        self == Self::Graphics
+    }
+
+    /// Name of the widget type in menus.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Graphics => "Graphics",
+            Self::Numeric => "Numeric",
+            Self::Calibration => "Calibration",
+        }
+    }
+}
+
 /// A project Graphics instance owns its view and portable subscriptions, never a decoder.
 struct GraphicsInstance {
     panel: Panel,
@@ -588,13 +611,17 @@ impl GraphicsInstance {
 #[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
-    active: Vec<(Panel, String, bool)>,
+    active: Vec<(Panel, String, DisplayKind)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
 }
 
 impl ProjectGraphics {
-    fn update_active(&mut self, active: Vec<(Panel, String, bool)>, keep: impl Fn(Panel) -> bool) {
+    fn update_active(
+        &mut self,
+        active: Vec<(Panel, String, DisplayKind)>,
+        keep: impl Fn(Panel) -> bool,
+    ) {
         self.instances.retain(|view| keep(view.panel));
         self.active = active;
         if !self
@@ -715,7 +742,7 @@ impl ProjectGraphics {
             let delivery = if self
                 .active
                 .iter()
-                .any(|(panel, _, numeric)| *panel == view.panel && *numeric)
+                .any(|(panel, _, kind)| *panel == view.panel && !kind.is_plot())
             {
                 DeliveryMode::Latest
             } else {
@@ -1806,8 +1833,8 @@ impl SignalWorkspace {
                 let target = graphics
                     .active
                     .iter()
-                    .find(|(panel, _, numeric)| !numeric && Some(*panel) == graphics.target)
-                    .or_else(|| graphics.active.iter().find(|(_, _, numeric)| !numeric))
+                    .find(|(panel, _, kind)| kind.is_plot() && Some(*panel) == graphics.target)
+                    .or_else(|| graphics.active.iter().find(|(_, _, kind)| kind.is_plot()))
                     .map(|(panel, _, _)| *panel);
                 if let Some(view) = graphics
                     .instances
@@ -1864,7 +1891,7 @@ impl SignalWorkspace {
     pub(crate) fn install_project_graphics(
         &mut self,
         views: Vec<(Panel, PlotPreferences)>,
-        active: Vec<(Panel, String, bool)>,
+        active: Vec<(Panel, String, DisplayKind)>,
         keep: impl Fn(Panel) -> bool,
         preserve: bool,
     ) {
@@ -1888,7 +1915,7 @@ impl SignalWorkspace {
 
     pub(crate) fn update_project_graphics(
         &mut self,
-        active: Vec<(Panel, String, bool)>,
+        active: Vec<(Panel, String, DisplayKind)>,
         keep: impl Fn(Panel) -> bool,
     ) {
         if let Some(graphics) = &mut self.project_graphics {
@@ -2349,10 +2376,11 @@ impl SignalWorkspace {
     /// Draws notices, unresolved bindings and the plot or numeric view.
     fn show_graphics_body(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
-        let numeric = graphics
+        let kind = graphics
             .active
             .iter()
-            .any(|(id, _, numeric)| *id == panel && *numeric);
+            .find(|(id, ..)| *id == panel)
+            .map_or(DisplayKind::Graphics, |(_, _, kind)| *kind);
         let view = graphics
             .instances
             .iter_mut()
@@ -2377,9 +2405,10 @@ impl SignalWorkspace {
         };
         let mut add = false;
         let mut dragged = None;
-        let (removed, request) = if numeric {
-            show_numeric(
+        let (removed, request) = if !kind.is_plot() {
+            crate::value_table::show(
                 ui,
+                kind,
                 hub,
                 &view.resolved,
                 self.library.slots(),
@@ -2617,235 +2646,11 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
     ) == full_mask(query.len())
 }
 
-/// A latest-value projection contains no historical sample copies.
-struct NumericRow {
-    key: SignalKey,
-    name: String,
-    bus: String,
-    value: String,
-    raw: String,
-    freshness: Freshness,
-    valid: bool,
-    age_s: Option<f64>,
-    sample: Option<(RawEventId, f64)>,
-    timestamp: Option<(EventTimestamp, f64)>,
-}
-
-fn numeric_rows(
-    state: &crate::signal_store::StoreState,
-    keys: &HashSet<SignalKey>,
-    precision: Option<usize>,
-) -> Vec<NumericRow> {
-    let mut rows = Vec::new();
-    let xcp = state.xcp_catalog();
-    for meta in state
-        .selection()
-        .iter()
-        .filter(|meta| keys.contains(&meta.key))
-    {
-        let start = rows.len();
-        let name = format!("{}.{}", meta.message_name, state.signal_name(&meta.key));
-        for series in state
-            .series()
-            .iter()
-            .filter(|series| series.meta.key == meta.key)
-        {
-            let age_s = state.effective_age(series);
-            let sample = series.latest().copied();
-            let unit = xcp
-                .iter()
-                .find(|entry| entry.key == series.meta.key)
-                .map_or(series.meta.unit.as_str(), |entry| entry.unit.as_str());
-            let value = sample.map_or_else(
-                || "no data".to_owned(),
-                |sample| sample_text(series, &sample, unit, precision),
-            );
-            rows.push(NumericRow {
-                key: meta.key.clone(),
-                name: name.clone(),
-                bus: series.bus.label(),
-                value,
-                raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
-                freshness: state.freshness(series),
-                valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
-                age_s,
-                sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
-                timestamp: sample.map(|sample| (sample.observation.timestamp, sample.t)),
-            });
-        }
-        if rows.len() == start {
-            rows.push(NumericRow {
-                key: meta.key.clone(),
-                name,
-                bus: String::new(),
-                value: if state.object_available(&meta.key) {
-                    "no data".into()
-                } else {
-                    "unavailable".into()
-                },
-                raw: String::new(),
-                freshness: if state.object_available(&meta.key) {
-                    Freshness::NoData
-                } else {
-                    Freshness::Unavailable
-                },
-                valid: false,
-                age_s: None,
-                sample: None,
-                timestamp: None,
-            });
-        }
-    }
-    rows
-}
-
 /// The "+ Signal" button of a plot or value display toolbar.
 pub(crate) fn add_signal_button(ui: &mut egui::Ui) -> bool {
     ds::button(ui, ButtonKind::Primary, "+ Signal", true)
         .on_hover_text("Add a DBC signal or an ECU variable to this display")
         .clicked()
-}
-
-fn show_numeric(
-    ui: &mut egui::Ui,
-    hub: &SignalHub,
-    keys: &HashSet<SignalKey>,
-    slots: &[DbcSlot],
-    precision: &mut Option<usize>,
-    add: &mut bool,
-    dragged: &mut Option<SignalKey>,
-) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
-    design_system::native_scope(ui, |ui| {
-        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            *add = add_signal_button(ui);
-            ui.separator();
-            ui.label("Latest decoded values");
-            let mut automatic = precision.is_none();
-            ds::checkbox(ui, &mut automatic, "Auto precision");
-            if automatic {
-                *precision = None;
-            } else {
-                let mut digits = precision.unwrap_or(3);
-                ds::numeric_field(
-                    ui,
-                    "Decimals",
-                    egui::DragValue::new(&mut digits).range(0..=9),
-                );
-                *precision = Some(digits);
-            }
-        });
-        let (generation, rows) = hub.with_state(|state| {
-            (
-                state.data_generation(),
-                numeric_rows(state, keys, *precision),
-            )
-        });
-        let mut removed = Vec::new();
-        let mut inspect = None;
-        if rows.is_empty() {
-            ds::empty_state(
-                ui,
-                "No signals yet. Choose + Signal, or drop signals from an explorer here.",
-            );
-        }
-        let tokens = design_system::theme_for(ui.visuals());
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for row in rows {
-                let source = slots
-                    .iter()
-                    .find(|slot| Some(slot.entry.id) == row.key.dbc_source());
-                egui::Frame::new()
-                    .fill(tokens.surface_container_lowest)
-                    .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
-                    .corner_radius(design_system::Radius::Xs.corner())
-                    .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width().max(0.0));
-                        ui.horizontal_wrapped(|ui| {
-                            let id = ui.scope_id().with(("numeric-drag", &row.key, &row.bus));
-                            let name = ui
-                                .add(
-                                    egui::Label::new(egui::RichText::new(&row.name).strong())
-                                        .selectable(false),
-                                )
-                                .on_hover_text(
-                                    "Drag to another plot or value display to move; hold Ctrl to copy",
-                                );
-                            if ui.interact(name.rect, id, egui::Sense::drag()).drag_started() {
-                                *dragged = Some(row.key.clone());
-                            }
-                            ui.label(
-                                egui::RichText::new(&row.value)
-                                    .font(TypographyRole::MonoMd.font())
-                                    .strong(),
-                            );
-                            match row.freshness {
-                                Freshness::Fresh if row.valid => {
-                                    ds::status(ui, StatusKind::Neutral, "Fresh");
-                                }
-                                Freshness::Fresh => {}
-                                Freshness::Stale => {
-                                    ds::status(ui, StatusKind::Warning, "Stale");
-                                }
-                                // The value text already says "no data" or
-                                // "unavailable"; never repeat it.
-                                Freshness::NoData if row.value != "no data" => {
-                                    ds::status(ui, StatusKind::Neutral, "No data");
-                                }
-                                Freshness::Unavailable if row.value != "unavailable" => {
-                                    ds::status(ui, StatusKind::Warning, "Unavailable");
-                                }
-                                Freshness::NoData | Freshness::Unavailable => {}
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(slot) = source {
-                                ui.weak(&slot.entry.label);
-                                ui.weak(slot.scope.label());
-                            } else if row.key.dbc_source().is_none() {
-                                ui.weak(row.key.source_label());
-                            } else {
-                                ds::status(ui, StatusKind::Error, "Missing database");
-                            }
-                            if !row.bus.is_empty() {
-                                ui.weak(&row.bus);
-                            }
-                            if let Some(age) = row.age_s {
-                                ui.weak(format!("age {age:.3} s"));
-                            }
-                            if !row.raw.is_empty() {
-                                ui.monospace(format!("Raw: {}", row.raw));
-                            }
-                            if let Some((timestamp, time)) = row.timestamp {
-                                ui.monospace(format!(
-                                    "sample {time:.6} s · clock {} · {:?}",
-                                    timestamp.domain.get(),
-                                    timestamp.quality
-                                ))
-                                .on_hover_text(clock_text(timestamp));
-                                if timestamp.quality
-                                    == canexus_core::time::TimestampQuality::Discontinuous
-                                {
-                                    ds::status(ui, StatusKind::Warning, "Clock discontinuity");
-                                }
-                            }
-                            if let Some((id, _)) = row.sample {
-                                if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true)
-                                    .clicked()
-                                {
-                                    inspect = Some((generation, id));
-                                }
-                            }
-                            if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
-                                removed.push(row.key);
-                            }
-                        });
-                    });
-            }
-        });
-        (removed, inspect)
-    })
-    .inner
 }
 
 /// Offers `.dbc` files only.
@@ -3288,6 +3093,7 @@ impl SignalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value_table::numeric_rows;
 
     #[test]
     fn decoder_issues_exclude_normal_ring_eviction() {
@@ -3600,7 +3406,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let saved = workspace.plot_preferences();
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
-        let active = vec![(a, "A".into(), false), (b, "B".into(), false)];
+        let active = vec![
+            (a, "A".into(), DisplayKind::Graphics),
+            (b, "B".into(), DisplayKind::Graphics),
+        ];
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, saved)],
             active.clone(),
@@ -3685,7 +3494,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let b = Panel::ProjectWidget(2);
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, decoded)],
-            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            vec![
+                (a, "Graphics".into(), DisplayKind::Graphics),
+                (b, "Numeric".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -3721,7 +3533,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let panel = Panel::ProjectWidget(1);
         workspace.install_project_graphics(
             vec![(panel, PlotPreferences::default())],
-            vec![(panel, "Numeric".into(), true)],
+            vec![(panel, "Numeric".into(), DisplayKind::Numeric)],
             |_| true,
             false,
         );
@@ -3855,9 +3667,9 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (c, PlotPreferences::default()),
             ],
             vec![
-                (a, "Graphics A".into(), false),
-                (b, "Graphics B".into(), false),
-                (c, "Numeric".into(), true),
+                (a, "Graphics A".into(), DisplayKind::Graphics),
+                (b, "Graphics B".into(), DisplayKind::Graphics),
+                (c, "Numeric".into(), DisplayKind::Numeric),
             ],
             |_| true,
             false,
@@ -3986,15 +3798,21 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         hub.with_state(|state| {
             let rows = numeric_rows(state, &keys, Some(2));
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].value, "42.50 rpm");
+            assert_eq!(
+                (rows[0].value.as_str(), rows[0].unit.as_str()),
+                ("42.50", "rpm")
+            );
             assert!(rows[0].raw.starts_with("18446744073709551615"));
             assert_eq!(rows[0].timestamp.unwrap().0, event.timestamp);
         });
-        workspace.update_project_graphics(vec![(c, "Numeric".into(), true)], |panel| panel == c);
+        workspace
+            .update_project_graphics(vec![(c, "Numeric".into(), DisplayKind::Numeric)], |panel| {
+                panel == c
+            });
         assert_eq!(workspace.selected_count(), 1);
         workspace.hub.as_ref().unwrap().with_state(|state| {
             assert_eq!(state.series()[0].len(), 1);
-            assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50 rpm");
+            assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50");
         });
         // The verified firmware names enum values of a saved selection.
         feed.submit_xcp(XcpBatch {
@@ -4042,7 +3860,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         other.follow_window = 10.0;
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, other.clone())],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4078,7 +3899,9 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let preferences = workspace.project_graphics_preferences();
         assert_eq!(preferences[0].1.bindings.len(), 1);
         assert_eq!(preferences[1].1.bindings.len(), 2);
-        workspace.update_project_graphics(vec![(b, "B".into(), true)], |panel| panel == b);
+        workspace.update_project_graphics(vec![(b, "B".into(), DisplayKind::Numeric)], |panel| {
+            panel == b
+        });
         assert_eq!(workspace.selected_count(), 2);
         assert_eq!(
             workspace
@@ -4102,7 +3925,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let (a, b) = (Panel::ProjectWidget(1), Panel::ProjectWidget(2));
         workspace.install_project_graphics(
             vec![(a, saved), (b, PlotPreferences::default())],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4156,7 +3982,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (a, PlotPreferences::default()),
                 (b, PlotPreferences::default()),
             ],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4212,7 +4041,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (a, PlotPreferences::default()),
                 (b, PlotPreferences::default()),
             ],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4246,7 +4078,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         // The Trace menu takes the same path and reports in the widget.
         assert_eq!(
             workspace.measurement_widgets(),
-            [(a, "A".into(), false), (b, "B".into(), true)]
+            [
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric)
+            ]
         );
         workspace.add_from_trace(b, id, vec![signal.clone()]);
         assert_eq!(
@@ -4298,7 +4133,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let panel = Panel::ProjectWidget(1);
         workspace.install_project_graphics(
             vec![(panel, PlotPreferences::default())],
-            vec![(panel, "Numeric".into(), true)],
+            vec![(panel, "Numeric".into(), DisplayKind::Numeric)],
             |_| true,
             false,
         );
@@ -4360,11 +4195,16 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let saved = workspace.plot_preferences();
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
+        let c = Panel::ProjectWidget(3);
         let mut numeric = saved.clone();
         numeric.numeric_precision = Some(3);
         workspace.install_project_graphics(
-            vec![(a, saved), (b, numeric)],
-            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            vec![(a, saved.clone()), (b, numeric), (c, saved)],
+            vec![
+                (a, "Graphics".into(), DisplayKind::Graphics),
+                (b, "Numeric".into(), DisplayKind::Numeric),
+                (c, "Calibration".into(), DisplayKind::Calibration),
+            ],
             |_| true,
             false,
         );
@@ -4382,7 +4222,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 for scale in [1.0, 1.5, 2.0] {
                     ctx.set_pixels_per_point(scale);
                     for width in [320.0, 960.0] {
-                        for panel in [None, Some(a), Some(b)] {
+                        for panel in [None, Some(a), Some(b), Some(c)] {
                             let input = egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
                                     egui::Pos2::ZERO,
