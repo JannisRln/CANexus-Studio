@@ -500,7 +500,7 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
     if matching.next().is_some() {
         return None; // Never guess between duplicate resource identities.
     }
-    let message = slot.entry.message(id)?;
+    let message = slot.entry.frame_message(id)?;
     let signal = message
         .message
         .signals
@@ -653,7 +653,7 @@ impl ProjectGraphics {
             let message_matches = slots
                 .iter()
                 .find(|slot| slot.entry.id == key.dbc)
-                .and_then(|slot| slot.entry.message(key.message))
+                .and_then(|slot| slot.entry.frame_message(key.message))
                 .is_some_and(|message| message.message.name == dbc.message);
             if !message_matches {
                 return Err("The selected DBC message has changed.");
@@ -1931,13 +1931,15 @@ impl SignalWorkspace {
     /// Typed signal targets dragged from a Trace signal line (REQ-TRACE-072).
     /// They name their DBC file, message and signal, so they are validated
     /// against the current library instead of an Explorer revision; frame
-    /// targets are refused and a refusal changes nothing.
+    /// targets are refused and a refusal changes nothing. `frame` is the
+    /// identifier of the Trace line.
     fn add_trace_signal_targets(
         &mut self,
         panel: Panel,
+        frame: CanId,
         targets: &[Target],
     ) -> Result<(), &'static str> {
-        let targets = trace_signal_bindings(targets)?;
+        let targets = trace_signal_bindings(frame, targets)?;
         self.apply_graphics_targets(panel, &targets)
     }
 
@@ -1949,9 +1951,9 @@ impl SignalWorkspace {
     }
 
     /// Adds signals chosen in a Trace menu; same checks and notice as a drop.
-    pub(crate) fn add_from_trace(&mut self, panel: Panel, targets: Vec<Target>) {
-        let result = self.add_trace_signal_targets(panel, &targets);
-        self.report_drop(panel, &DragPayload::Add(targets), result);
+    pub(crate) fn add_from_trace(&mut self, panel: Panel, frame: CanId, targets: Vec<Target>) {
+        let result = self.add_trace_signal_targets(panel, frame, &targets);
+        self.report_drop(panel, &DragPayload::Signals { frame, targets }, result);
     }
 
     /// Shows the outcome of a drop or menu action in the destination widget.
@@ -2195,7 +2197,7 @@ impl SignalWorkspace {
     /// Notice after a successful drop of `payload`.
     fn drop_success(payload: &DragPayload) -> &'static str {
         match payload {
-            DragPayload::Add(targets)
+            DragPayload::Signals { targets, .. }
                 if targets
                     .iter()
                     .any(|target| target.dbc.as_ref().is_some_and(|dbc| dbc.scope.is_none())) =>
@@ -2240,8 +2242,9 @@ impl SignalWorkspace {
                                     .map(|_| ())
                             })
                     }
-                    DragPayload::Add(targets) => {
-                        trace_signal_bindings(targets).and_then(|targets| {
+                    DragPayload::Add(_) => Err(FRAMES_REFUSED),
+                    DragPayload::Signals { frame, targets } => {
+                        trace_signal_bindings(*frame, targets).and_then(|targets| {
                             self.project_graphics
                                 .as_ref()
                                 .ok_or("Project measurement widgets are unavailable.")
@@ -2310,7 +2313,10 @@ impl SignalWorkspace {
                     generation,
                     revision,
                 } => self.add_graphics_targets(panel, targets, *generation, *revision),
-                DragPayload::Add(targets) => self.add_trace_signal_targets(panel, targets),
+                DragPayload::Add(_) => Err(FRAMES_REFUSED),
+                DragPayload::Signals { frame, targets } => {
+                    self.add_trace_signal_targets(panel, *frame, targets)
+                }
                 DragPayload::Measurement {
                     binding,
                     generation,
@@ -2638,7 +2644,7 @@ fn numeric_rows(
         .filter(|meta| keys.contains(&meta.key))
     {
         let start = rows.len();
-        let name = format!("{}.{}", meta.message_name, meta.key.name());
+        let name = format!("{}.{}", meta.message_name, state.signal_name(&meta.key));
         for series in state
             .series()
             .iter()
@@ -3196,18 +3202,23 @@ fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
         .saturating_add(counters.discontinuities)
 }
 
+const FRAMES_REFUSED: &str = "Drop decoded signals, not frames.";
+
 /// Graphics/Numeric bindings of typed signal targets dragged from Trace
 /// (REQ-TRACE-072). A Trace line carries the channel the frame was observed
-/// on; the binding uses the DBC signal identity and its channel scope, the
-/// same identity the Signal Explorer offers. Frames are refused.
-fn trace_signal_bindings(targets: &[Target]) -> Result<Vec<Target>, &'static str> {
+/// on; the binding uses the DBC channel scope, as in the Signal Explorer. The
+/// identifier is that of the observed `frame`: a J1939 definition may match
+/// several senders, and each one is its own series. Frames are refused.
+fn trace_signal_bindings(frame: CanId, targets: &[Target]) -> Result<Vec<Target>, &'static str> {
     if targets.is_empty() || !targets.iter().all(Target::is_signal) {
-        return Err("Drop decoded signals, not frames.");
+        return Err(FRAMES_REFUSED);
     }
     Ok(targets
         .iter()
         .map(|target| {
             let mut target = target.clone();
+            target.id = frame.raw();
+            target.extended = frame.is_extended();
             if let Some(dbc) = &target.dbc {
                 target.channel = dbc.scope;
             }
@@ -4206,18 +4217,19 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             false,
         );
         // As a Trace signal line builds them: the observed channel 0.
-        let (signal, frame) = {
+        let (id, signal, frame) = {
             let slot = &workspace.library.slots()[0];
             let message = &slot.entry.messages[0];
             let name = &message.message.signals[0].name;
             (
+                message.can_id,
                 Target::from_dbc(slot, message.can_id, Some(name), Some(0)).unwrap(),
                 Target::from_dbc(slot, message.can_id, None, Some(0)).unwrap(),
             )
         };
         // No Explorer revision is needed; the binding uses the DBC scope.
         workspace
-            .add_trace_signal_targets(b, std::slice::from_ref(&signal))
+            .add_trace_signal_targets(b, id, std::slice::from_ref(&signal))
             .unwrap();
         let preferences = workspace.project_graphics_preferences();
         assert!(
@@ -4236,7 +4248,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             workspace.measurement_widgets(),
             [(a, "A".into(), false), (b, "B".into(), true)]
         );
-        workspace.add_from_trace(b, vec![signal.clone()]);
+        workspace.add_from_trace(b, id, vec![signal.clone()]);
         assert_eq!(
             workspace.project_graphics_preferences(),
             preferences,
@@ -4249,7 +4261,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 .map(|(kind, _)| *kind)
         };
         assert_eq!(notice(&workspace, 1), Some(StatusKind::Success));
-        workspace.add_from_trace(a, vec![frame.clone()]);
+        workspace.add_from_trace(a, id, vec![frame.clone()]);
         assert_eq!(notice(&workspace, 0), Some(StatusKind::Error));
 
         // Frames, empty and unknown signals are refused and change nothing.
@@ -4263,13 +4275,80 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 missing
             }],
         ] {
-            assert!(workspace.add_trace_signal_targets(a, &refused).is_err());
+            assert!(workspace.add_trace_signal_targets(a, id, &refused).is_err());
         }
         assert_eq!(workspace.project_graphics_preferences(), preferences);
-        assert!(
-            SignalWorkspace::drop_success(&DragPayload::Add(vec![signal]))
-                .starts_with("Signal bindings updated")
+        assert!(SignalWorkspace::drop_success(&DragPayload::Signals {
+            frame: id,
+            targets: vec![signal],
+        })
+        .starts_with("Signal bindings updated"));
+    }
+
+    #[test]
+    fn a_j1939_signal_from_the_trace_binds_the_observed_sender() {
+        const DBC: &str =
+            "BO_ 2565866496 Eec1: 8 ECU\n SG_ Speed : 0|8@1+ (2,0) [0|500] \"rpm\" ECU\n\n\
+            BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n";
+        let mut workspace = SignalWorkspace::new();
+        let id = workspace.library.allocate_id();
+        let entry = crate::dbc_library::import_text(id, "j1939".into(), None, DBC, false).unwrap();
+        workspace.library.add(entry, ChannelScope::All).unwrap();
+        workspace.publish();
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, PlotPreferences::default())],
+            vec![(panel, "Numeric".into(), true)],
+            |_| true,
+            false,
         );
+        let [defined, other] = [0x18F0_0400, 0x0CF0_0421].map(|id| CanId::extended(id).unwrap());
+        // Both Trace lines carry the target of the DBC definition.
+        let target = Target::from_dbc(
+            &workspace.library.slots()[0],
+            defined,
+            Some("Speed"),
+            Some(0),
+        )
+        .unwrap();
+        for frame in [defined, other, other] {
+            workspace.add_from_trace(panel, frame, vec![target.clone()]);
+        }
+        let bindings = workspace.project_graphics_preferences()[0]
+            .1
+            .bindings
+            .clone();
+        let messages: Vec<_> = bindings
+            .iter()
+            .map(|binding| match binding {
+                SignalBinding::Dbc(dbc) => dbc.can_id().unwrap(),
+                _ => panic!("expected DBC binding"),
+            })
+            .collect();
+        assert_eq!(messages, [defined, other]);
+
+        // Both resolve to the same definition and stay distinguishable.
+        let slots = workspace.library.slots();
+        let mut state = crate::signal_store::StoreState::new(4);
+        state.set_dbc(workspace.library.snapshot());
+        let mut keys = HashSet::new();
+        for binding in &bindings {
+            let meta = resolve_binding(slots, binding).unwrap();
+            assert_eq!(binding_for_key(slots, &meta.key).as_ref(), Some(binding));
+            keys.insert(meta.key.clone());
+            state.select(meta).unwrap();
+        }
+        let names: Vec<_> = numeric_rows(&state, &keys, None)
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["Eec1.Speed", "Eec1.Speed (0xCF00421x)"]);
+
+        // An identifier of another parameter group is refused.
+        let foreign = CanId::extended(0x18FE_F121).unwrap();
+        assert!(workspace
+            .add_trace_signal_targets(panel, foreign, &[target])
+            .is_err());
     }
 
     #[test]

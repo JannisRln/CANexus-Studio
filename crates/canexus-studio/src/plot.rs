@@ -1254,18 +1254,13 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             series.bus.label(),
             series.meta.key.source_label()
         );
+        let name = state.signal_name(&series.meta.key);
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             bus: Some(series.bus),
-            label: series.meta.key.name().to_owned(),
+            label: name.clone(),
             color: series.meta.color,
-            title: format!(
-                "{}.{}{}{}",
-                series.meta.message_name,
-                series.meta.key.name(),
-                unit,
-                bus
-            ),
+            title: format!("{}.{}{}{}", series.meta.message_name, name, unit, bus),
             unit: physical_unit.to_owned(),
             readout: shown.map_or_else(
                 || "no data".to_owned(),
@@ -1300,15 +1295,16 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 ends: [None; 2],
             });
         }
+        let name = state.signal_name(&meta.key);
         legend.push(LegendEntry {
             key: meta.key.clone(),
             bus: None,
-            label: meta.key.name().to_owned(),
+            label: name.clone(),
             color: meta.color,
             title: format!(
                 "{}.{} · {}",
                 meta.message_name,
-                meta.key.name(),
+                name,
                 meta.key.source_label()
             ),
             unit: meta.unit.clone(),
@@ -1333,7 +1329,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         let entry: &LegendEntry = &legend[index];
         let repeated = legend.iter().filter(|other| other.key == entry.key).count() > 1;
         if let Some(bus) = entry.bus.filter(|_| repeated) {
-            legend[index].label = format!("{} @{}", entry.key.name(), bus.label());
+            legend[index].label = format!("{} @{}", entry.label, bus.label());
         }
     }
     Capture {
