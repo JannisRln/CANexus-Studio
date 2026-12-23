@@ -240,6 +240,18 @@ fn incomplete_transfers_say_why_and_have_no_name() {
     let text = incomplete("packet missing or out of order");
     assert_eq!(note(&collector, &wrong[2]).unwrap(), text);
 
+    // A new announcement ends the first transfer and is complete itself.
+    let mut collector = TransferCollector::default();
+    let next = broadcast(3, 100);
+    collector.observe(&events[..2]);
+    collector.observe(&next);
+    let text = incomplete("the sender announced another transfer");
+    assert_eq!(note(&collector, &events[1]).unwrap(), text);
+    assert_eq!(
+        names(&set, &collector, &next),
+        [None, None, Some("EngineConfig".to_owned())]
+    );
+
     // RTS and CTS without the final acknowledgement, then an abort.
     let mut directed = vec![
         frame(1, 0, 0x1CEC_0221, &[16, 10, 0, 2, 2, 0xE3, 0xFE, 0]),
@@ -352,9 +364,9 @@ impl FrameSource for Recorded {
     }
 }
 
-fn replay(frames: Vec<Option<Observed<CanFrame>>>) -> OfflinePlayer<Recorded> {
+fn replay(frames: Vec<Option<Observed<CanFrame>>>, batch: usize) -> OfflinePlayer<Recorded> {
     let count = frames.len() as u64;
-    let mut player = OfflinePlayer::new(Recorded { frames, next: 0 }, count, 8).unwrap();
+    let mut player = OfflinePlayer::new(Recorded { frames, next: 0 }, count, batch).unwrap();
     player.set_speed(Duration::ZERO, Speed::Unbounded);
     player
 }
@@ -385,12 +397,12 @@ fn replay_joins_frames_only_without_gaps_and_jumps() {
     };
     let recorded = events.map(Some).to_vec();
 
-    let mut player = replay(recorded.clone());
+    let mut player = replay(recorded.clone(), 8);
     play(&mut player, finished);
     assert_eq!(name(&mut player).as_deref(), Some("EngineConfig"));
 
     // Every pass of a loop starts again with the announcement.
-    let mut player = replay(recorded.clone());
+    let mut player = replay(recorded.clone(), 8);
     player.set_loop(Duration::ZERO, true);
     play(&mut player, |player| {
         player.status(Duration::ZERO).loop_iterations >= 2
@@ -400,19 +412,33 @@ fn replay_joins_frames_only_without_gaps_and_jumps() {
     let payload = found.completed_by(&events[2]).unwrap();
     assert_eq!(payload, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
+    // The last message of a pass is known before the next pass repeats it.
+    let mut frames = vec![Some(frame(1, 0, 0x18FE_F121, &[0; 8]))];
+    frames.extend(broadcast(2, 50).map(Some));
+    let last = frames[3].unwrap();
+    let mut player = replay(frames, 5);
+    player.set_loop(Duration::ZERO, true);
+    player.play(Duration::ZERO);
+    // One poll ends with the first frame of the next pass.
+    while player.status(Duration::ZERO).loop_iterations == 0 {
+        player.poll(Duration::ZERO);
+    }
+    let snapshot = player.snapshot(Default::default());
+    let passes = snapshot.rows.iter().filter(|row| **row == last).count();
+    let shown = dbc_message_name(&set, Some(&snapshot.transfers), &last);
+    assert_eq!((passes, shown), (1, Some("EngineConfig")));
+
     // Started in the middle of the transfer.
-    let mut player = replay(recorded);
+    let mut player = replay(recorded, 8);
     player.seek(Duration::ZERO, STEP_NS);
     play(&mut player, finished);
     assert_eq!(name(&mut player), None);
 
     // An unreadable record may have been part of the transfer.
-    let mut player = replay(vec![
-        Some(events[0]),
-        Some(events[1]),
-        None,
-        Some(events[2]),
-    ]);
+    let mut player = replay(
+        vec![Some(events[0]), Some(events[1]), None, Some(events[2])],
+        8,
+    );
     play(&mut player, finished);
     assert_eq!(name(&mut player), None);
     let snapshot = player.snapshot(Default::default());

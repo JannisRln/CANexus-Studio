@@ -143,6 +143,7 @@ pub enum Error {
     InvalidTransport,
     UnsupportedTransport,
     TransferLimit,
+    /// A new announcement ended the running transfer and started its own.
     ReplacedTransfer,
     UnexpectedPacket,
     InvalidSequence,
@@ -863,9 +864,7 @@ impl Monitor {
             self.interrupt(key, Interruption::Fault(Error::InvalidTransport), None);
             return Err(Error::InvalidTransport);
         }
-        if self.interrupt(key, Interruption::Fault(Error::ReplacedTransfer), None) {
-            return Err(Error::ReplacedTransfer);
-        }
+        let replaced = self.interrupt(key, Interruption::Fault(Error::ReplacedTransfer), None);
         if self.transfers.len() >= self.config.max_transfers {
             return Err(Error::TransferLimit);
         }
@@ -888,6 +887,9 @@ impl Monitor {
                 transport,
             },
         );
+        if replaced {
+            return Err(Error::ReplacedTransfer);
+        }
         Ok(Outcome::Pending)
     }
 

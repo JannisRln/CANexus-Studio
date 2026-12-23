@@ -4669,7 +4669,10 @@ fn inspector(
         ui.monospace(view.data_cell(line));
     }
     *jump = j1939_transport::inspector_section(ui, event, view);
-    trace_signals::inspector_section(ui, event, view.dbc);
+    // The section above already lists the signals of a reassembled message.
+    if !j1939_transport::shows_message(view.dbc, view.transfers, event) {
+        trace_signals::inspector_section(ui, event, view.dbc);
+    }
     ds::tree_branch(
         ui,
         "advanced-frame-properties",

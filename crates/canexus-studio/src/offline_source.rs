@@ -1285,10 +1285,20 @@ impl<S: FrameSource> OfflinePlayer<S> {
         // finished pass would otherwise make every later one out of order.
         // Triggers detect the wrap themselves and still see its last frames.
         let wrap = self.engine.last_poll_wrap();
+        let start = wrap.unwrap_or(0).min(self.scratch.len());
+        // The frames before the wrap are shown, so they still complete the
+        // multi-frame messages of their pass.
+        let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+        for (index, frame) in self.scratch[..start].iter().enumerate() {
+            if gaps.next_if_eq(&index).is_some() {
+                self.transfers.note_gap();
+            }
+            self.transfers
+                .observe(std::slice::from_ref(&frame.observed));
+        }
         if wrap.is_some() {
             self.restart_measurements();
         }
-        let start = wrap.unwrap_or(0).min(self.scratch.len());
         if !self.scratch.is_empty() {
             self.dirty = true;
             if let Some(feed) = &self.signals {

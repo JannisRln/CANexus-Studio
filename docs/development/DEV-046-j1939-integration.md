@@ -58,16 +58,33 @@ If the DBC matches the identifier only by PGN, the name shows it: `Speed (0xCF00
 
 A sender that never transmits is not reported, because the DBC does not name it. The DBC order is the same as in Trace. Changing the DBCs or the timeout, or a seek in a replay, starts again without the further rows.
 
-Open in package C: BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
+## Multi-frame messages in Trace (2026-12-23)
+
+BAM and RTS/CTS transfers are reassembled while capturing or replaying and linked to their frames ([DEV-DEC-080](DECISIONS.md)). They are shown on a channel with an enabled DBC that has J1939 messages.
+
+| Frame | Shown |
+|---|---|
+| Last frame of a complete transfer (last packet of a BAM, acknowledgement of RTS/CTS) | Name and signals of the message; without a definition the PGN, length and bytes |
+| Other frames of the transfer | In the Interpretation column and the tooltip of the name: message, sender and last frame |
+| Frames of an incomplete transfer | Received length and reason: timeout, abort with its code, wrong packet, new announcement or capture loss. No name and no values |
+| Frames without a known transfer, such as a capture that starts in the middle | Raw bytes; the Inspector says why |
+
+The Inspector also shows the destination, the whole payload and every source frame with its role. A click opens the frame in Chronological, or reports that it is no longer retained. The priority of the message is not transmitted and is shown so.
+
+Lost frames, an unreadable record or a jump in a replay end a transfer; frames before and after are never joined. An abort that fits transfers in both directions is assigned to neither.
+
+Reassembled signals are text only: they cannot be dragged or added to Graphics and Numeric, because these use one CAN identifier. The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
+
+Open in package C: control and diagnostic PGNs in the ordinary Trace.
 
 ## Acceptance and evidence matrix
 
 | Requirement | Baseline / gap | Required test evidence (not run) |
 |---|---|---|
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
-| 002/006 | Passive BAM/directed TP present; source refs first/last only in Message | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
+| 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
 | 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
-| 005/008 | PGN-aware Core DBC catalog; single-frame PGN matching in the normal Trace present; transport payloads open | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
+| 005/008 | PGN-aware Core DBC catalog; PGN matching and reassembled transport payloads in the normal Trace present; control and diagnostic PGNs open | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Request decode exists; generator service integration gap | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |

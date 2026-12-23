@@ -277,11 +277,7 @@ fn transport_faults_discard_state_without_partial_output() {
         monitor.observe(&bam(7, 1, 10, 0xf004), ms(80)),
         Err(Error::ReplacedTransfer)
     );
-    assert_eq!(monitor.pending(), 0);
-    assert_eq!(
-        monitor.observe(&bam(8, 1, 10, 0xf004), ms(90)),
-        Ok(Outcome::Pending)
-    );
+    assert_eq!(monitor.pending(), 1, "the new announcement counts");
     assert_eq!(
         monitor.observe(&packet(9, 1, 1, &[0; 7]), ms(140)),
         Ok(Outcome::Pending)
@@ -723,9 +719,11 @@ fn interrupted_transfers_report_reason_and_frames() {
     );
     assert_eq!(roles(&interrupted(&monitor).transport), [(5, Control)]);
 
-    monitor.observe(&bam(7, 1, 20, 0xfeca), ms(940)).unwrap();
+    // It starts its own transfer.
     assert_eq!(monitor.note_loss_through(7), 1);
-    assert_eq!(interrupted(&monitor).reason, Interruption::CaptureLoss);
+    let lost = interrupted(&monitor);
+    assert_eq!(lost.reason, Interruption::CaptureLoss);
+    assert_eq!(roles(&lost.transport), [(6, Control)]);
 
     // The receiver aborts; its frame belongs to the transfer.
     monitor

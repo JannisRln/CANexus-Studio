@@ -40,7 +40,8 @@ const MAX_LINKED_FRAMES: usize = 262_144;
 /// Most source and channel pairs observed at once. Only imported recordings
 /// can have more than the eight channels of a capture.
 const MAX_ROUTES: usize = 256;
-/// Most transfers in progress on one route: one per sender.
+/// Most transfers in progress on one route, one per pair of sender and
+/// destination. Further ones are not assigned.
 const MAX_ACTIVE: usize = 254;
 /// Payload bytes per line in the Inspector.
 const LINE_BYTES: usize = 8;
@@ -449,6 +450,19 @@ pub(crate) fn event_message<'a>(
         .filter(|transfer| transfer.completed_by(event).is_some())
         .and_then(|transfer| transfer.message(slots))
         .or_else(|| trace_signals::find_message(slots, event.channel, event.value.id()))
+}
+
+/// Whether `event` shows the signals of the message it completes.
+pub(crate) fn shows_message(
+    slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
+    event: &Observed<CanFrame>,
+) -> bool {
+    transfers
+        .and_then(|log| log.get(event))
+        .is_some_and(|transfer| {
+            transfer.completed_by(event).is_some() && transfer.message(slots).is_some()
+        })
 }
 
 /// Inspector section of a transport frame on a J1939 channel. Returns the
