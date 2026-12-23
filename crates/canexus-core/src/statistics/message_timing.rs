@@ -185,9 +185,9 @@ fn delta_ns(now: EventTimestamp, earlier: EventTimestamp) -> Option<f64> {
     Some(ticks as f64 * now.resolution.numerator_ns() as f64 / now.resolution.denominator() as f64)
 }
 
-/// Fixed-size message monitor for one analysis consumer.
+/// Message monitor for one analysis consumer, sized by its configured keys.
 ///
-/// All storage is allocated on construction. Observing an unselected ID does
+/// Only construction and [`add`](Self::add) allocate. Observing an unselected ID does
 /// not insert a key, and observing a selected message neither allocates nor
 /// copies its payload. Counts saturate at u64::MAX.
 pub struct MessageTimingMonitor {
@@ -201,26 +201,36 @@ impl MessageTimingMonitor {
         if configs.is_empty() {
             return Err(TimingError::EmptyConfiguration);
         }
-        let mut indices = HashMap::with_capacity(configs.len());
-        let mut rows = Vec::with_capacity(configs.len());
+        let mut monitor = Self {
+            indices: HashMap::with_capacity(configs.len()),
+            rows: Vec::with_capacity(configs.len()),
+        };
         for &config in configs {
-            if config.expected_period.is_some_and(|value| value.is_zero())
-                || config.timeout.is_some_and(|value| value.is_zero())
-            {
-                return Err(TimingError::ZeroDuration(config.key));
-            }
-            if indices.insert(config.key, rows.len()).is_some() {
-                return Err(TimingError::DuplicateKey(config.key));
-            }
-            rows.push(MessageTiming {
-                config,
-                observations: 0,
-                discontinuities: 0,
-                periods: None,
-                last: None,
-            });
+            monitor.add(config)?;
         }
-        Ok(Self { indices, rows })
+        Ok(monitor)
+    }
+
+    /// Adds one stream after the existing ones, which keep their statistics.
+    /// The caller bounds the number of streams; an error changes nothing.
+    pub fn add(&mut self, config: TimingConfig) -> Result<(), TimingError> {
+        if config.expected_period.is_some_and(|value| value.is_zero())
+            || config.timeout.is_some_and(|value| value.is_zero())
+        {
+            return Err(TimingError::ZeroDuration(config.key));
+        }
+        if self.indices.contains_key(&config.key) {
+            return Err(TimingError::DuplicateKey(config.key));
+        }
+        self.indices.insert(config.key, self.rows.len());
+        self.rows.push(MessageTiming {
+            config,
+            observations: 0,
+            discontinuities: 0,
+            periods: None,
+            last: None,
+        });
+        Ok(())
     }
 
     /// Observes one ordered, unique frame; returns whether it was selected.
@@ -326,6 +336,31 @@ mod tests {
         assert_eq!(row.timeout_state(timestamp(45)), TimeoutState::WithinLimit);
         assert_eq!(row.timeout_state(timestamp(46)), TimeoutState::Exceeded);
         assert_eq!(row.timeout_state(timestamp(29)), TimeoutState::Unknown);
+    }
+
+    #[test]
+    fn an_added_stream_keeps_the_statistics_of_the_others() {
+        let mut monitor = MessageTimingMonitor::new(&[config()]).unwrap();
+        monitor.observe(&event(0));
+        monitor.observe(&event(10));
+        let mut other = config();
+        other.key.id = CanId::standard(0x124).unwrap();
+        monitor.add(other).unwrap();
+        assert_eq!(
+            monitor.add(config()),
+            Err(TimingError::DuplicateKey(config().key))
+        );
+        other.key.id = CanId::standard(0x125).unwrap();
+        other.timeout = Some(Duration::ZERO);
+        assert_eq!(
+            monitor.add(other),
+            Err(TimingError::ZeroDuration(other.key))
+        );
+        assert_eq!(monitor.rows().len(), 2);
+        monitor.observe(&event(20));
+        assert_eq!(monitor.rows()[0].observations, 3);
+        assert_eq!(monitor.rows()[0].periods.unwrap().count, 2);
+        assert_eq!(monitor.rows()[1].observations, 0);
     }
 
     #[test]
