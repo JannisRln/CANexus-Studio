@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-046 / DEV-032 — Cycle-time monitoring per J1939 sender (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-cycle-time-by-pgn`; base `69cd099c`. Owned scope: `msg_timing.rs`, the limit message in `bus_stats_panel.rs`, `MessageTimingMonitor` in `canexus-core/src/statistics/message_timing.rs`. Part of work package C; REQ-J1939-005/008, REQ-CAN-013 (partial); [DEV-DEC-079](DECISIONS.md).
+- Implemented: **Message timing** in Bus Statistics, live and in replay, shows a row for each sender of a J1939 message with a cycle time, with its own period, deviation and timeout. The row appears with the first received frame of the sender.
+- Limits: a sender that never transmits is not reported. At most 1,024 further senders over all channels. Another priority or PDU1 destination is a separate row. `canexus-cli message-timing --dbc` still uses only the identifier in the DBC. Messages longer than 8 bytes are expected as CAN FD, so transport-protocol messages are not timed.
+- Tests: `every_j1939_sender_gets_its_own_row_with_its_first_frame`, `senders_need_a_j1939_dbc_the_declared_format_and_reception`, `a_higher_priority_parameter_group_hides_an_exact_identifier`, `a_new_revision_drops_senders_until_their_next_frame`, `further_senders_are_bounded_and_leave_the_dbc_rows_complete`, `an_added_stream_keeps_the_statistics_of_the_others`.
+- Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2950 passed, 0 failed, 60 ignored. An independent agent review found no blocking issue; the missing configuration-change test it named was added. The lookup cost for J1939 frames without a row was not measured. No manual GUI check.
+- Remaining: reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+
 ## DEV-046 / DEV-011 / DEV-025 — Graphics and Numeric series per J1939 sender (2026-12-23)
 
 - In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-series-per-sender`; base `41398890`. Owned scope: Trace signal drag and menu in `trace_signals.rs` and `trace_filter_ui.rs`, DBC bindings in `signals.rs`, series names and freshness in `measurement/runtime.rs`. Part of work package C; REQ-J1939-005/008 (partial); [DEV-DEC-078](DECISIONS.md).
@@ -7,13 +16,14 @@
 - Limits: the Signal Explorer offers only the identifier in the DBC. Another priority or PDU1 destination is a separate series. A series gets no data while a DBC with higher priority interprets its identifier.
 - Tests: `j1939_senders_of_one_definition_are_separate_series`, `a_j1939_signal_from_the_trace_binds_the_observed_sender`, `signals_of_a_frame_keep_the_observed_identifier_for_displays`, `dragged_signals_carry_the_observed_identifier_and_the_definition`.
 - Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2944 passed, 0 failed, 60 ignored. An independent agent review found no blocking issue; the missing drag test it named was added. No manual GUI check.
-- Remaining: cycle-time monitoring by PGN, reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+- Integrated: [PR #561](https://github.com/JannisRln/canexus-studio/pull/561), merge `69cd099c`; CI on the PR head and on `main` passed.
+- Remaining: see the section above.
 
 ## DEV-046 / DEV-011 / DEV-025 — J1939 DBC matching by PGN in Trace (2026-12-23)
 
 - In Progress; owner/session: Claude Code session (owner request: implement a missing feature); branch `feat/DEV-046-trace-pgn-dbc`; base `27c79377`. Owned scope: J1939 marker in `canexus-core/src/dbc/{attributes,import}.rs`, frame lookup in `measurement/runtime/catalog.rs`, `trace_signals.rs`, `trace_filter_groups.rs`, `trace_signal_filter.rs`. Part of work package C; REQ-J1939-005/008 (partial); [DEV-DEC-077](DECISIONS.md).
 - Implemented: a J1939 frame with another priority, source address or PDU1 destination than the DBC gets the message name, signals, filters and pins of its PGN. The Inspector shows the PGN and the DBC identifier, or why no message was chosen. See the [DEV-046 register](DEV-046-j1939-integration.md#pgn-matching-in-trace-2026-12-23).
-- Limits: cycle-time monitoring uses only the identifier in the DBC. Graphics and Numeric: see the section above.
+- Graphics, Numeric and cycle-time monitoring: see the sections above.
 - Tests: `canexus-core/tests/dbc_j1939_match.rs`, `a_j1939_frame_of_another_sender_decodes_and_names_its_definition`, `an_ambiguous_parameter_group_falls_through_to_the_next_dbc`, `a_j1939_message_rule_covers_its_group_and_an_id_rule_only_its_id`.
 - Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2940 passed, 0 failed, 60 ignored. An independent agent review of the diff found only wording issues, which are fixed. No manual GUI check.
 - Integrated: [PR #560](https://github.com/JannisRln/canexus-studio/pull/560), merge `41398890`; CI on the PR head and on `main` passed.

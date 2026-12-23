@@ -442,6 +442,16 @@ fn message_timing(
             ),
         );
     }
+    if timing.senders_truncated {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!(
+                "Only the first {} further J1939 senders are timed",
+                msg_timing::MAX_SENDER_ROWS
+            ),
+        );
+    }
     if timing.untimed_channels {
         components::status(
             ui,
@@ -738,6 +748,7 @@ mod tests {
             ]
             .into(),
             truncated: false,
+            senders_truncated: false,
             loss_fences: 1,
             untimed_channels: false,
             replay: false,

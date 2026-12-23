@@ -46,7 +46,19 @@ A Graphics or Numeric series is one CAN identifier ([DEV-DEC-078](DECISIONS.md))
 
 If the DBC matches the identifier only by PGN, the name shows it: `Speed (0xCF00421x)`. The DBC cycle time then also sets when the series becomes stale. A frame with another priority or PDU1 destination is a separate series. The DBC order is the same as in Trace: a series gets no data while a DBC with higher priority interprets its identifier.
 
-Open in package C: cycle-time monitoring by PGN, BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
+## Cycle time per sender (2026-12-23)
+
+**Message timing** in Bus Statistics has one row per CAN identifier ([DEV-DEC-079](DECISIONS.md)), live and in replay.
+
+| Identifier | Row |
+|---|---|
+| Declared in the DBC with a cycle time | Always; **Not seen** until the first frame |
+| Same PGN, another sender, priority or PDU1 destination | From its first received frame, with the cycle time of the DBC message |
+| Beyond 1,024 such identifiers over all channels | None; the panel shows a warning |
+
+A sender that never transmits is not reported, because the DBC does not name it. The DBC order is the same as in Trace. Changing the DBCs or the timeout, or a seek in a replay, starts again without the further rows.
+
+Open in package C: BAM and RTS/CTS payloads with links to their frames, control and diagnostic PGNs in the ordinary Trace.
 
 ## Acceptance and evidence matrix
 
