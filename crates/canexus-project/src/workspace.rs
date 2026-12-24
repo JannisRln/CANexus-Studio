@@ -253,7 +253,8 @@ impl WorkspaceDefinition {
         Ok(updated)
     }
 
-    /// Compares the portable layout without current page or tab selection.
+    /// Compares the portable layout without current page or tab selection and
+    /// without node IDs: the desktop names the dock nodes anew on every capture.
     #[must_use]
     pub fn same_portable_layout(&self, other: &Self) -> bool {
         self.pages.len() == other.pages.len()
@@ -262,6 +263,8 @@ impl WorkspaceDefinition {
                 let mut b = b.clone();
                 clear_tab_selection(&mut a);
                 clear_tab_selection(&mut b);
+                name_nodes_by_position(&mut a);
+                name_nodes_by_position(&mut b);
                 a == b
             })
     }
@@ -274,6 +277,61 @@ pub(crate) fn clear_tab_selection(page: &mut WorkspacePage) {
             *active = 0;
         }
     }
+}
+
+/// Orders and names dock nodes by their position in the page, starting at the
+/// docked tree. A page with an incomplete or shared tree stays unchanged.
+fn name_nodes_by_position(page: &mut WorkspacePage) {
+    let mut stack: Vec<&str> = page
+        .root
+        .iter()
+        .chain(page.floating_groups.iter().map(|group| &group.root))
+        .map(String::as_str)
+        .collect();
+    stack.reverse();
+    let mut order: Vec<&DockNode> = Vec::with_capacity(page.nodes.len());
+    while let Some(id) = stack.pop() {
+        let Some(node) = page.nodes.iter().find(|node| node.id() == id) else {
+            return;
+        };
+        // A repeated node would make the walk endless.
+        if order.iter().any(|seen| seen.id() == id) {
+            return;
+        }
+        order.push(node);
+        if let DockNode::Split { first, second, .. } = node {
+            stack.extend([second.as_str(), first.as_str()]);
+        }
+    }
+    if order.len() != page.nodes.len() {
+        return;
+    }
+    let names: BTreeMap<String, String> = order
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id().to_owned(), format!("node-{index}")))
+        .collect();
+    let mut nodes: Vec<DockNode> = order.into_iter().cloned().collect();
+    for node in &mut nodes {
+        match node {
+            DockNode::Tabs { id, .. } => id.clone_from(&names[id]),
+            DockNode::Split {
+                id, first, second, ..
+            } => {
+                for name in [id, first, second] {
+                    name.clone_from(&names[name]);
+                }
+            }
+        }
+    }
+    for root in page
+        .root
+        .iter_mut()
+        .chain(page.floating_groups.iter_mut().map(|group| &mut group.root))
+    {
+        root.clone_from(&names[root]);
+    }
+    page.nodes = nodes;
 }
 
 pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> String {

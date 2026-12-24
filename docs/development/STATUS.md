@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
+
+- In Progress; owner/session: Claude Code session (owner request: more UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `32595d5`. Owned scope: `bus_stats_panel.rs`, `create_page_menu` in `project_pages.rs`, the tree arrows in `project_pages/xcp/explorer.rs`, `same_portable_layout` in `canexus-project/src/workspace.rs`, demo page `xcp.toml`. REQ-CAN-013, REQ-UX-024 (partial).
+- Fixed: selecting a widget tab marked a project as changed if its page files used other dock node names than the desktop writes, which also locked opening another project. Node names no longer count as a change. The demo XCP page stores its ECU context, so opening it changes nothing.
+- Implemented: Bus Statistics shows one column per channel in a narrow dock; capture loss is in the strip at the top; the message timing table is last. A new page needs only a title; the file name follows it and can be edited. The Symbol Explorer uses the arrows of the Signal Explorer.
+- Limits: a demo project that was already created keeps its files, so its XCP page is marked as changed once.
+- Tests: `renamed_and_reordered_dock_nodes_are_the_same_layout`, `selecting_a_tab_or_page_is_not_an_unsaved_change`, `page_file_names_follow_titles_and_are_valid`; `test_x11_workflow.py --project-start` creates its page from the title.
+- Local evidence (Linux, 2026-12-24): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3045 passed, 0 failed, 66 ignored (benchmarks not run); `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark, compact, 1440×900): both statistics layouts, tree arrows, a page created from its title, no change mark after switching tabs and pages.
+- Remaining: CI for this branch, real hardware (controller states and bus load in the new table).
+
 ## DEV-025 — Command palette, menus and Signal Explorer (2026-12-24)
 
 - In Progress; owner/session: Claude Code session (owner request: improve UI and UX of the app); branch `claude/relaxed-lamport-u57im3`; base `3ab2823`. Owned scope: `command_palette.rs`, `measurement_keys.rs` (new), palette, menus, shortcuts and window title in `main.rs`, `signals.rs`, `line_edit`, `quiet_controls` and `command_row` in `design_system/components.rs`, the page strip in `project_pages.rs`, `ChannelScope::label` in `measurement/runtime/catalog.rs`. [DEV-DEC-084, DEV-DEC-085](DECISIONS.md); REQ-UX-024, REQ-CMD-006 (partial).
@@ -11,7 +21,8 @@
 - Tests: the unit tests of `command_palette.rs`, `the_window_title_names_the_project_and_unsaved_changes`, `the_palette_opens_pages_adds_widgets_and_shows_an_open_one`, `f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs`, the unit tests of `measurement_keys.rs`.
 - Local evidence (Linux, 2026-12-24): fmt check, workspace Clippy with `-D warnings`, workspace build and project state passed; workspace tests 3042 passed, 0 failed, 66 ignored (benchmarks not run). F9 and Shift+F9 were pressed in the main window, a floating panel and a detached page; holding F9 after a stop did not start again. `test_x11_workflow.py --project-start` passed; it found that the page label had lost its accessible name, which is fixed. The palette was read and used over AT-SPI in the demo project. Native look under Xvfb in the dark and light theme, compact density, at 1600×950 and 1280×720.
 - Not proven locally: `test_x11_keyboard.py` and the default, `--setup-workflow` and `--floating-panels` phases of `test_x11_workflow.py` fail in this container on the unchanged base as well (the application is not found on the accessibility bus or leaves it during a capture). `--trace-filters` passed its checks but exceeded the time limit.
-- Remaining: Windows, real hardware and CI for this branch.
+- Integrated: [PR #566](https://github.com/JannisRln/canexus-studio/pull/566), merge `32595d51`; CI on the PR head passed on Windows and Linux, including the native tests listed above.
+- Remaining: real hardware.
 
 ## DEV-012 / DEV-010 / DEV-044 — One TX queue without mutual exclusion (2026-12-24)
 

@@ -1337,11 +1337,13 @@ impl Explorer {
         } else {
             self.view.expanded.contains(&id)
         };
-        if ui
-            .small_button(if open { "−" } else { "+" })
-            .accessible_name(format!("Toggle {}", row.name))
-            .clicked()
-        {
+        let size = egui::vec2(19., ui.spacing().interact_size.y);
+        let (_, toggle) = ui.allocate_exact_size(size, egui::Sense::click());
+        crate::trace_signals::paint_disclosure(ui, &toggle, open);
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Toggle {}", row.name))
+        });
+        if toggle.on_hover_text("Expand or collapse").clicked() {
             let set = if filtered {
                 &mut self.view.collapsed
             } else {
