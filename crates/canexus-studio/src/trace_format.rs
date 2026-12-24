@@ -8,14 +8,14 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    event::{ChannelId, EventDirection, Observed},
+    event::{EventDirection, Observed},
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dbc_library::DbcSlot;
+use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog};
 
 /// Most clock domains whose measurement start a view tracks.
 const MAX_ORIGINS: usize = 8;
@@ -350,6 +350,8 @@ pub(crate) struct ViewContext<'a> {
     /// Zone of Absolute time (per view option).
     pub(crate) zone: Zone,
     pub(crate) dbc: &'a [DbcSlot],
+    /// J1939 multi-frame messages of the capture (`Snapshot::transfers`).
+    pub(crate) transfers: Option<&'a TransferLog>,
     pub(crate) time_mode: TimeMode,
     /// The Time column shows the age of each Fixed row instead.
     pub(crate) age: bool,
@@ -377,6 +379,7 @@ impl Default for ViewContext<'_> {
             origins: None,
             zone: Zone::Utc,
             dbc: &[],
+            transfers: None,
             time_mode: TimeMode::Relative,
             age: false,
             base: NumberBase::Hex,
@@ -551,15 +554,20 @@ impl ViewContext<'_> {
     }
 
     /// DBC message name of a frame, from the enabled DBCs in priority order.
-    pub(crate) fn message_name(&self, channel: ChannelId, id: CanId) -> Option<&str> {
-        dbc_message_name(self.dbc, channel, id)
+    pub(crate) fn message_name(&self, event: &Observed<CanFrame>) -> Option<&str> {
+        dbc_message_name(self.dbc, self.transfers, event)
     }
 }
 
-/// First enabled DBC in priority order whose scope covers `channel` and that
-/// defines `id`; the same rule the Signals catalog uses.
-pub(crate) fn dbc_message_name(slots: &[DbcSlot], channel: ChannelId, id: CanId) -> Option<&str> {
-    crate::trace_signals::find_message(slots, channel, id)
+/// First enabled DBC in priority order whose scope covers the channel and that
+/// defines `event`; the same rule the Signals catalog uses. The last frame of
+/// a J1939 multi-frame message has the name of that message.
+pub(crate) fn dbc_message_name<'a>(
+    slots: &'a [DbcSlot],
+    transfers: Option<&TransferLog>,
+    event: &Observed<CanFrame>,
+) -> Option<&'a str> {
+    crate::j1939_transport::event_message(slots, transfers, event)
         .map(|(_, message)| message.message.name.as_str())
 }
 
@@ -683,7 +691,11 @@ pub(crate) fn time_provenance_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canexus_core::{event::RawEventId, time::TimestampOrigin, SourceId};
+    use canexus_core::{
+        event::{ChannelId, RawEventId},
+        time::TimestampOrigin,
+        SourceId,
+    };
 
     fn res(num: u64) -> TimestampResolution {
         TimestampResolution::new(num, 1).unwrap()

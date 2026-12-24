@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-046 / DEV-011 / DEV-025 — J1939 multi-frame messages in Trace (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-trace-transport`; base `ef3663fb`. Owned scope: `canexus-core/src/protocol_plugin/j1939.rs`, `DbcEntry::group_match` in `measurement/runtime/catalog.rs`, new `j1939_transport.rs`, its use in the Trace files, `capture.rs` and `offline_source.rs`. Part of work package C; REQ-J1939-006/008 (partial); [DEV-DEC-080](DECISIONS.md).
+- Implemented: when a BAM or RTS/CTS transfer is complete, its last frame shows the message name and the decoded signals, live and in replay. Name filter, sort and export use this name. The Interpretation column, the tooltip of the name and the Inspector say what the other frames belong to, or why a transfer is incomplete. The Inspector lists the source frames and opens them. The frames are unchanged and no rows are added. See the [DEV-046 register](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
+- Limits: links are kept for the last 262,144 transport frames. DBC import rejects messages over 64 bytes, so longer payloads show bytes and length only. A transfer without further traffic on its channel stays unfinished. In Fixed mode one row stands for all transfers of a sender, so its name depends on the latest frame. Signal filters, Graphics, Numeric, the Change column and message timing do not use reassembled messages.
+- Tests: `messages_name_exactly_their_source_frames`, `interrupted_transfers_report_reason_and_frames`, `repeated_holds_cannot_grow_the_frame_list` in `canexus-core/tests/j1939_plugin.rs`; `j1939_transport/tests.rs`; `a_live_multi_frame_message_is_linked_to_its_frames`; `reassembled_signals_are_listed_but_cannot_be_dragged`.
+- Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2964 passed, 0 failed, 60 ignored. An independent agent review found three defects (last message of a replay loop pass, replaced transfer, contradiction in the Inspector), which are fixed; the first two have tests. No manual GUI check and no performance measurement.
+- Remaining: control and diagnostic PGNs in Trace, manual check with a real J1939 DBC, CI.
+
 ## DEV-046 / DEV-032 — Cycle-time monitoring per J1939 sender (2026-12-23)
 
 - In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-cycle-time-by-pgn`; base `69cd099c`. Owned scope: `msg_timing.rs`, the limit message in `bus_stats_panel.rs`, `MessageTimingMonitor` in `canexus-core/src/statistics/message_timing.rs`. Part of work package C; REQ-J1939-005/008, REQ-CAN-013 (partial); [DEV-DEC-079](DECISIONS.md).
@@ -7,7 +16,8 @@
 - Limits: a sender that never transmits is not reported. At most 1,024 further senders over all channels. Another priority or PDU1 destination is a separate row. `canexus-cli message-timing --dbc` still uses only the identifier in the DBC. Messages longer than 8 bytes are expected as CAN FD, so transport-protocol messages are not timed.
 - Tests: `every_j1939_sender_gets_its_own_row_with_its_first_frame`, `senders_need_a_j1939_dbc_the_declared_format_and_reception`, `a_higher_priority_parameter_group_hides_an_exact_identifier`, `a_new_revision_drops_senders_until_their_next_frame`, `further_senders_are_bounded_and_leave_the_dbc_rows_complete`, `an_added_stream_keeps_the_statistics_of_the_others`.
 - Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2950 passed, 0 failed, 60 ignored. An independent agent review found no blocking issue; the missing configuration-change test it named was added. The lookup cost for J1939 frames without a row was not measured. No manual GUI check.
-- Remaining: reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+- Integrated: [PR #562](https://github.com/JannisRln/canexus-studio/pull/562), merge `ef3663fb`; CI on the PR head and on `main` passed.
+- Remaining: see the section above.
 
 ## DEV-046 / DEV-011 / DEV-025 — Graphics and Numeric series per J1939 sender (2026-12-23)
 

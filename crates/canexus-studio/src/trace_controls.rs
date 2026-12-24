@@ -612,7 +612,7 @@ impl ModeControls {
             Column::Dlc => self.dlc = format!("{prefix}{}", event.value.dlc()),
             Column::Name => {
                 // Substring filter: only "contains this name" can be expressed.
-                if let Some(name) = ctx.message_name(event.channel, event.value.id()) {
+                if let Some(name) = ctx.message_name(event) {
                     if !exclude {
                         self.name = name.chars().take(NAME_FILTER_MAX).collect();
                     }
@@ -914,7 +914,7 @@ impl TraceFilters {
             && self.name.as_ref().is_none_or(|needle| {
                 // Looked up per candidate row of the bounded page, and only
                 // while a Name filter is set.
-                ctx.message_name(event.channel, event.value.id())
+                ctx.message_name(event)
                     .is_some_and(|name| contains_ignore_ascii_case(name, needle.as_bytes()))
             })
     }
