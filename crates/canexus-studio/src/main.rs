@@ -14663,8 +14663,11 @@ mod tests {
         let after = wait_for_rows(&app, |s| s.oldest.is_some_and(|oldest| oldest >= boundary));
         assert!(after.retained < before.retained);
         assert_eq!(after.evicted, 0, "a discard is not an eviction");
-        assert!(after.accepted > before.accepted, "capture continues");
         assert_eq!(after.epoch, before.epoch);
+        // The capture continues. `accepted` also counts frames that were not
+        // yet in the history when `before` was published, so the first frame
+        // after the discard does not have to raise it.
+        wait_for_rows(&app, |s| s.accepted > before.accepted);
 
         stop_and_join(&mut app);
         assert!(app.command_availability(id).is_some(), "still stopping");
