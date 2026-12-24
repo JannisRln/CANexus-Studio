@@ -1254,7 +1254,6 @@ impl VirtualEvidence {
             channel: crate::virtual_xcp::CHANNEL,
             generation,
             health,
-            queue_empty: true,
             capture_loss,
             virtual_bus: true,
             relay: false,
@@ -1860,7 +1859,6 @@ impl HardwareRuntime {
                 channel,
                 generation: epoch,
                 health: runtime.worker.health(),
-                queue_empty: runtime.worker.tx().queued() == 0,
                 capture_loss: upstream
                     .saturating_add(self.relay_loss())
                     .saturating_add(u64::from(runtime.evidence.gap)),
@@ -2301,7 +2299,7 @@ impl CaptureRuntime {
                 if engine.nmt_status().busy() {
                     return;
                 }
-                if !nmt_ready || !engine.is_armed() || engine.canopen_busy() {
+                if !nmt_ready || !engine.is_armed() {
                     engine.refuse_nmt(request, "NMT requires a running, healthy authorized CANopen channel and fresh selected-node heartbeat");
                     return;
                 }
@@ -2312,12 +2310,8 @@ impl CaptureRuntime {
                 self.gate.finish_nmt(&mut self.service.lock(), engine);
             }
             TxCommand::CanopenSdo(request) => {
-                if engine.nmt_status().busy() {
-                    engine.note("NMT command pending");
-                    return;
-                }
-                if engine.canopen_busy() || engine.canopen_status().used {
-                    engine.note("One admitted CANopen operation per capture");
+                if engine.canopen_busy() {
+                    engine.note("An SDO operation is still running");
                     return;
                 }
                 match self.gate.begin_canopen(&mut self.service.lock(), request) {
@@ -2657,7 +2651,6 @@ fn run(
                     channel: ChannelId::new(channel.request.desktop_channel),
                     generation: epoch,
                     health: channel.worker.health(),
-                    queue_empty: channel.worker.tx().queued() == 0,
                     capture_loss: 0,
                     virtual_bus: false,
                     relay: false,
@@ -2873,7 +2866,6 @@ fn run(
                             channel: ChannelId::new(channel.request.desktop_channel),
                             generation: epoch,
                             health: channel.worker.health(),
-                            queue_empty: channel.worker.tx().queued() == 0,
                             capture_loss: capture_runtime.upstream_loss(&receiver),
                             virtual_bus: false,
                             relay: false,
@@ -2936,7 +2928,10 @@ fn run(
             let event = virtual_event(fixture, sequence)?;
             match input.submit(input.generation(), event) {
                 Ok(()) => {
-                    virtual_evidence.submitted(emission.channel, sequence, true);
+                    // Rows that send on other IDs do not hold XCP back.
+                    let request = !emission.frame.id().is_extended()
+                        && emission.frame.id().raw() == u32::from(crate::virtual_xcp::MASTER_ID);
+                    virtual_evidence.submitted(emission.channel, sequence, request);
                     sequence = sequence
                         .checked_add(1)
                         .ok_or("Virtual sequence exhausted")?;

@@ -13,7 +13,7 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Stopping.** Stop works for one or several rows, also while a start is still waiting. Deleting the widget or its page stops only its frames. If a stop cannot be queued, Stop all is requested.
 - **DBC messages.** Only signals the multiplexor selects are encoded; values of the others stay saved. Messages over 8 bytes start with FD on. A row uses the DBC assigned to its own channel.
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
-- **XCP.** While an XCP session is active, the worker refuses to start other frames, and XCP refuses to start after other frames were sent in the measurement. This is the existing gate of the Transmit widget; the generator only shows the reason.
+- **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
 Open: sequences, triggers and send-list files in the generator, exact DBC revision fencing (a DBC that disappears leaves the last accepted value running and marks the row), DBC start values (`GenSigStartValue`), delay and repetition columns, the state of a minimized generator that is sending (REQ-UX-028), Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 

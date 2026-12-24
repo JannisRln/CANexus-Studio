@@ -22,7 +22,7 @@ use crate::{
     },
     event::{EventDirection, Observed},
     time::{EventTimestamp, TimestampOrigin, TimestampQuality},
-    transmit::{RequestId, TxFailure, TxRequest, TxScheduler},
+    transmit::{JobId, RequestId, TxFailure, TxRequest, TxScheduler},
 };
 use std::time::Duration;
 
@@ -34,7 +34,6 @@ pub const MAX_READ_BYTES: usize = 4096;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Capacity,
-    BusyScheduler,
     PhysicalPermission,
     ContextChanged,
     Deadline,
@@ -173,7 +172,8 @@ impl PhysicalRead {
     ///
     /// The caller must have exclusive ownership of the route, no other SDO
     /// master, and an actual transport drain through `baseline_sequence`.
-    /// An idle scheduler alone is not a physical drain fence.
+    /// An idle scheduler alone is not a physical drain fence; jobs of other
+    /// senders on other routes may be active.
     pub fn start(
         plan: impl Into<Plan>,
         config: Config,
@@ -185,9 +185,6 @@ impl PhysicalRead {
         let plan = plan.into();
         if config.max_payload == 0 || config.max_payload > MAX_READ_BYTES {
             return Err(Error::Capacity);
-        }
-        if scheduler.pending_requests() != 0 || !scheduler.active_jobs().is_empty() {
-            return Err(Error::BusyScheduler);
         }
         if !live.transmit.allow_physical() || !plan.allows(live) {
             return Err(Error::PhysicalPermission);
@@ -414,6 +411,12 @@ impl PhysicalRead {
             }
             Err(error) => self.fail(scheduler, Error::Host(error)),
         }
+    }
+
+    /// Whether a scheduler job is the operation's current request.
+    #[must_use]
+    pub fn owns_job(&self, job: JobId) -> bool {
+        self.host.owns_job(job)
     }
 
     /// Whether a report belongs to this operation, including retired

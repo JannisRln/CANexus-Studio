@@ -1,4 +1,4 @@
-//! Exclusive Classic CAN session with optional build verification and predefined or dynamic DAQ.
+//! Classic CAN session with optional build verification and predefined or dynamic DAQ.
 use super::{canopen::Context, TxEngine};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
@@ -21,11 +21,7 @@ use canexus_core::{
     },
     SourceId,
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 mod write;
 pub(crate) use write::{WriteRequest, WriteState, Writes};
 const HISTORY: usize = 256;
@@ -152,16 +148,16 @@ impl Dynamic {
         let live = self
             .lists
             .get(list)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let spec = live.spec;
         let odt = bytes[0]
             .checked_sub(first)
             .map(usize::from)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let group = live
             .entries
             .get(odt)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         for entry in group {
             let end = offset + entry.codec.kind().bytes();
@@ -370,7 +366,6 @@ impl Status {
 
 struct Pending {
     probe: Probe,
-    released: Released,
     /// Requested lists in configuration and START order (one for
     /// predefined DAQ).
     lists: Vec<ListSpec>,
@@ -410,6 +405,18 @@ struct Pending {
     info: Option<ConnectionInfo>,
     /// The recording decode context of this acquisition was handed out.
     context_taken: bool,
+    /// The last session on this route ended without a disconnect, so the ECU
+    /// may still send its lists.
+    recover: Recovery,
+}
+
+/// Ends the lists that an earlier session of this measurement left running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    No,
+    /// CONNECT, then DISCONNECT, which stops them, then the session itself.
+    Due,
+    Done,
 }
 
 /// Progress of the SHORT_UPLOAD rounds of a measuring session.
@@ -460,22 +467,10 @@ struct Relayed {
 pub(super) struct Controller {
     pub(super) status: Status,
     pending: Option<Pending>,
-    /// TX evidence at the end of the last XCP session of this capture. A new
-    /// session requires that nothing else was sent since then.
-    released_requests: u64,
-    /// Adapter TX counters (accepted, failed) of each channel at the same time.
-    released_frames: BTreeMap<u32, (u64, u64)>,
     /// Evidence of the session's channel in a multi-channel capture.
     relay: Option<Relayed>,
-}
-
-/// Scheduler requests and adapter TX counters consumed by finished XCP
-/// sessions (all zero on a fresh capture).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Released {
-    requested: u64,
-    accepted: u64,
-    failed: u64,
+    /// Route of the last session, if it ended without a disconnect.
+    abandoned: Option<(ChannelId, CanId, CanId)>,
 }
 
 impl TxEngine {
@@ -545,17 +540,6 @@ impl TxEngine {
         Some(context)
     }
 
-    /// Records the TX evidence a finished session leaves behind.
-    fn release(&mut self) {
-        self.xcp.released_requests = self.scheduler.stats().requested;
-        if let Some((context, ..)) = self.xcp_evidence() {
-            self.xcp.released_frames.insert(
-                context.channel.get(),
-                (context.health.tx_accepted, context.health.tx_failed),
-            );
-        }
-    }
-
     /// Refreshes the evidence of one channel of a multi-channel capture.
     /// `delivered` is the worker's own sequence, never a relay number.
     pub(crate) fn update_xcp_relay(&mut self, context: Context, delivered: Option<u64>) {
@@ -580,7 +564,9 @@ impl TxEngine {
                 &mut self.xcp.status,
                 "The connection to the ECU ended",
             );
-            self.release();
+            if pending.info.is_some() || pending.recover == Recovery::Due {
+                self.xcp.abandoned = Some(route(&pending.probe));
+            }
             self.xcp.status.phase = Phase::Failed(reason.into());
             self.dirty = true;
         }
@@ -690,14 +676,8 @@ impl TxEngine {
             Some(problem)
         } else if loss {
             Some("Frames were lost in this measurement. Restart it to use XCP.")
-        } else if self.xcp.pending.is_some()
-            || self.canopen.busy()
-            || self.nmt.status().busy()
-            || self.sequences.has_active()
-        {
-            Some("Another transmit operation is active. Stop it to use XCP.")
-        } else if !idle(&self.scheduler, self.xcp.released_requests) {
-            Some("Other frames were sent in this measurement. Restart it to use XCP.")
+        } else if self.xcp.pending.is_some() {
+            Some("An XCP session is already running")
         } else {
             None
         };
@@ -705,12 +685,6 @@ impl TxEngine {
             self.refuse_probe(probe, reason);
             return;
         }
-        let (accepted, failed) = self
-            .xcp
-            .released_frames
-            .get(&probe.channel.get())
-            .copied()
-            .unwrap_or_default();
         let Ok(endpoint) = CanEndpoint::new(Config {
             source: probe.source,
             channel: probe.channel,
@@ -744,11 +718,6 @@ impl TxEngine {
         events.dedup();
         self.xcp.pending = Some(Pending {
             probe,
-            released: Released {
-                requested: self.xcp.released_requests,
-                accepted,
-                failed,
-            },
             lists,
             events,
             cursor: 0,
@@ -777,6 +746,11 @@ impl TxEngine {
             reply: None,
             info: None,
             context_taken: false,
+            recover: if self.xcp.abandoned == Some(route(&probe)) {
+                Recovery::Due
+            } else {
+                Recovery::No
+            },
         });
         self.dirty = true;
     }
@@ -828,7 +802,7 @@ impl TxEngine {
             Ok(Some(phase)) => {
                 if matches!(phase, Phase::Verified(_)) {
                     self.xcp.pending = None;
-                    self.release();
+                    self.xcp.abandoned = None;
                 }
                 self.dirty |= previous != phase;
                 self.xcp.status.phase = phase;
@@ -838,11 +812,8 @@ impl TxEngine {
     }
 }
 
-/// Nothing but earlier XCP sessions was ever sent and nothing is pending.
-fn idle(scheduler: &TxScheduler, released: u64) -> bool {
-    scheduler.stats().requested == released
-        && scheduler.pending_requests() == 0
-        && scheduler.active_jobs().is_empty()
+fn route(probe: &Probe) -> (ChannelId, CanId, CanId) {
+    (probe.channel, probe.master, probe.slave)
 }
 
 impl Controller {
@@ -903,14 +874,23 @@ impl Controller {
         let Some(p) = self.pending.as_mut() else {
             return true;
         };
-        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current())
-            || p.job != Some(request.job)
-            || p.dispatched.is_some()
-        {
+        // Rows, sequences and CANopen send next to the session (DEV-DEC-083).
+        if p.job != Some(request.job) {
+            return true;
+        }
+        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current()) || p.dispatched.is_some() {
             return false;
         }
         p.dispatched = Some((request.request, request.frame));
         true
+    }
+
+    /// Whether the session's own command is this adapter request.
+    pub(super) fn owns(&self, request: RequestId) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.dispatched)
+            .is_some_and(|(id, _)| id == request)
     }
 
     pub(super) fn report(&mut self, request: RequestId) -> bool {
@@ -945,7 +925,7 @@ impl Controller {
                     || event.direction != EventDirection::Tx
                     || p.dispatched.is_none_or(|(_, frame)| frame != event.value)
                 {
-                    return Err("Unexpected traffic on master ID");
+                    return Err("Another sender used the XCP request ID. Connect again.");
                 }
                 p.echo = true;
             } else if event.value.id() == route.response_id {
@@ -953,6 +933,10 @@ impl Controller {
                     return Err("Invalid frame on the ECU route");
                 };
                 if bytes[0] <= 0xfb {
+                    if p.stream.is_none() && p.recover != Recovery::No {
+                        // Data of the lists that are about to be stopped.
+                        continue;
+                    }
                     let stream = p
                         .stream
                         .as_mut()
@@ -970,7 +954,7 @@ impl Controller {
                         }),
                         None => Some(0),
                     }
-                    .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+                    .ok_or("Unexpected PID in dynamic DAQ")?;
                     let stopping = p.reply.is_some()
                         && matches!(
                             p.session.pending_command(),
@@ -1171,12 +1155,6 @@ impl Pending {
         // the drain barrier only after the worker refreshes it for this check.
         let poll = *self.poll.get_or_insert(context.health.rx_drain.empty_polls);
         if self.job.is_none() {
-            if !idle(scheduler, self.released.requested)
-                || context.health.tx_accepted != self.released.accepted
-                || context.health.tx_failed != self.released.failed
-            {
-                return Err("Previous TX detected");
-            }
             if elapsed < Duration::from_millis(250) {
                 return Ok(None);
             }
@@ -1184,9 +1162,8 @@ impl Pending {
             return Ok(None);
         }
         // A quiet bench can have no RX sequence yet. Still require a fresh
-        // hardware empty poll and an empty adapter queue before CONNECT.
+        // hardware empty poll before CONNECT.
         let empty_bus = self.job.is_none()
-            && context.queue_empty
             && delivered.is_none()
             && context.health.received_frames == 0
             && context.health.last_received_sequence.is_none()
@@ -1300,7 +1277,7 @@ impl Pending {
     /// Whether every frame received before an empty driver queue later than
     /// `after_poll` has been observed.
     fn drained(&mut self, context: Context, after_poll: u64, delivered: Option<u64>) -> bool {
-        if !context.healthy() || !context.queue_empty {
+        if !context.healthy() {
             return false;
         }
         if self.barrier.is_none() {
@@ -1402,6 +1379,15 @@ impl Pending {
             .receive(frame.data())
             .map_err(|_| "Malformed XCP reply")?;
         match reply {
+            Response::Connected(info) if self.recover == Recovery::Due => {
+                self.info = Some(info);
+                return Ok(Next::Disconnect);
+            }
+            Response::Disconnected if self.recover == Recovery::Due => {
+                self.recover = Recovery::Done;
+                self.info = None;
+                return Ok(Next::Connect);
+            }
             Response::Connected(info) => {
                 self.info = Some(info);
                 match self.probe.identity {

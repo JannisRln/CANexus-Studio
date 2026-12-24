@@ -8,7 +8,7 @@ Owner branch: `feat/canopen-desktop-active-write`.
 
 The same capture worker, TxEngine, TxScheduler and TxBridge serve read and
 write. Start a dedicated single physical channel with known default SDO support,
-exclusive initialization and no other SDO master or previous local TX. Explicitly
+exclusive initialization and no other SDO master on the node. Explicitly
 arm through the central Send panel. The CANopen Live Explorer offers raw or
 EDS/DCF reads and a typed write of the selected EDS/DCF Object Dictionary entry.
 A write requires an imported validated description, read/write access, a
@@ -38,8 +38,8 @@ Host confirmation processing time is not presented as the hardware timestamp.
 The immutable result preserves the requested encoded value and final RX/echo
 provenance. A write displays **download acknowledged, readback and persistence
 not verified**. A failed write is uncertain if it reached the ECU; no retry or
-rollback is sent. No automatic readback: the current conservative transport
-fence permits one admitted operation per capture and retains the reserved route.
+rollback is sent. There is no automatic readback; read the object afterwards in
+the same measurement. Other frames may be sent meanwhile (DEV-DEC-083).
 
 ## Evidence and outstanding gates
 
@@ -56,6 +56,5 @@ fence permits one admitted operation per capture and retains the reserved route.
   separated permission classes and revocation. Prior read tests are retained.
 - Windows/Linux exact-head workspace, native desktop and hardware ABI CI required.
   No physical Vector/ECU validation, independent review or local compiler.
-- Repeated operations and readback require an explicit delayed-RX exclusion
-  fence beyond an empty adapter queue. Physical multi-channel routing, block
+- Physical multi-channel routing, block
   SDO UI, device-specific save/restore and real hardware qualification remain open.

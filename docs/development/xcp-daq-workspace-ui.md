@@ -163,11 +163,12 @@ unit or negotiated layout is inferred. Preview settings are temporary per widget
 ## Physical ECU session
 
 **Bench feature awaiting hardware qualification.** Start a fresh measurement on
-one exclusive TX-enabled Classic CAN channel with controller health reports and
+one TX-enabled Classic CAN channel with controller health reports and
 hardware TX echo. Open **ECU session**. Enter the exact capture source, channel,
 master ID, slave ID and 11-bit or 29-bit format. Confirm the selected operation
 only on an authorized bench. One operation owns the capture across XCP widgets.
-Previous local transmissions or competing jobs prevent admission.
+Other frames may be sent before and during the session (DEV-DEC-083). A frame
+of another sender on the master ID ends it with a reason.
 
 | Mode | Behavior |
 | --- | --- |

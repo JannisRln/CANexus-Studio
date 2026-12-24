@@ -166,11 +166,7 @@ impl Form {
                 None
             }
         });
-        let nmt_busy = tx.is_some_and(|link| link.nmt_status().busy());
-        let armed = tx.is_some_and(TxLink::canopen_armed) && !nmt_busy;
-        if nmt_busy {
-            blocked(ui, "Wait for the pending NMT command before starting SDO.");
-        }
+        let armed = tx.is_some_and(TxLink::canopen_armed);
         if channel.is_none() {
             blocked(
                 ui,
@@ -313,15 +309,13 @@ impl Form {
             o.access == Access::ReadWrite
                 && o.entry().is_some()
                 && !matches!(o.address.index, 0x1010 | 0x1011)
-        }) && !status.used
-            && !status.busy();
+        }) && !status.busy();
         egui::Grid::new("live-sdo-values").show(ui, |ui| {
             ui.label("Current value");
             ui.monospace(current);
             if ui
                 .add_enabled(
                     !status.busy()
-                        && !status.used
                         && (!self.described
                             || object.is_some_and(|o| o.access != Access::WriteOnly)),
                     egui::Button::selectable(!self.write, "Read"),
@@ -413,11 +407,10 @@ impl Form {
             }
             None => {}
         }
-        let enabled =
-            armed && !status.busy() && !status.used && current_plan.is_some() && channel.is_some();
+        let enabled = armed && !status.busy() && current_plan.is_some() && channel.is_some();
         components::note(
             ui,
-            "Sends CAN frames when clicked. No other SDO master may be active. One operation per measurement, no retry.",
+            "Sends CAN frames when clicked, without a retry. Another SDO client on the same node ends the operation with an error.",
         );
         let action = if self.write {
             "Write live SDO"

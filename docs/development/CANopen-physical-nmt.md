@@ -29,13 +29,10 @@ withdrawal, fresh channel/node heartbeat and loss, separate service grant,
 revocation and fresh explicit action. Windows/Linux CI and real ECU/Vector
 qualification remain necessary. Local Rust tools unavailable.
 
-SDO remains limited to one admitted operation per exclusive single-channel
-capture, including the previous-local-TX fence. Do not remove that fence to
-enable immediate NMT-then-SDO: repeated same-route SDO requires a genuine
-delayed-response exclusion contract and distinct operation lifetime,
-including late driver report handling. Planned next increment: isolate
-per-route state, preserve retired request and provenance fences, then allow
-verified sequential operations and typed readback; multi-channel relays
-must retain actual per-driver drain/sequence provenance. Project-wide
+NMT, SDO, XCP and ordinary frames use one TX queue and do not exclude each
+other (DEV-DEC-083). An NMT command to the node of a running SDO transfer ends
+that transfer, because its heartbeat state is no longer known. SDO stays limited
+to a single-channel capture; multi-channel relays must retain actual per-driver
+drain/sequence provenance. Project-wide
 device inventory is coordinated with the open project-storage work
 (#327/#331). No requirement is promoted in this increment.

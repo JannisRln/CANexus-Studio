@@ -38,11 +38,13 @@ and the integrated #244, #247, #249 and #265. No independent adapter or schedule
 
 Stop All, disarm, faults and capture stop cancel outstanding work. Adapter
 withdrawal is authoritative for unclaimed queued requests; already claimed
-or accepted frames cannot be recalled. No extra local jobs while preflight
-or transfer is active. The selected default SDO route stays reserved after
-terminal completion. One admitted operation per capture; restart for a new
-read. This deliberately does not claim delayed-RX exclusion for arbitrary
-repeat requests, physical multi-channel relay fences, automatic configuration,
+or accepted frames cannot be recalled. Rows, sequences, NMT and XCP may send
+before and during the transfer (DEV-DEC-083). No ID is reserved: a frame of
+another sender on the SDO channel of the node ends the transfer with an error.
+One operation runs at a time; the next one may follow in the same measurement
+and starts once the SDO channel has been quiet for 250 ms. An answer later than
+that cannot be told from the new one if it names the same object.
+This does not claim physical multi-channel relay fences, automatic configuration,
 writes, or unrestricted hardware support.
 
 ## Traceability
