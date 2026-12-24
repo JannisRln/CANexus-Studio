@@ -93,6 +93,7 @@ pub(crate) fn archive_source(history: TraceHistory<CanFrame>) -> HistorySource {
     HistorySource {
         ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
         spill: None,
+        transfers: TransferLog::default(),
     }
 }
 
@@ -327,6 +328,7 @@ fn spilled_and_ram_history_are_searched_together() {
     let source = HistorySource {
         ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
         spill: Some(spill),
+        transfers: TransferLog::default(),
     };
     // The fixture's payload is the low byte of the sequence.
     let view = controls(|c| {
@@ -363,6 +365,7 @@ fn quota_evicted_disk_ranges_are_reported_as_gaps() {
     let source = HistorySource {
         ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
         spill: Some(spill),
+        transfers: TransferLog::default(),
     };
     let view = controls(|_| {});
     let result = run(request(
@@ -510,6 +513,7 @@ fn capture_loop_is_not_blocked_by_a_query_over_a_million_events() {
     let source = HistorySource {
         ram: RamSource::Live(probe),
         spill: None,
+        transfers: TransferLog::default(),
     };
     let begin = Instant::now();
     let result = run(request(
@@ -644,6 +648,7 @@ fn a_query_held_before_its_ram_view_does_not_pin_the_disk_scan_and_capture_is_no
         HistorySource {
             ram: RamSource::Live(probe),
             spill: None,
+            transfers: TransferLog::default(),
         },
     );
     request.observer = Some(Arc::new(move |_| {
@@ -708,6 +713,7 @@ fn signal_filter_covers_the_spill_and_ram() {
     let source = HistorySource {
         ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
         spill: Some(spill),
+        transfers: TransferLog::default(),
     };
     // The fixture's payload is the low byte of the sequence; RAM holds the
     // last 32 of 320 events (low bytes 32..63), the rest is on disk.

@@ -914,6 +914,7 @@ impl HistorySource {
         Some(Self {
             ram,
             spill: snapshot.spill.clone(),
+            transfers: snapshot.transfers.clone(),
         })
     }
 }

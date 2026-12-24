@@ -48,6 +48,7 @@ use canexus_core::{
 use crate::{
     capture::StoppedHistory,
     dbc_library::DbcSlot,
+    j1939_transport::TransferLog,
     trace_controls::{numeric_sort_key, Column, TraceFilters},
     trace_format::{TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
@@ -105,6 +106,8 @@ pub(crate) struct QuerySpec {
 pub(crate) struct HistorySource {
     pub(crate) ram: RamSource,
     pub(crate) spill: Option<Arc<TraceSpill>>,
+    /// Names of J1939 multi-frame messages in this history.
+    pub(crate) transfers: TransferLog,
 }
 
 /// The RAM part of a [`HistorySource`].
@@ -590,6 +593,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         origins: Some(origins),
         dbc,
         xcp: &spec.filters.xcp,
+        transfers: Some(&source.transfers),
         ..ViewContext::default()
     };
     // `keep_last` selects the highest sequences, which only equals "newest"

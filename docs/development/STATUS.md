@@ -7,7 +7,18 @@
 - Limits: scalars up to 6 bytes; raw values without conversion; no limits, data sets, undo, curves or maps. New values are not saved. XCP commands in the Trace are named, not decoded.
 - Tests: `writes_need_verified_identity_authorization_and_an_acknowledged_address`, `typed_text_becomes_an_exact_value_or_is_refused`, `typed_floats_are_finite_and_round_trip`, `a_parameter_is_written_and_read_back_while_daq_runs` and `an_unverified_ecu_is_never_written` (simulated ECU), the unit tests of the new modules, `measurement_widgets_render_without_mutating_preferences_across_view_profiles` with a calibration table.
 - Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, `--no-default-features` check, all workspace test targets except benchmarks (2984 passed, 0 failed, 65 ignored), project state. Manual (Xvfb, software GL, demo project): invalid input, staged value, Write, Ctrl+Enter, Write all, start value, stop with an unwritten value, the simulated fan reacting to `cal_fan_on_temp_c`, Name filter over the whole history.
+- After merging `main` `efd644eb` (#563): a completed J1939 or DBC message names a frame first, an XCP packet second. Formatting, Clippy, project state and workspace tests pass again (2998 passed, 0 failed, 65 ignored); no new manual check.
 - Remaining: test with a real ECU, native Windows check, CI, the gaps listed in the comparison.
+
+## DEV-046 / DEV-011 / DEV-025 — J1939 multi-frame messages in Trace (2026-12-23)
+
+- In Progress; owner/session: Claude Code session (owner request: continue DEV-046); branch `feat/DEV-046-trace-transport`; base `ef3663fb`. Owned scope: `canexus-core/src/protocol_plugin/j1939.rs`, `DbcEntry::group_match` in `measurement/runtime/catalog.rs`, new `j1939_transport.rs`, its use in the Trace files, `capture.rs` and `offline_source.rs`. Part of work package C; REQ-J1939-006/008 (partial); [DEV-DEC-080](DECISIONS.md).
+- Implemented: when a BAM or RTS/CTS transfer is complete, its last frame shows the message name and the decoded signals, live and in replay. Name filter, sort and export use this name. The Interpretation column, the tooltip of the name and the Inspector say what the other frames belong to, or why a transfer is incomplete. The Inspector lists the source frames and opens them. The frames are unchanged and no rows are added. See the [DEV-046 register](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
+- Limits: links are kept for the last 262,144 transport frames. DBC import rejects messages over 64 bytes, so longer payloads show bytes and length only. A transfer without further traffic on its channel stays unfinished. In Fixed mode one row stands for all transfers of a sender, so its name depends on the latest frame. Signal filters, Graphics, Numeric, the Change column and message timing do not use reassembled messages.
+- Tests: `messages_name_exactly_their_source_frames`, `interrupted_transfers_report_reason_and_frames`, `repeated_holds_cannot_grow_the_frame_list` in `canexus-core/tests/j1939_plugin.rs`; `j1939_transport/tests.rs`; `a_live_multi_frame_message_is_linked_to_its_frames`; `reassembled_signals_are_listed_but_cannot_be_dragged`.
+- Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2964 passed, 0 failed, 60 ignored. An independent agent review found three defects (last message of a replay loop pass, replaced transfer, contradiction in the Inspector), which are fixed; the first two have tests. No manual GUI check and no performance measurement.
+- Integrated: [PR #563](https://github.com/JannisRln/canexus-studio/pull/563), merge `efd644eb`; CI on the PR head passed.
+- Remaining: control and diagnostic PGNs in Trace, manual check with a real J1939 DBC.
 
 ## DEV-046 / DEV-032 — Cycle-time monitoring per J1939 sender (2026-12-23)
 
@@ -16,7 +27,8 @@
 - Limits: a sender that never transmits is not reported. At most 1,024 further senders over all channels. Another priority or PDU1 destination is a separate row. `canexus-cli message-timing --dbc` still uses only the identifier in the DBC. Messages longer than 8 bytes are expected as CAN FD, so transport-protocol messages are not timed.
 - Tests: `every_j1939_sender_gets_its_own_row_with_its_first_frame`, `senders_need_a_j1939_dbc_the_declared_format_and_reception`, `a_higher_priority_parameter_group_hides_an_exact_identifier`, `a_new_revision_drops_senders_until_their_next_frame`, `further_senders_are_bounded_and_leave_the_dbc_rows_complete`, `an_added_stream_keeps_the_statistics_of_the_others`.
 - Local (Windows, 1.100.0): fmt, Clippy `-D warnings`, workspace build and state validation pass; workspace tests 2950 passed, 0 failed, 60 ignored. An independent agent review found no blocking issue; the missing configuration-change test it named was added. The lookup cost for J1939 frames without a row was not measured. No manual GUI check.
-- Remaining: reassembled BAM and RTS/CTS payloads in Trace, manual check with a real J1939 DBC, CI.
+- Integrated: [PR #562](https://github.com/JannisRln/canexus-studio/pull/562), merge `ef3663fb`; CI on the PR head and on `main` passed.
+- Remaining: see the section above.
 
 ## DEV-046 / DEV-011 / DEV-025 — Graphics and Numeric series per J1939 sender (2026-12-23)
 

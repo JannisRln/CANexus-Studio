@@ -5,6 +5,7 @@ use crate::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
         HardwareRequest, HardwareStatus, RelayQueuePressure, TxBridge, VECTOR_BACKEND,
     },
+    j1939_transport::{TransferCollector, TransferLog},
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     service_link::{
@@ -335,6 +336,8 @@ pub struct Snapshot {
     /// the frame history. Direct Vector capture also submits these events to
     /// the separate native recording companion; unsupported routes stay independent.
     pub bus_events: BusEventSet,
+    /// J1939 multi-frame messages of this session, linked to their frames.
+    pub(crate) transfers: TransferLog,
 }
 
 impl Snapshot {
@@ -2616,6 +2619,7 @@ fn run(
         .with_timing(timing.clone()),
         bus_stats_output,
     );
+    let mut transfers = TransferCollector::default();
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
@@ -2736,6 +2740,7 @@ fn run(
         &time_origins,
         bus_store.current(),
         &probe,
+        transfers.log(),
     )?;
     while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
@@ -3031,11 +3036,11 @@ fn run(
             publish_at = None;
             // Loss reported so far fences message timing before the next
             // observations; its exact position in the stream is unknown.
-            bus_stats.note_loss(
-                capture_runtime
-                    .upstream_loss(&receiver)
-                    .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss)),
-            );
+            let loss = capture_runtime
+                .upstream_loss(&receiver)
+                .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
+            bus_stats.note_loss(loss);
+            transfers.note_loss(loss);
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                 if !clock_ready {
                     clock_ready = adopt_hardware_clock(
@@ -3049,6 +3054,7 @@ fn run(
                 tap.submit(&delivery);
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
+                transfers.observe(delivery.batch.events());
                 canopen.observe(delivery.batch.events(), clock.elapsed());
                 trigger_runtime.feed(&delivery.batch);
                 let checking = runtime.engine.probe_status().busy();
@@ -3068,6 +3074,7 @@ fn run(
                 .upstream_loss(&receiver)
                 .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
             bus_stats.note_loss(loss);
+            transfers.note_loss(loss);
             tap.note_loss(input.generation(), loss);
             history
                 .trim_for_headroom(
@@ -3088,6 +3095,7 @@ fn run(
                 &time_origins,
                 bus_store.current(),
                 &probe,
+                transfers.log(),
             )?;
         }
         let canopen_now = clock.elapsed();
@@ -3215,6 +3223,7 @@ fn run(
             tap.submit(&delivery);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
+            transfers.observe(delivery.batch.events());
             canopen.observe(delivery.batch.events(), clock.elapsed());
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, &mut time_origins, delivery.batch)?;
@@ -3294,6 +3303,7 @@ fn run(
         &time_origins,
         bus_store.current(),
         &probe,
+        transfers.log(),
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -3496,6 +3506,7 @@ fn publish(
     time_origins: &crate::trace_format::TimeOrigins,
     bus_events: BusEventSet,
     probe: &canexus_core::trace_query::HistoryProbe<CanFrame>,
+    transfers: &TransferLog,
 ) -> Result<(), String> {
     let (receiver_status, pending_batches) = receiver
         .status_and_pending_batches()
@@ -3540,6 +3551,7 @@ fn publish(
         query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,
+        transfers: transfers.clone(),
     };
     Ok(())
 }
@@ -4588,6 +4600,37 @@ mod tests {
             .all(|pair| pair[0].id.sequence + 1 == pair[1].id.sequence
                 && pair[0].timestamp.ticks <= pair[1].timestamp.ticks));
         assert_eq!(result.rejected, 0);
+    }
+
+    #[test]
+    fn a_live_multi_frame_message_is_linked_to_its_frames() {
+        let mut harness = Harness::start();
+        harness.wait_for("ready", |h| h.tx.status().armed);
+        let sent = crate::j1939_transport::tests::broadcast(1, 0);
+        let find = |h: &Harness, frame: CanFrame| {
+            let snapshot = h.snapshot.lock().unwrap();
+            let found = snapshot.rows.iter().find(|row| row.value == frame).copied();
+            found
+        };
+        for (row, event) in (1..).zip(sent) {
+            let job = RowJob::Frame {
+                channel: ChannelId::new(1),
+                frame: event.value,
+                schedule: Schedule::OneShot,
+            };
+            harness.tx.send(TxCommand::Start { row, job }).unwrap();
+            harness.wait_for("frame", |h| find(h, event.value).is_some());
+        }
+        let last = find(&harness, sent[2].value).unwrap();
+        let slots = [crate::j1939_transport::tests::config_dbc(1)];
+        let name = |h: &Harness| {
+            let transfers = h.snapshot.lock().unwrap().transfers.clone();
+            crate::trace_format::dbc_message_name(&slots, Some(&transfers), &last)
+                .map(ToOwned::to_owned)
+        };
+        assert_eq!(name(&harness).as_deref(), Some("EngineConfig"));
+        harness.finish();
+        assert_eq!(name(&harness).as_deref(), Some("EngineConfig"));
     }
 
     #[test]

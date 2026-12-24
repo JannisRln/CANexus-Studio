@@ -169,6 +169,7 @@ fn append_fixed<'a, K: SortKey<'a>>(
             origins: Some(&request.origins),
             dbc: &request.dbc,
             xcp: &request.spec.filters.xcp,
+            transfers: Some(&request.source.transfers),
             ..ViewContext::default()
         },
         cancel: &request.cancel,
@@ -231,6 +232,7 @@ fn append_chronological(
         origins: Some(&request.origins),
         dbc: &request.dbc,
         xcp: &spec.filters.xcp,
+        transfers: Some(&request.source.transfers),
         ..ViewContext::default()
     };
     let added = &input.rows[input.start..];

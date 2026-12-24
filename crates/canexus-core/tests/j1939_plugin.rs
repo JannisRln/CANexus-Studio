@@ -4,7 +4,10 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::{
-        j1939::{Config, Dtc, Error, Header, Monitor, Name, Outcome, Pgn, BAM_TIMEOUT, J1939},
+        j1939::{
+            Config, Dtc, Error, FrameRole, Header, Incomplete, Interruption, Monitor, Name,
+            Outcome, Pgn, Transport, BAM_TIMEOUT, J1939, MAX_TRANSFER_FRAMES,
+        },
         Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -274,11 +277,7 @@ fn transport_faults_discard_state_without_partial_output() {
         monitor.observe(&bam(7, 1, 10, 0xf004), ms(80)),
         Err(Error::ReplacedTransfer)
     );
-    assert_eq!(monitor.pending(), 0);
-    assert_eq!(
-        monitor.observe(&bam(8, 1, 10, 0xf004), ms(90)),
-        Ok(Outcome::Pending)
-    );
+    assert_eq!(monitor.pending(), 1, "the new announcement counts");
     assert_eq!(
         monitor.observe(&packet(9, 1, 1, &[0; 7]), ms(140)),
         Ok(Outcome::Pending)
@@ -610,4 +609,177 @@ fn directed_cts_cannot_skip_unobserved_packets() {
         Err(Error::InvalidControl)
     );
     assert_eq!(monitor.pending(), 0);
+}
+
+fn roles(transport: &Transport) -> Vec<(u64, FrameRole)> {
+    transport
+        .frames
+        .iter()
+        .map(|frame| (frame.sequence, frame.role))
+        .collect()
+}
+
+fn interrupted(monitor: &Monitor) -> &Incomplete {
+    let [incomplete] = monitor.interrupted() else {
+        panic!("expected one interrupted transfer");
+    };
+    incomplete
+}
+
+#[test]
+fn messages_name_exactly_their_source_frames() {
+    use FrameRole::{Control, Data, Superseded};
+    // Two interleaved broadcasts with an unrelated frame in between.
+    let mut monitor = Monitor::new(config()).unwrap();
+    let mut transports = Vec::new();
+    for event in [
+        bam(1, 1, 10, 0xfeca),
+        bam(2, 3, 9, 0xfeca),
+        packet(3, 1, 1, &[1; 7]),
+        frame(4, 0x18fef101, &[0; 8]),
+        packet(5, 3, 1, &[3; 7]),
+        packet(6, 3, 2, &[3; 2]),
+        packet(7, 1, 2, &[1; 3]),
+    ] {
+        if let Outcome::Message(message) = monitor.observe(&event, ms(event.id.sequence)).unwrap() {
+            transports.push((message.source, message.transport));
+        }
+        assert!(monitor.interrupted().is_empty());
+    }
+    let [(1, None), (3, Some(second)), (1, Some(first))] = transports.as_slice() else {
+        panic!("one single frame and two transfers: {transports:?}");
+    };
+    assert_eq!(roles(second), [(2, Control), (5, Data), (6, Data)]);
+    assert_eq!(roles(first), [(1, Control), (3, Data), (7, Data)]);
+    assert!(!first.directed);
+
+    // A rewind keeps the replaced frame, but not as payload.
+    let mut monitor = Monitor::new(config()).unwrap();
+    for event in [
+        directed(1, 1, 2, [0x10, 10, 0, 2, 2]),
+        directed(2, 2, 1, [0x11, 2, 1, 0xff, 0xff]),
+        directed_packet(3, 1, &[1; 7]),
+        directed_packet(4, 2, &[2; 3]),
+        directed(5, 2, 1, [0x11, 1, 2, 0xff, 0xff]),
+        directed_packet(6, 2, &[3; 3]),
+    ] {
+        monitor.observe(&event, ms(event.id.sequence)).unwrap();
+    }
+    let ack = directed(7, 2, 1, [0x13, 10, 0, 2, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&ack, ms(7)).unwrap() else {
+        panic!("expected acknowledged message");
+    };
+    assert_eq!(message.payload[7..], [3; 3]);
+    let transport = message.transport.unwrap();
+    assert!(transport.directed);
+    assert_eq!(
+        roles(&transport),
+        [
+            (1, Control),
+            (2, Control),
+            (3, Data),
+            (4, Superseded),
+            (5, Control),
+            (6, Data),
+            (7, Control)
+        ]
+    );
+}
+
+#[test]
+fn interrupted_transfers_report_reason_and_frames() {
+    use FrameRole::{Control, Data, Rejected};
+    let mut monitor = Monitor::new(config()).unwrap();
+    monitor.observe(&bam(1, 1, 20, 0xfeca), ms(0)).unwrap();
+    monitor.observe(&packet(2, 1, 1, &[1; 7]), ms(10)).unwrap();
+    assert_eq!(monitor.expire(ms(10) + BAM_TIMEOUT), Ok(1));
+    let timeout = interrupted(&monitor);
+    assert_eq!(timeout.reason, Interruption::Timeout);
+    assert_eq!((timeout.pgn.raw(), timeout.source), (0xfeca, 1));
+    assert_eq!((timeout.destination, timeout.length), (255, 20));
+    assert_eq!(timeout.received, 7);
+    assert_eq!(roles(&timeout.transport), [(1, Control), (2, Data)]);
+
+    // The next call starts a new report.
+    monitor.observe(&bam(3, 1, 20, 0xfeca), ms(900)).unwrap();
+    assert!(monitor.interrupted().is_empty());
+    assert_eq!(
+        monitor.observe(&packet(4, 1, 2, &[1; 7]), ms(910)),
+        Err(Error::InvalidSequence)
+    );
+    let skipped = interrupted(&monitor);
+    assert_eq!(skipped.reason, Interruption::Fault(Error::InvalidSequence));
+    assert_eq!(roles(&skipped.transport), [(3, Control), (4, Rejected)]);
+
+    // A replacing announcement does not belong to the transfer it ends.
+    monitor.observe(&bam(5, 1, 20, 0xfeca), ms(920)).unwrap();
+    assert_eq!(
+        monitor.observe(&bam(6, 1, 20, 0xfeca), ms(930)),
+        Err(Error::ReplacedTransfer)
+    );
+    assert_eq!(roles(&interrupted(&monitor).transport), [(5, Control)]);
+
+    // It starts its own transfer.
+    assert_eq!(monitor.note_loss_through(7), 1);
+    let lost = interrupted(&monitor);
+    assert_eq!(lost.reason, Interruption::CaptureLoss);
+    assert_eq!(roles(&lost.transport), [(6, Control)]);
+
+    // The receiver aborts; its frame belongs to the transfer.
+    monitor
+        .observe(&directed(8, 1, 2, [0x10, 10, 0, 2, 1]), ms(950))
+        .unwrap();
+    let abort = directed(9, 2, 1, [0xff, 3, 0xff, 0xff, 0xff]);
+    assert_eq!(monitor.observe(&abort, ms(960)), Err(Error::Aborted(3)));
+    let aborted = interrupted(&monitor);
+    assert_eq!(aborted.reason, Interruption::Fault(Error::Aborted(3)));
+    assert_eq!((aborted.source, aborted.destination), (1, 2));
+    assert_eq!(roles(&aborted.transport), [(8, Control), (9, Control)]);
+
+    // With transfers of the same group in both directions it is ambiguous.
+    monitor
+        .observe(&directed(10, 1, 2, [0x10, 10, 0, 2, 1]), ms(970))
+        .unwrap();
+    monitor
+        .observe(&directed(11, 2, 1, [0x10, 10, 0, 2, 1]), ms(980))
+        .unwrap();
+    let abort = directed(12, 2, 1, [0xff, 3, 0xff, 0xff, 0xff]);
+    assert_eq!(monitor.observe(&abort, ms(990)), Err(Error::Aborted(3)));
+    let frames: Vec<_> = monitor
+        .interrupted()
+        .iter()
+        .map(|incomplete| roles(&incomplete.transport))
+        .collect();
+    assert_eq!(frames, [vec![(11, Control)], vec![(10, Control)]]);
+}
+
+#[test]
+fn repeated_holds_cannot_grow_the_frame_list() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    monitor
+        .observe(&directed(1, 1, 2, [0x10, 10, 0, 2, 2]), ms(0))
+        .unwrap();
+    let next = MAX_TRANSFER_FRAMES as u64 + 7;
+    for sequence in 2..next {
+        let hold = directed(sequence, 2, 1, [0x11, 0, 1, 0xff, 0xff]);
+        assert_eq!(monitor.observe(&hold, ms(sequence)), Ok(Outcome::Pending));
+    }
+    for event in [
+        directed(next, 2, 1, [0x11, 2, 1, 0xff, 0xff]),
+        directed_packet(next + 1, 1, &[1; 7]),
+        directed_packet(next + 2, 2, &[2; 3]),
+    ] {
+        monitor.observe(&event, ms(event.id.sequence)).unwrap();
+    }
+    let ack = directed(next + 3, 2, 1, [0x13, 10, 0, 2, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&ack, ms(next + 3)).unwrap() else {
+        panic!("expected acknowledged message");
+    };
+    assert_eq!(message.payload.len(), 10);
+    let transport = message.transport.unwrap();
+    assert_eq!(transport.frames.len(), MAX_TRANSFER_FRAMES);
+    assert_eq!(
+        transport.omitted as u64,
+        next + 3 - MAX_TRANSFER_FRAMES as u64
+    );
 }

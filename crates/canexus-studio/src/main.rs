@@ -20,6 +20,7 @@ mod file_picker;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+mod j1939_transport;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -715,12 +716,17 @@ impl Trace {
     /// occurrence and requests a page at its sequence. Filters and sort of
     /// either mode are left unchanged; a view that cannot page there says so.
     fn show_source_frame(&mut self, panel: Panel, event: Observed<CanFrame>) {
+        self.show_source_sequence(panel, event.id.sequence);
+        self.select(event);
+    }
+
+    /// Pages to a frame that is known only by its sequence.
+    fn show_source_sequence(&mut self, panel: Panel, sequence: u64) {
         self.mode = TraceMode::Chronological;
         self.expansion.clear_signal_focus();
-        self.select(event);
         self.bookmarks
             .borrow_mut()
-            .request_source_jump(panel, event.id.sequence);
+            .request_source_jump(panel, sequence);
     }
 
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
@@ -1537,15 +1543,21 @@ impl Panels<'_> {
             origins: Some(&snapshot.time_origins),
             dbc: self.signals.dbc_library().slots(),
             xcp: &xcp,
+            transfers: Some(&snapshot.transfers),
             base: trace.controls.display.base,
             zone: trace_format::Zone::for_view(trace.controls.display.utc),
             ..ViewContext::default()
         };
+        // Source frame of a multi-frame message chosen in the Inspector.
+        let mut jump = None;
         if let Some(pin) = state.pin {
             ds::status(ui, StatusKind::Info, "Pinned frame · read only");
             if let Some(event) = pin.resolve(source, snapshot) {
                 let provenance = snapshot.original_provenance.get(&(event.id, event.channel));
-                inspector(ui, name, true, Some(event), provenance, &view);
+                inspector(ui, name, true, Some(event), provenance, &view, &mut jump);
+                if let Some(sequence) = jump {
+                    trace.show_source_sequence(source, sequence);
+                }
             } else {
                 ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
                 ds::empty_state(
@@ -1622,7 +1634,11 @@ impl Panels<'_> {
                 selected.as_ref(),
                 provenance,
                 &view,
+                &mut jump,
             );
+            if let Some(sequence) = jump {
+                trace.show_source_sequence(source, sequence);
+            }
             if clear_selection {
                 trace.selected = None;
                 trace.expansion.clear_signal_focus();
@@ -2916,6 +2932,7 @@ impl Panels<'_> {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
                 dbc,
+                transfers: Some(&snapshot.transfers),
                 time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
                     // "Previous displayed row" only has a meaning in time order.
                     TimeMode::Relative
@@ -3044,9 +3061,10 @@ impl Panels<'_> {
                     + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
                 compare: compare_signals,
                 widgets: &measurement_widgets,
+                transfers: view.transfers,
             };
             let layout = trace_signals::build_layout(
-                &trace.expansion, &rows, &merged, dbc,
+                &trace.expansion, &rows, &merged, dbc, view.transfers,
             );
             let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
@@ -3190,8 +3208,7 @@ impl Panels<'_> {
                             }
                         });
                         let key = (event.id.source, row.first_sequence);
-                        let can_expand = view
-                            .message_name(event.channel, event.value.id())
+                        let can_expand = view.message_name(event)
                             .is_some();
                         let open = trace.expansion.is_expanded(&key);
                         if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
@@ -3272,10 +3289,18 @@ impl Panels<'_> {
                             } else {
                                 aligned_cell(ui, width, line_height, text, column_align(column))
                             };
-                            let response = if matches!(
+                            let response = if column == Column::Name {
+                                response.on_hover_ui(|ui| {
+                                    ui.label(&cell);
+                                    if let Some(transfer) = j1939_transport::shown_transfer(
+                                        view.dbc, view.transfers, event,
+                                    ) {
+                                        ui.label(transfer.note(view.dbc, event));
+                                    }
+                                })
+                            } else if matches!(
                                 column,
                                 Column::Data
-                                    | Column::Name
                                     | Column::Interpretation
                                     | Column::Change
                                     | Column::Reference
@@ -4102,9 +4127,10 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
             None => String::new(),
         },
-        Column::Interpretation => {
-            trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
-        }
+        Column::Interpretation => trace_profile::transfer_interpretation(view, event)
+            .unwrap_or_else(|| {
+                trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
+            }),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
@@ -4575,6 +4601,7 @@ fn inspector(
     selected: Option<&Observed<CanFrame>>,
     original_provenance: Option<&canexus_core::recording::mdf4::provenance::OriginalProvenance>,
     view: &ViewContext<'_>,
+    jump: &mut Option<u64>,
 ) -> bool {
     use canexus_studio::design_system::{
         components::{self as ds, ButtonKind, StatusKind},
@@ -4647,7 +4674,11 @@ fn inspector(
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
-    trace_signals::inspector_section(ui, event, view.dbc);
+    *jump = j1939_transport::inspector_section(ui, event, view);
+    // The section above already lists the signals of a reassembled message.
+    if !j1939_transport::shows_message(view.dbc, view.transfers, event) {
+        trace_signals::inspector_section(ui, event, view.dbc);
+    }
     ds::tree_branch(
         ui,
         "advanced-frame-properties",
@@ -11798,6 +11829,7 @@ mod tests {
                                 Some(&snapshot.rows[0]),
                                 None,
                                 &ViewContext::default(),
+                                &mut None,
                             ));
                             assert!(!inspector(
                                 ui,
@@ -11806,6 +11838,7 @@ mod tests {
                                 None,
                                 None,
                                 &ViewContext::default(),
+                                &mut None,
                             ));
                         });
                     });
@@ -11986,7 +12019,8 @@ mod tests {
                 true,
                 Some(tx),
                 None,
-                &ViewContext::default()
+                &ViewContext::default(),
+                &mut None,
             ));
         });
         assert!(tx_timestamp_note(tx)
@@ -14377,7 +14411,7 @@ mod tests {
         let rows = sorted(&mut trace, Column::Name, false);
         let names: Vec<_> = rows
             .iter()
-            .map(|row| view.message_name(row.event.channel, row.event.value.id()))
+            .map(|row| view.message_name(row.event))
             .collect();
         assert_eq!(
             names,
