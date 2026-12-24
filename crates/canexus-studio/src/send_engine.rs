@@ -737,6 +737,16 @@ impl TxEngine {
         self.canopen.update_context(context);
     }
 
+    /// Evidence of the SDO channel in a multi-channel capture. `delivered` is
+    /// the worker's own sequence, never a relay number.
+    pub(crate) fn update_canopen_relay(
+        &mut self,
+        context: canopen::Context,
+        delivered: Option<u64>,
+    ) {
+        self.canopen.update_relay(context, delivered);
+    }
+
     /// Whether a pending/active read needs fresh hardware and loss counters.
     pub(crate) fn canopen_busy(&self) -> bool {
         self.canopen.busy()

@@ -6,7 +6,7 @@ and the integrated #244, #247, #249 and #265. No independent adapter or schedule
 
 ## Workflow
 
-1. Open a single physical Vector channel in Receive + Transmit mode on a
+1. Open a physical Vector channel in Receive + Transmit mode on a
    dedicated, terminated CANopen bench. No other SDO master, known default
    SDO server and heartbeat configuration are required. No scanning.
 2. Start capture. Arm transmission explicitly through the existing Send panel.
@@ -44,7 +44,9 @@ another sender on the SDO channel of the node ends the transfer with an error.
 One operation runs at a time; the next one may follow in the same measurement
 and starts once the SDO channel has been quiet for 250 ms. An answer later than
 that cannot be told from the new one if it names the same object.
-This does not claim physical multi-channel relay fences, automatic configuration,
+In a multi-channel measurement the evidence is that of the selected channel;
+frame loss anywhere in the shared capture still ends the operation.
+This does not claim automatic configuration,
 writes, or unrestricted hardware support.
 
 ## Traceability

@@ -1,6 +1,6 @@
 //! Capture-worker-owned bridge between the shared scheduler and physical SDO.
 //!
-//! Scope: one physical channel, one SDO operation at a time. Rows, sequences,
+//! Scope: one hardware channel of the measurement, one SDO operation at a time. Rows, sequences,
 //! NMT and XCP may send meanwhile (DEV-DEC-083); a foreign frame on the SDO
 //! route ends the operation with an error instead of a wrong value. Never
 //! use relay-assigned sequences or a UI snapshot as a transport drain fence.
@@ -28,7 +28,7 @@ use canexus_plugin_canopen::canopen::{
     },
     Heartbeat, Message, NmtTarget,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(3);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
@@ -81,7 +81,7 @@ impl SdoStatus {
     }
 }
 
-/// Actual single-channel worker context, refreshed on the capture thread.
+/// Actual worker context of one channel, refreshed on the capture thread.
 #[derive(Clone, Copy)]
 pub(crate) struct Context {
     pub source: SourceId,
@@ -94,7 +94,7 @@ pub(crate) struct Context {
     /// are synthetic. Loss is then taken from `capture_loss` only.
     pub virtual_bus: bool,
     /// One channel of a multi-channel hardware capture: other channels share
-    /// the capture sequence. Only XCP uses such a context.
+    /// the capture sequence. Loss is then taken from this context only.
     pub relay: bool,
 }
 
@@ -127,7 +127,7 @@ impl Context {
             || health.received_frames != health.submitted_frames
             || self.capture_loss != 0
         {
-            Some("Frames were lost in this measurement. Restart it to use XCP.")
+            Some("Frames were lost in this measurement. Restart it.")
         } else {
             None
         }
@@ -166,13 +166,24 @@ struct Pending {
     drain: Option<Drain>,
 }
 
-pub(crate) struct Controller {
-    context: Option<Context>,
-    last_sequence: Option<u64>,
-    loss: bool,
+/// Passive evidence about the nodes of one channel.
+struct Nodes {
     heartbeat: [Option<(Heartbeat, Duration)>; 127],
     /// Last frame on each node's SDO route, from any sender.
     last_sdo: [Option<Duration>; 127],
+}
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    context: Option<Context>,
+    /// Newest delivered sequence of the channel's own worker, in a
+    /// multi-channel capture.
+    relayed: Option<u64>,
+    /// Newest delivered sequence of the capture.
+    last_sequence: Option<u64>,
+    loss: bool,
+    /// Nodes seen on each channel of the measurement.
+    nodes: BTreeMap<u32, Nodes>,
     request: Option<SdoRequest>,
     pending: Option<Pending>,
     read: Option<PhysicalRead>,
@@ -182,21 +193,11 @@ pub(crate) struct Controller {
     dirty: bool,
 }
 
-impl Default for Controller {
+impl Default for Nodes {
     fn default() -> Self {
         Self {
-            context: None,
-            last_sequence: None,
-            loss: false,
             heartbeat: [None; 127],
             last_sdo: [None; 127],
-            request: None,
-            pending: None,
-            read: None,
-            final_drain: None,
-            verified: None,
-            refusal: None,
-            dirty: false,
         }
     }
 }
@@ -207,12 +208,31 @@ impl Controller {
     }
 
     pub fn update_context(&mut self, context: Context) {
-        self.loss |= context.capture_loss != 0
+        let loss = context.capture_loss != 0
             || context.health.driver_overflow_reports != 0
             || context.health.rejected_frames != 0
             || context.health.tx_reports_dropped != 0
             || context.health.bus.error_frames != 0;
+        // The counters never go back. In a multi-channel capture they belong
+        // to the channel of this context, not to the next one.
+        self.loss = loss || (self.loss && !context.relay);
         self.context = Some(context);
+    }
+
+    /// Evidence of one channel of a multi-channel capture. `delivered` is
+    /// the worker's own sequence, never a relay number.
+    pub fn update_relay(&mut self, context: Context, delivered: Option<u64>) {
+        self.relayed = delivered;
+        self.update_context(context);
+    }
+
+    /// Newest delivered frame in the numbering of the driver's drain reports.
+    fn delivered(&self) -> Option<u64> {
+        if self.context.is_some_and(|context| context.relay) {
+            self.relayed
+        } else {
+            self.last_sequence
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -278,7 +298,7 @@ impl Controller {
             }
             let context = self
                 .context
-                .ok_or("Single physical CAN channel required (relay not supported)")?;
+                .ok_or("The CAN channel is not part of this measurement")?;
             let endpoint = request.plan.endpoint();
             if endpoint.source != context.source || endpoint.channel != context.channel {
                 return Err("SDO target does not belong to this capture");
@@ -288,8 +308,11 @@ impl Controller {
             {
                 return Err("Invalid heartbeat timeout");
             }
+            if let Some(problem) = context.problem() {
+                return Err(problem);
+            }
             if self.loss {
-                return Err("Frames were lost in this measurement. Restart it to use SDO.");
+                return Err("Frames were lost in this measurement. Restart it.");
             }
             request.plan = request.plan.with_generation(context.generation);
             Ok(())
@@ -329,7 +352,8 @@ impl Controller {
     }
 
     fn fresh_state(&self, request: SdoRequest, now: Duration) -> Option<Heartbeat> {
-        self.heartbeat[usize::from(request.plan.endpoint().node.get() - 1)]
+        let endpoint = request.plan.endpoint();
+        self.nodes.get(&endpoint.channel.get())?.heartbeat[usize::from(endpoint.node.get() - 1)]
             .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
             .map(|(state, _)| state)
     }
@@ -382,15 +406,19 @@ impl Controller {
         }
         let auth = Self::auth(request, armed);
         let live = self.live(request, &auth, now);
+        let delivered = self.delivered();
         if let Some(pending) = &mut self.pending {
             let drain = pending.drain.get_or_insert_with(|| Drain::new(&context));
-            let drained = drain.reached(context, self.last_sequence);
+            let drained = drain.reached(context, delivered);
             let elapsed = now.saturating_sub(pending.started);
-            let node = usize::from(request.plan.endpoint().node.get() - 1);
+            let endpoint = request.plan.endpoint();
+            let last_sdo = self
+                .nodes
+                .get(&endpoint.channel.get())
+                .and_then(|nodes| nodes.last_sdo[usize::from(endpoint.node.get() - 1)]);
             // An SDO response names no request, so a late answer to another
             // client must not be taken for ours: wait for a quiet route.
-            let quiet =
-                self.last_sdo[node].is_none_or(|last| now.saturating_sub(last) >= QUIET_WINDOW);
+            let quiet = last_sdo.is_none_or(|last| now.saturating_sub(last) >= QUIET_WINDOW);
             let ready = Self::ready_state(request.plan, live.device.state);
             if elapsed >= PREFLIGHT_LIMIT {
                 let reason = if !ready {
@@ -408,7 +436,7 @@ impl Controller {
             if elapsed < QUIET_WINDOW || !quiet || !ready {
                 return;
             }
-            let Some(sequence) = drained else {
+            let Some(sequence) = drained.and(self.last_sequence) else {
                 return;
             };
             let config = Config {
@@ -452,7 +480,7 @@ impl Controller {
                 self.reject("Final hardware and subscriber drain timed out", scheduler);
                 return;
             }
-            if let Some(sequence) = drain.reached(context, self.last_sequence) {
+            if let Some(sequence) = drain.reached(context, delivered).and(self.last_sequence) {
                 if read.verify_drained(sequence, live, scheduler, now).is_ok() {
                     if let Some(echo) = read.final_echo() {
                         self.verified = match read.state() {
@@ -547,56 +575,59 @@ impl Controller {
         armed: bool,
         now: Duration,
     ) {
-        let Some(context) = self.context else {
-            return;
-        };
+        // Channels of a multi-channel capture share a merged sequence; their
+        // loss is part of the channel's context.
+        let single = self.context.filter(|context| !context.relay);
         for frame in frames {
-            if context.virtual_bus && frame.channel != context.channel {
-                // The virtual capture interleaves its channels in one sequence.
-                continue;
-            }
-            if frame.id.source != context.source || frame.channel != context.channel {
-                self.loss = true;
-                continue;
-            }
-            if context.virtual_bus {
-                self.loss |= self
-                    .last_sequence
-                    .is_some_and(|last| frame.id.sequence <= last);
-            } else {
-                let expected = self
-                    .last_sequence
-                    .map_or(Some(0), |last| last.checked_add(1));
-                self.loss |= expected != Some(frame.id.sequence)
-                    || frame.timestamp.origin != TimestampOrigin::Hardware
-                    || frame.timestamp.quality == TimestampQuality::Discontinuous;
+            if let Some(context) = single {
+                if context.virtual_bus && frame.channel != context.channel {
+                    // The virtual capture interleaves its channels in one sequence.
+                    continue;
+                }
+                if frame.id.source != context.source || frame.channel != context.channel {
+                    self.loss = true;
+                    continue;
+                }
+                if context.virtual_bus {
+                    self.loss |= self
+                        .last_sequence
+                        .is_some_and(|last| frame.id.sequence <= last);
+                } else {
+                    let expected = self
+                        .last_sequence
+                        .map_or(Some(0), |last| last.checked_add(1));
+                    self.loss |= expected != Some(frame.id.sequence)
+                        || frame.timestamp.origin != TimestampOrigin::Hardware
+                        || frame.timestamp.quality == TimestampQuality::Discontinuous;
+                }
             }
             self.last_sequence = Some(frame.id.sequence);
             if !frame.value.id().is_extended() {
                 let id = frame.value.id().raw();
+                let nodes = self.nodes.entry(frame.channel.get()).or_default();
                 if let Some(node) = match id {
                     0x601..=0x67f => Some(id - 0x601),
                     0x581..=0x5ff => Some(id - 0x581),
                     _ => None,
                 } {
-                    self.last_sdo[node as usize] = Some(now);
+                    nodes.last_sdo[node as usize] = Some(now);
                 }
                 if id == 0 || (0x701..=0x77f).contains(&id) {
                     match canopen::decode(&frame.value) {
                         Ok(Some(Message::Heartbeat(node, state)))
                             if frame.direction == EventDirection::Rx =>
                         {
-                            self.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
+                            nodes.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
                         }
                         Ok(Some(Message::Nmt(target, _))) => match target {
-                            NmtTarget::All => self.heartbeat.fill(None),
+                            NmtTarget::All => nodes.heartbeat.fill(None),
                             NmtTarget::Node(node) => {
-                                self.heartbeat[usize::from(node.get() - 1)] = None;
+                                nodes.heartbeat[usize::from(node.get() - 1)] = None;
                             }
                         },
                         Err(_) => {
                             // A malformed heartbeat/NMT cannot preserve readiness.
-                            self.heartbeat.fill(None);
+                            nodes.heartbeat.fill(None);
                         }
                         _ => {}
                     }
@@ -610,11 +641,15 @@ impl Controller {
                 continue;
             }
             let selection = self.request.expect("registered read selection");
+            let endpoint = selection.plan.endpoint();
+            if frame.channel != endpoint.channel {
+                continue;
+            }
             if !Self::ready_state(selection.plan, self.fresh_state(selection, now)) {
                 self.reject("Required fresh heartbeat state lost", scheduler);
                 continue;
             }
-            let node = u32::from(selection.plan.endpoint().node.get());
+            let node = u32::from(endpoint.node.get());
             let id = frame.value.id().raw();
             if frame.value.id().is_extended()
                 || (id != 0x580 + node && id != 0x600 + node && id != 0x700 + node)
@@ -624,7 +659,7 @@ impl Controller {
             let auth = Self::auth(selection, armed);
             let live = self.live(selection, &auth, now);
             let read = self.read.as_mut().expect("active read");
-            let _ = read.observe(context.generation, frame, live, scheduler, now);
+            let _ = read.observe(endpoint.generation, frame, live, scheduler, now);
             self.dirty = true;
         }
     }
@@ -972,6 +1007,107 @@ mod tests {
             panic!("expected the second verified read");
         };
         assert_eq!(result.bytes, [43]);
+    }
+
+    /// Evidence of the SDO channel in a multi-channel capture: `delivered`
+    /// counts in the worker's own sequence.
+    fn sdo_relay_tick(f: &mut Fixture, now: u64, delivered: Option<u64>) {
+        f.health.tx_armed = true;
+        f.engine.update_canopen_relay(
+            Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: f.health,
+                capture_loss: f.loss,
+                virtual_bus: false,
+                relay: true,
+            },
+            delivered,
+        );
+        let emissions = f.engine.step(ms(now), 16);
+        f.bridge.execute(&mut f.engine, emissions, ms(now));
+    }
+
+    /// A frame of the merged capture, numbered independently of the worker.
+    fn merged(f: &mut Fixture, sequence: u64, channel: u32, value: CanFrame, at: u64) {
+        let direction = if value.id().raw() == 0x603 && channel == CHANNEL.get() {
+            EventDirection::Tx
+        } else {
+            EventDirection::Rx
+        };
+        let counters = (f.health, f.next);
+        let mut event = f.event(direction, value, at);
+        if channel != CHANNEL.get() {
+            // Other channels have their own worker.
+            (f.health, f.next) = counters;
+        }
+        event.channel = ChannelId::new(channel);
+        event.id.sequence = sequence;
+        f.engine.feed_frames(&[event], ms(at));
+    }
+
+    #[test]
+    fn sdo_runs_on_one_channel_of_a_multi_channel_capture() {
+        let other = CHANNEL.get() + 1;
+        let answer = |value| frame(0x583, &[0x4f, 0, 0x20, 0, value, 0, 0, 0]);
+        let mut f = Fixture::new();
+        f.next = 0;
+        f.health.received_frames = 0;
+        f.health.submitted_frames = 0;
+        f.health.last_received_sequence = None;
+        f.engine.canopen = Controller::default();
+        // The same node number on another channel is another node.
+        merged(&mut f, 100, other, frame(0x703, &[127]), 0);
+        sdo_relay_tick(&mut f, 0, None);
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(0));
+        for now in [10, 1500, 3000] {
+            f.empty_poll();
+            sdo_relay_tick(&mut f, now, None);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+        let phase = f.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("heartbeat")),
+            "{phase:?}"
+        );
+
+        merged(&mut f, 101, CHANNEL.get(), frame(0x703, &[127]), 3100);
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(3100));
+        sdo_relay_tick(&mut f, 3101, Some(0));
+        merged(&mut f, 102, other, answer(1), 3340);
+        f.empty_poll();
+        // Its worker's frame 0 is still on the way through the merge.
+        sdo_relay_tick(&mut f, 3351, None);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        sdo_relay_tick(&mut f, 3352, Some(0));
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        let sent = f.accept(3353);
+        merged(&mut f, 103, CHANNEL.get(), sent, 3354);
+        // The answer of the other channel's node is not ours.
+        merged(&mut f, 104, other, answer(1), 3355);
+        merged(&mut f, 105, CHANNEL.get(), answer(42), 3356);
+        sdo_relay_tick(&mut f, 3357, Some(1));
+        f.empty_poll();
+        sdo_relay_tick(&mut f, 3358, Some(1));
+        let phase = f.engine.snapshot().canopen.phase;
+        assert_eq!(phase, SdoPhase::AwaitingDrain, "answer not yet drained");
+        sdo_relay_tick(&mut f, 3359, Some(2));
+        let SdoPhase::Verified(result) = f.engine.snapshot().canopen.phase else {
+            panic!("{:?}", f.engine.snapshot().canopen.phase);
+        };
+        assert_eq!(result.bytes, [42]);
+        assert_eq!(result.completion.response.event.sequence, 105);
+
+        // Loss in the shared capture ends an SDO operation with a reason.
+        f.loss = 1;
+        sdo_relay_tick(&mut f, 3400, Some(2));
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(3400));
+        let phase = f.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("Frames were lost")),
+            "{phase:?}"
+        );
     }
 
     #[test]

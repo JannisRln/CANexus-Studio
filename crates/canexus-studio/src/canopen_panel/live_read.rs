@@ -159,18 +159,14 @@ impl Form {
         }
         let channel = tx.and_then(|link| {
             let device = link.target();
-            let channels = device.transmit_channels();
-            if device.is_physical() && device.channels().len() == 1 && channels.len() == 1 {
-                Some(ChannelId::new(channels[0])).filter(|id| *id == target.0)
-            } else {
-                None
-            }
+            (device.is_physical() && device.transmit_channels().contains(&target.0.get()))
+                .then_some(target.0)
         });
         let armed = tx.is_some_and(TxLink::canopen_armed);
         if channel.is_none() {
             blocked(
                 ui,
-                "SDO access is off: start a measurement with one physical, transmit-capable channel.",
+                "SDO access is off: start a measurement in which this hardware channel can transmit.",
             );
         } else if !armed {
             blocked(

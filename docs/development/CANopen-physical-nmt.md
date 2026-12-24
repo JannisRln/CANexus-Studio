@@ -31,8 +31,7 @@ qualification remain necessary. Local Rust tools unavailable.
 
 NMT, SDO, XCP and ordinary frames use one TX queue and do not exclude each
 other (DEV-DEC-083). An NMT command to the node of a running SDO transfer ends
-that transfer, because its heartbeat state is no longer known. SDO stays limited
-to a single-channel capture; multi-channel relays must retain actual per-driver
-drain/sequence provenance. Project-wide
+that transfer, because its heartbeat state is no longer known. In a multi-channel
+capture SDO uses the drain and sequence evidence of its own channel. Project-wide
 device inventory is coordinated with the open project-storage work
 (#327/#331). No requirement is promoted in this increment.

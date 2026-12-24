@@ -7,7 +7,7 @@ Owner branch: `feat/canopen-desktop-active-write`.
 ## Operation
 
 The same capture worker, TxEngine, TxScheduler and TxBridge serve read and
-write. Start a dedicated single physical channel with known default SDO support,
+write. Start a physical channel with known default SDO support,
 exclusive initialization and no other SDO master on the node. Explicitly
 arm through the central Send panel. The CANopen Live Explorer offers raw or
 EDS/DCF reads and a typed write of the selected EDS/DCF Object Dictionary entry.
@@ -56,5 +56,4 @@ the same measurement. Other frames may be sent meanwhile (DEV-DEC-083).
   separated permission classes and revocation. Prior read tests are retained.
 - Windows/Linux exact-head workspace, native desktop and hardware ABI CI required.
   No physical Vector/ECU validation, independent review or local compiler.
-- Physical multi-channel routing, block
-  SDO UI, device-specific save/restore and real hardware qualification remain open.
+- Block SDO UI, device-specific save/restore and real hardware qualification remain open.

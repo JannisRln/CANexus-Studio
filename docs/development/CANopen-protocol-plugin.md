@@ -80,7 +80,7 @@ requirement status promoted.
 
 Scope limits: physical NMT still needs an authorized capture-worker command
 and confirmed dispatch evidence; do not route it through a generic raw send
-as a shortcut. Physical SDO remains one operation per single-channel capture;
+as a shortcut. Physical SDO remains one operation at a time;
 write acknowledgement is not readback or persistence. Project device
 assignments are currently per Network Explorer widget, not a global network
 inventory. One imported description is active at a time; missing bindings
