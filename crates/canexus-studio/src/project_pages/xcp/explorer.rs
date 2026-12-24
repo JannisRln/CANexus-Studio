@@ -6,7 +6,10 @@ use super::{
     symbol_index::{Access, Candidate, Page, Values, View},
     Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
 };
-use crate::toolbar_icons::{icon_button, ToolbarIcon};
+use crate::{
+    signals::DisplayKind,
+    toolbar_icons::{icon_button, ToolbarIcon},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -1099,8 +1102,12 @@ fn add_menu(ui: &mut egui::Ui, id: usize, enabled: bool, actions: &mut Actions) 
     super::GRAPHICS.with_borrow(|targets| {
         ui.add_enabled_ui(enabled && !targets.is_empty(), |ui| {
             components::icon_menu(ui, ToolbarIcon::Add, "Add to", |ui| {
-                for (panel, title, numeric) in targets {
-                    let kind = if *numeric { "values" } else { "plot" };
+                for (panel, title, kind) in targets {
+                    let kind = match kind {
+                        DisplayKind::Graphics => "plot",
+                        DisplayKind::Numeric => "values",
+                        DisplayKind::Calibration => "calibration",
+                    };
                     if ui.button(format!("{title} · {kind}")).clicked() {
                         actions.add = Some((id, *panel));
                         ui.close();

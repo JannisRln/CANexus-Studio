@@ -828,9 +828,8 @@ pub(crate) struct ChildResponse {
     pub(crate) add: Option<AddRequest>,
 }
 
-/// Graphics and Numeric widgets on screen: panel, title and whether it is a
-/// Numeric widget.
-pub(crate) type MeasurementWidgets = [(Panel, String, bool)];
+/// Graphics, Numeric and Calibration widgets on screen: panel, title, kind.
+pub(crate) type MeasurementWidgets = [(Panel, String, crate::signals::DisplayKind)];
 
 /// Presentation of the expanded signals of one Trace.
 pub(crate) struct SignalTable<'a> {
@@ -864,8 +863,11 @@ fn widget_menu(
         return None;
     }
     ui.menu_button(LABEL, |ui| {
-        for (panel, title, numeric) in widgets {
-            let kind = if *numeric { "Numeric" } else { "Graphics" };
+        for (panel, title, kind) in widgets
+            .iter()
+            .filter(|(_, _, kind)| *kind != crate::signals::DisplayKind::Calibration)
+        {
+            let kind = kind.name();
             let label = if title.contains(kind) {
                 title.clone()
             } else {

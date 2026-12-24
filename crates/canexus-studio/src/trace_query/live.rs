@@ -168,6 +168,7 @@ fn append_fixed<'a, K: SortKey<'a>>(
         ctx: ViewContext {
             origins: Some(&request.origins),
             dbc: &request.dbc,
+            xcp: &request.spec.filters.xcp,
             transfers: Some(&request.source.transfers),
             ..ViewContext::default()
         },
@@ -230,6 +231,7 @@ fn append_chronological(
     let ctx = ViewContext {
         origins: Some(&request.origins),
         dbc: &request.dbc,
+        xcp: &spec.filters.xcp,
         transfers: Some(&request.source.transfers),
         ..ViewContext::default()
     };

@@ -62,6 +62,30 @@ extends the project-owned XCP widget. Only the explicitly confirmed physical ses
    or a transmitting ECU. Check device state before starting another capture.
    There is no automatic retry or rollback.
 
+## Calibration Table
+
+Widgets > XCP > Calibration Table (kind `builtin.xcp.calibration`, DEV-DEC-081).
+The XCP Workspace page and the demo project contain one.
+
+1. Add ECU variables with **+ Signal** or by dragging them from the Symbol
+   Explorer. They are measured like the signals of a plot.
+2. Type a new value: decimal or `0x` for integers, a decimal point for floats,
+   0 or 1 for booleans. Arrow and Page keys change it in steps. Enter keeps the
+   value and goes to the next row, Esc discards it. Nothing is sent.
+3. **Write** or Ctrl+Enter writes one value, **Write all** every new value of
+   the table, one after the other. Each value is read back once.
+4. The State column shows the result per parameter: verified, another value
+   read back, refused with the XCP error, not sent, or no answer. A new value
+   that was not verified stays in the field. Nothing is repeated.
+5. **Start value** is the first value the table showed since the project was
+   opened. A changed ECU value is coloured. **Take start value** in the row menu
+   enters it as new value.
+
+Written values are in the working memory of the ECU and lost on a reset.
+A variable is read-only when it is constant or in read-only memory of the ELF,
+outside the address ranges of the ECU setup, larger than 6 bytes, or when the
+ECU setup has no firmware identity check.
+
 ## Remaining production gates
 
 Concurrent multi-ECU sessions, automatic event enumeration, multiple

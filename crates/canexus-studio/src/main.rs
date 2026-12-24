@@ -77,6 +77,7 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
 mod workspace_layout;
@@ -84,6 +85,7 @@ mod write_console;
 #[cfg(test)]
 #[path = "project_pages/xcp/tests/fixture.rs"]
 mod xcp_fixture;
+mod xcp_names;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{
@@ -632,7 +634,7 @@ impl Trace {
                     .cmp(&(b.event.value.data(), b.first_sequence))
             });
         } else if controls.sort == Column::Name {
-            rows.sort_by_cached_key(|row| (ctx.message_name(row.event), row.first_sequence));
+            rows.sort_by_cached_key(|row| (ctx.frame_name(row.event), row.first_sequence));
         } else {
             rows.sort_unstable_by_key(|row| {
                 (
@@ -1536,9 +1538,11 @@ impl Panels<'_> {
         } else {
             (&mut *self.primary, self.snapshot)
         };
+        let xcp = trace.controls.get(trace.mode).xcp.clone();
         let view = ViewContext {
             origins: Some(&snapshot.time_origins),
             dbc: self.signals.dbc_library().slots(),
+            xcp: &xcp,
             transfers: Some(&snapshot.transfers),
             base: trace.controls.display.base,
             zone: trace_format::Zone::for_view(trace.controls.display.utc),
@@ -2923,6 +2927,7 @@ impl Panels<'_> {
             ui.separator();
             // Copied (one frame) so the row menus may set or clear it.
             let reference = trace.diff_reference;
+            let xcp = trace.controls.get(mode).xcp.clone();
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
@@ -2943,6 +2948,7 @@ impl Panels<'_> {
                 timing: None,
                 choices: &choices,
                 reference: reference.as_ref(),
+                xcp: &xcp,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -4086,7 +4092,7 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Time => "Whole milliseconds since start, e.g. 10, 12..20, !15",
         Column::Delta => "Delta has no filter; sort by it instead.",
         Column::Dir => "Choose Rx or Tx.",
-        Column::Name => "Part of the DBC message name (case-insensitive).",
+        Column::Name => "Part of the DBC message or XCP packet name (case-insensitive).",
         Column::Dlc => "Examples: 8, 9..15, !0",
         Column::Length => "Length has no filter; filter by DLC instead.",
         Column::Flags => "Flags have no filter; use Format for FD.",
@@ -4114,8 +4120,8 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Time => view.time_cell(&event.timestamp),
         Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
         Column::Dir => trace_format::direction_name(event.direction).to_owned(),
-        Column::Name => match view.message_name(event) {
-            Some(name) => name.to_owned(),
+        Column::Name => match view.frame_name(event) {
+            Some(name) => name.to_string(),
             // Semantic rows always name the frame; without a DBC message
             // the identifier stands in for the name.
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
@@ -4428,8 +4434,8 @@ fn trace_filter_field(
         Column::Dlc => ("DLC filter", "1..10", NUMBER),
         Column::Name => (
             "Name contains",
-            "Part of DBC name",
-            "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+            "Part of the name",
+            "Case-insensitive part of the DBC message or XCP packet name; needs a loaded DBC or a project ECU.",
         ),
         Column::Count => ("Count filter", "1..10", NUMBER),
         Column::Cycle => ("Cycle (ms) filter", "1..10", NUMBER),
@@ -4623,7 +4629,7 @@ fn inspector(
         NumberBase::Dec => event.value.id().raw().to_string(),
     };
     ui.label(egui::RichText::new(id).font(TypographyRole::MonoMd.font()));
-    if let Some(name) = view.message_name(event) {
+    if let Some(name) = view.frame_name(event) {
         ui.label(format!("Message {name}"));
     }
     ds::status(ui, StatusKind::Neutral, "Read only · observed frame");
@@ -6487,6 +6493,17 @@ impl App {
         // Shown signals follow a changed XCP route of their ECU.
         let routes = project_pages::Routes::load(self.project.open_project());
         self.signals.follow_routes(&routes);
+        // The Trace names the XCP frames of these ECUs.
+        for trace in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            )
+        {
+            trace.controls.set_xcp_names(routes.names());
+        }
         let targets: Vec<_> = self
             .project_pages
             .as_ref()
@@ -6983,7 +7000,7 @@ impl App {
                 Panel::Plot => {
                     return pages
                         .graphics_panels()
-                        .find(|(panel, _, numeric)| !numeric && self.layout.contains(panel))
+                        .find(|(panel, _, kind)| kind.is_plot() && self.layout.contains(panel))
                         .map_or(panel, |(panel, _, _)| panel)
                 }
                 _ => return panel,

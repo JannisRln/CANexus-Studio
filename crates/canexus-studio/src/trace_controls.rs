@@ -12,6 +12,7 @@ use crate::trace_pins::{self, SignalPin};
 use crate::trace_profile::{self, SummaryChoice, SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
+use crate::xcp_names::XcpNames;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +303,15 @@ impl Default for ModePreferences {
 }
 
 impl TraceControls {
+    /// Publishes the XCP routes of the project to both modes of this view.
+    pub(crate) fn set_xcp_names(&mut self, names: &XcpNames) {
+        for controls in [&mut self.chronological, &mut self.fixed] {
+            if controls.xcp != *names {
+                controls.xcp = names.clone();
+            }
+        }
+    }
+
     pub(crate) fn preferences(&self) -> TracePreferences {
         TracePreferences {
             chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
@@ -415,6 +425,7 @@ impl From<&ModeControls> for ModePreferences {
 impl ModePreferences {
     fn restore_into(self, controls: &mut ModeControls) {
         let follow = controls.follow;
+        let xcp = std::mem::take(&mut controls.xcp);
         *controls = ModeControls {
             sequence: self.sequence,
             time_ms: self.time_ms,
@@ -436,6 +447,7 @@ impl ModePreferences {
             // Follow is transient and intentionally remains as the user currently set it.
             follow,
             groups: FilterGroups::default(),
+            xcp,
         };
     }
 }
@@ -491,7 +503,7 @@ pub(crate) struct ModeControls {
     pub(crate) count: String,
     pub(crate) cycle_ms: String,
     pub(crate) dir: Option<EventDirection>,
-    /// Case-insensitive substring of the DBC message name.
+    /// Case-insensitive substring of the frame name.
     pub(crate) name: String,
     pub(crate) dlc: String,
     /// Signal-value filter text, `[Message.]Signal <op> <value>` (DEV-008).
@@ -500,6 +512,8 @@ pub(crate) struct ModeControls {
     pub(crate) descending: bool,
     pub(crate) follow: bool,
     pub(crate) groups: FilterGroups,
+    /// XCP routes that name frames; set by the host, never saved.
+    pub(crate) xcp: XcpNames,
 }
 
 const SEQUENCE_FILTER_ERROR: &str =
@@ -537,6 +551,7 @@ impl Default for ModeControls {
             descending: false,
             follow: true,
             groups: FilterGroups::starter(),
+            xcp: XcpNames::default(),
         }
     }
 }
@@ -612,9 +627,9 @@ impl ModeControls {
             Column::Dlc => self.dlc = format!("{prefix}{}", event.value.dlc()),
             Column::Name => {
                 // Substring filter: only "contains this name" can be expressed.
-                if let Some(name) = ctx.message_name(event) {
+                if let Some(name) = ctx.frame_name(event) {
                     if !exclude {
-                        self.name = name.chars().take(NAME_FILTER_MAX).collect();
+                        self.name = name.to_string().chars().take(NAME_FILTER_MAX).collect();
                     }
                 }
             }
@@ -809,6 +824,7 @@ impl ModeControls {
     /// filtered by it); [`Self::signal_filter_error`] reports why.
     pub(crate) fn parse_filters_with(&self, dbc: &[DbcSlot]) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
+            xcp: self.xcp.clone(),
             groups: self.groups.compile(dbc),
             signal: trace_signal_filter::parse(&self.signal, dbc).ok().flatten(),
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
@@ -845,12 +861,14 @@ pub(crate) struct TraceFilters {
     count: Option<NumberFilter<u64>>,
     cycle_ms: Option<NumberFilter<u64>>,
     dir: Option<EventDirection>,
-    /// Lower-cased substring of the DBC message name.
+    /// Lower-cased substring of the frame name.
     name: Option<String>,
     dlc: Option<NumberFilter<u64>>,
     /// Signal-value filter bound to the DBC set it was parsed with.
     signal: Option<SignalFilter>,
     groups: Result<Compiled, String>,
+    /// Names the Name filter and sort compare besides the DBC messages.
+    pub(crate) xcp: XcpNames,
 }
 
 impl TraceFilters {
@@ -914,8 +932,9 @@ impl TraceFilters {
             && self.name.as_ref().is_none_or(|needle| {
                 // Looked up per candidate row of the bounded page, and only
                 // while a Name filter is set.
-                ctx.message_name(event)
-                    .is_some_and(|name| contains_ignore_ascii_case(name, needle.as_bytes()))
+                ctx.frame_name(event).is_some_and(|name| {
+                    contains_ignore_ascii_case(&name.to_string(), needle.as_bytes())
+                })
             })
     }
 }

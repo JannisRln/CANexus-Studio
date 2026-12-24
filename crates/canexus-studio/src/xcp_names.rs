@@ -1,0 +1,264 @@
+//! Names of XCP frames in the Trace.
+//!
+//! The project's ECU definitions say which CAN IDs carry XCP. The packet
+//! identifier, the first payload byte, then names the command or the kind of
+//! answer. Nothing is decoded beyond that: the meaning of DAQ data and of a
+//! response depends on earlier frames that a Trace page may not contain.
+
+use std::{fmt, ops::Deref, sync::Arc};
+
+use canexus_core::{
+    can::{CanFrame, CanId},
+    event::{ChannelId, Observed},
+};
+
+/// XCP on CAN route of one project ECU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Route {
+    pub(crate) ecu: String,
+    pub(crate) channel: ChannelId,
+    pub(crate) master: CanId,
+    pub(crate) slave: CanId,
+}
+
+/// Routes of all project ECUs, shared by views and background queries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct XcpNames(Arc<[Route]>);
+
+impl Deref for XcpNames {
+    type Target = [Route];
+
+    fn deref(&self) -> &[Route] {
+        &self.0
+    }
+}
+
+impl FromIterator<Route> for XcpNames {
+    fn from_iter<T: IntoIterator<Item = Route>>(routes: T) -> Self {
+        Self(routes.into_iter().collect())
+    }
+}
+
+/// Name of a frame: its DBC message, or the ECU and XCP packet.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FrameName<'a> {
+    name: &'a str,
+    packet: &'static str,
+}
+
+impl<'a> FrameName<'a> {
+    pub(crate) const fn message(name: &'a str) -> Self {
+        Self { name, packet: "" }
+    }
+}
+
+impl fmt::Display for FrameName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)?;
+        if !self.packet.is_empty() {
+            write!(f, " {}", self.packet)?;
+        }
+        Ok(())
+    }
+}
+
+/// Name of an XCP frame of a project ECU.
+pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
+    let id = event.value.id();
+    let (route, command) = routes
+        .iter()
+        .filter(|route| route.channel == event.channel)
+        .find_map(|route| {
+            let command = id == route.master;
+            (command || id == route.slave).then_some((route, command))
+        })?;
+    let packet = match (event.value.data(), command) {
+        ([], _) => return None,
+        ([pid, ..], true) => command_name(*pid),
+        ([0xfe, code, ..], false) => error_name(*code),
+        ([pid, ..], false) => match pid {
+            0xff => "Response",
+            0xfe => "Error",
+            0xfd => "Event",
+            0xfc => "Service request",
+            _ => "DAQ",
+        },
+    };
+    Some(FrameName {
+        name: &route.ecu,
+        packet,
+    })
+}
+
+/// Command names of ASAM MCD-1 XCP; the packet identifier selects them.
+const fn command_name(pid: u8) -> &'static str {
+    match pid {
+        0xff => "CONNECT",
+        0xfe => "DISCONNECT",
+        0xfd => "GET_STATUS",
+        0xfc => "SYNCH",
+        0xfb => "GET_COMM_MODE_INFO",
+        0xfa => "GET_ID",
+        0xf9 => "SET_REQUEST",
+        0xf8 => "GET_SEED",
+        0xf7 => "UNLOCK",
+        0xf6 => "SET_MTA",
+        0xf5 => "UPLOAD",
+        0xf4 => "SHORT_UPLOAD",
+        0xf3 => "BUILD_CHECKSUM",
+        0xf2 => "TRANSPORT_LAYER_CMD",
+        0xf1 => "USER_CMD",
+        0xf0 => "DOWNLOAD",
+        0xef => "DOWNLOAD_NEXT",
+        0xee => "DOWNLOAD_MAX",
+        0xed => "SHORT_DOWNLOAD",
+        0xec => "MODIFY_BITS",
+        0xeb => "SET_CAL_PAGE",
+        0xea => "GET_CAL_PAGE",
+        0xe9 => "GET_PAG_PROCESSOR_INFO",
+        0xe8 => "GET_SEGMENT_INFO",
+        0xe7 => "GET_PAGE_INFO",
+        0xe6 => "SET_SEGMENT_MODE",
+        0xe5 => "GET_SEGMENT_MODE",
+        0xe4 => "COPY_CAL_PAGE",
+        0xe3 => "CLEAR_DAQ_LIST",
+        0xe2 => "SET_DAQ_PTR",
+        0xe1 => "WRITE_DAQ",
+        0xe0 => "SET_DAQ_LIST_MODE",
+        0xdf => "GET_DAQ_LIST_MODE",
+        0xde => "START_STOP_DAQ_LIST",
+        0xdd => "START_STOP_SYNCH",
+        0xdc => "GET_DAQ_CLOCK",
+        0xdb => "READ_DAQ",
+        0xda => "GET_DAQ_PROCESSOR_INFO",
+        0xd9 => "GET_DAQ_RESOLUTION_INFO",
+        0xd8 => "GET_DAQ_LIST_INFO",
+        0xd7 => "GET_DAQ_EVENT_INFO",
+        0xd6 => "FREE_DAQ",
+        0xd5 => "ALLOC_DAQ",
+        0xd4 => "ALLOC_ODT",
+        0xd3 => "ALLOC_ODT_ENTRY",
+        0xd2 => "PROGRAM_START",
+        0xd1 => "PROGRAM_CLEAR",
+        0xd0 => "PROGRAM",
+        0xcf => "PROGRAM_RESET",
+        0xce => "GET_PGM_PROCESSOR_INFO",
+        0xcd => "GET_SECTOR_INFO",
+        0xcc => "PROGRAM_PREPARE",
+        0xcb => "PROGRAM_FORMAT",
+        0xca => "PROGRAM_NEXT",
+        0xc9 => "PROGRAM_MAX",
+        0xc8 => "PROGRAM_VERIFY",
+        0xc7 => "WRITE_DAQ_MULTIPLE",
+        0xc0..=0xc6 => "Command",
+        _ => "STIM",
+    }
+}
+
+const fn error_name(code: u8) -> &'static str {
+    match code {
+        0x00 => "Error: synchronized",
+        0x10 => "Error: busy",
+        0x11 => "Error: DAQ active",
+        0x12 => "Error: programming active",
+        0x20 => "Error: unknown command",
+        0x21 => "Error: command syntax",
+        0x22 => "Error: out of range",
+        0x23 => "Error: write protected",
+        0x24 => "Error: access denied",
+        0x25 => "Error: access locked",
+        0x26 => "Error: page not valid",
+        0x27 => "Error: mode not valid",
+        0x28 => "Error: segment not valid",
+        0x29 => "Error: sequence",
+        0x2a => "Error: DAQ configuration",
+        0x30 => "Error: memory overflow",
+        0x31 => "Error: generic",
+        0x32 => "Error: program verify",
+        _ => "Error",
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{
+        trace_controls::ModeControls, trace_format::ViewContext, trace_projection::TraceRow,
+    };
+    use canexus_core::can::CanFrameFlags;
+
+    /// `demo_ecu` on channel 0 with 7F0 and 7F1.
+    pub(crate) fn routes() -> XcpNames {
+        [Route {
+            ecu: "demo_ecu".into(),
+            channel: ChannelId::new(0),
+            master: CanId::standard(0x7f0).unwrap(),
+            slave: CanId::standard(0x7f1).unwrap(),
+        }]
+        .into_iter()
+        .collect()
+    }
+
+    pub(crate) fn frame(id: u16, data: &[u8], sequence: u64) -> Observed<CanFrame> {
+        let id = CanId::standard(id).unwrap();
+        let length = u8::try_from(data.len()).unwrap();
+        let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, length, data).unwrap();
+        crate::signal_store::test_support::observed(frame, 0, sequence, sequence)
+    }
+
+    #[test]
+    fn packets_of_a_project_ecu_are_named_by_id_and_first_byte() {
+        let routes = routes();
+        let text =
+            |id, data: &[u8]| name(&routes, &frame(id, data, 1)).map(|name| name.to_string());
+        assert_eq!(text(0x7f0, &[0xff, 0]).as_deref(), Some("demo_ecu CONNECT"));
+        assert_eq!(
+            text(0x7f0, &[0xf4, 4, 0, 0]).as_deref(),
+            Some("demo_ecu SHORT_UPLOAD")
+        );
+        assert_eq!(
+            text(0x7f1, &[0xff, 4]).as_deref(),
+            Some("demo_ecu Response")
+        );
+        assert_eq!(
+            text(0x7f1, &[0xfe, 0x24]).as_deref(),
+            Some("demo_ecu Error: access denied")
+        );
+        assert_eq!(text(0x7f1, &[0, 1, 2]).as_deref(), Some("demo_ecu DAQ"));
+        assert_eq!(text(0x7f1, &[]), None, "an empty frame is no XCP packet");
+        assert_eq!(text(0x7f2, &[0xff]), None);
+        let mut other = frame(0x7f0, &[0xff], 1);
+        other.channel = ChannelId::new(1);
+        assert_eq!(name(&routes, &other), None, "same ID on another channel");
+    }
+
+    #[test]
+    fn the_name_filter_finds_xcp_frames_by_ecu_and_packet() {
+        let controls = |name: &str| ModeControls {
+            name: name.into(),
+            xcp: routes(),
+            ..ModeControls::default()
+        };
+        let hits = |text: &str| {
+            let filters = controls(text).parse_filters_with(&[]).unwrap();
+            let ctx = ViewContext {
+                xcp: &filters.xcp,
+                ..ViewContext::default()
+            };
+            [
+                frame(0x7f0, &[0xff, 0], 1),
+                frame(0x7f1, &[0xff, 4], 2),
+                frame(0x7f1, &[0, 9], 3),
+                frame(0x100, &[0xff], 4),
+            ]
+            .iter()
+            .filter(|event| filters.matches(&TraceRow::new(event), &ctx))
+            .map(|event| event.id.sequence)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("demo_ecu"), [1, 2, 3]);
+        assert_eq!(hits("connect"), [1]);
+        assert_eq!(hits("ECU daq"), [3]);
+        assert_eq!(hits(""), [1, 2, 3, 4]);
+    }
+}

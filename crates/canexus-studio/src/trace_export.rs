@@ -153,6 +153,7 @@ impl ExportFilter {
         let ctx = ViewContext {
             origins: Some(&self.origins),
             dbc: &self.dbc,
+            xcp: &self.filters.xcp,
             transfers: Some(&self.transfers),
             ..ViewContext::default()
         };

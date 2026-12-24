@@ -372,6 +372,8 @@ pub enum TxCommand {
     XcpDynamic(xcp::Probe, std::sync::Arc<xcp::DynamicPlan>),
     /// Graceful stop bound to the exact active operation.
     XcpEnd(xcp::Probe),
+    /// Write one calibration value in exactly this measuring session.
+    XcpWrite(xcp::Probe, xcp::WriteRequest),
     /// Clear the shown result of a finished XCP session. Sends nothing.
     XcpForget(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
@@ -874,6 +876,7 @@ impl TxEngine {
                 TxCommand::Arm(false)
                     | TxCommand::XcpEnd(_)
                     | TxCommand::XcpForget(_)
+                    | TxCommand::XcpWrite(..)
                     | TxCommand::StopAll
                     | TxCommand::Stop(_)
                     | TxCommand::PauseGenerator(..)
@@ -896,6 +899,7 @@ impl TxEngine {
         match command {
             TxCommand::XcpEnd(probe) => self.xcp.end(probe),
             TxCommand::XcpForget(probe) => self.xcp.forget(probe),
+            TxCommand::XcpWrite(probe, request) => self.write_xcp(probe, request),
             TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }

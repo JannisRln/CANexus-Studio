@@ -26,6 +26,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+mod write;
+pub(crate) use write::{WriteRequest, WriteState, Writes};
 const HISTORY: usize = 256;
 const PENDING_MEASUREMENTS: usize = 4096;
 /// Shortest time between two reads of the same polled variable. Slower when
@@ -348,6 +350,8 @@ pub(crate) struct Status {
     pub reason: Option<&'static str>,
     /// Polled variables the ECU refused to read; they are not tried again.
     pub refused: usize,
+    /// Latest calibration write of each signal in this session.
+    pub writes: Writes,
 }
 
 impl Status {
@@ -385,6 +389,7 @@ struct Pending {
     /// busy bus cannot hold back the session.
     barrier: Option<u64>,
     polling: Polling,
+    writing: write::Writing,
     stream: Option<Stream>,
     identity: Vec<u8>,
     processor: Option<daq::ProcessorInfo>,
@@ -570,8 +575,26 @@ impl TxEngine {
             if let Some(job) = pending.job.take() {
                 self.scheduler.withdraw_job(job);
             }
+            write::abandon(
+                &mut pending,
+                &mut self.xcp.status,
+                "The connection to the ECU ended",
+            );
             self.release();
             self.xcp.status.phase = Phase::Failed(reason.into());
+            self.dirty = true;
+        }
+    }
+
+    /// Queues one explicitly requested calibration write of the measuring
+    /// session. A write for another session is dropped: its requester no
+    /// longer matches the ECU that is connected now.
+    pub(super) fn write_xcp(&mut self, probe: Probe, request: WriteRequest) {
+        if self.xcp.status.probe != Some(probe) {
+            return;
+        }
+        if let Some(pending) = self.xcp.pending.as_mut() {
+            pending.queue_write(request, &mut self.xcp.status);
             self.dirty = true;
         }
     }
@@ -736,6 +759,7 @@ impl TxEngine {
             granularity: 1,
             barrier: None,
             polling: Polling::default(),
+            writing: write::Writing::default(),
             stream: None,
             identity: Vec::new(),
             processor: None,
@@ -790,6 +814,7 @@ impl TxEngine {
             self.dirty |= std::mem::take(&mut dynamic.output.changed);
         }
         let previous = self.xcp.status.phase.clone();
+        let writes = Arc::clone(&self.xcp.status.writes);
         let result = pending.tick(
             context,
             delivered,
@@ -797,6 +822,7 @@ impl TxEngine {
             self.now,
             &mut self.xcp.status,
         );
+        self.dirty |= !Arc::ptr_eq(&writes, &self.xcp.status.writes);
         match result {
             Err(reason) => self.cancel_probe(reason),
             Ok(Some(phase)) => {
@@ -1053,6 +1079,8 @@ enum Next {
     Upload,
     /// Read one polled signal.
     Poll(u64),
+    /// A checked command of a calibration write.
+    Write(canexus_core::xcp::Command),
     /// Read the next EPK chunk with SHORT_UPLOAD.
     Epk,
     Status,
@@ -1081,7 +1109,23 @@ impl Pending {
                     return Ok(self.stream.as_ref().map(Stream::phase));
                 }
             }
-            if !self.end {
+            if self.write_active() {
+                if self.confirmed && self.reply.is_some() {
+                    if self.continue_write(context, scheduler, now, status)? {
+                        return Ok(self.stream.as_ref().map(Stream::phase));
+                    }
+                } else if now.saturating_sub(self.since) >= RESPONSE_LIMIT {
+                    return Err(self.silence());
+                } else {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+            }
+            if self.end {
+                write::abandon(self, status, "The ECU measurement was stopped");
+            } else {
+                if self.start_write(context, scheduler, now, status)? {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
                 let due = self
                     .dynamic
                     .as_ref()
@@ -1194,6 +1238,7 @@ impl Pending {
                     })?;
                 (Ok(command), Phase::Preparing("Polling"))
             }
+            Next::Write(command) => (Ok(command), Phase::Preparing("Writing")),
             Next::Epk => (self.epk_chunk(), Phase::Preparing("Reading ECU EPK")),
             Next::Status => (
                 self.session.get_status(),
