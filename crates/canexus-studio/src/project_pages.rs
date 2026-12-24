@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
+    command_palette,
     generator_panel::GeneratorWidget,
     panel_label,
     plot::PlotPreferences,
@@ -2917,6 +2918,53 @@ impl ProjectPages {
         self.install_model(model, self.windows.clone(), unconfigured)
     }
 
+    /// Palette entries for the other pages of the main window and for every
+    /// built-in widget. Both run the transactions of the page strip and the
+    /// Widgets menu.
+    pub(crate) fn palette_entries(
+        &self,
+        busy: Option<&'static str>,
+    ) -> Vec<command_palette::Entry> {
+        use command_palette::{Action, Category, Entry};
+        let pages = self
+            .model
+            .pages()
+            .iter()
+            .filter(|page| {
+                self.has_pages() && !page.floating && page.id != self.model.active_page()
+            })
+            .map(|page| Entry {
+                action: Action::OpenPage(page.id.clone()),
+                category: Category::Pages,
+                icon: ToolbarIcon::Newer,
+                label: format!("Go to page {}", page.name),
+                keywords: format!("switch open show {}", page.id),
+                unavailable: busy,
+            });
+        // These two have a Show command that also adds the widget.
+        let shown = ["builtin.bus_statistics", "builtin.access_audit"];
+        let addable = CATALOG
+            .iter()
+            .filter(move |entry| !shown.contains(&entry.kind));
+        let widgets = addable.map(|entry| Entry {
+            action: Action::AddWidget(entry.kind),
+            category: Category::Widgets,
+            icon: widget_icon(entry.kind),
+            label: format!("Add {}", entry.label),
+            keywords: format!(
+                "widget insert new {}{}",
+                entry.kind,
+                if entry.kind == "builtin.database" {
+                    " dbc"
+                } else {
+                    ""
+                }
+            ),
+            unavailable: busy.or_else(|| self.builtin_widget_unavailable(entry.kind)),
+        });
+        pages.chain(widgets).collect()
+    }
+
     /// The caller commits the live dock arrangement before applying a command.
     /// Check the same catalog capacity for a built-in root-window command.
     pub(crate) fn builtin_widget_unavailable(&self, kind: &str) -> Option<&'static str> {
@@ -3010,7 +3058,7 @@ impl ProjectPages {
         }
         let title_label = ui.label("Widget title");
         ui.add(
-            egui::TextEdit::singleline(&mut self.widget_title)
+            ds::line_edit(&mut self.widget_title)
                 .char_limit(128)
                 .hint_text("Widget title"),
         )
@@ -3134,6 +3182,8 @@ impl ProjectPages {
             if count == 1 { "widget" } else { "widgets" }
         );
         let can_move = self.model.pages().len() > 1;
+        // Secondary to the page tabs, so without button frames.
+        ds::quiet_controls(ui);
         if collapsed {
             ds::form_menu(ui, "Page", |ui| {
                 ui.strong(&summary);
@@ -3198,7 +3248,14 @@ impl ProjectPages {
                 self.detached_windows_contents(ui, window_action);
             });
         }
-        ui.strong(summary);
+        // The selected tab already shows the page name, so only the count is
+        // drawn. A label's accessible name is its value, which
+        // `Response::accessible_name` does not set.
+        ui.weak(format!(
+            "{count} {}",
+            if count == 1 { "widget" } else { "widgets" }
+        ))
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &summary));
     }
 
     pub(crate) fn controls(

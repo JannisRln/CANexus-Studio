@@ -801,7 +801,7 @@ pub(crate) fn disclosure(
 }
 
 /// A quiet chevron: one per row must not outweigh the row's values.
-fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
+pub(crate) fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
     let center = response.rect.center();
     let points = if expanded {
         [[-4.0, -2.0], [0.0, 2.0], [4.0, -2.0]]

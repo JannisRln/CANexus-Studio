@@ -207,6 +207,16 @@ pub fn mark_invalid(ui: &mut egui::Ui) {
     v.widgets.active.bg_stroke = error;
 }
 
+/// A single-line editor whose text sits in the middle of the control height.
+pub fn line_edit(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
+}
+
+/// Gives the following buttons and menus of this scope the quiet look.
+pub fn quiet_controls(ui: &mut egui::Ui) {
+    style_button(ui.visuals_mut(), ButtonKind::Quiet);
+}
+
 /// A visible field label linked to its native accessibility node.
 pub fn text_field(
     ui: &mut egui::Ui,
@@ -219,7 +229,8 @@ pub fn text_field(
         if invalid {
             mark_invalid(ui);
         }
-        ui.add(edit).labelled_by(label.id)
+        ui.add(edit.align(egui::Align2::LEFT_CENTER))
+            .labelled_by(label.id)
     })
     .inner
 }
@@ -261,7 +272,7 @@ pub fn search_field_with_limit(
         |ui| {
             let mut field = ui
                 .add(
-                    egui::TextEdit::singleline(value)
+                    line_edit(value)
                         .id_salt(id)
                         .char_limit(limit)
                         .desired_width((width - gap - height).max(0.0))
@@ -970,6 +981,107 @@ pub fn nav_item(
         painter.galley(detail_pos, detail, t.on_surface_variant);
     }
     response
+}
+
+/// Content of a [`command_row`].
+pub struct CommandRow<'a> {
+    pub icon: ToolbarIcon,
+    pub label: &'a str,
+    /// Muted text at the right end: the section, or why the entry cannot run.
+    pub detail: &'a str,
+    pub shortcut: Option<&'a str>,
+    pub enabled: bool,
+}
+
+/// One entry of a searchable command list: icon and label on the left, detail
+/// and key binding on the right. The accessible name is the label alone; the
+/// detail is its description. A disabled row can still be highlighted, so the
+/// keyboard reaches the reason it shows.
+pub fn command_row(ui: &mut egui::Ui, selected: bool, row: &CommandRow<'_>) -> egui::Response {
+    let t = theme_for(ui.visuals());
+    let pad = Spacing::GutterMd.points();
+    let size = egui::vec2(ui.available_width(), nav_item_height(ui, false));
+    ui.add_enabled_ui(row.enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, row.enabled, selected, row.label)
+        });
+        if !row.detail.is_empty() {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(row.detail.to_owned());
+            });
+        }
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        // The disabled fade of `ui.painter()` would hide the reason, so the
+        // row states the disabled look with the muted text colour instead.
+        let painter = ui.ctx().layer_painter(ui.layer_id());
+        let painter = painter.with_clip_rect(ui.clip_rect().intersect(rect));
+        let radius = Radius::Default.corner();
+        if selected {
+            painter.rect_filled(rect, radius, t.surface_container_highest);
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+            painter.rect_filled(bar, 0.0, t.primary);
+        } else if response.hovered() {
+            painter.rect_filled(rect, radius, t.surface_container);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(2.0, t.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_color = if row.enabled {
+            t.on_surface
+        } else {
+            t.on_surface_variant
+        };
+        let icon_center = egui::pos2(rect.left() + pad + 10.0, rect.center().y);
+        crate::toolbar_icons::paint_icon(
+            &painter,
+            row.icon,
+            icon_center,
+            1.0,
+            egui::Stroke::new(1.5, t.on_surface_variant),
+        );
+        let line = |text: &str, font: egui::FontId, color: egui::Color32, width: f32| {
+            egui::WidgetText::from(egui::RichText::new(text).font(font).color(color)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                width.max(0.0),
+                egui::FontSelection::Default,
+            )
+        };
+        let left = icon_center.x + 10.0 + pad;
+        let mut right = rect.right() - pad;
+        let place = |galley: std::sync::Arc<egui::Galley>, x: f32, color: egui::Color32| {
+            let y = rect.center().y - galley.size().y / 2.0;
+            painter.galley(egui::pos2(x, y), galley, color);
+        };
+        if let Some(shortcut) = row.shortcut {
+            let font = TypographyRole::MonoSm.font();
+            let keys = line(shortcut, font, t.on_surface_variant, right - left);
+            right -= keys.size().x;
+            place(keys, right, t.on_surface_variant);
+            right -= 2.0 * pad;
+        }
+        // The label keeps its full width; the detail uses what is left.
+        let font = TypographyRole::LabelMd.font();
+        let label = line(row.label, font, text_color, right - left);
+        let room = right - left - label.size().x - 2.0 * pad;
+        place(label, left, text_color);
+        if !row.detail.is_empty() && room > 24.0 {
+            let font = TypographyRole::LabelSm.font();
+            let detail = line(row.detail, font, t.on_surface_variant, room);
+            let x = right - detail.size().x;
+            place(detail, x, t.on_surface_variant);
+        }
+        response
+    })
+    .inner
 }
 
 /// One child of a [`nav_item`], joined to it by tree lines. `last` ends the

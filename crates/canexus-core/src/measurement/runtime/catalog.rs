@@ -45,12 +45,13 @@ impl ChannelScope {
         }
     }
 
-    /// Short label such as `all channels` or `channel 1`.
+    /// Short label such as `all channels` or `CAN 1` (channel 0), numbered as
+    /// in the Trace.
     #[must_use]
     pub fn label(self) -> String {
         match self {
             Self::All => "all channels".to_owned(),
-            Self::Channel(channel) => format!("channel {channel}"),
+            Self::Channel(channel) => format!("CAN {}", u64::from(channel) + 1),
         }
     }
 }
