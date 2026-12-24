@@ -1717,6 +1717,31 @@ fn detached_move_contents(
     }
 }
 
+/// File name proposed for a page title: lowercase ASCII words joined by `-`.
+/// Empty if the title has no usable character; the user can edit it.
+fn page_file_name(title: &str) -> String {
+    let mut name = String::new();
+    for character in title.chars().flat_map(char::to_lowercase) {
+        let mut buffer = [0; 4];
+        let text = match character {
+            'ä' => "ae",
+            'ö' => "oe",
+            'ü' => "ue",
+            'ß' => "ss",
+            'a'..='z' => &*character.encode_utf8(&mut buffer),
+            '0'..='9' | '_' if !name.is_empty() => &*character.encode_utf8(&mut buffer),
+            _ if name.is_empty() || name.ends_with('-') => "",
+            _ => "-",
+        };
+        if name.len() + text.len() > 64 {
+            break;
+        }
+        name.push_str(text);
+    }
+    name.truncate(name.trim_end_matches('-').len());
+    name
+}
+
 fn create_page_menu(
     ui: &mut egui::Ui,
     model: Option<&WorkspaceDefinition>,
@@ -1727,29 +1752,34 @@ fn create_page_menu(
     let focus_id = ui.make_persistent_id("page-create-initial-focus");
     let menu = ds::form_menu(ui, "+", |ui| {
         ui.strong("New page");
-        let name_field = ds::text_field(
+        // The file name follows the title until the user edits it.
+        let follows = *new_page_name == page_file_name(new_page_title);
+        let title_field = ds::text_field(
             ui,
-            "Page file name (required)",
-            egui::TextEdit::singleline(&mut *new_page_name)
-                .char_limit(64)
-                .hint_text("engine-analysis"),
+            "Display title",
+            egui::TextEdit::singleline(&mut *new_page_title)
+                .char_limit(128)
+                .hint_text("Engine analysis"),
             false,
         );
+        if follows && title_field.changed() {
+            *new_page_name = page_file_name(new_page_title);
+        }
         // Type immediately after opening; focus is requested once per opening.
         let focused_once = ui
             .ctx()
             .data(|data| data.get_temp::<bool>(focus_id))
             .is_some();
         if !focused_once {
-            name_field.request_focus();
+            title_field.request_focus();
             ui.ctx().data_mut(|data| data.insert_temp(focus_id, true));
         }
-        let title_field = ds::text_field(
+        let name_field = ds::text_field(
             ui,
-            "Display title (optional)",
-            egui::TextEdit::singleline(&mut *new_page_title)
-                .char_limit(128)
-                .hint_text("Engine analysis"),
+            "Page file name",
+            egui::TextEdit::singleline(&mut *new_page_name)
+                .char_limit(64)
+                .hint_text("engine-analysis"),
             false,
         );
         let valid = canexus_project::valid_page_name(new_page_name);
@@ -1784,7 +1814,7 @@ fn create_page_menu(
         }
     });
     if menu.inner.is_none() {
-        // Closed: the next opening focuses the name field again.
+        // Closed: the next opening focuses the title field again.
         ui.ctx().data_mut(|data| data.remove::<bool>(focus_id));
     }
     menu.response.on_hover_text("Create page");
@@ -3736,6 +3766,22 @@ impl DetachedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_file_names_follow_titles_and_are_valid() {
+        for (title, name) in [
+            ("Engine analysis", "engine-analysis"),
+            ("  Prüfstand: Größe & Öl ", "pruefstand-groesse-oel"),
+            ("2. Fahrt_3", "fahrt_3"),
+            ("CAN 1", "can-1"),
+        ] {
+            assert_eq!(page_file_name(title), name);
+            assert!(canexus_project::valid_page_name(name));
+        }
+        assert_eq!(page_file_name("123 – …"), "");
+        let long = page_file_name(&"wort ".repeat(40));
+        assert!(long.len() <= 64 && canexus_project::valid_page_name(&long));
+    }
 
     #[test]
     fn xcp_template_is_a_valid_page_of_independent_catalog_widgets() {

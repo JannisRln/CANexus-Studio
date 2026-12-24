@@ -14853,6 +14853,37 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_tab_or_page_is_not_an_unsaved_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = demo_project::materialize(directory.path()).unwrap();
+        let mut app = App::new_with_project_mode(false, None, true);
+        app.project = project_ui::ProjectUi::with_store_path(None);
+        app.project.request_open(&file.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.project.is_loading() {
+            let _ = app.project.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.install_open_project_workspace();
+        assert!(!app.project_workspace_dirty());
+        let panels: Vec<Panel> = app.layout.panels().into_iter().copied().collect();
+        for panel in panels {
+            app.layout
+                .apply_with_permissions(Action::Activate { panel }, panel_permissions)
+                .unwrap();
+            assert!(!app.project_workspace_dirty(), "{panel:?}");
+        }
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "xcp".into(),
+        });
+        assert!(!app.project_workspace_dirty());
+        // A real change still counts.
+        app.execute_command(CommandId::ShowBusStatistics);
+        assert!(app.project_workspace_dirty());
+    }
+
+    #[test]
     fn the_window_title_names_the_project_and_unsaved_changes() {
         assert_eq!(window_title(None, false), "CANexus Studio");
         assert_eq!(window_title(Some("Demo"), false), "Demo - CANexus Studio");

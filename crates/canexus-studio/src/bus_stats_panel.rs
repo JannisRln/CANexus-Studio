@@ -47,7 +47,7 @@ const HEADERS: [&str; 9] = [
     "Driver overflows",
 ];
 
-/// Switch to the comparison table only when the dock has enough logical space.
+/// One row per channel needs this width; below it, each channel is a column.
 const TABLE_WIDTH: f32 = 960.0;
 
 /// Placeholder of a value that does not exist for this source.
@@ -119,9 +119,10 @@ fn show_contents(
                             },
                             session_status(capture_active, stats.live, !stats.channels.is_empty()),
                         );
+                        ui.separator();
+                        loss_status(ui, capture);
                     });
-                    health(ui, stats, capture);
-                    ui.separator();
+                    problems(ui, stats, capture);
                     crate::project_ui::section_label(ui, "Channels");
 
                     if stats.channels.is_empty() {
@@ -139,17 +140,22 @@ fn show_contents(
                             .auto_shrink([false, true])
                             .show(ui, |ui| grid(ui, stats));
                     } else {
-                        for row in &stats.channels {
-                            ui.push_id(row.channel, |ui| compact_channel(ui, row));
-                            ui.separator();
-                        }
+                        egui::ScrollArea::horizontal()
+                            .id_salt("bus-statistics-columns")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| channel_columns(ui, stats));
                     }
-
-                    if !stats.live && !stats.channels.is_empty() {
-                        ui.label("Final totals are retained; rates are zero after Stop.");
+                    if !stats.channels.is_empty() {
+                        ui.weak(if stats.live {
+                            "\u{2014} = unavailable"
+                        } else {
+                            "\u{2014} = unavailable. Rates are zero after Stop; totals stay."
+                        });
                     }
-                    ui.label("\u{2014} = unavailable");
                     ui.separator();
+                    capture_health(ui, capture);
+                    ui.separator();
+                    // Last: the only part that can be longer than the panel.
                     message_timing(ui, &stats.timing, capture_active, timing_choice);
                     let _ = statistics_details(ui);
                 });
@@ -180,42 +186,29 @@ fn statistics_details(ui: &mut egui::Ui) -> bool {
     .is_some()
 }
 
-fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
-    crate::project_ui::section_label(ui, "Capture");
-    ui.label(format!("Accepted events: {}", capture.accepted));
-    if let Some(pressure) = capture.pressure {
-        ui.label(format!(
-            "Receiver queue current {}/{} batches",
-            pressure.queue_pending_batches, pressure.queue_capacity_batches
-        ));
-        ui.label(format!(
-            "Receiver queue peak {}/{} batches",
-            pressure.queue_peak_batches, pressure.queue_capacity_batches
-        ));
-        ui.label(format!(
-            "Shared batch backing peak {} (soft target {}, hard ceiling {})",
-            byte_size(pressure.shared_batch_peak_bytes),
-            byte_size(pressure.shared_batch_target_bytes),
-            byte_size(pressure.shared_batch_limit_bytes),
-        ));
-    }
-    let loss = format!(
-        "Capture loss: upstream {} | rejected {}",
-        capture.receiver_loss, capture.rejected
+/// Acquisition loss, always in the strip at the top.
+fn loss_status(ui: &mut egui::Ui, capture: &Snapshot) {
+    let lost = capture_loss_detected(capture.receiver_loss, capture.rejected);
+    let text = if lost {
+        format!(
+            "Capture loss: upstream {} | rejected {}",
+            capture.receiver_loss, capture.rejected
+        )
+    } else {
+        "No capture loss".to_owned()
+    };
+    let kind = if lost {
+        StatusKind::Warning
+    } else {
+        StatusKind::Neutral
+    };
+    components::status(ui, kind, &text).on_hover_text(
+        "Frames lost before the application (upstream) and frames it rejected for lack of memory.",
     );
-    components::status(
-        ui,
-        if capture_loss_detected(capture.receiver_loss, capture.rejected) {
-            StatusKind::Warning
-        } else {
-            StatusKind::Neutral
-        },
-        &loss,
-    );
-    ui.label(format!(
-        "Evicted from history: {} (retention, not acquisition loss)",
-        capture.evicted
-    ));
+}
+
+/// Anything that makes the numbers below incomplete.
+fn problems(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
     if stats.unattributed_frames > 0 {
         components::status(
             ui,
@@ -226,6 +219,45 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
     if let Some(error) = &capture.error {
         components::status(ui, StatusKind::Error, error);
     }
+}
+
+/// Session-wide counters and buffers.
+fn capture_health(ui: &mut egui::Ui, capture: &Snapshot) {
+    crate::project_ui::section_label(ui, "Capture");
+    components::table(ui, "bus-statistics-capture", true, |ui| {
+        ui.label("Accepted events");
+        ui.monospace(capture.accepted.to_string());
+        ui.end_row();
+        ui.label("Evicted from history")
+            .on_hover_text("Older events removed to keep the memory limit. Not a capture loss.");
+        ui.monospace(capture.evicted.to_string());
+        ui.end_row();
+        let Some(pressure) = capture.pressure else {
+            return;
+        };
+        ui.label("Receiver queue");
+        let queue = format!(
+            "peak {}/{} batches, now {}",
+            pressure.queue_peak_batches,
+            pressure.queue_capacity_batches,
+            pressure.queue_pending_batches
+        );
+        ui.monospace(&queue).widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Receiver queue {queue}"))
+        });
+        ui.end_row();
+        ui.label("Batch memory");
+        ui.monospace(format!(
+            "peak {}",
+            byte_size(pressure.shared_batch_peak_bytes)
+        ))
+        .on_hover_text(format!(
+            "Soft target {}, hard ceiling {}",
+            byte_size(pressure.shared_batch_target_bytes),
+            byte_size(pressure.shared_batch_limit_bytes),
+        ));
+        ui.end_row();
+    });
 }
 
 /// Binary byte size with one decimal in the largest fitting unit (B to GiB).
@@ -283,31 +315,74 @@ fn controller_status(state: Option<BusState>) -> StatusKind {
     }
 }
 
-fn metric(ui: &mut egui::Ui, label: &str, value: String) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ui.monospace(value);
-    });
+/// Width of one channel column; controller states are longer than counters.
+fn channel_column_width(stats: &BusStatsSnapshot) -> f32 {
+    if stats.channels.iter().any(|row| row.controller.is_some()) {
+        190.0
+    } else {
+        104.0
+    }
 }
 
-fn compact_channel(ui: &mut egui::Ui, row: &ChannelStats) {
-    ui.strong(channel_name(row));
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Bus state:");
-        bus_state(ui, row);
+/// One column per channel, so channels compare line by line in a narrow dock.
+fn channel_columns(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
+    let width = channel_column_width(stats);
+    let row = |ui: &mut egui::Ui, name: &str, value: &dyn Fn(&mut egui::Ui, &ChannelStats)| {
+        ui.label(name);
+        for channel in &stats.channels {
+            let size = egui::vec2(width, ui.spacing().interact_size.y);
+            // Numbers line up at their last digit.
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_width(width);
+                value(ui, channel);
+            });
+        }
+        ui.end_row();
+    };
+    let number = |ui: &mut egui::Ui, text: String| {
+        ui.monospace(text);
+    };
+    components::table(ui, "bus-statistics-channels", true, |ui| {
+        row(ui, "", &|ui, channel| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(channel_name(channel)).strong()).truncate(),
+            );
+        });
+        row(ui, "Bus state", &bus_state);
+        row(
+            ui,
+            "Bus load (est.)",
+            &|ui, channel| match load_fraction(channel.bus_load_percent) {
+                Some(fraction) => {
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(width)
+                            .text(load_text(channel.bus_load_percent)),
+                    );
+                }
+                None => number(ui, NONE.to_owned()),
+            },
+        );
+        row(ui, "RX rate", &|ui, channel| {
+            number(ui, fps_text(channel.rx_fps))
+        });
+        row(ui, "TX rate", &|ui, channel| {
+            number(ui, fps_text(channel.tx_fps))
+        });
+        row(ui, "RX frames", &|ui, channel| {
+            number(ui, channel.rx_total.to_string())
+        });
+        row(ui, "TX frames", &|ui, channel| {
+            number(ui, channel.tx_total.to_string())
+        });
+        row(ui, "Error frames", &|ui, channel| {
+            number(ui, error_frames(channel))
+        });
+        row(ui, "Driver overflows", &|ui, channel| {
+            number(ui, driver_overflows(channel))
+        });
     });
-    metric(ui, "RX rate:", fps_text(row.rx_fps));
-    metric(ui, "TX rate:", fps_text(row.tx_fps));
-    ui.label("Bus load (est.)");
-    if let Some(fraction) = load_fraction(row.bus_load_percent) {
-        ui.add(egui::ProgressBar::new(fraction).text(load_text(row.bus_load_percent)));
-    } else {
-        ui.monospace(NONE);
-    }
-    metric(ui, "RX frames:", row.rx_total.to_string());
-    metric(ui, "TX frames:", row.tx_total.to_string());
-    metric(ui, "Error frames:", error_frames(row));
-    metric(ui, "Driver overflows:", driver_overflows(row));
 }
 
 /// Status line of the message timing section.
