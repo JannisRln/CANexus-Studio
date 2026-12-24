@@ -305,49 +305,10 @@ pub fn default_physical(signal: &DbcSignal) -> f64 {
     signal.conversion.convert_float(0.0)
 }
 
-/// Raw value that selects dependents when `physical` is encoded.
-fn selector(signal: &DbcSignal, physical: f64) -> Option<u64> {
-    match signal.layout.physical_to_raw(signal.conversion, physical) {
-        Ok(DbcSignalRaw::Integer(DbcRawValue::Unsigned(value))) => Some(value),
-        Ok(DbcSignalRaw::Integer(DbcRawValue::Signed(value))) => u64::try_from(value).ok(),
-        _ => None,
-    }
-}
-
 /// Whether each signal is active for the current multiplexor selections.
 #[must_use]
 pub fn active_flags(message: &DbcMessage, values: &[(String, f64)]) -> Vec<bool> {
-    let count = message.signals.len();
-    let selectors: Vec<Option<u64>> = (0..count)
-        .map(|index| {
-            values
-                .get(index)
-                .and_then(|(_, physical)| selector(&message.signals[index], *physical))
-        })
-        .collect();
-    (0..count)
-        .map(|start| {
-            let mut current = start;
-            // The chain is acyclic; the bound is defensive.
-            for _ in 0..=count {
-                let Some(condition) = &message.signals[current].multiplex else {
-                    return true;
-                };
-                let selected = selectors.get(condition.multiplexor).copied().flatten();
-                let hit = selected.is_some_and(|value| {
-                    condition
-                        .ranges
-                        .iter()
-                        .any(|&(low, high)| low <= value && value <= high)
-                });
-                if !hit {
-                    return false;
-                }
-                current = condition.multiplexor;
-            }
-            false
-        })
-        .collect()
+    message.active_signals(|index| values.get(index).map(|(_, physical)| *physical))
 }
 
 /// Whether a signal can be encoded (a zero factor cannot be inverted).

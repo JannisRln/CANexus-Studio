@@ -9,7 +9,7 @@ use crate::{
     new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
 };
 
-pub const WIDGET_KIND: &str = "builtin.send";
+pub const WIDGET_KIND: &str = "builtin.interactive_generator";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_BYTES: usize = 16_384;
 pub const MAX_MESSAGES: usize = 64;
@@ -50,7 +50,7 @@ pub struct MessageConfig {
     pub id: String,
     pub name: String,
     pub group: Option<String>,
-    /// Inclusion in an explicitly requested group operation, not a running flag.
+    /// Permission for an explicit start, not a running flag. New rows are off.
     pub enabled: bool,
     pub channel: String,
     pub can_id: u32,
@@ -242,7 +242,7 @@ impl GeneratorConfig {
             return Err("unsupported generator widget kind or version".into());
         }
         if widget.configuration.is_empty() {
-            // Existing Send widgets have no provider payload. Opening one is
+            // A widget added from the catalog has no payload yet. Opening it is
             // passive and must not rewrite the page merely to add defaults.
             return Ok(Self::default());
         }

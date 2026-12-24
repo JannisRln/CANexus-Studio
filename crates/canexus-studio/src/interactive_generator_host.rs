@@ -1,80 +1,85 @@
-//! Measurement-local Interactive Generator identity and acknowledgement bridge.
+//! Measurement-local Interactive Generator identities and command tracking.
 //!
 //! The project owns portable definitions and the capture worker owns the
 //! runtime. This registry owns neither. It never schedules or transmits frames.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
 use canexus_core::{
-    can::{payload_len_from_dlc, CanFormat, CanFrameFlags, CanId},
+    can::{payload_len_from_dlc, CanFormat},
     event::ChannelId,
     session::Generation,
-    transmit::interactive::{
-        GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveRequest,
-        InteractiveSnapshot, MessageId, MessageKey, MessageState, MessageStatus,
-        MAX_INTERACTIVE_MESSAGES,
+    transmit::{
+        interactive::{
+            GeneratorId, GroupId, InteractiveError, InteractiveRequest, InteractiveSnapshot,
+            MessageId, MessageKey, MessageState, MessageStatus, MAX_INTERACTIVE_MESSAGES,
+            MAX_INTERACTIVE_REFUSALS,
+        },
+        scheduler::FrameUpdateError,
+        TxError,
     },
 };
 use canexus_project::{
     interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
-    interactive_generator_binding::{GeneratorBinding, ResolvedDbc},
+    interactive_generator_binding::{GeneratorBinding, LiveValue, ResolvedDbc},
     new_workspace_id,
 };
 
 use crate::interactive_generator_ui::{DbcKey, Draft, Message, Mode, Signal, Status};
 
-/// Why an accepted queue entry has no trustworthy command result.
-///
-/// None of these states proves cancellation. The host must request the
-/// independent central Stop all fence and require a new measurement before
-/// dispatching more interactive commands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommandUncertainty {
-    SessionEnded,
-    ResultSuperseded,
-    TimedOut,
+/// Commands sent to the worker but not yet processed. Not larger than the
+/// refusals the worker retains, so a late reader never misses one.
+const MAX_OUTSTANDING: usize = MAX_INTERACTIVE_REFUSALS;
+
+/// What a queued command is meant to do, for reporting its refusal.
+enum Intent {
+    Start(Vec<(String, LiveValue)>),
+    Update(String, LiveValue),
+    Stop(Vec<String>),
+    StopWidget,
 }
 
-/// Control-plane evidence, never a statement about bus transmission.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CommandProgress {
-    Idle,
-    Waiting(u64),
-    Resolved {
-        serial: u64,
-        outcome: Result<InteractiveOutcome, InteractiveError>,
-    },
-    Uncertain {
-        serial: u64,
-        reason: CommandUncertainty,
-    },
-}
-
-struct PendingCommand {
+struct Outstanding {
     serial: u64,
-    deadline: Duration,
+    widget: String,
+    intent: Intent,
+}
+
+/// Values and messages of one row in this measurement.
+#[derive(Default)]
+struct RowState {
+    /// Last value handed to the worker, accepted or not.
+    requested: Option<LiveValue>,
+    /// Last value the worker accepted.
+    accepted: Option<LiveValue>,
+    /// Why the last command for this row had no effect.
+    notice: Option<String>,
 }
 
 struct WidgetIdentities {
     generator: GeneratorId,
     messages: BTreeMap<String, MessageId>,
     groups: BTreeMap<String, GroupId>,
+    rows: BTreeMap<String, RowState>,
 }
 
 /// One bounded, collision-free registry for the current measurement generation.
 ///
-/// Retain mappings until measurement end, including removed definitions. The
-/// workspace must allocate fresh portable IDs for new definitions and must
-/// await runtime cancellation before removing an active definition.
+/// The capture worker executes commands and transmits on its own; nothing here
+/// drives it. Commands run in queue order and the worker reports the serial it
+/// processed last, so a command is finished as soon as that serial is reached.
+/// How late the desktop looks is irrelevant: a hidden, minimized or stalled
+/// view neither stops a job nor makes a command fail.
+///
+/// Mappings are retained until measurement end, including removed definitions.
 pub struct MeasurementIdentities {
     generation: Generation,
     widgets: BTreeMap<String, WidgetIdentities>,
     next_serial: u64,
-    pending: Option<PendingCommand>,
-    uncertainty: Option<(u64, CommandUncertainty)>,
+    outstanding: VecDeque<Outstanding>,
 }
 
 impl MeasurementIdentities {
@@ -85,9 +90,19 @@ impl MeasurementIdentities {
             generation,
             widgets: BTreeMap::new(),
             next_serial: 1,
-            pending: None,
-            uncertainty: None,
+            outstanding: VecDeque::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Whether no widget was shown in this measurement yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.widgets.is_empty()
     }
 
     /// Register the validated portable IDs before dispatching any user intent.
@@ -131,6 +146,7 @@ impl MeasurementIdentities {
                 generator,
                 messages: BTreeMap::new(),
                 groups: BTreeMap::new(),
+                rows: BTreeMap::new(),
             });
         for row in &config.messages {
             let next = MessageId(ids.messages.len() as u64 + 1);
@@ -143,120 +159,302 @@ impl MeasurementIdentities {
         Ok(())
     }
 
-    /// Allocate a unique correlation serial across all widgets in this session.
-    /// Do not reuse a serial when a bounded queue refuses a command.
-    pub fn next_serial(&mut self) -> Result<u64, String> {
+    /// Take over the results the worker published since the last call.
+    pub fn reconcile(&mut self, snapshot: &InteractiveSnapshot) {
+        if snapshot.generation != self.generation {
+            return;
+        }
+        let processed = snapshot
+            .last_result
+            .as_ref()
+            .map_or(0, |(serial, _)| *serial);
+        while self
+            .outstanding
+            .front()
+            .is_some_and(|command| snapshot.closed || command.serial <= processed)
+        {
+            let Some(command) = self.outstanding.pop_front() else {
+                break;
+            };
+            let refusal = snapshot
+                .refusals
+                .iter()
+                .find(|(serial, _)| *serial == command.serial)
+                .map(|(_, error)| error);
+            let Some(widget) = self.widgets.get_mut(&command.widget) else {
+                continue;
+            };
+            match (command.intent, refusal) {
+                (Intent::Start(rows), Some(error)) => {
+                    for (id, _) in rows {
+                        widget.rows.entry(id).or_default().notice =
+                            Some(format!("Not started: {}", describe(error)));
+                    }
+                }
+                (Intent::Start(rows), None) => {
+                    for (id, value) in rows {
+                        widget.rows.entry(id).or_default().accepted = Some(value);
+                    }
+                }
+                (Intent::Update(id, value), None) => {
+                    widget.rows.entry(id).or_default().accepted = Some(value);
+                }
+                // The job ended on its own before the change arrived.
+                (Intent::Update(..), Some(error)) if job_ended(error) => {}
+                (Intent::Update(id, _), Some(error)) => {
+                    widget.rows.entry(id).or_default().notice = Some(format!(
+                        "Change refused, the previous value is still sent: {}",
+                        describe(error)
+                    ));
+                }
+                (Intent::Stop(_) | Intent::StopWidget, _) => {}
+            }
+        }
+    }
+
+    /// Whether a start or stop of this row has not been processed yet.
+    #[must_use]
+    pub fn is_pending(&self, widget: &str, row: &str) -> bool {
+        self.last_control(widget, row).is_some()
+    }
+
+    /// The newest unprocessed start (`true`) or stop (`false`) of a row.
+    fn last_control(&self, widget: &str, row: &str) -> Option<bool> {
+        self.outstanding
+            .iter()
+            .rev()
+            .filter(|command| command.widget == widget)
+            .find_map(|command| match &command.intent {
+                Intent::Start(rows) => rows.iter().any(|(id, _)| id == row).then_some(true),
+                Intent::Stop(rows) => rows.iter().any(|id| id == row).then_some(false),
+                Intent::StopWidget => Some(false),
+                Intent::Update(..) => None,
+            })
+    }
+
+    /// Why the last command for a row had no effect.
+    #[must_use]
+    pub fn notice(&self, widget: &str, row: &str) -> Option<&str> {
+        self.widgets.get(widget)?.rows.get(row)?.notice.as_deref()
+    }
+
+    /// The payload the worker accepted last for a row, never the draft.
+    #[must_use]
+    pub fn accepted_payload(&self, widget: &str, row: &str) -> Option<&[u8]> {
+        let state = self.widgets.get(widget)?.rows.get(row)?;
+        Some(state.accepted.as_ref()?.frame.data())
+    }
+
+    fn submit(
+        &mut self,
+        snapshot: &InteractiveSnapshot,
+        widget: &str,
+        intent: Intent,
+        prepare: impl FnOnce(&Self, u64) -> Result<InteractiveRequest, String>,
+        enqueue: impl FnOnce(InteractiveRequest) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if snapshot.closed || snapshot.generation != self.generation {
+            return Err("the measurement has ended".into());
+        }
+        if self.outstanding.len() >= MAX_OUTSTANDING {
+            return Err("too many commands are waiting for the measurement".into());
+        }
+        // A serial is consumed even when the queue refuses the command.
         let serial = self.next_serial;
         self.next_serial = serial
             .checked_add(1)
             .ok_or("measurement command identity exhausted")?;
-        Ok(serial)
+        enqueue(prepare(self, serial)?)?;
+        self.outstanding.push_back(Outstanding {
+            serial,
+            widget: widget.to_owned(),
+            intent,
+        });
+        Ok(())
     }
 
-    /// Queue at most one result-dependent interactive command per measurement.
-    ///
-    /// The caller supplies the latest worker snapshot, a monotonic clock and
-    /// the existing nonblocking TX queue. The deadline bounds acknowledgement
-    /// waiting, not hardware execution. A rejected queue entry is never retried.
-    /// Emergency Stop all must remain independent of this normal command gate;
-    /// if a scoped Stop cannot be queued, the host uses that safety path.
-    pub fn submit(
+    /// Start the selected rows together with their current definitions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
         &mut self,
         snapshot: &InteractiveSnapshot,
-        now: Duration,
-        timeout: Duration,
-        prepare: impl FnOnce(&Self, u64) -> Result<InteractiveRequest, String>,
+        widget: &str,
+        config: &GeneratorConfig,
+        selected: &[String],
+        channels: &BTreeMap<String, ChannelId>,
+        mut resolve: impl FnMut(&MessageConfig) -> Option<ResolvedDbc>,
         enqueue: impl FnOnce(InteractiveRequest) -> Result<(), String>,
-    ) -> Result<u64, String> {
-        if self.uncertainty.is_some() {
-            return Err("unconfirmed command; stop the measurement".into());
+    ) -> Result<(), String> {
+        let values = selected
+            .iter()
+            .map(|id| {
+                let row = config
+                    .messages
+                    .iter()
+                    .find(|row| row.id == *id)
+                    .ok_or("message no longer exists")?;
+                Ok((id.clone(), LiveValue::of(row, resolve(row).as_ref())?))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.submit(
+            snapshot,
+            widget,
+            Intent::Start(values.clone()),
+            |ids, serial| {
+                ids.binding(widget, channels)?
+                    .start(config, selected, serial, &mut resolve)
+            },
+            enqueue,
+        )?;
+        if let Some(widget) = self.widgets.get_mut(widget) {
+            for (id, value) in values {
+                let state = widget.rows.entry(id).or_default();
+                state.requested = Some(value);
+                state.notice = None;
+            }
         }
-        if self.pending.is_some() {
-            return Err("an interactive command is awaiting acknowledgement".into());
-        }
-        if snapshot.closed || snapshot.generation != self.generation {
-            return Err("interactive measurement is unavailable".into());
-        }
-        let deadline = now
-            .checked_add(timeout)
-            .filter(|deadline| *deadline > now)
-            .ok_or("invalid acknowledgement deadline")?;
-        let serial = self.next_serial()?;
-        // A nonempty worker result at or beyond this serial would mean another
-        // producer used the registry's private command namespace.
-        if snapshot
-            .last_result
-            .as_ref()
-            .is_some_and(|(reported, _)| *reported >= serial)
-        {
-            self.uncertainty = Some((serial, CommandUncertainty::ResultSuperseded));
-            return Err("interactive command namespace is not exclusive".into());
-        }
-        let request = prepare(self, serial)?;
-        if request.generation != self.generation || request.serial != serial {
-            return Err("interactive command identity mismatch".into());
-        }
-        enqueue(request)?;
-        self.pending = Some(PendingCommand { serial, deadline });
-        Ok(serial)
+        Ok(())
     }
 
-    /// Reconcile the single worker result slot against the pending command.
-    ///
-    /// The exact acknowledgement must be observed before the deadline.
-    /// Once uncertain, fail closed for the rest of the measurement. An old
-    /// snapshot or a late result cannot clear the uncertainty; the caller must
-    /// use central Stop all and dispose of the measurement.
-    pub fn observe(
+    /// Stop exactly the listed rows. The caller must request the central Stop
+    /// all if this fails: an operator must never be left unable to stop.
+    pub fn stop(
         &mut self,
-        snapshot: Option<&InteractiveSnapshot>,
-        now: Duration,
-    ) -> CommandProgress {
-        if let Some((serial, reason)) = self.uncertainty {
-            return CommandProgress::Uncertain { serial, reason };
+        snapshot: &InteractiveSnapshot,
+        widget: &str,
+        rows: &[String],
+        enqueue: impl FnOnce(InteractiveRequest) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let channels = BTreeMap::new();
+        self.submit(
+            snapshot,
+            widget,
+            Intent::Stop(rows.to_vec()),
+            |ids, serial| ids.binding(widget, &channels)?.stop_messages(rows, serial),
+            enqueue,
+        )?;
+        if let Some(widget) = self.widgets.get_mut(widget) {
+            for id in rows {
+                widget.rows.entry(id.clone()).or_default().notice = None;
+            }
         }
-        let Some(pending) = &self.pending else {
-            return CommandProgress::Idle;
+        Ok(())
+    }
+
+    /// Whether a job of this row runs or is about to run.
+    fn needs_stop(&self, snapshot: &InteractiveSnapshot, widget: &str, row: &str) -> bool {
+        self.last_control(widget, row).unwrap_or_else(|| {
+            self.status(snapshot, widget, row)
+                .is_some_and(|status| status.state == MessageState::Running)
+        })
+    }
+
+    /// Rows that still run although the definition no longer permits it:
+    /// deleted, or no longer enabled.
+    #[must_use]
+    pub fn withdrawn_rows(
+        &self,
+        snapshot: &InteractiveSnapshot,
+        widget: &str,
+        config: &GeneratorConfig,
+    ) -> Vec<String> {
+        let Some(ids) = self.widgets.get(widget) else {
+            return Vec::new();
         };
-        let serial = pending.serial;
-        let reason = match snapshot {
-            None => {
-                if now < pending.deadline {
-                    return CommandProgress::Waiting(serial);
-                }
-                CommandUncertainty::TimedOut
+        ids.messages
+            .keys()
+            .filter(|id| {
+                !config
+                    .messages
+                    .iter()
+                    .any(|row| row.id == **id && row.enabled)
+                    && self.needs_stop(snapshot, widget, id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Hand changed payloads and signal values of running rows to the worker,
+    /// without restarting them. A change the queue refuses is offered again on
+    /// the next call; an invalid definition leaves the accepted value running.
+    pub fn update_running(
+        &mut self,
+        snapshot: &InteractiveSnapshot,
+        widget: &str,
+        config: &GeneratorConfig,
+        mut resolve: impl FnMut(&MessageConfig) -> Option<ResolvedDbc>,
+        mut enqueue: impl FnMut(InteractiveRequest) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let channels = BTreeMap::new();
+        for row in config.messages.iter().filter(|row| row.enabled) {
+            if row.mode == SendMode::OneShot || self.is_pending(widget, &row.id) {
+                continue;
             }
-            Some(snapshot) if snapshot.closed || snapshot.generation != self.generation => {
-                CommandUncertainty::SessionEnded
+            let Some(run) = self
+                .status(snapshot, widget, &row.id)
+                .filter(|status| status.state == MessageState::Running)
+                .and_then(|status| status.run)
+            else {
+                continue;
+            };
+            let Ok(value) = LiveValue::of(row, resolve(row).as_ref()) else {
+                continue;
+            };
+            let requested = |ids: &Self| {
+                let state = ids.widgets.get(widget)?.rows.get(&row.id)?;
+                state.requested.clone()
+            };
+            if requested(self).as_ref() == Some(&value) {
+                continue;
             }
-            // The snapshot has no result timestamp. Once the observation
-            // deadline is reached, even an exact serial cannot establish
-            // that the acknowledgement arrived within the allowed interval.
-            Some(_) if now >= pending.deadline => CommandUncertainty::TimedOut,
-            Some(snapshot) => {
-                if let Some((reported, outcome)) = &snapshot.last_result {
-                    if *reported == serial {
-                        self.pending = None;
-                        return CommandProgress::Resolved {
-                            serial,
-                            outcome: outcome.clone(),
-                        };
-                    }
-                    if *reported > serial {
-                        self.pending = None;
-                        self.uncertainty = Some((serial, CommandUncertainty::ResultSuperseded));
-                        return CommandProgress::Uncertain {
-                            serial,
-                            reason: CommandUncertainty::ResultSuperseded,
-                        };
-                    }
-                }
-                return CommandProgress::Waiting(serial);
+            self.submit(
+                snapshot,
+                widget,
+                Intent::Update(row.id.clone(), value.clone()),
+                |ids, serial| Ok(ids.binding(widget, &channels)?.update(run, &value, serial)),
+                &mut enqueue,
+            )?;
+            if let Some(widget) = self.widgets.get_mut(widget) {
+                let state = widget.rows.entry(row.id.clone()).or_default();
+                state.requested = Some(value);
+                state.notice = None;
             }
-        };
-        self.pending = None;
-        self.uncertainty = Some((serial, reason));
-        CommandProgress::Uncertain { serial, reason }
+        }
+        Ok(())
+    }
+
+    /// Stop everything owned by widgets that no longer exist in the project
+    /// (REQ-TX-024). Hidden, minimized or moved widgets still exist. The
+    /// caller must request the central Stop all if this fails.
+    pub fn stop_removed(
+        &mut self,
+        snapshot: &InteractiveSnapshot,
+        exists: impl Fn(&str) -> bool,
+        mut enqueue: impl FnMut(InteractiveRequest) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let removed: Vec<String> = self
+            .widgets
+            .iter()
+            .filter(|(widget, ids)| {
+                !exists(widget)
+                    && ids
+                        .messages
+                        .keys()
+                        .any(|row| self.needs_stop(snapshot, widget, row))
+            })
+            .map(|(widget, _)| widget.clone())
+            .collect();
+        let channels = BTreeMap::new();
+        for widget in removed {
+            self.submit(
+                snapshot,
+                &widget,
+                Intent::StopWidget,
+                |ids, serial| Ok(ids.binding(&widget, &channels)?.stop_generator(serial)),
+                &mut enqueue,
+            )?;
+        }
+        Ok(())
     }
 
     /// Borrow the existing portable-to-runtime compiler for a registered widget.
@@ -292,23 +490,46 @@ impl MeasurementIdentities {
             message: *ids.messages.get(row)?,
         })
     }
+}
 
-    /// Match the exact command result, not a result belonging to another row.
-    ///
-    /// The worker retains only its latest result. A missing result is not proof
-    /// of success or permission to retry; the host must reconcile live state.
-    #[must_use]
-    pub fn result<'a>(
-        &self,
-        snapshot: &'a InteractiveSnapshot,
-        serial: u64,
-    ) -> Option<&'a Result<InteractiveOutcome, InteractiveError>> {
-        if snapshot.generation != self.generation || snapshot.closed {
-            return None;
+/// Refusals that only say the job was already over.
+fn job_ended(error: &InteractiveError) -> bool {
+    matches!(
+        error,
+        InteractiveError::StaleRun(_)
+            | InteractiveError::Scheduler {
+                error: TxError::UnknownJob(_),
+                ..
+            }
+            | InteractiveError::Frame {
+                error: FrameUpdateError::UnknownJob(_),
+                ..
+            }
+    )
+}
+
+fn describe(error: &InteractiveError) -> String {
+    match error {
+        InteractiveError::HostDenied(reason) => reason.clone(),
+        InteractiveError::Busy(_) => "a selected frame is still being sent".into(),
+        InteractiveError::StaleGeneration | InteractiveError::Closed => {
+            "the measurement has ended".into()
         }
-        let (reported, result) = snapshot.last_result.as_ref()?;
-        (*reported == serial).then_some(result)
+        InteractiveError::Capacity => "too many frames in this measurement".into(),
+        InteractiveError::Scheduler { error, .. } => format!("{error:?}"),
+        InteractiveError::Frame { error, .. } => format!("{error:?}"),
+        error => format!("{error:?}"),
     }
+}
+
+/// Payload bytes in the format of the table.
+#[must_use]
+pub fn payload_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn micros(value: Duration) -> u64 {
@@ -383,47 +604,36 @@ pub fn project_message(
     let mut payload = row.payload.clone();
     let mut signals = Vec::new();
     if let Some(reference) = &row.dbc {
-        let id = if row.extended {
-            CanId::extended(row.can_id)
-        } else {
-            u16::try_from(row.can_id).ok().and_then(CanId::standard)
-        };
-        let flags = if row.fd {
-            CanFrameFlags {
-                bit_rate_switch: row.brs,
-                ..CanFrameFlags::FD
+        if let Some(dbc) = resolved.filter(|dbc| dbc.message.name == reference.message) {
+            let definitions = &dbc.message.signals;
+            let active = dbc
+                .message
+                .active_signals(|index| reference.signals.get(&definitions[index].name).copied());
+            signals = definitions
+                .iter()
+                .zip(active)
+                .filter(|(_, active)| *active)
+                .map(|(signal, _)| Signal {
+                    name: signal.name.clone(),
+                    // A signal without a saved value is sent as raw zero.
+                    value: reference
+                        .signals
+                        .get(&signal.name)
+                        .copied()
+                        .unwrap_or_else(|| signal.conversion.convert_float(0.0)),
+                    unit: signal.unit.clone(),
+                    editable: true,
+                })
+                .collect();
+        }
+        match LiveValue::of(row, resolved) {
+            Ok(value) => payload = value.frame.data().to_vec(),
+            Err(error) => {
+                // Show the declared length, not an empty classic frame.
+                payload =
+                    resolved.map_or_else(Vec::new, |dbc| vec![0; usize::from(dbc.message.length)]);
+                problem.get_or_insert(error);
             }
-        } else {
-            CanFrameFlags::CLASSIC
-        };
-        if let (Some(id), Some(dbc)) = (id, resolved) {
-            if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message {
-                problem = Some("DBC message identity mismatch".into());
-            } else if problem.is_none() {
-                let values: Vec<_> = reference
-                    .signals
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), *value))
-                    .collect();
-                match dbc.message.encode_frame(id, flags, &values) {
-                    Ok(frame) => {
-                        payload = frame.data().to_vec();
-                        for signal in &dbc.message.signals {
-                            if let Some(value) = reference.signals.get(&signal.name) {
-                                signals.push(Signal {
-                                    name: signal.name.clone(),
-                                    value: *value,
-                                    unit: signal.unit.clone(),
-                                    editable: true,
-                                });
-                            }
-                        }
-                    }
-                    Err(error) => problem = Some(format!("DBC encoding failed: {error:?}")),
-                }
-            }
-        } else {
-            problem = Some("Unresolved or stale DBC resource".into());
         }
     }
     let format = if row.fd {
@@ -434,11 +644,7 @@ pub fn project_message(
     let dlc = (0..=15)
         .find(|&dlc| payload_len_from_dlc(format, dlc).map(usize::from) == Some(payload.len()))
         .unwrap_or(u8::MAX);
-    let payload = payload
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let payload = payload_text(&payload);
     Message {
         id: row.id.clone(),
         draft: Draft {
@@ -526,6 +732,8 @@ pub fn paste_messages(config: &GeneratorConfig, text: &str) -> Result<GeneratorC
     }
     for mut row in incoming.messages.drain(..) {
         row.id = new_workspace_id()?;
+        // New rows never arrive ready to send.
+        row.enabled = false;
         row.group = row
             .group
             .map(|group| {

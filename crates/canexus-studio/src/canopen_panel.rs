@@ -197,7 +197,6 @@ impl CanopenPanel {
         live: &crate::canopen_live::Snapshot,
         name: Option<&str>,
         active: bool,
-        read_status: &SdoStatus,
         tx: Option<&TxLink>,
     ) {
         let selection = self.live_selection.target();
@@ -211,10 +210,10 @@ impl CanopenPanel {
         let timeout = Duration::from_millis(u64::from(self.live_timeout_ms));
         let destination_ready = selection
             .is_some_and(|(channel, target)| live.nmt_destination_ready(channel, target, timeout));
-        let busy = self.pending_nmt.is_some() || self.nmt_status.busy() || read_status.busy();
+        let busy = self.pending_nmt.is_some() || self.nmt_status.busy();
         let permitted = physical_ready && destination_ready && !busy;
         let reason = if busy {
-            "Wait for the current CANopen operation"
+            "Wait for the current NMT command"
         } else if selection.is_none() {
             "Select a channel or node below"
         } else if !physical_ready {
@@ -376,7 +375,7 @@ impl CanopenPanel {
                 .channel
                 .and_then(|ch| project?.channels.keys().nth(ch.get() as usize))
                 .map(String::as_str);
-            self.show_physical_nmt(ui, live, name, active, read_status, tx);
+            self.show_physical_nmt(ui, live, name, active, tx);
             if !self.show_live {
                 self.bound_selection = Selection::default();
                 return;

@@ -428,6 +428,17 @@ mod tests {
         );
     }
 
+    /// The generator and Transmit send before and during an XCP session, also
+    /// on its channel. Only a frame on its request ID ends it (DEV-DEC-083).
+    #[test]
+    fn xcp_measures_and_writes_while_other_frames_are_sent() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Loaded,
+        );
+    }
+
     /// Without an identity check, measuring works but writing does not.
     #[test]
     fn an_unverified_ecu_is_never_written() {
@@ -458,6 +469,8 @@ mod tests {
         Polled,
         /// One DAQ list plus a polled parameter that is written.
         Calibrated,
+        /// `Calibrated` while six rows send every millisecond.
+        Loaded,
     }
 
     fn dynamic_daq_against_the_demo_elf(
@@ -465,12 +478,14 @@ mod tests {
         epk: bool,
         layout: Layout,
     ) {
+        let loaded = layout == Layout::Loaded;
+        let layout = if loaded { Layout::Calibrated } else { layout };
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
             recording_ui::RecordingUi,
             send_engine::{
                 xcp::{DynamicPlan, Expected, Mode, Phase, Probe},
-                TxCommand,
+                RowJob, RowState, Schedule, TxCommand,
             },
         };
         use canexus_core::{
@@ -516,6 +531,47 @@ mod tests {
             Box::new(|| link.probe_status().0 && snapshot.lock().unwrap().epoch != 0),
         );
         let generation = snapshot.lock().unwrap().epoch;
+        let send_row = |row: u64, channel: u32, id: u16, schedule| {
+            let frame = CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                8,
+                &[0xfe; 8],
+            )
+            .unwrap();
+            link.send(TxCommand::Start {
+                row,
+                job: RowJob::Frame {
+                    channel: ChannelId::new(channel),
+                    frame,
+                    schedule,
+                },
+            })
+            .unwrap();
+        };
+        let confirmed = |row: u64| {
+            let status = link.status();
+            let row = &status.rows[&row];
+            assert_eq!(row.state, RowState::Running, "{row:?}");
+            row.confirmed
+        };
+        if loaded {
+            for row in 0..6u16 {
+                let schedule = Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(1),
+                    repetitions: None,
+                };
+                send_row(u64::from(row), u32::from(row / 5), 0x200 + row, schedule);
+            }
+            wait(
+                "frames before XCP",
+                Box::new(|| {
+                    let status = link.status();
+                    (0..6).all(|row| status.rows.get(&row).is_some_and(|r| r.confirmed > 20))
+                }),
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
@@ -827,6 +883,38 @@ mod tests {
                 link.probe_status().1.signals[2].1,
                 Some(if epk { 87.5 } else { 95.0 })
             );
+        }
+        if loaded {
+            let before: Vec<_> = (0..6).map(confirmed).collect();
+            wait(
+                "more frames during XCP",
+                Box::new(|| (0..6).all(|row| confirmed(row) > before[row as usize] + 20)),
+            );
+            assert!(link.probe_status().1.busy());
+            send_row(9, CHANNEL.get(), MASTER_ID, Schedule::OneShot);
+            wait(
+                "the disturbed session to end",
+                Box::new(|| {
+                    matches!(&link.probe_status().1.phase, Phase::Failed(reason)
+                        if reason.contains("Another sender"))
+                }),
+            );
+            let before = confirmed(0);
+            wait("frames after XCP", Box::new(|| confirmed(0) > before + 20));
+            assert!(link.probe_status().0, "sending stays authorized");
+            // The ECU still sends its lists; the next session stops them.
+            link.send(TxCommand::XcpDynamic(target, plan.clone()))
+                .unwrap();
+            wait(
+                "a new session on the same route",
+                Box::new(|| {
+                    let phase = link.probe_status().1.phase;
+                    matches!(phase, Phase::Measuring { packets, .. } if packets >= 5)
+                }),
+            );
+            capture.stop();
+            wait("capture end", Box::new(|| capture.is_finished()));
+            return;
         }
         link.send(TxCommand::XcpEnd(target)).unwrap();
         wait(

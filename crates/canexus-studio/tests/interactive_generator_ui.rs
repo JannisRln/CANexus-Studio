@@ -40,7 +40,7 @@ fn assert_inert_rendering(density: design_system::Density) {
                 let channels = [Channel {
                     key: "powertrain".into(),
                     label: "Powertrain".into(),
-                    ready: true,
+                    problem: None,
                 }];
                 for confirmed in [0, 1, 100_000] {
                     let mut rows = rows.clone();
@@ -106,9 +106,7 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         SourceId,
     };
     use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
-    use canexus_studio::interactive_generator_host::{
-        project_message, CommandProgress, CommandUncertainty, MeasurementIdentities,
-    };
+    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
     use interactive_generator_ui::Action;
 
     let mut host = AppService::new(
@@ -181,8 +179,6 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     identities.register("widget-b", &config).unwrap();
     // Re-registering after a move must not allocate a new runtime identity.
     identities.register("widget-a", &config).unwrap();
-    assert_eq!(identities.next_serial().unwrap(), 1);
-    assert_eq!(identities.next_serial().unwrap(), 2);
     let first = identities.binding("widget-a", &channels).unwrap();
     let second = identities.binding("widget-b", &channels).unwrap();
     assert_ne!(first.generator, second.generator);
@@ -248,11 +244,6 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     assert_eq!(projection.draft.payload, ["2A"; 12].join(" "));
     assert!(projection.status.active);
     assert!(projection.status.effective_payload.is_none());
-    assert!(identities.result(&snapshot, 1).is_none());
-    assert!(matches!(
-        identities.result(&snapshot, 2),
-        Some(Ok(InteractiveOutcome::Started(_)))
-    ));
     assert!(first
         .start(&config, &["missing".into()], 3, |_| None)
         .is_err());
@@ -284,181 +275,152 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     assert_eq!(due[0].job, second_runs[0].job);
     assert_eq!(due[0].frame.data(), &[42; 12]);
 
-    // A real worker result is correlated once, even when two widgets compete
-    // for the single-slot acknowledgement channel.
+    // Command tracking. The worker answers in queue order; when the desktop
+    // looks at the answer has no influence on it.
+    config.messages[0].dbc = None;
     let mut gate = MeasurementIdentities::new(generation);
-    gate.register("widget-a", &GeneratorConfig::default())
-        .unwrap();
-    // Use a fresh worker: the serial namespace belongs to one measurement host.
+    gate.register("widget-a", &config).unwrap();
     let mut worker = InteractiveRuntime::new(generation);
     let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-    let initial = worker.snapshot(&scheduler);
-    let mut commands = Vec::new();
-    let timeout = Duration::from_secs(1);
-    let serial = gate
-        .submit(
-            &initial,
-            Duration::ZERO,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |request| {
-                commands.push(request);
-                Ok(())
-            },
-        )
+    scheduler
+        .register_channel(channel, TargetKind::Virtual)
         .unwrap();
-    assert_eq!(
-        gate.observe(Some(&initial), Duration::ZERO),
-        CommandProgress::Waiting(serial)
-    );
-    assert!(gate
-        .submit(
-            &initial,
-            Duration::ZERO,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| panic!("pending command must prevent enqueue"),
-        )
-        .is_err());
-    worker
-        .apply(
-            &mut scheduler,
-            commands.pop().unwrap(),
-            &auth,
-            Duration::ZERO,
-        )
-        .unwrap();
-    let acknowledged = worker.snapshot(&scheduler);
-    assert!(matches!(
-        gate.observe(Some(&acknowledged), Duration::ZERO),
-        CommandProgress::Resolved {
-            serial: reported,
-            outcome: Ok(InteractiveOutcome::Stopped(_)),
-        } if reported == serial
-    ));
-    assert_eq!(
-        gate.observe(Some(&acknowledged), Duration::ZERO),
-        CommandProgress::Idle
-    );
-    let lost = gate
-        .submit(
-            &acknowledged,
-            Duration::ZERO,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| Ok(()),
-        )
-        .unwrap();
-    assert_eq!(
-        gate.observe(Some(&acknowledged), timeout),
-        CommandProgress::Uncertain {
-            serial: lost,
-            reason: CommandUncertainty::TimedOut,
-        }
-    );
-    assert!(gate
-        .submit(
-            &acknowledged,
-            timeout,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| panic!("uncertain command must prevent enqueue"),
-        )
-        .is_err());
-    let mut late = acknowledged.clone();
-    late.last_result = Some((lost, Ok(InteractiveOutcome::Stopped(0))));
-    assert_eq!(
-        gate.observe(Some(&late), timeout),
-        CommandProgress::Uncertain {
-            serial: lost,
-            reason: CommandUncertainty::TimedOut,
-        }
-    );
-
-    // The first observation may itself occur after the deadline, for
-    // example when the native host has stalled. A matching serial alone
-    // cannot establish when the worker produced its result.
-    let mut gate = MeasurementIdentities::new(generation);
-    gate.register("widget-a", &GeneratorConfig::default())
-        .unwrap();
-    let serial = gate
-        .submit(
-            &initial,
-            Duration::ZERO,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let mut late = initial.clone();
-    late.last_result = Some((serial, Ok(InteractiveOutcome::Stopped(0))));
-    assert_eq!(
-        gate.observe(Some(&late), timeout),
-        CommandProgress::Uncertain {
-            serial,
-            reason: CommandUncertainty::TimedOut,
-        }
-    );
-    assert!(gate
-        .submit(
-            &late,
-            timeout,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| panic!("late acknowledgement must not reopen dispatch"),
-        )
-        .is_err());
-
-    let mut gate = MeasurementIdentities::new(generation);
-    gate.register("widget-a", &GeneratorConfig::default())
-        .unwrap();
-    let serial = gate
-        .submit(
-            &initial,
-            Duration::ZERO,
-            timeout,
-            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
-            |_| Ok(()),
-        )
-        .unwrap();
-    let mut ended = initial.clone();
-    ended.closed = true;
-    ended.last_result = Some((serial, Ok(InteractiveOutcome::Stopped(0))));
-    assert_eq!(
-        gate.observe(Some(&ended), Duration::ZERO),
-        CommandProgress::Uncertain {
-            serial,
-            reason: CommandUncertainty::SessionEnded,
-        }
-    );
-
-    let mut gate = MeasurementIdentities::new(generation);
-    gate.register("widget-a", &GeneratorConfig::default())
-        .unwrap();
-    let prepare = |ids: &MeasurementIdentities, serial| {
-        Ok(ids.binding("widget-a", &channels)?.stop_generator(serial))
+    let idle = worker.snapshot(&scheduler);
+    let queue = std::cell::RefCell::new(Vec::new());
+    let enqueue = |request| {
+        queue.borrow_mut().push(request);
+        Ok(())
     };
-    assert!(gate
-        .submit(&initial, Duration::ZERO, timeout, prepare, |_| {
-            Err("queue full".into())
-        })
-        .is_err());
-    assert_eq!(
-        gate.observe(Some(&initial), Duration::ZERO),
-        CommandProgress::Idle
-    );
-    let serial = gate
-        .submit(&initial, Duration::ZERO, timeout, prepare, |_| Ok(()))
-        .unwrap();
-    assert_eq!(serial, 2, "queue refusal must not reuse a serial");
-    let mut overwritten = initial.clone();
-    overwritten.last_result = Some((serial + 1, Ok(InteractiveOutcome::Stopped(0))));
-    assert_eq!(
-        gate.observe(Some(&overwritten), Duration::ZERO),
-        CommandProgress::Uncertain {
-            serial,
-            reason: CommandUncertainty::ResultSuperseded,
+    // The worker clock only moves forward.
+    let clock = std::cell::Cell::new(Duration::ZERO);
+    let run = |worker: &mut InteractiveRuntime, scheduler: &mut TxScheduler| {
+        for request in queue.borrow_mut().drain(..) {
+            let _ = worker.apply(scheduler, request, &auth, clock.get());
         }
+        worker.snapshot(scheduler)
+    };
+    let row = ["row-1".to_owned()];
+    gate.start(
+        &idle,
+        "widget-a",
+        &config,
+        &row,
+        &channels,
+        |_| None,
+        enqueue,
+    )
+    .unwrap();
+    assert!(gate.is_pending("widget-a", "row-1"));
+    // Stop is never blocked by a start that is still waiting.
+    gate.stop(&idle, "widget-a", &row, enqueue).unwrap();
+    let stopped = run(&mut worker, &mut scheduler);
+    // Two commands were processed between two looks at the snapshot.
+    gate.reconcile(&stopped);
+    assert!(!gate.is_pending("widget-a", "row-1"));
+    assert_eq!(gate.notice("widget-a", "row-1"), None);
+    clock.set(Duration::from_secs(1));
+    assert!(scheduler.poll(clock.get()).unwrap().is_empty());
+
+    gate.start(
+        &stopped,
+        "widget-a",
+        &config,
+        &row,
+        &channels,
+        |_| None,
+        enqueue,
+    )
+    .unwrap();
+    let running = run(&mut worker, &mut scheduler);
+    gate.reconcile(&running);
+    assert_eq!(
+        gate.accepted_payload("widget-a", "row-1"),
+        Some(&[42_u8; 12][..])
+    );
+    let job = running.messages.values().next().unwrap().run;
+    // An unchanged definition is not sent again.
+    gate.update_running(
+        &running,
+        "widget-a",
+        &config,
+        |_| None,
+        |_| panic!("nothing changed"),
+    )
+    .unwrap();
+    // A full queue loses nothing: the change is offered again.
+    config.messages[0].payload = vec![7; 12];
+    assert!(gate
+        .update_running(
+            &running,
+            "widget-a",
+            &config,
+            |_| None,
+            |_| Err("queue full".into())
+        )
+        .is_err());
+    gate.update_running(&running, "widget-a", &config, |_| None, enqueue)
+        .unwrap();
+    let changed = run(&mut worker, &mut scheduler);
+    gate.reconcile(&changed);
+    assert_eq!(
+        gate.accepted_payload("widget-a", "row-1"),
+        Some(&[7_u8; 12][..])
+    );
+    assert_eq!(changed.messages.values().next().unwrap().run, job);
+
+    // A refused change names the reason; the old value keeps running.
+    config.messages[0].payload = vec![7; 8];
+    gate.update_running(&changed, "widget-a", &config, |_| None, enqueue)
+        .unwrap();
+    let refused = run(&mut worker, &mut scheduler);
+    gate.reconcile(&refused);
+    assert!(gate
+        .notice("widget-a", "row-1")
+        .is_some_and(|notice| notice.contains("previous value is still sent")));
+    assert_eq!(
+        gate.accepted_payload("widget-a", "row-1"),
+        Some(&[7_u8; 12][..])
+    );
+
+    // Clearing Use withdraws the running row, deleting its widget as well.
+    config.messages[0].enabled = false;
+    assert_eq!(gate.withdrawn_rows(&refused, "widget-a", &config), row);
+    gate.stop_removed(&refused, |_| true, |_| panic!("the widget exists"))
+        .unwrap();
+    assert!(gate
+        .stop_removed(&refused, |_| false, |_| Err("queue full".into()))
+        .is_err());
+    gate.stop_removed(&refused, |_| false, enqueue).unwrap();
+    // Asked for once, not with every frame until the worker answers.
+    gate.stop_removed(&refused, |_| false, |_| panic!("already requested"))
+        .unwrap();
+    let removed = run(&mut worker, &mut scheduler);
+    gate.reconcile(&removed);
+    clock.set(Duration::from_secs(9));
+    assert!(scheduler.poll(clock.get()).unwrap().is_empty());
+
+    // The refusal of a disabled row reaches the row.
+    config.messages[0].enabled = true;
+    config.messages[0].payload = vec![42; 12];
+    gate.start(
+        &removed,
+        "widget-a",
+        &config,
+        &row,
+        &channels,
+        |_| None,
+        enqueue,
+    )
+    .unwrap();
+    let denied = queue.borrow_mut().pop().unwrap();
+    worker.refuse(
+        denied.serial,
+        canexus_core::transmit::interactive::InteractiveError::HostDenied("not armed".into()),
+    );
+    gate.reconcile(&worker.snapshot(&scheduler));
+    assert_eq!(
+        gate.notice("widget-a", "row-1"),
+        Some("Not started: not armed")
     );
 }
 
@@ -502,6 +464,8 @@ fn clipboard_round_trip_preserves_definitions_and_allocates_fresh_ids() {
     assert_eq!(copied.group.as_ref(), Some(&candidate.groups[1].id));
     copied.id.clone_from(&config.messages[0].id);
     copied.group.clone_from(&config.messages[0].group);
+    assert!(!copied.enabled, "a pasted row must not be ready to send");
+    copied.enabled = true;
     assert_eq!(copied, config.messages[0]);
     assert!(copy_messages(&config, &["missing".into()]).is_err());
     assert!(paste_messages(&config, "invalid config").is_err());

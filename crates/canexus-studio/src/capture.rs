@@ -564,6 +564,17 @@ impl TxLink {
         (status.armed && !status.disposed, status.xcp.clone())
     }
 
+    /// Readiness and Interactive Generator state, without cloning Send rows.
+    pub(crate) fn interactive_status(
+        &self,
+    ) -> (
+        bool,
+        Option<canexus_core::transmit::interactive::InteractiveSnapshot>,
+    ) {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        (status.armed && !status.disposed, status.interactive.clone())
+    }
+
     /// Latest NMT operation without cloning the ordinary Send state.
     pub(crate) fn nmt_status(&self) -> crate::send_engine::nmt::Status {
         self.status
@@ -1243,7 +1254,6 @@ impl VirtualEvidence {
             channel: crate::virtual_xcp::CHANNEL,
             generation,
             health,
-            queue_empty: true,
             capture_loss,
             virtual_bus: true,
             relay: false,
@@ -1833,31 +1843,31 @@ impl HardwareRuntime {
         }
     }
 
-    /// Gives the engine the actual state of one channel of a multi-channel
-    /// capture before it admits or continues an XCP session there.
-    fn refresh_xcp(&self, engine: &mut TxEngine, channel: ChannelId, epoch: u64, upstream: u64) {
-        let Some(runtime) = self
+    /// The actual state of one channel of a multi-channel capture and its
+    /// newest delivered worker sequence. The engine needs both before it
+    /// admits or continues an XCP session or an SDO operation there.
+    fn channel_evidence(
+        &self,
+        channel: ChannelId,
+        epoch: u64,
+        upstream: u64,
+    ) -> Option<(crate::send_engine::canopen::Context, Option<u64>)> {
+        let runtime = self
             .channels
             .iter()
-            .find(|c| c.request.desktop_channel == channel.get())
-        else {
-            return;
+            .find(|c| c.request.desktop_channel == channel.get())?;
+        let context = crate::send_engine::canopen::Context {
+            source: SOURCE,
+            channel,
+            generation: epoch,
+            health: runtime.worker.health(),
+            capture_loss: upstream
+                .saturating_add(self.relay_loss())
+                .saturating_add(u64::from(runtime.evidence.gap)),
+            virtual_bus: false,
+            relay: true,
         };
-        engine.update_xcp_relay(
-            crate::send_engine::canopen::Context {
-                source: SOURCE,
-                channel,
-                generation: epoch,
-                health: runtime.worker.health(),
-                queue_empty: runtime.worker.tx().queued() == 0,
-                capture_loss: upstream
-                    .saturating_add(self.relay_loss())
-                    .saturating_add(u64::from(runtime.evidence.gap)),
-                virtual_bus: false,
-                relay: true,
-            },
-            runtime.evidence.delivered(),
-        );
+        Some((context, runtime.evidence.delivered()))
     }
 
     /// Latest health of every channel.
@@ -2290,7 +2300,7 @@ impl CaptureRuntime {
                 if engine.nmt_status().busy() {
                     return;
                 }
-                if !nmt_ready || !engine.is_armed() || engine.canopen_busy() {
+                if !nmt_ready || !engine.is_armed() {
                     engine.refuse_nmt(request, "NMT requires a running, healthy authorized CANopen channel and fresh selected-node heartbeat");
                     return;
                 }
@@ -2301,12 +2311,8 @@ impl CaptureRuntime {
                 self.gate.finish_nmt(&mut self.service.lock(), engine);
             }
             TxCommand::CanopenSdo(request) => {
-                if engine.nmt_status().busy() {
-                    engine.note("NMT command pending");
-                    return;
-                }
-                if engine.canopen_busy() || engine.canopen_status().used {
-                    engine.note("One admitted CANopen operation per capture");
+                if engine.canopen_busy() {
+                    engine.note("An SDO operation is still running");
                     return;
                 }
                 match self.gate.begin_canopen(&mut self.service.lock(), request) {
@@ -2646,7 +2652,6 @@ fn run(
                     channel: ChannelId::new(channel.request.desktop_channel),
                     generation: epoch,
                     health: channel.worker.health(),
-                    queue_empty: channel.worker.tx().queued() == 0,
                     capture_loss: 0,
                     virtual_bus: false,
                     relay: false,
@@ -2845,14 +2850,27 @@ fn run(
         trigger_runtime.publish(now, false);
         if runtime.engine.canopen_busy() || runtime.engine.probe_status().busy() {
             if let Some(hw) = hw.as_deref() {
-                if let Some(probe) = hw
-                    .relays()
-                    .then(|| runtime.engine.probe_status())
-                    .filter(|status| status.busy())
-                    .and_then(|status| status.probe)
-                {
+                if hw.relays() {
                     let upstream = capture_runtime.upstream_loss(&receiver);
-                    hw.refresh_xcp(&mut runtime.engine, probe.channel, epoch, upstream);
+                    let status = runtime.engine.probe_status();
+                    if let Some((context, delivered)) = status
+                        .probe
+                        .filter(|_| status.busy())
+                        .and_then(|probe| hw.channel_evidence(probe.channel, epoch, upstream))
+                    {
+                        runtime.engine.update_xcp_relay(context, delivered);
+                    }
+                    if let Some((context, delivered)) = runtime
+                        .engine
+                        .canopen_status()
+                        .plan
+                        .filter(|_| runtime.engine.canopen_busy())
+                        .and_then(|plan| {
+                            hw.channel_evidence(plan.endpoint().channel, epoch, upstream)
+                        })
+                    {
+                        runtime.engine.update_canopen_relay(context, delivered);
+                    }
                 }
                 if let [channel] = hw.channels.as_slice() {
                     runtime
@@ -2862,7 +2880,6 @@ fn run(
                             channel: ChannelId::new(channel.request.desktop_channel),
                             generation: epoch,
                             health: channel.worker.health(),
-                            queue_empty: channel.worker.tx().queued() == 0,
                             capture_loss: capture_runtime.upstream_loss(&receiver),
                             virtual_bus: false,
                             relay: false,
@@ -2925,7 +2942,10 @@ fn run(
             let event = virtual_event(fixture, sequence)?;
             match input.submit(input.generation(), event) {
                 Ok(()) => {
-                    virtual_evidence.submitted(emission.channel, sequence, true);
+                    // Rows that send on other IDs do not hold XCP back.
+                    let request = !emission.frame.id().is_extended()
+                        && emission.frame.id().raw() == u32::from(crate::virtual_xcp::MASTER_ID);
+                    virtual_evidence.submitted(emission.channel, sequence, request);
                     sequence = sequence
                         .checked_add(1)
                         .ok_or("Virtual sequence exhausted")?;
@@ -3147,15 +3167,28 @@ fn run(
                     } else {
                         false
                     };
-                    if let (
-                        Some(hw),
-                        TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _),
-                    ) = (hw.as_deref().filter(|hw| hw.relays()), &request)
-                    {
-                        // A command during a session never replaces its evidence.
-                        if !runtime.engine.probe_status().busy() {
-                            let upstream = capture_runtime.upstream_loss(&receiver);
-                            hw.refresh_xcp(&mut runtime.engine, probe.channel, epoch, upstream);
+                    if let Some(hw) = hw.as_deref().filter(|hw| hw.relays()) {
+                        // A command during an operation never replaces its evidence.
+                        let upstream = capture_runtime.upstream_loss(&receiver);
+                        match &request {
+                            TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _)
+                                if !runtime.engine.probe_status().busy() =>
+                            {
+                                if let Some((context, delivered)) =
+                                    hw.channel_evidence(probe.channel, epoch, upstream)
+                                {
+                                    runtime.engine.update_xcp_relay(context, delivered);
+                                }
+                            }
+                            TxCommand::CanopenSdo(sdo) if !runtime.engine.canopen_busy() => {
+                                let channel = sdo.plan.endpoint().channel;
+                                if let Some((context, delivered)) =
+                                    hw.channel_evidence(channel, epoch, upstream)
+                                {
+                                    runtime.engine.update_canopen_relay(context, delivered);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     capture_runtime.apply_tx(
@@ -3385,6 +3418,14 @@ fn apply_safety_flags(
                 Some(bridge) => bridge.apply(engine, request, now),
                 None => engine.apply(request, now),
             }
+        } else if let TxCommand::Interactive(request) = request {
+            // Report the discarded command, or its widget waits forever.
+            engine.refuse_interactive(
+                request.serial,
+                canexus_core::transmit::interactive::InteractiveError::HostDenied(
+                    "Stop all was requested".into(),
+                ),
+            );
         }
     }
     if flags & SAFETY_DISARM != 0 {
@@ -4447,6 +4488,93 @@ mod tests {
                 Some((2, Err(InteractiveError::HostDenied(_))))
             )
         });
+        harness.finish();
+    }
+
+    /// Sending belongs to the capture worker. Nothing is drawn or polled here
+    /// between the commands, as with a hidden, minimized or stalled window.
+    #[test]
+    fn generator_frames_are_sent_and_stopped_without_the_gui() {
+        use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
+        use canexus_studio::interactive_generator_host::MeasurementIdentities;
+
+        let mut config = GeneratorConfig::default();
+        config.messages.push(MessageConfig {
+            id: "row".into(),
+            name: "Frame".into(),
+            group: None,
+            enabled: true,
+            channel: "body".into(),
+            can_id: u32::from(TEST_ID),
+            extended: false,
+            fd: false,
+            brs: false,
+            payload: vec![1, 2, 3],
+            mode: SendMode::Cyclic,
+            period_ms: 5,
+            delay_ms: 0,
+            repetitions: 0,
+            dbc: None,
+            waveform: None,
+        });
+        let channels = std::collections::BTreeMap::from([("body".to_owned(), ChannelId::new(1))]);
+        let mut harness = Harness::start();
+        harness.wait_for("readiness", |h| {
+            let (ready, snapshot) = h.tx.interactive_status();
+            ready && snapshot.is_some()
+        });
+        let tx = harness.tx.clone();
+        let send = |request| {
+            tx.send(TxCommand::Interactive(Box::new(request)))
+                .map_err(|error| format!("{error:?}"))
+        };
+        let snapshot = tx.interactive_status().1.unwrap();
+        let mut ids = MeasurementIdentities::new(snapshot.generation);
+        ids.register("widget", &config).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(harness.test_frames().is_empty(), "readiness sends nothing");
+
+        let rows = ["row".to_owned()];
+        ids.start(
+            &snapshot,
+            "widget",
+            &config,
+            &rows,
+            &channels,
+            |_| None,
+            send,
+        )
+        .unwrap();
+        // Longer than the two seconds after which a late look at the result
+        // used to stop every transmission of the measurement.
+        thread::sleep(Duration::from_millis(2_200));
+        let before = tx.status().totals;
+        harness.wait_for("cyclic frames", |h| h.test_frames().len() > 5);
+        let snapshot = tx.interactive_status().1.unwrap();
+        ids.reconcile(&snapshot);
+        assert_eq!(ids.notice("widget", "row"), None);
+        harness.wait_for("more frames", |h| h.tx.status().totals != before);
+
+        config.messages[0].payload = vec![9, 9, 9];
+        ids.update_running(&snapshot, "widget", &config, |_| None, send)
+            .unwrap();
+        harness.wait_for("changed payload", |h| {
+            h.test_frames()
+                .iter()
+                .any(|frame| frame.value.data() == [9, 9, 9])
+        });
+        ids.stop_removed(&snapshot, |_| false, send).unwrap();
+        harness.wait_for("stop", |h| {
+            h.tx.interactive_status()
+                .1
+                .unwrap()
+                .messages
+                .values()
+                .all(|status| {
+                    status.state == canexus_core::transmit::interactive::MessageState::Stopped
+                })
+        });
+        assert!(tx.status().armed, "only the widget's frames are stopped");
         harness.finish();
     }
 
@@ -6301,6 +6429,44 @@ mod tests {
             matches!(&last, XcpPhase::Failed(reason) if reason.contains("controller state is not known")),
             "{last:?}"
         );
+        assert!(snapshot.lock().unwrap().rows.is_empty());
+        stop_and_wait(&mut capture);
+    }
+
+    /// SDO reaches the second channel of a multi-channel capture. The mock
+    /// adapter reports no controller state, so nothing may be sent.
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn sdo_on_the_second_channel_requires_a_controller_state() {
+        use crate::send_engine::canopen::{SdoPhase, SdoRequest};
+        use canexus_plugin_canopen::canopen::{
+            dictionary::Address, tools::live_read::ReadPlan, NodeId,
+        };
+        let (mut capture, snapshot) =
+            start_multi_capture(&[OpenMode::Transmit, OpenMode::Transmit]);
+        let tx = capture.tx();
+        wait_until("armed", || {
+            tx.status().armed && snapshot.lock().unwrap().epoch != 0
+        });
+        let endpoint = TxLink::canopen_endpoint(ChannelId::new(1), NodeId::new(3).unwrap());
+        let plan = ReadPlan::raw(endpoint, Address::new(0x2000, 0)).unwrap();
+        tx.send(TxCommand::CanopenSdo(SdoRequest {
+            plan: plan.into(),
+            heartbeat_timeout: Duration::from_secs(1),
+            exclusive_bench: true,
+            write_confirmed: false,
+        }))
+        .unwrap();
+        let mut last = SdoPhase::Idle;
+        wait_until("the SDO result", || {
+            last = tx.status().canopen.phase;
+            matches!(last, SdoPhase::Failed(_))
+        });
+        assert!(
+            matches!(&last, SdoPhase::Failed(reason) if reason.contains("controller state is not known")),
+            "{last:?}"
+        );
+        assert!(tx.status().armed);
         assert!(snapshot.lock().unwrap().rows.is_empty());
         stop_and_wait(&mut capture);
     }
