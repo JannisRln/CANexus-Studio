@@ -17,6 +17,7 @@ mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
 mod file_picker;
+mod generator_panel;
 mod hardware_source;
 mod import;
 mod inspector_diff;
@@ -985,6 +986,7 @@ struct Panels<'a> {
     bus_stats_capture_active: bool,
     timing_choice: &'a mut msg_timing::TimeoutChoice,
     write_console: &'a mut write_console::Host,
+    generators: &'a mut generator_panel::GeneratorHost,
     service: Option<service_link::ServiceLink>,
 }
 
@@ -1246,6 +1248,27 @@ impl DockContent<Panel> for Panels<'_> {
                                     project_pages::measurement_widget_list(ui, model);
                                 }
                             });
+                        } else if let Some((widget, generator)) = binding.generator() {
+                            let Some(project) = self.project.open_project() else {
+                                ui.label("Open a project to configure this widget.");
+                                return;
+                            };
+                            generator.show(
+                                ui,
+                                widget,
+                                &generator_panel::Project {
+                                    directory: project.instance.context().project_dir(),
+                                    channels: project
+                                        .definition
+                                        .channels
+                                        .keys()
+                                        .map(String::as_str)
+                                        .collect(),
+                                    dbcs: self.signals.dbc_library().slots(),
+                                },
+                                self.generators,
+                                self.tx.as_ref(),
+                            );
                         } else {
                             binding.render_extra(
                                 ui,
@@ -4765,6 +4788,7 @@ struct App {
     layout_message: Option<String>,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
+    generators: generator_panel::GeneratorHost,
     shell_preferences: shell_preferences::ShellPreferences,
     column_presets: Vec<workspace_layout::ColumnPreset>,
     preset_name: String,
@@ -5475,6 +5499,7 @@ impl App {
             layout_path,
             layout_message,
             write_console: write_console::Host::default(),
+            generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             column_presets,
             preset_name: String::new(),
@@ -9331,6 +9356,12 @@ impl eframe::App for App {
         } else {
             false
         };
+        // Frames of a deleted generator widget or page must not stay on the bus.
+        let live_tx = self.capture.as_ref().map(Capture::tx);
+        let pages = self.project_pages.as_ref();
+        self.generators.stop_removed(live_tx.as_ref(), |widget| {
+            pages.is_some_and(|pages| pages.contains_widget(widget))
+        });
         // Creation may already have completed read-only discovery on its worker.
         // Adopt that snapshot; otherwise refresh discovery for an opened project
         // with logical channels. Neither discovery nor mapping starts capture.
@@ -9932,6 +9963,7 @@ impl eframe::App for App {
                     bus_stats_capture_active: capture_running,
                     timing_choice: &mut self.timing_choice,
                     write_console: &mut self.write_console,
+                    generators: &mut self.generators,
                     service: service_link.clone(),
                 }
             };

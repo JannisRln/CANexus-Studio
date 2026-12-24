@@ -884,7 +884,7 @@ impl TxEngine {
                     | TxCommand::SeqStop(_)
             )
         {
-            let reason = "Exclusive XCP check in progress";
+            let reason = "XCP is active in this measurement; it does not allow other frames";
             match command {
                 TxCommand::Interactive(request) => self.refuse_interactive(
                     request.serial,

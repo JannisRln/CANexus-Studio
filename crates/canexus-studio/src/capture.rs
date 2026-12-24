@@ -564,6 +564,17 @@ impl TxLink {
         (status.armed && !status.disposed, status.xcp.clone())
     }
 
+    /// Readiness and Interactive Generator state, without cloning Send rows.
+    pub(crate) fn interactive_status(
+        &self,
+    ) -> (
+        bool,
+        Option<canexus_core::transmit::interactive::InteractiveSnapshot>,
+    ) {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        (status.armed && !status.disposed, status.interactive.clone())
+    }
+
     /// Latest NMT operation without cloning the ordinary Send state.
     pub(crate) fn nmt_status(&self) -> crate::send_engine::nmt::Status {
         self.status
@@ -3385,6 +3396,14 @@ fn apply_safety_flags(
                 Some(bridge) => bridge.apply(engine, request, now),
                 None => engine.apply(request, now),
             }
+        } else if let TxCommand::Interactive(request) = request {
+            // Report the discarded command, or its widget waits forever.
+            engine.refuse_interactive(
+                request.serial,
+                canexus_core::transmit::interactive::InteractiveError::HostDenied(
+                    "Stop all was requested".into(),
+                ),
+            );
         }
     }
     if flags & SAFETY_DISARM != 0 {
@@ -4447,6 +4466,93 @@ mod tests {
                 Some((2, Err(InteractiveError::HostDenied(_))))
             )
         });
+        harness.finish();
+    }
+
+    /// Sending belongs to the capture worker. Nothing is drawn or polled here
+    /// between the commands, as with a hidden, minimized or stalled window.
+    #[test]
+    fn generator_frames_are_sent_and_stopped_without_the_gui() {
+        use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
+        use canexus_studio::interactive_generator_host::MeasurementIdentities;
+
+        let mut config = GeneratorConfig::default();
+        config.messages.push(MessageConfig {
+            id: "row".into(),
+            name: "Frame".into(),
+            group: None,
+            enabled: true,
+            channel: "body".into(),
+            can_id: u32::from(TEST_ID),
+            extended: false,
+            fd: false,
+            brs: false,
+            payload: vec![1, 2, 3],
+            mode: SendMode::Cyclic,
+            period_ms: 5,
+            delay_ms: 0,
+            repetitions: 0,
+            dbc: None,
+            waveform: None,
+        });
+        let channels = std::collections::BTreeMap::from([("body".to_owned(), ChannelId::new(1))]);
+        let mut harness = Harness::start();
+        harness.wait_for("readiness", |h| {
+            let (ready, snapshot) = h.tx.interactive_status();
+            ready && snapshot.is_some()
+        });
+        let tx = harness.tx.clone();
+        let send = |request| {
+            tx.send(TxCommand::Interactive(Box::new(request)))
+                .map_err(|error| format!("{error:?}"))
+        };
+        let snapshot = tx.interactive_status().1.unwrap();
+        let mut ids = MeasurementIdentities::new(snapshot.generation);
+        ids.register("widget", &config).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(harness.test_frames().is_empty(), "readiness sends nothing");
+
+        let rows = ["row".to_owned()];
+        ids.start(
+            &snapshot,
+            "widget",
+            &config,
+            &rows,
+            &channels,
+            |_| None,
+            send,
+        )
+        .unwrap();
+        // Longer than the two seconds after which a late look at the result
+        // used to stop every transmission of the measurement.
+        thread::sleep(Duration::from_millis(2_200));
+        let before = tx.status().totals;
+        harness.wait_for("cyclic frames", |h| h.test_frames().len() > 5);
+        let snapshot = tx.interactive_status().1.unwrap();
+        ids.reconcile(&snapshot);
+        assert_eq!(ids.notice("widget", "row"), None);
+        harness.wait_for("more frames", |h| h.tx.status().totals != before);
+
+        config.messages[0].payload = vec![9, 9, 9];
+        ids.update_running(&snapshot, "widget", &config, |_| None, send)
+            .unwrap();
+        harness.wait_for("changed payload", |h| {
+            h.test_frames()
+                .iter()
+                .any(|frame| frame.value.data() == [9, 9, 9])
+        });
+        ids.stop_removed(&snapshot, |_| false, send).unwrap();
+        harness.wait_for("stop", |h| {
+            h.tx.interactive_status()
+                .1
+                .unwrap()
+                .messages
+                .values()
+                .all(|status| {
+                    status.state == canexus_core::transmit::interactive::MessageState::Stopped
+                })
+        });
+        assert!(tx.status().armed, "only the widget's frames are stopped");
         harness.finish();
     }
 

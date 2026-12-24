@@ -8,6 +8,7 @@ use std::{
 };
 
 use canexus_project::{
+    interactive_generator::{GeneratorConfig, WIDGET_KIND as GENERATOR_KIND},
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
+    generator_panel::GeneratorWidget,
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
@@ -96,6 +98,7 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
+    Builtin::new(GENERATOR_KIND, "Interactive Generator"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
     Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
@@ -123,7 +126,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.canopen" => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
         "builtin.diagnostics" => ToolbarIcon::Pulse,
-        "builtin.send" => ToolbarIcon::Send,
+        "builtin.send" | GENERATOR_KIND => ToolbarIcon::Send,
         "builtin.trigger" => ToolbarIcon::Bolt,
         "builtin.bus_statistics" => ToolbarIcon::Bars,
         "builtin.access_audit" => ToolbarIcon::Shield,
@@ -290,6 +293,7 @@ enum View {
     Scripts,
     WriteConsole,
     Native(NativeWidget),
+    Generator(Box<GeneratorWidget>),
     Unavailable(String),
 }
 
@@ -322,6 +326,14 @@ impl Binding {
 
     pub(crate) fn icon(&self) -> ToolbarIcon {
         widget_icon(&self.instance.kind)
+    }
+
+    /// The Interactive Generator of this widget with the widget's identity.
+    pub(crate) fn generator(&mut self) -> Option<(&str, &mut GeneratorWidget)> {
+        match &mut self.view {
+            View::Generator(widget) => Some((&self.instance.id, widget)),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_inspector(&self) -> bool {
@@ -483,6 +495,9 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
+        GENERATOR_KIND => Ok(View::Generator(Box::new(GeneratorWidget::new(
+            GeneratorConfig::from_widget(instance)?,
+        )))),
         NATIVE_WIDGET_KIND => {
             let binding: NativeWidget =
                 serde_json::from_str(config).map_err(|error| error.to_string())?;
@@ -579,6 +594,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
+        View::Generator(widget) => widget.config().encode(),
         View::Scripts
         | View::WriteConsole
         | View::Stateless
@@ -645,6 +661,7 @@ fn projected_binding(
         | View::Scripts
         | View::WriteConsole
         | View::Native(_)
+        | View::Generator(_)
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_)
@@ -2312,6 +2329,20 @@ impl ProjectPages {
     }
     pub(crate) fn render_parts(&mut self) -> (&WorkspaceDefinition, &mut [Binding]) {
         (&self.model, &mut self.bindings)
+    }
+
+    /// Whether a widget exists on any page, shown or not.
+    pub(crate) fn contains_widget(&self, id: &str) -> bool {
+        self.model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .any(|widget| widget.id == id)
+            || self
+                .bindings
+                .iter()
+                .chain(self.detached.iter().flat_map(|page| &page.bindings))
+                .any(|binding| binding.instance.id == id)
     }
 
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
@@ -4990,6 +5021,58 @@ mod tests {
         let page = active_page(pages.model());
         assert!(page.minimized.is_empty());
         assert!(page.widgets.iter().all(|w| w.id != "trigger-1"));
+    }
+
+    #[test]
+    fn generator_widgets_exist_until_deleted_and_the_send_panel_stays_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let page = active_page(pages.model()).clone();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let command = builtin_add_command(&page, 0, GENERATOR_KIND, "Generator").unwrap();
+            let WorkspaceCommand::AddWidget { widget, .. } = &command else {
+                panic!("expected add command");
+            };
+            ids.push(widget.id.clone());
+            pages.apply(command).unwrap();
+        }
+        let generators = pages.bindings.iter_mut().filter_map(Binding::generator);
+        assert_eq!(generators.count(), 2, "independent instances");
+        // Its sequences, triggers and send lists have no replacement yet.
+        assert!(pages.bindings.iter().any(
+            |binding| binding.instance.kind == "builtin.send" && binding.panel() == Panel::Send
+        ));
+
+        // Neither minimizing nor another page counts as a removal.
+        pages
+            .apply(WorkspaceCommand::MinimizeWidget {
+                widget: ids[0].clone(),
+            })
+            .unwrap();
+        let other = pages.model().pages().iter().find(|p| p.id != page.id);
+        let other = other.unwrap().id.clone();
+        pages
+            .apply(WorkspaceCommand::SelectPage { page: other })
+            .unwrap();
+        assert!(ids.iter().all(|id| pages.contains_widget(id)));
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: ids[0].clone(),
+            })
+            .unwrap();
+        assert!(!pages.contains_widget(&ids[0]));
+        pages
+            .apply(WorkspaceCommand::RemovePage {
+                page: page.id,
+                discard_widgets: true,
+            })
+            .unwrap();
+        assert!(!pages.contains_widget(&ids[1]));
     }
 
     #[test]
