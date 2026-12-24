@@ -267,15 +267,14 @@ fn dbc_source(slot: &DbcSlot) -> String {
 
 /// Weak summary text of a message row.
 #[must_use]
-pub fn message_summary(message: &DbcMessageRef, scope: ChannelScope) -> String {
+pub fn message_summary(message: &DbcMessageRef) -> String {
     let mut text = format!(
-        "{} signals, {} bytes, {}",
+        "{} signals · {} bytes",
         message.message.signals.len(),
         message.message.length,
-        scope.label()
     );
     if let Some(cycle) = message.cycle_time {
-        text.push_str(&format!(", {} ms cycle", cycle.as_millis()));
+        text.push_str(&format!(" · {} ms", cycle.as_millis()));
     }
     text
 }
@@ -1477,7 +1476,7 @@ impl SignalWorkspace {
                 for meta in catalog {
                     let detail = meta.key.as_xcp().map_or_else(
                         || meta.key.source_label(),
-                        |key| format!("{} ch{}", key.source_label(), key.channel().get()),
+                        |key| format!("{} · {}", key.source_label(), channel_label(key.channel())),
                     );
                     let drag = binding_for_key(self.library.slots(), &meta.key).map(|binding| {
                         DragPayload::Measurement {
@@ -1605,27 +1604,7 @@ impl SignalWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         self.load_controls(ui);
-        if let Some(graphics) = &mut self.project_graphics {
-            let title = graphics
-                .active
-                .iter()
-                .find(|(panel, _, _)| Some(*panel) == graphics.target)
-                .map_or("No measurement widget on this page", |(_, title, _)| {
-                    title.as_str()
-                });
-            ui.horizontal(|ui| {
-                ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
-                    for (panel, title, _) in &graphics.active {
-                        ui.selectable_value(&mut graphics.target, Some(*panel), title);
-                    }
-                })
-                .response
-                .on_hover_text(format!(
-                    "Signal checkboxes edit the selected measurement widget. \
-                     Shared decoder budget: {MAX_OBJECTS} distinct signals."
-                ));
-            });
-        } else {
+        if self.project_graphics.is_none() {
             self.show_pending_bindings(ui);
         }
         let latest = self.latest_views();
@@ -1638,33 +1617,14 @@ impl SignalWorkspace {
                 &mut self.search,
                 "name, source, ID, unit, value label",
             );
-            ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
+            if let Some(graphics) = &mut self.project_graphics {
+                target_combo(ui, graphics);
+            }
+            ui.spacing_mut().item_spacing.x = Spacing::GutterLg.points();
+            ui.weak(format!("{selected} of {MAX_SELECTED} signals shown"))
+                .on_hover_text("Signals in the measurement widgets of this project.");
+            self.decoder_status(ui);
         });
-        if let Some(hub) = &self.hub {
-            // Decoder counters stay one compact line; details are in the hover.
-            let c = hub.counters();
-            let details = format!(
-                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
-                c.decoded_samples,
-                c.evicted_samples,
-                c.queue_dropped_frames,
-                c.queue_dropped_samples,
-                c.provider_dropped_samples,
-                c.foreign_samples,
-                c.decode_errors,
-                c.out_of_order,
-                c.clock_mismatch
-            );
-            let issues = decoder_issue_count(&c);
-            ui.horizontal(|ui| {
-                ui.weak(format!("Decoded {}", c.decoded_samples))
-                    .on_hover_text(&details);
-                if issues != 0 {
-                    ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
-                        .on_hover_text(&details);
-                }
-            });
-        }
         if let Some(message) = &self.message {
             ui.label(message);
         }
@@ -1765,6 +1725,32 @@ impl SignalWorkspace {
                 .map(str::to_owned);
         }
         self.apply(actions);
+    }
+
+    /// Decoder counters in one compact text; details are in the hover.
+    fn decoder_status(&self, ui: &mut egui::Ui) {
+        if let Some(hub) = &self.hub {
+            let c = hub.counters();
+            let details = format!(
+                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
+                c.decoded_samples,
+                c.evicted_samples,
+                c.queue_dropped_frames,
+                c.queue_dropped_samples,
+                c.provider_dropped_samples,
+                c.foreign_samples,
+                c.decode_errors,
+                c.out_of_order,
+                c.clock_mismatch
+            );
+            let issues = decoder_issue_count(&c);
+            ui.weak(format!("Decoded {}", c.decoded_samples))
+                .on_hover_text(&details);
+            if issues != 0 {
+                ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
+                    .on_hover_text(&details);
+            }
+        }
     }
 
     fn load_controls(&mut self, ui: &mut egui::Ui) {
@@ -2627,7 +2613,7 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
         return false;
     };
     let source = key.source_label();
-    let channel = format!("ch{} channel {}", key.channel().get(), key.channel().get());
+    let channel = format!("ch{} {}", key.channel().get(), channel_label(key.channel()));
     let route = format!(
         "0x{:X} 0x{:X}",
         key.request_id().raw(),
@@ -2658,6 +2644,48 @@ pub(crate) const DBC_FILTER: FileFilter = FileFilter {
     extensions: &["dbc"],
 };
 
+/// Channel name as in the Trace, `CAN 1` for channel 0.
+fn channel_label(channel: canexus_core::event::ChannelId) -> String {
+    ChannelScope::Channel(channel.get()).label()
+}
+
+/// Measurement widget that the signal checkboxes edit.
+fn target_combo(ui: &mut egui::Ui, graphics: &mut ProjectGraphics) {
+    let title = graphics
+        .active
+        .iter()
+        .find(|(panel, _, _)| Some(*panel) == graphics.target)
+        .map_or("No measurement widget on this page", |(_, title, _)| {
+            title.as_str()
+        });
+    ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
+        for (panel, title, _) in &graphics.active {
+            ui.selectable_value(&mut graphics.target, Some(*panel), title);
+        }
+    })
+    .response
+    .on_hover_text(format!(
+        "Signal checkboxes edit the selected measurement widget. \
+         Shared decoder budget: {MAX_OBJECTS} distinct signals."
+    ));
+}
+
+/// Least width of the CAN ID column. Extended IDs are wider and line up with
+/// each other.
+const MESSAGE_ID_WIDTH: f32 = 56.0;
+
+/// Chevron that expands or collapses the row it leads.
+fn row_toggle(ui: &mut egui::Ui, expanded: bool, name: &str) -> bool {
+    let side = ui.spacing().interact_size.y;
+    let (_, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    crate::trace_signals::paint_disclosure(ui, &response, expanded);
+    let action = if expanded { "Collapse" } else { "Expand" };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{action} {name}"))
+    });
+    response.on_hover_text("Expand or collapse").clicked()
+}
+
 fn scope_combo(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
@@ -2672,7 +2700,7 @@ fn scope_combo(
                 ui.selectable_value(
                     scope,
                     ChannelScope::Channel(channel),
-                    format!("channel {channel}"),
+                    ChannelScope::Channel(channel).label(),
                 );
             }
         })
@@ -2717,8 +2745,13 @@ fn row_ui(
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
+            let expanded = matches!(
+                rows.get(index + 1),
+                Some(Row::Message(s, _) | Row::Diagnostic(s, _)) if *s == slot_index
+            );
             dbc_header(
                 ui,
+                expanded,
                 slot_index,
                 slot,
                 slots.len(),
@@ -2753,15 +2786,7 @@ fn row_ui(
                 rows.get(index + 1),
                 Some(Row::Signal(s, m, _)) if *s == slot_index && *m == message_index
             );
-            if ds::button(
-                ui,
-                ButtonKind::Quiet,
-                if expanded { "−" } else { "+" },
-                true,
-            )
-            .on_hover_text("Expand or collapse")
-            .clicked()
-            {
+            if row_toggle(ui, expanded, &message_ref.message.name) {
                 actions.push(Action::ToggleMessage(id, message_ref.can_id));
             }
             let ext = if message_ref.can_id.is_extended() {
@@ -2769,7 +2794,11 @@ fn row_ui(
             } else {
                 ""
             };
-            ui.strong(format!("0x{:X}{ext}", message_ref.can_id.raw()));
+            // A fixed ID column, so the names line up.
+            let id_text = format!("0x{:X}{ext}", message_ref.can_id.raw());
+            let left = ui.cursor().left();
+            ui.monospace(id_text);
+            ui.add_space((left + MESSAGE_ID_WIDTH - ui.cursor().left()).max(0.0));
             let response = ui
                 .add(
                     egui::Button::selectable(selection.contains(index), &message_ref.message.name)
@@ -2779,8 +2808,9 @@ fn row_ui(
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
             });
-            ui.weak(message_summary(message_ref, slot.scope));
+            ui.weak(message_summary(message_ref));
             if let Some(description) = &message_ref.description {
+                ui.add_space(Spacing::GutterMd.points());
                 ui.weak(first_line(description))
                     .on_hover_text(&**description);
             }
@@ -2878,8 +2908,10 @@ fn row_ui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dbc_header(
     ui: &mut egui::Ui,
+    expanded: bool,
     index: usize,
     slot: &DbcSlot,
     count: usize,
@@ -2887,11 +2919,7 @@ fn dbc_header(
     project_owned: bool,
 ) {
     let id = slot.entry.id;
-    if ui
-        .small_button("[+/-]")
-        .on_hover_text("Expand or collapse")
-        .clicked()
-    {
+    if row_toggle(ui, expanded, &slot.entry.label) {
         actions.push(Action::ToggleDbc(id.get()));
     }
     let mut enabled = slot.enabled;
@@ -2912,45 +2940,22 @@ fn dbc_header(
         |path| path.display().to_string(),
     );
     ui.weak(format!(
-        "{} messages, {} signals",
+        "{} messages · {} signals",
         slot.entry.messages.len(),
         slot.entry.signal_count()
     ))
     .on_hover_text(format!("Source file: {source}"));
+    ui.add_space(Spacing::GutterMd.points());
     let mut scope = slot.scope;
     if project_owned {
         ui.weak(slot.scope.label())
             .on_hover_text("Manage assignments in Database");
-    } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
-        actions.push(Action::SetScope(id, scope));
-    }
-    if ui
-        .add_enabled(
-            !project_owned && index > 0,
-            small_icon_button(ToolbarIcon::ArrowUp, "Up"),
-        )
-        .on_hover_text("Higher priority wins ID collisions")
-        .clicked()
-    {
-        actions.push(Action::MoveUp(id));
-    }
-    if ui
-        .add_enabled(
-            !project_owned && index + 1 < count,
-            small_icon_button(ToolbarIcon::ArrowDown, "Down"),
-        )
-        .clicked()
-    {
-        actions.push(Action::MoveDown(id));
-    }
-    if ui
-        .add_enabled(
-            !project_owned,
-            small_icon_button(ToolbarIcon::Delete, "Remove"),
-        )
-        .clicked()
-    {
-        actions.push(Action::Remove(id));
+    } else {
+        if scope_combo(ui, ("scope", id.get()), &mut scope) {
+            actions.push(Action::SetScope(id, scope));
+        }
+        // Project DBCs are ordered and removed in the Database widget.
+        dbc_order_controls(ui, index, id, count, actions);
     }
     let diagnostics = slot.entry.diagnostics.len();
     if diagnostics > 0 || slot.entry.lossy_text {
@@ -2972,6 +2977,38 @@ fn dbc_header(
                 "unknown text encoding: some characters replaced",
             );
         }
+    }
+}
+
+/// Priority and removal of a manually loaded DBC.
+fn dbc_order_controls(
+    ui: &mut egui::Ui,
+    index: usize,
+    id: DbcSourceId,
+    count: usize,
+    actions: &mut Vec<Action>,
+) {
+    if ui
+        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .on_hover_text("Higher priority wins ID collisions")
+        .clicked()
+    {
+        actions.push(Action::MoveUp(id));
+    }
+    if ui
+        .add_enabled(
+            index + 1 < count,
+            small_icon_button(ToolbarIcon::ArrowDown, "Down"),
+        )
+        .clicked()
+    {
+        actions.push(Action::MoveDown(id));
+    }
+    if ui
+        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .clicked()
+    {
+        actions.push(Action::Remove(id));
     }
 }
 
@@ -3226,10 +3263,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         assert!(tooltip.starts_with(&format!("Defined in demo, line {}", engine.line)));
         assert!(tooltip.contains("Cycle time 300 ms"));
         assert!(tooltip.contains("Engine status of the demo ECU"));
-        assert_eq!(
-            message_summary(engine, ChannelScope::All),
-            "2 signals, 2 bytes, all channels, 300 ms cycle"
-        );
+        assert_eq!(message_summary(engine), "2 signals · 2 bytes · 300 ms");
         // Signal docs follow the signal order of the message.
         let throttle = engine.signal_doc(0).unwrap();
         assert!(throttle.line > engine.line);

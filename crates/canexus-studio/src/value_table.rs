@@ -780,7 +780,7 @@ fn edit_cells(
             .map_or_else(String::new, |value| value.to_string());
         let edit = ui
             .add(
-                egui::TextEdit::singleline(&mut draft)
+                ds::line_edit(&mut draft)
                     .id(id)
                     .font(TypographyRole::MonoMd.font())
                     .hint_text(hint)

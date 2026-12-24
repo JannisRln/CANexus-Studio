@@ -2133,7 +2133,7 @@ impl ProjectUi {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let width = (ui.available_width() - Spacing::GutterMd.points()).clamp(120.0, 320.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.recent_query)
+                    ds::line_edit(&mut self.recent_query)
                         .id_salt("recent-project-search")
                         .char_limit(128)
                         .desired_width(width)
