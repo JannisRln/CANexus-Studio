@@ -68,6 +68,8 @@ impl Entry {
 /// bound where the command is available.
 pub(crate) fn shortcut(id: CommandId) -> Option<&'static str> {
     match id {
+        CommandId::StartCapture => Some("F9"),
+        CommandId::StopCapture => Some("Shift+F9"),
         CommandId::SaveLayout => Some("Ctrl+S"),
         CommandId::NewProject => Some("Ctrl+N"),
         CommandId::OpenProject => Some("Ctrl+O"),

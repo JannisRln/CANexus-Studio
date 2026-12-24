@@ -23,6 +23,7 @@ mod hardware_source;
 mod import;
 mod inspector_diff;
 mod j1939_transport;
+mod measurement_keys;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -4985,6 +4986,14 @@ const SETUP_DEFAULT_SIZE: [f32; 2] = [980.0, 600.0];
 const SETUP_NAV_WIDTH: f32 = 200.0;
 const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
+/// Toolbar tooltip: the action and its key.
+fn command_tooltip(id: CommandId, name: &str) -> String {
+    match command_palette::shortcut(id) {
+        Some(keys) => format!("{name} ({keys})"),
+        None => name.to_owned(),
+    }
+}
+
 /// Title of the main window without a project.
 const APP_TITLE: &str = "CANexus Studio";
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
@@ -5618,7 +5627,9 @@ impl App {
                 None => entry,
             };
             ds::quiet_controls(ui);
+            // The name is the label without the key.
             ui.add_enabled(unavailable.is_none(), entry)
+                .accessible_name(label)
         } else {
             ui.add_enabled(unavailable.is_none(), egui::Button::new(label))
         };
@@ -5808,17 +5819,40 @@ impl App {
         });
     }
 
-    /// Ctrl+N / Ctrl+O open the matching form of the launcher or of the project
-    /// setup. Neither closes the open project.
-    fn project_shortcuts(&mut self, ctx: &egui::Context) {
-        // Never act behind a modal or while the user types in a field.
-        if self.about_open
+    /// A dialog or the palette that shortcuts must not act behind.
+    fn dialog_open(&self) -> bool {
+        self.about_open
             || self.discard_open
             || self.palette_open
             || self.shell_preferences.settings_open()
             || self.plugins.confirmation_open()
-            || ctx.text_edit_focused()
+    }
+
+    /// F9 starts and Shift+F9 stops the measurement, also while the user types.
+    /// Stop always works; Start replaces the previous measurement, so it does
+    /// not run behind a dialog. A key without effect says why.
+    fn measurement_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(id) = measurement_keys::take(ctx) else {
+            return;
+        };
+        let reason = if id == CommandId::StartCapture
+            && (self.dialog_open() || self.workspace_exit_pending)
         {
+            Some("Close the open dialog first.")
+        } else {
+            self.command_availability(id)
+        };
+        match reason {
+            Some(reason) => self.layout_message = Some(reason.to_owned()),
+            None => self.execute_command(id),
+        }
+    }
+
+    /// Ctrl+N / Ctrl+O open the matching form of the launcher or of the project
+    /// setup. Neither closes the open project.
+    fn project_shortcuts(&mut self, ctx: &egui::Context) {
+        // Never act behind a modal or while the user types in a field.
+        if self.dialog_open() || ctx.text_edit_focused() {
             return;
         }
         let (new, open) = ctx.input_mut(|input| {
@@ -5856,7 +5890,8 @@ impl App {
         label: &str,
     ) {
         let unavailable = self.command_availability(id);
-        let response = toolbar_icon(ui, icon, label, label, None, unavailable.is_none());
+        let tooltip = command_tooltip(id, label);
+        let response = toolbar_icon(ui, icon, label, &tooltip, None, unavailable.is_none());
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {
@@ -5883,7 +5918,7 @@ impl App {
             reserve,
             None,
             name,
-            name,
+            &command_tooltip(id, name),
             accent,
             unavailable.is_none(),
         );
@@ -9526,6 +9561,7 @@ impl eframe::App for App {
             self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
         }
+        self.measurement_shortcuts(ui.ctx());
         if self.project_first && !self.workspace_exit_pending {
             self.project_shortcuts(ui.ctx());
         }
@@ -10171,6 +10207,7 @@ impl eframe::App for App {
                     viewport,
                     builder,
                     |ui, class| {
+                        measurement_keys::note(ui.ctx());
                         if ui.input(|input| input.viewport().close_requested()) {
                             if busy {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11822,6 +11859,44 @@ mod tests {
         palette.execute_command(CommandId::StopCapture);
         stop_and_join(&mut buttons);
         stop_and_join(&mut palette);
+    }
+
+    #[test]
+    fn f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs() {
+        let press = |app: &mut App, modifiers| {
+            let input = egui::RawInput {
+                events: vec![measurement_keys::key_event(modifiers)],
+                ..Default::default()
+            };
+            // A new context has no held key from the previous press.
+            run_ui_frame(&egui::Context::default(), input, |ui| {
+                app.measurement_shortcuts(ui.ctx());
+            });
+        };
+        let mut app = App::new(false, None);
+        app.about_open = true;
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(app.capture.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Close the open dialog first.")
+        );
+
+        app.about_open = false;
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(app.capture.is_some());
+        // A second Start keeps the running measurement and says why.
+        press(&mut app, egui::Modifiers::NONE);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Capture is already running.")
+        );
+
+        // Stop also works behind a dialog.
+        app.about_open = true;
+        press(&mut app, egui::Modifiers::SHIFT);
+        assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
+        stop_and_join(&mut app);
     }
 
     #[test]
