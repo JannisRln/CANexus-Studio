@@ -1,5 +1,17 @@
 # Implementation status
 
+## DEV-025 / DEV-032 — Recording and replay with fewer steps (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: work on the UX/UI and, where useful, on open PRs); branch `claude/nice-faraday-9icb69`; base `71d7e972`. Owned scope: `recording_ui.rs`, `recording_ui/replay.rs` (new), `recording_controller.rs` (folder name), `trigger_panel.rs`, `write_console.rs`, the recording commands, the palette entries and the empty Trace text in `main.rs`. [DEV-DEC-088](DECISIONS.md). REQ-UX-024 (partial), REQ-CMD-006.
+- Integrates [#571](https://github.com/JannisRln/canexus-studio/pull/571) (`e3ff185e`) and [#572](https://github.com/JannisRln/canexus-studio/pull/572) (`54c4ec80`) unchanged by merge, so that CI runs on both together with the current `main`. This session read both diffs without a blocking finding; that is not an independent review of this branch.
+- Implemented, recording: Record starts at once and names its destination in the tooltip. The status bar offers the finished recording with "Open"; "Open recording…" goes straight to the file dialog. Start, stop, open and open last recording are commands in the palette and the menus. Folders are named by the local start time. The Write Console names the folder, the frames and any loss.
+- Implemented, replay bar: one row instead of three; range and source details open on demand; it wraps in narrow windows.
+- Implemented, Trigger: an empty state explains the widget, empty result lists are hidden, limits are collapsed.
+- Implemented, Trace and palette: an empty Trace says what to do or why it is empty. Asking the palette to add a widget that exists once per page shows the open one.
+- Local evidence (Linux, 2026-12-25, #571 and #572 included): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3127 passed, 0 failed, 71 ignored; `test_x11_workflow.py --project-start` passed. `--setup-workflow` and `--trace-filters` did not finish in this container; `--setup-workflow` fails there with unchanged `main` as well (no AT-SPI answer during a measurement with software rendering), `--trace-filters` was not compared. CI has to show both. Native look under Xvfb with the demo project, dark compact and light comfortable at 1440×900, replay bar also at 760 points.
+- Limits: recordings still go to the temporary directory of the system by default. While a recording is open, the status bar shows "Capturing" with the counters of the replay view (0) although the measurement continues underneath; this was so before.
+- Remaining: CI for this branch, a native Windows check, a long recording on real hardware.
+
 ## DEV-044 / DEV-025 — XCP Array, limits and undo for calibration (2026-12-25)
 
 - In Progress; owner/session: Claude Code session (owner request: limits and undo in the Calibration Table, a widget for arrays and data blocks); branch `claude/relaxed-lamport-u57im3`; base `7b8a5ea2`. Owned scope: `xcp/calibration/block.rs` in the Core, `xcp_limits.rs` in `canexus-project`, `send_engine/xcp/block.rs`, `project_pages/xcp/{array,array/*,blocks,history,limits}.rs`, `design_system/heartbeat.rs` (all new), `value_table.rs`, `project_pages/xcp/{calibration,measure,dynamic}.rs`, `Access::Aggregate` in the signal engine, demo firmware and `demo-project-v8`. [DEV-DEC-087](DECISIONS.md); REQ-XCP-ELF-004, REQ-XCP-UX-006/007/009/012, REQ-CAL-006/011 (partial).

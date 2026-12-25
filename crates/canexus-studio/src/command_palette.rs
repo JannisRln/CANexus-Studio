@@ -14,6 +14,8 @@ pub(crate) enum Action {
     OpenPage(String),
     /// Add a built-in widget kind to the active page of the main window.
     AddWidget(&'static str),
+    /// Bring the only widget of a kind to the front, once it is on the page.
+    ShowWidget(crate::Panel),
 }
 
 /// Sections of the list, in display order.
@@ -82,7 +84,11 @@ fn category(id: CommandId) -> Category {
         CommandId::StartCapture
         | CommandId::StopCapture
         | CommandId::DiscardMeasurement
-        | CommandId::StopAllTransmit => Category::Measurement,
+        | CommandId::StopAllTransmit
+        | CommandId::StartRecording
+        | CommandId::StopRecording
+        | CommandId::OpenRecording
+        | CommandId::OpenLastRecording => Category::Measurement,
         CommandId::SaveLayout
         | CommandId::RestoreLayout
         | CommandId::NewProject
@@ -112,7 +118,12 @@ fn category(id: CommandId) -> Category {
 pub(crate) fn icon(id: CommandId) -> ToolbarIcon {
     match id {
         CommandId::StartCapture => ToolbarIcon::Start,
-        CommandId::StopCapture | CommandId::StopAllTransmit => ToolbarIcon::Stop,
+        CommandId::StopCapture | CommandId::StopAllTransmit | CommandId::StopRecording => {
+            ToolbarIcon::Stop
+        }
+        CommandId::StartRecording => ToolbarIcon::Record,
+        CommandId::OpenRecording => ToolbarIcon::Import,
+        CommandId::OpenLastRecording => ToolbarIcon::Reveal,
         CommandId::DiscardMeasurement => ToolbarIcon::Delete,
         CommandId::SaveLayout => ToolbarIcon::Save,
         CommandId::RestoreLayout | CommandId::ResetPanels => ToolbarIcon::Reset,
