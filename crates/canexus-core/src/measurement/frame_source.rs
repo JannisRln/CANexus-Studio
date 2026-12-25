@@ -100,14 +100,15 @@ impl CanopenSignalKey {
         format!("{prefix}PDO{}", self.0.pdo)
     }
 
-    /// Human-readable source label, not an identity.
+    /// Human-readable source label, not an identity. Channels count from
+    /// `CAN 1`, as in the Trace.
     #[must_use]
     pub fn source_label(&self) -> String {
         format!(
-            "CANopen node {} {} / ch{}",
+            "CANopen node {} {} / {}",
             self.0.node,
             self.pdo_label(),
-            self.0.channel
+            super::runtime::catalog::ChannelScope::Channel(self.0.channel).label()
         )
     }
 
@@ -176,7 +177,7 @@ mod tests {
     fn canopen_identity_is_bounded_and_keeps_every_field() {
         let key = CanopenSignalKey::new(signal()).unwrap();
         assert_eq!(key.signal(), &signal());
-        assert_eq!(key.source_label(), "CANopen node 5 TPDO1 / ch1");
+        assert_eq!(key.source_label(), "CANopen node 5 TPDO1 / CAN 2");
         let invalid: [fn(&mut CanopenSignal); 8] = [
             |s| s.resource.clear(),
             |s| s.resource = "x".repeat(MAX_CANOPEN_TEXT + 1),

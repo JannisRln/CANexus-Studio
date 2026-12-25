@@ -55,6 +55,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod system_diagnostics;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_change;
@@ -6381,161 +6382,30 @@ impl App {
             return;
         }
         let recording = self.recording.recording_view();
+        let hardware = self
+            .capture
+            .as_ref()
+            .map(Capture::hardware_statuses)
+            .unwrap_or_default();
         let mut open = self.developer_diagnostics_open;
         egui::Window::new("System Diagnostics")
             .id(egui::Id::unique("developer-diagnostics"))
             .open(&mut open)
-            .default_width(550.0)
-            .default_height(420.0)
+            .default_width(660.0)
+            .default_height(560.0)
             .vscroll(true)
             .show(ctx, |ui| {
-                ui.label(format!("Trace source generation: {}", snapshot.epoch));
-                ui.label("Capture counters are session-wide unless marked per channel.");
-                if self.recording.is_offline_open() {
-                    ui.label("Trace is offline. Channel statistics and recording counters below describe the last or current live measurement, not this file.");
-                }
-                ui.separator();
-                ui.heading("CAN bus — live channel statistics");
-                if self.bus_stats.channels.is_empty() {
-                    ui.label("No channel statistics available.");
-                }
-                for channel in &self.bus_stats.channels {
-                    ui.strong(format!("CAN {} — {}", u64::from(channel.channel) + 1, channel.label));
-                    ui.label(format!("Received: {} · TX echoes: {}", channel.rx_total, channel.tx_total));
-                    if let Some(controller) = channel.controller {
-                        ui.label(format!("CAN error frames: {}", controller.error_frames));
-                        if controller.chip_state_reports == 0 {
-                            ui.label("TEC / REC: not reported");
-                        } else {
-                            ui.label(format!("TEC: {} · REC: {}", controller.tx_errors, controller.rx_errors));
-                        }
-                        ui.label(format!("Controller state: {:?} · Driver overflow reports: {}", controller.state, controller.driver_overflow_reports));
-                    } else {
-                        ui.label("Controller error counters and driver overflow reports unavailable.");
-                    }
-                }
-                ui.separator();
-                ui.heading("Capture integrity");
-                ui.label(format!("Accepted frames: {}", snapshot.accepted));
-                ui.label(format!("Capture receiver drops: {}", snapshot.receiver_loss));
-                ui.label(format!("Memory rejected frames: {}", snapshot.rejected));
-                ui.label(format!("Bus event queue drops: {}", snapshot.bus_events.upstream_dropped));
-                ui.separator();
-                ui.heading("Queue monitoring");
-                if let Some(pressure) = snapshot.pressure {
-                    queue_progress(
-                        ui,
-                        "Trace receiver (batches)",
-                        pressure.queue_pending_batches,
-                        pressure.queue_capacity_batches,
-                        Some(pressure.queue_peak_batches),
-                    );
-                    ui.label(format!(
-                        "Pending observations: {} · Overflow observations: {}",
-                        pressure.queue_pending_events, pressure.queue_overflow_events
-                    ));
-                    capture_pressure_status(ui, pressure);
-                } else {
-                    ui.label("Trace receiver queue: N/A (no capture snapshot)");
-                }
-                let hardware = self
-                    .capture
-                    .as_ref()
-                    .map(Capture::hardware_statuses)
-                    .unwrap_or_default();
-                if hardware.is_empty() {
-                    ui.label("Hardware queue samples: N/A (no active hardware capture)");
-                }
-                for channel in hardware {
-                    let name = format!("CAN {}", u64::from(channel.desktop_channel) + 1);
-                    let queue = channel.bus_event_queue;
-                    queue_progress(
-                        ui,
-                        &format!("{name} bus-event hand-off (events)"),
-                        queue.pending,
-                        queue.capacity,
-                        Some(queue.peak),
-                    );
-                    ui.label(format!("Dropped bus events: {}", queue.dropped));
-                    if let Some(last) = queue.last_overflow {
-                        ui.label(format!(
-                            "Last overflow: {:.1} s ago",
-                            last.elapsed().as_secs_f64()
-                        ));
-                    }
-                    if let Some(relay) = channel.relay_queue {
-                        queue_progress(
-                            ui,
-                            &format!("{name} capture relay (batches)"),
-                            relay.pending_batches,
-                            relay.capacity_batches,
-                            Some(relay.peak_batches),
-                        );
-                        ui.label(format!(
-                            "Relay overflow observations: {}",
-                            relay.overflow_events
-                        ));
-                    }
-                    ui.label(format!(
-                        "{name} driver RX FIFO depth: N/A · overflow reports: {}",
-                        channel.health.driver_overflow_reports
-                    ));
-                }
-                if recording.phase == recording_controller::RecordingPhaseView::Recording
-                    && recording.counters_known
-                {
-                    let queue = recording.counters.queue;
-                    queue_progress(
-                        ui,
-                        "Recorder writer (batches)",
-                        queue.queued_batches,
-                        queue.capacity_batches,
-                        None,
-                    );
-                    ui.label(format!(
-                        "Recording lost: {} · rejected: {}",
-                        recording.counters.lost, recording.counters.rejected
-                    ));
-                } else {
-                    ui.label("Recorder writer queue: N/A (no live sample)");
-                }
-                if let Some(spill) = &snapshot.spill {
-                    let stats = spill.stats();
-                    ui.label(format!(
-                        "Trace disk spill: {} queued batches · {} dropped events",
-                        stats.queued_batches, stats.dropped_events
-                    ));
-                    ui.label("Spill queue peak and capacity: N/A");
-                }
-                ui.label("Decoder and protocol queue depth: N/A where not instrumented.");
-                ui.label(self.managed_ram_text());
-                ui.label("Capture drops are not CAN errors. Timestamps refer to lost observations, not the instant of loss. Channel is shown only when unambiguous.");
-                for (title, loss) in [
-                    ("Last producer rejection", snapshot.last_rejection),
-                    ("Last receiver loss", snapshot.last_receiver_loss),
-                ] {
-                    if let Some(loss) = loss {
-                        ui.strong(title);
-                        ui.label(loss_details_text(loss));
-                    }
-                }
-                ui.separator();
-                ui.heading("Trace history — retention, not capture loss");
-                ui.label(format!("Retained frames: {} · Evicted frames: {}", snapshot.retained, snapshot.evicted));
-                ui.label(format!("Retained bus events: {} · Evicted bus events: {}", snapshot.bus_events.events.len(), snapshot.bus_events.evicted));
-                if snapshot.replay_page_probe.is_some() {
-                    ui.label("Recorded bus-event overview is independent of the playback position. Earlier records remain on disk.");
-                }
-                if let Some(spill) = &snapshot.spill {
-                    ui.label(spill_ui::health_text(&spill.stats()));
-                }
-                ui.separator();
-                ui.heading("Recorder — independent of Trace");
-                ui.label(recording_ui::recording_status_text(&recording));
-                if let Some(error) = &recording.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                ui.label("Driver overflow reports are reports, not a count of lost frames.");
+                system_diagnostics::show(
+                    ui,
+                    &system_diagnostics::View {
+                        snapshot,
+                        channels: &self.bus_stats,
+                        hardware: &hardware,
+                        recording: &recording,
+                        offline: self.recording.is_offline_open(),
+                        managed_ram: self.managed_ram_text(),
+                    },
+                );
             });
         self.developer_diagnostics_open = open;
     }
@@ -10693,39 +10563,6 @@ fn capture_pressure_text(pressure: CapturePressure) -> String {
 
 fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
     ui.label(capture_pressure_text(pressure));
-}
-
-/// A bounded queue sample. Full occupancy is not itself a loss count.
-fn queue_progress(
-    ui: &mut egui::Ui,
-    label: &str,
-    pending: usize,
-    capacity: usize,
-    peak: Option<usize>,
-) {
-    ui.strong(label);
-    if capacity == 0 {
-        ui.label("N/A");
-        return;
-    }
-    let fraction = pending as f32 / capacity as f32;
-    let color = if pending >= capacity {
-        StatusKind::Error.foreground(ui.visuals())
-    } else if fraction >= 0.8 {
-        StatusKind::Warning.foreground(ui.visuals())
-    } else {
-        StatusKind::Success.foreground(ui.visuals())
-    };
-    ui.add(
-        egui::ProgressBar::new(fraction.min(1.0))
-            .fill(color)
-            .text(format!("{pending} / {capacity}")),
-    );
-    if let Some(peak) = peak {
-        ui.label(format!("Peak: {peak} / {capacity}"));
-    } else {
-        ui.label("Peak: N/A");
-    }
 }
 
 fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
