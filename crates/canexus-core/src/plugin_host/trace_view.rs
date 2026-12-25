@@ -4,8 +4,16 @@
 //! rows. The host keeps table rendering, virtualization, filtering,
 //! sorting, selection, time navigation, themes, persistence and
 //! authorization. Descriptors are bounded, validated against the live
-//! manifest and carry only typed references to host-owned fields and to
-//! existing bounded plugin actions. This is not a frozen SDK or ABI.
+//! manifest and carry only typed references to host-owned fields, typed
+//! plugin-computed columns and existing bounded plugin actions. This is not
+//! a frozen SDK or ABI.
+
+mod rows;
+
+pub use rows::{
+    Value, ValueColumn, ValueKind, MAX_ROWS, MAX_ROWS_REQUEST_BYTES, MAX_VALUE_COLUMNS,
+    MAX_VALUE_TEXT, ROWS_ACTION,
+};
 
 use super::{
     panel::{self, live_manifest},
@@ -47,6 +55,10 @@ pub enum Error {
     UnknownView,
     UnknownAction,
     InvalidReply,
+    /// Plugin-computed columns need the declared `receive_capture` capability.
+    MissingRowCapability,
+    /// No frames, too many frames, or a view without plugin columns.
+    InvalidRowRequest,
 }
 
 impl From<HostError> for Error {
@@ -115,13 +127,79 @@ pub enum Summary {
     All,
 }
 
+/// Where the values of a column come from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// A field the host computes, sorts and filters.
+    Field(Field),
+    /// A typed value the plugin computes per frame.
+    Value(ValueColumn),
+}
+
+/// JSON form: `{"field":"name"}` or `{"value":{"id":...,"kind":...}}`, each
+/// with a `title` that is optional only for host fields.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawColumn", into = "RawColumn")]
 pub struct Column {
-    pub field: Field,
-    /// Optional header override; the host label is used otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Source,
+    /// Header text; a host field without one uses the host label.
     pub title: Option<String>,
+}
+
+impl Column {
+    /// The referenced host field, if the plugin does not compute the value.
+    #[must_use]
+    pub const fn field(&self) -> Option<Field> {
+        match self.source {
+            Source::Field(field) => Some(field),
+            Source::Value(_) => None,
+        }
+    }
+
+    fn applies_in(&self, mode: Mode) -> bool {
+        mode == Mode::Fixed || !self.field().is_some_and(Field::fixed_only)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field: Option<Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<ValueColumn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+impl TryFrom<RawColumn> for Column {
+    type Error = &'static str;
+
+    fn try_from(raw: RawColumn) -> Result<Self, Self::Error> {
+        let source = match (raw.field, raw.value) {
+            (Some(field), None) => Source::Field(field),
+            (None, Some(value)) => Source::Value(value),
+            _ => return Err("a column needs exactly one of `field` and `value`"),
+        };
+        Ok(Self {
+            source,
+            title: raw.title,
+        })
+    }
+}
+
+impl From<Column> for RawColumn {
+    fn from(column: Column) -> Self {
+        let (field, value) = match column.source {
+            Source::Field(field) => (Some(field), None),
+            Source::Value(value) => (None, Some(value)),
+        };
+        Self {
+            field,
+            value,
+            title: column.title,
+        }
+    }
 }
 
 /// A checked row context action. Only an explicit user request invokes it,
@@ -163,7 +241,7 @@ impl View {
     pub fn columns_in(&self, mode: Mode) -> impl Iterator<Item = &Column> {
         self.columns
             .iter()
-            .filter(move |column| mode == Mode::Fixed || !column.field.fixed_only())
+            .filter(move |column| column.applies_in(mode))
     }
 }
 
@@ -189,13 +267,26 @@ fn validate_view(view: &View, actions: &[super::Action<'_>]) -> Result<(), Error
         return Err(Error::InvalidView);
     }
     let mut fields = BTreeSet::new();
+    let mut values = BTreeSet::new();
     if view.columns.is_empty() || view.columns.len() > MAX_COLUMNS {
         return Err(Error::InvalidColumn);
     }
     for column in &view.columns {
-        if !fields.insert(column.field) || column.title.as_deref().is_some_and(|t| !valid_text(t)) {
+        let valid = match &column.source {
+            Source::Field(field) => fields.insert(*field),
+            Source::Value(value) => {
+                value.valid() && column.title.is_some() && values.insert(value.id.as_str())
+            }
+        };
+        if !valid || column.title.as_deref().is_some_and(|t| !valid_text(t)) {
             return Err(Error::InvalidColumn);
         }
+    }
+    if values.len() > MAX_VALUE_COLUMNS {
+        return Err(Error::InvalidColumn);
+    }
+    if !values.is_empty() && rows::rows_action(actions).is_none() {
+        return Err(Error::InvalidAction);
     }
     // Every declared mode must still show at least one column.
     if view
@@ -218,6 +309,7 @@ fn validate_view(view: &View, actions: &[super::Action<'_>]) -> Result<(), Error
             || !ids.insert(item.id.as_str())
             || !valid_text(&item.label)
             || item.action == DESCRIBE_ACTION
+            || item.action == ROWS_ACTION
             || item.action == panel::DESCRIBE_ACTION
             || item.request.len() > MAX_ACTION_BYTES
             || item.request.len() > declared.max_request_bytes
@@ -297,11 +389,19 @@ impl Catalog {
             &[],
             &mut bytes,
         )?;
+        let views = validate(&bytes[..size], manifest.actions)?;
+        if !manifest.capabilities.receive_capture
+            && views
+                .iter()
+                .any(|view| view.value_columns().next().is_some())
+        {
+            return Err(Error::MissingRowCapability);
+        }
         Ok(Some(Self {
             origin: Some((project, instance)),
             plugin_id: manifest.id.to_owned(),
             plugin_version: manifest.version,
-            views: validate(&bytes[..size], manifest.actions)?,
+            views,
         }))
     }
 

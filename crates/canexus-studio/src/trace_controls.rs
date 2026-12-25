@@ -53,6 +53,14 @@ pub(crate) enum Column {
     /// Comparison of the row's frame with the view's pinned comparison
     /// reference (REQ-TRACE-069); drawn only while a reference is set.
     Reference,
+    /// Typed column the active plugin view computes (REQ-TRACE-067):
+    /// position among the view's plugin columns. Never part of a saved
+    /// layout; neither sortable nor filterable.
+    #[serde(skip)]
+    Plugin {
+        index: u8,
+        numeric: bool,
+    },
 }
 
 impl Column {
@@ -78,6 +86,7 @@ impl Column {
                 | Self::Status
                 | Self::Change
                 | Self::Reference
+                | Self::Plugin { .. }
         )
     }
 
@@ -86,7 +95,12 @@ impl Column {
     pub(crate) fn sortable(self) -> bool {
         !matches!(
             self,
-            Self::Interpretation | Self::Age | Self::Status | Self::Change | Self::Reference
+            Self::Interpretation
+                | Self::Age
+                | Self::Status
+                | Self::Change
+                | Self::Reference
+                | Self::Plugin { .. }
         )
     }
 }
@@ -640,7 +654,8 @@ impl ModeControls {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => {}
+            | Column::Reference
+            | Column::Plugin { .. } => {}
         }
         self.follow = false;
     }
@@ -665,7 +680,8 @@ impl ModeControls {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => {}
+            | Column::Reference
+            | Column::Plugin { .. } => {}
         }
     }
 
@@ -689,7 +705,8 @@ impl ModeControls {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => return false,
+            | Column::Reference
+            | Column::Plugin { .. } => return false,
         };
         !text.trim().is_empty()
     }
@@ -752,7 +769,8 @@ impl ModeControls {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => return None,
+            | Column::Reference
+            | Column::Plugin { .. } => return None,
         })
     }
 
@@ -795,7 +813,8 @@ impl ModeControls {
             | Column::Age
             | Column::Status
             | Column::Change
-            | Column::Reference => None,
+            | Column::Reference
+            | Column::Plugin { .. } => None,
         }
     }
 
@@ -964,7 +983,8 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         | Column::Age
         | Column::Status
         | Column::Change
-        | Column::Reference => Some(event.id.sequence),
+        | Column::Reference
+        | Column::Plugin { .. } => Some(event.id.sequence),
     }
 }
 

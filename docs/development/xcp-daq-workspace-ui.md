@@ -103,7 +103,7 @@ ECU setup has no firmware identity check.
 
 ## XCP Array
 
-Widgets > XCP > XCP Array (kind `builtin.xcp.array`, DEV-DEC-086). It shows one
+Widgets > XCP > XCP Array (kind `builtin.xcp.array`, DEV-DEC-087). It shows one
 array, table or structure of an ECU as a grid. The demo project contains one
 for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
 

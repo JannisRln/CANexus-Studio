@@ -9,6 +9,7 @@ example packaging tool).
 
     python build.py protocol out/org.canexus.sdk.protocol
     python build.py panel out/org.canexus.sdk.panel
+    python build.py trace-view out/org.canexus.sdk.trace-view
     python build.py format out/org.canexus.sdk.format
     python -m unittest discover -s tests -v
 
@@ -64,6 +65,47 @@ quality 0 uncorrelated/1 estimated/2 synchronized/3 discontinuous.
 Chunks contain at most 256 records and 1 MiB. Never cast to packed structs.
 The helper checks framing before exposing records, not all CAN semantics.
 
+### Trace Views
+A panel plugin can add its own views to the Trace widget. The host owns the
+table (drawing, virtualization, selection, theme, persistence) and the user
+picks the view in the profile selector of a Trace. No panel type is required:
+a plugin with `trace_view.describe` may omit `panel.describe`.
+
+`trace_view.describe` (no request) returns UTF-8 JSON:
+
+    {"schema_version":1,"views":[{"id":"checksum","title":"XOR checksum",
+     "settings_version":1,"modes":["fixed","chronological"],"columns":[
+      {"field":"id"},
+      {"value":{"id":"supply","kind":"number","unit":"V","decimals":2},"title":"Supply"}]}]}
+
+A column is either a host `field` (sequence, time, delta, channel, direction,
+id, name, format, flags, dlc, length, data, count, cycle, interpretation, age,
+status) or a `value` the plugin computes. `kind` is boolean, integer, number or
+text; `unit` and, for number, `decimals` (0–9) only affect presentation. A value
+column needs a `title`. Optional per view: `summary` (none, selected, all) and
+`actions` for the row menu. Bounds: 8 views, 24 columns, 8 of them values, 16 KiB.
+
+Value columns need the `receive_capture` capability (therefore ABI 2 and an
+exported `cx_plugin_capture`) and the action `trace_view.rows` with
+max_request_bytes of at least 8186. Its request is the view ID (u16 length,
+UTF-8) followed by one CXB2 CAN chunk with at most 64 frames whose source,
+generation, subscription and counters are zero. The reply holds one array per
+frame, in request order, with one cell per value column, in descriptor order:
+
+    {"rows":[[12.0],[null],[{"invalid":"too short"}]]}
+
+`null` means not applicable, `{"invalid":"reason"}` an invalid value. Text is at
+most 256 bytes without control characters. A reply with a wrong count or type is
+rejected as a whole. Compute each value from its frame alone: only displayed
+frames are sent, in any order, possibly repeated or never. Results are cached
+until another command of the plugin runs. Use DBC signals or `interpretation`
+for what a DBC can express. Computed columns cannot be sorted or filtered.
+
+Activating a plugin that declares the capability gives it the displayed frames;
+the user is not asked again. No subscription is opened for a panel plugin.
+See `examples/trace_view_fixture.h`, `cx_trace_rows_open` in
+`include/canexus_trace_view.h` and `trace_rows` in the Rust helper crate.
+
 ### Examples and limitations
 The passive protocol counts CAN ID 0x123 and reads its last first byte.
 The panel returns two toolkit-neutral schema-1 text widgets via panel.describe;
@@ -99,7 +141,7 @@ audit the unsafe C entry points separately (including panic containment).
 
 ### Host integration acceptance
 
-The dedicated SDK workflow builds the six packages independently, then runs
+The dedicated SDK workflow builds the example packages independently, then runs
 `crates/canexus-plugin-native/tests/sdk_preview.rs` against those artifacts.
 It exercises package install/discovery/integrity, deny-by-default trust,
 explicit approval, native module negotiation and negative fixtures, revocation,
@@ -107,7 +149,7 @@ and the actual scoped host protocol and panel dispatch paths. This is headless
 integration, not desktop Plugin Manager UI or native docking acceptance.
 
     # CANEXUS_SDK_PACKAGES must point to a trusted absolute directory
-    # containing the six packages, one subdirectory per example name.
+    # containing these packages, one subdirectory per example name.
     cargo test --locked -p canexus-plugin-native --test sdk_preview -- --ignored
 
 Only execute the included trusted test fixtures. The existing native crate's

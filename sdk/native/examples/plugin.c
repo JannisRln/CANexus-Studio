@@ -70,6 +70,9 @@ static int action_is(const uint8_t *p, uint32_t n, const char *name) {
 #ifdef CX_EXAMPLE_MEASUREMENT
 #include "measurement_fixture.h"
 #endif
+#ifdef CX_EXAMPLE_TRACE
+#include "trace_view_fixture.h"
+#endif
 
 #ifndef CX_OMIT_INVOKE
 cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
@@ -82,6 +85,12 @@ cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
     if (request_len && !request) return CX_ERR_ARGUMENT;
 #if defined(CX_EXAMPLE_MEASUREMENT)
     return measurement_command(s, action, action_len, request, request_len, reply, capacity, written);
+#elif defined(CX_EXAMPLE_TRACE)
+    if (action_is(action, action_len, "trace_view.describe") && !request_len)
+        return write_reply((const uint8_t *)trace_views, sizeof trace_views - 1,
+                           reply, capacity, written);
+    if (action_is(action, action_len, "trace_view.rows"))
+        return trace_rows(request, request_len, reply, capacity, written);
 #elif CX_EXAMPLE_KIND == 1
     if (action_is(action, action_len, "sample.read") && !request_len) {
         uint8_t bytes[9];

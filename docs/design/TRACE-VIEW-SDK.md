@@ -2,6 +2,8 @@
 
 Status: owner-directed review design, not frozen ABI or implementation evidence. Normative: REQ-TRACE-067/068/072, REQ-PLG-012, ADR-009/012/013/014, DEV-017/026. Reuse experimental `plugin_host::trace_view`, `trace_view.describe`, `Binding` and panel-session worker from #454 if integrated; no second plugin runtime. Inspected PR describes v1 (8 views, 24 columns, 8 actions, 16 KiB descriptor, 4 KiB action request/reply/settings), 17 host-owned fields, fixed action payloads, Ready/MissingProvider/MissingView/IncompatibleSettings. Prototype limits, not frozen guarantees. Do not silently relax fixed action payload or expose row data.
 
+> Experimental state since 2026-12-22 ([DEV-DEC-086](../development/DECISIONS.md)): a view may also declare typed value columns that the plugin computes for displayed frames (`trace_view.rows`). The contract as implemented is described in the [native SDK README](../../sdk/native/README.md#trace-views). Filters, sorting and grouping by such values, hierarchies, settings editing and status/detail descriptors remain design only.
+
 ## Roles and descriptors
 
 | Role | Contribution | Host responsibility |

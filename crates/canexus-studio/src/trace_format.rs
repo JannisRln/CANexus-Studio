@@ -424,6 +424,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
     /// Pinned comparison reference of the view (REQ-TRACE-069).
     pub(crate) reference: Option<&'a canexus_core::event::Observed<canexus_core::can::CanFrame>>,
+    /// Computed columns of the drawn plugin view (REQ-TRACE-067).
+    pub(crate) plugin: Option<crate::trace_values::PluginCells<'a>>,
     /// XCP routes of the project's ECUs, for names without a DBC message.
     pub(crate) xcp: &'a [crate::xcp_names::Route],
 }
@@ -445,6 +447,7 @@ impl Default for ViewContext<'_> {
             timing: None,
             choices: &[],
             reference: None,
+            plugin: None,
             xcp: &[],
         }
     }

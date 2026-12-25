@@ -196,6 +196,26 @@ impl<'a> CaptureChunk<'a> {
     }
 }
 
+/// Frames of one `trace_view.rows` request.
+pub const MAX_TRACE_ROWS: u32 = 64;
+
+/// Split a `trace_view.rows` request into its view ID and CAN frames. The
+/// chunk names no source, session or counters.
+pub fn trace_rows(request: &[u8]) -> Result<(&str, CaptureChunk<'_>), Error> {
+    let (length, rest) = request
+        .split_first_chunk::<2>()
+        .ok_or(Error::InvalidArgument)?;
+    let (view, chunk) = rest
+        .split_at_checked(usize::from(u16::from_le_bytes(*length)))
+        .ok_or(Error::InvalidArgument)?;
+    let view = std::str::from_utf8(view).map_err(|_| Error::InvalidArgument)?;
+    let chunk = CaptureChunk::parse(chunk)?;
+    if view.is_empty() || chunk.transport != Transport::Can || chunk.count > MAX_TRACE_ROWS {
+        return Err(Error::InvalidArgument);
+    }
+    Ok((view, chunk))
+}
+
 /// Typed view of a single event and its immutable payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Event<'a> {
@@ -284,6 +304,19 @@ mod tests {
         assert_eq!(parsed.transport(), Transport::Ethernet);
         assert_eq!(event.can_fields(), None);
         assert_eq!(event.payload(), &[7; 1500]);
+    }
+
+    #[test]
+    fn trace_row_requests_name_a_view_and_can_frames() {
+        let request = |transport| [b"\x04\0view".to_vec(), chunk(transport, &[42])].concat();
+        let bytes = request(1);
+        let (view, rows) = trace_rows(&bytes).unwrap();
+        assert_eq!(view, "view");
+        assert_eq!(rows.events().next().unwrap().payload(), &[42]);
+        assert!(trace_rows(&request(2)).is_err());
+        for len in 0..bytes.len() {
+            assert!(trace_rows(&bytes[..len]).is_err());
+        }
     }
 
     #[test]

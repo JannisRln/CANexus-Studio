@@ -77,6 +77,7 @@ mod trace_signal_filter;
 mod trace_signals;
 mod trace_tools;
 mod trace_unseen;
+mod trace_values;
 mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
@@ -245,6 +246,7 @@ fn column_label(column: Column) -> &'static str {
         Column::Status => return "Status",
         Column::Change => return "Change",
         Column::Reference => return "vs Reference",
+        Column::Plugin { .. } => return "Plugin value",
         _ => {}
     }
     COLUMNS
@@ -320,6 +322,11 @@ struct Trace {
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
     provider_pending: Option<(String, String)>,
+    /// Computed plugin column values, shared by all Traces.
+    provider_values: trace_values::SharedValues,
+    /// Displayed frames whose plugin values are outstanding; taken by the
+    /// application each frame.
+    provider_rows: Vec<Observed<CanFrame>>,
 }
 
 impl Default for Trace {
@@ -357,6 +364,8 @@ impl Default for Trace {
             add_to_widget: None,
             provider_reply: None,
             provider_pending: None,
+            provider_values: Default::default(),
+            provider_rows: Vec::new(),
         }
     }
 }
@@ -2024,10 +2033,14 @@ impl Panels<'_> {
                     });
                     if ui
                         .selectable_label(current, view.label())
-                        .on_hover_text(
+                        .on_hover_text(if view.computes_values() {
+                            "Host-rendered Trace View of an active plugin with columns the \
+                                 plugin computes from the displayed frames; it cannot change \
+                                 capture or the rows."
+                        } else {
                             "Host-rendered Trace View described by an active plugin; \
-                             the plugin cannot change capture or the rows.",
-                        )
+                                 the plugin cannot change capture or the rows."
+                        })
                         .clicked()
                         && !current
                     {
@@ -2059,6 +2072,16 @@ impl Panels<'_> {
                  in the project and return when the provider is active again.",
                 display.profile.label()
             ));
+        }
+        if let Some(Ok(view)) = resolved.as_ref().filter(|resolved| {
+            resolved
+                .as_ref()
+                .is_ok_and(trace_profile::ProviderView::computes_values)
+        }) {
+            if let Some(problem) = trace.provider_values.borrow().problem(&view.plugin_id) {
+                ds::status(ui, StatusKind::Warning, "Plugin values unavailable")
+                    .on_hover_text(problem);
+            }
         }
         if let (Some(Ok(_)), Some(reply)) = (&resolved, trace.provider_reply.as_ref()) {
             ui.label(egui::RichText::new(reply).small())
@@ -2772,6 +2795,13 @@ impl Panels<'_> {
         // stored built-in profile and keeps the binding.
         let provider = trace.provider_view().and_then(Result::ok);
         let (profile, summary) = trace.effective_display(provider.as_ref());
+        let provider_values = Rc::clone(&trace.provider_values);
+        let provider_values = provider_values.borrow();
+        let plugin_cells = provider
+            .as_ref()
+            .filter(|provider| provider.computes_values())
+            .map(|provider| provider_values.cells(&provider.plugin_id, &provider.view));
+        trace.provider_rows.clear();
         // Copied once per frame (bounded) so the row menus may edit the choices.
         let choices = trace.controls.choices.clone();
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -2798,8 +2828,7 @@ impl Panels<'_> {
                             .as_ref()
                             .filter(|_| column != Column::Time || !trace.shows_age(mode))
                             .and_then(|provider| provider.title(column))
-                            .unwrap_or(label)
-                            .to_owned()
+                            .unwrap_or_else(|| label.to_owned())
                     };
                     let (sort, descending) = {
                         let controls = trace.controls.get(mode);
@@ -2977,6 +3006,7 @@ impl Panels<'_> {
                 timing: None,
                 choices: &choices,
                 reference: reference.as_ref(),
+                plugin: plugin_cells,
                 xcp: &xcp,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
@@ -3221,6 +3251,13 @@ impl Panels<'_> {
                         }
                     };
                     let event = row.event;
+                    if trace.provider_rows.len() < trace_view::MAX_ROWS
+                        && plugin_cells.is_some_and(|cells| cells.wanted(event))
+                    {
+                        // Computed off this thread; the cell is pending until then.
+                        trace.provider_rows.push(*event);
+                        ui.ctx().request_repaint();
+                    }
                     let view = ViewContext {
                         previous: frame_index.checked_sub(1).map(|i| rows[i].event.timestamp),
                         ..view
@@ -3251,7 +3288,20 @@ impl Panels<'_> {
                             // instead of a blank cell; copy, filters and export
                             // keep the empty value.
                             let empty_data = column == Column::Data && cell.is_empty();
-                            let text = if empty_data {
+                            // A fast Fixed row shows the last computed value,
+                            // muted, until the value of this frame arrives.
+                            let earlier = match (column, plugin_cells) {
+                                (Column::Plugin { index, .. }, Some(cells))
+                                    if mode == TraceMode::Fixed =>
+                                {
+                                    cells.earlier(index, event)
+                                }
+                                _ => None,
+                            };
+                            let text = if let Some(earlier) = &earlier {
+                                egui::RichText::new(earlier)
+                                    .color(ui.visuals().weak_text_color())
+                            } else if empty_data {
                                 egui::RichText::new(empty_data_marker(&event.value))
                                     .color(ui.visuals().weak_text_color())
                             } else if quiet_cell(column, &cell) {
@@ -3271,6 +3321,7 @@ impl Panels<'_> {
                                     | Column::Count
                                     | Column::Cycle
                                     | Column::Data
+                                    | Column::Plugin { numeric: true, .. }
                             ) {
                                 text.font(design_system::TypographyRole::MonoMd.font())
                             } else if column == Column::Dir {
@@ -3335,6 +3386,16 @@ impl Panels<'_> {
                                     | Column::Reference
                             ) {
                                 response.on_hover_text(&cell)
+                            } else if matches!(column, Column::Plugin { .. }) {
+                                if earlier.is_some() {
+                                    response.on_hover_text(
+                                        "Value of an earlier frame of this row; the value of \
+                                         the shown frame is being computed.",
+                                    )
+                                } else {
+                                    let error = plugin_cells.and_then(|cells| cells.error(event));
+                                    response.on_hover_text(error.unwrap_or(&cell))
+                                }
                             } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
                             {
@@ -4100,6 +4161,9 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Reference => {
             "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
         }
+        Column::Plugin { .. } => {
+            "Computed by the plugin of this view for the displayed frames. \"\u{2026}\" is not computed yet, a muted value belongs to an earlier frame of a Fixed row, \"\u{2014}\" does not apply. Not sortable or filterable.\n"
+        }
         _ => "",
     }
 }
@@ -4138,6 +4202,7 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Status => "Status has no filter.",
         Column::Change => "Change has no filter.",
         Column::Reference => "The reference comparison has no filter.",
+        Column::Plugin { .. } => "Values computed by a plugin have no filter.",
     }
 }
 
@@ -4164,6 +4229,9 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
         Column::Reference => reference_cell(view, event),
+        Column::Plugin { index, .. } => view
+            .plugin
+            .map_or_else(|| "\u{2014}".to_owned(), |cells| cells.text(index, event)),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -4243,11 +4311,13 @@ fn column_align(column: Column) -> egui::Align {
         | Column::Dlc
         | Column::Length
         | Column::Count
-        | Column::Cycle => egui::Align::Max,
+        | Column::Cycle
+        | Column::Plugin { numeric: true, .. } => egui::Align::Max,
         Column::Name
         | Column::Interpretation
         | Column::Change
         | Column::Reference
+        | Column::Plugin { numeric: false, .. }
         | Column::Data => egui::Align::Min,
         Column::Sequence
         | Column::Channel
@@ -4263,6 +4333,7 @@ fn column_align(column: Column) -> egui::Align {
 fn quiet_cell(column: Column, text: &str) -> bool {
     text == "\u{2014}"
         || match column {
+            Column::Plugin { .. } => text == trace_values::PENDING,
             Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
             Column::Reference => text == "Unchanged" || text == "Other message",
             _ => false,
@@ -8262,7 +8333,11 @@ impl App {
     /// Shares the active plugins' Trace View descriptors with every Trace
     /// and carries each view's explicit context-action request and reply
     /// (REQ-TRACE-067). Rebuilds the shared list only when it changed.
-    fn sync_trace_providers(&mut self) {
+    /// Also hands displayed frames of plugin columns to their provider;
+    /// returns whether values are still outstanding.
+    fn sync_trace_providers(&mut self) -> bool {
+        let values = self.plugins.trace_values();
+        let mut wanted = Vec::new();
         let live = self.plugins.trace_catalogs();
         let current = &self.trace.provider_catalogs;
         let shared = if live.len() == current.len()
@@ -8282,6 +8357,20 @@ impl App {
             );
         for trace in traces {
             trace.provider_catalogs = Rc::clone(&shared);
+            trace.provider_values = Rc::clone(&values);
+            let rows = std::mem::take(&mut trace.provider_rows);
+            if let Some(binding) = trace
+                .controls
+                .provider
+                .as_ref()
+                .filter(|_| !rows.is_empty())
+            {
+                wanted.push(plugin_ui::RowRequest {
+                    plugin: binding.plugin_id.clone(),
+                    view: binding.view_id.clone(),
+                    rows,
+                });
+            }
             if let Some((plugin, view, action)) = trace.provider_request.take() {
                 if plugins.invoke_trace_action(&plugin, &view, &action) {
                     trace.provider_reply = Some("Running…".to_owned());
@@ -8297,6 +8386,7 @@ impl App {
                 }
             }
         }
+        plugins.request_rows(&wanted)
     }
 
     /// The Trace followed by the Inspector, which the Trace commands act on.
@@ -9303,7 +9393,9 @@ impl eframe::App for App {
             self.project
                 .set_folder_registrations(self.plugins.folder_registrations());
         }
-        self.sync_trace_providers();
+        if self.sync_trace_providers() {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
         self.sync_trace_measurements();
         let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
@@ -14222,7 +14314,7 @@ mod tests {
             chronological,
             [Column::Name, Column::Interpretation, Column::Id]
         );
-        assert_eq!(provider.title(Column::Name), Some("Message"));
+        assert_eq!(provider.title(Column::Name).as_deref(), Some("Message"));
         assert_eq!(
             trace.effective_display(Some(&provider)),
             (
@@ -14268,6 +14360,95 @@ mod tests {
                 assert_eq!(trace.columns, columns_before);
                 assert!(trace.controls.provider.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn plugin_columns_request_displayed_frames_and_draw_their_values() {
+        use canexus_core::plugin_host::{trace_view::Value, Action};
+        let actions = [Action {
+            id: trace_view::ROWS_ACTION,
+            title: "Values",
+            max_request_bytes: trace_view::MAX_ROWS_REQUEST_BYTES,
+            max_reply_bytes: 4096,
+        }];
+        let catalog = trace_view::Catalog::from_reply(
+            "example.values",
+            [1, 0, 0],
+            br#"{"schema_version":1,"views":[{"id":"v","title":"Values","settings_version":1,"modes":["fixed","chronological"],"columns":[{"value":{"id":"volt","kind":"number","unit":"V","decimals":1},"title":"Supply"},{"field":"id"},{"value":{"id":"note","kind":"text"},"title":"Note"}]}]}"#,
+            &actions,
+        )
+        .unwrap();
+        let snapshot = captured_fixture();
+        let context = egui::Context::default();
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            let mut trace = Trace {
+                mode,
+                ..Trace::default()
+            };
+            trace.controls.provider = Some(trace_view::Binding::new(&catalog, &catalog.views()[0]));
+            trace.provider_catalogs = Rc::from(vec![catalog.clone()]);
+            let provider = trace.provider_view().unwrap().unwrap();
+            let volt = Column::Plugin {
+                index: 0,
+                numeric: true,
+            };
+            let note = Column::Plugin {
+                index: 1,
+                numeric: false,
+            };
+            assert_eq!(provider.columns(mode), [volt, Column::Id, note]);
+            assert_eq!(provider.title(volt).as_deref(), Some("Supply (V)"));
+            assert_eq!(provider.title(note).as_deref(), Some("Note"));
+            assert!(!volt.sortable() && !volt.filterable());
+            let mut source = Panel::Trace;
+            let mut draw = |trace: &mut Trace| {
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::profile_controls(ui, trace, &Panel::Trace);
+                    Panels::trace_table(
+                        ui,
+                        &snapshot,
+                        mode,
+                        trace,
+                        &mut source,
+                        &Panel::Trace,
+                        TableResources {
+                            dbc: &[],
+                            project_dir: None,
+                            timing: None,
+                            frozen: false,
+                        },
+                    );
+                });
+            };
+            // No frame is requested before the plugin is active.
+            draw(&mut trace);
+            assert!(trace.provider_rows.is_empty());
+            trace.provider_values.borrow_mut().open("example.values");
+            draw(&mut trace);
+            let wanted = trace.provider_rows.clone();
+            assert!(!wanted.is_empty() && wanted.len() <= trace_view::MAX_ROWS);
+            assert!(wanted.iter().all(|row| snapshot.rows.contains(row)));
+            let values = vec![vec![Value::Number(1.25), Value::Missing]; wanted.len()];
+            trace.provider_values.borrow_mut().insert(
+                "example.values",
+                "v",
+                wanted.clone(),
+                values,
+            );
+            draw(&mut trace);
+            assert!(
+                trace.provider_rows.iter().all(|row| !wanted.contains(row)),
+                "computed frames are not requested again"
+            );
+            let store = trace.provider_values.borrow();
+            let view = ViewContext {
+                plugin: Some(store.cells("example.values", &provider.view)),
+                ..ViewContext::default()
+            };
+            let rows = project_rows(std::slice::from_ref(&wanted[0]).iter(), mode);
+            assert_eq!(trace_cell(&rows[0], volt, &view), "1.2");
+            assert_eq!(trace_cell(&rows[0], note, &view), "\u{2014}");
         }
     }
 
