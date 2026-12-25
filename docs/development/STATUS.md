@@ -1790,4 +1790,7 @@ Linux, Rust from `rust-toolchain.toml`: fmt, workspace Clippy `-D warnings`, wor
 
 ### DEV-039 / REQ-DIAG-004 — passive UDS trace
 
-Codex on feat/dev-039-uds-trace, base a0d6cb2. Scope: ISO-TP plugin and Studio trace interpretation. Depends on DEV-037. Physical qualification remains open.
+Codex on feat/dev-039-uds-trace, base 7b8a5ea. Scope: Studio capture, Trace names, native mock and tests. Depends on DEV-037. Physical qualification remains open.
+
+- Linux verification on 17702dd passed formatting, 1314 Studio binary tests (12 ignored by default) and all 8 separately selected mock capture tests. The ISO-TP plugin suite passed 53 tests on the original a0d6cb2 base.
+- [Scope and limits](DEV-039-uds-diagnostics-panel.md#passive-uds-in-trace-req-diag-004-partial). Live completion labels cover conventional 11-bit routes. Check CI and physical receive timing before qualification. No active physical UDS path.
