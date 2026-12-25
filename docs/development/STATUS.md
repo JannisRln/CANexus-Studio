@@ -8,9 +8,10 @@
 - Implemented, replay bar: one row instead of three; range and source details open on demand; it wraps in narrow windows.
 - Implemented, Trigger: an empty state explains the widget, empty result lists are hidden, limits are collapsed.
 - Implemented, Trace and palette: an empty Trace says what to do or why it is empty. Asking the palette to add a widget that exists once per page shows the open one.
-- Local evidence (Linux, 2026-12-25, #571 and #572 included): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3127 passed, 0 failed, 71 ignored; `test_x11_workflow.py --project-start` passed. `--setup-workflow` and `--trace-filters` did not finish in this container; `--setup-workflow` fails there with unchanged `main` as well (no AT-SPI answer during a measurement with software rendering), `--trace-filters` was not compared. CI has to show both. Native look under Xvfb with the demo project, dark compact and light comfortable at 1440×900, replay bar also at 760 points.
+- Local evidence (Linux, 2026-12-25, #571 and #572 included): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3127 passed, 0 failed, 71 ignored; `test_x11_workflow.py --project-start` passed. `--setup-workflow` and `--trace-filters` did not finish in this container; `--setup-workflow` fails there with unchanged `main` as well (no AT-SPI answer during a measurement with software rendering), `--trace-filters` was not compared. Both passed in the CI of the PR. Native look under Xvfb with the demo project, dark compact and light comfortable at 1440×900, replay bar also at 760 points.
 - Limits: recordings still go to the temporary directory of the system by default. While a recording is open, the status bar shows "Capturing" with the counters of the replay view (0) although the measurement continues underneath; this was so before.
-- Remaining: CI for this branch, a native Windows check, a long recording on real hardware.
+- Integrated: [PR #573](https://github.com/JannisRln/canexus-studio/pull/573), merge `fc4c9c0e`, together with #571 and #572; all 11 checks passed on the PR head `bbf8a3e8` and again on `main`.
+- Remaining: a manual native Windows check, a long recording on real hardware.
 
 ## DEV-044 / DEV-025 — XCP Array, limits and undo for calibration (2026-12-25)
 
