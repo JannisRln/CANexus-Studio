@@ -6504,11 +6504,17 @@ impl App {
             .as_ref()
             .filter(|capture| !capture.is_stopping());
         let tx = running.map(Capture::tx);
+        project_pages::limits::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,
             project_pages::MeasureInputs {
                 project: &self.project,
                 shown,
+                blocks: self
+                    .project_pages
+                    .as_ref()
+                    .map(|pages| pages.xcp_arrays())
+                    .unwrap_or_default(),
                 tx: tx.as_ref(),
                 generation: if tx.is_some() { snapshot.epoch } else { 0 },
             },

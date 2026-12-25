@@ -5,7 +5,8 @@ use super::{Access, Key, Prepared, ScoreInput, SearchOptions, SearchStats};
 use crate::annotations::{bit, Annotation};
 use crate::index::{
     nav::{ordinals, push_decimal},
-    SignalIndex, FLAG_ADDRESS, FLAG_KEY, FLAG_LOCAL, FLAG_READ_ONLY, FLAG_SCALAR, NONE,
+    SignalIndex, FLAG_ADDRESS, FLAG_EXPANDABLE, FLAG_KEY, FLAG_LOCAL, FLAG_READ_ONLY, FLAG_SCALAR,
+    NONE,
 };
 use crate::mask::{self, admits};
 use crate::matcher::{Fields, Hit};
@@ -225,6 +226,7 @@ impl<'a, 'q> Worker<'a, 'q> {
             Access::All => true,
             Access::Static => flags & FLAG_ADDRESS != 0,
             Access::Scalar | Access::Mutable => flags & FLAG_SCALAR != 0,
+            Access::Aggregate => flags & FLAG_EXPANDABLE != 0 && flags & FLAG_ADDRESS != 0,
         }
     }
 
@@ -238,6 +240,7 @@ impl<'a, 'q> Worker<'a, 'q> {
             Access::Static => flags & FLAG_ADDRESS != 0,
             Access::Scalar => flags & FLAG_SCALAR != 0,
             Access::Mutable => flags & FLAG_SCALAR != 0 && flags & FLAG_READ_ONLY == 0,
+            Access::Aggregate => flags & FLAG_EXPANDABLE != 0 && flags & FLAG_ADDRESS != 0,
         }
     }
 

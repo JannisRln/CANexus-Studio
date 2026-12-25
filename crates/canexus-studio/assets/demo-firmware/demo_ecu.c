@@ -37,6 +37,23 @@ volatile float vehicle_speed_kmh = 0.0f;
 volatile uint32_t task_counter_10ms = 0;
 volatile uint8_t fan_active = 0;
 
+/* Calibration arrays in RAM (working page), in their own section so that the
+ * addresses of the variables above do not move. */
+#define CAL_RAM __attribute__((section(".cal")))
+/* Boost pressure over 8 engine speed points, hPa. */
+CAL_RAM volatile uint16_t cal_boost_curve_hpa[8] = {
+    1000, 1080, 1220, 1410, 1600, 1720, 1680, 1550};
+/* Ignition advance, 6 load rows by 8 engine speed columns, 0.1 deg. */
+CAL_RAM volatile int16_t cal_ignition_map_ddeg[6][8] = {
+    {120, 160, 210, 260, 300, 330, 345, 350},
+    {110, 150, 200, 250, 290, 320, 335, 340},
+    {90, 130, 180, 225, 265, 295, 310, 315},
+    {60, 100, 145, 190, 230, 260, 275, 280},
+    {30, 65, 110, 150, 190, 220, 235, 240},
+    {-10, 25, 70, 110, 145, 175, 190, 200}};
+/* Injection correction per cylinder. */
+CAL_RAM volatile float cal_injector_trim[4] = {1.0f, 0.98f, 1.015f, 1.0f};
+
 /* Calibration parameter in flash (reference page). */
 volatile const uint16_t cal_idle_rpm = 800;
 

@@ -22,7 +22,9 @@ use canexus_core::{
     SourceId,
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
+mod block;
 mod write;
+pub(crate) use block::{BlockAction, BlockRequest, BlockState, Blocks, Changes};
 pub(crate) use write::{WriteRequest, WriteState, Writes};
 const HISTORY: usize = 256;
 const PENDING_MEASUREMENTS: usize = 4096;
@@ -348,6 +350,8 @@ pub(crate) struct Status {
     pub refused: usize,
     /// Latest calibration write of each signal in this session.
     pub writes: Writes,
+    /// Latest transfer of each array or data block in this session.
+    pub blocks: Blocks,
 }
 
 impl Status {
@@ -385,6 +389,7 @@ struct Pending {
     barrier: Option<u64>,
     polling: Polling,
     writing: write::Writing,
+    transfers: block::Transfers,
     stream: Option<Stream>,
     identity: Vec<u8>,
     processor: Option<daq::ProcessorInfo>,
@@ -559,11 +564,9 @@ impl TxEngine {
             if let Some(job) = pending.job.take() {
                 self.scheduler.withdraw_job(job);
             }
-            write::abandon(
-                &mut pending,
-                &mut self.xcp.status,
-                "The connection to the ECU ended",
-            );
+            let ended = "The connection to the ECU ended";
+            write::abandon(&mut pending, &mut self.xcp.status, ended);
+            block::abandon(&mut pending, &mut self.xcp.status, ended);
             if pending.info.is_some() || pending.recover == Recovery::Due {
                 self.xcp.abandoned = Some(route(&pending.probe));
             }
@@ -581,6 +584,18 @@ impl TxEngine {
         }
         if let Some(pending) = self.xcp.pending.as_mut() {
             pending.queue_write(request, &mut self.xcp.status);
+            self.dirty = true;
+        }
+    }
+
+    /// Queues one explicitly requested transfer of an array or data block,
+    /// like [`Self::write_xcp`].
+    pub(super) fn transfer_xcp(&mut self, probe: Probe, request: BlockRequest) {
+        if self.xcp.status.probe != Some(probe) {
+            return;
+        }
+        if let Some(pending) = self.xcp.pending.as_mut() {
+            pending.queue_block(request, &mut self.xcp.status);
             self.dirty = true;
         }
     }
@@ -619,7 +634,9 @@ impl TxEngine {
                     && plan
                         .prepared
                         .matches_selection(probe.generation, plan.descriptors.len())
-                    && (1..=32).contains(&plan.descriptors.len())
+                    && plan.descriptors.len() <= 32
+                    // Without signals the plan serves only its blocks.
+                    && !(plan.descriptors.is_empty() && plan.blocks().is_empty())
                     && match probe.mode {
                         Mode::Dynamic(spec, _) => {
                             probe.allocation_confirmed
@@ -729,6 +746,7 @@ impl TxEngine {
             barrier: None,
             polling: Polling::default(),
             writing: write::Writing::default(),
+            transfers: block::Transfers::default(),
             stream: None,
             identity: Vec::new(),
             processor: None,
@@ -789,6 +807,7 @@ impl TxEngine {
         }
         let previous = self.xcp.status.phase.clone();
         let writes = Arc::clone(&self.xcp.status.writes);
+        let blocks = Arc::clone(&self.xcp.status.blocks);
         let result = pending.tick(
             context,
             delivered,
@@ -796,7 +815,8 @@ impl TxEngine {
             self.now,
             &mut self.xcp.status,
         );
-        self.dirty |= !Arc::ptr_eq(&writes, &self.xcp.status.writes);
+        self.dirty |= !Arc::ptr_eq(&writes, &self.xcp.status.writes)
+            || !Arc::ptr_eq(&blocks, &self.xcp.status.blocks);
         match result {
             Err(reason) => self.cancel_probe(reason),
             Ok(Some(phase)) => {
@@ -1063,7 +1083,7 @@ enum Next {
     Upload,
     /// Read one polled signal.
     Poll(u64),
-    /// A checked command of a calibration write.
+    /// A checked command of a calibration write or a block transfer.
     Write(canexus_core::xcp::Command),
     /// Read the next EPK chunk with SHORT_UPLOAD.
     Epk,
@@ -1104,12 +1124,28 @@ impl Pending {
                     return Ok(self.stream.as_ref().map(Stream::phase));
                 }
             }
-            if self.end {
-                write::abandon(self, status, "The ECU measurement was stopped");
-            } else {
-                if self.start_write(context, scheduler, now, status)? {
+            if self.block_active() {
+                if self.confirmed && self.reply.is_some() {
+                    if self.continue_block(context, scheduler, now, status)? {
+                        return Ok(self.stream.as_ref().map(Stream::phase));
+                    }
+                } else if now.saturating_sub(self.since) >= RESPONSE_LIMIT {
+                    return Err(self.silence());
+                } else {
                     return Ok(self.stream.as_ref().map(Stream::phase));
                 }
+            }
+            if self.end {
+                write::abandon(self, status, "The ECU measurement was stopped");
+                block::abandon(self, status, "The ECU measurement was stopped");
+            } else {
+                // Single values first; blocks and polled variables take turns.
+                if self.start_write(context, scheduler, now, status)?
+                    || self.block_turn() && self.start_block(context, scheduler, now, status)?
+                {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+                self.give_turn();
                 let due = self
                     .dynamic
                     .as_ref()
@@ -1117,6 +1153,9 @@ impl Pending {
                 if let Some(id) = due {
                     self.issue(Next::Poll(id), context, scheduler, now)?;
                     self.polling.active = Some(id);
+                } else {
+                    // No poll is due: the block does not have to wait.
+                    self.start_block(context, scheduler, now, status)?;
                 }
                 return Ok(self.stream.as_ref().map(Stream::phase));
             }

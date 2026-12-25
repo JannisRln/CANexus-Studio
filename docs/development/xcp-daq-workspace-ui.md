@@ -80,11 +80,48 @@ The XCP Workspace page and the demo project contain one.
 5. **Start value** is the first value the table showed since the project was
    opened. A changed ECU value is coloured. **Take start value** in the row menu
    enters it as new value.
+6. **Undo** and **Redo** (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z in a value field) go
+   through the new values. After a write, Undo enters the previous ECU value as
+   a new value; it is only written with **Write**.
+7. **Limits** shows a Min and a Max column. Values outside the limits are not
+   written. Limits are part of the project (`canexus/metadata`) and are saved
+   with **Save Project**.
 
 Written values are in the working memory of the ECU and lost on a reset.
 A variable is read-only when it is constant or in read-only memory of the ELF,
 outside the address ranges of the ECU setup, larger than 6 bytes, or when the
 ECU setup has no firmware identity check.
+
+## XCP Array
+
+Widgets > XCP > XCP Array (kind `builtin.xcp.array`, DEV-DEC-086). It shows one
+array, table or structure of an ECU as a grid. The demo project contains one
+for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
+
+1. **Choose array** searches the arrays and structures of the ECU's firmware.
+   The name in the toolbar opens the search again.
+2. The values are read once when the ECU is measured. **Read** reads them
+   again, **Live** every second. An array needs no measured signal.
+3. Select cells with the mouse, Shift and the arrow keys, by a row or column
+   header, or all with Ctrl+A. Type to enter a value in the active cell; Enter
+   goes down, Tab to the right, Esc keeps the old value.
+4. **Set**, **Add** and **Multiply** change all selected cells. Ctrl+C and
+   Ctrl+V exchange tables with a spreadsheet; decimals need a point. A value
+   that does not fit the type refuses the whole change.
+5. New values have a colored cell with a corner mark. Delete discards those in
+   the selection, **Discard** all, **First values** enters the values that were
+   read first. Undo and Redo work as in the Calibration Table.
+6. **Write** sends the changed elements only and reads them back. The line
+   above the grid shows the result, and for the active cell the reason if its
+   value was not written.
+7. **Limits** sets one allowed range for all elements. **View** has
+   hexadecimal numbers, colors by value, a chart of the selected row and the
+   number of values per row.
+
+Structures are shown as bytes and are read only. Up to 16 arrays per ECU with
+up to 16,384 elements each are supported. Rows and columns are the dimensions
+in the firmware; axes and units are not known. Choosing another array restarts
+the XCP session of the ECU, which leaves a short gap in its signals.
 
 ## Remaining production gates
 

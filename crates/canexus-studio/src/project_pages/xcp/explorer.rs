@@ -1027,6 +1027,7 @@ fn access_label(access: Access) -> &'static str {
         Access::Static => "Static location",
         Access::Scalar => "Measurable",
         Access::Mutable => "Measurable, not const",
+        Access::Aggregate => "Arrays and structures",
     }
 }
 

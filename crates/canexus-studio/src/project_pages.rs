@@ -92,6 +92,9 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.calibration", "Calibration Table")
         .in_measurement()
         .in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.array", "XCP Array")
+        .in_measurement()
+        .in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
@@ -120,6 +123,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
         "builtin.xcp.calibration" => ToolbarIcon::Edit,
+        "builtin.xcp.array" => ToolbarIcon::Table,
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
@@ -272,12 +276,13 @@ pub(crate) struct Views {
 }
 
 mod xcp;
-use xcp::XcpView;
 pub(crate) use xcp::{
-    calibration, release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
-    take_graphics_additions, take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup,
-    MeasureInputs, MeasureRequest, Routes, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
+    calibration, limits, release_idle_indices, searchable_ecus, set_graphics_targets,
+    set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
+    EcuMeasurements, EcuSetup, MeasureInputs, MeasureRequest, Routes, ShownArray, SignalPlace,
+    VariableSearch, MAX_VARIABLE_RESULTS,
 };
+use xcp::{ArrayView, XcpView};
 
 #[derive(Clone)]
 enum View {
@@ -291,6 +296,7 @@ enum View {
     MeasurementConfiguration,
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
+    XcpArray(Box<ArrayView>),
     Scripts,
     WriteConsole,
     Native(NativeWidget),
@@ -377,6 +383,7 @@ impl Binding {
                 }
             }
             View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
+            View::XcpArray(view) => view.show(ui, project),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
@@ -546,6 +553,13 @@ fn read_view(
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
             Ok(View::Canopen(value))
         }
+        "builtin.xcp.array" => {
+            let value: ArrayView = decode(config)?;
+            if !value.valid() {
+                return Err("Invalid XCP Array configuration".into());
+            }
+            Ok(View::XcpArray(Box::new(value)))
+        }
         kind if kind.starts_with("builtin.xcp.") && builtin(kind).is_some() => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
@@ -594,6 +608,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             encode(value)
         }
         View::Xcp(value) => encode(value),
+        View::XcpArray(value) => encode(value),
         View::Native(value) => encode(value),
         View::Generator(widget) => widget.config().encode(),
         View::Scripts
@@ -659,6 +674,7 @@ fn projected_binding(
         | View::Database(_)
         | View::Inspector
         | View::Xcp(_)
+        | View::XcpArray(_)
         | View::Scripts
         | View::WriteConsole
         | View::Native(_)
@@ -1284,6 +1300,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.graphics"
         | "builtin.numeric"
         | "builtin.xcp.calibration"
+        | "builtin.xcp.array"
         | "builtin.xcp.symbols"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
@@ -2604,6 +2621,34 @@ impl ProjectPages {
                     panel: None,
                 };
                 Some((place, preferences.xcp_signals()))
+            })
+            .collect()
+    }
+
+    /// Arrays of the XCP Array widgets on every page: open widgets give their
+    /// current choice, hidden ones the saved one.
+    pub(crate) fn xcp_arrays(&self) -> Vec<ShownArray> {
+        let open: HashMap<&str, &Binding> = self
+            .bindings
+            .iter()
+            .chain(self.detached.iter().flat_map(|page| &page.bindings))
+            .map(|binding| (binding.instance.id.as_str(), binding))
+            .collect();
+        let widgets = self.model.pages().iter().flat_map(|page| &page.widgets);
+        // Visible arrays first: a session holds a limited number.
+        let (shown, hidden): (Vec<_>, Vec<_>) = widgets
+            .filter(|widget| widget.kind == "builtin.xcp.array")
+            .partition(|widget| open.contains_key(widget.id.as_str()));
+        shown
+            .into_iter()
+            .chain(hidden)
+            .filter_map(|widget| match open.get(widget.id.as_str()) {
+                Some(Binding {
+                    view: View::XcpArray(view),
+                    ..
+                }) => view.shown(),
+                Some(_) => None,
+                None => decode::<ArrayView>(&widget.configuration).ok()?.shown(),
             })
             .collect()
     }

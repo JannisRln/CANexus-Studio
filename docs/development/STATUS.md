@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-044 / DEV-025 — XCP Array, limits and undo for calibration (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: limits and undo in the Calibration Table, a widget for arrays and data blocks); branch `claude/relaxed-lamport-u57im3`; base `7b8a5ea2`. Owned scope: `xcp/calibration/block.rs` in the Core, `xcp_limits.rs` in `canexus-project`, `send_engine/xcp/block.rs`, `project_pages/xcp/{array,array/*,blocks,history,limits}.rs` (all new), `value_table.rs`, `project_pages/xcp/{calibration,measure,dynamic}.rs`, `Access::Aggregate` in the signal engine, demo firmware and `demo-project-v8`. [DEV-DEC-086](DECISIONS.md); REQ-XCP-ELF-004, REQ-XCP-UX-006/007/009/012, REQ-CAL-006/011 (partial).
+- Implemented, **XCP Array** ([use](xcp-daq-workspace-ui.md#xcp-array)): one array or structure of an ECU as a grid, read on request or every second. Several cells can be set, added to or multiplied, copied and pasted as a table. Write sends only the changed elements, reads them back and shows the result per cell. Optional: colors by value, hexadecimal, chart of a row. A session can consist of arrays only.
+- Implemented, Calibration Table: Undo and Redo of new values (Ctrl+Z, Ctrl+Y), optional Min and Max columns.
+- Implemented, limits: stored per parameter in `canexus/metadata`, valid for every element of an array. A value outside them is refused in the widgets and again right before sending. Unreadable limits block writing.
+- Limits of this step: raw values without conversion; no curves or maps with axes, no data sets; structures are read only; at most 16 arrays per ECU and 16,384 elements per array; elements up to 6 bytes can be written. Choosing another array restarts the XCP session of that ECU, which leaves a short gap in its signals. New values are not saved.
+- Tests: `canexus-core/tests/xcp_block.rs`; the unit tests of the new modules; `arrays_are_transferred_in_a_session_without_signals` (virtual capture and simulated ECU, with and without identity check); `undo_goes_back_through_entered_and_written_values`, `a_value_outside_the_limits_is_never_sent`. The limit for repeated "busy" answers of an ECU has no test.
+- Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3084 passed, 0 failed, 66 ignored (benchmarks not run); `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): reading, selecting, multiplying, writing and undoing in the ignition map, a value outside its limits, the chart, choosing another array during the measurement, limits and undo in the Calibration Table.
+- Remaining: CI for this branch, a real ECU (transfer times, page switching, protected memory), native Windows check.
+
 ## DEV-025 — System Diagnostics, cut tab titles and channel names (2026-12-25)
 
 - In Progress; owner/session: Claude Code session (owner request: next round of UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `a0d6cb2`. Owned scope: `system_diagnostics.rs` (new), `developer_diagnostics_window` in `main.rs`, `channel_table` in `bus_stats_panel.rs`, the tab look in `craft_next_host.rs`, the source labels in `canexus-core/src/measurement/{frame_source,xcp,runtime}.rs`. REQ-UX-024 (partial).
@@ -8,7 +19,8 @@
 - Implemented, channel names: CANopen PDO signals, XCP signals without an ECU and the bus of a plotted signal use `CAN 2` instead of `ch1`. The signal search therefore finds `CAN 2`, no longer `ch1`.
 - Tests: the unit tests of `system_diagnostics.rs`, `source_labels_count_channels_from_one`, `pdo_signals_match_by_name_address_node_and_identifier`.
 - Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3049 passed, 0 failed, 66 ignored (benchmarks not run); `source_labels_count_channels_from_one` was added after that run and passed with the `canexus-core` unit tests; `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): the diagnostics window during a virtual measurement, and a cut tab title with its tooltip.
-- Remaining: CI for this branch, real hardware (hardware queues, relay and controller counters in the new window).
+- Integrated: [PR #568](https://github.com/JannisRln/canexus-studio/pull/568), merge `7b8a5ea2`; CI on the PR head passed.
+- Remaining: real hardware (hardware queues, relay and controller counters in the new window).
 
 ## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
 

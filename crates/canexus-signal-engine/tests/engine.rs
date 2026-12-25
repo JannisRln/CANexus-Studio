@@ -179,7 +179,13 @@ fn ranked_pages_equal_exhaustive_reference() {
     let index = Arc::new(build(&rich_fixture()));
     let reference = Reference::new(&index).unwrap();
     let engine = SearchEngine::new(Arc::clone(&index));
-    let accesses = [Access::All, Access::Static, Access::Scalar, Access::Mutable];
+    let accesses = [
+        Access::All,
+        Access::Static,
+        Access::Scalar,
+        Access::Mutable,
+        Access::Aggregate,
+    ];
     let configs = [(1, 0, 25), (4, 0, 7), (3, 5, 40)];
     let mut case = 0usize;
     for (text, mode) in queries() {

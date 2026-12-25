@@ -22,17 +22,18 @@ column was checked in the code or in the running demo project.
 | Topic | CANexus Studio | CANape |
 | --- | --- | --- |
 | Measure by adding a signal to a display | Yes, DAQ or polling | Yes |
-| Change parameters online | New: Calibration Table for scalars | Yes |
+| Change parameters online | New: Calibration Table for scalars, XCP Array for arrays | Yes |
 | Value table with one row per signal | New: Numeric Display | Yes |
 | Curves and maps | Formats exist in the Core, no editor | Yes |
-| Units, conversions and limits | Units only as far as known; raw values are written | From A2L |
-| Parameter sets, offline data set, compare, undo | No | Yes |
+| Units, conversions and limits | Units only as far as known; raw values are written; limits are set in the project | From A2L |
+| Undo of new values | Yes | Yes |
+| Parameter sets, offline data set, compare | No | Yes |
 | Calibration pages, flash | No | Yes |
 
 ## Largest remaining gaps, in suggested order
 
-1. Limits and conversions from A2L for the Calibration Table (REQ-CAL-011).
-2. Parameter sets: save, load, compare (REQ-CAL-007), undo (REQ-CAL-006).
+1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
+2. Parameter sets: save, load, compare (REQ-CAL-007).
 3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 4. Decoded XCP command parameters in the Trace, bound to the session.
 

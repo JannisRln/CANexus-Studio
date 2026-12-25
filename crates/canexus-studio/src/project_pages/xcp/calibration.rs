@@ -15,6 +15,12 @@ use canexus_core::{
     xcp::scalar::{ParseError, RawValue, ScalarType},
 };
 
+use canexus_project::xcp_limits::{Limits, Unreadable};
+
+use super::{
+    history::{Change, History, Kind},
+    limits,
+};
 use crate::send_engine::xcp::{Probe, Status, WriteRequest, WriteState};
 
 /// Longest text of a new value.
@@ -45,6 +51,10 @@ struct Sent {
     probe: Probe,
     request: WriteRequest,
     state: WriteState,
+    /// Value of the ECU before the write, as last shown.
+    before: Option<RawValue>,
+    /// Writes of one command have the same number.
+    batch: u64,
 }
 
 /// Everything the table shows about one variable besides its measured value.
@@ -59,6 +69,8 @@ pub(crate) struct Entry {
     pub(crate) start: Option<RawValue>,
     /// Last write: the value that was sent and its state.
     pub(crate) write: Option<(RawValue, WriteState)>,
+    /// Limits of the project for this variable.
+    pub(crate) limits: Option<Result<Limits, Unreadable>>,
 }
 
 impl Entry {
@@ -70,6 +82,11 @@ impl Entry {
         }
     }
 
+    /// Why the project's limits forbid the draft.
+    pub(crate) fn limit_problem(&self) -> Option<String> {
+        limits::refusal(self.limits, self.parsed()?.ok()?)
+    }
+
     pub(crate) fn writing(&self) -> bool {
         self.write.is_some_and(|(_, state)| !state.finished())
     }
@@ -79,6 +96,7 @@ impl Entry {
         self.parsed()?
             .ok()
             .filter(|_| self.blocked.is_none() && !self.writing())
+            .filter(|_| self.limit_problem().is_none())
     }
 }
 
@@ -89,10 +107,14 @@ struct Store {
     /// while the ECU reconnects.
     kinds: HashMap<XcpSignalKey, ScalarType>,
     drafts: HashMap<XcpSignalKey, String>,
+    history: History<XcpSignalKey, String>,
+    /// Value of the ECU as last shown.
+    current: HashMap<XcpSignalKey, RawValue>,
     start: HashMap<XcpSignalKey, RawValue>,
     sent: HashMap<XcpSignalKey, Sent>,
     requests: Vec<(XcpSignalKey, RawValue)>,
     token: u64,
+    batch: u64,
 }
 
 impl Store {
@@ -118,6 +140,30 @@ impl Store {
             draft: self.drafts.get(key).cloned().unwrap_or_default(),
             start: self.start.get(key).copied(),
             write: self.sent.get(key).map(|s| (s.request.value, s.state)),
+            limits: limits::of(key),
+        }
+    }
+
+    /// Replaces drafts as one step that can be undone.
+    fn edit(&mut self, kind: Kind, drafts: Vec<(XcpSignalKey, String)>) {
+        let mut changes = Vec::new();
+        for (key, text) in drafts {
+            let before = self.drafts.get(&key).cloned();
+            self.set_draft(&key, text);
+            let after = self.drafts.get(&key).cloned();
+            changes.push(Change { key, before, after });
+        }
+        self.history.record(kind, changes);
+    }
+
+    fn step_history(&mut self, redo: bool) {
+        let drafts = if redo {
+            self.history.redo()
+        } else {
+            self.history.undo()
+        };
+        for (key, draft) in drafts {
+            self.set_draft(&key, draft.unwrap_or_default());
         }
     }
 
@@ -177,17 +223,26 @@ impl Store {
                 // The session is gone together with its result.
                 (None, None) => WriteState::Unknown,
             };
-            if sent.state == WriteState::Verified
-                // Keep a draft that was typed while the write ran.
-                && self.drafts.get(key).is_some_and(|draft| {
-                    self.kinds
-                        .get(key)
-                        .is_some_and(|kind| kind.parse(draft) == Ok(sent.request.value))
-                })
-            {
+            // Keep a draft that was typed while the write ran.
+            let newer = self.drafts.get(key).is_some_and(|draft| {
+                self.kinds
+                    .get(key)
+                    .is_none_or(|kind| kind.parse(draft) != Ok(sent.request.value))
+            });
+            if sent.state == WriteState::Verified && !newer {
                 self.drafts.remove(key);
+                if let Some(before) = sent.before.filter(|before| *before != sent.request.value) {
+                    // A step back offers the previous value of the ECU.
+                    let change = Change {
+                        key: key.clone(),
+                        before: Some(before.to_string()),
+                        after: None,
+                    };
+                    self.history.record(Kind::Written(sent.batch), vec![change]);
+                }
             }
         }
+        self.batch += u64::from(!self.requests.is_empty());
         for (key, value) in std::mem::take(&mut self.requests) {
             if self.sent.get(&key).is_some_and(|s| !s.state.finished()) {
                 continue;
@@ -206,16 +261,24 @@ impl Store {
                 value,
                 token: self.token,
             };
-            let state = match send(probe, request) {
-                Ok(()) => WriteState::Queued,
-                Err(reason) => WriteState::NotSent(reason),
+            // The limits may have changed since the click.
+            let state = if limits::refusal(limits::of(&key), value).is_some() {
+                WriteState::NotSent("The value is outside the variable's limits")
+            } else {
+                match send(probe, request) {
+                    Ok(()) => WriteState::Queued,
+                    Err(reason) => WriteState::NotSent(reason),
+                }
             };
+            let before = self.current.get(&key).copied();
             self.sent.insert(
                 key,
                 Sent {
                     probe,
                     request,
                     state,
+                    before,
+                    batch: self.batch,
                 },
             );
         }
@@ -251,9 +314,13 @@ pub(crate) fn entry(key: &XcpSignalKey) -> Entry {
     STORE.with_borrow(|store| store.entry(key))
 }
 
-/// Remembers the first value seen, which the user can go back to.
+/// Remembers the value of the ECU and the first one seen, which the user can
+/// go back to.
 pub(crate) fn observe(key: &XcpSignalKey, value: RawValue) {
     STORE.with_borrow_mut(|store| {
+        if store.current.get(key) != Some(&value) {
+            store.current.insert(key.clone(), value);
+        }
         if !store.start.contains_key(key) {
             store.start.insert(key.clone(), value);
         }
@@ -262,7 +329,42 @@ pub(crate) fn observe(key: &XcpSignalKey, value: RawValue) {
 
 /// Replaces the draft of a variable; empty text discards it.
 pub(crate) fn set_draft(key: &XcpSignalKey, text: String) {
-    STORE.with_borrow_mut(|store| store.set_draft(key, text));
+    set_drafts(vec![(key.clone(), text)]);
+}
+
+/// Replaces several drafts as one step.
+pub(crate) fn set_drafts(drafts: Vec<(XcpSignalKey, String)>) {
+    STORE.with_borrow_mut(|store| store.edit(Kind::Command, drafts));
+}
+
+/// Takes over a draft while it is typed. All key presses until
+/// [`typing_ended`] are one step.
+pub(crate) fn type_draft(key: &XcpSignalKey, text: String) {
+    STORE.with_borrow_mut(|store| store.edit(Kind::Typing, vec![(key.clone(), text)]));
+}
+
+pub(crate) fn typing_ended() {
+    STORE.with_borrow_mut(|store| store.history.seal());
+}
+
+/// One step back or forward. Only drafts change; nothing is written.
+pub(crate) fn step_history(redo: bool) {
+    STORE.with_borrow_mut(|store| store.step_history(redo));
+}
+
+/// What one step back or forward does, if there is one.
+pub(crate) fn history_text(redo: bool) -> Option<String> {
+    STORE.with_borrow(|store| {
+        let changes = store.history.next(redo)?;
+        let [change] = changes else {
+            return Some(format!("{} new values", changes.len()));
+        };
+        let value = if redo { &change.after } else { &change.before };
+        Some(match value {
+            Some(value) => format!("{}: new value {value}", change.key.name()),
+            None => format!("{}: no new value", change.key.name()),
+        })
+    })
 }
 
 /// Writes one value. Only an explicit command of the user may call this.
@@ -303,7 +405,7 @@ pub(crate) fn state_text(value: RawValue, state: WriteState) -> String {
 }
 
 /// Meaning of the XCP error codes an ECU answers a write with.
-fn error_name(code: u8) -> String {
+pub(super) fn error_name(code: u8) -> String {
     let name = match code {
         0x10 => "busy",
         0x11 => "DAQ is running",
@@ -478,6 +580,67 @@ mod tests {
         let status = status(Phase::Preparing("x"), Some((older, WriteState::Verified)));
         store.sync(vec![session(1, Ok(U16))], Some(&status), |_, _| Ok(()));
         assert!(store.entry(&key("a")).writing());
+    }
+
+    #[test]
+    fn undo_goes_back_through_entered_and_written_values() {
+        let (a, b) = (key("a"), key("b"));
+        let mut store = Store::default();
+        let draft = |store: &Store, key| store.entry(key).draft;
+        store.current.insert(a.clone(), RawValue::Unsigned(5));
+        store.edit(Kind::Typing, vec![(a.clone(), "1".into())]);
+        store.edit(Kind::Typing, vec![(a.clone(), "17".into())]);
+        store.edit(
+            Kind::Command,
+            vec![(a.clone(), String::new()), (b.clone(), "3".into())],
+        );
+        store.step_history(false);
+        assert_eq!(
+            (draft(&store, &a), draft(&store, &b)),
+            ("17".into(), String::new())
+        );
+        let mut sent = Vec::new();
+        store.write(&a, RawValue::Unsigned(17));
+        store.sync(vec![session(1, Ok(U16))], None, |_, request| {
+            sent.push(request);
+            Ok(())
+        });
+        let done = status(Phase::Preparing("x"), Some((sent[0], WriteState::Verified)));
+        store.sync(vec![session(1, Ok(U16))], Some(&done), |_, _| Ok(()));
+        assert_eq!(draft(&store, &a), "");
+        // The previous value of the ECU is offered, but not written.
+        store.step_history(false);
+        assert_eq!(draft(&store, &a), "5");
+        store.sync(vec![session(1, Ok(U16))], Some(&done), |_, _| {
+            panic!("undo never writes")
+        });
+        store.step_history(false);
+        assert_eq!(draft(&store, &a), "");
+        store.step_history(true);
+        assert_eq!(draft(&store, &a), "17");
+    }
+
+    #[test]
+    fn a_value_outside_the_limits_is_never_sent() {
+        limits::set_for_test("[metadata.a]\nmin = 10\nmax = 20\n", "ecu");
+        let mut store = Store::default();
+        for (text, problem) in [
+            ("9", Some("Below the limit 10")),
+            ("21", Some("Above the limit 20")),
+            ("20", None),
+        ] {
+            store.set_draft(&key("a"), text.into());
+            store.sync(vec![session(1, Ok(U16))], None, |_, _| Ok(()));
+            let entry = store.entry(&key("a"));
+            assert_eq!(entry.limit_problem().as_deref(), problem);
+            assert_eq!(entry.ready().is_some(), problem.is_none());
+        }
+        // Also when the limits changed after the click.
+        store.write(&key("a"), RawValue::Unsigned(21));
+        store.sync(vec![session(1, Ok(U16))], None, |_, _| panic!("not sent"));
+        let state = store.entry(&key("a")).write.unwrap().1;
+        assert!(matches!(state, WriteState::NotSent(_)));
+        assert_eq!(store.entry(&key("b")).limits, None);
     }
 
     #[test]

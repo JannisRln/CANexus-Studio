@@ -35,6 +35,13 @@ title = "Calibration"
 configuration_version = 1
 configuration = "{\"lanes\":\"overlay\",\"follow\":true,\"follow_window\":20.0,\"bindings\":[{\"artifact\":\"firmware/demo_ecu.elf\",\"ecu\":\"demo_ecu\",\"channel\":0,\"master\":2032,\"slave\":2033,\"extended\":false,\"root\":\"cal_fan_on_temp_c\",\"unit\":\"demo_ecu.c\",\"scope\":[]}]}"
 
+[[page.widgets]]
+id = "3f61c8d2-7b05-4e9a-9d14-6a2c0e8b57f1"
+type = "builtin.xcp.array"
+title = "Ignition Map"
+configuration_version = 1
+configuration = "{\"array\":{\"root\":\"cal_ignition_map_ddeg\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"ecu\":\"demo_ecu\"},\"heat\":true}"
+
 [[page.nodes]]
 id = "root"
 kind = "split"
@@ -77,4 +84,4 @@ widgets = ["7c3e9a15-2f84-4d6b-a0e7-58b1c4d29f63"]
 [[page.nodes]]
 id = "calibration"
 kind = "tabs"
-widgets = ["e2a47c58-91d3-4b0f-8c6a-1f7d5b3e9a24"]
+widgets = ["e2a47c58-91d3-4b0f-8c6a-1f7d5b3e9a24", "3f61c8d2-7b05-4e9a-9d14-6a2c0e8b57f1"]
