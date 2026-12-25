@@ -2626,6 +2626,18 @@ fn run(
         bus_stats_output,
     );
     let mut transfers = TransferCollector::default();
+    let mut uds = match source {
+        CaptureSource::Hardware(request) => crate::uds_capture::Collector::new(
+            input.generation(),
+            SOURCE,
+            request
+                .channels
+                .iter()
+                .map(|c| ChannelId::new(c.desktop_channel)),
+            transfers.log().uds.clone(),
+        ),
+        _ => None,
+    };
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
@@ -3061,6 +3073,9 @@ fn run(
                 .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
             bus_stats.note_loss(loss);
             transfers.note_loss(loss);
+            if let Some(collector) = &mut uds {
+                collector.note_loss(loss);
+            }
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                 if !clock_ready {
                     clock_ready = adopt_hardware_clock(
@@ -3075,6 +3090,9 @@ fn run(
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 transfers.observe(delivery.batch.events());
+                if let Some(collector) = &mut uds {
+                    collector.observe(delivery.batch.events(), clock.elapsed());
+                }
                 canopen.observe(delivery.batch.events(), clock.elapsed());
                 trigger_runtime.feed(&delivery.batch);
                 let checking = runtime.engine.probe_status().busy();
@@ -3095,6 +3113,9 @@ fn run(
                 .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
             bus_stats.note_loss(loss);
             transfers.note_loss(loss);
+            if let Some(collector) = &mut uds {
+                collector.note_loss(loss);
+            }
             tap.note_loss(input.generation(), loss);
             history
                 .trim_for_headroom(
@@ -3257,6 +3278,9 @@ fn run(
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             transfers.observe(delivery.batch.events());
+            if let Some(collector) = &mut uds {
+                collector.observe(delivery.batch.events(), clock.elapsed());
+            }
             canopen.observe(delivery.batch.events(), clock.elapsed());
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, &mut time_origins, delivery.batch)?;
@@ -6166,6 +6190,62 @@ mod tests {
         )
         .unwrap();
         (capture, snapshot)
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn uds_listen_only_hardware_trace() {
+        use crate::{
+            trace_controls::ModeControls, trace_format::ViewContext, trace_projection::TraceRow,
+        };
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut request = mock_request(&[OpenMode::ListenOnly]);
+        request.channels[0].timing.nominal_bitrate = 222_222;
+        let capture = Capture::start_with_source(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            None,
+            CaptureSource::Hardware(request),
+        )
+        .unwrap();
+        wait_until("the mock UDS script to finish", || capture.is_finished());
+        let snapshot = snapshot.lock().unwrap();
+        let ctx = ViewContext {
+            transfers: Some(&snapshot.transfers),
+            ..ViewContext::default()
+        };
+        assert_eq!(snapshot.rows.len(), 6);
+        assert!(snapshot
+            .rows
+            .iter()
+            .all(|row| row.direction == EventDirection::Rx
+                && row.timestamp.origin == TimestampOrigin::Hardware));
+        let labels: Vec<_> = snapshot
+            .rows
+            .iter()
+            .map(|row| ctx.frame_name(row).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "UDS ReadDataByIdentifier request DID 0xF190",
+                "UDS ReadDataByIdentifier NRC 0x78 ResponsePending",
+                "UDS ReadDataByIdentifier response DID 0xF190 (ISO-TP FF)",
+                "ISO-TP FC CTS",
+                "ISO-TP CF #1",
+                "UDS ReadDataByIdentifier response DID 0xF190 (ISO-TP complete)",
+            ]
+        );
+        let filters = ModeControls {
+            name: "iso-tp complete".into(),
+            ..ModeControls::default()
+        }
+        .parse_filters_with(&[])
+        .unwrap();
+        assert!(filters.matches(&TraceRow::new(&snapshot.rows[5]), &ctx));
     }
 
     #[test]

@@ -203,11 +203,14 @@ struct Links {
 
 /// Finished transfers of one capture or replay, shared by its worker and views.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TransferLog(Arc<Mutex<Links>>);
+pub(crate) struct TransferLog {
+    j1939: Arc<Mutex<Links>>,
+    pub(crate) uds: crate::uds_capture::Completions,
+}
 
 impl TransferLog {
     fn links(&self) -> MutexGuard<'_, Links> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.j1939.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The finished transfer that `event` belongs to, if it is still linked.

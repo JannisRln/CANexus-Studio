@@ -15,7 +15,60 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog, xcp_names::FrameName};
+use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog};
+
+/// Shared display and sort key. Keep DBC names and ECU names in the
+/// same alphabetical order, without allocating strings during queries.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FrameName<'a> {
+    name: &'a str,
+    packet: &'static str,
+    diagnostic: Option<crate::uds_names::Label>,
+}
+
+impl<'a> FrameName<'a> {
+    pub(crate) fn xcp(name: &'a str, packet: &'static str) -> Self {
+        Self {
+            name,
+            packet,
+            diagnostic: None,
+        }
+    }
+
+    fn message(name: &'a str) -> Self {
+        Self {
+            name,
+            packet: "",
+            diagnostic: None,
+        }
+    }
+
+    fn diagnostic(label: crate::uds_names::Label) -> Self {
+        use crate::uds_names::Label;
+        let name = match label {
+            Label::Flow(_) | Label::Consecutive(_) => "ISO-TP",
+            _ => "UDS",
+        };
+        Self {
+            name,
+            packet: "",
+            diagnostic: Some(label),
+        }
+    }
+}
+
+impl std::fmt::Display for FrameName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(label) = self.diagnostic {
+            return label.fmt(f);
+        }
+        f.write_str(self.name)?;
+        if !self.packet.is_empty() {
+            write!(f, " {}", self.packet)?;
+        }
+        Ok(())
+    }
+}
 
 /// Most clock domains whose measurement start a view tracks.
 const MAX_ORIGINS: usize = 8;
@@ -561,12 +614,22 @@ impl<'a> ViewContext<'a> {
         dbc_message_name(self.dbc, self.transfers, event)
     }
 
-    /// Name of a frame: its DBC message or, on the XCP route of a project
-    /// ECU, the ECU with its XCP packet.
+    /// Prefer explicit DBC and XCP mappings before conventional
+    /// diagnostic CAN identifiers.
     pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
         dbc_message_name(self.dbc, self.transfers, event)
             .map(FrameName::message)
             .or_else(|| crate::xcp_names::name(self.xcp, event))
+            .or_else(|| {
+                let mut label = crate::uds_names::name(&event.value)?;
+                if matches!(label, crate::uds_names::Label::Consecutive(_)) {
+                    label = self
+                        .transfers
+                        .and_then(|log| log.uds.get(event))
+                        .unwrap_or(label);
+                }
+                Some(FrameName::diagnostic(label))
+            })
     }
 }
 

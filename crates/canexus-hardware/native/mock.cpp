@@ -6,6 +6,7 @@
 //   0x7ff  driver queue full (status 1)
 //   0x7fe  vendor error 77
 //   0x7fd  bus-off (CX_ERR_BUS_OFF)
+// Listen-only bitrate 222222 selects a passive UDS exchange.
 // Timing bitrate 111111 selects the "channel owned by another application"
 // case: listen-only opens shared (CX_CAP_NO_INIT), transmit opens fail.
 #include "adapter.h"
@@ -17,6 +18,7 @@ namespace {
 struct Context {
     unsigned next = 0;
     bool transmit = false;
+    bool diagnostics = false;
     uint32_t caps = 0;
     std::deque<Record> echo;
     uint64_t sent = 0;
@@ -50,6 +52,7 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t m
     auto* context = new (std::nothrow) Context{};
     if (!context) return -1;
     context->transmit = mode == CX_MODE_TRANSMIT;
+    context->diagnostics = timing->nominal_bitrate == 222222;
     context->caps = (context->transmit ? CX_CAP_TX : 0) | (shared ? CX_CAP_NO_INIT : 0);
     *handle = context;
     return 0;
@@ -63,6 +66,24 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         if (context->echo.empty()) return 0;
         *out = context->echo.front();
         context->echo.pop_front();
+        return 1;
+    }
+    if (context->diagnostics) {
+        constexpr uint8_t frames[][8] = {
+            {3, 0x22, 0xf1, 0x90},
+            {3, 0x7f, 0x22, 0x78},
+            {0x10, 20, 0x62, 0xf1, 0x90, 'A', 'B', 'C'},
+            {0x30, 0, 0},
+            {0x21, 'D', 'E', 'F', 'G', 'H', 'J', 'K'},
+            {0x22, 'L', 'M', 'N', 'P', 'R', 'S', 'T'},
+        };
+        const auto i = context->next++;
+        if (i == 6) return 0;
+        if (i > 6) { *status = 99; return -1; }
+        out->ticks = 100 + i;
+        out->id = (i == 0 || i == 3) ? 0x7e0 : 0x7e8;
+        out->dlc = 8;
+        std::memcpy(out->data, frames[i], 8);
         return 1;
     }
     switch (context->next++) {
