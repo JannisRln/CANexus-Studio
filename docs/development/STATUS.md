@@ -34,6 +34,13 @@
 - Integrated: [PR #568](https://github.com/JannisRln/canexus-studio/pull/568), merge `7b8a5ea2`; CI on the PR head passed.
 - Remaining: real hardware (hardware queues, relay and controller counters in the new window).
 
+## DEV-039 / REQ-DIAG-004,007 — UDS panel UX
+
+Codex on feat/dev-039-uds-panel, base 7b8a5ea. Owns diagnostics_panel.rs and panel tests. Depends on DEV-037. Native desktop qualification remains open.
+
+- The selected exchange stays beside the request from 800 logical points and below it on narrow docks. The virtual target, local refusals and pending response timing are explicit. Editing history never sends a request.
+- Linux headless checks cover the virtual VIN, raw draft, issue categories, permissions, both themes and both densities. No physical transmission or hardware changes. Native keyboard, screen reader and OS scaling checks remain open.
+
 ## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
 
 - In Progress; owner/session: Claude Code session (owner request: more UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `32595d5`. Owned scope: `bus_stats_panel.rs`, `create_page_menu` in `project_pages.rs`, the tree arrows in `project_pages/xcp/explorer.rs`, `same_portable_layout` in `canexus-project/src/workspace.rs`, demo page `xcp.toml`. REQ-CAN-013, REQ-UX-024 (partial).
