@@ -81,6 +81,8 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod uds_capture;
+mod uds_names;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;

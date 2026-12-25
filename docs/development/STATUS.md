@@ -9,6 +9,7 @@
 - Limits of this step: raw values without conversion; no curves or maps with axes, no data sets; structures are read only; at most 16 arrays per ECU and 16,384 elements per array; elements up to 6 bytes can be written. Choosing another array restarts the XCP session of that ECU, which leaves a short gap in its signals. New values are not saved.
 - Tests: `canexus-core/tests/xcp_block.rs`; the unit tests of the new modules; `arrays_are_transferred_in_a_session_without_signals` (virtual capture and simulated ECU, with and without identity check); `undo_goes_back_through_entered_and_written_values`, `a_value_outside_the_limits_is_never_sent`. The limit for repeated "busy" answers of an ECU has no test.
 - Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3084 passed, 0 failed, 66 ignored (benchmarks not run); `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): reading, selecting, multiplying, writing and undoing in the ignition map, a value outside its limits, the chart, choosing another array during the measurement, limits and undo in the Calibration Table.
+- After merging `main` `667d2a15` (#569): formatting, Clippy, project state and workspace tests pass again (3091 passed, 0 failed, 67 ignored); no new manual check.
 - Remaining: CI for this branch, a real ECU (transfer times, page switching, protected memory), native Windows check.
 
 ## DEV-025 — System Diagnostics, cut tab titles and channel names (2026-12-25)
@@ -1799,3 +1800,10 @@ Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python too
 Claude Code on `claude/practical-davinci-deka34`, base `1f0d60e` (per-signal rates from [#527](https://github.com/JannisRln/CANexus-Studio/pull/527)). Owns `project_pages/xcp/explorer.rs`, the new `signal_list.rs` and the restart logic in `measure.rs` (DEV-DEC-062; REQ-XCP-UX-005/013/016/017, statuses unchanged). Reconciled with the ECU tree of [#534](https://github.com/JannisRln/CANexus-Studio/pull/534) in `ecu_setup.rs`.
 
 Linux, Rust from `rust-toolchain.toml`: fmt, workspace Clippy `-D warnings`, workspace tests (2841 passed, 0 failed; Studio rerun after the last layout change) and state validation pass. Manual with the simulated demo ECU under Xvfb: tick, remove and change rates while DAQ runs, save after stop with the tree still expanded, array details, search, 1260 and 1600 px width, maximized, dark and light. Not tested: Windows, real ECU hardware, screen reader, two ECUs sharing one ELF. The expert DAQ Configuration widget still has no way to add signals to its own draft (since DEV-DEC-056).
+
+### DEV-039 / REQ-DIAG-004 — passive UDS trace
+
+Codex on feat/dev-039-uds-trace, base 7b8a5ea. Scope: Studio capture, Trace names, native mock and tests. Depends on DEV-037. Physical qualification remains open.
+
+- Linux verification on 17702dd passed formatting, 1314 Studio binary tests (12 ignored by default) and all 8 separately selected mock capture tests. The ISO-TP plugin suite passed 53 tests on the original a0d6cb2 base.
+- [Scope and limits](DEV-039-uds-diagnostics-panel.md#passive-uds-in-trace-req-diag-004-partial). Live completion labels cover conventional 11-bit routes. Check CI and physical receive timing before qualification. No active physical UDS path.
