@@ -87,6 +87,10 @@ The XCP Workspace page and the demo project contain one.
    written. Limits are part of the project (`canexus/metadata`) and are saved
    with **Save Project**.
 
+The small ECG line beside an ECU value beats while samples arrive, also if the
+value does not change. Flat means that nothing new arrived; a stale value is
+named in words. The Numeric Display and a live XCP Array have the same line.
+
 Written values are in the working memory of the ECU and lost on a reset.
 A variable is read-only when it is constant or in read-only memory of the ELF,
 outside the address ranges of the ECU setup, larger than 6 bytes, or when the

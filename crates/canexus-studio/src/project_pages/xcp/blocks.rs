@@ -68,6 +68,8 @@ pub(super) struct Block {
     /// First values read since the project was opened.
     pub(super) start: Option<Arc<[RawValue]>>,
     pub(super) read_at: Option<Instant>,
+    /// Number of complete reads.
+    pub(super) reads: u64,
     pub(super) drafts: BTreeMap<u32, RawValue>,
     /// Result of the last write of each element; dropped with its next edit.
     pub(super) results: BTreeMap<u32, WriteState>,
@@ -194,6 +196,7 @@ impl Block {
                     self.start.get_or_insert_with(|| Arc::clone(&values));
                     self.values = Some(values);
                     self.read_at = Some(Instant::now());
+                    self.reads += 1;
                 }
             }
             BlockState::ReadRejected(code) => {

@@ -18,7 +18,7 @@ use canexus_project::xcp_limits::Limits;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    TypographyRole,
+    heartbeat, TypographyRole,
 };
 use eframe::egui;
 
@@ -212,6 +212,8 @@ fn mono(value: &str) -> egui::RichText {
 struct Columns {
     name: f32,
     value: f32,
+    /// Heartbeat beside the value; 0 where the State column shows it.
+    beat: f32,
     /// Hidden (0) without any unit or when the table is narrow; the value
     /// then has its unit.
     unit: f32,
@@ -234,6 +236,7 @@ impl Columns {
         let mut columns = Self {
             name: 0.0,
             value: 90.0,
+            beat: if calibration { heartbeat::SIZE.x } else { 0.0 },
             unit: if wide && units { 48.0 } else { 0.0 },
             raw: if !calibration && width >= 680.0 {
                 150.0
@@ -267,6 +270,7 @@ impl Columns {
         };
         let fixed = [
             columns.value,
+            columns.beat,
             columns.unit,
             columns.raw,
             columns.edit,
@@ -293,6 +297,7 @@ impl Columns {
             for (width, label, right) in [
                 (self.name, names[0], false),
                 (self.value, names[1], true),
+                (self.beat, "", false),
                 (self.unit, "Unit", false),
                 (self.raw, "Raw", false),
                 (self.edit, "New value", false),
@@ -537,8 +542,8 @@ fn measurement_state(row: &NumericRow, slots: &[DbcSlot]) -> (StatusKind, String
         return (StatusKind::Warning, "Clock jump".into());
     }
     match row.freshness {
-        Freshness::Fresh if row.valid => (StatusKind::Neutral, "Fresh".into()),
-        // The value already says what is wrong with the reading.
+        // The heartbeat shows it, and the value says what is wrong with the
+        // reading.
         Freshness::Fresh => (StatusKind::Neutral, String::new()),
         Freshness::Stale => (
             StatusKind::Warning,
@@ -708,6 +713,9 @@ fn show_row(
             };
             text(ui, styled).on_hover_text(hover);
         });
+        if columns.beat > 0.0 {
+            cell(ui, columns.beat, false, |ui| beat(ui, row));
+        }
         if columns.unit > 0.0 {
             cell(ui, columns.unit, false, |ui| {
                 text(ui, egui::RichText::new(&row.unit).weak())
@@ -737,7 +745,11 @@ fn show_row(
         }
         if columns.state > 0.0 {
             cell(ui, columns.state, false, |ui| {
-                state_label(ui, &state, written);
+                if state.1.is_empty() && columns.beat == 0.0 {
+                    beat(ui, row);
+                } else {
+                    state_label(ui, &state, written);
+                }
             });
         }
         let menu = compact_icon(
@@ -753,6 +765,20 @@ fn show_row(
     if editor.is_some() && columns.state == 0.0 && state.0 != StatusKind::Neutral {
         state_label(ui, &state, written);
     }
+}
+
+/// Shows whether samples arrive, also while the value stays the same.
+fn beat(ui: &mut egui::Ui, row: &NumericRow) {
+    if row.freshness != Freshness::Fresh {
+        return;
+    }
+    let id = ui.scope_id().with("heartbeat");
+    let arrived = row.timestamp.map(|(_, time)| time.to_bits());
+    let label = match row.age_s {
+        Some(age) => format!("Values arrive · last one {age:.1} s ago"),
+        None => "Values arrive".to_owned(),
+    };
+    heartbeat::heartbeat(ui, id, arrived, "Fresh").on_hover_text(label);
 }
 
 fn state_label(ui: &mut egui::Ui, (kind, label): &(StatusKind, String), written: bool) {

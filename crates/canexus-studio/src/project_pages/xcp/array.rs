@@ -23,7 +23,7 @@ use canexus_project::xcp_limits::Limits;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    theme_for, ThemeTokens, TypographyRole,
+    heartbeat, theme_for, ThemeTokens, TypographyRole,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -200,7 +200,14 @@ impl ArrayView {
                 runtime.grid.marked = grid::Marked::cell(index);
             }
         }
-        footer(ui, &content, &runtime.grid, &info, block);
+        footer(
+            ui,
+            &content,
+            &runtime.grid,
+            &info,
+            block,
+            self.settings.live,
+        );
         runtime.grid.show(ui, &content, block);
     }
 
@@ -501,8 +508,19 @@ fn footer(
     grid: &Grid,
     info: &PreparedBlock,
     block: &Block,
+    live: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
+        if live && block.online && block.problem.is_none() {
+            let id = ui.scope_id().with("array-heartbeat");
+            heartbeat::heartbeat(
+                ui,
+                id,
+                block.read_at.map(|_| block.reads),
+                "Live values arrive",
+            )
+            .on_hover_text("Beats with every complete read of the array");
+        }
         let (kind, text) = transfer_state(block, info);
         ds::status(ui, kind, &text);
         ui.separator();
