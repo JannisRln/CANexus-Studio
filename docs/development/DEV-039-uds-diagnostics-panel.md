@@ -45,3 +45,36 @@ or P2* allows bounded reassembly on the simulated bus. Single-frame
 replies continue through the complete-message path. The diagnostics test
 uses a 12 ms P2 window and verifies a positive reply that completes after
 that window. Physical transport timing remains a separate acceptance step.
+
+### Passive UDS in Trace (REQ-DIAG-004, partial)
+
+The desktop Diagnostics panel owns the headless UDS client. Its virtual
+link opens ISO-TP instances through a private registry. UDS is not a
+separate native extension. The hardware capture worker uses the built-in
+ISO-TP Monitor, which constructs passive instances through the typed
+ProtocolPlugin factory. It never schedules a request or sends flow control.
+
+Trace Name, the Inspector and Name filtering use DBC and project XCP names
+first. Otherwise the conventional 11-bit IDs 7DF and 7E0–7EF, and normal
+fixed 29-bit IDs 18DB33F1, 18DAxxF1 and 18DAF1xx, are heuristics.
+A passive adapter receives both roles as RX. Single frames and first frames
+show the service and, for read/write, the first DID. Negative responses
+show the original service and NRC. This is header interpretation only.
+A name cannot establish that an ECU accepted a request. Raw bytes remain
+unchanged. An unrelated protocol on the same IDs can produce false matches.
+
+Live hardware capture reassembles 7E0–7EF only, independently per channel
+and direction. Each monitor sees the full ordered source. Each stream has a
+4095-byte buffer and a one-second idle timeout on the worker delivery clock.
+Eight channels use at most 256 streams in two monitors. Loss notifications,
+source sequence gaps, invalid continuation and timeout invalidate partial
+messages. A new capture creates new state. Only the latest 4096 segmented
+completion labels are retained, keyed by raw identity and channel. Earlier
+rows, replay and 29-bit transfers retain frame-level hints. No additional
+payload copies are retained in the label history.
+
+For the hardware-free Linux check, build the native mock as in CI and run
+`CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so" cargo test --locked -p canexus-studio uds_listen_only_hardware_trace -- --ignored`.
+The special mock-only bitrate 222222 replays a pending response followed by
+a segmented VIN reply. Physical adapter timing, project-specific diagnostic
+routes, and active hardware diagnostics remain open.
