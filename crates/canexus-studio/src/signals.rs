@@ -1476,7 +1476,14 @@ impl SignalWorkspace {
                 for meta in catalog {
                     let detail = meta.key.as_xcp().map_or_else(
                         || meta.key.source_label(),
-                        |key| format!("{} · {}", key.source_label(), channel_label(key.channel())),
+                        |key| {
+                            let source = key.source_label();
+                            // Without an ECU the source already names the channel.
+                            match key.ecu() {
+                                Some(_) => format!("{source} · {}", channel_label(key.channel())),
+                                None => source,
+                            }
+                        },
                     );
                     let drag = binding_for_key(self.library.slots(), &meta.key).map(|binding| {
                         DragPayload::Measurement {
@@ -2613,7 +2620,7 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
         return false;
     };
     let source = key.source_label();
-    let channel = format!("ch{} {}", key.channel().get(), channel_label(key.channel()));
+    let channel = channel_label(key.channel());
     let route = format!(
         "0x{:X} 0x{:X}",
         key.request_id().raw(),
@@ -3650,7 +3657,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             "status",
             "6041",
             "node 5",
-            "tpdo2 ch1",
+            "tpdo2 can 2",
             "0x285",
             "drive.eds",
         ] {
@@ -3737,7 +3744,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             .with_state(|state| state.xcp_catalog());
         assert!(xcp_catalog_matches(
             &catalog[0],
-            &tokens("speed ECU1 rpm ch1")
+            &tokens("speed ECU1 rpm can 2")
         ));
         assert!(!xcp_catalog_matches(&catalog[0], &tokens("speed bar")));
         for (project, catalog_revision) in [

@@ -156,7 +156,11 @@ impl XcpSignalKey {
     #[must_use]
     pub fn source_label(&self) -> String {
         self.ecu.as_ref().map_or_else(
-            || format!("XCP {} / ch{}", self.artifact, self.channel.get()),
+            || {
+                let channel =
+                    super::runtime::catalog::ChannelScope::Channel(self.channel.get()).label();
+                format!("XCP {} / {channel}", self.artifact)
+            },
             |ecu| format!("XCP {} / {}", ecu.as_str(), self.artifact),
         )
     }
@@ -431,6 +435,22 @@ mod tests {
         xcp::{daq::EcuTimestamp, metadata::Step, scalar::CodecError},
         SourceId,
     };
+
+    #[test]
+    fn source_labels_count_channels_from_one() {
+        let with_ecu = key(1, "app.elf", "ECU", "speed");
+        assert_eq!(with_ecu.source_label(), "XCP ECU / app.elf");
+        let without_ecu = XcpSignalKey {
+            ecu: None,
+            ..with_ecu
+        };
+        assert_eq!(without_ecu.source_label(), "XCP app.elf / CAN 2");
+        let bus = crate::measurement::runtime::Bus {
+            source: 3,
+            channel: 1,
+        };
+        assert_eq!(bus.label(), "CAN 2 (source 3)");
+    }
 
     fn key(channel: u32, artifact: &str, ecu: &str, member: &str) -> XcpSignalKey {
         XcpSignalKey::new(
