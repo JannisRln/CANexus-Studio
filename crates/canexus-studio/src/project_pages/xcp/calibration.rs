@@ -100,6 +100,9 @@ impl Entry {
     }
 }
 
+/// Why a variable cannot be written while no session measures it.
+pub(crate) const NOT_MEASURED: &str = "ECU not measured now";
+
 #[derive(Default)]
 struct Store {
     sessions: Vec<Session>,
@@ -129,10 +132,7 @@ impl Store {
         let (kind, blocked) = match self.find(key) {
             Some((_, _, Ok(kind))) => (Some(*kind), None),
             Some((_, _, Err(reason))) => (None, Some(reason.clone())),
-            None => (
-                self.kinds.get(key).copied(),
-                Some("ECU not measured now".to_owned()),
-            ),
+            None => (self.kinds.get(key).copied(), Some(NOT_MEASURED.to_owned())),
         };
         Entry {
             kind,
@@ -372,6 +372,29 @@ pub(crate) fn write(key: &XcpSignalKey, value: RawValue) {
     STORE.with_borrow_mut(|store| store.write(key, value));
 }
 
+/// Makes the types of variables known without a session.
+#[cfg(test)]
+pub(crate) fn set_kinds_for_test(keys: &[&XcpSignalKey]) {
+    use canexus_core::xcp::scalar::Width;
+    STORE.with_borrow_mut(|store| {
+        for key in keys {
+            let kind = ScalarType::Unsigned(Width::Two);
+            store.kinds.insert((*key).clone(), kind);
+        }
+    });
+}
+
+/// Pretends that the ECU of the variables is measured.
+#[cfg(test)]
+pub(crate) fn set_measured_for_test(keys: &[&XcpSignalKey]) {
+    use canexus_core::xcp::scalar::Width;
+    let access = keys
+        .iter()
+        .map(|key| ((*key).clone(), Ok(ScalarType::Unsigned(Width::Two))))
+        .collect();
+    STORE.with_borrow_mut(|store| store.sessions = vec![tests::session_of(access)]);
+}
+
 /// One step up or down from the draft, or from `current` without a draft.
 /// `None` if there is no number to start from or the type ends there.
 pub(crate) fn step(
@@ -470,8 +493,15 @@ mod tests {
     fn session(generation: u64, access: Result<ScalarType, String>) -> Session {
         Session {
             probe: probe(generation),
+            ..session_of(vec![(key("a"), access)])
+        }
+    }
+
+    pub(super) fn session_of(access: Vec<(XcpSignalKey, Result<ScalarType, String>)>) -> Session {
+        Session {
+            probe: probe(1),
             plan: 9,
-            access: vec![(key("a"), access)].into(),
+            access: access.into(),
         }
     }
 

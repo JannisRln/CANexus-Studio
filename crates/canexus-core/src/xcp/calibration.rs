@@ -937,6 +937,12 @@ impl<'a> CalibrationSession<'a> {
         Ok(target)
     }
 
+    /// Whether one symbol can be measured with the configured address maps,
+    /// so a caller can leave out single symbols instead of the whole plan.
+    pub fn check_readable(&self, symbol: &SymbolRef) -> Result<(), Error> {
+        self.target(symbol, false).map(|_| ())
+    }
+
     fn daq_targets(
         &self,
         signals: &[super::dynamic_daq::Signal<'_>],

@@ -1,5 +1,18 @@
 # Implementation status
 
+## DEV-025 / DEV-044 — Parameter sets, and unreadable variables no longer stop an ECU (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: improve the UX/UI and the features); branch `claude/lucid-ride-oc5gyn`; base `fc4c9c0e`. Owned scope: `xcp_dataset.rs` in `canexus-project`, `project_pages/xcp/parameter_sets.rs`, `value_table/sets.rs` (all new), `value_table.rs`, `project_pages/xcp/{calibration,dynamic,measure,signal_list}.rs`, `signal_picker.rs`, the legend in `plot.rs`, `project_ui.rs` (staging and save check), `check_readable` in the Core. [DEV-DEC-089](DECISIONS.md); REQ-CAL-007, REQ-XCP-UX-009 (both partial).
+- Implemented, [parameter sets](xcp-daq-workspace-ui.md#calibration-table) in the Calibration Table: save the ECU values under a name, compare a set with the ECU, enter the differing values as new values, update and delete a set. Nothing is sent before Write.
+- Fixed: one variable outside the readable address ranges (for example a constant in flash) ended the measurement of its ECU with "DAQ mapping: Mapping(OutsideRange)". It is now left out and named; the others are measured.
+- Implemented, saving: limits and parameter sets can be saved during the measurement. Other configuration changes still need a stop.
+- Implemented, "+ Signal": arrow and Page keys choose a row, Enter adds it or says why not. A Calibration Table offers ECU variables only. An array names an element to search for.
+- Implemented, plot and tables: legend and lanes keep the order in which the signals were added; the legend no longer moves with the length of the value; a stopped measurement is not shown as a warning; a long name shows its end; Undo and Redo are icons, so that the toolbar fits one row.
+- Limits: scalars only, no cells of an XCP Array; raw values without conversion; two sets cannot be compared with each other; a set cannot be edited without the ECU; the firmware a set came from is not recorded.
+- Tests: the unit tests of the new modules; `parameter_sets_are_saved_changed_and_deleted_without_a_stop`, `a_constant_in_flash_does_not_stop_the_other_variables`, `unreadable_variables_are_left_out_until_the_ranges_change`, `legend_and_lanes_keep_the_order_of_the_user`, `arrow_keys_stay_inside_the_list`.
+- Local evidence (Linux, 2026-12-25): formatting, workspace Clippy with `-D warnings` and project state pass; workspace tests 3140 passed, 0 failed, 71 ignored (benchmarks not run to the end); `test_x11_workflow.py --project-start` passes. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): save, compare, update, enter, delete, save the project during the measurement, load the set after a restart, a constant added during the measurement.
+- Remaining: CI for this branch, native Windows check, comfortable density, a real ECU.
+
 ## DEV-025 / DEV-032 — Recording and replay with fewer steps (2026-12-25)
 
 - In Progress; owner/session: Claude Code session (owner request: work on the UX/UI and, where useful, on open PRs); branch `claude/nice-faraday-9icb69`; base `71d7e972`. Owned scope: `recording_ui.rs`, `recording_ui/replay.rs` (new), `recording_controller.rs` (folder name), `trigger_panel.rs`, `write_console.rs`, the recording commands, the palette entries and the empty Trace text in `main.rs`. [DEV-DEC-088](DECISIONS.md). REQ-UX-024 (partial), REQ-CMD-006.

@@ -277,10 +277,10 @@ pub(crate) struct Views {
 
 mod xcp;
 pub(crate) use xcp::{
-    calibration, limits, release_idle_indices, searchable_ecus, set_graphics_targets,
-    set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
-    EcuMeasurements, EcuSetup, MeasureInputs, MeasureRequest, Routes, ShownArray, SignalPlace,
-    VariableSearch, MAX_VARIABLE_RESULTS,
+    calibration, is_unreadable, limits, parameter_sets, release_idle_indices, searchable_ecus,
+    set_graphics_targets, set_measured_signals, take_graphics_additions, take_setup_request,
+    take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs, MeasureRequest, Routes,
+    ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 use xcp::{ArrayView, XcpView};
 
@@ -1753,7 +1753,7 @@ fn detached_move_contents(
 
 /// File name proposed for a page title: lowercase ASCII words joined by `-`.
 /// Empty if the title has no usable character; the user can edit it.
-fn page_file_name(title: &str) -> String {
+pub(crate) fn page_file_name(title: &str) -> String {
     let mut name = String::new();
     for character in title.chars().flat_map(char::to_lowercase) {
         let mut buffer = [0; 4];

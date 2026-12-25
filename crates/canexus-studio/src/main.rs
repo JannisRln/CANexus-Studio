@@ -6661,6 +6661,7 @@ impl App {
             .filter(|capture| !capture.is_stopping());
         let tx = running.map(Capture::tx);
         project_pages::limits::apply(&mut self.project);
+        project_pages::parameter_sets::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,
             project_pages::MeasureInputs {
@@ -8323,7 +8324,7 @@ impl App {
                         if self.project.save_unavailable().is_some() {
                             return Some("Resolve the project save validation or conflict first.");
                         }
-                        if self.project.configuration_dirty()
+                        if self.project.save_needs_stop()
                             && (self.capture.is_some()
                                 || self.recording.is_active()
                                 || self.recording.is_offline_open())

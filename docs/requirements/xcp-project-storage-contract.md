@@ -165,3 +165,7 @@ name = "1 ms"
 [daq.rates]
 "engine.engine_speed_rpm" = 2
 ```
+
+## Parameter sets (2026-12-25, [DEV-DEC-089](../development/DECISIONS.md))
+
+Studio reads and writes the scalar part of "Dataset v1" in `canexus/calibration/<id>.toml`: `name` (display text, at most 128 bytes), `[values]` and `[contracts."path"]` with `expected_type` and `representation`. Paths are qualified signal paths as in `[daq.rates]`. Studio writes `representation = "raw"`; a value with `"physical"` is listed but not used, because there is no conversion yet. Updating a set keeps its other parameters and unknown fields. `[provenance]` is kept but not written or checked.

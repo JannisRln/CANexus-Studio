@@ -28,6 +28,7 @@ mod workspace;
 mod workspace_commands;
 mod workspace_save;
 pub mod xcp_context;
+pub mod xcp_dataset;
 pub mod xcp_ecu;
 pub mod xcp_limits;
 

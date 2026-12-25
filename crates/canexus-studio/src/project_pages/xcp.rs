@@ -14,6 +14,7 @@ pub(crate) mod limits;
 mod link;
 mod link_check;
 mod measure;
+pub(crate) mod parameter_sets;
 mod resolution;
 mod routes;
 mod signal_list;
@@ -62,7 +63,8 @@ pub(crate) use measure::{
 };
 pub(crate) use routes::Routes;
 pub(crate) use signal_list::{
-    set_measured_signals, take_setup_request, take_signal_removals, Place as SignalPlace,
+    is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,
+    Place as SignalPlace,
 };
 pub(crate) use variable_search::{
     searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,

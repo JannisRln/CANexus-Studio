@@ -86,6 +86,21 @@ The XCP Workspace page and the demo project contain one.
 7. **Limits** shows a Min and a Max column. Values outside the limits are not
    written. Limits are part of the project (`canexus/metadata`) and are saved
    with **Save Project**.
+8. **Parameter sets** keeps a named state of the parameters in this table.
+   **Save ECU values as set…** takes the current ECU values. Choose a set to
+   compare it with the ECU: a line above the table counts the differences, and
+   **Set value** shows the value of the set. **Only differences** hides the rest.
+   **Enter as new values** takes the differing values as new values. Nothing is
+   sent until **Write** or **Write all**.
+   **Update** replaces the values of the parameters in the table and keeps the
+   other ones of the set.
+
+Parameter sets are files in `canexus/calibration`, one per set, for one ECU.
+**Save Project** writes or deletes them, also during the measurement. A set
+holds raw values with their type. A value is not used if the variable has
+another kind of type now or the value does not fit it exactly; it is never
+rounded. Only writable parameters with a current value are saved. The cells of
+an XCP Array are not part of a set.
 
 The small ECG line beside an ECU value shows whether samples arrive, also if
 the value does not change. The Numeric Display and a live XCP Array have it too.
@@ -98,8 +113,12 @@ the value does not change. The Numeric Display and a live XCP Array have it too.
 
 Written values are in the working memory of the ECU and lost on a reset.
 A variable is read-only when it is constant or in read-only memory of the ELF,
-outside the address ranges of the ECU setup, larger than 6 bytes, or when the
-ECU setup has no firmware identity check.
+larger than 6 bytes, or when the ECU setup has no firmware identity check.
+
+A variable outside the readable address ranges of the ECU setup is not
+measured: its row says "Outside readable ranges", and the ECU in the status bar
+says "some not readable". The other variables are measured. Add the range in the
+ECU setup to read it.
 
 ## XCP Array
 

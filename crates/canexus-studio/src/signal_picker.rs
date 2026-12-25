@@ -38,6 +38,10 @@ pub(crate) struct SignalPicker {
     variables: VariableSearch,
     notice: Option<(StatusKind, String)>,
     focus: bool,
+    /// Only ECU variables make sense in a Calibration Table.
+    ecu_only: bool,
+    /// Row that Enter adds; the arrow keys move it.
+    row: usize,
 }
 
 impl SignalPicker {
@@ -48,10 +52,11 @@ impl SignalPicker {
         let mut variables = VariableSearch::default();
         variables.set_ecu(ecus.first().map(|ecu| ecu.id.clone()));
         let has_dbc = !workspace.dbc_library().slots().is_empty();
+        let ecu_only = workspace.is_calibration(panel);
         Self {
             panel,
             query: String::new(),
-            source: if !has_dbc && !ecus.is_empty() {
+            source: if ecu_only || (!has_dbc && !ecus.is_empty()) {
                 Source::Ecu
             } else {
                 Source::Dbc
@@ -59,6 +64,8 @@ impl SignalPicker {
             variables,
             notice: None,
             focus: true,
+            ecu_only,
+            row: 0,
         }
     }
 
@@ -91,19 +98,23 @@ impl SignalPicker {
             .min_height(320.0)
             .show(ctx, |ui| {
                 design_system::native_scope(ui, |ui| {
-                    self.controls(ui, project);
+                    let field = ui.scope_id().with("search");
+                    // Before the text field moves its cursor with them.
+                    let keys = ListKeys::take(ui, field);
+                    self.controls(ui, project, field);
                     if let Some((kind, text)) = &self.notice {
                         ds::status(ui, *kind, text);
                     }
                     ui.separator();
                     let (choices, total, busy) = self.choices(workspace, project);
-                    add = results(ui, &choices, &bound, total, busy, &self.query);
+                    self.row = keys.step(self.row, choices.len());
+                    add = results(ui, &choices, &bound, total, busy, &self.query, self.row, keys);
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ds::button(ui, ButtonKind::Secondary, "Close", true).clicked() {
                             close = true;
                         }
-                        ui.weak("Added signals are measured while the measurement runs.");
+                        ui.weak("↑ ↓ choose, Enter adds. Added signals are measured while the measurement runs.");
                     });
                     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                         close = true;
@@ -112,21 +123,31 @@ impl SignalPicker {
             });
         if before != (self.source, self.query.clone()) {
             self.notice = None;
+            self.row = 0;
         }
         if let Some((name, binding)) = add {
-            self.notice = Some(
-                match workspace.add_project_bindings(self.panel, std::slice::from_ref(&binding)) {
-                    Ok(()) => (StatusKind::Success, format!("Added {name}")),
-                    Err(error) => (StatusKind::Error, format!("{name} not added: {error}")),
-                },
-            );
+            let result = binding.and_then(|binding| {
+                workspace
+                    .add_project_bindings(self.panel, &[binding])
+                    .map_err(str::to_owned)
+            });
+            self.notice = Some(match result {
+                Ok(()) => (StatusKind::Success, format!("Added {name}")),
+                Err(error) => (StatusKind::Error, format!("{name} not added: {error}")),
+            });
         }
         open && !close
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, project: &ProjectUi) {
+    fn controls(&mut self, ui: &mut egui::Ui, project: &ProjectUi, field: egui::Id) {
         let ecus = project_pages::searchable_ecus(project);
-        ui.horizontal_wrapped(|ui| {
+        if self.ecu_only && ecus.is_empty() {
+            ds::note(
+                ui,
+                "Add an ECU with an ELF file in Measurement setup › ECUs",
+            );
+        }
+        let sources = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if ds::toggle_button(ui, self.source == Source::Dbc, "DBC signals", true).clicked() {
                 self.source = Source::Dbc;
@@ -140,7 +161,10 @@ impl SignalPicker {
                 self.source = Source::Ecu;
                 self.focus = true;
             }
-        });
+        };
+        if !self.ecu_only {
+            ui.horizontal_wrapped(sources);
+        }
         if self.source == Source::Ecu && ecus.len() > 1 {
             let current = ecus
                 .iter()
@@ -163,6 +187,7 @@ impl SignalPicker {
         };
         let response = ui.add(
             ds::line_edit(&mut self.query)
+                .id(field)
                 .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );
@@ -227,7 +252,45 @@ impl SignalPicker {
     }
 }
 
+/// Keys that work on the list while the search field has the focus.
+#[derive(Clone, Copy, Default)]
+struct ListKeys {
+    by: isize,
+    enter: bool,
+}
+
+impl ListKeys {
+    fn take(ui: &mut egui::Ui, field: egui::Id) -> Self {
+        use egui::{Key, Modifiers};
+        if !ui.memory(|memory| memory.has_focus(field)) {
+            return Self::default();
+        }
+        ui.input_mut(|input| {
+            let mut by = 0;
+            for (key, step) in [
+                (Key::ArrowDown, 1),
+                (Key::ArrowUp, -1),
+                (Key::PageDown, 10),
+                (Key::PageUp, -10),
+            ] {
+                by += step * input.count_and_consume_key(Modifiers::NONE, key) as isize;
+            }
+            Self {
+                by,
+                enter: input.consume_key(Modifiers::NONE, Key::Enter),
+            }
+        })
+    }
+
+    /// The row after the keys, inside a list of `len` rows.
+    fn step(self, row: usize, len: usize) -> usize {
+        row.saturating_add_signed(self.by)
+            .min(len.saturating_sub(1))
+    }
+}
+
 /// Result list; returns the row the user chose to add.
+#[allow(clippy::too_many_arguments)]
 fn results(
     ui: &mut egui::Ui,
     choices: &[Choice],
@@ -235,7 +298,9 @@ fn results(
     total: usize,
     busy: bool,
     query: &str,
-) -> Option<(String, SignalBinding)> {
+    row: usize,
+    keys: ListKeys,
+) -> Option<(String, Result<SignalBinding, String>)> {
     if busy {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -257,28 +322,39 @@ fn results(
         ));
     }
     let mut chosen = None;
+    let height_id = ui.scope_id().with("picker-row-height");
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_height(ui.available_height() - 40.0)
         .show(ui, |ui| {
             for (index, choice) in choices.iter().enumerate() {
-                ui.push_id(index, |ui| {
+                let current = index == row;
+                let line = ui.push_id(index, |ui| {
+                    if current {
+                        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+                        let height = ui.data(|data| data.get_temp(height_id)).unwrap_or(0.0);
+                        let size = egui::vec2(ui.available_width(), height);
+                        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+                        ui.painter().rect_filled(rect, 3.0, fill);
+                    }
                     ui.horizontal(|ui| {
                         match &choice.binding {
                             Ok(binding) if bound.contains(binding) => {
                                 ds::button(ui, ButtonKind::Quiet, "Added", false);
                             }
                             Ok(binding) => {
-                                if ds::button(ui, ButtonKind::Secondary, "Add", true)
-                                    .on_hover_text("Add to this display")
-                                    .clicked()
-                                {
-                                    chosen = Some((choice.name.clone(), binding.clone()));
+                                let button = ds::button(ui, ButtonKind::Secondary, "Add", true)
+                                    .on_hover_text("Add to this display");
+                                if button.clicked() || (current && keys.enter) {
+                                    chosen = Some((choice.name.clone(), Ok(binding.clone())));
                                 }
                             }
                             Err(reason) if !reason.is_empty() => {
                                 ds::button(ui, ButtonKind::Quiet, "Add", false)
                                     .on_disabled_hover_text(reason);
+                                if current && keys.enter {
+                                    chosen = Some((choice.name.clone(), Err(reason.clone())));
+                                }
                             }
                             Err(_) => {}
                         }
@@ -290,7 +366,29 @@ fn results(
                         });
                     });
                 });
+                if current {
+                    let rect = line.response.rect;
+                    ui.data_mut(|data| data.insert_temp(height_id, rect.height()));
+                    if keys.by != 0 {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                }
             }
         });
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_stay_inside_the_list() {
+        let keys = |by| ListKeys { by, enter: false };
+        assert_eq!(keys(1).step(0, 3), 1);
+        assert_eq!(keys(10).step(1, 3), 2);
+        assert_eq!(keys(-1).step(0, 3), 0);
+        assert_eq!(keys(0).step(5, 3), 2, "a shorter list");
+        assert_eq!(keys(1).step(0, 0), 0);
+    }
 }

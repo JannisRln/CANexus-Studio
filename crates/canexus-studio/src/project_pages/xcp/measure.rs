@@ -26,16 +26,20 @@ use canexus_core::{
     xcp::{
         calibration::{WriteBlock, MAX_BLOCKS},
         daq::ListSpec,
+        scalar::ElementMap,
     },
 };
-use canexus_project::xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract};
+use canexus_project::{
+    xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract},
+    FileRevision,
+};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
 use super::{
     artifact_index, blocks, calibration,
     dynamic::{self, Build},
-    limits, routes, signal_list, Selection, MAX_SELECTIONS,
+    limits, parameter_sets, routes, signal_list, Selection, MAX_SELECTIONS,
 };
 use crate::{
     capture::TxLink,
@@ -130,6 +134,46 @@ impl Blocker {
     }
 }
 
+/// Variables that a plan preparation found outside the readable address
+/// ranges. They are left out, so one of them does not stop the others.
+#[derive(Debug, Default)]
+struct Unreadable {
+    /// Firmware and ranges the finding is valid for.
+    basis: Option<(FileRevision, Vec<ElementMap>)>,
+    variables: Vec<Selection>,
+}
+
+impl Unreadable {
+    /// Forgets the finding when the firmware or the ranges changed.
+    fn check(&mut self, revision: FileRevision, ranges: &[ElementMap]) {
+        let current = self
+            .basis
+            .as_ref()
+            .is_some_and(|(known, map)| *known == revision && map == ranges);
+        if !current {
+            self.basis = Some((revision, ranges.to_vec()));
+            self.variables.clear();
+        }
+    }
+
+    fn add(&mut self, variables: Vec<Selection>) {
+        for variable in variables {
+            if !self.variables.contains(&variable) {
+                self.variables.push(variable);
+            }
+        }
+    }
+
+    fn contains(&self, key: &XcpSignalKey) -> bool {
+        !self.variables.is_empty()
+            && Selection::from_key(
+                key.symbol().clone(),
+                key.ecu().map(|ecu| ecu.as_str().to_owned()),
+            )
+            .is_some_and(|variable| self.variables.contains(&variable))
+    }
+}
+
 /// Runtime state of one project ECU; never persisted.
 #[derive(Debug, Default)]
 struct Ecu {
@@ -150,6 +194,9 @@ struct Ecu {
     test: Test,
     /// Polled variables the ECU refused to read in the running session.
     refused: usize,
+    unreadable: Unreadable,
+    /// Names of the shown variables that are left out as unreadable.
+    left_out: Vec<String>,
     /// `view` as a sentence.
     text: String,
     /// Last evaluation, for the status bar and details.
@@ -193,6 +240,8 @@ enum View {
         changed: bool,
         /// No identity check is configured for this ECU.
         unverified: bool,
+        /// Shown variables outside the readable address ranges.
+        unreadable: usize,
     },
     Waiting(String),
     Failed(String),
@@ -267,6 +316,7 @@ fn assess(
     shown: &[XcpSignalKey],
     arrays: &[ShownArray],
     generation: u64,
+    unreadable: &mut Unreadable,
 ) -> Result<Ready, Blocker> {
     let setup = |text: &str| Blocker::Setup(text.to_owned());
     let opened = project
@@ -281,7 +331,7 @@ fn assess(
         master,
         slave,
     } = routes::route_of(definition, opened).map_err(setup)?;
-    let signals: Vec<_> = {
+    let mut signals: Vec<_> = {
         let mut keys: Vec<_> = shown
             .iter()
             .filter(|key| {
@@ -327,6 +377,14 @@ fn assess(
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
+    let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
+    unreadable.check(revision, &mapping);
+    signals.retain(|key| !unreadable.contains(key));
+    if signals.is_empty() && blocks.is_empty() {
+        return Err(setup(
+            "The shown variables are outside the readable address ranges. Add their range in the ECU setup.",
+        ));
+    }
     // One DAQ list per rate (event channel); signals without a rate of their
     // own use the ECU's default event, and are polled if there is none.
     let events: Vec<Option<u16>> = signals
@@ -343,7 +401,6 @@ fn assess(
             canexus_core::xcp::dynamic_daq::MAX_LISTS
         )));
     }
-    let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
     let identity = match definition.identity {
         IdentityContract::Epk {
             address,
@@ -442,6 +499,7 @@ impl EcuMeasurements {
             use_staged_rates(&mut self.definitions, staged.unwrap_or_default());
         }
         limits::update(inputs.project);
+        parameter_sets::update(inputs.project);
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
         self.shown.clone_from(&inputs.shown);
@@ -449,8 +507,18 @@ impl EcuMeasurements {
             ecu.test = Test::Requested;
         }
         let now = Instant::now();
+        let mut unreadable = Vec::new();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
+            ecu.left_out.clear();
+            for key in &inputs.shown {
+                if ecu.unreadable.contains(key) {
+                    ecu.left_out.push(key.name().to_owned());
+                    unreadable.push(key.clone());
+                }
+            }
+            ecu.left_out.sort();
+            ecu.left_out.dedup();
             ecu.view = Self::step(ecu, definition, &inputs, ctx, now);
             ecu.refused = inputs
                 .tx
@@ -458,6 +526,7 @@ impl EcuMeasurements {
                 .map_or(0, |link| link.probe_status().1.refused);
             ecu.text = view_text(definition, ecu);
         }
+        signal_list::set_unreadable(unreadable);
         self.sync_writes(ctx, inputs.tx);
         signal_list::set_states(
             inputs.tx.is_some() && inputs.generation != 0,
@@ -664,6 +733,7 @@ impl EcuMeasurements {
             &inputs.shown,
             &inputs.blocks,
             inputs.generation,
+            &mut ecu.unreadable,
         )
         .map_err(
             |blocker| match blocker {
@@ -725,6 +795,7 @@ impl EcuMeasurements {
                         packets: *packets,
                         changed,
                         unverified: definition.identity == xcp_ecu::IdentityContract::None,
+                        unreadable: ecu.left_out.len(),
                     }
                 }
                 Phase::Preparing(step) => View::Connecting(step),
@@ -805,6 +876,12 @@ impl EcuMeasurements {
         let plan = match ecu.builder.ensure(ready.key.clone(), inputs.project, ctx) {
             Build::Working => {
                 ctx.request_repaint_after(Duration::from_millis(100));
+                return View::Preparing;
+            }
+            Build::Unreadable(variables) => {
+                // Measure the others: the next frame builds without these.
+                ecu.unreadable.add(variables);
+                ctx.request_repaint();
                 return View::Preparing;
             }
             Build::Failed(message) => return View::Failed(message),
@@ -927,6 +1004,7 @@ impl EcuMeasurements {
                     View::Blocked(blocker) => Some(blocker.text()),
                     View::Failed(text) => Some(text.as_str()),
                     View::Waiting(_) => ecu.note.as_deref(),
+                    View::Measuring { .. } if !ecu.left_out.is_empty() => Some(ecu.text.as_str()),
                     _ => None,
                 };
                 response.response.on_hover_text(reason.map_or_else(
@@ -1038,6 +1116,19 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
             ),
         ),
         View::Measuring {
+            signals,
+            arrays,
+            unreadable: 1..,
+            ..
+        } => (
+            StatusKind::Warning,
+            ToolbarIcon::Pulse,
+            format!(
+                "{id} · DAQ {} · some not readable",
+                content(*signals, *arrays)
+            ),
+        ),
+        View::Measuring {
             signals, arrays, ..
         } => (
             StatusKind::Success,
@@ -1076,6 +1167,7 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
             packets,
             changed,
             unverified,
+            unreadable: _,
         } => {
             let mut text = format!(
                 "Measuring {} · {packets} packets.",
@@ -1093,6 +1185,12 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
                 text.push_str(&format!(
                     " The ECU refused to read {} polled variables.",
                     ecu.refused
+                ));
+            }
+            if !ecu.left_out.is_empty() {
+                text.push_str(&format!(
+                    " Not measured, because outside the readable address ranges: {}. Add their range in the ECU setup.",
+                    ecu.left_out.join(", ")
                 ));
             }
             if *unverified {
@@ -1231,6 +1329,58 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_variables_are_left_out_until_the_ranges_change() {
+        use canexus_core::{can::CanId, xcp::AddressGranularity};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        let revision = |elf: &[u8]| {
+            std::fs::write(dir.path().join("firmware.elf"), elf).unwrap();
+            std::fs::write(
+                &manifest,
+                "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+            )
+            .unwrap();
+            let project = canexus_project::load(&manifest).unwrap();
+            canexus_project::ElfArtifact::load(&project, 0, 1 << 20)
+                .unwrap()
+                .revision()
+        };
+        let range =
+            |start| vec![ElementMap::new(start, 64, 0, 0, AddressGranularity::Byte).unwrap()];
+        let variable = |name: &str| Selection {
+            root: name.to_owned(),
+            unit: "main.c".to_owned(),
+            ecu: Some("ecu".to_owned()),
+            ..Selection::default()
+        };
+        let key = |name: &str| {
+            XcpSignalKey::new(
+                "firmware.elf".to_owned(),
+                Some(canexus_core::xcp::sessions::EcuKey::new("ecu").unwrap()),
+                ChannelId::new(0),
+                CanId::standard(0x600).unwrap(),
+                CanId::standard(0x601).unwrap(),
+                variable(name).key(),
+            )
+            .unwrap()
+        };
+        let first = revision(b"first");
+        let mut unreadable = Unreadable::default();
+        unreadable.check(first, &range(0x1000));
+        unreadable.add(vec![variable("constant")]);
+        unreadable.add(vec![variable("constant"), variable("other")]);
+        assert_eq!(unreadable.variables.len(), 2);
+        unreadable.check(first, &range(0x1000));
+        assert!(unreadable.contains(&key("constant")));
+        assert!(!unreadable.contains(&key("speed")));
+        unreadable.check(first, &range(0x2000));
+        assert!(!unreadable.contains(&key("constant")), "new ranges");
+        unreadable.add(vec![variable("constant")]);
+        unreadable.check(revision(b"second build"), &range(0x2000));
+        assert!(!unreadable.contains(&key("constant")), "new firmware");
+    }
+
+    #[test]
     fn summaries_never_claim_measurement_without_a_running_session() {
         for view in [
             View::Blocked(Blocker::NoSignals),
@@ -1254,6 +1404,7 @@ mod tests {
                 packets: 1,
                 changed: false,
                 unverified: false,
+                unreadable: 0,
             },
         );
         assert_eq!(kind, StatusKind::Success);
@@ -1266,6 +1417,7 @@ mod tests {
                 packets: 1,
                 changed: false,
                 unverified: true,
+                unreadable: 0,
             },
         );
         assert_eq!(

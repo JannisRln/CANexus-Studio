@@ -254,9 +254,15 @@ impl ArrayView {
             if let Some((info, element_limits)) = ready.filter(|(info, _)| info.write().is_ok()) {
                 ui.separator();
                 write_controls(ui, block, element_limits, offline);
-                for (redo, label) in [(false, "Undo"), (true, "Redo")] {
-                    if ds::button(ui, ButtonKind::Quiet, label, block.can_step(redo))
-                        .on_hover_text("Only new values change; nothing is written to the ECU")
+                for (redo, icon, label) in [
+                    (false, ToolbarIcon::Reset, "Undo"),
+                    (true, ToolbarIcon::Refresh, "Redo"),
+                ] {
+                    if ds::bare_icon_button(ui, icon, label, block.can_step(redo))
+                        .on_hover_text(format!(
+                            "{label}\nOnly new values change; nothing is written to the ECU"
+                        ))
+                        .on_disabled_hover_text(format!("Nothing to {}", label.to_lowercase()))
                         .clicked()
                     {
                         runtime.grid.step_history(block, redo);
