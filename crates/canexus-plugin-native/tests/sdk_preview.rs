@@ -469,7 +469,6 @@ fn sdk_trace_view_computes_columns_through_the_panel_session() {
         stage_root,
         trust_path: None,
         workspace_file: None,
-        trace_rows: true,
     };
     // SAFETY: independently built repository-owned fixture and private stage.
     let mut session = unsafe { Session::start(move || Ok(prepared), None) }.unwrap();

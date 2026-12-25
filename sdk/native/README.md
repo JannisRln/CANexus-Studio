@@ -101,8 +101,8 @@ frames are sent, in any order, possibly repeated or never. Results are cached
 until another command of the plugin runs. Use DBC signals or `interpretation`
 for what a DBC can express. Computed columns cannot be sorted or filtered.
 
-The user must allow frame access separately at every activation; the capability
-only makes the request possible. No subscription is opened for a panel plugin.
+Activating a plugin that declares the capability gives it the displayed frames;
+the user is not asked again. No subscription is opened for a panel plugin.
 See `examples/trace_view_fixture.h`, `cx_trace_rows_open` in
 `include/canexus_trace_view.h` and `trace_rows` in the Rust helper crate.
 

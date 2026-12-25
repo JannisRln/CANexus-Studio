@@ -80,8 +80,6 @@ pub enum Error {
     Host(HostError),
     Panel(panel::Error),
     TraceView(trace_view::Error),
-    /// The owner did not allow this activation to read Trace frames.
-    RowAccessDenied,
     ShutdownFailed,
 }
 impl From<HostError> for Error {
@@ -109,10 +107,6 @@ pub struct Prepared {
     pub trust_path: Option<PathBuf>,
     /// Explicit owner-local file, outside the ECU project.
     pub workspace_file: Option<PathBuf>,
-    /// Explicit user consent for this activation: the plugin may read the
-    /// frames a Trace View asks it to compute. A declared capability alone
-    /// never grants this.
-    pub trace_rows: bool,
 }
 
 #[derive(Debug)]
@@ -352,8 +346,8 @@ impl Drop for Session {
 }
 
 /// Panel plugins without service access. `receive_capture` is accepted only
-/// for Trace View rows: this session never opens a capture subscription, and
-/// rows additionally need [`Prepared::trace_rows`].
+/// for Trace View rows, which it grants without a further question: this
+/// session never opens a capture subscription.
 #[must_use]
 pub fn supported(kind: Kind, capabilities: Capabilities) -> bool {
     kind == Kind::Panel
@@ -486,7 +480,6 @@ where
         stage_root,
         trust_path,
         workspace_file,
-        trace_rows,
     } = prepare()?;
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
@@ -597,7 +590,6 @@ where
             }
             if let Operation::TraceRows { view, rows } = &operation {
                 let computed = match traces.as_ref().ok().and_then(Option::as_ref) {
-                    _ if !trace_rows => Err(Error::RowAccessDenied),
                     None => Err(trace_view::Error::UnknownView.into()),
                     Some(traces) => traces
                         .rows(&mut host, service.as_mut(), view, rows)

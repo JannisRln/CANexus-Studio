@@ -14410,17 +14410,10 @@ mod tests {
                     );
                 });
             };
-            // Without consent no frame is offered to the plugin.
-            trace
-                .provider_values
-                .borrow_mut()
-                .open("example.values", false);
+            // No frame is requested before the plugin is active.
             draw(&mut trace);
             assert!(trace.provider_rows.is_empty());
-            trace
-                .provider_values
-                .borrow_mut()
-                .open("example.values", true);
+            trace.provider_values.borrow_mut().open("example.values");
             draw(&mut trace);
             let wanted = trace.provider_rows.clone();
             assert!(!wanted.is_empty() && wanted.len() <= trace_view::MAX_ROWS);

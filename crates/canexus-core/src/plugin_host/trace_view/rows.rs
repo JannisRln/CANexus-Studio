@@ -169,9 +169,8 @@ impl Catalog {
     /// Compute the plugin columns of `view` for at most [`MAX_ROWS`] frames.
     ///
     /// This hands frame contents to the plugin. It requires the declared
-    /// `receive_capture` capability; the owner must additionally hold the
-    /// user's explicit consent for this activation. An invalid reply fails
-    /// as a whole, so no value can be attributed to the wrong frame.
+    /// `receive_capture` capability of the activated plugin. An invalid reply
+    /// fails as a whole, so no value can be attributed to the wrong frame.
     pub fn rows(
         &self,
         host: &mut Host<'_>,

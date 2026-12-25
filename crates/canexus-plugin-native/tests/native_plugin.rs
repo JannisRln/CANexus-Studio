@@ -866,7 +866,6 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
                 workspace_file: Some(root.join("views.json")),
                 stage_root: root,
                 trust_path: Some(trust_path),
-                trace_rows: false,
             })
         }
     };
@@ -1000,7 +999,6 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
                 workspace_file: Some(root.join("views.json")),
                 stage_root: root,
                 trust_path: Some(trust_path),
-                trace_rows: false,
             })
         }
     };
@@ -1128,7 +1126,7 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
 }
 
 #[test]
-fn trace_only_plugin_computes_columns_only_with_explicit_row_consent() {
+fn trace_only_plugin_computes_columns_without_further_consent() {
     use canexus_core::{
         can::{CanFrame, CanFrameFlags, CanId},
         event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -1185,75 +1183,67 @@ fn trace_only_plugin_computes_columns_only_with_explicit_row_consent() {
     let (store, image, _) = build(&fixture, "trace_rows_fixture");
     let image = Arc::new(image);
     let trust = Arc::new(RwLock::new(store));
-    for consent in [false, true] {
-        let prepare = {
-            let (image, trust, stage_root) = (image.clone(), trust.clone(), root.clone());
-            move || {
-                Ok(Prepared {
-                    image,
-                    trust,
-                    stage_root,
-                    trust_path: None,
-                    workspace_file: None,
-                    trace_rows: consent,
-                })
-            }
-        };
-        // SAFETY: independently compiled fixture and owner-private staging root.
-        let mut session = unsafe { Session::start(prepare, None) }.unwrap();
-        let ready = poll(&mut session).snapshot.unwrap();
-        // A plugin may contribute Trace Views without any dockable panel.
-        assert!(ready.panels.is_empty());
-        assert_eq!(ready.trace_views.unwrap().unwrap().views().len(), 2);
-        session
-            .submit(Operation::TraceRows {
-                view: "values".into(),
-                rows: vec![row(1, &[3, 4]), row(2, &[])],
+    let prepare = {
+        let (image, trust, stage_root) = (image.clone(), trust.clone(), root.clone());
+        move || {
+            Ok(Prepared {
+                image,
+                trust,
+                stage_root,
+                trust_path: None,
+                workspace_file: None,
             })
-            .unwrap();
-        let update = poll(&mut session);
-        assert!(update.snapshot.is_none() && !update.closed);
-        if consent {
-            assert_eq!(update.result, Ok(None));
-            assert_eq!(
-                update.trace_rows,
-                Some(vec![
-                    vec![Value::Integer(7), Value::Number(1.5)],
-                    vec![Value::Integer(0), Value::Missing],
-                ])
-            );
-            // A reply that does not match the request is rejected as a whole.
-            session
-                .submit(Operation::TraceRows {
-                    view: "broken".into(),
-                    rows: vec![row(3, &[1])],
-                })
-                .unwrap();
-            assert_eq!(
-                poll(&mut session).result,
-                Err(SessionError::TraceView(trace_view::Error::InvalidReply))
-            );
-            assert_eq!(
-                session.submit(Operation::TraceRows {
-                    view: "values".into(),
-                    rows: vec![row(4, &[1]); trace_view::MAX_ROWS + 1],
-                }),
-                Err(SessionError::InvalidRequest)
-            );
-            // Revoked trust fences rows like every other native command.
-            assert!(trust.write().unwrap().revoke(image.pin()));
-            session
-                .submit(Operation::TraceRows {
-                    view: "values".into(),
-                    rows: vec![row(5, &[1])],
-                })
-                .unwrap();
-            assert!(poll(&mut session).result.is_err());
-        } else {
-            assert_eq!(update.result, Err(SessionError::RowAccessDenied));
-            assert_eq!(update.trace_rows, None);
         }
-        session.submit(Operation::Shutdown).unwrap();
-        assert!(poll(&mut session).closed);
-    }
+    };
+    // SAFETY: independently compiled fixture and owner-private staging root.
+    let mut session = unsafe { Session::start(prepare, None) }.unwrap();
+    let ready = poll(&mut session).snapshot.unwrap();
+    // A plugin may contribute Trace Views without any dockable panel.
+    assert!(ready.panels.is_empty());
+    assert_eq!(ready.trace_views.unwrap().unwrap().views().len(), 2);
+    session
+        .submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(1, &[3, 4]), row(2, &[])],
+        })
+        .unwrap();
+    let update = poll(&mut session);
+    assert!(update.snapshot.is_none() && !update.closed);
+    assert_eq!(update.result, Ok(None));
+    assert_eq!(
+        update.trace_rows,
+        Some(vec![
+            vec![Value::Integer(7), Value::Number(1.5)],
+            vec![Value::Integer(0), Value::Missing],
+        ])
+    );
+    // A reply that does not match the request is rejected as a whole.
+    session
+        .submit(Operation::TraceRows {
+            view: "broken".into(),
+            rows: vec![row(3, &[1])],
+        })
+        .unwrap();
+    assert_eq!(
+        poll(&mut session).result,
+        Err(SessionError::TraceView(trace_view::Error::InvalidReply))
+    );
+    assert_eq!(
+        session.submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(4, &[1]); trace_view::MAX_ROWS + 1],
+        }),
+        Err(SessionError::InvalidRequest)
+    );
+    // Revoked trust fences rows like every other native command.
+    assert!(trust.write().unwrap().revoke(image.pin()));
+    session
+        .submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(5, &[1])],
+        })
+        .unwrap();
+    assert!(poll(&mut session).result.is_err());
+    session.submit(Operation::Shutdown).unwrap();
+    assert!(poll(&mut session).closed);
 }

@@ -77,7 +77,6 @@ impl ViewValues {
 }
 
 struct Provider {
-    access: bool,
     failures: u8,
     stopped: Option<Rc<str>>,
     views: BTreeMap<String, ViewValues>,
@@ -91,13 +90,12 @@ pub(crate) struct ValueStore {
 }
 
 impl ValueStore {
-    /// Start an activation; `access` is the user's consent to read frames.
-    pub(crate) fn open(&mut self, plugin: &str, access: bool) {
+    /// Start an activation.
+    pub(crate) fn open(&mut self, plugin: &str) {
         self.revision += 1;
         self.providers.insert(
             plugin.to_owned(),
             Provider {
-                access,
                 failures: 0,
                 stopped: None,
                 views: BTreeMap::new(),
@@ -167,13 +165,6 @@ impl ValueStore {
     /// Why a view shows no plugin values, if that affects the whole view.
     pub(crate) fn problem(&self, plugin: &str) -> Option<String> {
         let provider = self.providers.get(plugin)?;
-        if !provider.access {
-            return Some(
-                "This plugin was activated without access to Trace frames, so its own columns \
-                 stay empty. Deactivate it in the Plugin Manager and allow frame access."
-                    .to_owned(),
-            );
-        }
         provider.stopped.as_ref().map(|reason| {
             format!(
                 "The plugin failed {MAX_FAILURES} times in a row and is no longer asked for \
@@ -187,7 +178,7 @@ impl ValueStore {
         PluginCells {
             view,
             values: provider.and_then(|provider| provider.views.get(&view.id)),
-            askable: provider.is_some_and(|provider| provider.access && provider.stopped.is_none()),
+            askable: provider.is_some_and(|provider| provider.stopped.is_none()),
             revision: self.revision,
         }
     }
@@ -329,7 +320,7 @@ mod tests {
     fn values_belong_to_one_exact_frame_and_earlier_ones_are_separate() {
         let view = view();
         let mut store = ValueStore::default();
-        store.open(PLUGIN, true);
+        store.open(PLUGIN);
         let first = frame(1, &[1]);
         assert!(store.cells(PLUGIN, &view).wanted(&first));
         assert_eq!(store.cells(PLUGIN, &view).text(0, &first), PENDING);
@@ -356,16 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_consent_and_repeated_failures_stop_requests_with_a_reason() {
+    fn inactive_plugins_and_repeated_failures_stop_requests_with_a_reason() {
         let view = view();
         let mut store = ValueStore::default();
-        store.open(PLUGIN, false);
         let row = frame(1, &[1]);
         assert!(!store.cells(PLUGIN, &view).wanted(&row));
         assert_eq!(store.cells(PLUGIN, &view).text(0, &row), NONE);
-        assert!(store.problem(PLUGIN).unwrap().contains("without access"));
 
-        store.open(PLUGIN, true);
+        store.open(PLUGIN);
         for sequence in 1..=u64::from(MAX_FAILURES) {
             assert!(store.problem(PLUGIN).is_none());
             store.fail(PLUGIN, "v", vec![frame(sequence, &[1])], "bad reply");
