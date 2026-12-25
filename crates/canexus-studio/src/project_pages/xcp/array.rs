@@ -23,7 +23,8 @@ use canexus_project::xcp_limits::Limits;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    heartbeat, theme_for, ThemeTokens, TypographyRole,
+    heartbeat::{self, Pulse},
+    theme_for, ThemeTokens, TypographyRole,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -511,15 +512,18 @@ fn footer(
     live: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if live && block.online && block.problem.is_none() {
+        if live {
             let id = ui.scope_id().with("array-heartbeat");
-            heartbeat::heartbeat(
-                ui,
-                id,
-                block.read_at.map(|_| block.reads),
-                "Live values arrive",
-            )
-            .on_hover_text("Beats with every complete read of the array");
+            let (pulse, label) = if block.problem.is_some() {
+                (Pulse::Bad, "Live values cannot be read")
+            } else if block.online {
+                (Pulse::Good, "Live values arrive")
+            } else {
+                (Pulse::Idle, "Not measured now")
+            };
+            let reads = block.read_at.map(|_| block.reads);
+            heartbeat::heartbeat(ui, id, reads, pulse, label)
+                .on_hover_text(format!("{label}\nBeats with every complete read"));
         }
         let (kind, text) = transfer_state(block, info);
         ds::status(ui, kind, &text);

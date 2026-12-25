@@ -810,6 +810,8 @@ pub struct SignalWorkspace {
     hub: Option<SignalHub>,
     startup_error: Option<String>,
     library: DbcLibrary,
+    /// New samples are expected: the measurement is running.
+    measuring: bool,
     load_job: Option<DbcLoadJob>,
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
@@ -873,6 +875,7 @@ impl SignalWorkspace {
             project_entries: HashMap::new(),
             project_errors: HashMap::new(),
             project_job: None,
+            measuring: false,
             project_disabled: HashSet::new(),
             project_queue: VecDeque::new(),
             project_generation: 0,
@@ -1050,6 +1053,11 @@ impl SignalWorkspace {
     #[must_use]
     pub fn project_dbc_count(&self) -> usize {
         self.project_entries.len()
+    }
+
+    /// Tells the value displays whether new samples are expected now.
+    pub fn set_measuring(&mut self, measuring: bool) {
+        self.measuring = measuring;
     }
 
     /// Polls the background import. Call once per UI frame.
@@ -2405,6 +2413,7 @@ impl SignalWorkspace {
                 hub,
                 &view.resolved,
                 self.library.slots(),
+                self.measuring,
                 &mut view.numeric_precision,
                 &mut add,
                 &mut dragged,

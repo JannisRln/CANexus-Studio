@@ -9488,6 +9488,7 @@ impl eframe::App for App {
             self.signals.set_project_dbc_overrides(disabled);
         }
         self.signals.poll();
+        self.signals.set_measuring(capture_running);
         self.update_canopen_sources();
         self.signals
             .set_active_origin(if self.recording.is_offline_open() {

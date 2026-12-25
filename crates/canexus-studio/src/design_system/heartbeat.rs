@@ -3,9 +3,11 @@
 //!
 //! It beats when something new arrived, at most every 1.2 seconds: at a
 //! high rate it shows that data flows, not how fast. Without new values the
-//! last beat leaves the line, which then stays flat.
+//! last beat leaves the line, which then stays flat. Beats are green; the
+//! line is red when something is wrong and gray when there is nothing to say.
 
-use eframe::egui;
+use super::components::StatusKind;
+use eframe::egui::{self, emath::GuiRounding as _};
 
 /// Size of the line in logical points.
 pub const SIZE: egui::Vec2 = egui::vec2(26.0, 12.0);
@@ -18,6 +20,28 @@ const WINDOW: f64 = 2.4;
 const STEP: f64 = 0.08;
 /// The beat as offsets in points, time to the right.
 const SHAPE: [(f32, f32); 5] = [(0.0, 0.0), (1.5, 1.0), (3.0, -5.0), (4.5, 3.0), (6.0, 0.0)];
+
+/// What the line says about its values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pulse {
+    /// Values are fine while they arrive.
+    Good,
+    /// Values are missing or cannot be used.
+    Bad,
+    /// Nothing is expected, for example because the measurement is stopped.
+    Idle,
+}
+
+impl Pulse {
+    /// Color of the line; a flat line is never green.
+    fn color(self, beating: bool, visuals: &egui::Visuals) -> egui::Color32 {
+        match self {
+            Self::Good if beating => StatusKind::Success.foreground(visuals),
+            Self::Bad => StatusKind::Error.foreground(visuals),
+            Self::Good | Self::Idle => visuals.weak_text_color(),
+        }
+    }
+}
 
 /// Beats of one line.
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,6 +86,7 @@ pub fn heartbeat(
     ui: &mut egui::Ui,
     id: egui::Id,
     marker: Option<u64>,
+    pulse: Pulse,
     label: &str,
 ) -> egui::Response {
     let now = ui.input(|input| input.time);
@@ -74,26 +99,24 @@ pub fn heartbeat(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     if ui.is_rect_visible(rect) {
         let mut moving = false;
+        // On a pixel row, or a flat line would be blurred and pale.
+        let base = rect.center().y.round_to_pixel_center(ui.pixels_per_point());
         // From left to right: old beats first.
-        let mut points = vec![rect.left_center()];
+        let mut points = vec![egui::pos2(rect.left(), base)];
         let mut ages: Vec<f64> = beats.ages(now).collect();
         ages.reverse();
         for age in ages {
             moving = true;
             let start = rect.right() - (age / WINDOW) as f32 * rect.width();
-            points.extend(
-                SHAPE
-                    .iter()
-                    .map(|&(x, y)| egui::pos2(start + x, rect.center().y + y)),
-            );
+            points.extend(SHAPE.iter().map(|&(x, y)| egui::pos2(start + x, base + y)));
         }
         points.push(egui::pos2(
             points
                 .last()
                 .map_or(rect.right(), |p| p.x.max(rect.right())),
-            rect.center().y,
+            base,
         ));
-        let color = ui.visuals().weak_text_color();
+        let color = pulse.color(moving, ui.visuals());
         ui.painter_at(rect)
             .add(egui::Shape::line(points, egui::Stroke::new(1.0, color)));
         if moving || marker != beats.marker {
@@ -148,5 +171,19 @@ mod tests {
         beats.update(Some(1), 2.0);
         beats.update(None, 4.0);
         assert_eq!(beats.times[0], Some(2.0));
+    }
+
+    #[test]
+    fn only_arriving_good_values_are_green() {
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let green = StatusKind::Success.foreground(&visuals);
+            let red = StatusKind::Error.foreground(&visuals);
+            assert_eq!(Pulse::Good.color(true, &visuals), green);
+            for beating in [false, true] {
+                assert_eq!(Pulse::Bad.color(beating, &visuals), red);
+                assert!(![green, red].contains(&Pulse::Idle.color(beating, &visuals)));
+            }
+            assert!(![green, red].contains(&Pulse::Good.color(false, &visuals)));
+        }
     }
 }

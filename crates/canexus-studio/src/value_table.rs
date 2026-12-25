@@ -18,7 +18,8 @@ use canexus_project::xcp_limits::Limits;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    heartbeat, TypographyRole,
+    heartbeat::{self, Pulse},
+    TypographyRole,
 };
 use eframe::egui;
 
@@ -263,8 +264,8 @@ impl Columns {
             state: match (calibration, wide) {
                 (true, true) => (width * 0.2).clamp(140.0, 320.0),
                 (true, false) => 0.0,
-                (false, true) => 100.0,
-                (false, false) => 72.0,
+                (false, true) => 130.0,
+                (false, false) => 102.0,
             },
             menu: compact_icon_width(ui),
         };
@@ -324,6 +325,7 @@ pub(crate) fn show(
     hub: &SignalHub,
     keys: &HashSet<SignalKey>,
     slots: &[DbcSlot],
+    measuring: bool,
     precision: &mut Option<usize>,
     add: &mut bool,
     dragged: &mut Option<SignalKey>,
@@ -394,6 +396,7 @@ pub(crate) fn show(
                                     ui,
                                     row,
                                     slots,
+                                    measuring,
                                     &columns,
                                     calibration
                                         .then(|| (editors[index], editors.get(index + 1).copied())),
@@ -637,6 +640,7 @@ fn show_row(
     ui: &mut egui::Ui,
     row: &NumericRow,
     slots: &[DbcSlot],
+    measuring: bool,
     columns: &Columns,
     editor: Option<(egui::Id, Option<egui::Id>)>,
     actions: &mut Actions,
@@ -669,7 +673,7 @@ fn show_row(
     let state = entry
         .as_ref()
         .and_then(|entry| calibration_state(entry, row))
-        .unwrap_or((measured, measured_text));
+        .unwrap_or_else(|| (measured, measured_text.clone()));
     let written = state.0 == StatusKind::Success;
     ui.horizontal(|ui| {
         cell(ui, columns.name, false, |ui| {
@@ -714,7 +718,9 @@ fn show_row(
             text(ui, styled).on_hover_text(hover);
         });
         if columns.beat > 0.0 {
-            cell(ui, columns.beat, false, |ui| beat(ui, row));
+            cell(ui, columns.beat, false, |ui| {
+                beat(ui, row, measured, measuring, &measured_text);
+            });
         }
         if columns.unit > 0.0 {
             cell(ui, columns.unit, false, |ui| {
@@ -745,9 +751,11 @@ fn show_row(
         }
         if columns.state > 0.0 {
             cell(ui, columns.state, false, |ui| {
-                if state.1.is_empty() && columns.beat == 0.0 {
-                    beat(ui, row);
-                } else {
+                if columns.beat == 0.0 {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    beat(ui, row, state.0, measuring, &state.1);
+                }
+                if !state.1.is_empty() {
                     state_label(ui, &state, written);
                 }
             });
@@ -767,18 +775,37 @@ fn show_row(
     }
 }
 
-/// Shows whether samples arrive, also while the value stays the same.
-fn beat(ui: &mut egui::Ui, row: &NumericRow) {
-    if row.freshness != Freshness::Fresh {
-        return;
+/// What the heartbeat of a row says; `state` is the state of its value.
+fn pulse(row: &NumericRow, state: StatusKind, measuring: bool) -> Pulse {
+    let nothing_yet = row.freshness == Freshness::NoData && state == StatusKind::Neutral;
+    if state == StatusKind::Error {
+        Pulse::Bad
+    } else if !measuring || nothing_yet {
+        Pulse::Idle
+    } else if row.freshness == Freshness::Fresh && row.valid {
+        Pulse::Good
+    } else {
+        Pulse::Bad
     }
+}
+
+/// Shows whether samples arrive, also while the value stays the same.
+fn beat(ui: &mut egui::Ui, row: &NumericRow, state: StatusKind, measuring: bool, reason: &str) {
     let id = ui.scope_id().with("heartbeat");
     let arrived = row.timestamp.map(|(_, time)| time.to_bits());
-    let label = match row.age_s {
-        Some(age) => format!("Values arrive · last one {age:.1} s ago"),
-        None => "Values arrive".to_owned(),
+    let pulse = pulse(row, state, measuring);
+    let label = match pulse {
+        Pulse::Good => "Values arrive",
+        Pulse::Bad if !reason.is_empty() => reason,
+        Pulse::Bad => "No usable value",
+        Pulse::Idle if !measuring => "Not measuring",
+        Pulse::Idle => "No value yet",
     };
-    heartbeat::heartbeat(ui, id, arrived, "Fresh").on_hover_text(label);
+    let hover = match row.age_s {
+        Some(age) if measuring => format!("{label}\nLast value {age:.1} s ago"),
+        _ => label.to_owned(),
+    };
+    heartbeat::heartbeat(ui, id, arrived, pulse, label).on_hover_text(hover);
 }
 
 fn state_label(ui: &mut egui::Ui, (kind, label): &(StatusKind, String), written: bool) {
@@ -1062,9 +1089,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_draft_error_is_shown_before_an_older_write_result() {
-        let row = NumericRow {
+    fn sample_row() -> NumericRow {
+        NumericRow {
             key: canexus_core::measurement::MeasurementObjectKey::dbc(
                 canexus_core::dbc::DbcSourceId::new(1),
                 canexus_core::can::CanId::standard(1).unwrap(),
@@ -1081,7 +1107,36 @@ mod tests {
             age_s: None,
             sample: None,
             timestamp: None,
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_is_red_only_for_trouble_during_a_measurement() {
+        let of = |freshness, valid, value: &str, measuring| {
+            let row = NumericRow {
+                freshness,
+                valid,
+                value: value.into(),
+                ..sample_row()
+            };
+            pulse(&row, StatusKind::Neutral, measuring)
         };
+        assert_eq!(of(Freshness::Fresh, true, "1", true), Pulse::Good);
+        assert_eq!(of(Freshness::Fresh, false, "invalid", true), Pulse::Bad);
+        assert_eq!(of(Freshness::Stale, true, "1", true), Pulse::Bad);
+        assert_eq!(of(Freshness::Unavailable, false, "1", true), Pulse::Bad);
+        // Nothing arrived yet, or nothing is expected.
+        assert_eq!(of(Freshness::NoData, false, "no data", true), Pulse::Idle);
+        for freshness in [Freshness::Fresh, Freshness::Stale, Freshness::Unavailable] {
+            assert_eq!(of(freshness, true, "1", false), Pulse::Idle);
+        }
+        // A missing database is a problem at any time.
+        assert_eq!(pulse(&sample_row(), StatusKind::Error, false), Pulse::Bad);
+    }
+
+    #[test]
+    fn a_draft_error_is_shown_before_an_older_write_result() {
+        let row = sample_row();
         let mut entry = Entry {
             kind: Some(ScalarType::Unsigned(Width::One)),
             blocked: None,
