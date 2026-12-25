@@ -273,7 +273,10 @@ impl Key {
             .map(|&mapping| MemoryMap {
                 mapping,
                 readable: true,
-                writable: false,
+                // Whether a variable can be written is decided per variable:
+                // not constant, in writable memory of the ELF, and only with
+                // a verified identity.
+                writable: true,
             })
             .collect();
         let session = CalibrationSession::new_prepared(

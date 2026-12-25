@@ -6,7 +6,7 @@
 //! it; the scheduler independently checks channel authorization.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -22,6 +22,9 @@ use crate::{can::CanFrame, event::ChannelId, session::Generation, time::Timestam
 pub const MAX_INTERACTIVE_MESSAGES: usize = 512;
 /// Maximum commands in an atomic group start.
 pub const MAX_INTERACTIVE_GROUP: usize = 32;
+/// Refused commands retained for a host that reads the snapshot late. A host
+/// with at most this many unprocessed commands never misses a refusal.
+pub const MAX_INTERACTIVE_REFUSALS: usize = 64;
 
 /// Stable caller-supplied widget identity (not a session or scheduler ID).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -101,6 +104,8 @@ pub enum InteractiveAction {
     /// All supplied entries must be enabled and admissible; otherwise none can transmit.
     StartGroup(Vec<StartMessage>),
     Stop(MessageKey),
+    /// Stops exactly the listed messages; idle or unknown entries are ignored.
+    StopMessages(BTreeSet<MessageKey>),
     StopGroup {
         generator: GeneratorId,
         group: GroupId,
@@ -259,6 +264,8 @@ pub struct InteractiveSnapshot {
     pub closed: bool,
     pub messages: BTreeMap<MessageKey, MessageStatus>,
     pub last_result: Option<(u64, Result<InteractiveOutcome, InteractiveError>)>,
+    /// Most recent refusals by command serial, oldest first (bounded).
+    pub refusals: VecDeque<(u64, InteractiveError)>,
     pub events_dropped: u64,
 }
 
@@ -269,6 +276,7 @@ pub struct InteractiveRuntime {
     // Only jobs with active or pending work; retained status is separate.
     by_job: BTreeMap<JobId, MessageKey>,
     last_result: Option<(u64, Result<InteractiveOutcome, InteractiveError>)>,
+    refusals: VecDeque<(u64, InteractiveError)>,
     events_dropped: u64,
     closed: bool,
 }
@@ -282,6 +290,7 @@ impl InteractiveRuntime {
             messages: BTreeMap::new(),
             by_job: BTreeMap::new(),
             last_result: None,
+            refusals: VecDeque::new(),
             events_dropped: 0,
             closed: false,
         }
@@ -339,7 +348,17 @@ impl InteractiveRuntime {
 
     /// Records a refused command without starting or changing scheduler work.
     pub fn refuse(&mut self, serial: u64, error: InteractiveError) {
-        self.last_result = Some((serial, Err(error)));
+        self.record(serial, Err(error));
+    }
+
+    fn record(&mut self, serial: u64, result: Result<InteractiveOutcome, InteractiveError>) {
+        if let Err(error) = &result {
+            if self.refusals.len() >= MAX_INTERACTIVE_REFUSALS {
+                self.refusals.pop_front();
+            }
+            self.refusals.push_back((serial, error.clone()));
+        }
+        self.last_result = Some((serial, result));
     }
 
     /// Executes one explicit command under current host-provided authorization.
@@ -353,7 +372,7 @@ impl InteractiveRuntime {
     ) -> Result<InteractiveOutcome, InteractiveError> {
         let serial = request.serial;
         let result = self.apply_inner(scheduler, request, auth, now);
-        self.last_result = Some((serial, result.clone()));
+        self.record(serial, result.clone());
         result
     }
 
@@ -370,6 +389,9 @@ impl InteractiveRuntime {
             InteractiveAction::StartGroup(starts) => self.start_group(scheduler, starts, auth, now),
             InteractiveAction::Stop(key) => Ok(InteractiveOutcome::Stopped(
                 self.stop_matching(scheduler, |candidate, _| candidate == key),
+            )),
+            InteractiveAction::StopMessages(keys) => Ok(InteractiveOutcome::Stopped(
+                self.stop_matching(scheduler, |candidate, _| keys.contains(&candidate)),
             )),
             InteractiveAction::StopGroup { generator, group } => Ok(InteractiveOutcome::Stopped(
                 self.stop_matching(scheduler, |key, status| {
@@ -687,6 +709,7 @@ impl InteractiveRuntime {
             closed: self.closed,
             messages,
             last_result: self.last_result.clone(),
+            refusals: self.refusals.clone(),
             events_dropped: self.events_dropped,
         }
     }

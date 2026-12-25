@@ -52,6 +52,7 @@ use canexus_core::{
 use crate::{
     capture::StoppedHistory,
     dbc_library::DbcSlot,
+    j1939_transport::TransferLog,
     spill_pages,
     trace_controls::TraceFilters,
     trace_format::{TimeOrigins, ViewContext},
@@ -144,6 +145,7 @@ pub(crate) struct ExportFilter {
     pub(crate) filters: TraceFilters,
     pub(crate) origins: TimeOrigins,
     pub(crate) dbc: Vec<DbcSlot>,
+    pub(crate) transfers: TransferLog,
 }
 
 impl ExportFilter {
@@ -151,6 +153,8 @@ impl ExportFilter {
         let ctx = ViewContext {
             origins: Some(&self.origins),
             dbc: &self.dbc,
+            xcp: &self.filters.xcp,
+            transfers: Some(&self.transfers),
             ..ViewContext::default()
         };
         self.filters.matches(&TraceRow::new(event), &ctx)
@@ -1754,6 +1758,7 @@ mod tests {
             HistorySource {
                 ram: RamSource::Live(self.probe.clone()),
                 spill: spill.cloned(),
+                transfers: TransferLog::default(),
             }
         }
 
@@ -2003,6 +2008,7 @@ mod tests {
         let source = HistorySource {
             ram: RamSource::Live(probe),
             spill: None,
+            transfers: TransferLog::default(),
         };
         let report = export(live_request(path.clone(), source, Some(observer))).unwrap();
         stop.store(true, Ordering::Relaxed);
@@ -2072,6 +2078,7 @@ mod tests {
         let source = HistorySource {
             ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
             spill: Some(spill),
+            transfers: TransferLog::default(),
         };
         let out = tempfile::tempdir().unwrap();
         let mut req = live_request(out.path().join("q.asc"), source, None);
@@ -2108,6 +2115,7 @@ mod tests {
         let source = HistorySource {
             ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
             spill: Some(Arc::clone(&spill)),
+            transfers: TransferLog::default(),
         };
         let mut req = live_request(out.path().join("h.csv"), source, None);
         req.format = ExportFormat::Csv;
@@ -2146,6 +2154,7 @@ mod tests {
             filters: controls.parse_filters().unwrap(),
             origins: TimeOrigins::default(),
             dbc: Vec::new(),
+            transfers: TransferLog::default(),
         });
         let report = export(filtered).unwrap();
         // Frame i has ID 0x100 + i % 256: sequences 0, 256, 512 and 768 of 1000.

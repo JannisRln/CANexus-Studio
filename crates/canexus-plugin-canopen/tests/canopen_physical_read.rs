@@ -489,7 +489,7 @@ fn terminal_reservation_still_refuses_generic_tx_and_consumes_retired_reports() 
 }
 
 #[test]
-fn admission_refuses_missing_physical_permission_and_preexisting_scheduler_work() {
+fn admission_needs_physical_permission_but_no_idle_scheduler() {
     let (mut scheduler, auth) = setup();
     let cfg = config();
     let plan = ReadPlan::raw(cfg.endpoint, Address::new(0x2000, 0)).unwrap();
@@ -515,17 +515,15 @@ fn admission_refuses_missing_physical_permission_and_preexisting_scheduler_work(
             Duration::ZERO,
         )
         .unwrap();
-    assert!(matches!(
-        PhysicalRead::start(
-            plan,
-            cfg,
-            live(cfg.endpoint, &auth),
-            &scheduler,
-            Duration::ZERO,
-            10,
-        ),
-        Err(Error::BusyScheduler)
-    ));
+    assert!(PhysicalRead::start(
+        plan,
+        cfg,
+        live(cfg.endpoint, &auth),
+        &scheduler,
+        Duration::ZERO,
+        10,
+    )
+    .is_ok());
 }
 
 fn description() -> Description {

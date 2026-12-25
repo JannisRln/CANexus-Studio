@@ -562,8 +562,9 @@ eight channels of a larger measurement.
 frame. The channel may be omitted when exactly one can transmit. Hardware
 channels need the mode "Receive + Transmit" in the measurement setup. The
 frame passes three checks: the script's approval when it is queued, the same
-approval again in the capture worker, and the ordinary transmit engine with
-its exclusive CANopen and XCP phases. All scripts share a queue of 256 frames
+approval again in the capture worker, and the ordinary transmit engine. It
+is not refused because XCP, SDO or NMT is active; a script that sends on their
+CAN IDs disturbs them ([DEV-DEC-083](DECISIONS.md)). All scripts share a queue of 256 frames
 of their own, so they cannot block the Send panel; the worker starts at most
 16 per pass. A frame refused by the engine is reported in the transmit log.
 

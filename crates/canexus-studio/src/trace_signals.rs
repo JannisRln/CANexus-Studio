@@ -20,6 +20,7 @@ use crate::{trace_filter_groups::Target, Panel};
 use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
+        codec::DbcSignalOutcome,
         import::{DbcMessage, DbcSignal},
         signal::{DbcByteOrder, DbcDecodeError, DbcRawValue, DbcSignalLayout, DbcSignalRaw},
     },
@@ -27,7 +28,10 @@ use canexus_core::{
     SourceId,
 };
 
-use crate::dbc_library::{DbcMessageRef, DbcSlot};
+use crate::{
+    dbc_library::{DbcMessageRef, DbcSlot, FrameMatch},
+    j1939_transport::{completed_signals, event_message, Transfer, TransferLog},
+};
 
 /// Most frames expanded at once in one view; the oldest expansion is dropped.
 pub(crate) const MAX_EXPANDED: usize = 64;
@@ -58,8 +62,8 @@ pub(crate) const DISCLOSURE_WIDTH: f32 = 22.0;
 pub(crate) type FrameKey = (SourceId, u64);
 
 /// First enabled DBC in priority order whose scope covers `channel` and that
-/// defines `id`; the one rule shared by the Name column, the Signals catalog,
-/// the Inspector and expanded rows.
+/// defines `id`, by identifier or J1939 parameter group; the one rule shared
+/// by the Name column, the Signals catalog, the Inspector and expanded rows.
 pub(crate) fn find_message(
     slots: &[DbcSlot],
     channel: ChannelId,
@@ -68,8 +72,50 @@ pub(crate) fn find_message(
     slots
         .iter()
         .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
-        .find_map(|slot| slot.entry.message(id).map(|message| (slot, message)))
+        .find_map(|slot| slot.entry.frame_message(id).map(|message| (slot, message)))
 }
+
+/// `0x18F00400x` or `0x123`.
+fn id_text(id: CanId) -> String {
+    let suffix = if id.is_extended() { "x" } else { "" };
+    format!("0x{:X}{suffix}", id.raw())
+}
+
+/// Inspector note on how a J1939 parameter group matched `event`, or why it
+/// did not; `None` for an exact identifier or without a J1939 definition.
+pub(crate) fn pgn_note(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
+    let mut ambiguous = None;
+    for slot in slots
+        .iter()
+        .filter(|slot| slot.enabled && slot.scope.applies_to(event.channel))
+    {
+        match slot.entry.frame_match(event.value.id()) {
+            FrameMatch::Exact(_) => return None,
+            FrameMatch::Pgn(found) => {
+                return found.pgn.map(|pgn| {
+                    format!(
+                        "Matched by PGN 0x{:04X}; the DBC defines {}",
+                        pgn.raw(),
+                        id_text(found.can_id),
+                    )
+                });
+            }
+            FrameMatch::AmbiguousPgn(pgn, count) if ambiguous.is_none() => {
+                ambiguous = Some(format!(
+                    "{} has {count} messages for PGN 0x{:04X}, but not exactly one for this sender",
+                    slot.entry.label,
+                    pgn.raw()
+                ));
+            }
+            FrameMatch::AmbiguousPgn(..) | FrameMatch::None => {}
+        }
+    }
+    ambiguous
+}
+
+/// Hover text of a decoded signal.
+const SIGNAL_HINT: &str =
+    "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric";
 
 /// One decoded (or failed) signal ready for display.
 #[derive(Clone, Debug, PartialEq)]
@@ -187,10 +233,17 @@ fn decode_message(
     event: &Observed<CanFrame>,
     limit: usize,
 ) -> (Vec<SignalEntry>, usize, Option<String>) {
-    let outcomes = match message.decode_signals(&event.value) {
-        Ok(outcomes) => outcomes,
-        Err(error) => return (Vec::new(), 0, Some(describe_error(error))),
-    };
+    match message.decode_signals(&event.value) {
+        Ok(outcomes) => {
+            let (entries, truncated) = signal_entries(outcomes, limit);
+            (entries, truncated, None)
+        }
+        Err(error) => (Vec::new(), 0, Some(describe_error(error))),
+    }
+}
+
+/// At most `limit` signals for display and the number of further ones.
+fn signal_entries(outcomes: Vec<DbcSignalOutcome<'_>>, limit: usize) -> (Vec<SignalEntry>, usize) {
     let truncated = outcomes.len().saturating_sub(limit);
     let entries = outcomes
         .into_iter()
@@ -211,7 +264,40 @@ fn decode_message(
             },
         })
         .collect();
-    (entries, truncated, None)
+    (entries, truncated)
+}
+
+/// `name.dbc (slot 1, All)`.
+fn origin_text(slots: &[DbcSlot], slot: &DbcSlot) -> String {
+    let position = slots
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, slot))
+        .map_or(0, |index| index + 1);
+    format!(
+        "{} (slot {position}, {})",
+        slot.entry.label,
+        slot.scope.label()
+    )
+}
+
+/// Decodes the payload of a complete J1939 multi-frame message.
+pub(crate) fn decode_transfer(
+    slots: &[DbcSlot],
+    transfer: &Transfer,
+    payload: &[u8],
+    limit: usize,
+) -> FrameSignals {
+    let Some((slot, found)) = transfer.message(slots) else {
+        return FrameSignals::NoMatch;
+    };
+    let (entries, truncated) = signal_entries(found.message.decode_payload_signals(payload), limit);
+    FrameSignals::Matched {
+        message: found.message.name.clone(),
+        origin: origin_text(slots, slot),
+        entries,
+        truncated,
+        frame_error: None,
+    }
 }
 
 /// Decodes `event` against the Signals catalog. Call for visible or selected
@@ -224,15 +310,10 @@ pub(crate) fn decode_frame(
     let Some((slot, found)) = find_message(slots, event.channel, event.value.id()) else {
         return FrameSignals::NoMatch;
     };
-    let position = slots
-        .iter()
-        .position(|candidate| std::ptr::eq(candidate, slot))
-        .map_or(0, |index| index + 1);
-    let scope = slot.scope.label();
     let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
     FrameSignals::Matched {
         message: found.message.name.clone(),
-        origin: format!("{} (slot {position}, {scope})", slot.entry.label),
+        origin: origin_text(slots, slot),
         entries,
         truncated,
         frame_error,
@@ -241,7 +322,7 @@ pub(crate) fn decode_frame(
 
 /// Lower-priority interpretations of `event` (REQ-DBC-007): every other
 /// enabled DBC whose scope covers the channel and that defines the
-/// identifier, in priority order. The default interpretation of
+/// frame, in priority order. The default interpretation of
 /// [`decode_frame`] is excluded. Decodes only when called, so a view can
 /// keep it behind an explicit disclosure.
 pub(crate) fn alternative_frames(
@@ -254,7 +335,11 @@ pub(crate) fn alternative_frames(
         .iter()
         .enumerate()
         .filter(|(_, slot)| slot.enabled && slot.scope.applies_to(event.channel))
-        .filter_map(|(index, slot)| slot.entry.message(id).map(|found| (index, slot, found)))
+        .filter_map(|(index, slot)| {
+            slot.entry
+                .frame_message(id)
+                .map(|found| (index, slot, found))
+        })
         .skip(1)
         .map(|(index, slot, found)| {
             let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
@@ -280,7 +365,9 @@ pub(crate) fn alternative_count(slots: &[DbcSlot], event: &Observed<CanFrame>) -
     slots
         .iter()
         .filter(|slot| {
-            slot.enabled && slot.scope.applies_to(event.channel) && slot.entry.message(id).is_some()
+            slot.enabled
+                && slot.scope.applies_to(event.channel)
+                && slot.entry.frame_message(id).is_some()
         })
         .count()
         .saturating_sub(1)
@@ -288,8 +375,12 @@ pub(crate) fn alternative_count(slots: &[DbcSlot], event: &Observed<CanFrame>) -
 
 /// Number of child lines to reserve for an expanded frame before it was
 /// decoded: its message's signal count, one line without a DBC match.
-pub(crate) fn estimated_child_lines(slots: &[DbcSlot], channel: ChannelId, id: CanId) -> usize {
-    find_message(slots, channel, id)
+pub(crate) fn estimated_child_lines(
+    slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
+    event: &Observed<CanFrame>,
+) -> usize {
+    event_message(slots, transfers, event)
         .map_or(1, |(_, found)| found.message.signals.len())
         .clamp(1, MAX_CHILD_LINES + 1)
 }
@@ -384,15 +475,14 @@ impl SignalFocus {
         event: &Observed<CanFrame>,
         slots: &'a [DbcSlot],
     ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
-        if self.observation != event.id
-            || self.target.channel != Some(event.channel.get())
-            || self.target.id != event.value.id().raw()
-            || self.target.extended != event.value.id().is_extended()
-        {
+        if self.observation != event.id || self.target.channel != Some(event.channel.get()) {
             return None;
         }
         let (slot, message) = find_message(slots, event.channel, event.value.id())?;
-        if self.revision != InterpretationRevision::of(slot) {
+        if self.revision != InterpretationRevision::of(slot)
+            || self.target.id != message.can_id.raw()
+            || self.target.extended != message.can_id.is_extended()
+        {
             return None;
         }
         let name = self.target.dbc.as_ref()?.signal.as_deref()?;
@@ -661,6 +751,7 @@ pub(crate) fn build_layout(
     rows: &[TraceRow<'_>],
     merged: &Merged<'_, '_>,
     slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
 ) -> LineLayout {
     if !expansion.active() {
         return LineLayout::default();
@@ -671,7 +762,7 @@ pub(crate) fn build_layout(
         if !expansion.is_expanded(&key) {
             continue;
         }
-        let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
+        let estimate = estimated_child_lines(slots, transfers, row.event);
         blocks.push(Block {
             merged_index: merged.position_of_frame(index),
             // One header line above the signals.
@@ -710,7 +801,7 @@ pub(crate) fn disclosure(
 }
 
 /// A quiet chevron: one per row must not outweigh the row's values.
-fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
+pub(crate) fn paint_disclosure(ui: &egui::Ui, response: &egui::Response, expanded: bool) {
     let center = response.rect.center();
     let points = if expanded {
         [[-4.0, -2.0], [0.0, 2.0], [4.0, -2.0]]
@@ -737,9 +828,8 @@ pub(crate) struct ChildResponse {
     pub(crate) add: Option<AddRequest>,
 }
 
-/// Graphics and Numeric widgets on screen: panel, title and whether it is a
-/// Numeric widget.
-pub(crate) type MeasurementWidgets = [(Panel, String, bool)];
+/// Graphics, Numeric and Calibration widgets on screen: panel, title, kind.
+pub(crate) type MeasurementWidgets = [(Panel, String, crate::signals::DisplayKind)];
 
 /// Presentation of the expanded signals of one Trace.
 pub(crate) struct SignalTable<'a> {
@@ -749,16 +839,20 @@ pub(crate) struct SignalTable<'a> {
     pub(crate) compare: bool,
     /// Possible destinations of the signals.
     pub(crate) widgets: &'a MeasurementWidgets,
+    /// J1939 multi-frame messages of the capture.
+    pub(crate) transfers: Option<&'a TransferLog>,
 }
 
-/// Signals to bind to one Graphics or Numeric widget.
-pub(crate) type AddRequest = (Panel, Vec<Target>);
+/// Signals of a frame with this identifier to bind to one Graphics or Numeric
+/// widget.
+pub(crate) type AddRequest = (Panel, CanId, Vec<Target>);
 
 /// "Add to Graphics/Numeric" submenu: one entry per widget on screen. `pick`
-/// draws the content of an entry and returns the chosen signals.
+/// draws the content of an entry and returns the chosen signals of `frame`.
 fn widget_menu(
     ui: &mut egui::Ui,
     widgets: &MeasurementWidgets,
+    frame: CanId,
     mut pick: impl FnMut(&mut egui::Ui, &str) -> Option<Vec<Target>>,
 ) -> Option<AddRequest> {
     const LABEL: &str = "Add to Graphics/Numeric";
@@ -769,8 +863,11 @@ fn widget_menu(
         return None;
     }
     ui.menu_button(LABEL, |ui| {
-        for (panel, title, numeric) in widgets {
-            let kind = if *numeric { "Numeric" } else { "Graphics" };
+        for (panel, title, kind) in widgets
+            .iter()
+            .filter(|(_, _, kind)| *kind != crate::signals::DisplayKind::Calibration)
+        {
+            let kind = kind.name();
             let label = if title.contains(kind) {
                 title.clone()
             } else {
@@ -778,7 +875,7 @@ fn widget_menu(
             };
             ui.push_id(panel, |ui| {
                 if let Some(targets) = pick(ui, &label).filter(|targets| !targets.is_empty()) {
-                    request = Some((*panel, targets));
+                    request = Some((*panel, frame, targets));
                     ui.close();
                 }
             });
@@ -804,7 +901,7 @@ pub(crate) fn add_message_menu(
     if names.is_empty() {
         return None;
     }
-    widget_menu(ui, widgets, |ui, label| {
+    widget_menu(ui, widgets, event.value.id(), |ui, label| {
         let mut chosen = None;
         ui.menu_button(label, |ui| {
             egui::ScrollArea::vertical()
@@ -1021,6 +1118,7 @@ pub(crate) fn draw_children(
         width,
         compare,
         widgets,
+        transfers,
     } = *table;
     let event = row.event;
     let key = (event.id.source, row.first_sequence);
@@ -1035,11 +1133,17 @@ pub(crate) fn draw_children(
     if visible.peek().is_none() {
         return result;
     }
-    let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
+    let limit = MAX_CHILD_LINES + 1;
+    let transferred = completed_signals(slots, transfers, event, limit);
+    let is_transferred = transferred.is_some();
+    let decoded = transferred.unwrap_or_else(|| decode_frame(slots, event, limit));
     let columns = signal_columns(width, compare);
     let previous = compare.then(|| {
+        if is_transferred {
+            return Err("not compared for multi-frame messages".to_owned());
+        }
         crate::trace_change::comparable_previous(row)
-            .map(|event| decode_frame(slots, event, MAX_CHILD_LINES + 1))
+            .map(|event| decode_frame(slots, event, limit))
             .map_err(|change| change.text())
     });
     let previous_entries = match &previous {
@@ -1093,47 +1197,53 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
-                let selected = selection.revision == revision && selection.contains(index);
-                let response = ui
-                    .add_sized(
-                        [columns[0].1, height],
-                        egui::Button::selectable(
-                            selected,
-                            egui::RichText::new(&entry.name).monospace(),
+                if is_transferred {
+                    // The signal belongs to no single CAN identifier, so it
+                    // cannot be added to a filter or widget.
+                    let name = entry.name.as_str();
+                    signal_cell(ui, columns[0].1, height, name, line, CellStyle::Value);
+                } else {
+                    let selected = selection.revision == revision && selection.contains(index);
+                    let response = ui
+                        .add_sized(
+                            [columns[0].1, height],
+                            egui::Button::selectable(
+                                selected,
+                                egui::RichText::new(&entry.name).monospace(),
+                            )
+                            // An empty trailing part pushes the name to the left.
+                            .right_text("")
+                            .truncate()
+                            .frame_when_inactive(selected)
+                            .sense(egui::Sense::click_and_drag()),
                         )
-                        // An empty trailing part pushes the name to the left.
-                        .right_text("")
-                        .truncate()
-                        .frame_when_inactive(selected)
-                        .sense(egui::Sense::click_and_drag()),
-                    )
-                    .on_hover_text(
-                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
-                    )
-                    .accessible_name(line);
-                if response.clicked() || response.drag_started() {
-                    selection.reset_if_changed(revision);
-                    selection.respond(ui, &response, index, target);
-                }
-                response.context_menu(|ui| {
-                    // A click inside the multi-selection adds all of it.
-                    let request = widget_menu(ui, widgets, |ui, label| {
-                        ui.button(label).clicked().then(|| {
-                            if selection.revision == revision && selection.contains(index) {
-                                selection.targets(target)
-                            } else {
-                                target(index).into_iter().collect()
-                            }
-                        })
-                    });
-                    if request.is_some() {
-                        result.add = request;
+                        .on_hover_text(SIGNAL_HINT)
+                        .accessible_name(line);
+                    if response.clicked() || response.drag_started() {
+                        selection.reset_if_changed(revision);
+                        selection.frame = Some(event.value.id());
+                        selection.respond(ui, &response, index, target);
                     }
-                });
-                if response.clicked() {
-                    if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
-                        expansion.focused_signal = Some(focus);
-                        result.signal_selected = true;
+                    response.context_menu(|ui| {
+                        // A click inside the multi-selection adds all of it.
+                        let request = widget_menu(ui, widgets, event.value.id(), |ui, label| {
+                            ui.button(label).clicked().then(|| {
+                                if selection.revision == revision && selection.contains(index) {
+                                    selection.targets(target)
+                                } else {
+                                    target(index).into_iter().collect()
+                                }
+                            })
+                        });
+                        if request.is_some() {
+                            result.add = request;
+                        }
+                    });
+                    if response.clicked() {
+                        if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
+                            expansion.focused_signal = Some(focus);
+                            result.signal_selected = true;
+                        }
                     }
                 }
                 let mut cells: Vec<(String, String, CellStyle)> = Vec::with_capacity(5);
@@ -1193,22 +1303,21 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
     hasher.finish()
 }
 
+/// Target of a decoded signal: the DBC definition, whose identifier differs
+/// from the frame's after a parameter-group match.
 fn signal_target(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Target> {
-    let (slot, _) = find_message(slots, event.channel, event.value.id())?;
-    Target::from_dbc(
-        slot,
-        event.value.id(),
-        Some(name),
-        Some(event.channel.get()),
-    )
-    .ok()
+    let (slot, found) = find_message(slots, event.channel, event.value.id())?;
+    Target::from_dbc(slot, found.can_id, Some(name), Some(event.channel.get())).ok()
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).
-/// DBC cycle time and description of a matched message for the Inspector
-/// (DEV-011/032); empty when the DBC declares neither.
+/// J1939 parameter group, DBC cycle time and description of a matched message
+/// for the Inspector (DEV-011/032/046); empty when the DBC declares none.
 pub(crate) fn message_doc_lines(message: &DbcMessageRef) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(pgn) = message.pgn {
+        lines.push(format!("J1939 PGN 0x{:04X} ({})", pgn.raw(), pgn.raw()));
+    }
     if let Some(cycle) = message.cycle_time {
         lines.push(format!("DBC cycle time {} ms", cycle.as_millis()));
     }
@@ -1226,6 +1335,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
             ui.label(
                 "No DBC message matches this frame (no enabled DBC defines it for this channel).",
             );
+            if let Some(note) = pgn_note(slots, event) {
+                ui.add(egui::Label::new(note).wrap());
+            }
         }
         FrameSignals::Matched {
             message,
@@ -1236,6 +1348,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
         } => {
             ui.label(format!("DBC message {message}"));
             ui.label(format!("DBC origin {origin}"));
+            if let Some(note) = pgn_note(slots, event) {
+                ui.add(egui::Label::new(note).wrap());
+            }
             if let Some((_, message_ref)) = find_message(slots, event.channel, event.value.id()) {
                 for line in message_doc_lines(message_ref) {
                     ui.add(egui::Label::new(line).wrap());
@@ -1252,6 +1367,7 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                 .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
                 .unwrap_or_default();
             selection.reset_if_changed(source_revision(event, slots));
+            selection.frame = Some(event.value.id());
             for (index, entry) in entries.iter().enumerate() {
                 let text = match &entry.outcome {
                     Ok(value) => {
@@ -1278,9 +1394,7 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                         egui::Button::selectable(selection.contains(index), text)
                             .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text(
-                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
-                    );
+                    .on_hover_text(SIGNAL_HINT);
                 selection.respond(ui, &response, index, |index| {
                     signal_target(event, slots, entries.get(index)?.name.as_str())
                 });

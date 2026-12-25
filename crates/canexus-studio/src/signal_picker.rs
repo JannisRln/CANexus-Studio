@@ -162,7 +162,7 @@ impl SignalPicker {
             Source::Ecu => "Variable name or path, e.g. speed or engine.rpm",
         };
         let response = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
+            ds::line_edit(&mut self.query)
                 .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );

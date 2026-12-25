@@ -142,9 +142,8 @@ fn no_match_follows_enabled_scope_and_id() {
 #[test]
 fn name_column_and_inspector_share_one_lookup() {
     let slots = slots(ChannelScope::All, true);
-    let id = CanId::standard(256).unwrap();
     assert_eq!(
-        crate::trace_format::dbc_message_name(&slots, ChannelId::new(0), id),
+        crate::trace_format::dbc_message_name(&slots, None, &event(256, 0, &[0; 8])),
         Some("Scaled")
     );
 }
@@ -203,7 +202,7 @@ fn comparison_header_counts_as_one_virtual_line_without_changing_cached_count() 
     expansion.toggle(key);
     expansion.record_count(&key, 3);
 
-    let compared = build_layout(&expansion, &rows, &merged, &dbc);
+    let compared = build_layout(&expansion, &rows, &merged, &dbc, None);
     assert_eq!(compared.total(1), 5);
     assert_eq!(
         compared.visible_lines(1, 1..3),
@@ -289,11 +288,11 @@ fn line_layout_maps_display_lines_to_items() {
 fn estimate_uses_signal_count_or_one() {
     let slots = slots(ChannelScope::All, true);
     assert_eq!(
-        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(256).unwrap()),
+        estimated_child_lines(&slots, None, &event(256, 0, &[0; 8])),
         3
     );
     assert_eq!(
-        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(7).unwrap()),
+        estimated_child_lines(&slots, None, &event(7, 0, &[0; 8])),
         1
     );
 }
@@ -672,4 +671,190 @@ fn raw_cells_show_exact_signal_bits_and_position() {
     assert_eq!(raw.0, "—");
     assert!(raw.1.contains("payload too short"));
     assert_eq!(bits.0, "0|16");
+}
+
+fn j1939_slot(id: u64, messages: &[(u32, &str)]) -> DbcSlot {
+    let mut text: String = messages
+        .iter()
+        .map(|(id, name)| {
+            format!(
+                "BO_ {} {name}: 8 ECU\n SG_ Speed : 0|8@1+ (2,0) [0|500] \"rpm\" ECU\n\n",
+                id | 0x8000_0000
+            )
+        })
+        .collect();
+    text.push_str("BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n");
+    DbcSlot {
+        entry: Arc::new(
+            import_text(
+                DbcSourceId::new(id),
+                format!("j{id}.dbc"),
+                None,
+                &text,
+                false,
+            )
+            .unwrap(),
+        ),
+        scope: ChannelScope::All,
+        enabled: true,
+    }
+}
+
+fn extended_event(id: u32) -> Observed<CanFrame> {
+    let mut event = event(0x100, 0, &[5; 8]);
+    event.value = CanFrame::new(
+        CanId::extended(id).unwrap(),
+        CanFrameFlags::CLASSIC,
+        8,
+        &[5; 8],
+    )
+    .unwrap();
+    event
+}
+
+#[test]
+fn a_j1939_frame_of_another_sender_decodes_and_names_its_definition() {
+    let set = vec![j1939_slot(1, &[(0x18F0_0400, "Eec1")])];
+    let own = extended_event(0x18F0_0400);
+    let other = extended_event(0x0CF0_0421);
+    for frame in [&own, &other] {
+        let (message, _, signals) = entries(decode_frame(&set, frame, 8));
+        assert_eq!(message, "Eec1");
+        assert_eq!(signals[0].line(), "Speed = 10 rpm");
+    }
+    assert_eq!(pgn_note(&set, &own), None);
+    assert_eq!(
+        pgn_note(&set, &other).unwrap(),
+        "Matched by PGN 0xF004; the DBC defines 0x18F00400x"
+    );
+
+    // A filter or focus made from the frame refers to the definition.
+    let target = signal_target(&other, &set, "Speed").unwrap();
+    assert_eq!((target.id, target.extended), (0x18F0_0400, true));
+    let focus = SignalFocus::new(&other, &set, "Speed").unwrap();
+    assert_eq!(focus.resolve(&other, &set).unwrap().1.name, "Speed");
+    assert!(focus.resolve(&own, &[]).is_none());
+}
+
+/// Drags at growing heights until `draw` starts a drag, and returns its payload.
+fn drag_payload(
+    mut draw: impl FnMut(&mut egui::Ui),
+) -> Option<Arc<crate::trace_filter_ui::DragPayload>> {
+    (0..60).find_map(|step| {
+        let context = egui::Context::default();
+        let start = egui::pos2(60.0, step as f32 * 6.0);
+        let end = start + egui::vec2(40.0, 0.0);
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            Vec::new(),
+            vec![egui::Event::PointerMoved(start)],
+            vec![press],
+            vec![egui::Event::PointerMoved(end)],
+            Vec::new(),
+        ] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, &mut draw);
+            output.textures_delta.clear();
+        }
+        egui::DragAndDrop::payload(&context)
+    })
+}
+
+#[test]
+fn dragged_signals_carry_the_observed_identifier_and_the_definition() {
+    use crate::trace_filter_ui::DragPayload;
+
+    let set = vec![j1939_slot(1, &[(0x18F0_0400, "Eec1")])];
+    let other = extended_event(0x0CF0_0421);
+    let check = |payload: Option<Arc<DragPayload>>| match payload.as_deref() {
+        Some(DragPayload::Signals { frame, targets }) => {
+            assert_eq!(*frame, other.value.id());
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].id, 0x18F0_0400);
+        }
+        _ => panic!("expected decoded signals"),
+    };
+    check(drag_payload(|ui| inspector_section(ui, &other, &set)));
+
+    let row = TraceRow::new(&other);
+    let mut expansion = Expansion::default();
+    expansion.toggle((other.id.source, row.first_sequence));
+    let lines = [0, 1].map(|index| Line::Child { item: 0, index });
+    let table = SignalTable {
+        width: 600.0,
+        compare: false,
+        widgets: &[],
+        transfers: None,
+    };
+    check(drag_payload(|ui| {
+        draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+    }));
+}
+
+#[test]
+fn an_ambiguous_parameter_group_falls_through_to_the_next_dbc() {
+    let frame = extended_event(0x18F0_0421);
+    let mut set = vec![j1939_slot(
+        1,
+        &[(0x18F0_0400, "Engine"), (0x18F0_040F, "Retarder")],
+    )];
+    assert!(matches!(
+        decode_frame(&set, &frame, 8),
+        FrameSignals::NoMatch
+    ));
+    assert_eq!(
+        pgn_note(&set, &frame).unwrap(),
+        "j1.dbc has 2 messages for PGN 0xF004, but not exactly one for this sender"
+    );
+    set.push(j1939_slot(2, &[(0x18F0_0403, "Transmission")]));
+    assert_eq!(entries(decode_frame(&set, &frame, 8)).0, "Transmission");
+    assert_eq!(alternative_count(&set, &frame), 0);
+
+    // An unambiguous sender keeps the higher priority, with an alternative.
+    let engine = extended_event(0x0CF0_0400);
+    assert_eq!(entries(decode_frame(&set, &engine, 8)).0, "Engine");
+    let alternatives = alternative_frames(&set, &engine, 8);
+    assert_eq!(
+        entries(alternatives.into_iter().next().unwrap()).0,
+        "Transmission"
+    );
+}
+
+#[test]
+fn reassembled_signals_are_listed_but_cannot_be_dragged() {
+    use crate::j1939_transport::{
+        tests::{broadcast, config_dbc},
+        TransferCollector,
+    };
+
+    let set = vec![config_dbc(1)];
+    let events = broadcast(1, 0);
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let log = Some(collector.log());
+    assert_eq!(estimated_child_lines(&set, log, &events[2]), 2);
+    assert_eq!(estimated_child_lines(&set, log, &events[1]), 1);
+
+    let row = TraceRow::new(&events[2]);
+    let mut expansion = Expansion::default();
+    expansion.toggle((events[2].id.source, row.first_sequence));
+    let lines = [0, 1].map(|index| Line::Child { item: 0, index });
+    let table = SignalTable {
+        width: 600.0,
+        compare: true,
+        widgets: &[],
+        transfers: log,
+    };
+    let payload = drag_payload(|ui| {
+        draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+    });
+    assert!(payload.is_none());
 }

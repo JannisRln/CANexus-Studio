@@ -54,7 +54,7 @@ use crate::{
 };
 
 pub mod catalog;
-use catalog::{build_catalog, DbcSet};
+use catalog::{build_catalog, DbcSet, FrameMatch};
 
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
@@ -713,7 +713,7 @@ impl StoreState {
                         .iter()
                         .find(|slot| slot.entry.id == dbc.dbc)?
                         .entry
-                        .message(dbc.message)?
+                        .frame_message(dbc.message)?
                         .cycle_time
                 })
                 .or_else(|| {
@@ -725,6 +725,26 @@ impl StoreState {
             classify(self.effective_age(series), deadline)
         } else {
             Freshness::Unavailable
+        }
+    }
+
+    /// Name of a selected signal for display. A series whose DBC matches its
+    /// frame only by J1939 parameter group also names the CAN identifier,
+    /// which tells the senders of the same signal apart.
+    #[must_use]
+    pub fn signal_name(&self, key: &SignalKey) -> String {
+        let name = key.name();
+        let by_group = key.as_dbc().filter(|dbc| {
+            self.dbc
+                .iter()
+                .find(|slot| slot.entry.id == dbc.dbc)
+                .is_some_and(|slot| {
+                    matches!(slot.entry.frame_match(dbc.message), FrameMatch::Pgn(_))
+                })
+        });
+        match by_group {
+            Some(dbc) => format!("{name} (0x{:X}x)", dbc.message.raw()),
+            None => name.to_owned(),
         }
     }
 
@@ -2385,6 +2405,79 @@ mod tests {
         let counters = state.counters();
         assert_eq!(counters.out_of_order, 1);
         assert_eq!(counters.clock_mismatch, 1);
+    }
+
+    #[test]
+    fn j1939_senders_of_one_definition_are_separate_series() {
+        const DBC: &str =
+            "BO_ 2565866496 Eec1: 8 ECU\n SG_ Speed : 0|8@1+ (2,0) [0|500] \"rpm\" ECU\n\n\
+            BA_DEF_ \"ProtocolType\" STRING ;\n\
+            BA_DEF_ BO_ \"GenMsgCycleTime\" INT 0 10000;\n\
+            BA_ \"ProtocolType\" \"J1939\";\n\
+            BA_ \"GenMsgCycleTime\" BO_ 2565866496 100;\n";
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        let entry = import_text(id, "j1939".into(), None, DBC, false).unwrap();
+        let ids = [0x18F0_0400, 0x18F0_0421, 0x18F0_0403].map(|id| CanId::extended(id).unwrap());
+        let [defined, other, unselected] = ids;
+        let definition = Arc::clone(&entry.message(defined).unwrap().message);
+        library.add(entry, ChannelScope::All).unwrap();
+        let mut state = StoreState::new(8);
+        state.set_dbc(library.snapshot());
+        let [own_key, other_key] = [defined, other].map(|frame| {
+            let meta = SeriesMeta::new(id.get(), frame, &definition, &definition.signals[0]);
+            let key = meta.key.clone();
+            state.select(meta).unwrap();
+            key
+        });
+
+        let frame = |id: CanId, value: u8, sequence: u64| {
+            observed(
+                CanFrame::new(id, CanFrameFlags::CLASSIC, 8, &[value; 8]).unwrap(),
+                0,
+                sequence * 1_000,
+                sequence,
+            )
+        };
+        let events = [
+            frame(defined, 1, 1),
+            frame(other, 10, 2),
+            frame(unselected, 100, 3),
+            frame(other, 11, 4),
+        ];
+        Decoder::default().process(&mut state, &events);
+        let values = |key: &SignalKey| -> Vec<f64> {
+            let samples = series(&state, key).samples();
+            samples.iter().map(|sample| sample.value()).collect()
+        };
+        assert_eq!(values(&own_key), [2.0]);
+        assert_eq!(values(&other_key), [20.0, 22.0]);
+        assert_eq!(
+            state.series().len(),
+            2,
+            "no series for an unselected sender"
+        );
+
+        assert_eq!(state.signal_name(&own_key), "Speed");
+        assert_eq!(state.signal_name(&other_key), "Speed (0x18F00421x)");
+        let only = |key: SignalKey| move |candidate: &SignalKey| *candidate == key;
+        assert!(state
+            .time_for_selected_event(&events[1], only(other_key.clone()))
+            .is_some());
+        assert!(state
+            .time_for_selected_event(&events[1], only(own_key))
+            .is_none());
+
+        // The cycle time of the definition also ages the other sender.
+        assert_eq!(
+            state.freshness(series(&state, &other_key)),
+            Freshness::Fresh
+        );
+        state.last_frame = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        assert_eq!(
+            state.freshness(series(&state, &other_key)),
+            Freshness::Stale
+        );
     }
 
     #[test]

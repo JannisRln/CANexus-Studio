@@ -418,6 +418,37 @@ mod tests {
         );
     }
 
+    /// A calibration write is verified by readback next to running DAQ.
+    #[test]
+    fn a_parameter_is_written_and_read_back_while_daq_runs() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::VirtualVehicle,
+            true,
+            Layout::Calibrated,
+        );
+    }
+
+    /// The generator and Transmit send before and during an XCP session, also
+    /// on its channel. Only a frame on its request ID ends it (DEV-DEC-083).
+    #[test]
+    fn xcp_measures_and_writes_while_other_frames_are_sent() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::Loaded,
+        );
+    }
+
+    /// Without an identity check, measuring works but writing does not.
+    #[test]
+    fn an_unverified_ecu_is_never_written() {
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            false,
+            Layout::Calibrated,
+        );
+    }
+
     /// Without any rate the session polls and configures no DAQ list.
     #[test]
     fn variables_without_any_rate_are_only_polled() {
@@ -436,6 +467,10 @@ mod tests {
         /// The first variable in a DAQ list, the second polled.
         Mixed,
         Polled,
+        /// One DAQ list plus a polled parameter that is written.
+        Calibrated,
+        /// `Calibrated` while six rows send every millisecond.
+        Loaded,
     }
 
     fn dynamic_daq_against_the_demo_elf(
@@ -443,12 +478,14 @@ mod tests {
         epk: bool,
         layout: Layout,
     ) {
+        let loaded = layout == Layout::Loaded;
+        let layout = if loaded { Layout::Calibrated } else { layout };
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
             recording_ui::RecordingUi,
             send_engine::{
                 xcp::{DynamicPlan, Expected, Mode, Phase, Probe},
-                TxCommand,
+                RowJob, RowState, Schedule, TxCommand,
             },
         };
         use canexus_core::{
@@ -494,6 +531,47 @@ mod tests {
             Box::new(|| link.probe_status().0 && snapshot.lock().unwrap().epoch != 0),
         );
         let generation = snapshot.lock().unwrap().epoch;
+        let send_row = |row: u64, channel: u32, id: u16, schedule| {
+            let frame = CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                8,
+                &[0xfe; 8],
+            )
+            .unwrap();
+            link.send(TxCommand::Start {
+                row,
+                job: RowJob::Frame {
+                    channel: ChannelId::new(channel),
+                    frame,
+                    schedule,
+                },
+            })
+            .unwrap();
+        };
+        let confirmed = |row: u64| {
+            let status = link.status();
+            let row = &status.rows[&row];
+            assert_eq!(row.state, RowState::Running, "{row:?}");
+            row.confirmed
+        };
+        if loaded {
+            for row in 0..6u16 {
+                let schedule = Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(1),
+                    repetitions: None,
+                };
+                send_row(u64::from(row), u32::from(row / 5), 0x200 + row, schedule);
+            }
+            wait(
+                "frames before XCP",
+                Box::new(|| {
+                    let status = link.status();
+                    (0..6).all(|row| status.rows.get(&row).is_some_and(|r| r.confirmed > 20))
+                }),
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
@@ -517,7 +595,7 @@ mod tests {
             )
             .unwrap(),
             readable: true,
-            writable: false,
+            writable: true,
         }];
         let session = CalibrationSession::new(
             artifact.bytes(),
@@ -536,7 +614,7 @@ mod tests {
         .unwrap();
         // A float first: it does not fit next to the timestamp in the first
         // 8-byte DTO, so the packer must lead with the 16-bit value.
-        let keys = [
+        let mut keys = vec![
             SymbolKey {
                 root: "vehicle_speed_kmh".into(),
                 unit: Some("demo_ecu.c".into()),
@@ -552,6 +630,14 @@ mod tests {
                 }],
             },
         ];
+        if layout == Layout::Calibrated {
+            keys.push(SymbolKey {
+                root: "cal_fan_on_temp_c".into(),
+                unit: Some("demo_ecu.c".into()),
+                scope: Some(vec![]),
+                steps: vec![],
+            });
+        }
         let symbols: Vec<_> = keys
             .iter()
             .map(|key| SymbolRef::Direct {
@@ -624,6 +710,7 @@ mod tests {
             .collect();
         let prepared = match layout {
             Layout::Mixed => prepared.with_polled(vec![2], 8).unwrap(),
+            Layout::Calibrated => prepared.with_polled(vec![3], 8).unwrap(),
             Layout::Polled => prepared.with_polled(vec![1, 2], 8).unwrap(),
             _ => prepared,
         };
@@ -633,6 +720,12 @@ mod tests {
             let lists = vec![ListRequest {
                 spec,
                 signals: vec![1],
+            }];
+            DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
+        } else if layout == Layout::Calibrated {
+            let lists = vec![ListRequest {
+                spec,
+                signals: vec![1, 2],
             }];
             DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
         } else if layout == Layout::Split {
@@ -713,6 +806,115 @@ mod tests {
                         && status.signals[1].1.is_some_and(|v| (v - rpm).abs() > 0.5)
                 }),
             );
+        }
+        if layout == Layout::Calibrated {
+            use crate::send_engine::xcp::{WriteRequest, WriteState};
+            use canexus_core::xcp::scalar::{RawValue, ScalarType};
+            let request = |signal, value: f32, token| WriteRequest {
+                plan: plan.id,
+                signal,
+                value: RawValue::Float32Bits(value.to_bits()),
+                token,
+            };
+            let result = |signal, token| {
+                let mut state = WriteState::Queued;
+                wait(
+                    "write result",
+                    Box::new(|| {
+                        let (_, status) = link.probe_status();
+                        assert!(status.busy(), "{:?}", status.phase);
+                        match status.writes.get(&signal) {
+                            Some((request, now)) if request.token == token => state = *now,
+                            _ => return false,
+                        }
+                        state.finished()
+                    }),
+                );
+                state
+            };
+            if epk {
+                assert_eq!(plan.write_type(3), Some(Ok(ScalarType::Float32)));
+                link.send(TxCommand::XcpWrite(target, request(3, 87.5, 1)))
+                    .unwrap();
+                assert_eq!(result(3, 1), WriteState::Verified);
+                // The polled value follows, and DAQ keeps running.
+                let Phase::Measuring { packets, .. } = link.probe_status().1.phase else {
+                    panic!("DAQ ended with the write");
+                };
+                wait(
+                    "written value and further DAQ packets",
+                    Box::new(|| {
+                        let (_, status) = link.probe_status();
+                        status.signals[2].1 == Some(87.5)
+                            && matches!(status.phase, Phase::Measuring { packets: now, .. }
+                                if now > packets + 5)
+                    }),
+                );
+                // The engine model overwrites the speed after every write.
+                link.send(TxCommand::XcpWrite(target, request(1, 999.0, 2)))
+                    .unwrap();
+                assert!(matches!(
+                    result(1, 2),
+                    WriteState::Differs(_) | WriteState::Verified
+                ));
+            } else {
+                assert!(matches!(plan.write_type(3), Some(Err(_))));
+            }
+            // A write of another type or plan is refused without a command.
+            link.send(TxCommand::XcpWrite(
+                target,
+                WriteRequest {
+                    value: RawValue::Unsigned(1),
+                    ..request(3, 0.0, 3)
+                },
+            ))
+            .unwrap();
+            assert!(matches!(result(3, 3), WriteState::NotSent(_)));
+            link.send(TxCommand::XcpWrite(
+                target,
+                WriteRequest {
+                    plan: plan.id + 1000,
+                    ..request(3, 80.0, 4)
+                },
+            ))
+            .unwrap();
+            assert!(matches!(result(3, 4), WriteState::NotSent(_)));
+            assert_eq!(
+                link.probe_status().1.signals[2].1,
+                Some(if epk { 87.5 } else { 95.0 })
+            );
+        }
+        if loaded {
+            let before: Vec<_> = (0..6).map(confirmed).collect();
+            wait(
+                "more frames during XCP",
+                Box::new(|| (0..6).all(|row| confirmed(row) > before[row as usize] + 20)),
+            );
+            assert!(link.probe_status().1.busy());
+            send_row(9, CHANNEL.get(), MASTER_ID, Schedule::OneShot);
+            wait(
+                "the disturbed session to end",
+                Box::new(|| {
+                    matches!(&link.probe_status().1.phase, Phase::Failed(reason)
+                        if reason.contains("Another sender"))
+                }),
+            );
+            let before = confirmed(0);
+            wait("frames after XCP", Box::new(|| confirmed(0) > before + 20));
+            assert!(link.probe_status().0, "sending stays authorized");
+            // The ECU still sends its lists; the next session stops them.
+            link.send(TxCommand::XcpDynamic(target, plan.clone()))
+                .unwrap();
+            wait(
+                "a new session on the same route",
+                Box::new(|| {
+                    let phase = link.probe_status().1.phase;
+                    matches!(phase, Phase::Measuring { packets, .. } if packets >= 5)
+                }),
+            );
+            capture.stop();
+            wait("capture end", Box::new(|| capture.is_finished()));
+            return;
         }
         link.send(TxCommand::XcpEnd(target)).unwrap();
         wait(

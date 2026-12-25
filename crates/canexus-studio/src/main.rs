@@ -9,6 +9,7 @@ mod canopen_panel;
 mod canopen_sources;
 mod capture;
 mod channel_map_ui;
+mod command_palette;
 mod craft_next_host;
 mod dbc_library;
 mod demo_project;
@@ -17,9 +18,12 @@ mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
 mod file_picker;
+mod generator_panel;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+mod j1939_transport;
+mod measurement_keys;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -77,6 +81,7 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
 mod workspace_layout;
@@ -84,6 +89,7 @@ mod write_console;
 #[cfg(test)]
 #[path = "project_pages/xcp/tests/fixture.rs"]
 mod xcp_fixture;
+mod xcp_names;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{
@@ -632,12 +638,7 @@ impl Trace {
                     .cmp(&(b.event.value.data(), b.first_sequence))
             });
         } else if controls.sort == Column::Name {
-            rows.sort_by_cached_key(|row| {
-                (
-                    ctx.message_name(row.event.channel, row.event.value.id()),
-                    row.first_sequence,
-                )
-            });
+            rows.sort_by_cached_key(|row| (ctx.frame_name(row.event), row.first_sequence));
         } else {
             rows.sort_unstable_by_key(|row| {
                 (
@@ -719,12 +720,17 @@ impl Trace {
     /// occurrence and requests a page at its sequence. Filters and sort of
     /// either mode are left unchanged; a view that cannot page there says so.
     fn show_source_frame(&mut self, panel: Panel, event: Observed<CanFrame>) {
+        self.show_source_sequence(panel, event.id.sequence);
+        self.select(event);
+    }
+
+    /// Pages to a frame that is known only by its sequence.
+    fn show_source_sequence(&mut self, panel: Panel, sequence: u64) {
         self.mode = TraceMode::Chronological;
         self.expansion.clear_signal_focus();
-        self.select(event);
         self.bookmarks
             .borrow_mut()
-            .request_source_jump(panel, event.id.sequence);
+            .request_source_jump(panel, sequence);
     }
 
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
@@ -983,6 +989,7 @@ struct Panels<'a> {
     bus_stats_capture_active: bool,
     timing_choice: &'a mut msg_timing::TimeoutChoice,
     write_console: &'a mut write_console::Host,
+    generators: &'a mut generator_panel::GeneratorHost,
     service: Option<service_link::ServiceLink>,
 }
 
@@ -1244,6 +1251,27 @@ impl DockContent<Panel> for Panels<'_> {
                                     project_pages::measurement_widget_list(ui, model);
                                 }
                             });
+                        } else if let Some((widget, generator)) = binding.generator() {
+                            let Some(project) = self.project.open_project() else {
+                                ui.label("Open a project to configure this widget.");
+                                return;
+                            };
+                            generator.show(
+                                ui,
+                                widget,
+                                &generator_panel::Project {
+                                    directory: project.instance.context().project_dir(),
+                                    channels: project
+                                        .definition
+                                        .channels
+                                        .keys()
+                                        .map(String::as_str)
+                                        .collect(),
+                                    dbcs: self.signals.dbc_library().slots(),
+                                },
+                                self.generators,
+                                self.tx.as_ref(),
+                            );
                         } else {
                             binding.render_extra(
                                 ui,
@@ -1536,18 +1564,26 @@ impl Panels<'_> {
         } else {
             (&mut *self.primary, self.snapshot)
         };
+        let xcp = trace.controls.get(trace.mode).xcp.clone();
         let view = ViewContext {
             origins: Some(&snapshot.time_origins),
             dbc: self.signals.dbc_library().slots(),
+            xcp: &xcp,
+            transfers: Some(&snapshot.transfers),
             base: trace.controls.display.base,
             zone: trace_format::Zone::for_view(trace.controls.display.utc),
             ..ViewContext::default()
         };
+        // Source frame of a multi-frame message chosen in the Inspector.
+        let mut jump = None;
         if let Some(pin) = state.pin {
             ds::status(ui, StatusKind::Info, "Pinned frame · read only");
             if let Some(event) = pin.resolve(source, snapshot) {
                 let provenance = snapshot.original_provenance.get(&(event.id, event.channel));
-                inspector(ui, name, true, Some(event), provenance, &view);
+                inspector(ui, name, true, Some(event), provenance, &view, &mut jump);
+                if let Some(sequence) = jump {
+                    trace.show_source_sequence(source, sequence);
+                }
             } else {
                 ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
                 ds::empty_state(
@@ -1624,7 +1660,11 @@ impl Panels<'_> {
                 selected.as_ref(),
                 provenance,
                 &view,
+                &mut jump,
             );
+            if let Some(sequence) = jump {
+                trace.show_source_sequence(source, sequence);
+            }
             if clear_selection {
                 trace.selected = None;
                 trace.expansion.clear_signal_focus();
@@ -2913,10 +2953,12 @@ impl Panels<'_> {
             ui.separator();
             // Copied (one frame) so the row menus may set or clear it.
             let reference = trace.diff_reference;
+            let xcp = trace.controls.get(mode).xcp.clone();
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
                 dbc,
+                transfers: Some(&snapshot.transfers),
                 time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
                     // "Previous displayed row" only has a meaning in time order.
                     TimeMode::Relative
@@ -2932,6 +2974,7 @@ impl Panels<'_> {
                 timing: None,
                 choices: &choices,
                 reference: reference.as_ref(),
+                xcp: &xcp,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -3044,9 +3087,10 @@ impl Panels<'_> {
                     + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
                 compare: compare_signals,
                 widgets: &measurement_widgets,
+                transfers: view.transfers,
             };
             let layout = trace_signals::build_layout(
-                &trace.expansion, &rows, &merged, dbc,
+                &trace.expansion, &rows, &merged, dbc, view.transfers,
             );
             let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
@@ -3190,8 +3234,7 @@ impl Panels<'_> {
                             }
                         });
                         let key = (event.id.source, row.first_sequence);
-                        let can_expand = view
-                            .message_name(event.channel, event.value.id())
+                        let can_expand = view.message_name(event)
                             .is_some();
                         let open = trace.expansion.is_expanded(&key);
                         if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
@@ -3272,10 +3315,18 @@ impl Panels<'_> {
                             } else {
                                 aligned_cell(ui, width, line_height, text, column_align(column))
                             };
-                            let response = if matches!(
+                            let response = if column == Column::Name {
+                                response.on_hover_ui(|ui| {
+                                    ui.label(&cell);
+                                    if let Some(transfer) = j1939_transport::shown_transfer(
+                                        view.dbc, view.transfers, event,
+                                    ) {
+                                        ui.label(transfer.note(view.dbc, event));
+                                    }
+                                })
+                            } else if matches!(
                                 column,
                                 Column::Data
-                                    | Column::Name
                                     | Column::Interpretation
                                     | Column::Change
                                     | Column::Reference
@@ -3969,7 +4020,7 @@ fn column_filter_menu(
         ui.label(egui::RichText::new(column_filter_help(column)).small());
         let response = ui
             .add(
-                egui::TextEdit::singleline(value)
+                ds::line_edit(value)
                     .hint_text("Filter expression")
                     .desired_width(180.0),
             )
@@ -4067,7 +4118,7 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Time => "Whole milliseconds since start, e.g. 10, 12..20, !15",
         Column::Delta => "Delta has no filter; sort by it instead.",
         Column::Dir => "Choose Rx or Tx.",
-        Column::Name => "Part of the DBC message name (case-insensitive).",
+        Column::Name => "Part of the DBC message or XCP packet name (case-insensitive).",
         Column::Dlc => "Examples: 8, 9..15, !0",
         Column::Length => "Length has no filter; filter by DLC instead.",
         Column::Flags => "Flags have no filter; use Format for FD.",
@@ -4095,16 +4146,17 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Time => view.time_cell(&event.timestamp),
         Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
         Column::Dir => trace_format::direction_name(event.direction).to_owned(),
-        Column::Name => match view.message_name(event.channel, event.value.id()) {
-            Some(name) => name.to_owned(),
+        Column::Name => match view.frame_name(event) {
+            Some(name) => name.to_string(),
             // Semantic rows always name the frame; without a DBC message
             // the identifier stands in for the name.
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
             None => String::new(),
         },
-        Column::Interpretation => {
-            trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
-        }
+        Column::Interpretation => trace_profile::transfer_interpretation(view, event)
+            .unwrap_or_else(|| {
+                trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
+            }),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
@@ -4408,8 +4460,8 @@ fn trace_filter_field(
         Column::Dlc => ("DLC filter", "1..10", NUMBER),
         Column::Name => (
             "Name contains",
-            "Part of DBC name",
-            "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+            "Part of the name",
+            "Case-insensitive part of the DBC message or XCP packet name; needs a loaded DBC or a project ECU.",
         ),
         Column::Count => ("Count filter", "1..10", NUMBER),
         Column::Cycle => ("Cycle (ms) filter", "1..10", NUMBER),
@@ -4446,7 +4498,7 @@ fn trace_filter_field(
                 let Some(value) = controls.column_filter_text_mut(column) else {
                     return;
                 };
-                let edit = egui::TextEdit::singleline(value)
+                let edit = ds::line_edit(value)
                     .font(egui::TextStyle::Monospace)
                     .char_limit(if column == Column::Name {
                         trace_controls::NAME_FILTER_MAX
@@ -4575,6 +4627,7 @@ fn inspector(
     selected: Option<&Observed<CanFrame>>,
     original_provenance: Option<&canexus_core::recording::mdf4::provenance::OriginalProvenance>,
     view: &ViewContext<'_>,
+    jump: &mut Option<u64>,
 ) -> bool {
     use canexus_studio::design_system::{
         components::{self as ds, ButtonKind, StatusKind},
@@ -4602,7 +4655,7 @@ fn inspector(
         NumberBase::Dec => event.value.id().raw().to_string(),
     };
     ui.label(egui::RichText::new(id).font(TypographyRole::MonoMd.font()));
-    if let Some(name) = view.message_name(event.channel, event.value.id()) {
+    if let Some(name) = view.frame_name(event) {
         ui.label(format!("Message {name}"));
     }
     ds::status(ui, StatusKind::Neutral, "Read only · observed frame");
@@ -4647,7 +4700,11 @@ fn inspector(
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
-    trace_signals::inspector_section(ui, event, view.dbc);
+    *jump = j1939_transport::inspector_section(ui, event, view);
+    // The section above already lists the signals of a reassembled message.
+    if !j1939_transport::shows_message(view.dbc, view.transfers, event) {
+        trace_signals::inspector_section(ui, event, view.dbc);
+    }
     ds::tree_branch(
         ui,
         "advanced-frame-properties",
@@ -4734,6 +4791,7 @@ struct App {
     layout_message: Option<String>,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
+    generators: generator_panel::GeneratorHost,
     shell_preferences: shell_preferences::ShellPreferences,
     column_presets: Vec<workspace_layout::ColumnPreset>,
     preset_name: String,
@@ -4794,6 +4852,7 @@ struct App {
     smoke_stopped: bool,
     preview: bool,
     preview_ready: bool,
+    window_title: String,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -4928,12 +4987,30 @@ const SETUP_DEFAULT_SIZE: [f32; 2] = [980.0, 600.0];
 const SETUP_NAV_WIDTH: f32 = 200.0;
 const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
+/// Toolbar tooltip: the action and its key.
+fn command_tooltip(id: CommandId, name: &str) -> String {
+    match command_palette::shortcut(id) {
+        Some(keys) => format!("{name} ({keys})"),
+        None => name.to_owned(),
+    }
+}
+
+/// Title of the main window without a project.
+const APP_TITLE: &str = "CANexus Studio";
 /// Widest Save label; reserved so the dirty marker never shifts the toolbar.
 const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
 /// Opens the confirmation for releasing the captured data.
 const DISCARD_LABEL: &str = "Discard…";
 /// Widest Start label; reserved so the capture state never shifts the toolbar.
 const TOOLBAR_RUNNING_LABEL: &str = "Running";
+
+/// Native window title; the asterisk marks unsaved changes, as on Save.
+fn window_title(project: Option<&str>, dirty: bool) -> String {
+    match project {
+        Some(name) => format!("{name}{} - {APP_TITLE}", if dirty { "*" } else { "" }),
+        None => APP_TITLE.to_owned(),
+    }
+}
 
 /// Visible Save label; the asterisk is a non-color unsaved-changes cue.
 fn toolbar_save_label(dirty: bool) -> &'static str {
@@ -5292,22 +5369,13 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
-fn matching_commands(query: &str) -> Vec<&'static Command> {
-    let query = query.trim().to_lowercase();
-    COMMANDS
-        .iter()
-        .filter(|item| {
-            query.is_empty()
-                || item.label.to_lowercase().contains(&query)
-                || item.keywords.to_lowercase().contains(&query)
-        })
-        .collect()
-}
-
-fn keyboard_activated_command(query: &str, selected: usize, activate: bool) -> Option<CommandId> {
-    activate
-        .then(|| matching_commands(query).get(selected).map(|item| item.id))
-        .flatten()
+/// Panel that a Show command opens or brings to the front.
+fn shown_panel(id: CommandId) -> Option<Panel> {
+    match id {
+        CommandId::ShowBusStatistics => Some(Panel::BusStatistics),
+        CommandId::ShowAccessAudit => Some(Panel::AccessAudit),
+        _ => None,
+    }
 }
 
 fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id]) -> bool {
@@ -5444,6 +5512,7 @@ impl App {
             layout_path,
             layout_message,
             write_console: write_console::Host::default(),
+            generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             column_presets,
             preset_name: String::new(),
@@ -5500,6 +5569,7 @@ impl App {
             smoke_stopped: false,
             preview: preview_mode.is_some(),
             preview_ready: false,
+            window_title: APP_TITLE.to_owned(),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -5551,7 +5621,16 @@ impl App {
     fn menu_command(&mut self, ui: &mut egui::Ui, id: CommandId, label: &str) {
         let unavailable = self.command_availability(id);
         let response = if self.project_first {
-            ds::button(ui, ButtonKind::Quiet, label, unavailable.is_none())
+            // Every entry has an icon, so the labels of a menu line up.
+            let entry = icon_button(command_palette::icon(id), label);
+            let entry = match command_palette::shortcut(id) {
+                Some(keys) => entry.shortcut_text(keys),
+                None => entry,
+            };
+            ds::quiet_controls(ui);
+            // The name is the label without the key.
+            ui.add_enabled(unavailable.is_none(), entry)
+                .accessible_name(label)
         } else {
             ui.add_enabled(unavailable.is_none(), egui::Button::new(label))
         };
@@ -5578,25 +5657,32 @@ impl App {
                 if self.project_first {
                     self.menu_command(ui, CommandId::NewProject, "New project…");
                     self.menu_command(ui, CommandId::OpenProject, "Open project…");
+                    ui.separator();
+                    self.menu_command(ui, CommandId::SaveLayout, "Save Project");
+                    self.menu_command(ui, CommandId::RestoreLayout, "Discard Project Changes");
+                    ui.separator();
+                    self.menu_command(
+                        ui,
+                        CommandId::OpenSetup(SetupSection::Recording),
+                        "Recording setup…",
+                    );
                     self.menu_command(
                         ui,
                         CommandId::OpenSetup(SetupSection::Project),
                         "Project setup / close…",
                     );
-                    self.menu_command(ui, CommandId::SaveLayout, "Save Project");
-                    ui.separator();
                 } else {
                     self.menu_command(
                         ui,
                         CommandId::OpenSetup(SetupSection::Project),
                         "Open project setup",
                     );
+                    self.menu_command(
+                        ui,
+                        CommandId::OpenSetup(SetupSection::Recording),
+                        "Open recording setup",
+                    );
                 }
-                self.menu_command(
-                    ui,
-                    CommandId::OpenSetup(SetupSection::Recording),
-                    "Open recording setup",
-                );
             });
             ui.add_enabled(false, egui::Button::new("Edit"))
                 .on_disabled_hover_text("Editing commands are provided by the focused widget.");
@@ -5604,13 +5690,10 @@ impl App {
                 if !self.project_first && self.project.open_project().is_none() {
                     self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
                 }
-                let restore_label = if self.project.open_project().is_some() {
-                    "Discard Project Changes"
-                } else {
-                    "Restore workspace layout"
-                };
-                self.menu_command(ui, CommandId::RestoreLayout, restore_label);
-                self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
+                if self.project.open_project().is_none() {
+                    self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
+                    self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
+                }
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
                 if !self.project_first {
                     ui.separator();
@@ -5646,18 +5729,16 @@ impl App {
             ui.menu_button("Measurement", |ui| {
                 self.menu_command(ui, CommandId::StartCapture, "Start capture");
                 self.menu_command(ui, CommandId::StopCapture, "Stop capture");
-                self.menu_command(ui, CommandId::DiscardMeasurement, DISCARD_LABEL);
                 self.menu_command(ui, CommandId::StopAllTransmit, "Stop all transmission");
                 self.menu_command(
                     ui,
-                    CommandId::OpenSetup(SetupSection::Device),
-                    "Configure device",
+                    CommandId::DiscardMeasurement,
+                    "Discard measurement data…",
                 );
-                self.menu_command(
-                    ui,
-                    CommandId::OpenSetup(SetupSection::Channels),
-                    "Configure channels",
-                );
+                ui.separator();
+                for section in [SetupSection::Device, SetupSection::Channels] {
+                    self.menu_command(ui, CommandId::OpenSetup(section), section.action());
+                }
                 if self.project_first {
                     ui.separator();
                     self.source_control(ui, true);
@@ -5739,16 +5820,40 @@ impl App {
         });
     }
 
-    /// Ctrl+N / Ctrl+O on the launcher select the matching start form.
-    fn launcher_shortcuts(&mut self, ctx: &egui::Context) {
-        // Never act behind a modal or while the user types in a field.
-        if self.about_open
+    /// A dialog or the palette that shortcuts must not act behind.
+    fn dialog_open(&self) -> bool {
+        self.about_open
             || self.discard_open
             || self.palette_open
             || self.shell_preferences.settings_open()
             || self.plugins.confirmation_open()
-            || ctx.text_edit_focused()
+    }
+
+    /// F9 starts and Shift+F9 stops the measurement, also while the user types.
+    /// Stop always works; Start replaces the previous measurement, so it does
+    /// not run behind a dialog. A key without effect says why.
+    fn measurement_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(id) = measurement_keys::take(ctx) else {
+            return;
+        };
+        let reason = if id == CommandId::StartCapture
+            && (self.dialog_open() || self.workspace_exit_pending)
         {
+            Some("Close the open dialog first.")
+        } else {
+            self.command_availability(id)
+        };
+        match reason {
+            Some(reason) => self.layout_message = Some(reason.to_owned()),
+            None => self.execute_command(id),
+        }
+    }
+
+    /// Ctrl+N / Ctrl+O open the matching form of the launcher or of the project
+    /// setup. Neither closes the open project.
+    fn project_shortcuts(&mut self, ctx: &egui::Context) {
+        // Never act behind a modal or while the user types in a field.
+        if self.dialog_open() || ctx.text_edit_focused() {
             return;
         }
         let (new, open) = ctx.input_mut(|input| {
@@ -5786,7 +5891,8 @@ impl App {
         label: &str,
     ) {
         let unavailable = self.command_availability(id);
-        let response = toolbar_icon(ui, icon, label, label, None, unavailable.is_none());
+        let tooltip = command_tooltip(id, label);
+        let response = toolbar_icon(ui, icon, label, &tooltip, None, unavailable.is_none());
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {
@@ -5813,7 +5919,7 @@ impl App {
             reserve,
             None,
             name,
-            name,
+            &command_tooltip(id, name),
             accent,
             unavailable.is_none(),
         );
@@ -5955,6 +6061,7 @@ impl App {
         // Reserve the palette entry and the overflow menu on the right.
         let available = ui.available_width() - palette_width - 3.0 * button;
         let project_dirty = self.project_workspace_dirty();
+        self.update_window_title(ui.ctx(), project_dirty);
         let (visible, overflow) = self.shell_preferences.value.partition(available, widths);
         for group in visible {
             ui.push_id(group.index(), |ui| {
@@ -6012,6 +6119,19 @@ impl App {
                 project_dirty,
             );
         });
+    }
+
+    /// Names the open project and unsaved changes in the native title bar.
+    fn update_window_title(&mut self, ctx: &egui::Context, dirty: bool) {
+        let name = self
+            .project
+            .open_project()
+            .map(|project| project.definition.name.as_str());
+        let title = window_title(name, dirty);
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
     }
 
     /// Overflow menu for toolbar groups that do not fit, plus local group settings.
@@ -6462,6 +6582,17 @@ impl App {
         // Shown signals follow a changed XCP route of their ECU.
         let routes = project_pages::Routes::load(self.project.open_project());
         self.signals.follow_routes(&routes);
+        // The Trace names the XCP frames of these ECUs.
+        for trace in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            )
+        {
+            trace.controls.set_xcp_names(routes.names());
+        }
         let targets: Vec<_> = self
             .project_pages
             .as_ref()
@@ -6958,7 +7089,7 @@ impl App {
                 Panel::Plot => {
                     return pages
                         .graphics_panels()
-                        .find(|(panel, _, numeric)| !numeric && self.layout.contains(panel))
+                        .find(|(panel, _, kind)| kind.is_plot() && self.layout.contains(panel))
                         .map_or(panel, |(panel, _, _)| panel)
                 }
                 _ => return panel,
@@ -8133,6 +8264,10 @@ impl App {
                     let Some(pages) = &self.project_pages else {
                         return Some("The project workspace cannot be displayed safely.");
                     };
+                    // An open widget is brought to the front instead.
+                    if shown_panel(id).is_some_and(|panel| self.layout.contains(&panel)) {
+                        return None;
+                    }
                     let kind = if id == CommandId::ShowBusStatistics {
                         "builtin.bus_statistics"
                     } else {
@@ -8240,8 +8375,8 @@ impl App {
             )
         {
             trace.measurement_widgets = Rc::clone(&shared);
-            if let Some((panel, targets)) = trace.add_to_widget.take() {
-                self.signals.add_from_trace(panel, targets);
+            if let Some((panel, frame, targets)) = trace.add_to_widget.take() {
+                self.signals.add_from_trace(panel, frame, targets);
             }
         }
     }
@@ -8308,6 +8443,15 @@ impl App {
                 CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
             )
         {
+            if let Some(panel) = shown_panel(id).filter(|panel| self.layout.contains(panel)) {
+                if let Err(error) = self
+                    .layout
+                    .apply_with_permissions(Action::Activate { panel }, panel_permissions)
+                {
+                    self.layout_message = Some(format!("Unable to show the widget: {error:?}"));
+                }
+                return;
+            }
             let kind = if id == CommandId::ShowBusStatistics {
                 "builtin.bus_statistics"
             } else {
@@ -8662,6 +8806,8 @@ impl App {
         let mut entries = Vec::new();
         let mut focus_ids = Vec::new();
         let mut keep_open = true;
+        let available = self.palette_entries();
+        let width = (ctx.content_rect().width() - 48.0).clamp(280.0, 560.0);
         egui::Window::new("Command palette")
             .open(&mut keep_open)
             .id(egui::Id::unique("command-palette"))
@@ -8669,94 +8815,146 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
             .show(ctx, |ui| {
-                ui.label("Search commands - Up/Down to select - Enter to run - Esc to close");
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette_query)
-                        .hint_text("Type a command")
-                        .desired_width(360.0)
-                        .event_filter(egui::EventFilter {
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                            ..Default::default()
-                        })
-                        .id_salt("command-palette-search"),
-                );
-                focus_ids.push(search.id);
-                if focus_search {
-                    search.request_focus();
-                }
-                let query_changed = search.changed();
-                entries = matching_commands(&self.palette_query);
-                if query_changed || entries.is_empty() {
-                    self.palette_selected = 0;
-                } else {
-                    self.palette_selected = self.palette_selected.min(entries.len() - 1);
-                    if navigate_down {
-                        self.palette_selected = (self.palette_selected + 1) % entries.len();
+                design_system::native_scope(ui, |ui| {
+                    ui.set_width(width);
+                    let search = ui.add(
+                        ds::line_edit(&mut self.palette_query)
+                            .hint_text("Type a command")
+                            .desired_width(f32::INFINITY)
+                            .event_filter(egui::EventFilter {
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                                ..Default::default()
+                            })
+                            .id_salt("command-palette-search"),
+                    );
+                    focus_ids.push(search.id);
+                    if focus_search {
+                        search.request_focus();
                     }
-                    if navigate_up {
-                        self.palette_selected = self
-                            .palette_selected
-                            .checked_sub(1)
-                            .unwrap_or(entries.len() - 1);
-                    }
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for (index, item) in entries.iter().enumerate() {
-                            let reason = self.command_availability(item.id);
-                            let label = if self.project.open_project().is_some() {
-                                match item.id {
-                                    CommandId::SaveLayout => "Save Project",
-                                    CommandId::RestoreLayout => "Discard Project Changes",
-                                    _ => item.label,
-                                }
-                            } else {
-                                item.label
-                            };
-                            let text = if let Some(reason) = reason {
-                                format!("{label} — unavailable: {reason}")
-                            } else {
-                                label.to_owned()
-                            };
-                            let response = ui
-                                .add_enabled(
-                                    reason.is_none(),
-                                    egui::Button::new(text)
-                                        .min_size(egui::vec2(ui.available_width(), 26.0))
-                                        .selected(index == self.palette_selected),
-                                )
-                                .on_hover_text(item.keywords);
-                            focus_ids.push(response.id);
-                            if response.has_focus() {
-                                self.palette_selected = index;
-                            }
-                            if index == self.palette_selected
-                                && (navigate_up || navigate_down || query_changed)
-                            {
-                                response.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            if response.clicked() {
-                                selected = Some(item.id);
-                            }
+                    let query_changed = search.changed();
+                    let browsing = self.palette_query.trim().is_empty();
+                    entries = command_palette::search(available, &self.palette_query);
+                    if query_changed || focus_search || entries.is_empty() {
+                        self.palette_selected = 0;
+                    } else {
+                        self.palette_selected = self.palette_selected.min(entries.len() - 1);
+                        if navigate_down {
+                            self.palette_selected = (self.palette_selected + 1) % entries.len();
                         }
-                    });
+                        if navigate_up {
+                            self.palette_selected = self
+                                .palette_selected
+                                .checked_sub(1)
+                                .unwrap_or(entries.len() - 1);
+                        }
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 180.0).clamp(120.0, 420.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if entries.is_empty() {
+                                ds::empty_state(ui, "No matching command.");
+                            }
+                            let mut section = None;
+                            for (index, item) in entries.iter().enumerate() {
+                                if browsing && section != Some(item.category) {
+                                    if section.is_some() {
+                                        ui.add_space(6.0);
+                                    }
+                                    section = Some(item.category);
+                                    project_ui::section_label(ui, item.category.label());
+                                }
+                                let detail = item.unavailable.unwrap_or(if browsing {
+                                    ""
+                                } else {
+                                    item.category.label()
+                                });
+                                let highlighted = index == self.palette_selected;
+                                let response = ui
+                                    .push_id((item.category.label(), &item.label), |ui| {
+                                        ds::command_row(
+                                            ui,
+                                            highlighted,
+                                            &ds::CommandRow {
+                                                icon: item.icon,
+                                                label: &item.label,
+                                                detail,
+                                                shortcut: item.shortcut(),
+                                                enabled: item.unavailable.is_none(),
+                                            },
+                                        )
+                                    })
+                                    .inner;
+                                focus_ids.push(response.id);
+                                if response.has_focus() {
+                                    self.palette_selected = index;
+                                }
+                                if highlighted && (navigate_up || navigate_down || query_changed) {
+                                    // The first entry also reveals its heading.
+                                    let align = (index == 0).then_some(egui::Align::Max);
+                                    response.scroll_to_me(align);
+                                }
+                                if response.clicked() {
+                                    selected = Some(index);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.weak("Search commands - Up/Down to select - Enter to run - Esc to close");
+                });
             });
         self.palette_focus_ids = focus_ids;
         if !keep_open {
             self.close_command_palette(ctx);
             return;
         }
-        if selected.is_none() {
-            selected =
-                keyboard_activated_command(&self.palette_query, self.palette_selected, activate);
+        // Resolved against the list after this frame's typing, so a fast Enter
+        // runs the entry the new text selects.
+        if let Some(entry) = selected
+            .or(activate.then_some(self.palette_selected))
+            .and_then(|index| entries.get(index))
+            .filter(|entry| entry.unavailable.is_none())
+        {
+            let action = entry.action.clone();
+            // Close first: the action may move the focus itself.
+            self.close_command_palette(ctx);
+            self.run_palette_action(action);
         }
-        if let Some(id) = selected {
-            if self.command_availability(id).is_none() {
-                self.execute_command(id);
-                self.close_command_palette(ctx);
+    }
+
+    /// Commands, other pages and addable widgets, with their availability.
+    fn palette_entries(&self) -> Vec<command_palette::Entry> {
+        let project_open = self.project.open_project().is_some();
+        let mut entries =
+            command_palette::command_entries(project_open, |id| self.command_availability(id));
+        if let Some(pages) = self.project_pages.as_ref().filter(|_| project_open) {
+            let busy = self
+                .project
+                .workspace_busy()
+                .then_some("Wait for the project operation to finish.");
+            entries.extend(pages.palette_entries(busy));
+        }
+        entries
+    }
+
+    /// Runs a palette entry through the command or page path the menus use.
+    fn run_palette_action(&mut self, action: command_palette::Action) {
+        match action {
+            command_palette::Action::Command(id) => self.execute_command(id),
+            command_palette::Action::OpenPage(page) => {
+                self.apply_page_command(canexus_project::WorkspaceCommand::SelectPage { page });
+            }
+            command_palette::Action::AddWidget(kind) => {
+                let Some(pages) = &self.project_pages else {
+                    return;
+                };
+                match pages.builtin_widget_command(kind) {
+                    Ok(command) => self.apply_page_command(command),
+                    Err(error) => self.layout_message = Some(error),
+                }
             }
         }
     }
@@ -9289,6 +9487,12 @@ impl eframe::App for App {
         } else {
             false
         };
+        // Frames of a deleted generator widget or page must not stay on the bus.
+        let live_tx = self.capture.as_ref().map(Capture::tx);
+        let pages = self.project_pages.as_ref();
+        self.generators.stop_removed(live_tx.as_ref(), |widget| {
+            pages.is_some_and(|pages| pages.contains_widget(widget))
+        });
         // Creation may already have completed read-only discovery on its worker.
         // Adopt that snapshot; otherwise refresh discovery for an opened project
         // with logical channels. Neither discovery nor mapping starts capture.
@@ -9333,7 +9537,8 @@ impl eframe::App for App {
                 console.push(severity, source, text)
             });
         if self.project_first && self.project.open_project().is_none() {
-            self.launcher_shortcuts(ui.ctx());
+            self.project_shortcuts(ui.ctx());
+            self.update_window_title(ui.ctx(), false);
             design_system::native_scope(ui, |ui| {
                 ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
             });
@@ -9357,6 +9562,10 @@ impl eframe::App for App {
             }
             self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
+        }
+        self.measurement_shortcuts(ui.ctx());
+        if self.project_first && !self.workspace_exit_pending {
+            self.project_shortcuts(ui.ctx());
         }
         if !self.workspace_exit_pending
             && ui
@@ -9622,8 +9831,8 @@ impl eframe::App for App {
                 self.theme_menu(ui);
             });
         }
-        ui.separator();
         if !self.project_first {
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Workspace");
                 self.layout_controls(ui);
@@ -9891,6 +10100,7 @@ impl eframe::App for App {
                     bus_stats_capture_active: capture_running,
                     timing_choice: &mut self.timing_choice,
                     write_console: &mut self.write_console,
+                    generators: &mut self.generators,
                     service: service_link.clone(),
                 }
             };
@@ -9999,6 +10209,7 @@ impl eframe::App for App {
                     viewport,
                     builder,
                     |ui, class| {
+                        measurement_keys::note(ui.ctx());
                         if ui.input(|input| input.viewport().close_requested()) {
                             if busy {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -10597,7 +10808,7 @@ fn main() -> eframe::Result {
             import::sweep_stale_imports(&std::env::temp_dir(), std::time::SystemTime::now());
         });
     eframe::run_native(
-        "CANexus Studio",
+        APP_TITLE,
         options,
         Box::new(move |creation| {
             configure_theme(&creation.egui_ctx);
@@ -10626,6 +10837,18 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use command_palette::matching_commands;
+
+    /// Command that Enter runs for `query` at the highlighted row.
+    fn keyboard_activated_command(
+        query: &str,
+        selected: usize,
+        activate: bool,
+    ) -> Option<CommandId> {
+        activate
+            .then(|| matching_commands(query).get(selected).map(|item| item.id))
+            .flatten()
+    }
 
     #[test]
     fn header_funnel_never_overlaps_the_title_or_sort_indicator() {
@@ -11033,6 +11256,66 @@ mod tests {
         assert!(App::new(false, None)
             .command_availability(CommandId::NewProject)
             .is_some());
+    }
+
+    #[test]
+    fn the_palette_opens_pages_adds_widgets_and_shows_an_open_one() {
+        use command_palette::{search, Action as Entry};
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = demo_project::materialize(directory.path()).unwrap();
+        let mut app = App::new_with_project_mode(false, None, true);
+        app.project = project_ui::ProjectUi::with_store_path(None);
+        app.project.request_open(&file.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.project.is_loading() {
+            let _ = app.project.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.install_open_project_workspace();
+        let best = |app: &App, query: &str| {
+            let entry = search(app.palette_entries(), query)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("nothing found for {query}"));
+            assert_eq!(entry.unavailable, None, "{query}");
+            entry.action
+        };
+
+        // Bus Statistics is added once and then brought to the front.
+        let show = best(&app, "bus statistics");
+        assert_eq!(show, Entry::Command(CommandId::ShowBusStatistics));
+        app.run_palette_action(show.clone());
+        assert!(app.layout.contains(&Panel::BusStatistics));
+        let widgets = app.layout.panels().len();
+        let trace = app.resolve_command_panel(Panel::Trace);
+        app.layout
+            .apply_with_permissions(Action::Activate { panel: trace }, panel_permissions)
+            .unwrap();
+        assert!(!trace_panel_visible(&app.layout, Panel::BusStatistics));
+        app.run_palette_action(show);
+        assert!(trace_panel_visible(&app.layout, Panel::BusStatistics));
+        assert_eq!(app.layout.panels().len(), widgets);
+
+        let add = best(&app, "add numeric");
+        assert_eq!(add, Entry::AddWidget("builtin.numeric"));
+        app.run_palette_action(add);
+        assert_eq!(app.layout.panels().len(), widgets + 1);
+
+        let page = best(&app, "page xcp");
+        assert_eq!(page, Entry::OpenPage("xcp".into()));
+        app.run_palette_action(page);
+        assert_eq!(
+            app.project_pages.as_ref().unwrap().model().active_page(),
+            "xcp"
+        );
+        // The page on screen is not offered again.
+        assert!(!app
+            .palette_entries()
+            .iter()
+            .any(|entry| entry.action == Entry::OpenPage("xcp".into())));
+        assert!(app.capture.is_none());
     }
 
     #[test]
@@ -11581,6 +11864,44 @@ mod tests {
     }
 
     #[test]
+    fn f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs() {
+        let press = |app: &mut App, modifiers| {
+            let input = egui::RawInput {
+                events: vec![measurement_keys::key_event(modifiers)],
+                ..Default::default()
+            };
+            // A new context has no held key from the previous press.
+            run_ui_frame(&egui::Context::default(), input, |ui| {
+                app.measurement_shortcuts(ui.ctx());
+            });
+        };
+        let mut app = App::new(false, None);
+        app.about_open = true;
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(app.capture.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Close the open dialog first.")
+        );
+
+        app.about_open = false;
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(app.capture.is_some());
+        // A second Start keeps the running measurement and says why.
+        press(&mut app, egui::Modifiers::NONE);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Capture is already running.")
+        );
+
+        // Stop also works behind a dialog.
+        app.about_open = true;
+        press(&mut app, egui::Modifiers::SHIFT);
+        assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
+        stop_and_join(&mut app);
+    }
+
+    #[test]
     fn stop_all_is_unavailable_without_a_capture() {
         let mut app = App::new(false, None);
         assert!(app
@@ -11788,6 +12109,7 @@ mod tests {
                                 Some(&snapshot.rows[0]),
                                 None,
                                 &ViewContext::default(),
+                                &mut None,
                             ));
                             assert!(!inspector(
                                 ui,
@@ -11796,6 +12118,7 @@ mod tests {
                                 None,
                                 None,
                                 &ViewContext::default(),
+                                &mut None,
                             ));
                         });
                     });
@@ -11976,7 +12299,8 @@ mod tests {
                 true,
                 Some(tx),
                 None,
-                &ViewContext::default()
+                &ViewContext::default(),
+                &mut None,
             ));
         });
         assert!(tx_timestamp_note(tx)
@@ -14367,7 +14691,7 @@ mod tests {
         let rows = sorted(&mut trace, Column::Name, false);
         let names: Vec<_> = rows
             .iter()
-            .map(|row| view.message_name(row.event.channel, row.event.value.id()))
+            .map(|row| view.message_name(row.event))
             .collect();
         assert_eq!(
             names,
@@ -14528,6 +14852,44 @@ mod tests {
         assert_eq!(old.time_mode, TimeMode::Relative);
         assert_eq!(old.number_base, NumberBase::Hex);
         assert_eq!(old.chronological.id, "123");
+    }
+
+    #[test]
+    fn selecting_a_tab_or_page_is_not_an_unsaved_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = demo_project::materialize(directory.path()).unwrap();
+        let mut app = App::new_with_project_mode(false, None, true);
+        app.project = project_ui::ProjectUi::with_store_path(None);
+        app.project.request_open(&file.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.project.is_loading() {
+            let _ = app.project.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.install_open_project_workspace();
+        assert!(!app.project_workspace_dirty());
+        let panels: Vec<Panel> = app.layout.panels().into_iter().copied().collect();
+        for panel in panels {
+            app.layout
+                .apply_with_permissions(Action::Activate { panel }, panel_permissions)
+                .unwrap();
+            assert!(!app.project_workspace_dirty(), "{panel:?}");
+        }
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "xcp".into(),
+        });
+        assert!(!app.project_workspace_dirty());
+        // A real change still counts.
+        app.execute_command(CommandId::ShowBusStatistics);
+        assert!(app.project_workspace_dirty());
+    }
+
+    #[test]
+    fn the_window_title_names_the_project_and_unsaved_changes() {
+        assert_eq!(window_title(None, false), "CANexus Studio");
+        assert_eq!(window_title(Some("Demo"), false), "Demo - CANexus Studio");
+        assert_eq!(window_title(Some("Demo"), true), "Demo* - CANexus Studio");
     }
 
     #[test]

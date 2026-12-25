@@ -48,10 +48,12 @@ use canexus_core::{
 use crate::{
     capture::StoppedHistory,
     dbc_library::DbcSlot,
+    j1939_transport::TransferLog,
     trace_controls::{numeric_sort_key, Column, TraceFilters},
-    trace_format::{dbc_message_name, TimeOrigins, ViewContext},
+    trace_format::{TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
     trace_signal_filter::undecodable_note,
+    xcp_names::FrameName,
 };
 
 /// Default entry cap of one result index. About 40 bytes per entry, so the
@@ -104,6 +106,8 @@ pub(crate) struct QuerySpec {
 pub(crate) struct HistorySource {
     pub(crate) ram: RamSource,
     pub(crate) spill: Option<Arc<TraceSpill>>,
+    /// Names of J1939 multi-frame messages in this history.
+    pub(crate) transfers: TransferLog,
 }
 
 /// The RAM part of a [`HistorySource`].
@@ -289,18 +293,13 @@ impl SortKey<'_> for DataKey {
     }
 }
 
-/// DBC message name, borrowed from the slots the query owns.
+/// Frame name, borrowed from the slots and routes the query owns.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct NameKey<'a>(Option<&'a str>);
+struct NameKey<'a>(Option<FrameName<'a>>);
 
 impl<'a> SortKey<'a> for NameKey<'a> {
     fn of(row: &TraceRow<'_>, _: &QuerySpec, ctx: &ViewContext<'a>) -> Self {
-        let slots: &'a [DbcSlot] = ctx.dbc;
-        Self(dbc_message_name(
-            slots,
-            row.event.channel,
-            row.event.value.id(),
-        ))
+        Self(ctx.frame_name(row.event))
     }
 }
 
@@ -593,6 +592,8 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     let ctx = ViewContext {
         origins: Some(origins),
         dbc,
+        xcp: &spec.filters.xcp,
+        transfers: Some(&source.transfers),
         ..ViewContext::default()
     };
     // `keep_last` selects the highest sequences, which only equals "newest"

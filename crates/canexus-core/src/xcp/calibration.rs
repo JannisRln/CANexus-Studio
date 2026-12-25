@@ -194,10 +194,44 @@ pub struct PreparedDaq {
     endpoint: u64,
     identity: PreparedIdentity,
     targets: Vec<super::dynamic_daq::Target>,
+    /// Write facts of each target, in the order of `targets`.
+    writes: Vec<Result<Target, WriteBlock>>,
     /// Targets read with SHORT_UPLOAD instead of being assigned to a list.
     polled: Vec<u64>,
     token: std::sync::Arc<()>,
 }
+
+/// Why a prepared target cannot be written, independent of the ECU's state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteBlock {
+    /// Declared constant, or outside the ELF's writable memory.
+    ReadOnly,
+    /// No write range covers the address, or its access is not permitted.
+    NotMapped,
+    /// Enumerations, bit fields and other types without a checked encoding.
+    UnsupportedType,
+    /// The value does not fit into one DOWNLOAD of a Classic CAN session.
+    TooLarge,
+    /// The plan was prepared without an identity check of the ECU.
+    IdentityUnchecked,
+}
+
+impl std::fmt::Display for WriteBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadOnly => "Constant or in read-only memory",
+            Self::NotMapped => "Outside the ECU's configured address ranges",
+            Self::UnsupportedType => "Writing this type is not supported",
+            Self::TooLarge => "Larger than one XCP write on Classic CAN (6 bytes)",
+            Self::IdentityUnchecked => {
+                "The ECU setup has no firmware identity check, which writing requires"
+            }
+        })
+    }
+}
+
+/// Largest value one DOWNLOAD carries with a byte-addressed MAX_CTO of 8.
+const MAX_CLASSIC_WRITE: usize = 6;
 
 impl std::fmt::Debug for PreparedDaq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -363,6 +397,105 @@ impl PreparedDaq {
             conversion: target.conversion,
         }
         .decode_sample(bytes))
+    }
+
+    /// The type a target is written as, or why it cannot be written. This
+    /// grants no permission: ECU protection and the live session decide.
+    pub fn write_type(&self, id: u64) -> Option<Result<super::scalar::ScalarType, WriteBlock>> {
+        Some(
+            self.write_entry(id)?
+                .as_ref()
+                .map(|target| target.mapped.codec().kind())
+                .map_err(|block| *block),
+        )
+    }
+
+    /// Stages one exact raw value with SET_MTA. The data is sent only by
+    /// [`Self::commit_write`] after the ECU acknowledged the address. Needs
+    /// verified identity evidence of the exact session; a running DAQ list is
+    /// not touched. Nothing is rounded, clipped or retried.
+    pub fn prepare_write(
+        &self,
+        session: &mut Session,
+        id: u64,
+        raw: RawValue,
+        identity: IdentityEvidence<'_>,
+        context: TxContext,
+    ) -> Result<Command, Error> {
+        let access = self.write_access(identity, context)?;
+        let target = self
+            .write_entry(id)
+            .ok_or(Error::UnexpectedResponse)?
+            .as_ref()
+            .map_err(|_| Error::WriteDenied)?;
+        validate_raw(target, raw)?;
+        Ok(target.mapped.prepare_write(session, raw, access)?)
+    }
+
+    /// Sends the staged DOWNLOAD with current authorization, never a retry.
+    pub fn commit_write(
+        &self,
+        session: &mut Session,
+        identity: IdentityEvidence<'_>,
+        context: TxContext,
+    ) -> Result<Command, Error> {
+        match self.write_access(identity, context) {
+            Ok(access) => Ok(session.download_prepared(access)?),
+            Err(error) => {
+                session.discard_prepared_write()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads a writable target back, whether it is polled or in a DAQ list.
+    pub fn read_back(&self, session: &mut Session, id: u64) -> Result<Command, Error> {
+        let target = self
+            .write_entry(id)
+            .ok_or(Error::UnexpectedResponse)?
+            .as_ref()
+            .map_err(|_| Error::ReadDenied)?;
+        Ok(target.mapped.read(session)?)
+    }
+
+    /// Decodes the bytes of a completed [`Self::read_back`].
+    pub fn decode_read_back(&self, id: u64, bytes: &[u8]) -> Result<RawValue, Error> {
+        let target = self
+            .write_entry(id)
+            .ok_or(Error::UnexpectedResponse)?
+            .as_ref()
+            .map_err(|_| Error::ReadDenied)?;
+        Ok(target.mapped.codec().decode(bytes)?)
+    }
+
+    fn write_entry(&self, id: u64) -> Option<&Result<Target, WriteBlock>> {
+        let index = self.targets.iter().position(|target| target.id == id)?;
+        self.writes.get(index)
+    }
+
+    fn write_access(
+        &self,
+        identity: IdentityEvidence<'_>,
+        context: TxContext,
+    ) -> Result<WriteAccess, Error> {
+        if context.endpoint != self.endpoint {
+            return Err(Error::WrongEndpoint);
+        }
+        if !context.armed {
+            return Err(Error::NotArmed);
+        }
+        // Measuring without an identity check never permits a write.
+        if self.identity == PreparedIdentity::Unverified
+            || self.compare(identity) != Compatibility::Match
+        {
+            return Err(Error::DynamicDaqIdentityRequired);
+        }
+        Ok(WriteAccess {
+            transmit_armed: true,
+            context_revision: context.revision,
+            compatibility: Compatibility::Match,
+            mismatch_acknowledged: false,
+        })
     }
 
     fn polled_target(&self, id: u64) -> Result<&super::dynamic_daq::Target, Error> {
@@ -685,6 +818,8 @@ impl<'a> CalibrationSession<'a> {
                 contract,
                 artifact_id: artifact_id.into(),
             },
+            // Without the artifact bytes, writable memory is unknown.
+            writes: signals.iter().map(|_| Err(WriteBlock::NotMapped)).collect(),
             targets: self.daq_targets(signals, None)?,
             polled: Vec::new(),
             token: std::sync::Arc::new(()),
@@ -735,13 +870,59 @@ impl<'a> CalibrationSession<'a> {
             }
             DaqIdentity::Unverified => PreparedIdentity::Unverified,
         };
+        let targets = self.daq_targets(signals, None)?;
+        let writes = if identity == PreparedIdentity::Unverified {
+            signals
+                .iter()
+                .map(|_| Err(WriteBlock::IdentityUnchecked))
+                .collect()
+        } else {
+            let writable = identity::elf_writable_ranges(artifact).map_err(Error::Identity)?;
+            signals
+                .iter()
+                .map(|signal| self.write_target(signal.symbol, &writable))
+                .collect()
+        };
         Ok(PreparedDaq {
             endpoint: self.config.endpoint,
             identity,
-            targets: self.daq_targets(signals, None)?,
+            targets,
+            writes,
             polled: Vec::new(),
             token: std::sync::Arc::new(()),
         })
+    }
+
+    /// Write facts of one symbol. The ELF must place the whole value in
+    /// writable memory, in addition to the type and address range checks.
+    fn write_target(
+        &self,
+        symbol: &SymbolRef,
+        writable: &[(u64, u64)],
+    ) -> Result<Target, WriteBlock> {
+        let target = self.target(symbol, true).map_err(|error| match error {
+            Error::WriteDenied => WriteBlock::ReadOnly,
+            Error::UnsupportedType | Error::Codec(_) => WriteBlock::UnsupportedType,
+            _ => WriteBlock::NotMapped,
+        })?;
+        let size = target.mapped.codec().kind().bytes();
+        let start = self
+            .definitions
+            .resolve(self.catalog.get(), symbol)
+            .map_err(|_| WriteBlock::NotMapped)?
+            .address_candidate();
+        let end = start
+            .checked_add(size as u64)
+            .ok_or(WriteBlock::NotMapped)?;
+        if !writable.iter().any(|&(base, length)| {
+            start >= base && base.checked_add(length).is_some_and(|limit| end <= limit)
+        }) {
+            return Err(WriteBlock::ReadOnly);
+        }
+        if size > MAX_CLASSIC_WRITE {
+            return Err(WriteBlock::TooLarge);
+        }
+        Ok(target)
     }
 
     fn daq_targets(
@@ -1126,6 +1307,10 @@ mod prepared_tests {
                 mapped: map.map(0x1000, codec).unwrap(),
                 conversion: Default::default(),
             }],
+            writes: vec![Ok(Target {
+                mapped: map.map(0x1000, codec).unwrap(),
+                metadata: Metadata::default(),
+            })],
             polled: Vec::new(),
             token: std::sync::Arc::new(()),
         }
@@ -1163,6 +1348,95 @@ mod prepared_tests {
         assert!(sample.physical.is_ok());
         // A target that is not polled is never read this way.
         assert!(prepared().poll(&mut self::session(), 8, ID).is_err());
+    }
+
+    #[test]
+    fn writes_need_verified_identity_authorization_and_an_acknowledged_address() {
+        let context = TxContext {
+            endpoint: 4,
+            revision: 1,
+            armed: true,
+        };
+        let value = RawValue::Unsigned(0x0102_0304);
+        let plan = prepared();
+        let mut session = session();
+        for (identity, context) in [
+            (IdentityEvidence::Epk(b"abcd"), context),
+            (IdentityEvidence::UnverifiedAcknowledged, context),
+            (
+                ID,
+                TxContext {
+                    armed: false,
+                    ..context
+                },
+            ),
+            (
+                ID,
+                TxContext {
+                    endpoint: 5,
+                    ..context
+                },
+            ),
+        ] {
+            assert!(plan
+                .prepare_write(&mut session, 8, value, identity, context)
+                .is_err());
+            assert!(session.pending_command().is_none(), "nothing was sent");
+        }
+        // Out of range values, wrong types and unknown targets send nothing.
+        for (id, value) in [
+            (8, RawValue::Unsigned(1 << 32)),
+            (8, RawValue::Signed(1)),
+            (9, value),
+        ] {
+            assert!(plan
+                .prepare_write(&mut session, id, value, ID, context)
+                .is_err());
+            assert!(session.pending_command().is_none());
+        }
+        let command = plan
+            .prepare_write(&mut session, 8, value, ID, context)
+            .unwrap();
+        assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 4, 1, 0, 0]);
+        session.receive(&[0xff]).unwrap();
+        let command = plan.commit_write(&mut session, ID, context).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf0, 4, 4, 3, 2, 1]);
+        session.receive(&[0xff]).unwrap();
+        // One DOWNLOAD per acknowledged address.
+        assert!(plan.commit_write(&mut session, ID, context).is_err());
+        let command = plan.read_back(&mut session, 8).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf4, 4, 0, 2, 4, 1, 0, 0]);
+        assert_eq!(plan.decode_read_back(8, &[4, 3, 2, 1]), Ok(value));
+
+        // Permission lost between both steps: the value is discarded.
+        let mut revoked = self::session();
+        plan.prepare_write(&mut revoked, 8, value, ID, context)
+            .unwrap();
+        revoked.receive(&[0xff]).unwrap();
+        let off = TxContext {
+            armed: false,
+            ..context
+        };
+        assert_eq!(
+            plan.commit_write(&mut revoked, ID, off).unwrap_err(),
+            Error::NotArmed
+        );
+        assert!(plan.commit_write(&mut revoked, ID, context).is_err());
+
+        let mut unverified = prepared();
+        unverified.identity = PreparedIdentity::Unverified;
+        assert_eq!(
+            unverified
+                .prepare_write(
+                    &mut self::session(),
+                    8,
+                    value,
+                    IdentityEvidence::UnverifiedAcknowledged,
+                    context
+                )
+                .unwrap_err(),
+            Error::DynamicDaqIdentityRequired
+        );
     }
 
     #[test]

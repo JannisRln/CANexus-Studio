@@ -316,6 +316,53 @@ impl DbcMessage {
         Ok(payload)
     }
 
+    /// Whether each signal is selected by the multiplexor values in `physical`
+    /// (by signal index). Signals without a multiplexor are always active.
+    #[must_use]
+    pub fn active_signals(&self, physical: impl Fn(usize) -> Option<f64>) -> Vec<bool> {
+        let count = self.signals.len();
+        let selectors: Vec<Option<u64>> = self
+            .signals
+            .iter()
+            .enumerate()
+            .map(|(index, signal)| {
+                let raw = signal
+                    .layout
+                    .physical_to_raw(signal.conversion, physical(index)?);
+                match raw {
+                    Ok(DbcSignalRaw::Integer(DbcRawValue::Unsigned(value))) => Some(value),
+                    Ok(DbcSignalRaw::Integer(DbcRawValue::Signed(value))) => {
+                        u64::try_from(value).ok()
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        (0..count)
+            .map(|start| {
+                let mut current = start;
+                // The chain is acyclic; the bound is defensive.
+                for _ in 0..=count {
+                    let Some(condition) = &self.signals[current].multiplex else {
+                        return true;
+                    };
+                    let selected = selectors.get(condition.multiplexor).copied().flatten();
+                    let hit = selected.is_some_and(|value| {
+                        condition
+                            .ranges
+                            .iter()
+                            .any(|&(low, high)| low <= value && value <= high)
+                    });
+                    if !hit {
+                        return false;
+                    }
+                    current = condition.multiplexor;
+                }
+                false
+            })
+            .collect()
+    }
+
     /// Encodes physical values into a validated Classic CAN or CAN FD frame.
     ///
     /// The DLC is derived from the message length for `flags.format`; lengths

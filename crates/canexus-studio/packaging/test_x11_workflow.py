@@ -1913,8 +1913,8 @@ def verify_project_start(restart=False):
         "canexus/__init__.pyi", "canexus/scripts/canexus.pyi"]
 
     click_at_screen_position("+", "button")
-    enter("Page file name (required)", "engine")
-    enter("Display title (optional)", "Engine")
+    # The file name follows the title.
+    enter("Display title", "Engine")
     click("Create page")
     find("Engine | 0 widgets", "label")
     # No widget is inserted implicitly; the empty page only offers first actions.

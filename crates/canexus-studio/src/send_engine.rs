@@ -376,6 +376,8 @@ pub enum TxCommand {
     XcpEnd(xcp::Probe),
     /// Script frames wait in their own queue; only ends the worker's wait.
     ScriptWake,
+    /// Write one calibration value in exactly this measuring session.
+    XcpWrite(xcp::Probe, xcp::WriteRequest),
     /// Clear the shown result of a finished XCP session. Sends nothing.
     XcpForget(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
@@ -683,8 +685,6 @@ impl TxEngine {
         };
         let refusal = if !channels.is_empty() && !self.is_armed() {
             Some("Measurement TX is not ready")
-        } else if !channels.is_empty() && (self.canopen.busy() || self.nmt.status().busy()) {
-            Some("A protected CANopen operation owns TX")
         } else {
             None
         };
@@ -743,6 +743,16 @@ impl TxEngine {
         self.canopen.update_context(context);
     }
 
+    /// Evidence of the SDO channel in a multi-channel capture. `delivered` is
+    /// the worker's own sequence, never a relay number.
+    pub(crate) fn update_canopen_relay(
+        &mut self,
+        context: canopen::Context,
+        delivered: Option<u64>,
+    ) {
+        self.canopen.update_relay(context, delivered);
+    }
+
     /// Whether a pending/active read needs fresh hardware and loss counters.
     pub(crate) fn canopen_busy(&self) -> bool {
         self.canopen.busy()
@@ -793,8 +803,6 @@ impl TxEngine {
         }
         let problem = if !self.is_armed() || !self.physical {
             Some("Physical measurement TX is not ready".into())
-        } else if self.canopen.busy() {
-            Some("CANopen SDO owns TX".into())
         } else {
             self.target.channel_problem(request.channel.get())
         };
@@ -822,7 +830,10 @@ impl TxEngine {
     /// checked independently of the scheduler's bounded notification log.
     #[must_use]
     pub fn may_dispatch(&self, request: RequestId) -> bool {
-        self.is_armed() && self.xcp.current() && self.scheduler.is_request_pending(request)
+        // A revoked ELF ends the XCP session, not the frames of other senders.
+        self.is_armed()
+            && (self.xcp.current() || !self.xcp.owns(request))
+            && self.scheduler.is_request_pending(request)
     }
 
     /// Whether the row currently has a running job.
@@ -877,35 +888,11 @@ impl TxEngine {
         }
         self.dirty = true;
         self.now = self.now.max(now);
-        if self.probe_status().busy()
-            && !matches!(
-                command,
-                TxCommand::Arm(false)
-                    | TxCommand::XcpEnd(_)
-                    | TxCommand::XcpForget(_)
-                    | TxCommand::StopAll
-                    | TxCommand::Stop(_)
-                    | TxCommand::PauseGenerator(..)
-                    | TxCommand::GeneratorSignal(_, _, _, SignalAction::Pause | SignalAction::Stop)
-                    | TxCommand::SeqStop(_)
-            )
-        {
-            let reason = "Exclusive XCP check in progress";
-            match command {
-                TxCommand::Interactive(request) => self.refuse_interactive(
-                    request.serial,
-                    InteractiveError::HostDenied(reason.into()),
-                ),
-                TxCommand::SeqStart { id, .. } => self.refuse_sequence(id, reason),
-                TxCommand::Start { row, .. } => self.refuse_row(row, reason),
-                _ => self.note(reason),
-            }
-            return;
-        }
         match command {
             TxCommand::ScriptWake => {}
             TxCommand::XcpEnd(probe) => self.xcp.end(probe),
             TxCommand::XcpForget(probe) => self.xcp.forget(probe),
+            TxCommand::XcpWrite(probe, request) => self.write_xcp(probe, request),
             TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }
@@ -932,11 +919,6 @@ impl TxEngine {
             TxCommand::SetSignals { row, values } => self.set_signals(row, values),
             TxCommand::Interactive(request) => self.apply_interactive(*request, self.now),
             TxCommand::SeqStart { id, def } => {
-                if self.canopen.busy() {
-                    self.sequences
-                        .refuse_start(id, "CANopen SDO owns TX", self.now);
-                    return;
-                }
                 let armed = self.is_armed();
                 // A step on a listen-only or unassigned hardware channel
                 // refuses the whole sequence before it sends anything.
@@ -962,18 +944,8 @@ impl TxEngine {
                 self.refuse_nmt(request, "NMT requires capture-worker authorization");
             }
             TxCommand::CanopenSdo(request) => {
-                if self.nmt.status().busy() {
-                    self.note("NMT command pending");
-                    return;
-                }
                 let armed = self.is_armed() && self.physical;
-                if let Err(reason) = self.canopen.begin(
-                    request,
-                    armed,
-                    self.sequences.has_active(),
-                    &self.scheduler,
-                    self.now,
-                ) {
+                if let Err(reason) = self.canopen.begin(request, armed, self.now) {
                     self.note(&reason);
                 }
             }
@@ -1044,8 +1016,11 @@ impl TxEngine {
     /// path with a hardware timestamp; no second Tx event is synthesized.
     pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
         if !self.xcp.current() {
+            let own = self.xcp.owns(request);
             self.cancel_probe("ELF binding revoked before TX confirmation");
-            return;
+            if own {
+                return;
+            }
         }
         if self.xcp.report(request) {
             if self
@@ -1202,10 +1177,6 @@ impl TxEngine {
     }
 
     fn start(&mut self, row: RowId, job: RowJob, now: Duration) {
-        if self.canopen.busy() {
-            self.reject(row, "CANopen SDO owns TX");
-            return;
-        }
         if self.disposed {
             self.reject(row, "Capture stopped; start a new capture to transmit");
             return;
@@ -1267,12 +1238,6 @@ impl TxEngine {
         self.now = self.now.max(now);
         if !self.is_armed() {
             return Err("transmission is not ready".into());
-        }
-        if self.probe_status().busy() {
-            return Err("exclusive XCP check in progress".into());
-        }
-        if self.canopen.busy() || self.nmt.status().busy() {
-            return Err("a CANopen operation owns TX".into());
         }
         if let Some(reason) = self.target.channel_problem(channel.get()) {
             return Err(reason);
@@ -1336,7 +1301,7 @@ impl TxEngine {
         let result = if paused {
             self.scheduler.pause_generator(job, self.now)
         } else {
-            if !self.is_armed() || self.canopen.busy() || self.nmt.status().busy() {
+            if !self.is_armed() {
                 self.note("Generator resume requires a ready TX channel");
                 return;
             }
@@ -1373,9 +1338,7 @@ impl TxEngine {
             return;
         };
         let job = self.running[&row].job;
-        if matches!(action, SignalAction::Start | SignalAction::Resume)
-            && (!self.is_armed() || self.canopen.busy() || self.nmt.status().busy())
-        {
+        if matches!(action, SignalAction::Start | SignalAction::Resume) && !self.is_armed() {
             self.note("Generator signal start requires a ready TX channel");
             return;
         }
