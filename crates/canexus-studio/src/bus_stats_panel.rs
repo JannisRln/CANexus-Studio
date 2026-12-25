@@ -134,16 +134,8 @@ fn show_contents(
                                 "No measurement statistics."
                             },
                         );
-                    } else if use_table(ui.available_width()) {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("bus-statistics-table")
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| grid(ui, stats));
                     } else {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("bus-statistics-columns")
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| channel_columns(ui, stats));
+                        channel_table(ui, stats);
                     }
                     if !stats.channels.is_empty() {
                         ui.weak(if stats.live {
@@ -313,6 +305,22 @@ fn controller_status(state: Option<BusState>) -> StatusKind {
         Some(BusState::ErrorWarning | BusState::ErrorPassive) => StatusKind::Warning,
         _ => StatusKind::Neutral,
     }
+}
+
+/// Counters and controller state per channel, also in System Diagnostics:
+/// a row per channel if that fits, else a column per channel.
+pub(crate) fn channel_table(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
+    let wide = use_table(ui.available_width());
+    egui::ScrollArea::horizontal()
+        .id_salt(("bus-statistics-channels", wide))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if wide {
+                grid(ui, stats);
+            } else {
+                channel_columns(ui, stats);
+            }
+        });
 }
 
 /// Width of one channel column; controller states are longer than counters.

@@ -437,10 +437,11 @@ pub struct Bus {
 }
 
 impl Bus {
-    /// Short label such as `src1/ch0`.
+    /// Short label such as `CAN 1 (source 1)` for channel 0 of source 1.
     #[must_use]
     pub fn label(self) -> String {
-        format!("src{}/ch{}", self.source, self.channel)
+        let channel = catalog::ChannelScope::Channel(self.channel).label();
+        format!("{channel} (source {})", self.source)
     }
 }
 
