@@ -725,6 +725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-plugin-uds"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
+ "canexus-plugin-isotp",
+]
+
+[[package]]
 name = "canexus-project"
 version = "0.1.0"
 dependencies = [
@@ -759,6 +767,7 @@ dependencies = [
  "canexus-plugin-canopen",
  "canexus-plugin-isotp",
  "canexus-plugin-native",
+ "canexus-plugin-uds",
  "canexus-project",
  "canexus-signal-engine",
  "chrono",

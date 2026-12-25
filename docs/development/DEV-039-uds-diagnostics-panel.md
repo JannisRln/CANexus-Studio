@@ -78,3 +78,46 @@ For the hardware-free Linux check, build the native mock as in CI and run
 The special mock-only bitrate 222222 replays a pending response followed by
 a segmented VIN reply. Physical adapter timing, project-specific diagnostic
 routes, and active hardware diagnostics remain open.
+
+### Hardware transactions and built-in plugin
+
+The built-in `org.canexus.uds` protocol factory owns the ISO-TP monitors,
+route correlation, trace labels and catalog. It provides values for the
+host Trace fields Name and Interpretation. The host retains its ordinary
+DBC and configured XCP priority. The provider does not open a driver.
+The virtual Diagnostics editor remains independent of hardware TX.
+
+Start a hardware measurement, open Diagnostics, then select **Hardware · UDS**.
+Select a channel. Standard request IDs 7E0–7E7 pair with responses 7E8–7EF.
+One additional normal-addressed pair can be applied per capture, including
+29-bit IDs. Use four or more hex digits to preserve an extended identifier
+with a low numeric value. This pair replaces the previous custom one.
+DID and DTC descriptions apply to subsequent replies in the current capture.
+A text DID accepts printable ASCII up to 64 bytes. VIN requires 17 bytes.
+
+The channel table shows the latest 64 of 256 completed exchanges. Select a
+frame in Trace and expand UDS transaction in the Inspector to jump to a
+linked frame. Each exchange keeps at most 64 references including the last
+frame. The standalone segmented label cache still holds 4096 entries.
+The transaction table has its own value and timing switches. The ordinary
+Trace uses the existing Interpretation column. No new native plugin ABI
+or user-defined main Trace columns are introduced.
+
+Correlation requires both sides in the ordered capture, including the
+request echo for a locally originated request. A new request supersedes
+the previous one on that route. SID and echoed parameters must match.
+Multi-DID reads are not correlated. NRC 78 renews the five-second idle
+window. The time to the first response includes pending replies. Total
+time ends on the last response frame. Both use compatible capture clocks
+from the final request frame. A missing reply does not imply success.
+Capture loss and gaps invalidate pending associations. Replay keeps
+frame-level hints. Records on conventional identifiers remain heuristic.
+
+Only **Read DTC count** (19 01 FF) and **Tester present** (3E 00) are active
+hardware commands. Each explicit click requests one padded Classic CAN
+frame through the existing TX scheduler and service authorization. Send row
+zero is reserved for this diagnostic job. No repeated sends, automatic
+flow control, arbitrary raw TX, writes or security operations are offered.
+Test on an authorized bench before physical use. The mock verifies a
+single outgoing request, refusal after disarm and passive segmented VIN
+decoding, without qualifying a real ECU or driver.

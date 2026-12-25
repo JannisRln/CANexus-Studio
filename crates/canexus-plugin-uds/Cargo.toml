@@ -1,0 +1,15 @@
+[package]
+name = "canexus-plugin-uds"
+version = "0.1.0"
+description = "Standalone CAN/CAN FD UDS protocol plugin for CANexus-Studio"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+canexus-core = { path = "../canexus-core" }
+canexus-plugin-isotp = { path = "../canexus-plugin-isotp" }
+
+[lints]
+workspace = true

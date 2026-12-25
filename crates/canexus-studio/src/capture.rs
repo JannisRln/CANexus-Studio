@@ -6397,6 +6397,15 @@ mod tests {
         .parse_filters_with(&[])
         .unwrap();
         assert!(filters.matches(&TraceRow::new(&snapshot.rows[5]), &ctx));
+        for row in snapshot.rows.iter() {
+            let x = snapshot.transfers.uds.exchange(row).unwrap();
+            assert_eq!(x.pending, 1);
+            assert_eq!(x.frames.len(), 6);
+            assert_eq!(x.value.as_deref(), Some("VIN · ABCDEFGHJKLMNPRST"));
+            assert!(crate::trace_profile::transfer_interpretation(&ctx, row)
+                .unwrap()
+                .contains("VIN"));
+        }
     }
 
     #[test]
@@ -6422,6 +6431,42 @@ mod tests {
         let live = capture.canopen_snapshot();
         assert!(live.has_hardware_channel(ChannelId::new(HARDWARE_CHANNEL)));
         assert!(live.is_final_faulted(ChannelId::new(HARDWARE_CHANNEL)));
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn uds_probe_runs_once_through_authorized_mock_channel() {
+        use canexus_plugin_uds::{Probe, Route};
+        let (mut capture, snapshot) = start_hardware_capture(OpenMode::Transmit);
+        let tx = capture.tx();
+        wait_until("mock TX armed", || tx.status().armed);
+        let route = Route::conventional(ChannelId::new(HARDWARE_CHANNEL), 0).unwrap();
+        let other = Route {
+            channel: ChannelId::new(HARDWARE_CHANNEL + 1),
+            ..route
+        };
+        assert!(crate::uds_live::queue(&tx, other, Probe::CountDtcs).is_err());
+        crate::uds_live::queue(&tx, route, Probe::CountDtcs).unwrap();
+        let echoes = || {
+            snapshot
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.direction == EventDirection::Tx
+                        && row.channel == route.channel
+                        && row.value.id() == route.request
+                        && row.value.data() == [3, 0x19, 1, 0xff, 0, 0, 0, 0]
+                })
+                .count()
+        };
+        wait_until("one UDS echo", || echoes() == 1);
+        tx.request_disarm();
+        wait_until("mock disarm", || !tx.status().armed);
+        assert!(crate::uds_live::queue(&tx, route, Probe::TesterPresent).is_err());
+        stop_and_wait(&mut capture);
+        assert_eq!(echoes(), 1);
     }
 
     #[test]

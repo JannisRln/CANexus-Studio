@@ -42,9 +42,10 @@ mod maintenance;
 
 const MAX_PATH: usize = 4096;
 
-const BUILTINS: [protocol_plugin::Manifest; 4] = [
+const BUILTINS: [protocol_plugin::Manifest; 5] = [
     canexus_plugin_canopen::plugin::Canopen::MANIFEST,
     canexus_plugin_isotp::plugin::Isotp::MANIFEST,
+    canexus_plugin_uds::Uds::MANIFEST,
     J1939::MANIFEST,
     Xcp::MANIFEST,
 ];

@@ -624,13 +624,15 @@ impl<'a> ViewContext<'a> {
             .map(FrameName::message)
             .or_else(|| crate::xcp_names::name(self.xcp, event))
             .or_else(|| {
-                let mut label = crate::uds_names::name(&event.value)?;
-                if matches!(label, crate::uds_names::Label::Consecutive(_)) {
-                    label = self
-                        .transfers
-                        .and_then(|log| log.uds.get(event))
-                        .unwrap_or(label);
-                }
+                use canexus_core::plugin_host::trace_view::Field;
+                use canexus_plugin_uds::capture::TraceValue;
+                let label = match self.transfers {
+                    Some(log) => match log.uds.field(Field::Name, event)? {
+                        TraceValue::Name(label) => label,
+                        _ => return None,
+                    },
+                    None => crate::uds_names::name(&event.value)?,
+                };
                 Some(FrameName::diagnostic(label))
             })
     }

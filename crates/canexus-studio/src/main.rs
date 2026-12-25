@@ -83,8 +83,9 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
-mod uds_capture;
-mod uds_names;
+mod uds_live;
+use canexus_plugin_uds::capture as uds_capture;
+use canexus_plugin_uds::names as uds_names;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
@@ -1154,7 +1155,11 @@ impl DockContent<Panel> for Panels<'_> {
                     });
                 }
             }
-            Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Diagnostics => {
+                if !uds_live::show(ui, self.raw_snapshot, self.tx.as_ref()) {
+                    self.diagnostics.show(ui);
+                }
+            }
             Panel::Canopen => self.canopen.show(
                 ui,
                 (
@@ -4775,6 +4780,9 @@ fn inspector(
         ui.monospace(view.data_cell(line));
     }
     *jump = j1939_transport::inspector_section(ui, event, view);
+    if let Some(x) = view.transfers.and_then(|log| log.uds.exchange(event)) {
+        *jump = uds_live::inspect(ui, &x).or(*jump);
+    }
     // The section above already lists the signals of a reassembled message.
     if !j1939_transport::shows_message(view.dbc, view.transfers, event) {
         trace_signals::inspector_section(ui, event, view.dbc);

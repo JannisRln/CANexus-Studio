@@ -1834,3 +1834,10 @@ Codex on feat/dev-039-uds-trace, base 7b8a5ea. Scope: Studio capture, Trace name
 
 - Linux verification on 17702dd passed formatting, 1314 Studio binary tests (12 ignored by default) and all 8 separately selected mock capture tests. The ISO-TP plugin suite passed 53 tests on the original a0d6cb2 base.
 - [Scope and limits](DEV-039-uds-diagnostics-panel.md#passive-uds-in-trace-req-diag-004-partial). Live completion labels cover conventional 11-bit routes. Check CI and physical receive timing before qualification. No active physical UDS path.
+
+## DEV-039 / REQ-DIAG-001,004,006 — UDS plugin and transaction inspection
+
+Codex on feat/dev-039-uds-transactions, base 667d2a1. Owns the UDS plugin, capture adapter, Trace inspector and hardware controls. Depends on DEV-037 and #569. Physical qualification remains open.
+
+- Linux: 6 plugin tests, 1309 Studio binary tests (13 ignored by default), all 9 separately selected native mock capture tests, formatting, plugin Clippy, project state and 10 workspace GUI checks passed. The mock verified a six-frame exchange and an explicitly queued DTC count request with channel and disarm refusals.
+- [Limits and next checks](DEV-039-uds-diagnostics-panel.md#hardware-transactions-and-built-in-plugin). Verify candidate CI, native interaction and an authorized physical bench. Independent of the virtual editor changes in #571.

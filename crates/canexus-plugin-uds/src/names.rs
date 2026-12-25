@@ -8,14 +8,14 @@ use canexus_plugin_isotp::{decode, Addressing, FlowStatus, Pci};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Stage {
+pub enum Stage {
     Single,
     Start,
     Complete,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Label {
+pub enum Label {
     Service {
         name: &'static str,
         response: bool,
@@ -73,7 +73,7 @@ fn service(id: u8) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn name(frame: &CanFrame) -> Option<Label> {
+pub fn name(frame: &CanFrame) -> Option<Label> {
     // Capture direction is relative to the adapter. A passive sniffer
     // receives both sides as RX. Infer the role only from the wire ID.
     let response = match (frame.id().is_extended(), frame.id().raw()) {
@@ -107,7 +107,7 @@ pub(crate) fn name(frame: &CanFrame) -> Option<Label> {
     )
 }
 
-pub(crate) fn payload(bytes: &[u8], response: bool, stage: Stage) -> Option<Label> {
+pub fn payload(bytes: &[u8], response: bool, stage: Stage) -> Option<Label> {
     let first = stage == Stage::Start;
     if response && !first {
         if let Some(result) = parse_negative(bytes) {

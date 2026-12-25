@@ -1,0 +1,540 @@
+//! Passive hardware capture. Only completed service metadata is shared with
+//! Trace. Payloads, including SecurityAccess data, stay in the plugin buffers.
+use crate::names::{payload, Label, Stage};
+use crate::{transaction::Tracker, Catalog, Exchange, Route};
+use canexus_core::{
+    can::CanFrame,
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    session::Generation,
+    uds::DEFAULT_MAX_PAYLOAD,
+    SourceId,
+};
+use canexus_plugin_isotp::{
+    monitor::{Monitor, Notice, StreamConfig, MAX_STREAMS},
+    Addressing, Outcome,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const LIMIT: usize = 4096;
+type Key = (RawEventId, ChannelId);
+
+#[derive(Debug, Default)]
+struct History {
+    order: VecDeque<Key>,
+    labels: HashMap<Key, Label>,
+    transactions: VecDeque<Arc<Exchange>>,
+    index: HashMap<Key, Arc<Exchange>>,
+    custom: Option<Route>,
+    catalog: Arc<Catalog>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Completions(Arc<Mutex<History>>, Arc<std::sync::atomic::AtomicBool>);
+
+/// Typed values for the existing host Trace fields.
+pub enum TraceValue {
+    Name(Label),
+    Interpretation(Arc<Exchange>),
+}
+
+impl Completions {
+    pub fn field(
+        &self,
+        field: canexus_core::plugin_host::trace_view::Field,
+        event: &Observed<CanFrame>,
+    ) -> Option<TraceValue> {
+        use canexus_core::plugin_host::trace_view::Field;
+        let id = event.value.id();
+        let physical = !id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw());
+        let custom = self.1.load(std::sync::atomic::Ordering::Relaxed);
+        match field {
+            Field::Name => {
+                let hint = crate::names::name(&event.value);
+                let label = if custom || (physical && matches!(hint, Some(Label::Consecutive(_)))) {
+                    self.get(event).or(hint)
+                } else {
+                    hint
+                };
+                label.map(TraceValue::Name)
+            }
+            Field::Interpretation if physical || custom => {
+                self.exchange(event).map(TraceValue::Interpretation)
+            }
+            _ => None,
+        }
+    }
+    /// Extend the session catalog for subsequent completions.
+    pub fn describe(&self, code: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 64
+            || name.chars().any(char::is_control)
+            || !code.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return false;
+        }
+        let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let catalog = Arc::make_mut(&mut h.catalog);
+        if catalog.did.len() + catalog.dtc.len() >= 256 {
+            return false;
+        }
+        match code.len() {
+            4 => {
+                catalog.did.insert(
+                    u16::from_str_radix(code, 16).expect("four hex digits"),
+                    name.to_owned(),
+                );
+            }
+            6 => {
+                catalog.dtc.insert(
+                    u32::from_str_radix(code, 16).expect("six hex digits"),
+                    name.to_owned(),
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+    pub fn configure(&self, route: Route) -> bool {
+        if route.request == route.response
+            || [route.request, route.response]
+                .iter()
+                .any(|id| !id.is_extended() && (0x7df..=0x7ef).contains(&id.raw()))
+        {
+            return false;
+        }
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).custom = Some(route);
+        true
+    }
+    pub fn custom(&self) -> Option<Route> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).custom
+    }
+    pub fn exchange(&self, event: &Observed<CanFrame>) -> Option<Arc<Exchange>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .get(&(event.id, event.channel))
+            .cloned()
+    }
+    pub fn recent(&self, channel: ChannelId) -> Vec<Arc<Exchange>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transactions
+            .iter()
+            .rev()
+            .filter(|x| x.route.channel == channel)
+            .take(64)
+            .cloned()
+            .collect()
+    }
+    fn publish(&self, x: Exchange) {
+        let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if h.transactions.len() >= 256 {
+            if let Some(old) = h.transactions.pop_front() {
+                for id in &old.frames {
+                    h.index.remove(&(*id, old.route.channel));
+                }
+            }
+        }
+        let x = Arc::new(x);
+        for id in &x.frames {
+            h.index.insert((*id, x.route.channel), x.clone());
+        }
+        h.transactions.push_back(x);
+    }
+    fn insert(&self, key: Key, label: Label) {
+        let mut history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if history.order.len() == LIMIT {
+            if let Some(old) = history.order.pop_front() {
+                history.labels.remove(&old);
+            }
+        }
+        history.order.push_back(key);
+        history.labels.insert(key, label);
+    }
+
+    pub fn get(&self, event: &Observed<CanFrame>) -> Option<Label> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .labels
+            .get(&(event.id, event.channel))
+            .copied()
+    }
+}
+
+pub struct Config {
+    pub generation: Generation,
+    pub source: SourceId,
+    pub channels: Vec<ChannelId>,
+    pub catalog: Catalog,
+    pub log: Completions,
+}
+
+pub struct Collector {
+    generation: Generation,
+    source: SourceId,
+    monitors: Vec<Monitor>,
+    custom: Option<(Route, Monitor)>,
+    log: Completions,
+    tracker: Tracker,
+    catalog: Arc<Catalog>,
+    loss: u64,
+    previous: Option<u64>,
+}
+
+fn streams(route: Route) -> impl Iterator<Item = StreamConfig> {
+    [route.request, route.response]
+        .into_iter()
+        .flat_map(move |id| {
+            [EventDirection::Rx, EventDirection::Tx].map(|direction| StreamConfig {
+                channel: route.channel,
+                direction,
+                id,
+                addressing: Addressing::Normal,
+                capacity: DEFAULT_MAX_PAYLOAD,
+                timeout: Duration::from_secs(1),
+            })
+        })
+}
+impl Collector {
+    pub fn new(
+        generation: Generation,
+        source: SourceId,
+        channels: impl Iterator<Item = ChannelId>,
+        log: Completions,
+    ) -> Option<Self> {
+        use canexus_core::protocol_plugin::ProtocolPlugin;
+        crate::Uds::create(Config {
+            generation,
+            source,
+            channels: channels.take(9).collect(),
+            catalog: Catalog::default(),
+            log,
+        })
+        .ok()
+    }
+    pub(crate) fn open(config: Config) -> Option<Self> {
+        let Config {
+            generation,
+            source,
+            channels,
+            catalog,
+            log,
+        } = config;
+        if channels.is_empty()
+            || channels.len() > 8
+            || channels
+                .iter()
+                .enumerate()
+                .any(|(i, c)| channels[..i].contains(c))
+        {
+            return None;
+        }
+        let mut routes = Vec::new();
+        for channel in channels {
+            for i in 0..8 {
+                routes.extend(streams(Route::conventional(channel, i)?));
+            }
+        }
+        let monitors = routes
+            .chunks(MAX_STREAMS)
+            .map(|chunk| Monitor::new(generation, source, chunk, MAX_STREAMS * DEFAULT_MAX_PAYLOAD))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let catalog = Arc::new(catalog);
+        log.0.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog.clone();
+        Some(Self {
+            generation,
+            source,
+            monitors,
+            custom: None,
+            log,
+            catalog,
+            loss: 0,
+            previous: None,
+            tracker: Tracker::default(),
+        })
+    }
+    fn reset(&mut self) {
+        self.tracker.clear();
+        for monitor in self
+            .monitors
+            .iter_mut()
+            .chain(self.custom.iter_mut().map(|(_, m)| m))
+        {
+            let _ = monitor.notify_loss(self.generation, |_| {});
+        }
+    }
+    pub fn note_loss(&mut self, total: u64) {
+        if total > self.loss {
+            self.loss = total;
+            self.reset();
+        }
+    }
+    pub fn observe(&mut self, events: &[Observed<CanFrame>], now: Duration) {
+        let custom = {
+            let h = self.log.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.catalog = h.catalog.clone();
+            h.custom
+        };
+        if self.custom.as_ref().map(|(r, _)| *r) != custom {
+            if let Some((old, _)) = self.custom.take() {
+                self.tracker.drop_route(old);
+            }
+            self.custom = custom.and_then(|r| {
+                Monitor::new(
+                    self.generation,
+                    self.source,
+                    &streams(r).collect::<Vec<_>>(),
+                    4 * DEFAULT_MAX_PAYLOAD,
+                )
+                .ok()
+                .map(|m| (r, m))
+            });
+        }
+        for event in events {
+            if event.id.source != self.source
+                || self.previous.is_some_and(|p| event.id.sequence <= p)
+            {
+                self.reset();
+                continue;
+            }
+            if self
+                .previous
+                .is_some_and(|p| p.checked_add(1) != Some(event.id.sequence))
+            {
+                self.tracker.clear();
+            }
+            self.previous = Some(event.id.sequence);
+            let id = event.value.id();
+            let standard = (!id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw()))
+                .then(|| Route::conventional(event.channel, (id.raw() & 7) as u16))
+                .flatten();
+            let endpoint = standard.or_else(|| {
+                custom
+                    .filter(|r| r.channel == event.channel && (id == r.request || id == r.response))
+            });
+            for monitor in self
+                .monitors
+                .iter_mut()
+                .chain(self.custom.iter_mut().map(|(_, m)| m))
+            {
+                let result = monitor.observe(self.generation, event, now, |notice| {
+                    let Some(route) = endpoint else { return };
+                    match notice {
+                        Notice::Reset { .. } | Notice::Frame { result: Err(_), .. } => {
+                            self.tracker.drop_route(route)
+                        }
+                        Notice::Frame {
+                            current,
+                            first,
+                            result: Ok(outcome),
+                            ..
+                        } => {
+                            if route.request == id && first == Some(current) {
+                                self.tracker.drop_route(route);
+                            }
+                            self.tracker.frame(route, current.id, first.map(|p| p.id));
+                            if let (Some(first), Outcome::Complete { data, .. }) = (first, outcome)
+                            {
+                                if first.id != current.id || standard.is_none() {
+                                    let stage = if first.id == current.id {
+                                        Stage::Single
+                                    } else {
+                                        Stage::Complete
+                                    };
+                                    if let Some(label) = payload(data, id == route.response, stage)
+                                    {
+                                        self.log.insert((current.id, event.channel), label);
+                                    }
+                                }
+                                if let Some(x) = self.tracker.complete(
+                                    route,
+                                    event,
+                                    first.timestamp,
+                                    data,
+                                    now,
+                                    &self.catalog,
+                                ) {
+                                    self.log.publish(x);
+                                }
+                            }
+                        }
+                    }
+                });
+                if result.is_err() {
+                    self.tracker.clear();
+                    let _ = monitor.notify_loss(self.generation, |_| {});
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        ingest::{BatchBudget, IngestConfig},
+        session::{CaptureSession, FlushClock, SessionConfig},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+    };
+
+    #[test]
+    fn completion_requires_an_unbroken_stream_on_the_same_channel() {
+        let source = SourceId::new(1);
+        let channel = ChannelId::new(0);
+        let session = CaptureSession::start(
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 1).unwrap(),
+                flush_after: Duration::from_millis(15),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(4096),
+            &[source],
+        )
+        .unwrap();
+        let log = Completions::default();
+        let mut collector = Collector::new(
+            session.input().generation(),
+            source,
+            (0..8).map(ChannelId::new),
+            log.clone(),
+        )
+        .unwrap();
+        let event = |sequence, data: &[u8]| Observed {
+            id: RawEventId { source, sequence },
+            channel,
+            timestamp: EventTimestamp::new(
+                sequence,
+                ClockDomainId::new(1),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(0x7e8).unwrap(),
+                CanFrameFlags::CLASSIC,
+                data.len() as u8,
+                data,
+            )
+            .unwrap(),
+        };
+        let start = |seq| event(seq, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]);
+        let end = |seq| event(seq, &[0x21, 4, 5, 6]);
+        let mut other = end(2);
+        other.channel = ChannelId::new(1);
+        collector.observe(&[start(1), other, end(3)], Duration::ZERO);
+        assert!(log.get(&other).is_none());
+        assert_eq!(
+            log.get(&end(3)).unwrap().to_string(),
+            "UDS ReadDataByIdentifier response DID 0xF190 (ISO-TP complete)"
+        );
+        collector.observe(&[start(4)], Duration::ZERO);
+        collector.note_loss(1);
+        collector.observe(&[end(5), start(6), end(8), start(9)], Duration::ZERO);
+        collector.observe(&[end(10)], Duration::from_secs(1));
+        for seq in [5, 8, 10] {
+            assert!(log.get(&end(seq)).is_none());
+        }
+        let mut last_channel = [start(11), end(12)];
+        for event in &mut last_channel {
+            event.channel = ChannelId::new(7);
+        }
+        collector.observe(&last_channel, Duration::from_secs(2));
+        assert!(log.get(&last_channel[1]).is_some());
+        let request = |seq| Observed {
+            value: CanFrame::new(
+                CanId::standard(0x7e0).unwrap(),
+                CanFrameFlags::CLASSIC,
+                4,
+                &[3, 0x22, 0xf1, 0x95],
+            )
+            .unwrap(),
+            ..event(seq, &[])
+        };
+        let answer = |seq| event(seq, &[5, 0x62, 0xf1, 0x95, 0x41, 0x42]);
+        let now = Duration::from_secs(3);
+        collector.observe(
+            &[
+                request(13),
+                event(14, &[3, 0x7f, 0x22, 0x78]),
+                event(15, &[4, 0x62, 0xf1, 0x90, 1]),
+                answer(16),
+            ],
+            now,
+        );
+        let x = log.exchange(&request(13)).unwrap();
+        assert_eq!(x.first_response_ns, Some(1));
+        assert_eq!(x.elapsed_ns, Some(3));
+        assert_eq!(x.pending, 1);
+        assert_eq!(x.value.as_deref(), Some("Software version · AB"));
+        assert_eq!(
+            x.frames.iter().map(|id| id.sequence).collect::<Vec<_>>(),
+            [13, 14, 16]
+        );
+        collector.observe(&[request(17), answer(19)], now);
+        assert!(log.exchange(&answer(19)).is_none());
+        collector.observe(&[request(20)], now);
+        collector.note_loss(2);
+        collector.observe(&[answer(21)], now);
+        assert!(log.exchange(&answer(21)).is_none());
+        let custom = Route {
+            channel,
+            request: CanId::extended(0x18da10f1).unwrap(),
+            response: CanId::extended(0x18daf110).unwrap(),
+        };
+        assert!(log.configure(custom));
+        let probe = crate::Probe::CountDtcs.plan(custom).unwrap();
+        assert_eq!(probe.data(), [3, 0x19, 1, 0xff, 0, 0, 0, 0]);
+        assert_eq!(
+            crate::Probe::TesterPresent.plan(custom).unwrap().data(),
+            [2, 0x3e, 0, 0, 0, 0, 0, 0]
+        );
+        let reply = Observed {
+            value: CanFrame::new(
+                custom.response,
+                CanFrameFlags::CLASSIC,
+                7,
+                &[6, 0x59, 1, 0xff, 1, 0, 3],
+            )
+            .unwrap(),
+            ..event(23, &[])
+        };
+        collector.observe(
+            &[
+                Observed {
+                    value: probe,
+                    ..event(22, &[])
+                },
+                reply,
+            ],
+            now,
+        );
+        assert_eq!(
+            log.exchange(&reply).unwrap().value.as_deref(),
+            Some("3 DTCs")
+        );
+        assert!(log.describe("F195", "Revision"));
+        assert!(!log.describe("xyz", "Invalid"));
+        collector.observe(&[request(24), answer(25)], now);
+        assert_eq!(
+            log.exchange(&answer(25)).unwrap().value.as_deref(),
+            Some("Revision · AB")
+        );
+        session.stop();
+    }
+}
