@@ -83,8 +83,9 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
-mod uds_capture;
-mod uds_names;
+mod uds_live;
+use canexus_plugin_uds::capture as uds_capture;
+use canexus_plugin_uds::names as uds_names;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
@@ -1154,7 +1155,11 @@ impl DockContent<Panel> for Panels<'_> {
                     });
                 }
             }
-            Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Diagnostics => {
+                if !uds_live::show(ui, self.raw_snapshot, self.tx.as_ref()) {
+                    self.diagnostics.show(ui);
+                }
+            }
             Panel::Canopen => self.canopen.show(
                 ui,
                 (
@@ -1383,6 +1388,38 @@ const CHANGED_ONLY_QUERY: &str = "Changed-only filtering of whole-history querie
 /// after a restart) so page and history are the same empty set.
 fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
     snapshot.query[index].is_some() || snapshot.retained == 0
+}
+
+/// What to do next in a Trace without rows, or why it has none. `None` while
+/// the reason is open (a search or page is still loading) or shown elsewhere.
+fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option<&'static str> {
+    if snapshot.waiting_for_release || snapshot.error.is_some() {
+        // The status bar reports both.
+        return None;
+    }
+    if let Some(query) = snapshot.query[index]
+        .as_ref()
+        .filter(|_| snapshot.retained != 0)
+    {
+        let state = &query.state;
+        let finished = state.searching.is_none() && !state.loading_page && state.error.is_none();
+        return (finished && filtered && state.total_matches == 0)
+            .then_some("No frame passes the filters.");
+    }
+    if snapshot.retained != 0 {
+        let page = [&snapshot.rows, &snapshot.comparison_rows][index];
+        return (filtered && !page.is_empty())
+            .then_some("No frame on this page passes the filters.");
+    }
+    Some(if snapshot.cleared != 0 {
+        "View cleared. New frames appear here."
+    } else if snapshot.replay_page_probe.is_some() {
+        "The recording is open. Press Play to show its frames."
+    } else if snapshot.probe.is_some() {
+        "Waiting for the first frame."
+    } else {
+        "No frames yet. Start the measurement (F9) or open a recording from the File menu."
+    })
 }
 
 /// Reserves one status line independently of the length of live feedback.
@@ -3092,6 +3129,17 @@ impl Panels<'_> {
             }
             if merged.is_empty() {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
+                let filtered = FilterSummary::new(trace.controls.get(mode), mode).total() != 0;
+                let index = usize::from(*panel == Panel::ComparisonTrace);
+                if let Some(hint) = empty_trace_hint(snapshot, index, filtered) {
+                    ui.allocate_ui(egui::vec2(viewport, line_height), |ui| {
+                        ui.add_space(line_height);
+                        ui.horizontal(|ui| {
+                            ui.add_space(trace_signals::DISCLOSURE_WIDTH);
+                            ds::empty_state(ui, hint);
+                        });
+                    });
+                }
                 return;
             }
             if search_scroll.is_some() {
@@ -4775,6 +4823,9 @@ fn inspector(
         ui.monospace(view.data_cell(line));
     }
     *jump = j1939_transport::inspector_section(ui, event, view);
+    if let Some(x) = view.transfers.and_then(|log| log.uds.exchange(event)) {
+        *jump = uds_live::inspect(ui, &x).or(*jump);
+    }
     // The section above already lists the signals of a reassembled message.
     if !j1939_transport::shows_message(view.dbc, view.transfers, event) {
         trace_signals::inspector_section(ui, event, view.dbc);
@@ -5148,6 +5199,12 @@ enum CommandId {
     ShowBusStatistics,
     ShowAccessAudit,
     StopAllTransmit,
+    StartRecording,
+    StopRecording,
+    /// Choose a recording file and open it for replay.
+    OpenRecording,
+    /// Open the recording completed last in this session.
+    OpenLastRecording,
 }
 
 #[derive(Clone, Copy)]
@@ -5215,6 +5272,26 @@ const COMMANDS: &[Command] = &[
         id: CommandId::StopAllTransmit,
         label: "Stop all transmission",
         keywords: "transmit tx stop all send safety",
+    },
+    Command {
+        id: CommandId::StartRecording,
+        label: "Start recording",
+        keywords: "record log logging measurement file pcapng mdf4",
+    },
+    Command {
+        id: CommandId::StopRecording,
+        label: "Stop recording",
+        keywords: "record log logging measurement file finish",
+    },
+    Command {
+        id: CommandId::OpenRecording,
+        label: "Open recording",
+        keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
+    },
+    Command {
+        id: CommandId::OpenLastRecording,
+        label: "Open last recording",
+        keywords: "replay offline recent log file",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
@@ -5735,6 +5812,8 @@ impl App {
                     self.menu_command(ui, CommandId::SaveLayout, "Save Project");
                     self.menu_command(ui, CommandId::RestoreLayout, "Discard Project Changes");
                     ui.separator();
+                    self.menu_command(ui, CommandId::OpenRecording, "Open recording…");
+                    self.menu_command(ui, CommandId::OpenLastRecording, "Open last recording");
                     self.menu_command(
                         ui,
                         CommandId::OpenSetup(SetupSection::Recording),
@@ -5809,6 +5888,9 @@ impl App {
                     CommandId::DiscardMeasurement,
                     "Discard measurement data…",
                 );
+                ui.separator();
+                self.menu_command(ui, CommandId::StartRecording, "Start recording");
+                self.menu_command(ui, CommandId::StopRecording, "Stop recording");
                 ui.separator();
                 for section in [SetupSection::Device, SetupSection::Channels] {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
@@ -6965,7 +7047,8 @@ impl App {
                 Ok((pages, layout, views)) => {
                     self.project_pages = Some(pages);
                     self.install_workspace_page(layout, views, false);
-                    self.layout_message = Some("Project workspace loaded".into());
+                    // The title and the pages show it; no lasting message.
+                    self.layout_message = None;
                 }
                 Err(error) => {
                     self.install_workspace_page(
@@ -7945,6 +8028,11 @@ impl App {
             measurement_active: self.capture.is_some(),
             recording: stage,
             recording_error: recording.error.as_deref(),
+            recording_result: recording
+                .directory
+                .as_deref()
+                .filter(|_| recording.counters_known)
+                .map(|place| (recording.counters.frames, recording.counters.lost, place)),
             project: self
                 .project
                 .open_project()
@@ -8286,6 +8374,17 @@ impl App {
         if id == CommandId::DiscardMeasurement {
             return self.discard_unavailable();
         }
+        match id {
+            CommandId::StartRecording => {
+                return self.recording.start_unavailable(
+                    self.capture.as_ref().is_some_and(|c| !c.is_stopping()),
+                    self.resource_manager.is_ok(),
+                );
+            }
+            CommandId::StopRecording => return self.recording.stop_unavailable(),
+            CommandId::OpenLastRecording => return self.recording.last_recording_unavailable(),
+            _ => {}
+        }
         if id == CommandId::StopAllTransmit {
             return if self.capture.as_ref().is_some_and(|c| !c.is_stopping()) {
                 None
@@ -8600,6 +8699,14 @@ impl App {
                 }
             }
             CommandId::DiscardMeasurement => self.discard_open = true,
+            CommandId::StartRecording => {
+                if let Ok(manager) = &self.resource_manager {
+                    self.recording.start_recording(manager.recorder_budget());
+                }
+            }
+            CommandId::StopRecording => self.recording.stop_recording(),
+            CommandId::OpenRecording => self.recording.request_open(),
+            CommandId::OpenLastRecording => self.recording.open_last(),
             CommandId::SaveLayout => {
                 if self.project.open_project().is_some() {
                     self.save_project_workspace();
@@ -8903,7 +9010,22 @@ impl App {
                 .project
                 .workspace_busy()
                 .then_some("Wait for the project operation to finish.");
-            entries.extend(pages.palette_entries(busy));
+            entries.extend(pages.palette_entries(busy).into_iter().map(|mut entry| {
+                // A widget that exists once per page is shown instead of refused.
+                if let command_palette::Action::AddWidget(kind) = entry.action {
+                    if let Some(panel) = pages
+                        .only_panel(kind)
+                        .filter(|_| pages.builtin_widget_unavailable(kind).is_some())
+                        .filter(|panel| self.layout.contains(panel))
+                    {
+                        entry.action = command_palette::Action::ShowWidget(panel);
+                        entry.label = entry.label.replacen("Add ", "Show ", 1);
+                        entry.keywords.push_str(" add open");
+                        entry.unavailable = None;
+                    }
+                }
+                entry
+            }));
         }
         entries
     }
@@ -8922,6 +9044,14 @@ impl App {
                 match pages.builtin_widget_command(kind) {
                     Ok(command) => self.apply_page_command(command),
                     Err(error) => self.layout_message = Some(error),
+                }
+            }
+            command_palette::Action::ShowWidget(panel) => {
+                if let Err(error) = self
+                    .layout
+                    .apply_with_permissions(Action::Activate { panel }, panel_permissions)
+                {
+                    self.layout_message = Some(format!("Unable to show the widget: {error:?}"));
                 }
             }
         }
@@ -11241,6 +11371,20 @@ mod tests {
         app.run_palette_action(add);
         assert_eq!(app.layout.panels().len(), widgets + 1);
 
+        // A widget that exists once per page is shown when asked for again.
+        let add = best(&app, "add transmit");
+        assert_eq!(add, Entry::AddWidget("builtin.send"));
+        app.run_palette_action(add);
+        let widgets = app.layout.panels().len();
+        app.layout
+            .apply_with_permissions(Action::Activate { panel: trace }, panel_permissions)
+            .unwrap();
+        let show = best(&app, "add transmit");
+        assert!(matches!(show, Entry::ShowWidget(_)), "{show:?}");
+        app.run_palette_action(show);
+        assert!(!trace_panel_visible(&app.layout, trace));
+        assert_eq!(app.layout.panels().len(), widgets);
+
         let page = best(&app, "page xcp");
         assert_eq!(page, Entry::OpenPage("xcp".into()));
         app.run_palette_action(page);
@@ -11376,6 +11520,52 @@ mod tests {
         app.set_setup_section(None);
         assert_eq!(app.layout, before);
         assert_eq!(app.trace.controls.get(TraceMode::Chronological).id, "123");
+    }
+
+    #[test]
+    fn an_empty_trace_says_what_to_do_or_why_it_is_empty() {
+        let mut snapshot = Snapshot::default();
+        let hint = |snapshot: &Snapshot, filtered| empty_trace_hint(snapshot, 0, filtered);
+        assert!(hint(&snapshot, false).unwrap().contains("F9"));
+        snapshot.cleared = 4;
+        assert!(hint(&snapshot, false).unwrap().starts_with("View cleared"));
+        snapshot.cleared = 0;
+        // Rows exist but the page has not arrived: no guess about filters.
+        snapshot.retained = 4;
+        assert_eq!(hint(&snapshot, true), None);
+        let mut query = trace_query_view::QueryState {
+            searching: Some(0.5),
+            ..Default::default()
+        };
+        for (searching, matches, filtered, expected) in [
+            (Some(0.5), 0, true, None),
+            (None, 0, true, Some("No frame passes the filters.")),
+            (None, 0, false, None),
+            (None, 3, true, None),
+        ] {
+            query.searching = searching;
+            query.total_matches = matches;
+            snapshot.query[0] = Some(Arc::new(trace_query_view::QueryView {
+                stats: Arc::from([]),
+                state: query.clone(),
+            }));
+            assert_eq!(hint(&snapshot, filtered), expected);
+        }
+        snapshot.waiting_for_release = true;
+        assert_eq!(hint(&snapshot, true), None);
+    }
+
+    #[test]
+    fn recording_commands_use_the_state_of_the_recorder() {
+        let app = App::new(false, None);
+        assert_eq!(app.command_availability(CommandId::OpenRecording), None);
+        for id in [
+            CommandId::StartRecording,
+            CommandId::StopRecording,
+            CommandId::OpenLastRecording,
+        ] {
+            assert!(app.command_availability(id).is_some(), "{id:?}");
+        }
     }
 
     #[test]

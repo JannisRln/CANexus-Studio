@@ -350,6 +350,8 @@ pub(crate) struct Observed<'a> {
     pub(crate) measurement_active: bool,
     pub(crate) recording: RecordingStage,
     pub(crate) recording_error: Option<&'a str>,
+    /// Frames, lost frames and place of the finished recording.
+    pub(crate) recording_result: Option<(u64, u64, &'a std::path::Path)>,
     /// Open project file name, if any.
     pub(crate) project: Option<&'a str>,
     /// Any acquisition loss (rejected or receiver loss) in the session.
@@ -415,7 +417,21 @@ impl Observer {
                     console.push(Severity::Info, "Recording", "Recording started");
                 }
                 RecordingStage::Complete => {
-                    console.push(Severity::Info, "Recording", "Recording stopped");
+                    let (severity, text) = match now.recording_result {
+                        Some((frames, 0, place)) => (
+                            Severity::Info,
+                            format!("Recording stopped: {frames} frames in {}", place.display()),
+                        ),
+                        Some((frames, lost, place)) => (
+                            Severity::Warning,
+                            format!(
+                                "Recording stopped: {frames} frames, {lost} lost, in {}",
+                                place.display()
+                            ),
+                        ),
+                        None => (Severity::Info, "Recording stopped".to_owned()),
+                    };
+                    console.push(severity, "Recording", text);
                 }
                 RecordingStage::Failed => console.push(
                     Severity::Error,
@@ -750,6 +766,33 @@ mod tests {
         assert_eq!(console.count(Severity::Warning), 0);
         console.push(Severity::Info, "A", "z");
         assert_eq!(console.get(0).unwrap().seq, 2);
+    }
+
+    #[test]
+    fn a_finished_recording_names_its_place_and_losses() {
+        let place = std::path::Path::new("runs/recording-1");
+        for (lost, severity, text) in [
+            (0, Severity::Info, "Recording stopped: 7 frames in "),
+            (
+                2,
+                Severity::Warning,
+                "Recording stopped: 7 frames, 2 lost, in ",
+            ),
+        ] {
+            let mut console = WriteConsole::default();
+            let mut observer = Observer::default();
+            let done = Observed {
+                recording: RecordingStage::Complete,
+                recording_result: Some((7, lost, place)),
+                ..Default::default()
+            };
+            observer.observe(&mut console, done);
+            observer.observe(&mut console, done);
+            assert_eq!(console.len(), 1);
+            let entry = console.get(0).unwrap();
+            assert_eq!(entry.severity, severity);
+            assert_eq!(entry.text, format!("{text}{}", place.display()));
+        }
     }
 
     #[test]

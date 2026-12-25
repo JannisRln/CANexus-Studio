@@ -1288,6 +1288,23 @@ fn reorder_page_on_tab(
     })
 }
 
+/// Why `widget` cannot be added to `target`; `total` counts all pages.
+fn capacity_reason(
+    total: usize,
+    widget: &WidgetInstance,
+    target: &WorkspacePage,
+) -> Option<&'static str> {
+    if total >= MAX_WORKSPACE_WIDGETS {
+        Some("The project has the maximum number of widgets.")
+    } else if widget_room(widget, target) {
+        None
+    } else if widget.kind == "builtin.trace" {
+        Some("The page has the maximum number of Traces.")
+    } else {
+        Some("This widget is already on the page.")
+    }
+}
+
 fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
     let count = target
         .widgets
@@ -3056,10 +3073,17 @@ impl ProjectPages {
             .iter()
             .map(|page| page.widgets.len())
             .sum();
-        if total >= MAX_WORKSPACE_WIDGETS || !widget_room(&widget("", kind, label), page) {
-            return Some("Widget or workspace instance limit reached.");
-        }
-        None
+        capacity_reason(total, &widget("", kind, label), page)
+    }
+
+    /// The panel of `kind` on the shown page, if it is the only one.
+    pub(crate) fn only_panel(&self, kind: &str) -> Option<Panel> {
+        let mut found = self
+            .bindings
+            .iter()
+            .filter(|binding| binding.instance.kind == kind);
+        let panel = found.next()?.panel;
+        found.next().is_none().then_some(panel)
     }
 
     /// Build the same page command used by the catalog, without a second insertion path.
@@ -3493,14 +3517,15 @@ fn widgets_menu(
         let searching = !query.trim().is_empty();
         let offer = |ui: &mut egui::Ui, entry: &Builtin| -> Option<WorkspaceCommand> {
             let instance = widget("", entry.kind, entry.label);
+            let reason = capacity_reason(total, &instance, page);
             let clicked = ds::icon_button(
                 ui,
                 ButtonKind::Quiet,
                 widget_icon(entry.kind),
                 entry.label,
-                total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
+                reason.is_none(),
             )
-            .on_disabled_hover_text("Widget or workspace instance limit reached.")
+            .on_disabled_hover_text(reason.unwrap_or_default())
             .clicked();
             if !clicked {
                 return None;

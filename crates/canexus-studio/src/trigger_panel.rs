@@ -437,20 +437,55 @@ impl TriggerPanel {
             .show(ui, |ui| {
                 self.header(ui, link.is_some());
                 if self.editor.is_some() {
-                    ui.separator();
                     self.editor_ui(ui, library, send_rows);
+                    ui.separator();
                 }
-                ui.separator();
-                self.list_ui(ui);
-                ui.separator();
-                jump = self.bookmarks_ui(ui);
-                self.notifications_ui(ui);
-                ui.separator();
-                self.snapshots_ui(ui);
-                ui.separator();
-                Self::unavailable_ui(ui, &self.status);
+                let results = self.has_results();
+                if self.defs.is_empty() && !results {
+                    if self.editor.is_none() {
+                        components::empty_state_with_icon(
+                            ui,
+                            ToolbarIcon::Bolt,
+                            "No triggers yet",
+                            "A trigger watches the measurement for a condition, such as a CAN ID \
+                             or a signal value, and then acts: bookmark, notify, keep the frames \
+                             around it, send, record or run a script. Triggers are not saved \
+                             with the project.",
+                        );
+                    }
+                } else {
+                    self.list_ui(ui);
+                    ui.separator();
+                    if results {
+                        jump = self.bookmarks_ui(ui);
+                        self.notifications_ui(ui);
+                        self.snapshots_ui(ui);
+                    } else {
+                        components::empty_state(
+                            ui,
+                            "No bookmarks, notifications or snapshots yet.",
+                        );
+                    }
+                }
+                Self::action_counters(ui, &self.status);
+                ui.add_space(4.0);
+                components::tree_branch(ui, "trigger-details", "Limits and rules", |ui| {
+                    self.rules_ui(ui);
+                });
             });
         jump
+    }
+
+    /// Whether a trigger of this session left something to look at, including
+    /// results that were dropped.
+    fn has_results(&self) -> bool {
+        let status = &self.status;
+        !status.bookmarks.is_empty()
+            || !status.notifications.is_empty()
+            || !status.snapshots.is_empty()
+            || status.bookmarks_dropped != 0
+            || status.notifications_dropped != 0
+            || status.snapshots_dropped != 0
     }
 
     fn header(&mut self, ui: &mut egui::Ui, live: bool) {
@@ -483,30 +518,19 @@ impl TriggerPanel {
                 },
                 &text,
             );
-        });
-        ui.label(
-            "Triggers apply per capture session and are not saved. Starting capture again \
-             keeps the definitions and resets counters, bookmarks and snapshots.",
-        );
-        ui.checkbox(&mut self.replay_enabled, "Evaluate triggers during replay")
+            components::checkbox(
+                ui,
+                &mut self.replay_enabled,
+                "Evaluate triggers during replay",
+            )
             .on_hover_text(
                 "Off by default. When on, an open offline recording feeds its replayed \
-                 frames to the triggers (live capture takes precedence). Bookmark, Notify \
-                 and Run script run; Start/Stop TX and logging never run in a replay. A \
-                 seek, stop or loop restarts evaluation; time conditions follow the \
-                 recording's timestamps.",
+                     frames to the triggers (live capture takes precedence). Bookmark, Notify \
+                     and Run script run; Start/Stop TX and logging never run in a replay. A \
+                     seek, stop or loop restarts evaluation; time conditions follow the \
+                     recording's timestamps.",
             );
-        let (slots, frames) = self.budget(None);
-        ui.label(format!(
-            "Engine slots {slots}/{} · capture buffers {frames}/{} frames",
-            engine_slot_limit(),
-            engine_buffer_limit()
-        ));
-        ui.label(format!(
-            "Command backlog {}/{}",
-            self.outbox.len(),
-            OUTBOX_LIMIT
-        ));
+        });
         if self.status.batches_shed > 0 {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -530,10 +554,37 @@ impl TriggerPanel {
         }
     }
 
+    /// Engine budget and the rules of the actions, on demand.
+    fn rules_ui(&self, ui: &mut egui::Ui) {
+        ui.label(
+            "Triggers apply per capture session and are not saved. Starting capture again \
+             keeps the definitions and resets counters, bookmarks and snapshots.",
+        );
+        ui.label(
+            "Start TX requires measurement TX readiness; a trigger never enables it. \
+             Stop TX is always allowed. Start logging and Run script apply on the next UI \
+             frame; logging does not record earlier frames, and a script starts only if it \
+             is enabled and its launch is approved in the Script Manager.",
+        );
+        let (slots, frames) = self.budget(None);
+        ui.label(format!(
+            "Triggers {}/{MAX_DEFINITIONS} · engine slots {slots}/{} · capture buffers \
+             {frames}/{} frames · command backlog {}/{OUTBOX_LIMIT}",
+            self.defs.len(),
+            engine_slot_limit(),
+            engine_buffer_limit(),
+            self.outbox.len(),
+        ));
+        ui.label(format!(
+            "Kept results: {MAX_BOOKMARKS} bookmarks, {MAX_NOTIFICATIONS} notifications, \
+             {MAX_SNAPSHOTS} snapshots",
+        ));
+    }
+
     fn list_ui(&mut self, ui: &mut egui::Ui) {
-        ui.strong(format!("Triggers ({}/{MAX_DEFINITIONS})", self.defs.len()));
+        ui.strong(format!("Triggers ({})", self.defs.len()));
         if self.defs.is_empty() {
-            ui.label("No triggers. Use Add trigger to define one.");
+            components::empty_state(ui, "No triggers. Use Add trigger to define one.");
             return;
         }
         enum Act {
@@ -786,14 +837,15 @@ impl TriggerPanel {
     fn bookmarks_ui(&self, ui: &mut egui::Ui) -> Option<u64> {
         let mut jump = None;
         let status = &self.status;
-        ui.strong(format!(
-            "Bookmarks ({}/{MAX_BOOKMARKS}, {} dropped)",
-            status.bookmarks.len(),
-            status.bookmarks_dropped
-        ));
-        if status.bookmarks.is_empty() {
-            ui.label("No bookmarks yet");
+        if status.bookmarks.is_empty() && status.bookmarks_dropped == 0 {
+            return None;
         }
+        results_heading(
+            ui,
+            "Bookmarks",
+            status.bookmarks.len(),
+            status.bookmarks_dropped,
+        );
         egui::ScrollArea::vertical()
             .id_salt("trigger-bookmarks")
             .max_height(110.0)
@@ -830,14 +882,15 @@ impl TriggerPanel {
 
     fn notifications_ui(&self, ui: &mut egui::Ui) {
         let status = &self.status;
-        ui.strong(format!(
-            "Notifications ({}/{MAX_NOTIFICATIONS}, {} dropped)",
-            status.notifications.len(),
-            status.notifications_dropped
-        ));
-        if status.notifications.is_empty() {
-            ui.label("No notifications yet");
+        if status.notifications.is_empty() && status.notifications_dropped == 0 {
+            return;
         }
+        results_heading(
+            ui,
+            "Notifications",
+            status.notifications.len(),
+            status.notifications_dropped,
+        );
         egui::ScrollArea::vertical()
             .id_salt("trigger-notifications")
             .max_height(90.0)
@@ -856,14 +909,15 @@ impl TriggerPanel {
 
     fn snapshots_ui(&mut self, ui: &mut egui::Ui) {
         let status = Arc::clone(&self.status);
-        ui.strong(format!(
-            "Snapshots ({}/{MAX_SNAPSHOTS}, {} dropped)",
-            status.snapshots.len(),
-            status.snapshots_dropped
-        ));
-        if status.snapshots.is_empty() {
-            ui.label("No completed snapshots yet");
+        if status.snapshots.is_empty() && status.snapshots_dropped == 0 {
+            return;
         }
+        results_heading(
+            ui,
+            "Snapshots",
+            status.snapshots.len(),
+            status.snapshots_dropped,
+        );
         for snapshot in status.snapshots.iter().rev() {
             let key = (snapshot.trigger, snapshot.firing_sequence);
             let selected = self.selected_snapshot == Some(key);
@@ -879,13 +933,8 @@ impl TriggerPanel {
         }
     }
 
-    fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
-        ui.label(
-            "Start TX requires measurement TX readiness; a trigger never enables it. \
-             Stop TX is always allowed. Start logging and Run script apply on the next UI \
-             frame; logging does not record earlier frames, and a script starts only if it \
-             is enabled and its launch is approved in the Script Manager.",
-        );
+    /// What became of the forwarded actions, once there was one.
+    fn action_counters(ui: &mut egui::Ui, status: &TriggerStatus) {
         let stats = &status.actions;
         let total = stats.tx_started
             + stats.tx_refused_disarmed
@@ -1059,6 +1108,16 @@ fn rearm_text(draft: &TriggerDraft) -> String {
         RearmKind::Every => "Every".to_owned(),
         RearmKind::Holdoff => format!("Holdoff {} ms", draft.holdoff_ms),
     }
+}
+
+/// Heading of a result list; dropped results are always stated.
+fn results_heading(ui: &mut egui::Ui, name: &str, count: usize, dropped: u64) {
+    ui.horizontal(|ui| {
+        ui.strong(format!("{name} ({count})"));
+        if dropped != 0 {
+            components::status(ui, StatusKind::Warning, &format!("{dropped} older dropped"));
+        }
+    });
 }
 
 fn row_status_text(row: Option<&TriggerRowStatus>) -> String {

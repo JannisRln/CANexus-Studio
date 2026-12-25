@@ -1,5 +1,17 @@
 # Implementation status
 
+## DEV-025 / DEV-032 — Recording and replay with fewer steps (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: work on the UX/UI and, where useful, on open PRs); branch `claude/nice-faraday-9icb69`; base `71d7e972`. Owned scope: `recording_ui.rs`, `recording_ui/replay.rs` (new), `recording_controller.rs` (folder name), `trigger_panel.rs`, `write_console.rs`, the recording commands, the palette entries and the empty Trace text in `main.rs`. [DEV-DEC-088](DECISIONS.md). REQ-UX-024 (partial), REQ-CMD-006.
+- Integrates [#571](https://github.com/JannisRln/canexus-studio/pull/571) (`e3ff185e`) and [#572](https://github.com/JannisRln/canexus-studio/pull/572) (`54c4ec80`) unchanged by merge, so that CI runs on both together with the current `main`. This session read both diffs without a blocking finding; that is not an independent review of this branch.
+- Implemented, recording: Record starts at once and names its destination in the tooltip. The status bar offers the finished recording with "Open"; "Open recording…" goes straight to the file dialog. Start, stop, open and open last recording are commands in the palette and the menus. Folders are named by the local start time. The Write Console names the folder, the frames and any loss.
+- Implemented, replay bar: one row instead of three; range and source details open on demand; it wraps in narrow windows.
+- Implemented, Trigger: an empty state explains the widget, empty result lists are hidden, limits are collapsed.
+- Implemented, Trace and palette: an empty Trace says what to do or why it is empty. Asking the palette to add a widget that exists once per page shows the open one.
+- Local evidence (Linux, 2026-12-25, #571 and #572 included): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3127 passed, 0 failed, 71 ignored; `test_x11_workflow.py --project-start` passed. `--setup-workflow` and `--trace-filters` did not finish in this container; `--setup-workflow` fails there with unchanged `main` as well (no AT-SPI answer during a measurement with software rendering), `--trace-filters` was not compared. CI has to show both. Native look under Xvfb with the demo project, dark compact and light comfortable at 1440×900, replay bar also at 760 points.
+- Limits: recordings still go to the temporary directory of the system by default. While a recording is open, the status bar shows "Capturing" with the counters of the replay view (0) although the measurement continues underneath; this was so before.
+- Remaining: CI for this branch, a native Windows check, a long recording on real hardware.
+
 ## DEV-044 / DEV-025 — XCP Array, limits and undo for calibration (2026-12-25)
 
 - In Progress; owner/session: Claude Code session (owner request: limits and undo in the Calibration Table, a widget for arrays and data blocks); branch `claude/relaxed-lamport-u57im3`; base `7b8a5ea2`. Owned scope: `xcp/calibration/block.rs` in the Core, `xcp_limits.rs` in `canexus-project`, `send_engine/xcp/block.rs`, `project_pages/xcp/{array,array/*,blocks,history,limits}.rs`, `design_system/heartbeat.rs` (all new), `value_table.rs`, `project_pages/xcp/{calibration,measure,dynamic}.rs`, `Access::Aggregate` in the signal engine, demo firmware and `demo-project-v8`. [DEV-DEC-087](DECISIONS.md); REQ-XCP-ELF-004, REQ-XCP-UX-006/007/009/012, REQ-CAL-006/011 (partial).
@@ -33,6 +45,13 @@
 - Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3049 passed, 0 failed, 66 ignored (benchmarks not run); `source_labels_count_channels_from_one` was added after that run and passed with the `canexus-core` unit tests; `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): the diagnostics window during a virtual measurement, and a cut tab title with its tooltip.
 - Integrated: [PR #568](https://github.com/JannisRln/canexus-studio/pull/568), merge `7b8a5ea2`; CI on the PR head passed.
 - Remaining: real hardware (hardware queues, relay and controller counters in the new window).
+
+## DEV-039 / REQ-DIAG-004,007 — UDS panel UX
+
+Codex on feat/dev-039-uds-panel, base 7b8a5ea. Owns diagnostics_panel.rs and panel tests. Depends on DEV-037. Native desktop qualification remains open.
+
+- The selected exchange stays beside the request from 800 logical points and below it on narrow docks. The virtual target, local refusals and pending response timing are explicit. Editing history never sends a request.
+- Linux headless checks cover the virtual VIN, raw draft, issue categories, permissions, both themes and both densities. No physical transmission or hardware changes. Native keyboard, screen reader and OS scaling checks remain open.
 
 ## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
 
@@ -1827,3 +1846,10 @@ Codex on feat/dev-039-uds-trace, base 7b8a5ea. Scope: Studio capture, Trace name
 
 - Linux verification on 17702dd passed formatting, 1314 Studio binary tests (12 ignored by default) and all 8 separately selected mock capture tests. The ISO-TP plugin suite passed 53 tests on the original a0d6cb2 base.
 - [Scope and limits](DEV-039-uds-diagnostics-panel.md#passive-uds-in-trace-req-diag-004-partial). Live completion labels cover conventional 11-bit routes. Check CI and physical receive timing before qualification. No active physical UDS path.
+
+## DEV-039 / REQ-DIAG-001,004,006 — UDS plugin and transaction inspection
+
+Codex on feat/dev-039-uds-transactions, base 667d2a1. Owns the UDS plugin, capture adapter, Trace inspector and hardware controls. Depends on DEV-037 and #569. Physical qualification remains open.
+
+- Linux: 6 plugin tests, 1309 Studio binary tests (13 ignored by default), all 9 separately selected native mock capture tests, formatting, plugin Clippy, project state and 10 workspace GUI checks passed. The mock verified a six-frame exchange and an explicitly queued DTC count request with channel and disarm refusals.
+- [Limits and next checks](DEV-039-uds-diagnostics-panel.md#hardware-transactions-and-built-in-plugin). Verify candidate CI, native interaction and an authorized physical bench. Independent of the virtual editor changes in #571.

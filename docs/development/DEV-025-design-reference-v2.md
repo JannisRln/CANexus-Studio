@@ -246,3 +246,23 @@ PR #500 replaces the initial form list with the production Database workspace, c
 The Send panel uses shared V2 controls, density, typography and signal colors. The Generator view pairs one signal editor with its requested waveform and encoded bytes. Below 660 logical points the editor stacks above the chart. The generator and Send list share a DBC picker and measurement controls. Compared with the Interactive Generator reference, this waveform editor uses the available panel width and keeps the message list in the adjacent view.
 
 Linux headless egui checks covered 340-point light/comfortable and 820-point dark/compact layouts with the demo DBC. The editor fit both widths. These checks cover component geometry and offline behavior. Native DPI, detached windows and assistive technology still need manual qualification.
+
+### DEV-039 UDS request and selected exchange
+
+The Diagnostics panel uses the existing native widget toolbar, toggles, status
+roles and collapsible transport details. The light diagnostics reference
+informs the request and response grouping. At 800 logical points the editor
+and selection share a row. Narrower docks stack them above the history.
+The virtual target stays visible in the header. History actions load a draft
+or copy response bytes without changing authorization. The headless rendering
+fixture exercises 320 and 1280 points, light and dark themes and both densities.
+Native desktop, DPI and assistive technology qualification remain open.
+
+### DEV-032 recording and replay bar
+
+The replay bar is a native widget toolbar with one row: transport, seek slider over the free width, position, state,
+speed, loop. Range and source details are toggles that open their own row, so the Trace keeps its height. In narrower
+windows the row wraps; a label stays with its field. Record has no ellipsis because it opens no dialog.
+
+Headless checks cover 740 and 1260 points. Xvfb views covered dark compact and light comfortable at 1440×900 and light
+comfortable at 760 points. Native Windows, DPI and assistive technology qualification remain open.

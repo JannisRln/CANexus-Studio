@@ -2021,7 +2021,7 @@ def verify_setup_workflow(binary):
     find("Capturing", "label")
     before = poll(lambda nodes: n if (n := accepted(nodes)) is not None and n >= 8 else None,
                   "capture did not begin")
-    click("Record…")
+    click("Record")
     find("Stop recording", "button")
     poll(lambda nodes: True if any(re.match(r"Recording: [1-9]\d* frames", n)
                                    for _, n, _ in nodes) else None,

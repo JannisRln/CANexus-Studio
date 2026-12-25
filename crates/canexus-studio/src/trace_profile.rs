@@ -618,6 +618,14 @@ pub(crate) fn transfer_interpretation(
     view: &crate::trace_format::ViewContext<'_>,
     event: &Observed<CanFrame>,
 ) -> Option<String> {
+    if view.message_name(event).is_none() && crate::xcp_names::name(view.xcp, event).is_none() {
+        if let Some(canexus_plugin_uds::capture::TraceValue::Interpretation(x)) = view
+            .transfers
+            .and_then(|log| log.uds.field(Field::Interpretation, event))
+        {
+            return Some(bounded(crate::uds_live::summary(&x)));
+        }
+    }
     let transfer = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event)?;
     let text = match transfer.completed_by(event) {
         Some(payload) => {

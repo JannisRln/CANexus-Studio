@@ -12,8 +12,8 @@ reader/replay engine, Trace panels.
   queue, write error or upstream loss fences the recorder (sticky); the capture keeps running and the RAM Trace is
   not affected. Upstream loss (ingest rejections + receiver drops) is reported to the recorder
   (`report_upstream_loss`). Stop fences the tap, then a finalizer thread drains (10 s bound) and publishes
-  `recording.complete`; the UI thread never waits. Each run writes into a new `recording-<unix>-<n>` subdirectory
-  of the chosen base directory (text field, default `<OS temp>/canexus-recordings`, never a project directory);
+  `recording.complete`; the UI thread never waits. Each run writes into a new `recording-<YYYYMMDD-HHMMSS>-<n>`
+  subdirectory, named by the local start time of the recording, of the chosen base directory (text field, default `<OS temp>/canexus-recordings`, never a project directory);
   existing runs are never overwritten. Defaults: 32 MiB or 10 min per segment, 64 queued batches.
   Tick 0 of the synthetic millisecond clock is anchored to the wall clock when the capture starts.
 - **Offline source** (`offline_source.rs`). `OpenJob` indexes a `.pcapng` or segment directory on a background
@@ -26,18 +26,20 @@ reader/replay engine, Trace panels.
   Fixed/Chronological modes and the comparison Trace work unchanged. A seek clears the window and restarts at the
   target time; the whole file is reachable through the seek slider with constant memory. Snapshots are published
   at most every 30 ms.
-- **UI** (`recording_ui.rs`, minimal `main.rs` hooks). Row with output directory, "Record…"/"Stop recording",
-  recording path, "Open recording…" with progress and Cancel; replay bar with Play/Pause/Replay, speed 0.1x..100x and
-  Max, seek slider, `position / duration`, frames emitted, Close; status line with recording state, frames, bytes,
-  segments, lost and error text. While an offline source is open it replaces the live snapshot in all Trace panels;
-  live capture continues underneath and returns on Close. With no recording or offline source, capture is unchanged.
-  A second row adds range and loop controls (REQ-TX-016, Proposed): a Loop checkbox, range start/end inputs in seconds
-  relative to the recording start with "Set start/end from position", Apply range and Clear range, and a summary of
-  the active range and completed loop iterations. Commands travel over the worker command channel; typed engine
-  errors (`InvalidRange`, `RangeOutOfBounds`, `LoopNeedsBounds`) appear as readable messages while the previous range
-  stays active. Replayed frames keep their source timestamps. Accessible names: "Replay Loop", "Replay range start
-  seconds", "Replay range end seconds", "Replay set range start from position", "Replay set range end from position",
-  "Replay apply range", "Replay clear range".
+- **UI** (`recording_ui.rs`, `recording_ui/replay.rs`; revised 2026-12-25, DEV-DEC-088). "Record" starts at once into the
+  directory chosen under More; its tooltip names that place. "Stop recording" ends the run. The status bar shows frames,
+  size and losses, and then "Open" for the finished run. "Open recording…" (More and File menu) goes straight to the
+  file dialog. The palette and the Measurement and File menus offer the same commands and state why one cannot run.
+  The replay bar is one row: Play/Pause/Replay, Stop, seek slider over the free width, `position / duration`, state,
+  speed 0.1x..100x and Max, Loop, Range, Details, Close; it wraps in narrow windows. While an offline source is open it
+  replaces the live snapshot in all Trace panels; live capture continues underneath and returns on Close.
+  "Range" opens the range row (REQ-TX-016, Proposed): start and end in seconds relative to the recording start with
+  "Set start/end from position", Apply range and Clear range. "Details" shows the source, its counts and warnings.
+  Commands travel over the worker command channel; typed engine errors (`InvalidRange`, `RangeOutOfBounds`,
+  `LoopNeedsBounds`) appear as readable messages while the previous range stays active. Replayed frames keep their
+  source timestamps. Accessible names: "Replay Loop", "Replay range", "Replay range start seconds", "Replay range end
+  seconds", "Replay set range start from position", "Replay set range end from position", "Replay apply range",
+  "Replay clear range", "Close replay", "Open last recording".
 
   Replay is virtual only; nothing is transmitted.
 

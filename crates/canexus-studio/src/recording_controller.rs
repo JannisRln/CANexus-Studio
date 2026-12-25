@@ -996,7 +996,8 @@ impl RecordingController {
         };
         let capture_clock = self.tap.clock();
         self.runs = self.runs.saturating_add(1);
-        let stamp = anchor_unix_ns / 1_000_000_000;
+        // Local start time as in Trace exports, so runs are found by date.
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let directory = Path::new(&base).join(format!("recording-{stamp}-{}", self.runs));
         let clock = PcapNgClock {
             domain: CLOCK_DOMAIN,
