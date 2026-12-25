@@ -114,6 +114,15 @@
 - Integrated: [PR #560](https://github.com/JannisRln/canexus-studio/pull/560), merge `41398890`; CI on the PR head and on `main` passed.
 - Remaining: see the section above.
 
+## DEV-042 — Scripts run with the measurement, on hardware, and can send (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: scripts as in CANalyzer/CAPL, but in Python); branch `claude/inspiring-mccarthy-iy8sst`; base `09f322d`. Owned scope: `script_ipc/transmit.rs`, `script_engine/{worker.py,canexus.pyi}`, Studio `script_ui`, `script_tx.rs`, script binding in `service_link.rs`/`capture.rs`. [DEV-DEC-076](DECISIONS.md); partial REQ-SCR-003/006/008/010/011/013/017/023.
+- Implemented: scripts bind to virtual and hardware measurements with logical channel names and DBCs; enabled scripts start and end with the measurement; `canexus.send` and `canexus.send_signals`; handlers without `channel` observe all channels; readable API errors; `canexus.run()` returns when the measurement ends. The trust checkbox, the offline/live choice and the save button are gone. `canexus.pyi` (and `canexus/__init__.pyi`, because editors take the import for that folder) gives VS Code completion and help. See [scripts as measurement nodes](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22).
+- Fixed: a capture accepted only two receivers, so a script with two channels could not start next to J1939.
+- Tests: `script_ipc::transmit`, `script_frames_need_their_own_live_approval`, `real_python_script_runs_with_the_measurement_and_sends_until_stop_all`, `local_settings_are_stored_without_a_save_action`, `test_script_stub.py`, `test_script_event_decorators.py`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, build of all targets, all library, binary, integration and example tests (3056 passed, 0 failed, 68 ignored with main `a0d6cb2` merged), the ignored script tests with real CPython, Python worker tests, project state. Benchmarks were built, not run to the end. A script start under load failed in 4 of 60 runs during development (channel query during a short service contention); fixed, 0 of 60 afterwards.
+- Remaining: Vector hardware on Windows, native look of the Script Manager, CI. Cyclic native jobs, replay time and calibration/diagnostic access from scripts stay open.
+
 ## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-075](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.
@@ -1797,3 +1806,10 @@ Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python too
 Claude Code on `claude/practical-davinci-deka34`, base `1f0d60e` (per-signal rates from [#527](https://github.com/JannisRln/CANexus-Studio/pull/527)). Owns `project_pages/xcp/explorer.rs`, the new `signal_list.rs` and the restart logic in `measure.rs` (DEV-DEC-062; REQ-XCP-UX-005/013/016/017, statuses unchanged). Reconciled with the ECU tree of [#534](https://github.com/JannisRln/CANexus-Studio/pull/534) in `ecu_setup.rs`.
 
 Linux, Rust from `rust-toolchain.toml`: fmt, workspace Clippy `-D warnings`, workspace tests (2841 passed, 0 failed; Studio rerun after the last layout change) and state validation pass. Manual with the simulated demo ECU under Xvfb: tick, remove and change rates while DAQ runs, save after stop with the tree still expanded, array details, search, 1260 and 1600 px width, maximized, dark and light. Not tested: Windows, real ECU hardware, screen reader, two ECUs sharing one ELF. The expert DAQ Configuration widget still has no way to add signals to its own draft (since DEV-DEC-056).
+
+### DEV-039 / REQ-DIAG-004 — passive UDS trace
+
+Codex on feat/dev-039-uds-trace, base 7b8a5ea. Scope: Studio capture, Trace names, native mock and tests. Depends on DEV-037. Physical qualification remains open.
+
+- Linux verification on 17702dd passed formatting, 1314 Studio binary tests (12 ignored by default) and all 8 separately selected mock capture tests. The ISO-TP plugin suite passed 53 tests on the original a0d6cb2 base.
+- [Scope and limits](DEV-039-uds-diagnostics-panel.md#passive-uds-in-trace-req-diag-004-partial). Live completion labels cover conventional 11-bit routes. Check CI and physical receive timing before qualification. No active physical UDS path.

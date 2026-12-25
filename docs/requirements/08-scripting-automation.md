@@ -26,7 +26,7 @@ A scripting system complements the native **plugin system**. Native plugins prov
 | REQ-SCR-008 | P1 | Accepted | Subscriptions use bounded queues with explicit overflow/drop reporting; slow scripts do not stall capture. |
 | REQ-SCR-009 | P1 | Accepted | Script timers, async operations and cancellation have documented lifecycle behavior on measurement stop, project close and device disconnect. |
 | REQ-SCR-010 | P1 | Accepted | An explicit permission model covers active transmission, calibration writes, ECU diagnostic writes, filesystem and network access. |
-| REQ-SCR-011 | P1 | Accepted | Script execution and auto-run are opt-in; project files never silently execute untrusted scripts on open. |
+| REQ-SCR-011 | P1 | Accepted | Script execution and auto-run are opt-in; project files never silently execute untrusted scripts on open. Listing a script in the project configuration is the opt-in for running it with a measurement, including sending on its transmit channels; a user can switch it off locally ([DEV-DEC-076](../development/DECISIONS.md)). |
 | REQ-SCR-012 | P1 | Accepted | Script paths in the ECU project configuration are relative to the single CANexus project file; no mandatory CANexus script directory. |
 | REQ-SCR-013 | P1 | Accepted | Scripts use portable logical channel names, not machine-specific hardware paths. |
 | REQ-SCR-014 | P2 | Accepted | Scripts can run against virtual adapters/replay for deterministic regression tests without hardware. |

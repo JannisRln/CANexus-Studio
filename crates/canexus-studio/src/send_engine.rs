@@ -170,6 +170,8 @@ pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
 /// Polling period of running sequences (a Wait step's due time has no
 /// scheduler job, so the worker must wake without bus traffic).
 pub const SEQUENCE_POLL: Duration = Duration::from_millis(10);
+/// Script one-shots admitted per worker pass.
+pub const SCRIPT_JOBS: usize = 16;
 /// Maximum scheduler events consumed per collection pass.
 const EVENT_BATCH: usize = 256;
 
@@ -372,6 +374,8 @@ pub enum TxCommand {
     XcpDynamic(xcp::Probe, std::sync::Arc<xcp::DynamicPlan>),
     /// Graceful stop bound to the exact active operation.
     XcpEnd(xcp::Probe),
+    /// Script frames wait in their own queue; only ends the worker's wait.
+    ScriptWake,
     /// Write one calibration value in exactly this measuring session.
     XcpWrite(xcp::Probe, xcp::WriteRequest),
     /// Clear the shown result of a finished XCP session. Sends nothing.
@@ -603,6 +607,8 @@ impl TxEngine {
             .collect();
         let config = TxConfig {
             late_tolerance: LATE_TOLERANCE,
+            // Script frames never compete with the rows for the last job.
+            max_jobs: TxConfig::default().max_jobs + SCRIPT_JOBS,
             ..TxConfig::default()
         };
         let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
@@ -877,9 +883,13 @@ impl TxEngine {
 
     /// Applies one UI command at engine time `now`.
     pub fn apply(&mut self, command: TxCommand, now: Duration) {
+        if matches!(command, TxCommand::ScriptWake) {
+            return;
+        }
         self.dirty = true;
         self.now = self.now.max(now);
         match command {
+            TxCommand::ScriptWake => {}
             TxCommand::XcpEnd(probe) => self.xcp.end(probe),
             TxCommand::XcpForget(probe) => self.xcp.forget(probe),
             TxCommand::XcpWrite(probe, request) => self.write_xcp(probe, request),
@@ -1211,6 +1221,34 @@ impl TxEngine {
             }
             Err(error) => self.reject(row, &error),
         }
+    }
+
+    /// Starts one frame of an approved script as an ordinary one-shot job
+    /// without a Send row. The caller checked the script's approval.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; nothing was started.
+    pub fn send_script(
+        &mut self,
+        channel: ChannelId,
+        frame: CanFrame,
+        now: Duration,
+    ) -> Result<(), String> {
+        self.now = self.now.max(now);
+        if !self.is_armed() {
+            return Err("transmission is not ready".into());
+        }
+        if let Some(reason) = self.target.channel_problem(channel.get()) {
+            return Err(reason);
+        }
+        let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
+        self.scheduler
+            .start(TxJobSpec::OneShot { channel, frame }, &auth, now)
+            .map_err(|error| format!("{error:?}"))?;
+        self.dirty = true;
+        self.collect_events();
+        Ok(())
     }
 
     fn bind(&mut self, row: RowId, job: JobId, channel: ChannelId, dbc: Option<DbcRun>) {

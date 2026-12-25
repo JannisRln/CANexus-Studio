@@ -406,7 +406,8 @@ impl TxGate {
         self.shared.take_disarmed();
     }
 
-    fn endpoint_of(&self, channel: u32) -> Option<TxEndpoint> {
+    /// The transmit endpoint of a desktop channel, `None` if it only receives.
+    pub fn endpoint_of(&self, channel: u32) -> Option<TxEndpoint> {
         self.channels
             .iter()
             .find(|(c, _)| *c == channel)

@@ -143,6 +143,11 @@ fn create_folders(manifest: &Path, registrations: &FolderRegistrations) -> Optio
             .into_iter()
             .map(|failed| format!("Folder {} not created: {}.", failed.folder, failed.error)),
     );
+    if let Err(error) = crate::script_ui::stub::install_for_new_project(directory) {
+        notes.push(format!(
+            "Editor information for scripts not written: {error}."
+        ));
+    }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
@@ -804,9 +809,19 @@ impl ProjectUi {
         &self,
         live: Option<crate::service_link::LiveService>,
         measurement_active: bool,
+        dbcs: &crate::dbc_library::DbcLibrary,
         ctx: &egui::Context,
     ) {
         let mut scripts = self.scripts.borrow_mut();
+        if live.is_some() {
+            scripts.set_channels(crate::service_link::ScriptChannels {
+                // Same order as the desktop channels, see logical_channel_scope.
+                logical: self.open_project().map_or_else(Vec::new, |project| {
+                    project.definition.channels.keys().cloned().collect()
+                }),
+                dbcs: dbcs.snapshot(),
+            });
+        }
         scripts.set_live(live);
         scripts.set_measurement_active(measurement_active);
         scripts.poll(ctx);
@@ -4245,6 +4260,9 @@ mod tests {
         }
         assert!(ui.open_project().unwrap().definition.workspace.is_none());
         // "eds" is registered by the built-in CANopen plugin.
+        for file in ["__init__.pyi", "scripts/canexus.pyi"] {
+            assert!(directory.join("canexus").join(file).is_file(), "{file}");
+        }
         for name in ["pages", "ecus", "dbc", "scripts", "eds"] {
             assert!(directory.join("canexus").join(name).is_dir(), "{name}");
         }

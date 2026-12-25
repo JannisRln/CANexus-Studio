@@ -1624,6 +1624,20 @@ mod tests {
         }
     }
 
+    /// A script frame shares the TX queue with a running XCP session.
+    #[test]
+    fn a_script_sends_during_xcp_without_ending_it() {
+        let mut f = Fixture::new();
+        f.engine.begin_probe(probe(), ms(0));
+        assert!(f.engine.probe_status().busy());
+        f.engine
+            .send_script(probe().channel, frame(0x123, &[1]), ms(1))
+            .unwrap();
+        f.tick(1);
+        assert_eq!(f.accept(1).data(), &[1]);
+        assert!(f.engine.probe_status().busy());
+    }
+
     /// Rows send before and during an XCP session; only a frame on the
     /// session's own request ID ends it (DEV-DEC-083).
     #[test]
