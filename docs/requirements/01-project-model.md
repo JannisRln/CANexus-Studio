@@ -45,6 +45,8 @@ bitrate = 500000
 dbc = ["config/body.dbc", "config/network.dbc"]
 ```
 
+DBC files directly in the project folder and in its optional `dbc/` and `canexus/dbc/` folders are found automatically and need no `resources.dbc` entry until they are assigned to a channel ([DEV-DEC-074](../development/DECISIONS.md)).
+
 The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014](29-adr-014-modular-project-storage.md).
 
 ## Requirements
@@ -61,6 +63,7 @@ The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014
 | REQ-PROJ-008 | P1 | Accepted | External file dependencies, when permitted, are explicitly identified as non-portable. |
 | REQ-PROJ-009 | P1 | Accepted | Project settings can be opened and edited without changing ECU source files. |
 | REQ-PROJ-010 | P1 | Accepted | Optional resource discovery suggests existing resources without silently copying or modifying them. |
+| REQ-PROJ-015 | P1 | Accepted | Creating a project also creates standard folders for project resources (such as DBC files and scripts) and the folders registered by plugins (REQ-PLG-015). The user can switch this off. Folders stay optional: a missing folder is never an error, and existing files are never changed (owner request 2026-12-22, DEV-DEC-075). |
 
 ## Acceptance scenarios
 

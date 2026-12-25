@@ -29,12 +29,11 @@ use canexus_core::{
         subscriptions::{DeliveryMode, Request, RequestedRate},
         MeasurementObjectKey as SignalKey,
     },
-    time::EventTimestamp,
 };
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-    Spacing, TypographyRole,
+    Spacing,
 };
 use eframe::egui;
 
@@ -45,8 +44,8 @@ use crate::{
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        clock_text, sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState,
-        SignalBinding, SignalDisplay,
+        sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
+        SignalDisplay,
     },
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
@@ -145,11 +144,17 @@ fn signal_mask(tokens: &[String], signal: &DbcSignal, doc: Option<&SignalDoc>) -
     )
 }
 
-/// Hover text of a message row: source location, cycle time and the DBC
-/// description (DEV-011), without truncating the description.
+/// Hover text of a message row: source location, J1939 parameter group, cycle
+/// time and the DBC description (DEV-011), without truncating the description.
 #[must_use]
 pub fn message_tooltip(source: &str, message: &DbcMessageRef) -> String {
     let mut text = location_text(source, message.line);
+    if let Some(pgn) = message.pgn {
+        text.push_str(&format!(
+            "\nJ1939 PGN 0x{:04X}; the Trace also decodes other senders if one message fits",
+            pgn.raw()
+        ));
+    }
     if let Some(cycle) = message.cycle_time {
         text.push_str(&format!("\nCycle time {} ms", cycle.as_millis()));
     }
@@ -262,15 +267,14 @@ fn dbc_source(slot: &DbcSlot) -> String {
 
 /// Weak summary text of a message row.
 #[must_use]
-pub fn message_summary(message: &DbcMessageRef, scope: ChannelScope) -> String {
+pub fn message_summary(message: &DbcMessageRef) -> String {
     let mut text = format!(
-        "{} signals, {} bytes, {}",
+        "{} signals · {} bytes",
         message.message.signals.len(),
         message.message.length,
-        scope.label()
     );
     if let Some(cycle) = message.cycle_time {
-        text.push_str(&format!(", {} ms cycle", cycle.as_millis()));
+        text.push_str(&format!(" · {} ms", cycle.as_millis()));
     }
     text
 }
@@ -494,7 +498,7 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
     if matching.next().is_some() {
         return None; // Never guess between duplicate resource identities.
     }
-    let message = slot.entry.message(id)?;
+    let message = slot.entry.frame_message(id)?;
     let signal = message
         .message
         .signals
@@ -506,6 +510,30 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
         &message.message,
         signal,
     ))
+}
+
+/// How a measurement widget presents its signals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayKind {
+    Graphics,
+    Numeric,
+    /// Values of ECU variables with drafts and explicit writes.
+    Calibration,
+}
+
+impl DisplayKind {
+    pub(crate) fn is_plot(self) -> bool {
+        self == Self::Graphics
+    }
+
+    /// Name of the widget type in menus.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Graphics => "Graphics",
+            Self::Numeric => "Numeric",
+            Self::Calibration => "Calibration",
+        }
+    }
 }
 
 /// A project Graphics instance owns its view and portable subscriptions, never a decoder.
@@ -582,13 +610,17 @@ impl GraphicsInstance {
 #[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
-    active: Vec<(Panel, String, bool)>,
+    active: Vec<(Panel, String, DisplayKind)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
 }
 
 impl ProjectGraphics {
-    fn update_active(&mut self, active: Vec<(Panel, String, bool)>, keep: impl Fn(Panel) -> bool) {
+    fn update_active(
+        &mut self,
+        active: Vec<(Panel, String, DisplayKind)>,
+        keep: impl Fn(Panel) -> bool,
+    ) {
         self.instances.retain(|view| keep(view.panel));
         self.active = active;
         if !self
@@ -647,7 +679,7 @@ impl ProjectGraphics {
             let message_matches = slots
                 .iter()
                 .find(|slot| slot.entry.id == key.dbc)
-                .and_then(|slot| slot.entry.message(key.message))
+                .and_then(|slot| slot.entry.frame_message(key.message))
                 .is_some_and(|message| message.message.name == dbc.message);
             if !message_matches {
                 return Err("The selected DBC message has changed.");
@@ -709,7 +741,7 @@ impl ProjectGraphics {
             let delivery = if self
                 .active
                 .iter()
-                .any(|(panel, _, numeric)| *panel == view.panel && *numeric)
+                .any(|(panel, _, kind)| *panel == view.panel && !kind.is_plot())
             {
                 DeliveryMode::Latest
             } else {
@@ -1444,7 +1476,7 @@ impl SignalWorkspace {
                 for meta in catalog {
                     let detail = meta.key.as_xcp().map_or_else(
                         || meta.key.source_label(),
-                        |key| format!("{} ch{}", key.source_label(), key.channel().get()),
+                        |key| format!("{} · {}", key.source_label(), channel_label(key.channel())),
                     );
                     let drag = binding_for_key(self.library.slots(), &meta.key).map(|binding| {
                         DragPayload::Measurement {
@@ -1572,27 +1604,7 @@ impl SignalWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         self.load_controls(ui);
-        if let Some(graphics) = &mut self.project_graphics {
-            let title = graphics
-                .active
-                .iter()
-                .find(|(panel, _, _)| Some(*panel) == graphics.target)
-                .map_or("No measurement widget on this page", |(_, title, _)| {
-                    title.as_str()
-                });
-            ui.horizontal(|ui| {
-                ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
-                    for (panel, title, _) in &graphics.active {
-                        ui.selectable_value(&mut graphics.target, Some(*panel), title);
-                    }
-                })
-                .response
-                .on_hover_text(format!(
-                    "Signal checkboxes edit the selected measurement widget. \
-                     Shared decoder budget: {MAX_OBJECTS} distinct signals."
-                ));
-            });
-        } else {
+        if self.project_graphics.is_none() {
             self.show_pending_bindings(ui);
         }
         let latest = self.latest_views();
@@ -1605,33 +1617,14 @@ impl SignalWorkspace {
                 &mut self.search,
                 "name, source, ID, unit, value label",
             );
-            ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
+            if let Some(graphics) = &mut self.project_graphics {
+                target_combo(ui, graphics);
+            }
+            ui.spacing_mut().item_spacing.x = Spacing::GutterLg.points();
+            ui.weak(format!("{selected} of {MAX_SELECTED} signals shown"))
+                .on_hover_text("Signals in the measurement widgets of this project.");
+            self.decoder_status(ui);
         });
-        if let Some(hub) = &self.hub {
-            // Decoder counters stay one compact line; details are in the hover.
-            let c = hub.counters();
-            let details = format!(
-                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
-                c.decoded_samples,
-                c.evicted_samples,
-                c.queue_dropped_frames,
-                c.queue_dropped_samples,
-                c.provider_dropped_samples,
-                c.foreign_samples,
-                c.decode_errors,
-                c.out_of_order,
-                c.clock_mismatch
-            );
-            let issues = decoder_issue_count(&c);
-            ui.horizontal(|ui| {
-                ui.weak(format!("Decoded {}", c.decoded_samples))
-                    .on_hover_text(&details);
-                if issues != 0 {
-                    ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
-                        .on_hover_text(&details);
-                }
-            });
-        }
         if let Some(message) = &self.message {
             ui.label(message);
         }
@@ -1734,6 +1727,32 @@ impl SignalWorkspace {
         self.apply(actions);
     }
 
+    /// Decoder counters in one compact text; details are in the hover.
+    fn decoder_status(&self, ui: &mut egui::Ui) {
+        if let Some(hub) = &self.hub {
+            let c = hub.counters();
+            let details = format!(
+                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
+                c.decoded_samples,
+                c.evicted_samples,
+                c.queue_dropped_frames,
+                c.queue_dropped_samples,
+                c.provider_dropped_samples,
+                c.foreign_samples,
+                c.decode_errors,
+                c.out_of_order,
+                c.clock_mismatch
+            );
+            let issues = decoder_issue_count(&c);
+            ui.weak(format!("Decoded {}", c.decoded_samples))
+                .on_hover_text(&details);
+            if issues != 0 {
+                ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
+                    .on_hover_text(&details);
+            }
+        }
+    }
+
     fn load_controls(&mut self, ui: &mut egui::Ui) {
         let mut load_file = false;
         let mut load_demo = false;
@@ -1800,8 +1819,8 @@ impl SignalWorkspace {
                 let target = graphics
                     .active
                     .iter()
-                    .find(|(panel, _, numeric)| !numeric && Some(*panel) == graphics.target)
-                    .or_else(|| graphics.active.iter().find(|(_, _, numeric)| !numeric))
+                    .find(|(panel, _, kind)| kind.is_plot() && Some(*panel) == graphics.target)
+                    .or_else(|| graphics.active.iter().find(|(_, _, kind)| kind.is_plot()))
                     .map(|(panel, _, _)| *panel);
                 if let Some(view) = graphics
                     .instances
@@ -1858,7 +1877,7 @@ impl SignalWorkspace {
     pub(crate) fn install_project_graphics(
         &mut self,
         views: Vec<(Panel, PlotPreferences)>,
-        active: Vec<(Panel, String, bool)>,
+        active: Vec<(Panel, String, DisplayKind)>,
         keep: impl Fn(Panel) -> bool,
         preserve: bool,
     ) {
@@ -1882,7 +1901,7 @@ impl SignalWorkspace {
 
     pub(crate) fn update_project_graphics(
         &mut self,
-        active: Vec<(Panel, String, bool)>,
+        active: Vec<(Panel, String, DisplayKind)>,
         keep: impl Fn(Panel) -> bool,
     ) {
         if let Some(graphics) = &mut self.project_graphics {
@@ -1925,13 +1944,15 @@ impl SignalWorkspace {
     /// Typed signal targets dragged from a Trace signal line (REQ-TRACE-072).
     /// They name their DBC file, message and signal, so they are validated
     /// against the current library instead of an Explorer revision; frame
-    /// targets are refused and a refusal changes nothing.
+    /// targets are refused and a refusal changes nothing. `frame` is the
+    /// identifier of the Trace line.
     fn add_trace_signal_targets(
         &mut self,
         panel: Panel,
+        frame: CanId,
         targets: &[Target],
     ) -> Result<(), &'static str> {
-        let targets = trace_signal_bindings(targets)?;
+        let targets = trace_signal_bindings(frame, targets)?;
         self.apply_graphics_targets(panel, &targets)
     }
 
@@ -1943,9 +1964,9 @@ impl SignalWorkspace {
     }
 
     /// Adds signals chosen in a Trace menu; same checks and notice as a drop.
-    pub(crate) fn add_from_trace(&mut self, panel: Panel, targets: Vec<Target>) {
-        let result = self.add_trace_signal_targets(panel, &targets);
-        self.report_drop(panel, &DragPayload::Add(targets), result);
+    pub(crate) fn add_from_trace(&mut self, panel: Panel, frame: CanId, targets: Vec<Target>) {
+        let result = self.add_trace_signal_targets(panel, frame, &targets);
+        self.report_drop(panel, &DragPayload::Signals { frame, targets }, result);
     }
 
     /// Shows the outcome of a drop or menu action in the destination widget.
@@ -2081,6 +2102,42 @@ impl SignalWorkspace {
         self.install_graphics_bindings(panel, bindings)
     }
 
+    /// Gives shown ECU signals their current identity, keeping their order,
+    /// visibility and scale. Returns whether something changed.
+    pub(crate) fn follow_routes(&mut self, routes: &crate::project_pages::Routes) -> bool {
+        let Some((graphics, hub)) = self.project_graphics.as_mut().zip(self.hub.as_ref()) else {
+            return false;
+        };
+        let mut changed = false;
+        for view in &mut graphics.instances {
+            for index in 0..view.bindings.len() {
+                let SignalBinding::Xcp(binding) = &view.bindings[index] else {
+                    continue;
+                };
+                let Some(current) = binding.resolve().and_then(|key| routes.follow(&key)) else {
+                    continue;
+                };
+                let current = SignalBinding::Xcp(current.binding());
+                let old = view.bindings[index].clone();
+                changed = true;
+                if let Some(display) = view.display.remove(&old) {
+                    view.display.entry(current.clone()).or_insert(display);
+                }
+                view.bindings[index] = current;
+            }
+            let mut seen = Vec::new();
+            view.bindings.retain(|binding| {
+                let new = !seen.contains(binding);
+                seen.push(binding.clone());
+                new
+            });
+        }
+        if changed {
+            graphics.reconcile(self.library.slots(), Some(hub));
+        }
+        changed
+    }
+
     /// Moves (or copies) a shown signal to another plot or value display,
     /// with its visibility and Y scale. Nothing changes on an error.
     fn transfer_binding(
@@ -2153,7 +2210,7 @@ impl SignalWorkspace {
     /// Notice after a successful drop of `payload`.
     fn drop_success(payload: &DragPayload) -> &'static str {
         match payload {
-            DragPayload::Add(targets)
+            DragPayload::Signals { targets, .. }
                 if targets
                     .iter()
                     .any(|target| target.dbc.as_ref().is_some_and(|dbc| dbc.scope.is_none())) =>
@@ -2198,8 +2255,9 @@ impl SignalWorkspace {
                                     .map(|_| ())
                             })
                     }
-                    DragPayload::Add(targets) => {
-                        trace_signal_bindings(targets).and_then(|targets| {
+                    DragPayload::Add(_) => Err(FRAMES_REFUSED),
+                    DragPayload::Signals { frame, targets } => {
+                        trace_signal_bindings(*frame, targets).and_then(|targets| {
                             self.project_graphics
                                 .as_ref()
                                 .ok_or("Project measurement widgets are unavailable.")
@@ -2268,7 +2326,10 @@ impl SignalWorkspace {
                     generation,
                     revision,
                 } => self.add_graphics_targets(panel, targets, *generation, *revision),
-                DragPayload::Add(targets) => self.add_trace_signal_targets(panel, targets),
+                DragPayload::Add(_) => Err(FRAMES_REFUSED),
+                DragPayload::Signals { frame, targets } => {
+                    self.add_trace_signal_targets(panel, *frame, targets)
+                }
                 DragPayload::Measurement {
                     binding,
                     generation,
@@ -2301,10 +2362,11 @@ impl SignalWorkspace {
     /// Draws notices, unresolved bindings and the plot or numeric view.
     fn show_graphics_body(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
-        let numeric = graphics
+        let kind = graphics
             .active
             .iter()
-            .any(|(id, _, numeric)| *id == panel && *numeric);
+            .find(|(id, ..)| *id == panel)
+            .map_or(DisplayKind::Graphics, |(_, _, kind)| *kind);
         let view = graphics
             .instances
             .iter_mut()
@@ -2329,9 +2391,10 @@ impl SignalWorkspace {
         };
         let mut add = false;
         let mut dragged = None;
-        let (removed, request) = if numeric {
-            show_numeric(
+        let (removed, request) = if !kind.is_plot() {
+            crate::value_table::show(
                 ui,
+                kind,
                 hub,
                 &view.resolved,
                 self.library.slots(),
@@ -2550,7 +2613,7 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
         return false;
     };
     let source = key.source_label();
-    let channel = format!("ch{} channel {}", key.channel().get(), key.channel().get());
+    let channel = format!("ch{} {}", key.channel().get(), channel_label(key.channel()));
     let route = format!(
         "0x{:X} 0x{:X}",
         key.request_id().raw(),
@@ -2569,88 +2632,6 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
     ) == full_mask(query.len())
 }
 
-/// A latest-value projection contains no historical sample copies.
-struct NumericRow {
-    key: SignalKey,
-    name: String,
-    bus: String,
-    value: String,
-    raw: String,
-    freshness: Freshness,
-    valid: bool,
-    age_s: Option<f64>,
-    sample: Option<(RawEventId, f64)>,
-    timestamp: Option<(EventTimestamp, f64)>,
-}
-
-fn numeric_rows(
-    state: &crate::signal_store::StoreState,
-    keys: &HashSet<SignalKey>,
-    precision: Option<usize>,
-) -> Vec<NumericRow> {
-    let mut rows = Vec::new();
-    let xcp = state.xcp_catalog();
-    for meta in state
-        .selection()
-        .iter()
-        .filter(|meta| keys.contains(&meta.key))
-    {
-        let start = rows.len();
-        let name = format!("{}.{}", meta.message_name, meta.key.name());
-        for series in state
-            .series()
-            .iter()
-            .filter(|series| series.meta.key == meta.key)
-        {
-            let age_s = state.effective_age(series);
-            let sample = series.latest().copied();
-            let unit = xcp
-                .iter()
-                .find(|entry| entry.key == series.meta.key)
-                .map_or(series.meta.unit.as_str(), |entry| entry.unit.as_str());
-            let value = sample.map_or_else(
-                || "no data".to_owned(),
-                |sample| sample_text(series, &sample, unit, precision),
-            );
-            rows.push(NumericRow {
-                key: meta.key.clone(),
-                name: name.clone(),
-                bus: series.bus.label(),
-                value,
-                raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
-                freshness: state.freshness(series),
-                valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
-                age_s,
-                sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
-                timestamp: sample.map(|sample| (sample.observation.timestamp, sample.t)),
-            });
-        }
-        if rows.len() == start {
-            rows.push(NumericRow {
-                key: meta.key.clone(),
-                name,
-                bus: String::new(),
-                value: if state.object_available(&meta.key) {
-                    "no data".into()
-                } else {
-                    "unavailable".into()
-                },
-                raw: String::new(),
-                freshness: if state.object_available(&meta.key) {
-                    Freshness::NoData
-                } else {
-                    Freshness::Unavailable
-                },
-                valid: false,
-                age_s: None,
-                sample: None,
-                timestamp: None,
-            });
-        }
-    }
-    rows
-}
-
 /// The "+ Signal" button of a plot or value display toolbar.
 pub(crate) fn add_signal_button(ui: &mut egui::Ui) -> bool {
     ds::button(ui, ButtonKind::Primary, "+ Signal", true)
@@ -2658,152 +2639,52 @@ pub(crate) fn add_signal_button(ui: &mut egui::Ui) -> bool {
         .clicked()
 }
 
-fn show_numeric(
-    ui: &mut egui::Ui,
-    hub: &SignalHub,
-    keys: &HashSet<SignalKey>,
-    slots: &[DbcSlot],
-    precision: &mut Option<usize>,
-    add: &mut bool,
-    dragged: &mut Option<SignalKey>,
-) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
-    design_system::native_scope(ui, |ui| {
-        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            *add = add_signal_button(ui);
-            ui.separator();
-            ui.label("Latest decoded values");
-            let mut automatic = precision.is_none();
-            ds::checkbox(ui, &mut automatic, "Auto precision");
-            if automatic {
-                *precision = None;
-            } else {
-                let mut digits = precision.unwrap_or(3);
-                ds::numeric_field(
-                    ui,
-                    "Decimals",
-                    egui::DragValue::new(&mut digits).range(0..=9),
-                );
-                *precision = Some(digits);
-            }
-        });
-        let (generation, rows) = hub.with_state(|state| {
-            (
-                state.data_generation(),
-                numeric_rows(state, keys, *precision),
-            )
-        });
-        let mut removed = Vec::new();
-        let mut inspect = None;
-        if rows.is_empty() {
-            ds::empty_state(
-                ui,
-                "No signals yet. Choose + Signal, or drop signals from an explorer here.",
-            );
-        }
-        let tokens = design_system::theme_for(ui.visuals());
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for row in rows {
-                let source = slots
-                    .iter()
-                    .find(|slot| Some(slot.entry.id) == row.key.dbc_source());
-                egui::Frame::new()
-                    .fill(tokens.surface_container_lowest)
-                    .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
-                    .corner_radius(design_system::Radius::Xs.corner())
-                    .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width().max(0.0));
-                        ui.horizontal_wrapped(|ui| {
-                            let id = ui.scope_id().with(("numeric-drag", &row.key, &row.bus));
-                            let name = ui
-                                .add(
-                                    egui::Label::new(egui::RichText::new(&row.name).strong())
-                                        .selectable(false),
-                                )
-                                .on_hover_text(
-                                    "Drag to another plot or value display to move; hold Ctrl to copy",
-                                );
-                            if ui.interact(name.rect, id, egui::Sense::drag()).drag_started() {
-                                *dragged = Some(row.key.clone());
-                            }
-                            ui.label(
-                                egui::RichText::new(&row.value)
-                                    .font(TypographyRole::MonoMd.font())
-                                    .strong(),
-                            );
-                            match row.freshness {
-                                Freshness::Fresh if row.valid => {
-                                    ds::status(ui, StatusKind::Neutral, "Fresh");
-                                }
-                                Freshness::Fresh => {}
-                                Freshness::Stale => {
-                                    ds::status(ui, StatusKind::Warning, "Stale");
-                                }
-                                // The value text already says "no data" or
-                                // "unavailable"; never repeat it.
-                                Freshness::NoData if row.value != "no data" => {
-                                    ds::status(ui, StatusKind::Neutral, "No data");
-                                }
-                                Freshness::Unavailable if row.value != "unavailable" => {
-                                    ds::status(ui, StatusKind::Warning, "Unavailable");
-                                }
-                                Freshness::NoData | Freshness::Unavailable => {}
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(slot) = source {
-                                ui.weak(&slot.entry.label);
-                                ui.weak(slot.scope.label());
-                            } else if row.key.dbc_source().is_none() {
-                                ui.weak(row.key.source_label());
-                            } else {
-                                ds::status(ui, StatusKind::Error, "Missing database");
-                            }
-                            if !row.bus.is_empty() {
-                                ui.weak(&row.bus);
-                            }
-                            if let Some(age) = row.age_s {
-                                ui.weak(format!("age {age:.3} s"));
-                            }
-                            if !row.raw.is_empty() {
-                                ui.monospace(format!("Raw: {}", row.raw));
-                            }
-                            if let Some((timestamp, time)) = row.timestamp {
-                                ui.monospace(format!(
-                                    "sample {time:.6} s · clock {} · {:?}",
-                                    timestamp.domain.get(),
-                                    timestamp.quality
-                                ))
-                                .on_hover_text(clock_text(timestamp));
-                                if timestamp.quality
-                                    == canexus_core::time::TimestampQuality::Discontinuous
-                                {
-                                    ds::status(ui, StatusKind::Warning, "Clock discontinuity");
-                                }
-                            }
-                            if let Some((id, _)) = row.sample {
-                                if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true)
-                                    .clicked()
-                                {
-                                    inspect = Some((generation, id));
-                                }
-                            }
-                            if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
-                                removed.push(row.key);
-                            }
-                        });
-                    });
-            }
-        });
-        (removed, inspect)
-    })
-    .inner
-}
-
 /// Offers `.dbc` files only.
 pub(crate) const DBC_FILTER: FileFilter = FileFilter {
     extensions: &["dbc"],
 };
+
+/// Channel name as in the Trace, `CAN 1` for channel 0.
+fn channel_label(channel: canexus_core::event::ChannelId) -> String {
+    ChannelScope::Channel(channel.get()).label()
+}
+
+/// Measurement widget that the signal checkboxes edit.
+fn target_combo(ui: &mut egui::Ui, graphics: &mut ProjectGraphics) {
+    let title = graphics
+        .active
+        .iter()
+        .find(|(panel, _, _)| Some(*panel) == graphics.target)
+        .map_or("No measurement widget on this page", |(_, title, _)| {
+            title.as_str()
+        });
+    ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
+        for (panel, title, _) in &graphics.active {
+            ui.selectable_value(&mut graphics.target, Some(*panel), title);
+        }
+    })
+    .response
+    .on_hover_text(format!(
+        "Signal checkboxes edit the selected measurement widget. \
+         Shared decoder budget: {MAX_OBJECTS} distinct signals."
+    ));
+}
+
+/// Least width of the CAN ID column. Extended IDs are wider and line up with
+/// each other.
+const MESSAGE_ID_WIDTH: f32 = 56.0;
+
+/// Chevron that expands or collapses the row it leads.
+fn row_toggle(ui: &mut egui::Ui, expanded: bool, name: &str) -> bool {
+    let side = ui.spacing().interact_size.y;
+    let (_, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    crate::trace_signals::paint_disclosure(ui, &response, expanded);
+    let action = if expanded { "Collapse" } else { "Expand" };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{action} {name}"))
+    });
+    response.on_hover_text("Expand or collapse").clicked()
+}
 
 fn scope_combo(
     ui: &mut egui::Ui,
@@ -2819,7 +2700,7 @@ fn scope_combo(
                 ui.selectable_value(
                     scope,
                     ChannelScope::Channel(channel),
-                    format!("channel {channel}"),
+                    ChannelScope::Channel(channel).label(),
                 );
             }
         })
@@ -2864,8 +2745,13 @@ fn row_ui(
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
+            let expanded = matches!(
+                rows.get(index + 1),
+                Some(Row::Message(s, _) | Row::Diagnostic(s, _)) if *s == slot_index
+            );
             dbc_header(
                 ui,
+                expanded,
                 slot_index,
                 slot,
                 slots.len(),
@@ -2900,15 +2786,7 @@ fn row_ui(
                 rows.get(index + 1),
                 Some(Row::Signal(s, m, _)) if *s == slot_index && *m == message_index
             );
-            if ds::button(
-                ui,
-                ButtonKind::Quiet,
-                if expanded { "−" } else { "+" },
-                true,
-            )
-            .on_hover_text("Expand or collapse")
-            .clicked()
-            {
+            if row_toggle(ui, expanded, &message_ref.message.name) {
                 actions.push(Action::ToggleMessage(id, message_ref.can_id));
             }
             let ext = if message_ref.can_id.is_extended() {
@@ -2916,7 +2794,11 @@ fn row_ui(
             } else {
                 ""
             };
-            ui.strong(format!("0x{:X}{ext}", message_ref.can_id.raw()));
+            // A fixed ID column, so the names line up.
+            let id_text = format!("0x{:X}{ext}", message_ref.can_id.raw());
+            let left = ui.cursor().left();
+            ui.monospace(id_text);
+            ui.add_space((left + MESSAGE_ID_WIDTH - ui.cursor().left()).max(0.0));
             let response = ui
                 .add(
                     egui::Button::selectable(selection.contains(index), &message_ref.message.name)
@@ -2926,8 +2808,9 @@ fn row_ui(
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
             });
-            ui.weak(message_summary(message_ref, slot.scope));
+            ui.weak(message_summary(message_ref));
             if let Some(description) = &message_ref.description {
+                ui.add_space(Spacing::GutterMd.points());
                 ui.weak(first_line(description))
                     .on_hover_text(&**description);
             }
@@ -3025,8 +2908,10 @@ fn row_ui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dbc_header(
     ui: &mut egui::Ui,
+    expanded: bool,
     index: usize,
     slot: &DbcSlot,
     count: usize,
@@ -3034,11 +2919,7 @@ fn dbc_header(
     project_owned: bool,
 ) {
     let id = slot.entry.id;
-    if ui
-        .small_button("[+/-]")
-        .on_hover_text("Expand or collapse")
-        .clicked()
-    {
+    if row_toggle(ui, expanded, &slot.entry.label) {
         actions.push(Action::ToggleDbc(id.get()));
     }
     let mut enabled = slot.enabled;
@@ -3059,45 +2940,22 @@ fn dbc_header(
         |path| path.display().to_string(),
     );
     ui.weak(format!(
-        "{} messages, {} signals",
+        "{} messages · {} signals",
         slot.entry.messages.len(),
         slot.entry.signal_count()
     ))
     .on_hover_text(format!("Source file: {source}"));
+    ui.add_space(Spacing::GutterMd.points());
     let mut scope = slot.scope;
     if project_owned {
         ui.weak(slot.scope.label())
             .on_hover_text("Manage assignments in Database");
-    } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
-        actions.push(Action::SetScope(id, scope));
-    }
-    if ui
-        .add_enabled(
-            !project_owned && index > 0,
-            small_icon_button(ToolbarIcon::ArrowUp, "Up"),
-        )
-        .on_hover_text("Higher priority wins ID collisions")
-        .clicked()
-    {
-        actions.push(Action::MoveUp(id));
-    }
-    if ui
-        .add_enabled(
-            !project_owned && index + 1 < count,
-            small_icon_button(ToolbarIcon::ArrowDown, "Down"),
-        )
-        .clicked()
-    {
-        actions.push(Action::MoveDown(id));
-    }
-    if ui
-        .add_enabled(
-            !project_owned,
-            small_icon_button(ToolbarIcon::Delete, "Remove"),
-        )
-        .clicked()
-    {
-        actions.push(Action::Remove(id));
+    } else {
+        if scope_combo(ui, ("scope", id.get()), &mut scope) {
+            actions.push(Action::SetScope(id, scope));
+        }
+        // Project DBCs are ordered and removed in the Database widget.
+        dbc_order_controls(ui, index, id, count, actions);
     }
     let diagnostics = slot.entry.diagnostics.len();
     if diagnostics > 0 || slot.entry.lossy_text {
@@ -3119,6 +2977,38 @@ fn dbc_header(
                 "unknown text encoding: some characters replaced",
             );
         }
+    }
+}
+
+/// Priority and removal of a manually loaded DBC.
+fn dbc_order_controls(
+    ui: &mut egui::Ui,
+    index: usize,
+    id: DbcSourceId,
+    count: usize,
+    actions: &mut Vec<Action>,
+) {
+    if ui
+        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .on_hover_text("Higher priority wins ID collisions")
+        .clicked()
+    {
+        actions.push(Action::MoveUp(id));
+    }
+    if ui
+        .add_enabled(
+            index + 1 < count,
+            small_icon_button(ToolbarIcon::ArrowDown, "Down"),
+        )
+        .clicked()
+    {
+        actions.push(Action::MoveDown(id));
+    }
+    if ui
+        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .clicked()
+    {
+        actions.push(Action::Remove(id));
     }
 }
 
@@ -3154,18 +3044,23 @@ fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
         .saturating_add(counters.discontinuities)
 }
 
+const FRAMES_REFUSED: &str = "Drop decoded signals, not frames.";
+
 /// Graphics/Numeric bindings of typed signal targets dragged from Trace
 /// (REQ-TRACE-072). A Trace line carries the channel the frame was observed
-/// on; the binding uses the DBC signal identity and its channel scope, the
-/// same identity the Signal Explorer offers. Frames are refused.
-fn trace_signal_bindings(targets: &[Target]) -> Result<Vec<Target>, &'static str> {
+/// on; the binding uses the DBC channel scope, as in the Signal Explorer. The
+/// identifier is that of the observed `frame`: a J1939 definition may match
+/// several senders, and each one is its own series. Frames are refused.
+fn trace_signal_bindings(frame: CanId, targets: &[Target]) -> Result<Vec<Target>, &'static str> {
     if targets.is_empty() || !targets.iter().all(Target::is_signal) {
-        return Err("Drop decoded signals, not frames.");
+        return Err(FRAMES_REFUSED);
     }
     Ok(targets
         .iter()
         .map(|target| {
             let mut target = target.clone();
+            target.id = frame.raw();
+            target.extended = frame.is_extended();
             if let Some(dbc) = &target.dbc {
                 target.channel = dbc.scope;
             }
@@ -3235,6 +3130,7 @@ impl SignalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value_table::numeric_rows;
 
     #[test]
     fn decoder_issues_exclude_normal_ring_eviction() {
@@ -3367,10 +3263,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         assert!(tooltip.starts_with(&format!("Defined in demo, line {}", engine.line)));
         assert!(tooltip.contains("Cycle time 300 ms"));
         assert!(tooltip.contains("Engine status of the demo ECU"));
-        assert_eq!(
-            message_summary(engine, ChannelScope::All),
-            "2 signals, 2 bytes, all channels, 300 ms cycle"
-        );
+        assert_eq!(message_summary(engine), "2 signals · 2 bytes · 300 ms");
         // Signal docs follow the signal order of the message.
         let throttle = engine.signal_doc(0).unwrap();
         assert!(throttle.line > engine.line);
@@ -3547,7 +3440,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let saved = workspace.plot_preferences();
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
-        let active = vec![(a, "A".into(), false), (b, "B".into(), false)];
+        let active = vec![
+            (a, "A".into(), DisplayKind::Graphics),
+            (b, "B".into(), DisplayKind::Graphics),
+        ];
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, saved)],
             active.clone(),
@@ -3632,7 +3528,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let b = Panel::ProjectWidget(2);
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, decoded)],
-            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            vec![
+                (a, "Graphics".into(), DisplayKind::Graphics),
+                (b, "Numeric".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -3668,7 +3567,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let panel = Panel::ProjectWidget(1);
         workspace.install_project_graphics(
             vec![(panel, PlotPreferences::default())],
-            vec![(panel, "Numeric".into(), true)],
+            vec![(panel, "Numeric".into(), DisplayKind::Numeric)],
             |_| true,
             false,
         );
@@ -3802,9 +3701,9 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (c, PlotPreferences::default()),
             ],
             vec![
-                (a, "Graphics A".into(), false),
-                (b, "Graphics B".into(), false),
-                (c, "Numeric".into(), true),
+                (a, "Graphics A".into(), DisplayKind::Graphics),
+                (b, "Graphics B".into(), DisplayKind::Graphics),
+                (c, "Numeric".into(), DisplayKind::Numeric),
             ],
             |_| true,
             false,
@@ -3933,15 +3832,21 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         hub.with_state(|state| {
             let rows = numeric_rows(state, &keys, Some(2));
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].value, "42.50 rpm");
+            assert_eq!(
+                (rows[0].value.as_str(), rows[0].unit.as_str()),
+                ("42.50", "rpm")
+            );
             assert!(rows[0].raw.starts_with("18446744073709551615"));
             assert_eq!(rows[0].timestamp.unwrap().0, event.timestamp);
         });
-        workspace.update_project_graphics(vec![(c, "Numeric".into(), true)], |panel| panel == c);
+        workspace
+            .update_project_graphics(vec![(c, "Numeric".into(), DisplayKind::Numeric)], |panel| {
+                panel == c
+            });
         assert_eq!(workspace.selected_count(), 1);
         workspace.hub.as_ref().unwrap().with_state(|state| {
             assert_eq!(state.series()[0].len(), 1);
-            assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50 rpm");
+            assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50");
         });
         // The verified firmware names enum values of a saved selection.
         feed.submit_xcp(XcpBatch {
@@ -3989,7 +3894,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         other.follow_window = 10.0;
         workspace.install_project_graphics(
             vec![(a, saved.clone()), (b, other.clone())],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4025,7 +3933,9 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let preferences = workspace.project_graphics_preferences();
         assert_eq!(preferences[0].1.bindings.len(), 1);
         assert_eq!(preferences[1].1.bindings.len(), 2);
-        workspace.update_project_graphics(vec![(b, "B".into(), true)], |panel| panel == b);
+        workspace.update_project_graphics(vec![(b, "B".into(), DisplayKind::Numeric)], |panel| {
+            panel == b
+        });
         assert_eq!(workspace.selected_count(), 2);
         assert_eq!(
             workspace
@@ -4049,7 +3959,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let (a, b) = (Panel::ProjectWidget(1), Panel::ProjectWidget(2));
         workspace.install_project_graphics(
             vec![(a, saved), (b, PlotPreferences::default())],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4103,7 +4016,10 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (a, PlotPreferences::default()),
                 (b, PlotPreferences::default()),
             ],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
@@ -4159,23 +4075,27 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 (a, PlotPreferences::default()),
                 (b, PlotPreferences::default()),
             ],
-            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            vec![
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric),
+            ],
             |_| true,
             false,
         );
         // As a Trace signal line builds them: the observed channel 0.
-        let (signal, frame) = {
+        let (id, signal, frame) = {
             let slot = &workspace.library.slots()[0];
             let message = &slot.entry.messages[0];
             let name = &message.message.signals[0].name;
             (
+                message.can_id,
                 Target::from_dbc(slot, message.can_id, Some(name), Some(0)).unwrap(),
                 Target::from_dbc(slot, message.can_id, None, Some(0)).unwrap(),
             )
         };
         // No Explorer revision is needed; the binding uses the DBC scope.
         workspace
-            .add_trace_signal_targets(b, std::slice::from_ref(&signal))
+            .add_trace_signal_targets(b, id, std::slice::from_ref(&signal))
             .unwrap();
         let preferences = workspace.project_graphics_preferences();
         assert!(
@@ -4192,9 +4112,12 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         // The Trace menu takes the same path and reports in the widget.
         assert_eq!(
             workspace.measurement_widgets(),
-            [(a, "A".into(), false), (b, "B".into(), true)]
+            [
+                (a, "A".into(), DisplayKind::Graphics),
+                (b, "B".into(), DisplayKind::Numeric)
+            ]
         );
-        workspace.add_from_trace(b, vec![signal.clone()]);
+        workspace.add_from_trace(b, id, vec![signal.clone()]);
         assert_eq!(
             workspace.project_graphics_preferences(),
             preferences,
@@ -4207,7 +4130,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 .map(|(kind, _)| *kind)
         };
         assert_eq!(notice(&workspace, 1), Some(StatusKind::Success));
-        workspace.add_from_trace(a, vec![frame.clone()]);
+        workspace.add_from_trace(a, id, vec![frame.clone()]);
         assert_eq!(notice(&workspace, 0), Some(StatusKind::Error));
 
         // Frames, empty and unknown signals are refused and change nothing.
@@ -4221,13 +4144,80 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 missing
             }],
         ] {
-            assert!(workspace.add_trace_signal_targets(a, &refused).is_err());
+            assert!(workspace.add_trace_signal_targets(a, id, &refused).is_err());
         }
         assert_eq!(workspace.project_graphics_preferences(), preferences);
-        assert!(
-            SignalWorkspace::drop_success(&DragPayload::Add(vec![signal]))
-                .starts_with("Signal bindings updated")
+        assert!(SignalWorkspace::drop_success(&DragPayload::Signals {
+            frame: id,
+            targets: vec![signal],
+        })
+        .starts_with("Signal bindings updated"));
+    }
+
+    #[test]
+    fn a_j1939_signal_from_the_trace_binds_the_observed_sender() {
+        const DBC: &str =
+            "BO_ 2565866496 Eec1: 8 ECU\n SG_ Speed : 0|8@1+ (2,0) [0|500] \"rpm\" ECU\n\n\
+            BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n";
+        let mut workspace = SignalWorkspace::new();
+        let id = workspace.library.allocate_id();
+        let entry = crate::dbc_library::import_text(id, "j1939".into(), None, DBC, false).unwrap();
+        workspace.library.add(entry, ChannelScope::All).unwrap();
+        workspace.publish();
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, PlotPreferences::default())],
+            vec![(panel, "Numeric".into(), DisplayKind::Numeric)],
+            |_| true,
+            false,
         );
+        let [defined, other] = [0x18F0_0400, 0x0CF0_0421].map(|id| CanId::extended(id).unwrap());
+        // Both Trace lines carry the target of the DBC definition.
+        let target = Target::from_dbc(
+            &workspace.library.slots()[0],
+            defined,
+            Some("Speed"),
+            Some(0),
+        )
+        .unwrap();
+        for frame in [defined, other, other] {
+            workspace.add_from_trace(panel, frame, vec![target.clone()]);
+        }
+        let bindings = workspace.project_graphics_preferences()[0]
+            .1
+            .bindings
+            .clone();
+        let messages: Vec<_> = bindings
+            .iter()
+            .map(|binding| match binding {
+                SignalBinding::Dbc(dbc) => dbc.can_id().unwrap(),
+                _ => panic!("expected DBC binding"),
+            })
+            .collect();
+        assert_eq!(messages, [defined, other]);
+
+        // Both resolve to the same definition and stay distinguishable.
+        let slots = workspace.library.slots();
+        let mut state = crate::signal_store::StoreState::new(4);
+        state.set_dbc(workspace.library.snapshot());
+        let mut keys = HashSet::new();
+        for binding in &bindings {
+            let meta = resolve_binding(slots, binding).unwrap();
+            assert_eq!(binding_for_key(slots, &meta.key).as_ref(), Some(binding));
+            keys.insert(meta.key.clone());
+            state.select(meta).unwrap();
+        }
+        let names: Vec<_> = numeric_rows(&state, &keys, None)
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["Eec1.Speed", "Eec1.Speed (0xCF00421x)"]);
+
+        // An identifier of another parameter group is refused.
+        let foreign = CanId::extended(0x18FE_F121).unwrap();
+        assert!(workspace
+            .add_trace_signal_targets(panel, foreign, &[target])
+            .is_err());
     }
 
     #[test]
@@ -4239,11 +4229,16 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let saved = workspace.plot_preferences();
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
+        let c = Panel::ProjectWidget(3);
         let mut numeric = saved.clone();
         numeric.numeric_precision = Some(3);
         workspace.install_project_graphics(
-            vec![(a, saved), (b, numeric)],
-            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            vec![(a, saved.clone()), (b, numeric), (c, saved)],
+            vec![
+                (a, "Graphics".into(), DisplayKind::Graphics),
+                (b, "Numeric".into(), DisplayKind::Numeric),
+                (c, "Calibration".into(), DisplayKind::Calibration),
+            ],
             |_| true,
             false,
         );
@@ -4261,7 +4256,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 for scale in [1.0, 1.5, 2.0] {
                     ctx.set_pixels_per_point(scale);
                     for width in [320.0, 960.0] {
-                        for panel in [None, Some(a), Some(b)] {
+                        for panel in [None, Some(a), Some(b), Some(c)] {
                             let input = egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
                                     egui::Pos2::ZERO,

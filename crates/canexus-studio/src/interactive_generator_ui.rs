@@ -183,9 +183,8 @@ pub struct Status {
     pub cancelled: u64,
     pub missed_slots: u64,
     pub evidence_incomplete: bool,
+    /// The payload the worker accepted, when it differs from the draft.
     pub effective_payload: Option<String>,
-    pub requested_revision: Option<u64>,
-    pub effective_revision: Option<u64>,
     pub timestamp_quality: Option<String>,
     pub error: Option<String>,
     /// Host scheduler lateness; never presented as measured bus jitter.
@@ -218,7 +217,8 @@ pub struct Message {
 pub struct Channel {
     pub key: String,
     pub label: String,
-    pub ready: bool,
+    /// Why frames cannot be sent on it now; `None` when it is ready.
+    pub problem: Option<String>,
 }
 
 /// A DBC choice from an already loaded resource catalog.
@@ -247,6 +247,22 @@ pub enum Action {
     Paste(String),
 }
 
+/// A text column of the table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    CanId,
+    Payload,
+}
+
+/// The field being typed into, with its text as entered.
+#[derive(Clone)]
+struct TextEdit {
+    row: MessageId,
+    field: Field,
+    text: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Sort {
     #[default]
@@ -259,7 +275,7 @@ enum Sort {
 }
 
 /// Local-only view state. Create one per stable workspace widget identity.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GeneratorUi {
     selected: BTreeSet<MessageId>,
     expanded: BTreeSet<MessageId>,
@@ -270,6 +286,7 @@ pub struct GeneratorUi {
     new_group: String,
     dbc_filter: String,
     notice: Option<String>,
+    editing: Option<TextEdit>,
     focus_next: Option<MessageId>,
     #[cfg(test)]
     test_controls: std::collections::BTreeMap<(MessageId, &'static str), egui::Rect>,
@@ -317,16 +334,34 @@ fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
     order
 }
 
+fn channel_problem(row: &Message, channels: &[Channel]) -> Option<String> {
+    match channels.iter().find(|c| c.key == row.draft.channel) {
+        Some(channel) => channel.problem.clone(),
+        None => Some("The channel does not exist in this project".into()),
+    }
+}
+
+/// Why this row cannot be started now, or `None` when Start is available.
+fn start_problem(row: &Message, channels: &[Channel]) -> Option<String> {
+    if row.status.active {
+        Some("Already being sent".into())
+    } else if row.status.pending {
+        Some("Waiting for the measurement".into())
+    } else if let Some(problem) = &row.problem {
+        Some(problem.clone())
+    } else if let Err(error) = row.draft.validate() {
+        Some(error.into())
+    } else if row.draft.mode == Mode::Waveform {
+        Some("Waveforms cannot be sent from this widget yet".into())
+    } else if !row.draft.enabled {
+        Some("Tick Use to allow sending this frame".into())
+    } else {
+        channel_problem(row, channels)
+    }
+}
+
 fn startable(row: &Message, channels: &[Channel]) -> bool {
-    row.draft.enabled
-        && !row.status.active
-        && !row.status.pending
-        && row.problem.is_none()
-        && row.draft.mode != Mode::Waveform
-        && row.draft.validate().is_ok()
-        && channels
-            .iter()
-            .any(|c| c.key == row.draft.channel && c.ready)
+    start_problem(row, channels).is_none()
 }
 
 fn removable(row: &Message) -> bool {
@@ -348,11 +383,11 @@ fn paste_intent(text: String, remaining: usize) -> Result<Action, &'static str> 
 const SELECT: f32 = 26.0;
 const EXPAND: f32 = 24.0;
 const NAME: f32 = 118.0;
-const COMMAND: f32 = 112.0;
+const COMMAND: f32 = 132.0;
 const STATUS: f32 = 192.0;
 const GROUP: f32 = 108.0;
-const USE: f32 = 44.0;
-const CHANNEL: f32 = 116.0;
+const USE: f32 = 50.0;
+const CHANNEL: f32 = 188.0;
 const CAN_ID: f32 = 88.0;
 const FLAGS: f32 = 148.0;
 const DLC: f32 = 46.0;
@@ -411,27 +446,67 @@ fn group_picker(ui: &mut egui::Ui, group: &mut Option<String>, groups: &[Group])
         });
 }
 
-fn edit_text(ui: &mut egui::Ui, value: &mut String, limit: usize, mono: bool) {
-    let mut edit = egui::TextEdit::singleline(value)
-        .desired_width(ui.available_width().max(0.0))
-        .char_limit(limit);
-    if mono {
-        edit = edit.font(egui::TextStyle::Monospace);
+/// Accepts hex bytes with or without spaces, for example `01 A0` or `01A0`,
+/// and returns them in the table format.
+fn normalize_payload(text: &str) -> Option<String> {
+    let digits: Vec<char> = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if !digits.len().is_multiple_of(2) || !digits.iter().all(char::is_ascii_hexdigit) {
+        return None;
     }
-    ui.add(edit);
+    Some(
+        digits
+            .chunks(2)
+            .map(|pair| pair.iter().collect::<String>().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// The DLC whose length is exactly `bytes` in this format.
+fn dlc_for(bytes: usize, fd: bool) -> Option<u8> {
+    let format = if fd {
+        CanFormat::Fd
+    } else {
+        CanFormat::Classic
+    };
+    (0..=if fd { 15 } else { 8 })
+        .find(|&dlc| payload_len_from_dlc(format, dlc).map(usize::from) == Some(bytes))
+}
+
+impl Draft {
+    /// Fits a manual payload to the DLC: missing bytes are zero.
+    fn resize_payload(&mut self) {
+        if !self.fd {
+            self.dlc = self.dlc.min(8);
+        }
+        let format = if self.fd {
+            CanFormat::Fd
+        } else {
+            CanFormat::Classic
+        };
+        let length = payload_len_from_dlc(format, self.dlc).map_or(0, usize::from);
+        let mut bytes: Vec<&str> = self.payload.split_ascii_whitespace().collect();
+        bytes.resize(length, "00");
+        self.payload = bytes.join(" ");
+    }
 }
 
 fn status_text(row: &Message, channels: &[Channel]) -> String {
+    let failed = row.problem.is_some() || row.status.error.is_some();
     if row.status.pending {
         "Pending".into()
-    } else if row.problem.is_some() || row.status.error.is_some() || row.draft.validate().is_err() {
-        "Error".into()
     } else if row.status.active {
-        "Active".into()
-    } else if !channels
-        .iter()
-        .any(|c| c.key == row.draft.channel && c.ready)
-    {
+        if failed {
+            "Active, see details"
+        } else {
+            "Active"
+        }
+        .into()
+    } else if failed || row.draft.validate().is_err() {
+        "Error".into()
+    } else if !row.draft.enabled {
+        "Off".into()
+    } else if channel_problem(row, channels).is_some() {
         "Not ready".into()
     } else if row.status.label.is_empty() {
         "Idle".into()
@@ -457,11 +532,10 @@ fn status_detail(row: &Message, channels: &[Channel]) -> String {
     if let Some(error) = &row.status.error {
         lines.push(error.clone());
     }
-    if !channels
-        .iter()
-        .any(|c| c.key == row.draft.channel && c.ready)
-    {
-        lines.push("Logical channel is not TX-ready".into());
+    if let Some(problem) = start_problem(row, channels).filter(|_| removable(row)) {
+        if !lines.contains(&problem) {
+            lines.push(problem);
+        }
     }
     if let Some(delta) = row.status.last_lateness_us {
         lines.push(format!("Host scheduler lateness: {delta} µs"));
@@ -474,17 +548,67 @@ fn status_detail(row: &Message, channels: &[Channel]) -> String {
         lines.push("TX event evidence incomplete; counters may undercount".into());
     }
     if let Some(payload) = &row.status.effective_payload {
-        lines.push(format!("Effective payload: {payload}"));
-        lines.push(format!(
-            "Requested revision: {:?}; effective revision: {:?}",
-            row.status.requested_revision, row.status.effective_revision
-        ));
+        lines.push(format!("Payload being sent: {payload}"));
     }
     lines.join("\n")
 }
 
 /// Selection bookkeeping and navigation are independent of configuration order.
 impl GeneratorUi {
+    /// A table text field. Typing keeps the raw text, so unfinished input is
+    /// never reformatted or rejected. Valid input applies immediately while the
+    /// row is idle and only on Enter or focus loss while it is being sent.
+    fn edit_text(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: &MessageId,
+        field: Field,
+        value: &mut String,
+        idle: bool,
+        parse: impl Fn(&str) -> Option<String>,
+    ) {
+        let own = |edit: &TextEdit| edit.row == *row && edit.field == field;
+        let mut text = self
+            .editing
+            .as_ref()
+            .filter(|edit| own(edit))
+            .map_or_else(|| value.clone(), |edit| edit.text.clone());
+        let mut edit = egui::TextEdit::singleline(&mut text)
+            .desired_width(ui.available_width().max(0.0))
+            .char_limit(if field == Field::Name { 128 } else { 256 });
+        if field != Field::Name {
+            edit = edit.font(egui::TextStyle::Monospace);
+        }
+        let response = ui.add(edit);
+        let parsed = parse(&text);
+        if parsed.is_none() {
+            ui.painter().rect_stroke(
+                response.rect,
+                0.0,
+                egui::Stroke::new(1.0, StatusKind::Error.foreground(ui.visuals())),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if response.changed() {
+            self.editing = Some(TextEdit {
+                row: row.clone(),
+                field,
+                text,
+            });
+            if let Some(parsed) = parsed.filter(|_| idle) {
+                *value = parsed;
+            }
+        } else if self.editing.as_ref().is_some_and(own) && !response.has_focus() {
+            self.editing = None;
+            let cancelled = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            if response.lost_focus() && !cancelled {
+                if let Some(parsed) = parsed {
+                    *value = parsed;
+                }
+            }
+        }
+    }
+
     fn select(
         &mut self,
         id: MessageId,
@@ -636,7 +760,7 @@ impl GeneratorUi {
             });
             if components::button(ui, ButtonKind::Primary, "Start selected", can_start)
                 .on_disabled_hover_text(
-                    "Select up to 32 enabled, valid, idle and TX-ready messages",
+                    "Select up to 32 idle frames with Use ticked on a ready channel",
                 )
                 .clicked()
             {
@@ -876,8 +1000,17 @@ impl GeneratorUi {
         let response = ui
             .horizontal(|ui| {
                 let response = cell(ui, "select", SELECT, |ui| {
-                    ui.selectable_label(self.selected.contains(&row.id), "✓")
-                        .on_hover_text("Select message (Ctrl/Shift for multi-selection)")
+                    let mut selected = self.selected.contains(&row.id);
+                    let response = components::checkbox(ui, &mut selected, "");
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::CheckBox,
+                            true,
+                            selected,
+                            format!("Select {}", row.draft.name),
+                        )
+                    });
+                    response.on_hover_text("Select message (Shift selects a range)")
                 });
                 #[cfg(test)]
                 self.test_controls
@@ -887,7 +1020,10 @@ impl GeneratorUi {
                     self.focus_next = None;
                 }
                 if response.clicked() {
-                    self.select(row.id.clone(), order, view.rows, ui.input(|i| i.modifiers));
+                    // A checkbox toggles its own row; Shift extends to a range.
+                    let mut modifiers = ui.input(|i| i.modifiers);
+                    modifiers.command |= !modifiers.shift;
+                    self.select(row.id.clone(), order, view.rows, modifiers);
                 }
                 response.context_menu(|ui| {
                     if ui
@@ -941,7 +1077,9 @@ impl GeneratorUi {
                     }
                 });
                 cell(ui, "name", NAME, |ui| {
-                    edit_text(ui, &mut draft.name, 128, false)
+                    self.edit_text(ui, &row.id, Field::Name, &mut draft.name, idle, |text| {
+                        (!text.trim().is_empty()).then(|| text.to_owned())
+                    });
                 });
                 cell(ui, "actions", COMMAND, |ui| {
                     let start = components::button(
@@ -950,6 +1088,10 @@ impl GeneratorUi {
                         "Start",
                         startable(row, view.channels),
                     );
+                    let start = match start_problem(row, view.channels) {
+                        Some(problem) => start.on_disabled_hover_text(problem),
+                        None => start,
+                    };
                     if start.clicked() {
                         actions.push(Action::Start(vec![row.id.clone()]));
                     }
@@ -967,10 +1109,14 @@ impl GeneratorUi {
                 });
                 cell(ui, "status", STATUS, |ui| {
                     let mut label = status_text(row, view.channels);
-                    if row.status.requested_revision.is_some()
-                        && row.status.requested_revision != row.status.effective_revision
-                    {
-                        label.push_str(" · draft");
+                    // The reason itself, not only that there is one.
+                    if let Some(error) = row.status.error.as_ref().or(row.problem.as_ref()) {
+                        if !row.status.active && !row.status.pending {
+                            label.clone_from(error);
+                        }
+                    }
+                    if row.status.effective_payload.is_some() {
+                        label.push_str(" · sends other values");
                     }
                     label.push_str(&format!(
                         " · {}/{}",
@@ -1005,7 +1151,8 @@ impl GeneratorUi {
                 });
                 cell(ui, "use", USE, |ui| {
                     components::checkbox(ui, &mut draft.enabled, "Use").on_hover_text(
-                        "Enable explicit TX starts; disabling withdraws active/pending work",
+                        "Allow sending this frame. Nothing is sent before Start; \
+                         clearing it stops a running frame.",
                     );
                 });
                 cell(ui, "channel", CHANNEL, |ui| {
@@ -1031,7 +1178,23 @@ impl GeneratorUi {
                 });
                 cell(ui, "can-id", CAN_ID, |ui| {
                     ui.add_enabled_ui(idle && draft.dbc.is_none(), |ui| {
-                        edit_text(ui, &mut draft.can_id, 10, true);
+                        let extended = draft.extended;
+                        self.edit_text(
+                            ui,
+                            &row.id,
+                            Field::CanId,
+                            &mut draft.can_id,
+                            idle,
+                            |text| {
+                                let id = parse_can_id(text)?;
+                                let valid = if extended {
+                                    CanId::extended(id).is_some()
+                                } else {
+                                    u16::try_from(id).ok().and_then(CanId::standard).is_some()
+                                };
+                                valid.then(|| format!("0x{id:X}"))
+                            },
+                        );
                     });
                 });
                 cell(ui, "flags", FLAGS, |ui| {
@@ -1042,21 +1205,47 @@ impl GeneratorUi {
                         );
                         if ui.checkbox(&mut draft.fd, "FD").changed() && !draft.fd {
                             draft.brs = false;
+                            if draft.dbc.is_none() {
+                                draft.resize_payload();
+                            }
                         }
                         ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
                     });
                 });
                 cell(ui, "dlc", DLC, |ui| {
-                    ui.add_enabled(
-                        idle && draft.dbc.is_none(),
-                        egui::DragValue::new(&mut draft.dlc)
-                            .range(0..=15)
-                            .clamp_existing_to_range(false),
-                    );
+                    let limit = if draft.fd { 15 } else { 8 };
+                    let changed = ui
+                        .add_enabled(
+                            idle && draft.dbc.is_none(),
+                            egui::DragValue::new(&mut draft.dlc)
+                                .range(0..=limit)
+                                .clamp_existing_to_range(false),
+                        )
+                        .changed();
+                    if changed {
+                        draft.resize_payload();
+                    }
                 });
                 cell(ui, "payload", PAYLOAD, |ui| {
                     ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
-                        edit_text(ui, &mut draft.payload, 256, true);
+                        let (fd, dlc) = (draft.fd, draft.dlc);
+                        self.edit_text(
+                            ui,
+                            &row.id,
+                            Field::Payload,
+                            &mut draft.payload,
+                            idle,
+                            |text| {
+                                let text = normalize_payload(text)?;
+                                let length = dlc_for(text.split_ascii_whitespace().count(), fd)?;
+                                // A running frame keeps its length.
+                                (idle || length == dlc).then_some(text)
+                            },
+                        );
+                        if draft.payload != row.draft.payload {
+                            let bytes = draft.payload.split_ascii_whitespace().count();
+                            draft.dlc = dlc_for(bytes, draft.fd).unwrap_or(draft.dlc);
+                        }
                     });
                 });
                 cell(ui, "cycle", CYCLE, |ui| {
@@ -1234,7 +1423,7 @@ mod tests {
             vec![Channel {
                 key: "can".into(),
                 label: "CAN".into(),
-                ready: true,
+                problem: None,
             }],
         )
     }
@@ -1361,6 +1550,111 @@ mod tests {
         );
     }
 
+    /// Focuses a field, types text at its end and returns the emitted edits
+    /// while `rows` follows them as the host does.
+    fn type_text(field: Field, active: bool, text: &str, confirm: bool) -> Vec<Draft> {
+        let context = egui::Context::default();
+        let mut drafts = Vec::new();
+        let mut state = GeneratorUi::default();
+        let (mut rows, _) = fixture();
+        rows[0].status.active = active;
+        let mut events: Vec<Vec<egui::Event>> = vec![Vec::new(), Vec::new()];
+        events.extend(text.chars().map(|c| vec![egui::Event::Text(c.into())]));
+        if confirm {
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events.push(vec![key(true), key(false)]);
+            events.push(Vec::new());
+        }
+        for (index, events) in events.into_iter().enumerate() {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut draft = rows[0].draft.clone();
+                    let value = match field {
+                        Field::Name => &mut draft.name,
+                        Field::CanId => &mut draft.can_id,
+                        Field::Payload => &mut draft.payload,
+                    };
+                    let id = ui.next_auto_id();
+                    state.edit_text(ui, &rows[0].id, field, value, !active, normalize_payload);
+                    if index == 0 {
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                    }
+                    if draft != rows[0].draft {
+                        rows[0].draft = draft.clone();
+                        drafts.push(draft);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        }
+        drafts
+    }
+
+    #[test]
+    fn payload_bytes_can_be_typed_without_being_reformatted() {
+        let idle = type_text(Field::Payload, false, " a1 B2", false);
+        assert_eq!(
+            idle.last().map(|draft| draft.payload.as_str()),
+            Some("00 00 A1 B2")
+        );
+        // A frame on the bus never carries half-typed values.
+        assert!(type_text(Field::Payload, true, " a1", false).is_empty());
+        let sent = type_text(Field::Payload, true, " a1", true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].payload, "00 00 A1");
+        // Unfinished input is discarded, not sent.
+        assert!(type_text(Field::Payload, true, " a", true).is_empty());
+    }
+
+    #[test]
+    fn dlc_and_payload_follow_each_other() {
+        let mut draft = Draft {
+            dlc: 4,
+            ..Draft::default()
+        };
+        draft.resize_payload();
+        assert_eq!(draft.payload, "00 00 00 00");
+        assert!(draft.validate().is_ok());
+        draft.fd = true;
+        draft.dlc = 9;
+        draft.resize_payload();
+        assert_eq!(draft.payload.split(' ').count(), 12);
+        draft.fd = false;
+        draft.resize_payload();
+        assert_eq!((draft.dlc, draft.payload.split(' ').count()), (8, 8));
+        assert_eq!(dlc_for(12, true), Some(9));
+        assert_eq!(dlc_for(12, false), None);
+        assert_eq!(normalize_payload("0a1B"), Some("0A 1B".into()));
+        assert_eq!(normalize_payload("0a1"), None);
+    }
+
+    #[test]
+    fn a_blocked_start_names_the_reason() {
+        let (mut rows, mut channels) = fixture();
+        rows[0].draft.enabled = false;
+        assert_eq!(status_text(&rows[0], &channels), "Off");
+        assert!(start_problem(&rows[0], &channels).is_some_and(|text| text.contains("Use")));
+        rows[0].draft.enabled = true;
+        channels[0].problem = Some("CAN 1 is listen-only".into());
+        assert_eq!(
+            start_problem(&rows[0], &channels).as_deref(),
+            Some("CAN 1 is listen-only")
+        );
+        rows[0].status.active = true;
+        rows[0].status.error = Some("refused".into());
+        assert!(status_text(&rows[0], &channels).starts_with("Active"));
+    }
+
     #[test]
     fn readiness_and_pending_state_gate_start_but_allow_stop() {
         let (mut rows, mut channels) = fixture();
@@ -1368,9 +1662,9 @@ mod tests {
         rows[0].draft.enabled = false;
         assert!(!startable(&rows[0], &channels));
         rows[0].draft.enabled = true;
-        channels[0].ready = false;
+        channels[0].problem = Some("listen-only".into());
         assert!(!startable(&rows[0], &channels));
-        channels[0].ready = true;
+        channels[0].problem = None;
         rows[0].problem = Some("Missing DBC".into());
         assert!(!startable(&rows[0], &channels));
         rows[0].problem = None;

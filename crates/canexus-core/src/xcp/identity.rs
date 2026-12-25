@@ -5,7 +5,7 @@
 //! vendor-specific GET_ID contract to expose the same identifier.
 
 pub use canexus_firmware_debug::elf::{
-    elf_build_id, elf_read_only_bytes, ElfIdentityError, MAX_BUILD_ID_BYTES,
+    elf_build_id, elf_read_only_bytes, elf_writable_ranges, ElfIdentityError, MAX_BUILD_ID_BYTES,
 };
 
 use super::MAX_IDENTITY_BYTES;

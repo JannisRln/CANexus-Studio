@@ -11,19 +11,19 @@ use std::{
 
 use canexus_core::{
     can::{payload_len_from_dlc, CanFrame, CanFrameFlags, CanId},
-    dbc::import::DbcMessage,
+    dbc::{codec::DbcMessageEncodeError, import::DbcMessage},
     event::ChannelId,
     session::Generation,
     transmit::{
         interactive::{
             GeneratorId, GroupId, InteractiveAction, InteractiveRequest, MessageId, MessageKey,
-            MessagePlan, StartMessage, MAX_INTERACTIVE_GROUP,
+            MessagePlan, RunId, StartMessage, MAX_INTERACTIVE_GROUP,
         },
         TxJobSpec,
     },
 };
 
-use crate::interactive_generator::{DbcReference, GeneratorConfig, MessageConfig, SendMode};
+use crate::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
 
 /// A host-resolved definition from the current verified DBC resource revision.
 /// The host must refuse stale resources rather than fall back to saved bytes.
@@ -74,7 +74,7 @@ impl GeneratorBinding<'_> {
         config: &GeneratorConfig,
         selected: &[String],
         serial: u64,
-        mut resolve: impl FnMut(&DbcReference) -> Option<ResolvedDbc>,
+        mut resolve: impl FnMut(&MessageConfig) -> Option<ResolvedDbc>,
     ) -> Result<InteractiveRequest, String> {
         config.validate()?;
         self.validate_identities()?;
@@ -126,6 +126,32 @@ impl GeneratorBinding<'_> {
         Ok(self.request(serial, InteractiveAction::Stop(self.key(id)?)))
     }
 
+    /// Replace the values of a running job without restarting it.
+    #[must_use]
+    pub fn update(&self, run: RunId, value: &LiveValue, serial: u64) -> InteractiveRequest {
+        let action = match &value.signals {
+            Some(values) => InteractiveAction::ReplaceSignals {
+                run,
+                values: values.clone(),
+            },
+            _ => InteractiveAction::UpdateFrame {
+                run,
+                frame: value.frame,
+            },
+        };
+        self.request(serial, action)
+    }
+
+    /// Stop exactly the listed rows; idle rows are unaffected.
+    pub fn stop_messages(&self, ids: &[String], serial: u64) -> Result<InteractiveRequest, String> {
+        self.validate_identities()?;
+        let keys = ids
+            .iter()
+            .map(|id| self.key(id))
+            .collect::<Result<_, _>>()?;
+        Ok(self.request(serial, InteractiveAction::StopMessages(keys)))
+    }
+
     /// Explicit widget stop. Hiding or changing pages must not invoke this.
     pub fn stop_generator(&self, serial: u64) -> InteractiveRequest {
         self.request(serial, InteractiveAction::StopGenerator(self.generator))
@@ -139,88 +165,134 @@ impl GeneratorBinding<'_> {
     }
 }
 
-fn compile(
-    row: &MessageConfig,
-    channel: ChannelId,
-    resolve: &mut impl FnMut(&DbcReference) -> Option<ResolvedDbc>,
-) -> Result<MessagePlan, String> {
-    if row.mode == SendMode::Waveform {
-        return Err("waveform requires the qualified generator compiler".into());
-    }
-    let id = if row.extended {
+/// Typed identifier of a saved row.
+#[must_use]
+pub fn row_can_id(row: &MessageConfig) -> Option<CanId> {
+    if row.extended {
         CanId::extended(row.can_id)
     } else {
         u16::try_from(row.can_id).ok().and_then(CanId::standard)
     }
-    .ok_or("invalid CAN identifier")?;
-    let flags = if row.fd {
-        CanFrameFlags {
-            bit_rate_switch: row.brs,
-            ..CanFrameFlags::FD
+}
+
+/// What a row currently transmits: the encoded frame and, for a DBC row, the
+/// physical values of the signals its multiplexors select.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveValue {
+    pub frame: CanFrame,
+    /// Active signal values of a cyclic DBC row, whose job encodes them itself.
+    pub signals: Option<Vec<(String, f64)>>,
+}
+
+impl LiveValue {
+    /// Encodes the saved definition. A DBC row needs its current definition;
+    /// a missing or different message is refused, never replaced silently.
+    pub fn of(row: &MessageConfig, dbc: Option<&ResolvedDbc>) -> Result<Self, String> {
+        let id = row_can_id(row).ok_or("invalid CAN identifier")?;
+        let flags = if row.fd {
+            CanFrameFlags {
+                bit_rate_switch: row.brs,
+                ..CanFrameFlags::FD
+            }
+        } else {
+            CanFrameFlags::CLASSIC
+        };
+        let Some(reference) = &row.dbc else {
+            let dlc = (0..=15)
+                .find(|&dlc| {
+                    payload_len_from_dlc(flags.format, dlc).map(usize::from)
+                        == Some(row.payload.len())
+                })
+                .ok_or("invalid payload length")?;
+            let frame = CanFrame::new(id, flags, dlc, &row.payload)
+                .map_err(|error| format!("invalid frame: {error:?}"))?;
+            return Ok(Self {
+                frame,
+                signals: None,
+            });
+        };
+        let dbc = dbc.ok_or("DBC message not available on this channel")?;
+        if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message {
+            return Err("DBC message identity mismatch".into());
         }
-    } else {
-        CanFrameFlags::CLASSIC
-    };
+        let message = &dbc.message;
+        if let Some(unknown) = reference
+            .signals
+            .keys()
+            .find(|name| !message.signals.iter().any(|signal| signal.name == **name))
+        {
+            return Err(format!("signal {unknown} is no longer in the DBC message"));
+        }
+        let value = |index: usize| {
+            let signal: &canexus_core::dbc::import::DbcSignal = &message.signals[index];
+            reference.signals.get(&signal.name).copied()
+        };
+        // Values of unselected multiplexed signals stay saved but are not sent.
+        let signals: Vec<_> = message
+            .active_signals(value)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, active)| *active)
+            .filter_map(|(index, _)| Some((message.signals[index].name.clone(), value(index)?)))
+            .collect();
+        let values: Vec<_> = signals.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let frame = message
+            .encode_frame(id, flags, &values)
+            .map_err(|error| match error {
+                DbcMessageEncodeError::UnrepresentableLength(length) if !row.fd => {
+                    format!("the DBC message has {length} bytes; turn on FD")
+                }
+                error => format!("DBC encoding failed: {error:?}"),
+            })?;
+        Ok(Self {
+            frame,
+            signals: (row.mode == SendMode::Cyclic).then_some(signals),
+        })
+    }
+}
+
+fn compile(
+    row: &MessageConfig,
+    channel: ChannelId,
+    resolve: &mut impl FnMut(&MessageConfig) -> Option<ResolvedDbc>,
+) -> Result<MessagePlan, String> {
+    if row.mode == SendMode::Waveform {
+        return Err("waveform requires the qualified generator compiler".into());
+    }
     let initial_delay = Duration::from_millis(row.delay_ms);
     let period = Duration::from_millis(row.period_ms);
     let repetitions = (row.repetitions != 0).then_some(row.repetitions);
     if row.mode != SendMode::Cyclic && !initial_delay.is_zero() {
         return Err("non-cyclic delayed start is unsupported".into());
     }
-    let frame = if let Some(reference) = &row.dbc {
-        let dbc = resolve(reference).ok_or("unresolved or stale DBC resource")?;
-        if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message {
-            return Err("DBC message identity mismatch".into());
-        }
-        let values: Vec<_> = reference
-            .signals
-            .iter()
-            .map(|(n, v)| (n.as_str(), *v))
-            .collect();
-        let frame = dbc
-            .message
-            .encode_frame(id, flags, &values)
-            .map_err(|error| format!("DBC encoding failed: {error:?}"))?;
-        if row.mode == SendMode::Cyclic {
-            return Ok(MessagePlan::Scheduled(TxJobSpec::SignalDriven {
+    let dbc = row.dbc.as_ref().and_then(|_| resolve(row));
+    let LiveValue { frame, signals } = LiveValue::of(row, dbc.as_ref())?;
+    Ok(match (row.mode, signals.zip(dbc)) {
+        (SendMode::Cyclic, Some((values, dbc))) => {
+            MessagePlan::Scheduled(TxJobSpec::SignalDriven {
                 channel,
-                id,
-                flags,
+                id: frame.id(),
+                flags: frame.flags(),
                 message: dbc.message,
-                values: reference
-                    .signals
-                    .iter()
-                    .map(|(n, v)| (n.clone(), *v))
-                    .collect(),
+                values,
                 initial_delay,
                 period,
                 repetitions,
-            }));
-        }
-        frame
-    } else {
-        let dlc = (0..=15)
-            .find(|&dlc| {
-                payload_len_from_dlc(flags.format, dlc).map(usize::from) == Some(row.payload.len())
             })
-            .ok_or("invalid payload length")?;
-        CanFrame::new(id, flags, dlc, &row.payload)
-            .map_err(|error| format!("invalid frame: {error:?}"))?
-    };
-    Ok(match row.mode {
-        SendMode::OneShot => MessagePlan::Scheduled(TxJobSpec::OneShot { channel, frame }),
-        SendMode::Cyclic => MessagePlan::Scheduled(TxJobSpec::Cyclic {
+        }
+        (SendMode::Cyclic, None) => MessagePlan::Scheduled(TxJobSpec::Cyclic {
             channel,
             frame,
             initial_delay,
             period,
             repetitions,
         }),
-        SendMode::OnChange => MessagePlan::OnChange {
+        (SendMode::OneShot, _) => MessagePlan::Scheduled(TxJobSpec::OneShot { channel, frame }),
+        (SendMode::OnChange, _) => MessagePlan::OnChange {
             channel,
             baseline: frame,
         },
-        SendMode::Waveform => {
+        (SendMode::Waveform, _) => {
             return Err("waveform requires the qualified generator compiler".into())
         }
     })

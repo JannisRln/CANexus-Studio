@@ -22,6 +22,9 @@ pub const MAX_PAYLOAD: usize = 1785;
 pub const BAM_TIMEOUT: Duration = Duration::from_millis(750);
 /// Passive deadline while waiting for CTS or end-of-message acknowledgement.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_millis(1250);
+/// Most source frames recorded for one transfer. A complete transfer has at
+/// most 255 data frames, but CTS holds and rewinds have no protocol limit.
+pub const MAX_TRANSFER_FRAMES: usize = 1024;
 const TP_CM: u32 = 0xec00;
 const TP_DT: u32 = 0xeb00;
 const ADDRESS_CLAIM: u32 = 0xee00;
@@ -119,6 +122,7 @@ impl ProtocolPlugin for J1939 {
         contract_version: CONTRACT_VERSION,
         input: Input::CanObservation,
         request_planning: false,
+        project_folders: &[],
     };
     type Config = Config;
     type Instance = Monitor;
@@ -139,6 +143,7 @@ pub enum Error {
     InvalidTransport,
     UnsupportedTransport,
     TransferLimit,
+    /// A new announcement ended the running transfer and started its own.
     ReplacedTransfer,
     UnexpectedPacket,
     InvalidSequence,
@@ -166,6 +171,85 @@ impl From<&Observed<CanFrame>> for Provenance {
     }
 }
 
+/// What a source frame contributed to a transport transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameRole {
+    /// Connection management: announcement, CTS, acknowledgement or abort.
+    Control,
+    /// Its bytes are part of the payload.
+    Data,
+    /// Its bytes were requested again by the receiver and replaced.
+    Superseded,
+    /// It broke the transfer and contributed nothing.
+    Rejected,
+}
+
+/// Source frame of a transfer on the route of its monitor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransferFrame {
+    pub sequence: u64,
+    pub role: FrameRole,
+}
+
+/// Source frames of one transfer in observation order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Transport {
+    /// RTS/CTS between two addresses instead of a broadcast (BAM).
+    pub directed: bool,
+    /// At most [`MAX_TRANSFER_FRAMES`].
+    pub frames: Vec<TransferFrame>,
+    /// Further frames that were not recorded.
+    pub omitted: usize,
+}
+
+impl Transport {
+    fn record(&mut self, event: &Observed<CanFrame>, role: FrameRole) {
+        if self.frames.len() < MAX_TRANSFER_FRAMES {
+            self.frames.push(TransferFrame {
+                sequence: event.id.sequence,
+                role,
+            });
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    /// Marks the data frames after the first `kept` packets as replaced.
+    fn supersede(&mut self, kept: usize) {
+        self.frames
+            .iter_mut()
+            .filter(|frame| frame.role == FrameRole::Data)
+            .skip(kept)
+            .for_each(|frame| frame.role = FrameRole::Superseded);
+    }
+}
+
+/// Why a transfer ended without a message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interruption {
+    /// The next frame did not arrive in time.
+    Timeout,
+    /// Capture loss may have hidden frames of the transfer.
+    CaptureLoss,
+    /// Abort, replacement or protocol violation.
+    Fault(Error),
+}
+
+/// Transfer that ended without a message. Its bytes are not published.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Incomplete {
+    pub pgn: Pgn,
+    pub source: u8,
+    /// Destination address; 255 for a broadcast.
+    pub destination: u8,
+    /// Announced payload length.
+    pub length: usize,
+    /// Payload bytes received in order before the end.
+    pub received: usize,
+    pub transport: Transport,
+    pub reason: Interruption,
+}
+
 /// Decoded single-frame or fully reassembled parameter group.
 /// Single-frame payloads borrow the input, without heap allocation.
 #[derive(Debug, Eq, PartialEq)]
@@ -179,6 +263,8 @@ pub struct Message<'a> {
     pub first: Provenance,
     pub last: Provenance,
     pub payload: Cow<'a, [u8]>,
+    /// Source frames of a reassembled message; `None` for a single frame.
+    pub transport: Option<Box<Transport>>,
 }
 
 impl Message<'_> {
@@ -374,12 +460,28 @@ struct Transfer {
     length: usize,
     next: u16,
     payload: Vec<u8>,
+    transport: Transport,
+}
+
+impl Transfer {
+    fn interrupted(self, key: (u8, u8), reason: Interruption) -> Incomplete {
+        Incomplete {
+            pgn: self.pgn,
+            source: key.0,
+            destination: key.1,
+            length: self.length,
+            received: self.payload.len(),
+            transport: self.transport,
+            reason,
+        }
+    }
 }
 
 /// Bounded passive monitor; ordinary messages never enter the transfer map.
 pub struct Monitor {
     config: Config,
     transfers: BTreeMap<(u8, u8), Transfer>,
+    interrupted: Vec<Incomplete>,
     last_time: Duration,
     last_sequence: Option<u64>,
     expired_total: u64,
@@ -402,6 +504,7 @@ impl Monitor {
         Ok(Self {
             config,
             transfers: BTreeMap::new(),
+            interrupted: Vec::new(),
             last_time: Duration::ZERO,
             last_sequence: None,
             expired_total: 0,
@@ -471,6 +574,41 @@ impl Monitor {
         self.transfers.len()
     }
 
+    /// Transfers that the last call of [`observe`](Self::observe),
+    /// [`expire`](Self::expire) or [`note_loss_through`](Self::note_loss_through)
+    /// ended without a message.
+    pub fn interrupted(&self) -> &[Incomplete] {
+        &self.interrupted
+    }
+
+    /// Ends an active transfer without a message. `event` is given only when
+    /// the ending frame belongs to this transfer.
+    fn interrupt(
+        &mut self,
+        key: (u8, u8),
+        reason: Interruption,
+        event: Option<(&Observed<CanFrame>, FrameRole)>,
+    ) -> bool {
+        let Some(mut transfer) = self.transfers.remove(&key) else {
+            return false;
+        };
+        if let Some((event, role)) = event {
+            transfer.transport.record(event, role);
+        }
+        self.interrupted.push(transfer.interrupted(key, reason));
+        true
+    }
+
+    /// Ends the transfer that `event` violated and returns the error.
+    fn reject(&mut self, key: (u8, u8), error: Error, event: &Observed<CanFrame>) -> Error {
+        self.interrupt(
+            key,
+            Interruption::Fault(error),
+            Some((event, FrameRole::Rejected)),
+        );
+        error
+    }
+
     /// Cumulative expired transfers, including expiration during observation.
     pub fn expired_total(&self) -> u64 {
         self.expired_total
@@ -478,19 +616,27 @@ impl Monitor {
 
     /// Advances elapsed time and returns the number of expired transfers.
     pub fn expire(&mut self, now: Duration) -> Result<usize, Error> {
+        self.interrupted.clear();
+        self.expire_transfers(now)
+    }
+
+    fn expire_transfers(&mut self, now: Duration) -> Result<usize, Error> {
         if now < self.last_time {
             return Err(Error::NonMonotonicTime);
         }
         self.last_time = now;
-        let before = self.transfers.len();
-        self.transfers.retain(|_, transfer| {
+        let expired = self.transfers.extract_if(.., |_, transfer| {
             let timeout = match transfer.phase {
                 Phase::Bam | Phase::Receiving { .. } => BAM_TIMEOUT,
                 Phase::AwaitCts | Phase::AwaitAck => CONTROL_TIMEOUT,
             };
-            now - transfer.last_time < timeout
+            now - transfer.last_time >= timeout
         });
-        let expired = before - self.transfers.len();
+        let before = self.interrupted.len();
+        self.interrupted.extend(
+            expired.map(|(key, transfer)| transfer.interrupted(key, Interruption::Timeout)),
+        );
+        let expired = self.interrupted.len() - before;
         self.expired_total = self.expired_total.saturating_add(expired as u64);
         if expired != 0 {
             self.diagnostics.invalidate_all();
@@ -505,8 +651,13 @@ impl Monitor {
             self.last_sequence
                 .map_or(sequence, |last| last.max(sequence)),
         );
+        self.interrupted.clear();
         let discarded = self.transfers.len();
-        self.transfers.clear();
+        self.interrupted.extend(
+            std::mem::take(&mut self.transfers)
+                .into_iter()
+                .map(|(key, transfer)| transfer.interrupted(key, Interruption::CaptureLoss)),
+        );
         self.diagnostics.invalidate_all();
         for claim in self.claims.iter_mut().flatten() {
             claim.uncertain = true;
@@ -524,6 +675,7 @@ impl Monitor {
         event: &'a Observed<CanFrame>,
         now: Duration,
     ) -> Result<Outcome<'a>, Error> {
+        self.interrupted.clear();
         if event.id.source != self.config.source || event.channel != self.config.channel {
             return Ok(Outcome::Ignored);
         }
@@ -533,7 +685,7 @@ impl Monitor {
         {
             return Err(Error::StaleObservation);
         }
-        self.expire(now)?;
+        self.expire_transfers(now)?;
         self.last_sequence = Some(event.id.sequence);
         if event.value.flags().format != CanFormat::Classic || event.value.flags().remote {
             return Ok(Outcome::Ignored);
@@ -589,6 +741,7 @@ impl Monitor {
             first: event.into(),
             last: event.into(),
             payload: Cow::Borrowed(event.value.data()),
+            transport: None,
         })
     }
 
@@ -603,8 +756,10 @@ impl Monitor {
         let forward = (header.source, destination);
         let reverse = (destination, header.source);
         if data.len() != 8 {
-            self.transfers.remove(&forward);
-            self.transfers.remove(&reverse);
+            // Which of two opposite transfers it belongs to is unknown.
+            for key in [forward, reverse] {
+                self.interrupt(key, Interruption::Fault(Error::InvalidTransport), None);
+            }
             return Err(Error::InvalidTransport);
         }
         let command = data[0];
@@ -612,9 +767,7 @@ impl Monitor {
             0x11 | 0x13 => reverse,
             _ => forward,
         };
-        let pgn = read_pgn(&data[5..]).inspect_err(|_| {
-            self.transfers.remove(&key);
-        })?;
+        let pgn = read_pgn(&data[5..]).map_err(|error| self.reject(key, error, event))?;
         match command {
             0x10 | 0x20 => self.begin(event, key, pgn, now),
             0x11 => {
@@ -635,51 +788,52 @@ impl Monitor {
                         && u16::from(count) <= packets + 1 - start
                 };
                 if transfer.pgn != pgn || data[3..5] != [0xff, 0xff] || !valid_window {
-                    self.transfers.remove(&key);
-                    return Err(Error::InvalidControl);
+                    return Err(self.reject(key, Error::InvalidControl, event));
                 }
                 if count != 0 {
                     // An explicit CTS rewind replaces the previously buffered
                     // suffix. Never bridge a gap or concatenate stale bytes.
                     let offset = usize::from(start - 1) * 7;
                     transfer.payload.truncate(offset);
+                    transfer.transport.supersede(usize::from(start - 1));
                     transfer.next = start;
                     transfer.phase = Phase::Receiving { remaining: count };
                 }
                 transfer.last_time = now;
+                transfer.transport.record(event, FrameRole::Control);
                 Ok(Outcome::Pending)
             }
             0x13 => {
-                let transfer = self.transfers.remove(&key).ok_or(Error::UnexpectedPacket)?;
+                let transfer = self.transfers.get(&key).ok_or(Error::UnexpectedPacket)?;
                 if transfer.pgn != pgn
                     || transfer.phase != Phase::AwaitAck
                     || usize::from(u16::from_le_bytes([data[1], data[2]])) != transfer.length
                     || usize::from(data[3]) != transfer.length.div_ceil(7)
                     || data[4] != 0xff
                 {
-                    return Err(Error::InvalidControl);
+                    return Err(self.reject(key, Error::InvalidControl, event));
                 }
-                Ok(Self::complete(event, key, transfer))
+                Ok(self.complete(event, key, FrameRole::Control))
             }
             0xff => {
                 // An abort may originate at either endpoint. In the ambiguous
                 // bidirectional case discard both matching sessions.
-                let mut found = false;
-                for pair in [forward, reverse] {
-                    if self
-                        .transfers
-                        .get(&pair)
+                let mut pairs = vec![forward, reverse];
+                pairs.retain(|pair| {
+                    self.transfers
+                        .get(pair)
                         .is_some_and(|transfer| transfer.pgn == pgn && pair.1 != 255)
-                    {
-                        self.transfers.remove(&pair);
-                        found = true;
-                    }
+                });
+                if pairs.is_empty() {
+                    return Err(Error::UnexpectedPacket);
                 }
-                if found {
-                    Err(Error::Aborted(data[1]))
-                } else {
-                    Err(Error::UnexpectedPacket)
+                let error = Error::Aborted(data[1]);
+                // With both directions active, neither owns the abort.
+                let own = (pairs.len() == 1).then_some((event, FrameRole::Control));
+                for pair in pairs {
+                    self.interrupt(pair, Interruption::Fault(error), own);
                 }
+                Err(error)
             }
             _ => Err(Error::UnsupportedTransport),
         }
@@ -698,7 +852,7 @@ impl Monitor {
             0x20 if key.1 == 255 && data[4] == 0xff => Phase::Bam,
             0x10 if key.1 < 254 && key.0 != key.1 && data[4] != 0 => Phase::AwaitCts,
             _ => {
-                self.transfers.remove(&key);
+                self.interrupt(key, Interruption::Fault(Error::InvalidTransport), None);
                 return Err(Error::InvalidTransport);
             }
         };
@@ -707,15 +861,18 @@ impl Monitor {
             || matches!(pgn.raw(), TP_CM | TP_DT | ADDRESS_CLAIM | REQUEST)
             || pgn.raw() & 0x20000 != 0
         {
-            self.transfers.remove(&key);
+            self.interrupt(key, Interruption::Fault(Error::InvalidTransport), None);
             return Err(Error::InvalidTransport);
         }
-        if self.transfers.remove(&key).is_some() {
-            return Err(Error::ReplacedTransfer);
-        }
+        let replaced = self.interrupt(key, Interruption::Fault(Error::ReplacedTransfer), None);
         if self.transfers.len() >= self.config.max_transfers {
             return Err(Error::TransferLimit);
         }
+        let mut transport = Transport {
+            directed: phase != Phase::Bam,
+            ..Transport::default()
+        };
+        transport.record(event, FrameRole::Control);
         self.transfers.insert(
             key,
             Transfer {
@@ -727,8 +884,12 @@ impl Monitor {
                 length,
                 next: 1,
                 payload: Vec::with_capacity(length),
+                transport,
             },
         );
+        if replaced {
+            return Err(Error::ReplacedTransfer);
+        }
         Ok(Outcome::Pending)
     }
 
@@ -751,24 +912,22 @@ impl Monitor {
             || u16::from(data[0]) != transfer.next
             || !matches!(transfer.phase, Phase::Bam | Phase::Receiving { .. })
         {
-            self.transfers.remove(&key);
-            return Err(Error::InvalidSequence);
+            return Err(self.reject(key, Error::InvalidSequence, event));
         }
         let remaining = transfer.length - transfer.payload.len();
         let count = remaining.min(7);
         if data[1 + count..].iter().any(|&byte| byte != 0xff) {
-            self.transfers.remove(&key);
-            return Err(Error::InvalidPayload);
+            return Err(self.reject(key, Error::InvalidPayload, event));
         }
         transfer.payload.extend_from_slice(&data[1..1 + count]);
         transfer.next += 1;
         transfer.last_time = now;
         let done = transfer.payload.len() == transfer.length;
+        if done && transfer.phase == Phase::Bam {
+            return Ok(self.complete(event, key, FrameRole::Data));
+        }
+        transfer.transport.record(event, FrameRole::Data);
         match transfer.phase {
-            Phase::Bam if done => {
-                let transfer = self.transfers.remove(&key).expect("active transfer");
-                return Ok(Self::complete(event, key, transfer));
-            }
             Phase::Receiving { .. } if done => transfer.phase = Phase::AwaitAck,
             Phase::Receiving { remaining: 1 } => transfer.phase = Phase::AwaitCts,
             Phase::Receiving { remaining } => {
@@ -781,7 +940,15 @@ impl Monitor {
         Ok(Outcome::Pending)
     }
 
-    fn complete(event: &Observed<CanFrame>, key: (u8, u8), transfer: Transfer) -> Outcome<'static> {
+    /// Ends an active transfer with `event` as its last frame.
+    fn complete(
+        &mut self,
+        event: &Observed<CanFrame>,
+        key: (u8, u8),
+        role: FrameRole,
+    ) -> Outcome<'static> {
+        let mut transfer = self.transfers.remove(&key).expect("active transfer");
+        transfer.transport.record(event, role);
         Outcome::Message(Message {
             pgn: transfer.pgn,
             source: key.0,
@@ -791,6 +958,7 @@ impl Monitor {
             first: transfer.first,
             last: event.into(),
             payload: Cow::Owned(transfer.payload),
+            transport: Some(Box::new(transfer.transport)),
         })
     }
 }

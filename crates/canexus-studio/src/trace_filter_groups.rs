@@ -4,16 +4,18 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 use canexus_core::{
     can::{CanFrame, CanId},
     event::Observed,
+    protocol_plugin::j1939::{Header, Pgn},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    dbc_library::{ChannelScope, DbcSlot},
+    dbc_library::{ChannelScope, DbcEntry, DbcSlot},
     trace_signal_filter::SignalFilter,
 };
 
@@ -161,7 +163,7 @@ impl Target {
                 (Some(scope), Some(channel)) => scope == channel,
                 _ => true,
             })
-            .find_map(|slot| slot.entry.message(id))
+            .find_map(|slot| slot.entry.frame_message(id))
             .map(|message| message.message.name.as_str())
     }
 
@@ -706,7 +708,7 @@ impl FilterGroups {
                 for rule in rules {
                     let resolved = CompiledRule::new(rule, slots)
                         .map_err(|error| format!("{}: {error}", group.name))?;
-                    list.entry(resolved.id).or_default().push(resolved);
+                    list.push(resolved);
                 }
             }
         }
@@ -716,6 +718,9 @@ impl FilterGroups {
 
 struct CompiledRule {
     id: CanId,
+    /// DBC and parameter group of a rule bound to a J1939 message; it covers
+    /// every frame that DBC interprets with the message.
+    group: Option<(Arc<DbcEntry>, Pgn)>,
     channel: Option<u32>,
     signal: Option<SignalFilter>,
 }
@@ -724,6 +729,7 @@ impl CompiledRule {
     fn new(rule: &Rule, slots: &[DbcSlot]) -> Result<Self, String> {
         let id = rule.target.can_id().ok_or("Invalid CAN identifier")?;
         let mut signal_filter = None;
+        let mut group = None;
         if let Some(binding) = &rule.target.dbc {
             let mut matching = slots.iter().filter(|slot| {
                 scope(slot) == binding.scope && path(slot).ok().as_ref() == Some(&binding.path)
@@ -744,19 +750,28 @@ impl CompiledRule {
             if message.message.name != binding.message {
                 return Err("DBC message identity changed".to_owned());
             }
+            group = message.pgn.map(|pgn| (Arc::clone(&slot.entry), pgn));
             if let Some(signal) = &binding.signal {
                 signal_filter = Some(SignalFilter::exact(slot, id, signal, &rule.condition)?);
             }
         }
         Ok(Self {
             id,
+            group,
             channel: rule.target.channel,
             signal: signal_filter,
         })
     }
 
     fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
-        self.id == event.value.id()
+        let id = event.value.id();
+        let covered = match &self.group {
+            Some((entry, _)) => entry
+                .frame_message(id)
+                .is_some_and(|message| message.can_id == self.id),
+            None => self.id == id,
+        };
+        covered
             && self
                 .channel
                 .is_none_or(|channel| channel == event.channel.get())
@@ -771,29 +786,56 @@ impl CompiledRule {
     }
 }
 
+/// Rules of one kind, indexed so a frame visits only its candidates.
+#[derive(Default)]
+struct RuleIndex {
+    by_id: HashMap<CanId, Vec<CompiledRule>>,
+    by_group: HashMap<Pgn, Vec<CompiledRule>>,
+}
+
+impl RuleIndex {
+    fn push(&mut self, rule: CompiledRule) {
+        match &rule.group {
+            Some((_, pgn)) => self.by_group.entry(*pgn).or_default().push(rule),
+            None => self.by_id.entry(rule.id).or_default().push(rule),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty() && self.by_group.is_empty()
+    }
+
+    fn any(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+        let id = event.value.id();
+        let matches = |rules: &Vec<CompiledRule>| rules.iter().any(|r| r.matches(slots, event));
+        self.by_id.get(&id).is_some_and(matches)
+            || (!self.by_group.is_empty()
+                && Header::decode(id)
+                    .and_then(|header| self.by_group.get(&header.pgn))
+                    .is_some_and(matches))
+    }
+
+    fn rules(&self) -> impl Iterator<Item = &CompiledRule> {
+        self.by_id.values().chain(self.by_group.values()).flatten()
+    }
+}
+
 /// Pass and Stop rules of all enabled groups. Stop applies to every group.
 #[derive(Default)]
 pub(crate) struct Compiled {
-    pass: HashMap<CanId, Vec<CompiledRule>>,
-    stop: HashMap<CanId, Vec<CompiledRule>>,
+    pass: RuleIndex,
+    stop: RuleIndex,
 }
 
 impl Compiled {
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
-        let id = event.value.id();
-        let any = |rules: &HashMap<CanId, Vec<CompiledRule>>| {
-            rules
-                .get(&id)
-                .is_some_and(|rules| rules.iter().any(|rule| rule.matches(slots, event)))
-        };
-        !any(&self.stop) && (self.pass.is_empty() || any(&self.pass))
+        !self.stop.any(slots, event) && (self.pass.is_empty() || self.pass.any(slots, event))
     }
 
     pub(crate) fn undecodable(&self) -> u64 {
         self.pass
-            .values()
-            .chain(self.stop.values())
-            .flatten()
+            .rules()
+            .chain(self.stop.rules())
             .map(CompiledRule::undecodable)
             .fold(0, u64::saturating_add)
     }
@@ -1070,6 +1112,54 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
         assert!(groups.compile(&[]).is_err());
         groups.groups[0].enabled = false;
         assert!(groups.compile(&[]).unwrap().matches(&[], &event));
+    }
+
+    #[test]
+    fn a_j1939_message_rule_covers_its_group_and_an_id_rule_only_its_id() {
+        use canexus_core::can::CanFrameFlags;
+
+        let text = "BO_ 2565866496 Eec1: 8 X\n SG_ Speed : 0|8@1+ (1,0) [0|255] \"\" X\n\n\
+                    BA_DEF_ \"ProtocolType\" STRING ;\nBA_ \"ProtocolType\" \"J1939\";\n";
+        let slots = [DbcSlot {
+            entry: Arc::new(
+                crate::dbc_library::import_text(
+                    canexus_core::dbc::DbcSourceId::new(1),
+                    "j1939".into(),
+                    None,
+                    text,
+                    false,
+                )
+                .unwrap(),
+            ),
+            scope: ChannelScope::All,
+            enabled: true,
+        }];
+        let frame = |id: u32, value: u8| {
+            let mut event = test_event(1);
+            let id = CanId::extended(id).unwrap();
+            event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 8, &[value; 8]).unwrap();
+            event
+        };
+        let matched = |entry: &str, condition: &str| {
+            let mut groups = FilterGroups::default();
+            let pass = groups.add_group().unwrap();
+            let targets = resolve_text(entry, &slots).unwrap();
+            groups
+                .add_targets(pass, FilterKind::Pass, &targets)
+                .unwrap();
+            groups.groups[0].pass[0].condition = condition.into();
+            let compiled = groups.compile(&slots).unwrap();
+            [
+                frame(0x18F0_0400, 50),
+                frame(0x0CF0_0421, 50),
+                frame(0x0CF0_0421, 10),
+                frame(0x18F0_0500, 50),
+            ]
+            .map(|event| compiled.matches(&slots, &event))
+        };
+        assert_eq!(matched("Eec1", ""), [true, true, true, false]);
+        assert_eq!(matched("Eec1.Speed", "> 20"), [true, true, false, false]);
+        assert_eq!(matched("0x18F00400", ""), [true, false, false, false]);
     }
 
     #[test]

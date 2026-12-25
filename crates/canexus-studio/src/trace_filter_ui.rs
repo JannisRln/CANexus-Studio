@@ -7,6 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use canexus_core::can::CanId;
 use canexus_studio::design_system::{
     components::{self, StatusKind},
     theme_for,
@@ -32,6 +33,13 @@ const SUGGESTIONS: usize = 5;
 #[derive(Clone)]
 pub(crate) enum DragPayload {
     Add(Vec<Target>),
+    /// Decoded signals of one Trace frame. The targets name the DBC
+    /// definition for a filter; `frame` is the observed identifier for a plot
+    /// or value display. They differ after a J1939 parameter-group match.
+    Signals {
+        frame: CanId,
+        targets: Vec<Target>,
+    },
     /// Explorer selection fenced to the project and source catalog revision.
     Explorer {
         targets: Vec<Target>,
@@ -128,7 +136,9 @@ pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
 
 fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
     let count = match &payload {
-        DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
+        DragPayload::Add(targets)
+        | DragPayload::Signals { targets, .. }
+        | DragPayload::Explorer { targets, .. } => targets.len(),
         DragPayload::Measurement { .. }
         | DragPayload::Move { .. }
         | DragPayload::Bindings(_)
@@ -161,6 +171,8 @@ pub(crate) struct SourceSelection {
     indices: BTreeSet<usize>,
     anchor: Option<usize>,
     explorer_scope: Option<(u64, u64)>,
+    /// Identifier of the frame whose signals are listed.
+    pub(crate) frame: Option<CanId>,
 }
 
 impl SourceSelection {
@@ -255,6 +267,8 @@ impl SourceSelection {
                 generation,
                 revision,
             }
+        } else if let Some(frame) = self.frame {
+            DragPayload::Signals { frame, targets }
         } else {
             DragPayload::Add(targets)
         }
@@ -936,9 +950,9 @@ impl GroupEditor<'_> {
             self.drafts.insert(destination, draft);
         }
         let staged = self.staged.and_then(|payload| match payload {
-            DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => {
-                Some((payload, targets.len()))
-            }
+            DragPayload::Add(targets)
+            | DragPayload::Signals { targets, .. }
+            | DragPayload::Explorer { targets, .. } => Some((payload, targets.len())),
             DragPayload::Measurement { .. }
             | DragPayload::Move { .. }
             | DragPayload::Bindings(_)
@@ -1076,7 +1090,9 @@ fn receive(
     explorer_scope: (u64, u64),
 ) -> Result<(), &'static str> {
     match payload {
-        DragPayload::Add(targets) => groups.add_targets(group, kind, &targets),
+        DragPayload::Add(targets) | DragPayload::Signals { targets, .. } => {
+            groups.add_targets(group, kind, &targets)
+        }
         DragPayload::Explorer {
             targets,
             generation,
@@ -1228,6 +1244,41 @@ mod tests {
         assert_eq!(summary(&groups), "Only Pass matches");
         drop(&mut groups, FilterKind::Stop, DragPayload::Add(targets)).unwrap();
         assert_eq!(summary(&groups), "Pass, except Stop");
+    }
+
+    #[test]
+    fn signals_of_a_frame_keep_the_observed_identifier_for_displays() {
+        let target = Target {
+            id: 0x18F0_0400,
+            extended: true,
+            channel: Some(0),
+            dbc: None,
+        };
+        let frame = CanId::extended(0x18F0_0421).unwrap();
+        let mut selection = SourceSelection::default();
+        selection.reset_if_changed(1);
+        selection.frame = Some(frame);
+        let payload = selection.payload(vec![target.clone()]);
+        assert!(matches!(
+            &payload,
+            DragPayload::Signals { frame: observed, targets }
+                if *observed == frame && *targets == [target.clone()]
+        ));
+        // A filter takes the definition, which covers every sender.
+        let mut groups = FilterGroups::default();
+        let group = groups.add_group().unwrap();
+        receive(
+            &mut groups,
+            (group, FilterKind::Pass),
+            payload,
+            egui::Id::unique("a"),
+            (0, 0),
+        )
+        .unwrap();
+        assert_eq!(groups.groups[0].pass[0].target, target);
+        // The next frame starts without an identifier.
+        selection.reset_if_changed(2);
+        assert!(selection.frame.is_none());
     }
 
     #[test]

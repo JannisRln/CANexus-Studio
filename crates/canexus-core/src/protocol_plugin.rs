@@ -36,6 +36,9 @@ pub struct Manifest {
     pub input: Input,
     /// Whether the protocol can construct requests (not transmit them).
     pub request_planning: bool,
+    /// Folder names below `canexus/` created with a new project. Each must
+    /// satisfy [`crate::plugin_package::valid_project_folder`].
+    pub project_folders: &'static [&'static str],
 }
 
 /// A statically linked protocol factory with typed configuration and state.

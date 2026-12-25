@@ -2,6 +2,7 @@
 //!
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+pub(crate) mod calibration;
 mod dynamic;
 mod ecu_create;
 mod ecu_setup;
@@ -10,6 +11,7 @@ mod link;
 mod link_check;
 mod measure;
 mod resolution;
+mod routes;
 mod signal_list;
 mod simulation;
 mod symbol_index;
@@ -51,6 +53,7 @@ use crate::{capture::Snapshot, project_ui::ProjectUi};
 
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest};
+pub(crate) use routes::Routes;
 pub(crate) use signal_list::{
     set_measured_signals, take_setup_request, take_signal_removals, Place as SignalPlace,
 };
@@ -336,6 +339,14 @@ fn ecu_transport(
         .and_then(|definition| definition.transport)
 }
 
+fn ecu_route(project: &LoadedProject, ecu: &str) -> Option<routes::Route> {
+    canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|definition| definition.id == ecu)
+        .and_then(|definition| routes::route_of(&definition, project).ok())
+}
+
 /// Measurement binding of an ELF variable for plots and value displays:
 /// the ECU's firmware, logical channel position and XCP route.
 fn plot_binding(
@@ -343,7 +354,7 @@ fn plot_binding(
     artifact: &str,
     selection: &Selection,
 ) -> Result<crate::plot::SignalBinding, String> {
-    use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey};
+    use canexus_core::measurement::xcp::XcpSignalKey;
     let ecu = selection
         .ecu
         .as_deref()
@@ -356,30 +367,15 @@ fn plot_binding(
     if definition.elf.as_deref() != Some(artifact) {
         return Err(format!("ECU {ecu} uses another firmware."));
     }
-    let transport = definition
-        .transport
-        .ok_or_else(|| format!("Set the XCP route of {ecu} in the ECU setup."))?;
-    let channel = project
-        .definition
-        .channels
-        .keys()
-        .position(|name| *name == transport.channel)
-        .and_then(|index| u32::try_from(index).ok())
-        .ok_or("The ECU route uses a channel that is not in the project.")?;
-    let id = |raw: u32| {
-        if transport.extended {
-            CanId::extended(raw)
-        } else {
-            u16::try_from(raw).ok().and_then(CanId::standard)
-        }
-    };
+    let route =
+        routes::route_of(&definition, project).map_err(|error| format!("{ecu}: {error}"))?;
     let ecu_key = canexus_core::xcp::sessions::EcuKey::new(ecu).map_err(|_| "Invalid ECU ID")?;
     let key = XcpSignalKey::new(
         artifact.to_owned(),
         Some(ecu_key),
-        ChannelId::new(channel),
-        id(transport.master_id).ok_or("Invalid master CAN ID")?,
-        id(transport.slave_id).ok_or("Invalid slave CAN ID")?,
+        route.channel,
+        route.master,
+        route.slave,
         selection.key(),
     )
     .ok_or("Invalid measurement object")?;
@@ -549,8 +545,8 @@ impl Default for WorkingSet {
     }
 }
 
-/// A plot or value display of the open project: panel, title, numeric.
-pub(crate) type GraphicsTarget = (crate::Panel, String, bool);
+/// A plot, value display or calibration table of the open project.
+pub(crate) type GraphicsTarget = (crate::Panel, String, crate::signals::DisplayKind);
 
 thread_local! {
     /// Plots and value displays of the open project, set by the host before
@@ -1066,6 +1062,17 @@ impl XcpView {
         // A current, loaded ELF snapshot counts; the browser index itself may
         // be released while the session runs.
         let inspected = firmware.is_some() && self.current_artifact(project).is_some();
+        let ecu = match self.effective_context() {
+            Effective::Single { ecu, .. } => Some(ecu),
+            _ => {
+                let mut ecus = self.selected.iter().filter_map(|s| s.ecu.clone());
+                let first = ecus.next();
+                first.filter(|first| ecus.all(|other| &other == first))
+            }
+        };
+        let defined = ecu
+            .zip(project.open_project())
+            .and_then(|(ecu, opened)| ecu_route(opened, &ecu));
         let (capture, session) = match tx {
             None => (Capture::Stopped, Session::Idle),
             Some(link) => {
@@ -1086,16 +1093,20 @@ impl XcpView {
                         simulated: true,
                     }
                 } else {
-                    match (
-                        target.transmit_channels().as_slice(),
-                        target.channels().len(),
-                    ) {
-                        ([channel], 1) => Capture::Ready {
-                            channel: *channel,
-                            simulated: false,
-                        },
-                        _ => Capture::AmbiguousChannel,
-                    }
+                    let channels = target.transmit_channels();
+                    // The ECU's own channel, the chosen one, or the only one.
+                    [
+                        defined.map(|route| route.channel.get()),
+                        Some(self.channel),
+                        (channels.len() == 1).then(|| channels[0]),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|channel| channels.contains(channel))
+                    .map_or(Capture::AmbiguousChannel, |channel| Capture::Ready {
+                        channel,
+                        simulated: false,
+                    })
                 };
                 (capture, session)
             }
@@ -1109,18 +1120,6 @@ impl XcpView {
             .route()
             .ok()
             .map(|(master, slave, _)| (master, slave, self.extended));
-        let ecu = match self.effective_context() {
-            Effective::Single { ecu, .. } => Some(ecu),
-            _ => {
-                let mut ecus = self.selected.iter().filter_map(|s| s.ecu.clone());
-                let first = ecus.next();
-                first.filter(|first| ecus.all(|other| &other == first))
-            }
-        };
-        let defined = ecu
-            .zip(project.open_project())
-            .and_then(|(ecu, opened)| ecu_transport(opened, &ecu))
-            .map(|t| (t.master_id, t.slave_id, t.extended));
         let simulated = matches!(
             capture,
             Capture::Ready {
@@ -1136,7 +1135,9 @@ impl XcpView {
         let known_ids = if route_ready {
             configured
         } else {
-            simulated.or(defined).or(configured)
+            simulated
+                .or(defined.map(|r| (r.master.raw(), r.slave.raw(), r.master.is_extended())))
+                .or(configured)
         };
         workflow::Facts {
             firmware,
@@ -2977,7 +2978,11 @@ mod tests {
             selection.key(),
         )
         .unwrap();
-        set_graphics_targets(vec![(panel, "Plot".into(), false)]);
+        set_graphics_targets(vec![(
+            panel,
+            "Plot".into(),
+            crate::signals::DisplayKind::Graphics,
+        )]);
         set_measured_signals(vec![(
             SignalPlace {
                 title: "Plot".into(),

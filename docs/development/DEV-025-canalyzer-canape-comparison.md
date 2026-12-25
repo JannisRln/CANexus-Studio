@@ -1,0 +1,44 @@
+# Trace and XCP compared with CANalyzer and CANape
+
+DEV-025, DEV-044. Owner request of 2026-12-23. This page is a working list, not
+a requirement and not a parity claim. The Vector tools were not run for it: the
+right-hand column comes from public descriptions (listed below) and general
+knowledge of these tools, so check a detail before relying on it. The CANexus
+column was checked in the code or in the running demo project.
+
+## Trace and CANalyzer
+
+| Topic | CANexus Studio | CANalyzer |
+| --- | --- | --- |
+| Chronological and fixed order | Yes, per view | Yes |
+| Decoded names and signals in the row | Yes, by DBC | Yes |
+| Protocol names for calibration traffic | New: XCP frames of project ECUs show the ECU and the packet, for example `demo_ecu SHORT_UPLOAD` | Yes, with a description file |
+| Address, length and data of an XCP command | No. The byte order is known only after CONNECT, which a page may not contain | Partly |
+| Compare two frames, statistics | Comparison reference, Bus Statistics | Detail, difference and statistics views |
+| Several independent views, filter groups | Yes | Yes |
+
+## XCP and CANape
+
+| Topic | CANexus Studio | CANape |
+| --- | --- | --- |
+| Measure by adding a signal to a display | Yes, DAQ or polling | Yes |
+| Change parameters online | New: Calibration Table for scalars | Yes |
+| Value table with one row per signal | New: Numeric Display | Yes |
+| Curves and maps | Formats exist in the Core, no editor | Yes |
+| Units, conversions and limits | Units only as far as known; raw values are written | From A2L |
+| Parameter sets, offline data set, compare, undo | No | Yes |
+| Calibration pages, flash | No | Yes |
+
+## Largest remaining gaps, in suggested order
+
+1. Limits and conversions from A2L for the Calibration Table (REQ-CAL-011).
+2. Parameter sets: save, load, compare (REQ-CAL-007), undo (REQ-CAL-006).
+3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
+4. Decoded XCP command parameters in the Trace, bound to the session.
+
+## Public sources for the Vector tools
+
+- [CANoe/CANalyzer 12 feature matrix](https://manuals.plus/m/ad2affa267c6676ca36495393b410f22f8fdbfa9769842ee2d296367f7a1d8f3)
+- [CANoe product information](https://studylib.net/doc/27684136/canoe-productinformation-en)
+- [CANape product page](https://vector.com/vi_canape_en.html)
+- [MathWorks: calibrate an ECU with CANape](https://www.mathworks.com/help/simulink/supportpkg/arduino_ref/calibrate-ecu-canape-example.html)

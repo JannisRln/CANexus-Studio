@@ -1019,6 +1019,7 @@ impl TraceTools {
                     filters,
                     origins: snapshot.time_origins.clone(),
                     dbc: input.view.dbc.to_vec(),
+                    transfers: snapshot.transfers.clone(),
                 }),
                 Err(error) => {
                     export.message = Some(format!("Fix the view's filters first: {error}"));

@@ -1,10 +1,10 @@
-//! Exclusive Classic CAN session with optional build verification and predefined or dynamic DAQ.
+//! Classic CAN session with optional build verification and predefined or dynamic DAQ.
 use super::{canopen::Context, TxEngine};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
     measurement::{
-        xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
+        xcp::{daq_observation, poll_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
         xcp_replay::{ContextError, LiveDaq, LiveList as LiveDaqList, XcpDaqDecodeContext},
         MeasurementObservation, MeasurementScalar, XcpDaqOrigin,
     },
@@ -22,8 +22,17 @@ use canexus_core::{
     SourceId,
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
+mod write;
+pub(crate) use write::{WriteRequest, WriteState, Writes};
 const HISTORY: usize = 256;
 const PENDING_MEASUREMENTS: usize = 4096;
+/// Shortest time between two reads of the same polled variable. Slower when
+/// one round of all polled variables takes longer.
+const POLL_PERIOD: Duration = Duration::from_millis(100);
+/// Longest wait for the TX echo and the response of one command.
+const RESPONSE_LIMIT: Duration = Duration::from_secs(2);
+/// XCP error code: the ECU is busy with another command, try again later.
+const ERR_CMD_BUSY: u8 = 0x10;
 
 #[derive(Debug)]
 pub(crate) struct DynamicPlan {
@@ -46,12 +55,13 @@ impl DynamicPlan {
     ) -> Arc<Self> {
         let lists = match route.mode {
             Mode::Daq(spec) | Mode::Dynamic(spec, _) => prepared.single_list(spec),
-            Mode::Check | Mode::Session => Vec::new(),
+            Mode::Check | Mode::Session | Mode::Poll(_) => Vec::new(),
         };
         Self::grouped(route, prepared, monitor, descriptors, lists)
     }
 
-    /// Several lists, for example one per measurement rate. Admission
+    /// Several lists, for example one per measurement rate; none when every
+    /// signal is polled (marked in `prepared`). Admission
     /// requires list 0 to carry the route's spec and every signal to be
     /// assigned exactly once (checked again by the Core transaction).
     pub(crate) fn grouped(
@@ -87,11 +97,37 @@ struct Dynamic {
     plan: Arc<DynamicPlan>,
     acquisition: Arc<XcpAcquisition>,
     lists: Vec<LiveList>,
-    values: Vec<Option<MeasurementObservation>>,
-    pending_samples: Vec<(usize, MeasurementObservation)>,
-    dropped_samples: u64,
+    output: Output,
     published: bool,
+}
+
+/// Latest value per signal and the bounded queue of new samples.
+struct Output {
+    values: Vec<Option<MeasurementObservation>>,
+    pending: Vec<(usize, MeasurementObservation)>,
+    dropped: u64,
     changed: bool,
+}
+
+impl Output {
+    fn new(signals: usize) -> Self {
+        Self {
+            values: vec![None; signals],
+            pending: Vec::new(),
+            dropped: 0,
+            changed: false,
+        }
+    }
+
+    fn push(&mut self, index: usize, observation: MeasurementObservation) {
+        self.values[index] = Some(observation);
+        if self.pending.len() == PENDING_MEASUREMENTS {
+            self.dropped = self.dropped.saturating_add(1);
+        } else {
+            self.pending.push((index, observation));
+        }
+        self.changed = true;
+    }
 }
 
 impl Drop for Dynamic {
@@ -112,16 +148,16 @@ impl Dynamic {
         let live = self
             .lists
             .get(list)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let spec = live.spec;
         let odt = bytes[0]
             .checked_sub(first)
             .map(usize::from)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let group = live
             .entries
             .get(odt)
-            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+            .ok_or("Unexpected PID in dynamic DAQ")?;
         let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         for entry in group {
             let end = offset + entry.codec.kind().bytes();
@@ -132,7 +168,7 @@ impl Dynamic {
                 .signal
                 .checked_sub(1)
                 .and_then(|i| usize::try_from(i).ok())
-                .filter(|&i| i < self.values.len())
+                .filter(|&i| i < self.output.values.len())
                 .ok_or("Unknown dynamic DAQ signal")?;
             let observation = daq_observation(
                 frame,
@@ -146,13 +182,7 @@ impl Dynamic {
                 entry.decode_sample(field),
             )
             .ok_or("Invalid DAQ measurement provenance")?;
-            self.values[index] = Some(observation);
-            if self.pending_samples.len() == PENDING_MEASUREMENTS {
-                self.dropped_samples = self.dropped_samples.saturating_add(1);
-            } else {
-                self.pending_samples.push((index, observation));
-            }
-            self.changed = true;
+            self.output.push(index, observation);
             offset = end;
         }
         Ok(())
@@ -160,14 +190,14 @@ impl Dynamic {
 
     fn take(&mut self) -> Option<XcpBatch> {
         self.acquisition.activate();
-        if self.published && self.pending_samples.is_empty() && self.dropped_samples == 0 {
+        if self.published && self.output.pending.is_empty() && self.output.dropped == 0 {
             return None;
         }
         self.published = true;
         Some(XcpBatch {
             acquisition: Arc::clone(&self.acquisition),
-            samples: std::mem::take(&mut self.pending_samples),
-            dropped: std::mem::take(&mut self.dropped_samples),
+            samples: std::mem::take(&mut self.output.pending),
+            dropped: std::mem::take(&mut self.output.dropped),
         })
     }
 }
@@ -178,6 +208,20 @@ pub(crate) enum Mode {
     Session,
     Daq(ListSpec),
     Dynamic(ListSpec, u64),
+    /// Read every signal of the plan with SHORT_UPLOAD; no DAQ list is used
+    /// or changed. In a plan route the plan ID is 0.
+    Poll(u64),
+}
+
+impl Mode {
+    /// Plan ID and the mode of the plan's own route, for modes with a plan.
+    fn plan(self) -> Option<(u64, Mode)> {
+        match self {
+            Self::Dynamic(spec, id) => Some((id, Self::Daq(spec))),
+            Self::Poll(id) => Some((id, Self::Poll(0))),
+            _ => None,
+        }
+    }
 }
 
 /// The ECU identity evidence a probe requires before it may continue.
@@ -238,10 +282,9 @@ impl Expected {
         match self {
             Self::BuildId { kind, .. } => BuildIdContract::new(kind).is_some(),
             Self::Epk { length, .. } => {
-                matches!(mode, Mode::Dynamic(..))
-                    && (1..=MAX_EPK_BYTES).contains(&usize::from(length))
+                mode.plan().is_some() && (1..=MAX_EPK_BYTES).contains(&usize::from(length))
             }
-            Self::Unverified => matches!(mode, Mode::Dynamic(..)),
+            Self::Unverified => mode.plan().is_some(),
         }
     }
 }
@@ -266,6 +309,7 @@ impl Probe {
             && self.identity.is_none_or(|id| id.valid_for(self.mode))
             && !matches!(self.mode, Mode::Daq(spec) if spec.prescaler == 0)
             && !matches!(self.mode, Mode::Dynamic(spec,id) if id==0 || spec.list!=0 || spec.prescaler==0 || self.identity.is_none())
+            && !matches!(self.mode, Mode::Poll(id) if id == 0 || self.identity.is_none())
             && self.source == crate::capture::SOURCE
             && self.generation != 0
             && self.master != self.slave
@@ -300,6 +344,10 @@ pub(crate) struct Status {
     pub samples: Arc<[(u64, CanFrame)]>,
     pub data_offset: usize,
     pub reason: Option<&'static str>,
+    /// Polled variables the ECU refused to read; they are not tried again.
+    pub refused: usize,
+    /// Latest calibration write of each signal in this session.
+    pub writes: Writes,
 }
 
 impl Status {
@@ -318,7 +366,6 @@ impl Status {
 
 struct Pending {
     probe: Probe,
-    released: Released,
     /// Requested lists in configuration and START order (one for
     /// predefined DAQ).
     lists: Vec<ListSpec>,
@@ -332,6 +379,12 @@ struct Pending {
     closing: Option<(Duration, u64)>,
     width: usize,
     granularity: usize,
+    /// Worker sequence that must be delivered before the next command: the
+    /// driver queue was empty behind it. Newer frames do not move it, so a
+    /// busy bus cannot hold back the session.
+    barrier: Option<u64>,
+    polling: Polling,
+    writing: write::Writing,
     stream: Option<Stream>,
     identity: Vec<u8>,
     processor: Option<daq::ProcessorInfo>,
@@ -340,34 +393,84 @@ struct Pending {
     session: Session,
     /// The route runs on the in-process virtual bus and its simulated ECU.
     virtual_bus: bool,
+    /// Other channels share the capture sequence.
+    shared: bool,
     since: Duration,
     poll: Option<u64>,
     job: Option<JobId>,
     dispatched: Option<(RequestId, CanFrame)>,
     confirmed: bool,
     echo: bool,
-    reply: Option<CanFrame>,
+    reply: Option<Observed<CanFrame>>,
     info: Option<ConnectionInfo>,
     /// The recording decode context of this acquisition was handed out.
     context_taken: bool,
+    /// The last session on this route ended without a disconnect, so the ECU
+    /// may still send its lists.
+    recover: Recovery,
+}
+
+/// Ends the lists that an earlier session of this measurement left running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    No,
+    /// CONNECT, then DISCONNECT, which stops them, then the session itself.
+    Due,
+    Done,
+}
+
+/// Progress of the SHORT_UPLOAD rounds of a measuring session.
+#[derive(Default)]
+struct Polling {
+    /// Signal of the outstanding read.
+    active: Option<u64>,
+    /// Position in the plan's polled signals.
+    cursor: usize,
+    /// Start of the current round.
+    round: Duration,
+    /// Earliest time of the next read.
+    due: Duration,
+    /// Signals the ECU refused.
+    refused: Vec<u64>,
+}
+
+impl Polling {
+    /// The next signal to read, if one is due.
+    fn next(&mut self, polled: &[u64], now: Duration) -> Option<u64> {
+        if now < self.due {
+            return None;
+        }
+        if self.cursor == 0 {
+            self.round = now;
+        }
+        while let Some(&id) = polled.get(self.cursor) {
+            self.cursor += 1;
+            if !self.refused.contains(&id) {
+                return Some(id);
+            }
+        }
+        self.cursor = 0;
+        self.due = (self.round + POLL_PERIOD).max(now);
+        None
+    }
+}
+
+/// Worker evidence of one channel of a multi-channel capture.
+#[derive(Clone, Copy)]
+struct Relayed {
+    context: Context,
+    /// Newest worker sequence of the channel the engine has observed.
+    delivered: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) status: Status,
     pending: Option<Pending>,
-    /// TX evidence at the end of the last XCP session of this capture. A new
-    /// session requires that nothing else was sent since then.
-    released: Released,
-}
-
-/// Scheduler requests and adapter TX counters consumed by finished XCP
-/// sessions (all zero on a fresh capture).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Released {
-    requested: u64,
-    accepted: u64,
-    failed: u64,
+    /// Evidence of the session's channel in a multi-channel capture.
+    relay: Option<Relayed>,
+    /// Route of the last session, if it ended without a disconnect.
+    abandoned: Option<(ChannelId, CanId, CanId)>,
 }
 
 impl TxEngine {
@@ -403,6 +506,7 @@ impl TxEngine {
         }
         let dynamic = pending.dynamic.as_ref()?;
         let stream = pending.stream.as_ref()?;
+        // Polled values have no DAQ frames a recording could decode.
         if !matches!(pending.probe.mode, Mode::Dynamic(..)) {
             return None;
         }
@@ -436,17 +540,18 @@ impl TxEngine {
         Some(context)
     }
 
-    /// Records the TX evidence a finished session leaves behind.
-    fn release(&mut self) {
-        let (accepted, failed) = self.canopen.capture_evidence().map_or(
-            (self.xcp.released.accepted, self.xcp.released.failed),
-            |(context, ..)| (context.health.tx_accepted, context.health.tx_failed),
-        );
-        self.xcp.released = Released {
-            requested: self.scheduler.stats().requested,
-            accepted,
-            failed,
-        };
+    /// Refreshes the evidence of one channel of a multi-channel capture.
+    /// `delivered` is the worker's own sequence, never a relay number.
+    pub(crate) fn update_xcp_relay(&mut self, context: Context, delivered: Option<u64>) {
+        self.xcp.relay = Some(Relayed { context, delivered });
+    }
+
+    /// Context, delivered worker sequence and loss of the session's channel.
+    fn xcp_evidence(&self) -> Option<(Context, Option<u64>, bool)> {
+        match self.xcp.relay {
+            Some(relay) => Some((relay.context, relay.delivered, false)),
+            None => self.canopen.capture_evidence(),
+        }
     }
 
     pub(crate) fn cancel_probe(&mut self, reason: &str) {
@@ -454,8 +559,28 @@ impl TxEngine {
             if let Some(job) = pending.job.take() {
                 self.scheduler.withdraw_job(job);
             }
-            self.release();
+            write::abandon(
+                &mut pending,
+                &mut self.xcp.status,
+                "The connection to the ECU ended",
+            );
+            if pending.info.is_some() || pending.recover == Recovery::Due {
+                self.xcp.abandoned = Some(route(&pending.probe));
+            }
             self.xcp.status.phase = Phase::Failed(reason.into());
+            self.dirty = true;
+        }
+    }
+
+    /// Queues one explicitly requested calibration write of the measuring
+    /// session. A write for another session is dropped: its requester no
+    /// longer matches the ECU that is connected now.
+    pub(super) fn write_xcp(&mut self, probe: Probe, request: WriteRequest) {
+        if self.xcp.status.probe != Some(probe) {
+            return;
+        }
+        if let Some(pending) = self.xcp.pending.as_mut() {
+            pending.queue_write(request, &mut self.xcp.status);
             self.dirty = true;
         }
     }
@@ -480,14 +605,13 @@ impl TxEngine {
     }
 
     fn admit_probe(&mut self, probe: Probe, plan: Option<Arc<DynamicPlan>>, now: Duration) {
-        let dynamic = match (probe.mode, plan) {
-            (Mode::Dynamic(spec, id), Some(plan))
+        let dynamic = match (probe.mode.plan(), plan) {
+            (Some((id, mode)), Some(plan))
                 if plan.current()
                     && plan.id == id
-                    && probe.allocation_confirmed
                     && plan.route
                         == (Probe {
-                            mode: Mode::Daq(spec),
+                            mode,
                             exclusive_confirmed: false,
                             allocation_confirmed: false,
                             ..probe
@@ -496,7 +620,16 @@ impl TxEngine {
                         .prepared
                         .matches_selection(probe.generation, plan.descriptors.len())
                     && (1..=32).contains(&plan.descriptors.len())
-                    && plan.lists.first().is_some_and(|list| list.spec == spec)
+                    && match probe.mode {
+                        Mode::Dynamic(spec, _) => {
+                            probe.allocation_confirmed
+                                && plan.lists.first().is_some_and(|list| list.spec == spec)
+                        }
+                        _ => {
+                            plan.lists.is_empty()
+                                && plan.prepared.polled().len() == plan.descriptors.len()
+                        }
+                    }
                     && plan.descriptors.iter().all(|descriptor| {
                         descriptor.key.channel() == probe.channel
                             && descriptor.key.request_id() == probe.master
@@ -504,20 +637,17 @@ impl TxEngine {
                     }) =>
             {
                 Some(Dynamic {
-                    values: vec![None; plan.descriptors.len()],
+                    output: Output::new(plan.descriptors.len()),
                     acquisition: Arc::new(XcpAcquisition::new(
                         plan.id,
                         Arc::clone(&plan.descriptors),
                     )),
                     lists: Vec::new(),
-                    pending_samples: Vec::new(),
-                    dropped_samples: 0,
                     published: false,
                     plan,
-                    changed: false,
                 })
             }
-            (Mode::Dynamic(..), _) | (_, Some(_)) => {
+            (Some(_), _) | (_, Some(_)) => {
                 self.refuse_probe(probe, "Missing, changed or invalid ELF plan");
                 return;
             }
@@ -526,27 +656,33 @@ impl TxEngine {
         if self.probe_status().busy() {
             return;
         }
-        let Some((context, _, loss)) = self.canopen.capture_evidence() else {
-            self.refuse_probe(probe, "Requires one physical CAN channel");
-            return;
-        };
-        if !probe.valid()
-            || !self.is_armed()
-            || !(self.physical || context.virtual_bus)
-            || self.xcp.pending.is_some()
-            || context.channel != probe.channel
-            || context.source != probe.source
-            || context.generation != probe.generation
-            || loss
-            || self.canopen.busy()
-            || self.nmt.status().busy()
-            || self.sequences.has_active()
-            || !idle(&self.scheduler, self.xcp.released.requested)
-        {
+        let Some((context, _, loss)) = self.xcp_evidence() else {
             self.refuse_probe(
                 probe,
-                "Start a fresh, exclusive TX-enabled capture and confirm the exact route",
+                "The ECU's CAN channel is not part of this measurement",
             );
+            return;
+        };
+        let refusal = if context.channel != probe.channel
+            || context.source != probe.source
+            || context.generation != probe.generation
+        {
+            Some("The XCP route does not belong to this measurement")
+        } else if !probe.valid() || !(self.physical || context.virtual_bus) {
+            Some("Confirm the exact XCP route first")
+        } else if !self.is_armed() {
+            Some("Transmission is off in this measurement")
+        } else if let Some(problem) = context.problem() {
+            Some(problem)
+        } else if loss {
+            Some("Frames were lost in this measurement. Restart it to use XCP.")
+        } else if self.xcp.pending.is_some() {
+            Some("An XCP session is already running")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.refuse_probe(probe, reason);
             return;
         }
         let Ok(endpoint) = CanEndpoint::new(Config {
@@ -582,7 +718,6 @@ impl TxEngine {
         events.dedup();
         self.xcp.pending = Some(Pending {
             probe,
-            released: self.xcp.released,
             lists,
             events,
             cursor: 0,
@@ -591,6 +726,9 @@ impl TxEngine {
             closing: None,
             width: 0,
             granularity: 1,
+            barrier: None,
+            polling: Polling::default(),
+            writing: write::Writing::default(),
             stream: None,
             identity: Vec::new(),
             processor: None,
@@ -598,6 +736,7 @@ impl TxEngine {
             endpoint,
             session,
             virtual_bus: context.virtual_bus,
+            shared: context.virtual_bus || context.relay,
             since: now,
             poll: None,
             job: None,
@@ -607,6 +746,11 @@ impl TxEngine {
             reply: None,
             info: None,
             context_taken: false,
+            recover: if self.xcp.abandoned == Some(route(&probe)) {
+                Recovery::Due
+            } else {
+                Recovery::No
+            },
         });
         self.dirty = true;
     }
@@ -615,7 +759,7 @@ impl TxEngine {
         if self.xcp.pending.is_none() {
             return;
         }
-        let Some((context, delivered, false)) = self.canopen.capture_evidence() else {
+        let Some((context, delivered, false)) = self.xcp_evidence() else {
             self.cancel_probe("Capture loss or discontinuity");
             return;
         };
@@ -623,24 +767,28 @@ impl TxEngine {
             self.cancel_probe("ELF binding revoked. Verify ECU allocation before retrying.");
             return;
         }
+        if let Some(problem) = context.problem().filter(|_| self.is_armed()) {
+            self.cancel_probe(problem);
+            return;
+        }
         if !self.is_armed()
-            || !context.healthy()
             || self.xcp.status.probe.is_none_or(|p| {
                 p.generation != context.generation
                     || p.source != context.source
                     || p.channel != context.channel
             })
         {
-            self.cancel_probe("Capture health, route or TX permission lost");
+            self.cancel_probe("Route or TX permission lost");
             return;
         }
         let Some(pending) = self.xcp.pending.as_mut() else {
             return;
         };
         if let Some(dynamic) = &mut pending.dynamic {
-            self.dirty |= std::mem::take(&mut dynamic.changed);
+            self.dirty |= std::mem::take(&mut dynamic.output.changed);
         }
         let previous = self.xcp.status.phase.clone();
+        let writes = Arc::clone(&self.xcp.status.writes);
         let result = pending.tick(
             context,
             delivered,
@@ -648,12 +796,13 @@ impl TxEngine {
             self.now,
             &mut self.xcp.status,
         );
+        self.dirty |= !Arc::ptr_eq(&writes, &self.xcp.status.writes);
         match result {
             Err(reason) => self.cancel_probe(reason),
             Ok(Some(phase)) => {
                 if matches!(phase, Phase::Verified(_)) {
                     self.xcp.pending = None;
-                    self.release();
+                    self.xcp.abandoned = None;
                 }
                 self.dirty |= previous != phase;
                 self.xcp.status.phase = phase;
@@ -663,11 +812,8 @@ impl TxEngine {
     }
 }
 
-/// Nothing but earlier XCP sessions was ever sent and nothing is pending.
-fn idle(scheduler: &TxScheduler, released: u64) -> bool {
-    scheduler.stats().requested == released
-        && scheduler.pending_requests() == 0
-        && scheduler.active_jobs().is_empty()
+fn route(probe: &Probe) -> (ChannelId, CanId, CanId) {
+    (probe.channel, probe.master, probe.slave)
 }
 
 impl Controller {
@@ -686,7 +832,7 @@ impl Controller {
                     .plan
                     .descriptors
                     .iter()
-                    .zip(&d.values)
+                    .zip(&d.output.values)
                     .map(|(descriptor, value)| {
                         (
                             descriptor.key.name().to_owned(),
@@ -717,18 +863,34 @@ impl Controller {
         }
     }
 
+    /// Clears the result of a finished session; a running one is kept.
+    pub(super) fn forget(&mut self, probe: Probe) {
+        if self.status.probe == Some(probe) && !self.status.busy() {
+            self.status = Status::default();
+        }
+    }
+
     pub(super) fn dispatch(&mut self, request: &TxRequest) -> bool {
         let Some(p) = self.pending.as_mut() else {
             return true;
         };
-        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current())
-            || p.job != Some(request.job)
-            || p.dispatched.is_some()
-        {
+        // Rows, sequences and CANopen send next to the session (DEV-DEC-083).
+        if p.job != Some(request.job) {
+            return true;
+        }
+        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current()) || p.dispatched.is_some() {
             return false;
         }
         p.dispatched = Some((request.request, request.frame));
         true
+    }
+
+    /// Whether the session's own command is this adapter request.
+    pub(super) fn owns(&self, request: RequestId) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.dispatched)
+            .is_some_and(|(id, _)| id == request)
     }
 
     pub(super) fn report(&mut self, request: RequestId) -> bool {
@@ -751,8 +913,8 @@ impl Controller {
             return Err("ELF binding revoked");
         }
         for event in events {
-            if p.virtual_bus && event.id.source == route.source && event.channel != route.channel {
-                // Other virtual channels share the capture sequence.
+            if p.shared && event.id.source == route.source && event.channel != route.channel {
+                // Other channels share the capture sequence.
                 continue;
             }
             if event.id.source != route.source || event.channel != route.channel {
@@ -763,7 +925,7 @@ impl Controller {
                     || event.direction != EventDirection::Tx
                     || p.dispatched.is_none_or(|(_, frame)| frame != event.value)
                 {
-                    return Err("Unexpected traffic on master ID");
+                    return Err("Another sender used the XCP request ID. Connect again.");
                 }
                 p.echo = true;
             } else if event.value.id() == route.response_id {
@@ -771,6 +933,10 @@ impl Controller {
                     return Err("Invalid frame on the ECU route");
                 };
                 if bytes[0] <= 0xfb {
+                    if p.stream.is_none() && p.recover != Recovery::No {
+                        // Data of the lists that are about to be stopped.
+                        continue;
+                    }
                     let stream = p
                         .stream
                         .as_mut()
@@ -788,7 +954,7 @@ impl Controller {
                         }),
                         None => Some(0),
                     }
-                    .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+                    .ok_or("Unexpected PID in dynamic DAQ")?;
                     let stopping = p.reply.is_some()
                         && matches!(
                             p.session.pending_command(),
@@ -861,7 +1027,7 @@ impl Controller {
                         .first_pids
                         .push(first_pid);
                 }
-                p.reply = Some(event.value);
+                p.reply = Some(*event);
             }
         }
         Ok(())
@@ -895,6 +1061,10 @@ enum Next {
     Connect,
     Identity(u8),
     Upload,
+    /// Read one polled signal.
+    Poll(u64),
+    /// A checked command of a calibration write.
+    Write(canexus_core::xcp::Command),
     /// Read the next EPK chunk with SHORT_UPLOAD.
     Epk,
     Status,
@@ -914,16 +1084,55 @@ impl Pending {
         status: &mut Status,
     ) -> Result<Option<Phase>, &'static str> {
         if matches!(status.phase, Phase::Online(_) | Phase::Measuring { .. }) {
-            if !self.end {
+            if let Some(id) = self.polling.active {
+                if self.confirmed && self.reply.is_some() {
+                    self.finish_poll(id, status)?;
+                } else if now.saturating_sub(self.since) >= RESPONSE_LIMIT {
+                    return Err(self.silence());
+                } else {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+            }
+            if self.write_active() {
+                if self.confirmed && self.reply.is_some() {
+                    if self.continue_write(context, scheduler, now, status)? {
+                        return Ok(self.stream.as_ref().map(Stream::phase));
+                    }
+                } else if now.saturating_sub(self.since) >= RESPONSE_LIMIT {
+                    return Err(self.silence());
+                } else {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+            }
+            if self.end {
+                write::abandon(self, status, "The ECU measurement was stopped");
+            } else {
+                if self.start_write(context, scheduler, now, status)? {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+                let due = self
+                    .dynamic
+                    .as_ref()
+                    .and_then(|d| self.polling.next(d.plan.prepared.polled(), now));
+                if let Some(id) = due {
+                    self.issue(Next::Poll(id), context, scheduler, now)?;
+                    self.polling.active = Some(id);
+                }
                 return Ok(self.stream.as_ref().map(Stream::phase));
             }
-            let (started, baseline) = *self
-                .closing
-                .get_or_insert((now, context.health.rx_drain.empty_polls));
-            if now.saturating_sub(started) >= Duration::from_secs(2) {
+            let (started, baseline) = match self.closing {
+                Some(closing) => closing,
+                None => {
+                    self.barrier = None;
+                    *self
+                        .closing
+                        .insert((now, context.health.rx_drain.empty_polls))
+                }
+            };
+            if now.saturating_sub(started) >= RESPONSE_LIMIT {
                 return Err("Timeout draining capture before closing the session");
             }
-            if context.drained(baseline, delivered).is_none() {
+            if !self.drained(context, baseline, delivered) {
                 return Ok(None);
             }
             let next = match self.probe.mode {
@@ -939,19 +1148,13 @@ impl Pending {
             return self.issue(next, context, scheduler, now);
         }
         let elapsed = now.checked_sub(self.since).ok_or("Clock regression")?;
-        if elapsed >= Duration::from_secs(2) {
-            return Err("Timeout waiting for hardware drain, TX echo or response");
+        if elapsed >= RESPONSE_LIMIT {
+            return Err(self.silence());
         }
         // The admission context may date back to capture startup. Start
         // the drain barrier only after the worker refreshes it for this check.
         let poll = *self.poll.get_or_insert(context.health.rx_drain.empty_polls);
         if self.job.is_none() {
-            if !idle(scheduler, self.released.requested)
-                || context.health.tx_accepted != self.released.accepted
-                || context.health.tx_failed != self.released.failed
-            {
-                return Err("Previous TX detected");
-            }
             if elapsed < Duration::from_millis(250) {
                 return Ok(None);
             }
@@ -959,19 +1162,18 @@ impl Pending {
             return Ok(None);
         }
         // A quiet bench can have no RX sequence yet. Still require a fresh
-        // hardware empty poll and an empty adapter queue before CONNECT.
+        // hardware empty poll before CONNECT.
         let empty_bus = self.job.is_none()
-            && context.queue_empty
             && delivered.is_none()
             && context.health.received_frames == 0
             && context.health.last_received_sequence.is_none()
             && context.health.rx_drain.through_sequence.is_none()
             && context.health.rx_drain.empty_polls > poll;
-        if !empty_bus && context.drained(poll, delivered).is_none() {
+        if !empty_bus && !self.drained(context, poll, delivered) {
             return Ok(None);
         }
         let next = if let Some(reply) = self.reply.take() {
-            self.advance(reply, status)?
+            self.advance(reply.value, status)?
         } else {
             Next::Connect
         };
@@ -999,6 +1201,21 @@ impl Pending {
                 self.session.upload_identity_chunk(),
                 Phase::Preparing("Reading ECU build ID"),
             ),
+            Next::Poll(id) => {
+                let command = self
+                    .dynamic
+                    .as_ref()
+                    .zip(self.probe.identity)
+                    .ok_or("Missing ELF plan")
+                    .and_then(|(d, expected)| {
+                        d.plan
+                            .prepared
+                            .poll(&mut self.session, id, evidence(expected, &self.identity))
+                            .map_err(|_| "ELF plan incompatible with ECU limits")
+                    })?;
+                (Ok(command), Phase::Preparing("Polling"))
+            }
+            Next::Write(command) => (Ok(command), Phase::Preparing("Writing")),
             Next::Epk => (self.epk_chunk(), Phase::Preparing("Reading ECU EPK")),
             Next::Status => (
                 self.session.get_status(),
@@ -1039,11 +1256,97 @@ impl Pending {
         self.echo = false;
         self.since = now;
         self.poll = Some(context.health.rx_drain.empty_polls);
+        self.barrier = None;
         Ok(Some(phase))
     }
 }
 
+/// Evidence of this session for the expected identity.
+fn evidence(expected: Expected, identity: &[u8]) -> IdentityEvidence<'_> {
+    match expected {
+        Expected::BuildId { kind, .. } => IdentityEvidence::GetId(CompleteIdentity {
+            kind,
+            bytes: identity,
+        }),
+        Expected::Epk { .. } => IdentityEvidence::Epk(identity),
+        Expected::Unverified => IdentityEvidence::UnverifiedAcknowledged,
+    }
+}
+
 impl Pending {
+    /// Whether every frame received before an empty driver queue later than
+    /// `after_poll` has been observed.
+    fn drained(&mut self, context: Context, after_poll: u64, delivered: Option<u64>) -> bool {
+        if !context.healthy() {
+            return false;
+        }
+        if self.barrier.is_none() {
+            self.barrier = context.health.drained_sequence(after_poll);
+        }
+        self.barrier
+            .is_some_and(|sequence| delivered.is_some_and(|last| last >= sequence))
+    }
+
+    /// What was missing when the time limit passed, with the likely cause.
+    fn silence(&self) -> &'static str {
+        if self.job.is_none() {
+            "The CAN channel did not become ready for XCP. Check the measurement's channel status."
+        } else if !self.confirmed {
+            "The CAN adapter did not accept the XCP request."
+        } else if !self.echo {
+            "The XCP request was not sent on the bus: no node acknowledged it. Check ECU power, wiring, termination and bit rate."
+        } else if self.reply.is_some() {
+            "Timeout reading the captured frames after the ECU's answer."
+        } else if self.info.is_none() {
+            "The ECU did not answer CONNECT. Check the channel, master and slave ID, 11-bit or 29-bit IDs, and that XCP is active in the ECU."
+        } else {
+            "The ECU stopped answering."
+        }
+    }
+
+    /// Takes the response of a polled read as a new value.
+    fn finish_poll(&mut self, id: u64, status: &mut Status) -> Result<(), &'static str> {
+        self.polling.active = None;
+        self.dispatched = None;
+        self.echo = false;
+        let frame = self.reply.take().ok_or("Missing poll response")?;
+        let dynamic = self.dynamic.as_mut().ok_or("Missing ELF plan")?;
+        let sample = match self
+            .session
+            .receive(frame.value.data())
+            .map_err(|_| "Malformed XCP reply")?
+        {
+            Response::Read(bytes) => Some(
+                dynamic
+                    .plan
+                    .prepared
+                    .decode_poll(id, bytes)
+                    .map_err(|_| "Unknown polled signal")?,
+            ),
+            // Read again in the next round.
+            Response::Rejected {
+                code: ERR_CMD_BUSY, ..
+            } => return Ok(()),
+            Response::Rejected { .. } => {
+                self.polling.refused.push(id);
+                status.refused = self.polling.refused.len();
+                None
+            }
+            _ => return Err("Unexpected protocol response"),
+        };
+        let index = id
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|index| *index < dynamic.output.values.len())
+            .ok_or("Unknown polled signal")?;
+        let observation = poll_observation(&frame, id, sample).ok_or("Invalid poll provenance")?;
+        dynamic.output.push(index, observation);
+        if let Some(stream) = &mut self.stream {
+            stream.packets = stream.packets.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Builds the next bounded SHORT_UPLOAD for the EPK, continuing after the
     /// bytes already received. Byte granularity is required.
     fn epk_chunk(&mut self) -> Result<canexus_core::xcp::Command, canexus_core::xcp::Error> {
@@ -1076,6 +1379,15 @@ impl Pending {
             .receive(frame.data())
             .map_err(|_| "Malformed XCP reply")?;
         match reply {
+            Response::Connected(info) if self.recover == Recovery::Due => {
+                self.info = Some(info);
+                return Ok(Next::Disconnect);
+            }
+            Response::Disconnected if self.recover == Recovery::Due => {
+                self.recover = Recovery::Done;
+                self.info = None;
+                return Ok(Next::Connect);
+            }
             Response::Connected(info) => {
                 self.info = Some(info);
                 match self.probe.identity {
@@ -1151,20 +1463,10 @@ impl Pending {
                     {
                         return Err("ELF binding lost before FREE_DAQ");
                     }
-                    let identity = match expected {
-                        Expected::BuildId { kind, .. } => {
-                            IdentityEvidence::GetId(CompleteIdentity {
-                                kind,
-                                bytes: &self.identity,
-                            })
-                        }
-                        Expected::Epk { .. } => IdentityEvidence::Epk(&self.identity),
-                        Expected::Unverified => IdentityEvidence::UnverifiedAcknowledged,
-                    };
                     let result = d.plan.prepared.begin(
                         &mut self.session,
                         &d.plan.lists,
-                        identity,
+                        evidence(expected, &self.identity),
                         self.probe.allocation_confirmed,
                     );
                     return Ok(match result {
@@ -1222,6 +1524,25 @@ impl Pending {
         Ok(match self.probe.mode {
             Mode::Check => Next::Disconnect,
             Mode::Session => Next::Stay,
+            Mode::Poll(_)
+                if self
+                    .info
+                    .is_some_and(|info| info.granularity == AddressGranularity::Byte) =>
+            {
+                self.stream = Some(Stream {
+                    history: VecDeque::new(),
+                    start_sequence: 0,
+                    first_pids: Vec::new(),
+                    stopped: 0,
+                    packets: 0,
+                    latest: None,
+                });
+                Next::Stay
+            }
+            Mode::Poll(_) => refuse(
+                status,
+                "The ECU is not byte-addressed. Polling needs byte addresses.",
+            ),
             Mode::Daq(_) | Mode::Dynamic(..)
                 if self.info.is_some_and(|info| {
                     info.resources & daq::RESOURCE != 0

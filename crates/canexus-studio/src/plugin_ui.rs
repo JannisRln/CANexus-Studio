@@ -155,6 +155,64 @@ fn paths(project: &Project, config: &Config) -> Result<Paths, String> {
     })
 }
 
+/// Local plugin storage read when a new project is created. Holds paths only;
+/// all file access happens on the caller's worker thread.
+#[derive(Clone, Default)]
+pub(crate) struct FolderRegistrations(Option<Config>);
+
+impl FolderRegistrations {
+    /// Folder names registered by built-in plugins and by installed packages
+    /// the user has approved for this platform. Unapproved packages are
+    /// ignored; no plugin code runs. The second value explains why approved
+    /// packages could not be read.
+    pub(crate) fn collect(&self, project_directory: &Path) -> (BTreeSet<String>, Option<String>) {
+        let mut folders: BTreeSet<String> = BUILTINS
+            .iter()
+            .flat_map(|manifest| manifest.project_folders)
+            .map(|name| (*name).to_owned())
+            .collect();
+        let error = match self.installed(project_directory) {
+            Ok(installed) => {
+                folders.extend(installed);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        (folders, error)
+    }
+
+    fn installed(&self, project_directory: &Path) -> Result<Vec<String>, String> {
+        let Some(config) = &self.0 else {
+            return Ok(Vec::new());
+        };
+        // Without a package root or a trust store nothing can be approved.
+        for path in [&config.root, &config.trust] {
+            if path.is_empty() || matches!(Path::new(path).try_exists(), Ok(false)) {
+                return Ok(Vec::new());
+            }
+        }
+        let Some(target) = Target::current() else {
+            return Ok(Vec::new());
+        };
+        let directory =
+            std::fs::canonicalize(project_directory).map_err(|error| error.to_string())?;
+        let root = external(&config.root, &directory, true)?;
+        let trust = external(&config.trust, &directory, false)?;
+        let trust = Store::load(&trust).map_err(|error| format!("Local trust: {error:?}"))?;
+        let packages = plugin_package::discover(&[root])
+            .map_err(|error| format!("{:?}: {:?}", error.path, error.problem))?;
+        Ok(packages
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.result.as_ref().ok())
+            .filter(|package| {
+                Pin::candidate(package, target).is_ok_and(|pin| trust.is_approved(&pin))
+            })
+            .flat_map(|package| package.manifest().project_folders().iter().cloned())
+            .collect())
+    }
+}
+
 fn workspace_file(paths: &Paths, id: &str) -> PathBuf {
     let path = paths.project.as_os_str().as_encoded_bytes();
     let mut identity = Vec::with_capacity(path.len() + id.len() + 8);
@@ -1102,6 +1160,11 @@ impl PluginUi {
         self.open = true;
     }
 
+    /// Snapshot of the configured plugin storage for project creation.
+    pub(crate) fn folder_registrations(&self) -> FolderRegistrations {
+        FolderRegistrations(Some(self.config.clone()))
+    }
+
     pub(crate) fn confirmation_open(&self) -> bool {
         self.maintenance.confirmation_open()
     }
@@ -1421,6 +1484,12 @@ impl PluginUi {
                             ui.label(format!("Capabilities: {:?}", manifest.capabilities()));
                             for dependency in manifest.dependencies() {
                                 ui.label(format!("Dependency: {:?}", dependency.requirement()));
+                            }
+                            if !manifest.project_folders().is_empty() {
+                                ui.label(format!(
+                                    "Folders in new projects: {}",
+                                    manifest.project_folders().join(", ")
+                                ));
                             }
                         }
                         if let Some(digest) = entry.digest {
@@ -1831,6 +1900,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_projects_get_folders_of_builtin_and_approved_plugins_only() {
+        let base = tempfile::tempdir().unwrap();
+        let checkout = base.path().join("ecu");
+        let root = base.path().join("plugins");
+        std::fs::create_dir(&checkout).unwrap();
+        let trust = base.path().join("trust.json");
+        let registrations = FolderRegistrations(Some(Config {
+            root: root.display().to_string(),
+            trust: trust.display().to_string(),
+            stage: String::new(),
+        }));
+        let builtin = BTreeSet::from(["eds".to_owned()]);
+        // No plugin storage yet is the normal first start, not an error.
+        assert_eq!(registrations.collect(&checkout), (builtin.clone(), None));
+
+        let target = Target::current().unwrap();
+        let mut store = Store::default();
+        for (id, folder, approve) in [
+            ("example.approved", "flash", true),
+            ("example.other", "unapproved", false),
+        ] {
+            let package = root.join(id);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join(target.filename()), b"never loaded").unwrap();
+            let manifest = serde_json::json!({
+                "schema_version": plugin_package::SCHEMA_VERSION,
+                "id": id,
+                "version": [1, 0, 0],
+                "host_contract": canexus_core::plugin_host::CONTRACT_VERSION,
+                "kind": "panel",
+                "capabilities": {
+                    "discover_capture": false,
+                    "read_capture_health": false,
+                    "receive_capture": false
+                },
+                "actions": [],
+                "project_folders": [folder],
+                "artifacts": [{
+                    "target": target,
+                    "size": 12,
+                    "sha256": Sha256Digest::of(b"never loaded").to_string()
+                }]
+            });
+            std::fs::write(
+                package.join(plugin_package::MANIFEST_FILE),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            if approve {
+                let package = plugin_package::inspect_package(&package).unwrap();
+                store
+                    .approve(Pin::candidate(&package, target).unwrap())
+                    .unwrap();
+            }
+        }
+        std::fs::write(&trust, store.encode().unwrap()).unwrap();
+        let expected = BTreeSet::from(["eds".to_owned(), "flash".to_owned()]);
+        assert_eq!(registrations.collect(&checkout), (expected, None));
+
+        std::fs::write(&trust, b"damaged").unwrap();
+        let (folders, error) = registrations.collect(&checkout);
+        assert_eq!(folders, builtin);
+        assert!(error.is_some());
     }
 
     #[test]

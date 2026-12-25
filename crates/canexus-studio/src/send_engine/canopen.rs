@@ -1,7 +1,8 @@
 //! Capture-worker-owned bridge between the shared scheduler and physical SDO.
 //!
-//! First bench scope: one physical channel, one admitted SDO operation per capture,
-//! no previous local TX or observed SDO traffic on the selected route. Never
+//! Scope: one hardware channel of the measurement, one SDO operation at a time. Rows, sequences,
+//! NMT and XCP may send meanwhile (DEV-DEC-083); a foreign frame on the SDO
+//! route ends the operation with an error instead of a wrong value. Never
 //! use relay-assigned sequences or a UI snapshot as a transport drain fence.
 
 use canexus_core::{
@@ -27,7 +28,7 @@ use canexus_plugin_canopen::canopen::{
     },
     Heartbeat, Message, NmtTarget,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(3);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
@@ -69,7 +70,6 @@ pub(crate) struct VerifiedTransfer {
 pub(crate) struct SdoStatus {
     pub plan: Option<Plan>,
     pub phase: SdoPhase,
-    pub used: bool,
 }
 
 impl SdoStatus {
@@ -81,85 +81,123 @@ impl SdoStatus {
     }
 }
 
-/// Actual single-channel worker context, refreshed on the capture thread.
+/// Actual worker context of one channel, refreshed on the capture thread.
 #[derive(Clone, Copy)]
 pub(crate) struct Context {
     pub source: SourceId,
     pub channel: ChannelId,
     pub generation: u64,
     pub health: Health,
-    pub queue_empty: bool,
     pub capture_loss: u64,
     /// Evidence comes from the in-process virtual bus, not a hardware
     /// channel: other channels share one capture sequence, and timestamps
     /// are synthetic. Loss is then taken from `capture_loss` only.
     pub virtual_bus: bool,
+    /// One channel of a multi-channel hardware capture: other channels share
+    /// the capture sequence. Loss is then taken from this context only.
+    pub relay: bool,
 }
 
 impl Context {
     pub(super) fn healthy(self) -> bool {
-        self.health.phase == Phase::Running
-            && self.health.fault.is_none()
-            && self.health.close_fault.is_none()
-            && self
-                .health
-                .caps
-                .is_some_and(|caps| caps.transmit && !caps.shared_without_init)
-            && self.health.tx_armed
-            && self.health.bus.state == BusState::ErrorActive
-            && self.health.bus.chip_state_reports > 0
-            && self.health.bus.error_frames == 0
-            && self.health.driver_overflow_reports == 0
-            && self.health.rejected_frames == 0
-            && self.health.tx_reports_dropped == 0
-            && self.health.received_frames == self.health.submitted_frames
-            && self.capture_loss == 0
+        self.problem().is_none()
     }
 
-    pub(super) fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
-        if !self.healthy() || !self.queue_empty {
+    /// Why this channel cannot carry a verified diagnostic exchange.
+    pub(super) fn problem(self) -> Option<&'static str> {
+        let health = &self.health;
+        if health.phase != Phase::Running || health.fault.is_some() || health.close_fault.is_some()
+        {
+            Some("The CAN channel is not running.")
+        } else if !health.caps.is_some_and(|caps| caps.transmit) {
+            Some("The CAN channel is listen-only.")
+        } else if health.caps.is_some_and(|caps| caps.shared_without_init) {
+            Some("Another application controls this CAN channel. Close it and restart the measurement.")
+        } else if !health.tx_armed {
+            Some("Transmission is not active on this CAN channel.")
+        } else if health.bus.chip_state_reports == 0 {
+            Some("The CAN controller state is not known yet. Try again.")
+        } else if health.bus.state != BusState::ErrorActive {
+            Some("The CAN controller is error-passive or bus-off. Check wiring, termination and bit rate, then restart the measurement.")
+        } else if health.bus.error_frames != 0 {
+            Some("CAN error frames occurred on this channel. Check bit rate, wiring and termination, then restart the measurement.")
+        } else if health.driver_overflow_reports != 0
+            || health.rejected_frames != 0
+            || health.tx_reports_dropped != 0
+            || health.received_frames != health.submitted_frames
+            || self.capture_loss != 0
+        {
+            Some("Frames were lost in this measurement. Restart it.")
+        } else {
+            None
+        }
+    }
+}
+
+/// Every frame the driver held at one empty poll after the start has been
+/// delivered. The boundary is fixed once, so a busy bus cannot move it.
+struct Drain {
+    after_poll: u64,
+    boundary: Option<u64>,
+}
+
+impl Drain {
+    fn new(context: &Context) -> Self {
+        Self {
+            after_poll: context.health.rx_drain.empty_polls,
+            boundary: None,
+        }
+    }
+
+    fn reached(&mut self, context: Context, delivered: Option<u64>) -> Option<u64> {
+        if !context.healthy() {
             return None;
         }
-        let sequence = self.health.drained_sequence(after_poll)?;
-        (delivered == Some(sequence)).then_some(sequence)
+        if self.boundary.is_none() {
+            self.boundary = context.health.drained_sequence(self.after_poll);
+        }
+        let boundary = self.boundary?;
+        delivered.filter(|last| *last >= boundary)
     }
 }
 
 struct Pending {
     started: Duration,
-    first_poll: Option<u64>,
+    drain: Option<Drain>,
 }
 
+/// Passive evidence about the nodes of one channel.
+struct Nodes {
+    heartbeat: [Option<(Heartbeat, Duration)>; 127],
+    /// Last frame on each node's SDO route, from any sender.
+    last_sdo: [Option<Duration>; 127],
+}
+
+#[derive(Default)]
 pub(crate) struct Controller {
     context: Option<Context>,
+    /// Newest delivered sequence of the channel's own worker, in a
+    /// multi-channel capture.
+    relayed: Option<u64>,
+    /// Newest delivered sequence of the capture.
     last_sequence: Option<u64>,
     loss: bool,
-    heartbeat: [Option<(Heartbeat, Duration)>; 127],
-    seen_sdo: [bool; 127],
+    /// Nodes seen on each channel of the measurement.
+    nodes: BTreeMap<u32, Nodes>,
     request: Option<SdoRequest>,
     pending: Option<Pending>,
     read: Option<PhysicalRead>,
-    final_drain: Option<(Duration, u64)>,
+    final_drain: Option<(Duration, Drain)>,
     verified: Option<Arc<VerifiedTransfer>>,
     refusal: Option<String>,
     dirty: bool,
 }
 
-impl Default for Controller {
+impl Default for Nodes {
     fn default() -> Self {
         Self {
-            context: None,
-            last_sequence: None,
-            loss: false,
             heartbeat: [None; 127],
-            seen_sdo: [false; 127],
-            request: None,
-            pending: None,
-            read: None,
-            final_drain: None,
-            verified: None,
-            refusal: None,
-            dirty: false,
+            last_sdo: [None; 127],
         }
     }
 }
@@ -170,12 +208,31 @@ impl Controller {
     }
 
     pub fn update_context(&mut self, context: Context) {
-        self.loss |= context.capture_loss != 0
+        let loss = context.capture_loss != 0
             || context.health.driver_overflow_reports != 0
             || context.health.rejected_frames != 0
             || context.health.tx_reports_dropped != 0
             || context.health.bus.error_frames != 0;
+        // The counters never go back. In a multi-channel capture they belong
+        // to the channel of this context, not to the next one.
+        self.loss = loss || (self.loss && !context.relay);
         self.context = Some(context);
+    }
+
+    /// Evidence of one channel of a multi-channel capture. `delivered` is
+    /// the worker's own sequence, never a relay number.
+    pub fn update_relay(&mut self, context: Context, delivered: Option<u64>) {
+        self.relayed = delivered;
+        self.update_context(context);
+    }
+
+    /// Newest delivered frame in the numbering of the driver's drain reports.
+    fn delivered(&self) -> Option<u64> {
+        if self.context.is_some_and(|context| context.relay) {
+            self.relayed
+        } else {
+            self.last_sequence
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -214,7 +271,6 @@ impl Controller {
         SdoStatus {
             plan: self.request.map(|request| request.plan),
             phase,
-            used: self.read.is_some(),
         }
     }
 
@@ -222,21 +278,17 @@ impl Controller {
         &mut self,
         mut request: SdoRequest,
         armed: bool,
-        other_jobs: bool,
-        scheduler: &TxScheduler,
         now: Duration,
     ) -> Result<(), String> {
-        if self.busy() || self.read.is_some() {
-            return Err(
-                "One admitted CANopen operation per capture; restart capture for another".into(),
-            );
+        if self.busy() {
+            return Err("An SDO operation is still running".into());
         }
         self.request = Some(request);
         self.refusal = None;
         self.dirty = true;
         let result = (|| {
             if !request.exclusive_bench {
-                return Err("Explicit exclusive CANopen bench confirmation required");
+                return Err("Explicit CANopen confirmation required");
             }
             if request.plan.is_write() && !request.write_confirmed {
                 return Err("Separate write confirmation required");
@@ -246,7 +298,7 @@ impl Controller {
             }
             let context = self
                 .context
-                .ok_or("Single physical CAN channel required (relay not supported)")?;
+                .ok_or("The CAN channel is not part of this measurement")?;
             let endpoint = request.plan.endpoint();
             if endpoint.source != context.source || endpoint.channel != context.channel {
                 return Err("SDO target does not belong to this capture");
@@ -256,15 +308,11 @@ impl Controller {
             {
                 return Err("Invalid heartbeat timeout");
             }
-            if other_jobs
-                || scheduler.stats().requested != 0
-                || scheduler.pending_requests() != 0
-                || !scheduler.active_jobs().is_empty()
-            {
-                return Err("SDO requires no preceding or active local TX in this capture");
+            if let Some(problem) = context.problem() {
+                return Err(problem);
             }
-            if self.loss || self.seen_sdo[usize::from(endpoint.node.get() - 1)] {
-                return Err("Capture loss or preceding SDO traffic; restart on a quiet bench");
+            if self.loss {
+                return Err("Frames were lost in this measurement. Restart it.");
             }
             request.plan = request.plan.with_generation(context.generation);
             Ok(())
@@ -276,7 +324,7 @@ impl Controller {
         self.request = Some(request);
         self.pending = Some(Pending {
             started: now,
-            first_poll: None,
+            drain: None,
         });
         Ok(())
     }
@@ -304,7 +352,8 @@ impl Controller {
     }
 
     fn fresh_state(&self, request: SdoRequest, now: Duration) -> Option<Heartbeat> {
-        self.heartbeat[usize::from(request.plan.endpoint().node.get() - 1)]
+        let endpoint = request.plan.endpoint();
+        self.nodes.get(&endpoint.channel.get())?.heartbeat[usize::from(endpoint.node.get() - 1)]
             .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
             .map(|(state, _)| state)
     }
@@ -357,29 +406,37 @@ impl Controller {
         }
         let auth = Self::auth(request, armed);
         let live = self.live(request, &auth, now);
+        let delivered = self.delivered();
         if let Some(pending) = &mut self.pending {
-            let first_poll = *pending
-                .first_poll
-                .get_or_insert(context.health.rx_drain.empty_polls);
+            let drain = pending.drain.get_or_insert_with(|| Drain::new(&context));
+            let drained = drain.reached(context, delivered);
             let elapsed = now.saturating_sub(pending.started);
+            let endpoint = request.plan.endpoint();
+            let last_sdo = self
+                .nodes
+                .get(&endpoint.channel.get())
+                .and_then(|nodes| nodes.last_sdo[usize::from(endpoint.node.get() - 1)]);
+            // An SDO response names no request, so a late answer to another
+            // client must not be taken for ours: wait for a quiet route.
+            let quiet = last_sdo.is_none_or(|last| now.saturating_sub(last) >= QUIET_WINDOW);
+            let ready = Self::ready_state(request.plan, live.device.state);
             if elapsed >= PREFLIGHT_LIMIT {
-                self.reject("Preflight timed out: require fresh heartbeat, exclusive healthy channel and drained capture", scheduler);
+                let reason = if !ready {
+                    "No fresh heartbeat with the required node state"
+                } else if !quiet {
+                    "Another sender keeps using the SDO channel of this node"
+                } else {
+                    context
+                        .problem()
+                        .unwrap_or("Timeout reading the received frames")
+                };
+                self.reject(reason, scheduler);
                 return;
             }
-            if self.seen_sdo[usize::from(request.plan.endpoint().node.get() - 1)]
-                || context.health.tx_accepted != 0
-                || context.health.tx_failed != 0
-                || scheduler.stats().requested != 0
-                || scheduler.pending_requests() != 0
-                || !scheduler.active_jobs().is_empty()
-            {
-                self.reject("SDO route busy or previous local TX observed", scheduler);
+            if elapsed < QUIET_WINDOW || !quiet || !ready {
                 return;
             }
-            if elapsed < QUIET_WINDOW || !Self::ready_state(request.plan, live.device.state) {
-                return;
-            }
-            let Some(sequence) = context.drained(first_poll, self.last_sequence) else {
+            let Some(sequence) = drained.and(self.last_sequence) else {
                 return;
             };
             let config = Config {
@@ -392,6 +449,8 @@ impl Controller {
             match PhysicalRead::start(request.plan, config, live, scheduler, now, sequence) {
                 Ok(read) => {
                     self.read = Some(read);
+                    self.final_drain = None;
+                    self.verified = None;
                     self.pending = None;
                 }
                 Err(error) => {
@@ -402,7 +461,7 @@ impl Controller {
         }
         if !context.healthy() {
             self.reject(
-                "Physical controller health or exclusive TX permission lost",
+                "CAN controller problem or transmit permission lost",
                 scheduler,
             );
             return;
@@ -414,14 +473,14 @@ impl Controller {
             return;
         }
         if matches!(read.state(), State::AwaitingDrain(_)) {
-            let (started, poll) = *self
+            let (started, drain) = self
                 .final_drain
-                .get_or_insert((now, context.health.rx_drain.empty_polls));
-            if now.saturating_sub(started) >= FINAL_DRAIN_LIMIT {
+                .get_or_insert_with(|| (now, Drain::new(&context)));
+            if now.saturating_sub(*started) >= FINAL_DRAIN_LIMIT {
                 self.reject("Final hardware and subscriber drain timed out", scheduler);
                 return;
             }
-            if let Some(sequence) = context.drained(poll, self.last_sequence) {
+            if let Some(sequence) = drain.reached(context, delivered).and(self.last_sequence) {
                 if read.verify_drained(sequence, live, scheduler, now).is_ok() {
                     if let Some(echo) = read.final_echo() {
                         self.verified = match read.state() {
@@ -448,7 +507,7 @@ impl Controller {
     }
 
     /// Must receive the original requests before conversion to desktop
-    /// emissions. Reserved-route rejection never falls through to the bridge.
+    /// emissions. A refused SDO request never falls through to the bridge.
     pub fn dispatch(
         &mut self,
         request: &TxRequest,
@@ -456,7 +515,12 @@ impl Controller {
         armed: bool,
         now: Duration,
     ) -> bool {
-        if self.read.is_none() {
+        // Other senders are never blocked, not even on the SDO route.
+        if self
+            .read
+            .as_ref()
+            .is_none_or(|read| !read.owns_job(request.job))
+        {
             return true;
         }
         let Some(selection) = self.request else {
@@ -511,56 +575,59 @@ impl Controller {
         armed: bool,
         now: Duration,
     ) {
-        let Some(context) = self.context else {
-            return;
-        };
+        // Channels of a multi-channel capture share a merged sequence; their
+        // loss is part of the channel's context.
+        let single = self.context.filter(|context| !context.relay);
         for frame in frames {
-            if context.virtual_bus && frame.channel != context.channel {
-                // The virtual capture interleaves its channels in one sequence.
-                continue;
-            }
-            if frame.id.source != context.source || frame.channel != context.channel {
-                self.loss = true;
-                continue;
-            }
-            if context.virtual_bus {
-                self.loss |= self
-                    .last_sequence
-                    .is_some_and(|last| frame.id.sequence <= last);
-            } else {
-                let expected = self
-                    .last_sequence
-                    .map_or(Some(0), |last| last.checked_add(1));
-                self.loss |= expected != Some(frame.id.sequence)
-                    || frame.timestamp.origin != TimestampOrigin::Hardware
-                    || frame.timestamp.quality == TimestampQuality::Discontinuous;
+            if let Some(context) = single {
+                if context.virtual_bus && frame.channel != context.channel {
+                    // The virtual capture interleaves its channels in one sequence.
+                    continue;
+                }
+                if frame.id.source != context.source || frame.channel != context.channel {
+                    self.loss = true;
+                    continue;
+                }
+                if context.virtual_bus {
+                    self.loss |= self
+                        .last_sequence
+                        .is_some_and(|last| frame.id.sequence <= last);
+                } else {
+                    let expected = self
+                        .last_sequence
+                        .map_or(Some(0), |last| last.checked_add(1));
+                    self.loss |= expected != Some(frame.id.sequence)
+                        || frame.timestamp.origin != TimestampOrigin::Hardware
+                        || frame.timestamp.quality == TimestampQuality::Discontinuous;
+                }
             }
             self.last_sequence = Some(frame.id.sequence);
             if !frame.value.id().is_extended() {
                 let id = frame.value.id().raw();
+                let nodes = self.nodes.entry(frame.channel.get()).or_default();
                 if let Some(node) = match id {
                     0x601..=0x67f => Some(id - 0x601),
                     0x581..=0x5ff => Some(id - 0x581),
                     _ => None,
                 } {
-                    self.seen_sdo[node as usize] = true;
+                    nodes.last_sdo[node as usize] = Some(now);
                 }
                 if id == 0 || (0x701..=0x77f).contains(&id) {
                     match canopen::decode(&frame.value) {
                         Ok(Some(Message::Heartbeat(node, state)))
                             if frame.direction == EventDirection::Rx =>
                         {
-                            self.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
+                            nodes.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
                         }
                         Ok(Some(Message::Nmt(target, _))) => match target {
-                            NmtTarget::All => self.heartbeat.fill(None),
+                            NmtTarget::All => nodes.heartbeat.fill(None),
                             NmtTarget::Node(node) => {
-                                self.heartbeat[usize::from(node.get() - 1)] = None;
+                                nodes.heartbeat[usize::from(node.get() - 1)] = None;
                             }
                         },
                         Err(_) => {
                             // A malformed heartbeat/NMT cannot preserve readiness.
-                            self.heartbeat.fill(None);
+                            nodes.heartbeat.fill(None);
                         }
                         _ => {}
                     }
@@ -570,15 +637,19 @@ impl Controller {
                 self.reject("Capture sequence or timestamp evidence lost", scheduler);
                 continue;
             }
-            if !self.busy() || self.read.is_none() {
+            if !self.busy() || self.pending.is_some() || self.read.is_none() {
                 continue;
             }
             let selection = self.request.expect("registered read selection");
+            let endpoint = selection.plan.endpoint();
+            if frame.channel != endpoint.channel {
+                continue;
+            }
             if !Self::ready_state(selection.plan, self.fresh_state(selection, now)) {
                 self.reject("Required fresh heartbeat state lost", scheduler);
                 continue;
             }
-            let node = u32::from(selection.plan.endpoint().node.get());
+            let node = u32::from(endpoint.node.get());
             let id = frame.value.id().raw();
             if frame.value.id().is_extended()
                 || (id != 0x580 + node && id != 0x600 + node && id != 0x700 + node)
@@ -588,7 +659,7 @@ impl Controller {
             let auth = Self::auth(selection, armed);
             let live = self.live(selection, &auth, now);
             let read = self.read.as_mut().expect("active read");
-            let _ = read.observe(context.generation, frame, live, scheduler, now);
+            let _ = read.observe(endpoint.generation, frame, live, scheduler, now);
             self.dirty = true;
         }
     }
@@ -753,9 +824,9 @@ mod tests {
                 channel: CHANNEL,
                 generation: GENERATION,
                 health: self.health,
-                queue_empty: self.bridge.backend().borrow().queued.is_empty(),
                 capture_loss: self.loss,
                 virtual_bus: false,
+                relay: false,
             });
         }
 
@@ -915,11 +986,128 @@ mod tests {
         fixture
             .engine
             .apply(TxCommand::CanopenSdo(request()), ms(260));
-        assert!(matches!(
-            fixture.engine.snapshot().canopen.phase,
-            SdoPhase::Verified(_)
-        ));
-        assert!(fixture.engine.step(ms(261), 16).is_empty());
+        // Another read in the same measurement waits for a quiet SDO route.
+        assert_eq!(fixture.engine.snapshot().canopen.phase, SdoPhase::Preparing);
+        fixture.tick(261);
+        fixture.empty_poll();
+        fixture.tick(400);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.tick(520);
+        let sent = fixture.accept(521);
+        fixture.observe(EventDirection::Tx, sent, 522);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x4f, 0, 0x20, 0, 43, 0, 0, 0]),
+            523,
+        );
+        fixture.tick(524);
+        fixture.empty_poll();
+        fixture.tick(525);
+        let SdoPhase::Verified(result) = fixture.engine.snapshot().canopen.phase else {
+            panic!("expected the second verified read");
+        };
+        assert_eq!(result.bytes, [43]);
+    }
+
+    /// Evidence of the SDO channel in a multi-channel capture: `delivered`
+    /// counts in the worker's own sequence.
+    fn sdo_relay_tick(f: &mut Fixture, now: u64, delivered: Option<u64>) {
+        f.health.tx_armed = true;
+        f.engine.update_canopen_relay(
+            Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: f.health,
+                capture_loss: f.loss,
+                virtual_bus: false,
+                relay: true,
+            },
+            delivered,
+        );
+        let emissions = f.engine.step(ms(now), 16);
+        f.bridge.execute(&mut f.engine, emissions, ms(now));
+    }
+
+    /// A frame of the merged capture, numbered independently of the worker.
+    fn merged(f: &mut Fixture, sequence: u64, channel: u32, value: CanFrame, at: u64) {
+        let direction = if value.id().raw() == 0x603 && channel == CHANNEL.get() {
+            EventDirection::Tx
+        } else {
+            EventDirection::Rx
+        };
+        let counters = (f.health, f.next);
+        let mut event = f.event(direction, value, at);
+        if channel != CHANNEL.get() {
+            // Other channels have their own worker.
+            (f.health, f.next) = counters;
+        }
+        event.channel = ChannelId::new(channel);
+        event.id.sequence = sequence;
+        f.engine.feed_frames(&[event], ms(at));
+    }
+
+    #[test]
+    fn sdo_runs_on_one_channel_of_a_multi_channel_capture() {
+        let other = CHANNEL.get() + 1;
+        let answer = |value| frame(0x583, &[0x4f, 0, 0x20, 0, value, 0, 0, 0]);
+        let mut f = Fixture::new();
+        f.next = 0;
+        f.health.received_frames = 0;
+        f.health.submitted_frames = 0;
+        f.health.last_received_sequence = None;
+        f.engine.canopen = Controller::default();
+        // The same node number on another channel is another node.
+        merged(&mut f, 100, other, frame(0x703, &[127]), 0);
+        sdo_relay_tick(&mut f, 0, None);
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(0));
+        for now in [10, 1500, 3000] {
+            f.empty_poll();
+            sdo_relay_tick(&mut f, now, None);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+        let phase = f.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("heartbeat")),
+            "{phase:?}"
+        );
+
+        merged(&mut f, 101, CHANNEL.get(), frame(0x703, &[127]), 3100);
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(3100));
+        sdo_relay_tick(&mut f, 3101, Some(0));
+        merged(&mut f, 102, other, answer(1), 3340);
+        f.empty_poll();
+        // Its worker's frame 0 is still on the way through the merge.
+        sdo_relay_tick(&mut f, 3351, None);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        sdo_relay_tick(&mut f, 3352, Some(0));
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        let sent = f.accept(3353);
+        merged(&mut f, 103, CHANNEL.get(), sent, 3354);
+        // The answer of the other channel's node is not ours.
+        merged(&mut f, 104, other, answer(1), 3355);
+        merged(&mut f, 105, CHANNEL.get(), answer(42), 3356);
+        sdo_relay_tick(&mut f, 3357, Some(1));
+        f.empty_poll();
+        sdo_relay_tick(&mut f, 3358, Some(1));
+        let phase = f.engine.snapshot().canopen.phase;
+        assert_eq!(phase, SdoPhase::AwaitingDrain, "answer not yet drained");
+        sdo_relay_tick(&mut f, 3359, Some(2));
+        let SdoPhase::Verified(result) = f.engine.snapshot().canopen.phase else {
+            panic!("{:?}", f.engine.snapshot().canopen.phase);
+        };
+        assert_eq!(result.bytes, [42]);
+        assert_eq!(result.completion.response.event.sequence, 105);
+
+        // Loss in the shared capture ends an SDO operation with a reason.
+        f.loss = 1;
+        sdo_relay_tick(&mut f, 3400, Some(2));
+        f.engine.apply(TxCommand::CanopenSdo(request()), ms(3400));
+        let phase = f.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("Frames were lost")),
+            "{phase:?}"
+        );
     }
 
     #[test]
@@ -965,17 +1153,20 @@ mod tests {
     #[test]
     fn competing_master_and_missing_arm_fail_without_transmitting() {
         let mut fixture = Fixture::new();
-        fixture.observe(
-            EventDirection::Rx,
-            frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
-            0,
-        );
         fixture.start();
-        assert!(matches!(
-            fixture.engine.snapshot().canopen.phase,
-            SdoPhase::Failed(_)
-        ));
-        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        for now in (0..=3000).step_by(100) {
+            let foreign = frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]);
+            fixture.observe(EventDirection::Rx, foreign, now);
+            fixture.observe(EventDirection::Rx, frame(0x703, &[127]), now);
+            fixture.empty_poll();
+            fixture.tick(now);
+            assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        }
+        let phase = fixture.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("Another sender")),
+            "{phase:?}"
+        );
 
         let mut fixture = Fixture::new();
         fixture
@@ -989,45 +1180,139 @@ mod tests {
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
     }
 
-    #[test]
-    fn ordinary_tx_is_refused_during_preflight_and_reserved_route_after_read() {
-        let mut fixture = Fixture::new();
-        let job = RowJob::Frame {
+    fn row(id: u16, data: &[u8], schedule: Schedule) -> RowJob {
+        RowJob::Frame {
             channel: CHANNEL,
-            frame: frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
-            schedule: Schedule::OneShot,
-        };
+            frame: frame(id, data),
+            schedule,
+        }
+    }
+
+    fn every(period: u64) -> Schedule {
+        Schedule::Cyclic {
+            initial_delay: Duration::ZERO,
+            period: ms(period),
+            repetitions: None,
+        }
+    }
+
+    impl Fixture {
+        fn send_row(&mut self, number: u64, job: RowJob, now: u64) {
+            let command = TxCommand::Start { row: number, job };
+            self.bridge.apply(&mut self.engine, command, ms(now));
+        }
+
+        /// Accepts and echoes everything queued, except requests on `held`.
+        fn echo_rows(&mut self, held: u32, now: u64) -> usize {
+            let mut kept = VecDeque::new();
+            let mut echoed = 0;
+            while !self.bridge.backend().borrow().queued.is_empty() {
+                let front = self.bridge.backend().borrow().queued[0];
+                if front.1.id().raw() == held {
+                    self.bridge.backend().borrow_mut().queued.pop_front();
+                    kept.push_back(front);
+                    continue;
+                }
+                let sent = self.accept(now);
+                self.observe(EventDirection::Tx, sent, now);
+                echoed += 1;
+            }
+            self.bridge.backend().borrow_mut().queued = kept;
+            echoed
+        }
+    }
+
+    /// Rows and NMT send before and while an SDO read runs (DEV-DEC-083).
+    #[test]
+    fn rows_and_nmt_send_before_and_during_an_sdo_read() {
+        use canexus_plugin_canopen::canopen::NmtCommand;
+        let mut fixture = Fixture::new();
+        fixture.send_row(1, row(0x123, &[1], every(10)), 0);
+        fixture.tick(0);
+        assert_eq!(fixture.echo_rows(0x603, 0), 1);
         fixture.start();
-        fixture.engine.apply(
-            TxCommand::Start {
-                row: 1,
-                job: job.clone(),
-            },
-            ms(0),
+        fixture.send_row(2, row(0x124, &[2], every(10)), 1);
+        assert_eq!(fixture.engine.row_error(2), None);
+        let nmt = super::super::nmt::Request {
+            serial: 1,
+            channel: CHANNEL,
+            target: NmtTarget::Node(NodeId::new(9).unwrap()),
+            command: NmtCommand::Start,
+            broadcast_confirmed: false,
+            heartbeat_timeout: ms(1000),
+        };
+        let mut rows = 0;
+        let mut answered = None;
+        for now in (10..=400).step_by(10) {
+            if now == 100 {
+                fixture.engine.begin_nmt(nmt, SOURCE, ms(now));
+                assert!(fixture.engine.nmt_status().busy());
+            }
+            fixture.empty_poll();
+            fixture.tick(now);
+            rows += fixture.echo_rows(0x603, now);
+            if answered.is_none() && !fixture.bridge.backend().borrow().queued.is_empty() {
+                answered = Some(now);
+                let sent = fixture.accept(now);
+                fixture.observe(EventDirection::Tx, sent, now);
+                fixture.observe(
+                    EventDirection::Rx,
+                    frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+                    now + 1,
+                );
+            }
+        }
+        assert!(answered.is_some());
+        assert_eq!(
+            fixture.engine.nmt_status().phase,
+            super::super::nmt::Phase::DriverAccepted
         );
-        assert!(fixture.engine.row_error(1).is_some());
-        fixture.empty_poll();
-        fixture.tick(250);
-        let sent = fixture.accept(251);
+        let status = fixture.engine.snapshot();
+        assert!(
+            matches!(status.canopen.phase, SdoPhase::Verified(_)),
+            "{:?}",
+            status.canopen.phase
+        );
+        assert!(rows > 70, "{rows}");
+        assert_eq!(status.active.len(), 2, "both rows keep sending");
+    }
+
+    /// A row on the SDO route is sent; the read then reports the disturbance.
+    #[test]
+    fn a_row_on_the_sdo_route_is_sent_and_ends_the_read() {
+        let mut fixture = Fixture::new();
+        fixture.admit();
+        let request = &[0x40, 0, 0x10, 0, 0, 0, 0, 0];
+        fixture.send_row(1, row(0x603, request, Schedule::OneShot), 251);
+        fixture.tick(251);
+        assert_eq!(fixture.bridge.backend().borrow().queued.len(), 2);
+        let sent = fixture.accept(252);
         fixture.observe(EventDirection::Tx, sent, 252);
-        fixture.observe(
-            EventDirection::Rx,
-            frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
-            253,
-        );
-        fixture.tick(254);
-        fixture.empty_poll();
-        fixture.tick(255);
-        assert!(matches!(
-            fixture.engine.snapshot().canopen.phase,
-            SdoPhase::Verified(_)
-        ));
+        let foreign = fixture.accept(253);
+        assert_eq!(foreign.data(), request);
+        fixture.observe(EventDirection::Tx, foreign, 253);
+        let phase = fixture.engine.snapshot().canopen.phase;
+        assert!(matches!(phase, SdoPhase::Failed(_)), "{phase:?}");
+        assert!(fixture.engine.is_armed());
+        // The next read first waits until the route is quiet.
         fixture
             .engine
-            .apply(TxCommand::Start { row: 2, job }, ms(256));
-        fixture.tick(257);
-        assert!(fixture.bridge.backend().borrow().queued.is_empty());
-        assert_eq!(fixture.engine.snapshot().totals.pending, 0);
+            .apply(TxCommand::CanopenSdo(super::tests::request()), ms(260));
+        fixture.tick(260);
+        fixture.send_row(2, row(0x603, request, every(100)), 260);
+        for now in (270..3400).step_by(10) {
+            fixture.empty_poll();
+            if now % 500 == 0 {
+                fixture.observe(EventDirection::Rx, frame(0x703, &[127]), now);
+            }
+            fixture.tick(now);
+            fixture.echo_rows(0, now);
+        }
+        let phase = fixture.engine.snapshot().canopen.phase;
+        assert!(
+            matches!(&phase, SdoPhase::Failed(reason) if reason.contains("Another sender")),
+            "{phase:?}"
+        );
     }
 
     #[test]
@@ -1217,26 +1502,181 @@ mod tests {
         assert_eq!(f.engine.probe_status().probe, Some(probe()));
     }
 
-    #[test]
-    fn xcp_new_session_after_foreign_tx_is_refused() {
-        use crate::send_engine::xcp::Phase as XcpPhase;
-        let mut f = probe_fixture();
-        f.accept(251);
-        f.tick(2251);
-        f.bridge.reconcile(&mut f.engine, ms(2300));
-        assert!(matches!(f.engine.probe_status().phase, XcpPhase::Failed(_)));
-        // Another transmission on the adapter after the failed session.
-        f.health.tx_accepted += 1;
-        f.engine.begin_probe(probe(), ms(2400));
-        f.empty_poll();
-        f.tick(2700);
-        f.empty_poll();
-        f.tick(2701);
-        assert!(f.bridge.backend().borrow().queued.is_empty());
-        assert_eq!(
-            f.engine.probe_status().phase,
-            XcpPhase::Failed("Previous TX detected".into())
+    /// Evidence of one channel of a multi-channel capture: `delivered` counts
+    /// in the worker's own sequence.
+    fn relay_tick(f: &mut Fixture, now: u64, delivered: Option<u64>) {
+        f.health.tx_armed = true;
+        f.engine.update_xcp_relay(
+            Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: f.health,
+                capture_loss: f.loss,
+                virtual_bus: false,
+                relay: true,
+            },
+            delivered,
         );
+        let emissions = f.engine.step(ms(now), 16);
+        f.bridge.execute(&mut f.engine, emissions, ms(now));
+    }
+
+    fn other_channel(f: &mut Fixture, id: u16, at: u64) {
+        let mut event = f.event(EventDirection::Rx, frame(id, &[0xff, 0]), at);
+        event.channel = ChannelId::new(CHANNEL.get() + 1);
+        event.id.sequence += 1000;
+        f.engine.feed_frames(&[event], ms(at));
+    }
+
+    #[test]
+    fn xcp_check_runs_on_one_busy_channel_of_a_multi_channel_capture() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        let mut f = Fixture::new();
+        relay_tick(&mut f, 0, Some(0));
+        f.engine.begin_probe(probe(), ms(0));
+        relay_tick(&mut f, 1, Some(0));
+        // Even the session's own IDs on another channel are not its traffic.
+        other_channel(&mut f, 0x600, 2);
+        other_channel(&mut f, 0x601, 3);
+        let newest = f.health.last_received_sequence.unwrap();
+        f.empty_poll();
+        // Frames up to the empty driver queue are still on their way.
+        relay_tick(&mut f, 250, Some(newest - 1));
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        // Newer traffic, never fully caught up, does not hold the session.
+        f.health.last_received_sequence = Some(newest + 5);
+        f.empty_poll();
+        relay_tick(&mut f, 260, Some(newest));
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        for (at, request, reply) in [
+            (270, &[0xff, 0][..], &[0xff, 1, 0, 8, 8, 0, 1, 1][..]),
+            (280, &[0xfe], &[0xff]),
+        ] {
+            let sent = f.accept(at);
+            assert_eq!(sent.data(), request);
+            f.observe(EventDirection::Tx, sent, at + 1);
+            other_channel(&mut f, 0x601, at + 2);
+            f.observe(EventDirection::Rx, frame(0x601, reply), at + 3);
+            f.empty_poll();
+            let newest = f.health.last_received_sequence;
+            relay_tick(&mut f, at + 4, newest);
+        }
+        assert!(
+            matches!(f.engine.probe_status().phase, XcpPhase::Verified(_)),
+            "{:?}",
+            f.engine.probe_status()
+        );
+        // The finished result can be cleared before the same test is repeated.
+        f.engine.apply(TxCommand::XcpForget(probe()), ms(300));
+        assert_eq!(f.engine.probe_status().phase, XcpPhase::Idle);
+    }
+
+    #[test]
+    fn xcp_refusals_name_the_channel_problem() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for (case, expected) in [
+            (0, "listen-only"),
+            (1, "error frames"),
+            (2, "error-passive"),
+            (3, "Frames were lost"),
+        ] {
+            let mut f = Fixture::new();
+            match case {
+                0 => {
+                    f.health.caps = Some(ChannelCaps {
+                        transmit: false,
+                        shared_without_init: false,
+                    });
+                }
+                1 => f.health.bus.error_frames = 1,
+                2 => f.health.bus.state = BusState::ErrorPassive,
+                _ => f.loss = 1,
+            }
+            relay_tick(&mut f, 0, Some(0));
+            f.engine.begin_probe(probe(), ms(0));
+            let phase = f.engine.probe_status().phase.clone();
+            assert!(
+                matches!(&phase, XcpPhase::Failed(reason) if reason.contains(expected)),
+                "{expected}: {phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xcp_silence_names_the_missing_step() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for (echo, expected) in [
+            (false, "no node acknowledged"),
+            (true, "did not answer CONNECT"),
+        ] {
+            let mut f = probe_fixture();
+            let connect = f.accept(251);
+            if echo {
+                f.observe(EventDirection::Tx, connect, 252);
+            }
+            f.tick(2300);
+            let phase = f.engine.probe_status().phase.clone();
+            assert!(
+                matches!(&phase, XcpPhase::Failed(reason) if reason.contains(expected)),
+                "{expected}: {phase:?}"
+            );
+        }
+    }
+
+    /// Rows send before and during an XCP session; only a frame on the
+    /// session's own request ID ends it (DEV-DEC-083).
+    #[test]
+    fn rows_send_before_and_during_xcp_and_end_it_only_on_its_request_id() {
+        use crate::send_engine::xcp::{Mode, Phase as XcpPhase};
+        let mut f = Fixture::new();
+        f.send_row(1, row(0x123, &[1], every(10)), 0);
+        f.tick(0);
+        assert_eq!(f.echo_rows(0x600, 0), 1);
+        let mut target = probe();
+        target.mode = Mode::Session;
+        f.engine.begin_probe(target, ms(1));
+        assert!(
+            f.engine.probe_status().busy(),
+            "{:?}",
+            f.engine.probe_status()
+        );
+        f.send_row(2, row(0x124, &[2], every(10)), 1);
+        assert_eq!(f.engine.row_error(2), None);
+        let mut rows = 0;
+        for now in (10..=500).step_by(10) {
+            f.empty_poll();
+            f.tick(now);
+            rows += f.echo_rows(0x600, now);
+            if !f.bridge.backend().borrow().queued.is_empty() {
+                let sent = f.accept(now);
+                assert_eq!(sent.data(), &[0xff, 0]);
+                f.observe(EventDirection::Tx, sent, now);
+                let reply = frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]);
+                f.observe(EventDirection::Rx, reply, now + 1);
+            }
+        }
+        let phase = f.engine.probe_status().phase.clone();
+        assert!(matches!(phase, XcpPhase::Online(_)), "{phase:?}");
+        assert!(rows > 90, "{rows}");
+        f.send_row(3, row(0x600, &[0xfe], Schedule::OneShot), 505);
+        f.tick(505);
+        f.echo_rows(0x600, 505);
+        let sent = f.accept(505);
+        assert_eq!(sent.data(), &[0xfe]);
+        f.observe(EventDirection::Tx, sent, 506);
+        let phase = f.engine.probe_status().phase.clone();
+        assert!(
+            matches!(&phase, XcpPhase::Failed(reason) if reason.contains("Another sender")),
+            "{phase:?}"
+        );
+        // The rows continue, and a new session may connect at once.
+        f.tick(520);
+        assert_eq!(f.echo_rows(0x600, 520), 3, "due at 510, 511 and 520 ms");
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        assert!(f.engine.is_armed());
+        f.engine.begin_probe(target, ms(521));
+        assert!(f.engine.probe_status().busy());
     }
 
     #[test]
@@ -1459,11 +1899,14 @@ mod tests {
             assert!(f.bridge.backend().borrow().queued.is_empty());
         }
 
-        fn dynamic_fixture() -> (
+        /// Plan and target of the ELF variable `speed`, polled or in one DAQ
+        /// list.
+        fn plan_fixture(
+            polled: bool,
+        ) -> (
             tempfile::TempDir,
             std::sync::Arc<crate::send_engine::xcp::DynamicPlan>,
             Probe,
-            Fixture,
         ) {
             use canexus_core::xcp::{
                 calibration::{CalibrationSession, Config, MemoryMap},
@@ -1516,8 +1959,17 @@ mod tests {
                     symbol: &symbol,
                 }])
                 .unwrap();
+            let prepared = if polled {
+                prepared.with_polled(vec![1], 8).unwrap()
+            } else {
+                prepared
+            };
             let route = Probe {
-                mode: Mode::Daq(ListSpec { list: 0, ..SPEC }),
+                mode: if polled {
+                    Mode::Poll(0)
+                } else {
+                    Mode::Daq(ListSpec { list: 0, ..SPEC })
+                },
                 identity: Some(identity()),
                 exclusive_confirmed: false,
                 ..probe()
@@ -1546,11 +1998,25 @@ mod tests {
                 }],
             );
             let target = Probe {
-                mode: Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id),
-                allocation_confirmed: true,
+                mode: if polled {
+                    Mode::Poll(plan.id)
+                } else {
+                    Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id)
+                },
+                allocation_confirmed: !polled,
                 identity: Some(identity()),
                 ..probe()
             };
+            (dir, plan, target)
+        }
+
+        fn dynamic_fixture() -> (
+            tempfile::TempDir,
+            std::sync::Arc<crate::send_engine::xcp::DynamicPlan>,
+            Probe,
+            Fixture,
+        ) {
+            let (dir, plan, target) = plan_fixture(false);
             let mut f = Fixture::new();
             f.engine.begin_dynamic(target, plan.clone(), ms(0));
             f.tick(1);
@@ -1817,6 +2283,58 @@ mod tests {
             hub.with_state(|state| {
                 assert_eq!(state.freshness(&state.series()[0]), Freshness::Unavailable);
             });
+        }
+
+        /// The ECU's busy answer is retried in the next round; another error
+        /// marks the variable unreadable and is not repeated.
+        #[test]
+        fn xcp_poll_retries_busy_and_stops_after_a_refusal() {
+            let (_dir, plan, target) = plan_fixture(true);
+            assert!(matches!(target.mode, Mode::Poll(_)));
+            let mut f = Fixture::new();
+            f.engine.begin_dynamic(target, plan, ms(0));
+            f.tick(1);
+            f.empty_poll();
+            f.tick(250);
+            // No DAQ resource: polling needs none.
+            exchange(&mut f, 251, &[0xff, 0], &[0xff, 1, 0, 8, 8, 0, 1, 1]);
+            exchange(&mut f, 260, &[0xfa, 128], &[0xff, 0, 0, 0, 4, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xf5, 4], b"\xffAbCd");
+            assert!(matches!(
+                f.engine.probe_status().phase,
+                Phase::Measuring { .. }
+            ));
+            const READ: &[u8] = &[0xf4, 4, 0, 2, 0x38, 1, 0, 0];
+            f.tick(280);
+            exchange(&mut f, 281, READ, &[0xff, 0x34, 0x12, 0, 0]);
+            assert_eq!(
+                f.engine.snapshot().xcp.signals.as_ref(),
+                &[("speed".to_owned(), Some(4660.0))]
+            );
+            let batch = f.engine.take_xcp_measurements().unwrap();
+            assert!(matches!(
+                batch.samples[0].1.provenance,
+                canexus_core::measurement::SampleProvenance::XcpPoll { signal: 1, .. }
+            ));
+            assert!(f.engine.take_xcp_context().is_none());
+            // Not before the period is over.
+            f.tick(300);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            f.tick(400);
+            exchange(&mut f, 401, READ, &[0xfe, 0x10]);
+            assert_eq!(f.engine.probe_status().refused, 0);
+            f.tick(520);
+            f.tick(521);
+            exchange(&mut f, 522, READ, &[0xfe, 0x24]);
+            assert_eq!(f.engine.probe_status().refused, 1);
+            assert_eq!(f.engine.snapshot().xcp.signals[0].1, None);
+            for at in [640, 800, 960] {
+                f.tick(at);
+                assert!(f.bridge.backend().borrow().queued.is_empty());
+            }
+            end(&mut f, target, 970);
+            exchange(&mut f, 980, &[0xfe], &[0xff]);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
         }
 
         fn ready_for_start() -> Fixture {

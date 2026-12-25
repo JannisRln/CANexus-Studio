@@ -13,7 +13,7 @@ use crate::{
     },
     event::{ChannelId, EventDirection, Observed},
     time::TimestampOrigin,
-    transmit::{RequestId, TxFailure, TxRequest, TxScheduler},
+    transmit::{JobId, RequestId, TxFailure, TxRequest, TxScheduler},
     SourceId,
 };
 use std::time::Duration;
@@ -251,6 +251,14 @@ impl<'a> Host<'a> {
             });
             outcome(endpoint, result);
         }
+    }
+
+    /// Whether a scheduler job is the current request of one of the owners.
+    #[must_use]
+    pub fn owns_job(&self, job: JobId) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.flight.is_some_and(|flight| flight.job == job))
     }
 
     /// Route every original scheduler dispatch, including generic send jobs.

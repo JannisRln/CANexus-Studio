@@ -161,7 +161,7 @@ impl Check {
             }
         });
         if !simulated {
-            ui.small("Use an exclusive, authorized bench with hardware TX echo. One session per capture.");
+            ui.small("Needs hardware TX echo. Other frames may be sent meanwhile, but not on the two XCP IDs.");
         }
         let dynamic = self.intent == Intent::Dynamic;
         if !dynamic {
@@ -220,13 +220,8 @@ impl Check {
         }
         let Some(route) = proposal(view, generation).filter(|p| {
             armed
-                && if simulated {
-                    p.channel == crate::virtual_xcp::CHANNEL
-                        && link.target().transmit_channels().contains(&p.channel.get())
-                } else {
-                    link.target().transmit_channels() == [p.channel.get()]
-                        && link.target().channels().len() == 1
-                }
+                && (!simulated || p.channel == crate::virtual_xcp::CHANNEL)
+                && link.target().transmit_channels().contains(&p.channel.get())
         }) else {
             self.clear_confirmation();
             ui.weak("Set the route for the running measurement first (see Next above).");
@@ -270,7 +265,7 @@ impl Check {
         components::checkbox(
             ui,
             &mut checked,
-            "I confirm exclusive bench access and authorize the selected operation",
+            "I am the only XCP master of this ECU and authorize the selected operation",
         );
         self.confirmed = checked.then_some(probe);
         let label = format!(

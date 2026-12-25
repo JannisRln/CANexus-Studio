@@ -8,6 +8,7 @@ use std::{
 };
 
 use canexus_project::{
+    interactive_generator::{GeneratorConfig, WIDGET_KIND as GENERATOR_KIND},
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
@@ -30,9 +31,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
+    command_palette,
+    generator_panel::GeneratorWidget,
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
+    signals::DisplayKind,
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
@@ -85,6 +89,9 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.xcp.calibration", "Calibration Table")
+        .in_measurement()
+        .in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
@@ -92,6 +99,7 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
+    Builtin::new(GENERATOR_KIND, "Interactive Generator"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
     Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
@@ -111,6 +119,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.graphics" => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
+        "builtin.xcp.calibration" => ToolbarIcon::Edit,
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
@@ -118,7 +127,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.canopen" => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
         "builtin.diagnostics" => ToolbarIcon::Pulse,
-        "builtin.send" => ToolbarIcon::Send,
+        "builtin.send" | GENERATOR_KIND => ToolbarIcon::Send,
         "builtin.trigger" => ToolbarIcon::Bolt,
         "builtin.bus_statistics" => ToolbarIcon::Bars,
         "builtin.access_audit" => ToolbarIcon::Shield,
@@ -265,9 +274,9 @@ pub(crate) struct Views {
 mod xcp;
 use xcp::XcpView;
 pub(crate) use xcp::{
-    release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
+    calibration, release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
     take_graphics_additions, take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup,
-    MeasureInputs, MeasureRequest, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
+    MeasureInputs, MeasureRequest, Routes, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 
 #[derive(Clone)]
@@ -275,6 +284,7 @@ enum View {
     Trace(Box<TraceView>),
     Plot(PlotPreferences),
     Numeric(PlotPreferences),
+    Calibration(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
     Inspector,
@@ -284,7 +294,18 @@ enum View {
     Scripts,
     WriteConsole,
     Native(NativeWidget),
+    Generator(Box<GeneratorWidget>),
     Unavailable(String),
+}
+
+/// Presentation of a view with signal bindings.
+fn display_kind(view: &View) -> Option<DisplayKind> {
+    match view {
+        View::Plot(_) => Some(DisplayKind::Graphics),
+        View::Numeric(_) => Some(DisplayKind::Numeric),
+        View::Calibration(_) => Some(DisplayKind::Calibration),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -306,6 +327,14 @@ impl Binding {
 
     pub(crate) fn icon(&self) -> ToolbarIcon {
         widget_icon(&self.instance.kind)
+    }
+
+    /// The Interactive Generator of this widget with the widget's identity.
+    pub(crate) fn generator(&mut self) -> Option<(&str, &mut GeneratorWidget)> {
+        match &mut self.view {
+            View::Generator(widget) => Some((&self.instance.id, widget)),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_inspector(&self) -> bool {
@@ -467,6 +496,9 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
+        GENERATOR_KIND => Ok(View::Generator(Box::new(GeneratorWidget::new(
+            GeneratorConfig::from_widget(instance)?,
+        )))),
         NATIVE_WIDGET_KIND => {
             let binding: NativeWidget =
                 serde_json::from_str(config).map_err(|error| error.to_string())?;
@@ -507,6 +539,7 @@ fn read_view(
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
+        "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
             let mut value: CanopenPreferences = decode(config)?;
             value.project_dir = Some(directory.to_path_buf());
@@ -551,7 +584,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             }
             encode(&value)
         }
-        View::Plot(value) | View::Numeric(value) => {
+        View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
         View::Canopen(value) => {
@@ -562,6 +595,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
+        View::Generator(widget) => widget.config().encode(),
         View::Scripts
         | View::WriteConsole
         | View::Stateless
@@ -628,9 +662,11 @@ fn projected_binding(
         | View::Scripts
         | View::WriteConsole
         | View::Native(_)
+        | View::Generator(_)
         | View::Trace(_)
         | View::Plot(_)
-        | View::Numeric(_) => slots.panel(&instance.id)?,
+        | View::Numeric(_)
+        | View::Calibration(_) => slots.panel(&instance.id)?,
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
@@ -943,7 +979,7 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value) | View::Numeric(value), panel) => {
+            (View::Plot(value) | View::Numeric(value) | View::Calibration(value), panel) => {
                 views.graphics.push((panel, value.clone()))
             }
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
@@ -1051,13 +1087,14 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
         widgets.push(instance);
         Ok(id)
     };
-    // Pages hold what is looked at: variables, plots and values. ECU
+    // Pages hold what is looked at: variables, plots, values and parameters. ECU
     // setup lives in the Measurement setup dialog, the DAQ list follows the
     // plots, and session, packet and DAQ widgets are optional expert tools
     // from the widget catalog (DEV-DEC-056).
     let symbols = add("builtin.xcp.symbols")?;
     let plot = add("builtin.graphics")?;
     let values = add("builtin.numeric")?;
+    let calibration = add("builtin.xcp.calibration")?;
     let group = |id: &str, widgets: Vec<String>| DockNode::Tabs {
         id: id.into(),
         widgets,
@@ -1080,10 +1117,18 @@ fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
                 axis: DockAxis::Vertical,
                 ratio_per_mille: 680,
                 first: "plot".into(),
-                second: "values".into(),
+                second: "lower".into(),
             },
             group("plot", vec![plot]),
+            DockNode::Split {
+                id: "lower".into(),
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 400,
+                first: "values".into(),
+                second: "calibration".into(),
+            },
             group("values", vec![values]),
+            group("calibration", vec![calibration]),
         ],
         ..empty_page(id, "XCP Workspace")
     })
@@ -1238,6 +1283,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         "builtin.inspector"
         | "builtin.graphics"
         | "builtin.numeric"
+        | "builtin.xcp.calibration"
         | "builtin.xcp.symbols"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
@@ -1671,6 +1717,31 @@ fn detached_move_contents(
     }
 }
 
+/// File name proposed for a page title: lowercase ASCII words joined by `-`.
+/// Empty if the title has no usable character; the user can edit it.
+fn page_file_name(title: &str) -> String {
+    let mut name = String::new();
+    for character in title.chars().flat_map(char::to_lowercase) {
+        let mut buffer = [0; 4];
+        let text = match character {
+            'ä' => "ae",
+            'ö' => "oe",
+            'ü' => "ue",
+            'ß' => "ss",
+            'a'..='z' => &*character.encode_utf8(&mut buffer),
+            '0'..='9' | '_' if !name.is_empty() => &*character.encode_utf8(&mut buffer),
+            _ if name.is_empty() || name.ends_with('-') => "",
+            _ => "-",
+        };
+        if name.len() + text.len() > 64 {
+            break;
+        }
+        name.push_str(text);
+    }
+    name.truncate(name.trim_end_matches('-').len());
+    name
+}
+
 fn create_page_menu(
     ui: &mut egui::Ui,
     model: Option<&WorkspaceDefinition>,
@@ -1681,29 +1752,34 @@ fn create_page_menu(
     let focus_id = ui.make_persistent_id("page-create-initial-focus");
     let menu = ds::form_menu(ui, "+", |ui| {
         ui.strong("New page");
-        let name_field = ds::text_field(
+        // The file name follows the title until the user edits it.
+        let follows = *new_page_name == page_file_name(new_page_title);
+        let title_field = ds::text_field(
             ui,
-            "Page file name (required)",
-            egui::TextEdit::singleline(&mut *new_page_name)
-                .char_limit(64)
-                .hint_text("engine-analysis"),
+            "Display title",
+            egui::TextEdit::singleline(&mut *new_page_title)
+                .char_limit(128)
+                .hint_text("Engine analysis"),
             false,
         );
+        if follows && title_field.changed() {
+            *new_page_name = page_file_name(new_page_title);
+        }
         // Type immediately after opening; focus is requested once per opening.
         let focused_once = ui
             .ctx()
             .data(|data| data.get_temp::<bool>(focus_id))
             .is_some();
         if !focused_once {
-            name_field.request_focus();
+            title_field.request_focus();
             ui.ctx().data_mut(|data| data.insert_temp(focus_id, true));
         }
-        let title_field = ds::text_field(
+        let name_field = ds::text_field(
             ui,
-            "Display title (optional)",
-            egui::TextEdit::singleline(&mut *new_page_title)
-                .char_limit(128)
-                .hint_text("Engine analysis"),
+            "Page file name",
+            egui::TextEdit::singleline(&mut *new_page_name)
+                .char_limit(64)
+                .hint_text("engine-analysis"),
             false,
         );
         let valid = canexus_project::valid_page_name(new_page_name);
@@ -1738,7 +1814,7 @@ fn create_page_menu(
         }
     });
     if menu.inner.is_none() {
-        // Closed: the next opening focuses the name field again.
+        // Closed: the next opening focuses the title field again.
         ui.ctx().data_mut(|data| data.remove::<bool>(focus_id));
     }
     menu.response.on_hover_text("Create page");
@@ -2164,17 +2240,17 @@ fn capture_projection(
             }
             Panel::Plot => binding.view = View::Plot(views.plot.clone()),
             Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-            Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_) | View::Numeric(_)) => {
+            Panel::ProjectWidget(_) if display_kind(&binding.view).is_some() => {
                 if let Some((_, settings)) = views
                     .graphics
                     .iter()
                     .find(|(panel, _)| *panel == binding.panel)
                 {
-                    binding.view = if matches!(binding.view, View::Numeric(_)) {
-                        View::Numeric(settings.clone())
-                    } else {
-                        View::Plot(settings.clone())
-                    };
+                    if let View::Plot(value) | View::Numeric(value) | View::Calibration(value) =
+                        &mut binding.view
+                    {
+                        value.clone_from(settings);
+                    }
                 }
             }
             Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
@@ -2284,6 +2360,20 @@ impl ProjectPages {
     }
     pub(crate) fn render_parts(&mut self) -> (&WorkspaceDefinition, &mut [Binding]) {
         (&self.model, &mut self.bindings)
+    }
+
+    /// Whether a widget exists on any page, shown or not.
+    pub(crate) fn contains_widget(&self, id: &str) -> bool {
+        self.model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .any(|widget| widget.id == id)
+            || self
+                .bindings
+                .iter()
+                .chain(self.detached.iter().flat_map(|page| &page.bindings))
+                .any(|binding| binding.instance.id == id)
     }
 
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
@@ -2501,7 +2591,10 @@ impl ProjectPages {
             .flat_map(|page| page.widgets.iter().map(move |widget| (page, widget)))
             .filter(|(_, widget)| !shown.contains(widget.id.as_str()))
             .filter(|(_, widget)| {
-                matches!(widget.kind.as_str(), "builtin.graphics" | "builtin.numeric")
+                matches!(
+                    widget.kind.as_str(),
+                    "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration"
+                )
             })
             .filter_map(|(page, widget)| {
                 let preferences = decode_plot(&widget.configuration, &self.directory).ok()?;
@@ -2563,17 +2656,15 @@ impl ProjectPages {
         result
     }
 
-    pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
+    pub(crate) fn graphics_panels(
+        &self,
+    ) -> impl Iterator<Item = (Panel, String, DisplayKind)> + '_ {
         self.bindings
             .iter()
             .chain(self.detached.iter().flat_map(|page| &page.bindings))
-            .filter(|binding| matches!(binding.view, View::Plot(_) | View::Numeric(_)))
-            .map(|binding| {
-                (
-                    binding.panel,
-                    binding.title().to_owned(),
-                    matches!(binding.view, View::Numeric(_)),
-                )
+            .filter_map(|binding| {
+                let kind = display_kind(&binding.view)?;
+                Some((binding.panel, binding.title().to_owned(), kind))
             })
     }
 
@@ -2857,6 +2948,53 @@ impl ProjectPages {
         self.install_model(model, self.windows.clone(), unconfigured)
     }
 
+    /// Palette entries for the other pages of the main window and for every
+    /// built-in widget. Both run the transactions of the page strip and the
+    /// Widgets menu.
+    pub(crate) fn palette_entries(
+        &self,
+        busy: Option<&'static str>,
+    ) -> Vec<command_palette::Entry> {
+        use command_palette::{Action, Category, Entry};
+        let pages = self
+            .model
+            .pages()
+            .iter()
+            .filter(|page| {
+                self.has_pages() && !page.floating && page.id != self.model.active_page()
+            })
+            .map(|page| Entry {
+                action: Action::OpenPage(page.id.clone()),
+                category: Category::Pages,
+                icon: ToolbarIcon::Newer,
+                label: format!("Go to page {}", page.name),
+                keywords: format!("switch open show {}", page.id),
+                unavailable: busy,
+            });
+        // These two have a Show command that also adds the widget.
+        let shown = ["builtin.bus_statistics", "builtin.access_audit"];
+        let addable = CATALOG
+            .iter()
+            .filter(move |entry| !shown.contains(&entry.kind));
+        let widgets = addable.map(|entry| Entry {
+            action: Action::AddWidget(entry.kind),
+            category: Category::Widgets,
+            icon: widget_icon(entry.kind),
+            label: format!("Add {}", entry.label),
+            keywords: format!(
+                "widget insert new {}{}",
+                entry.kind,
+                if entry.kind == "builtin.database" {
+                    " dbc"
+                } else {
+                    ""
+                }
+            ),
+            unavailable: busy.or_else(|| self.builtin_widget_unavailable(entry.kind)),
+        });
+        pages.chain(widgets).collect()
+    }
+
     /// The caller commits the live dock arrangement before applying a command.
     /// Check the same catalog capacity for a built-in root-window command.
     pub(crate) fn builtin_widget_unavailable(&self, kind: &str) -> Option<&'static str> {
@@ -2950,7 +3088,7 @@ impl ProjectPages {
         }
         let title_label = ui.label("Widget title");
         ui.add(
-            egui::TextEdit::singleline(&mut self.widget_title)
+            ds::line_edit(&mut self.widget_title)
                 .char_limit(128)
                 .hint_text("Widget title"),
         )
@@ -3074,6 +3212,8 @@ impl ProjectPages {
             if count == 1 { "widget" } else { "widgets" }
         );
         let can_move = self.model.pages().len() > 1;
+        // Secondary to the page tabs, so without button frames.
+        ds::quiet_controls(ui);
         if collapsed {
             ds::form_menu(ui, "Page", |ui| {
                 ui.strong(&summary);
@@ -3138,7 +3278,14 @@ impl ProjectPages {
                 self.detached_windows_contents(ui, window_action);
             });
         }
-        ui.strong(summary);
+        // The selected tab already shows the page name, so only the count is
+        // drawn. A label's accessible name is its value, which
+        // `Response::accessible_name` does not set.
+        ui.weak(format!(
+            "{count} {}",
+            if count == 1 { "widget" } else { "widgets" }
+        ))
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &summary));
     }
 
     pub(crate) fn controls(
@@ -3621,16 +3768,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_file_names_follow_titles_and_are_valid() {
+        for (title, name) in [
+            ("Engine analysis", "engine-analysis"),
+            ("  Prüfstand: Größe & Öl ", "pruefstand-groesse-oel"),
+            ("2. Fahrt_3", "fahrt_3"),
+            ("CAN 1", "can-1"),
+        ] {
+            assert_eq!(page_file_name(title), name);
+            assert!(canexus_project::valid_page_name(name));
+        }
+        assert_eq!(page_file_name("123 – …"), "");
+        let long = page_file_name(&"wort ".repeat(40));
+        assert!(long.len() <= 64 && canexus_project::valid_page_name(&long));
+    }
+
+    #[test]
     fn xcp_template_is_a_valid_page_of_independent_catalog_widgets() {
         let page = xcp_workspace_page("xcp").unwrap();
         let model = WorkspaceDefinition::new("xcp".into(), vec![page.clone()]).unwrap();
         assert_eq!(model.pages()[0].name, "XCP Workspace");
         let kinds: Vec<_> = page.widgets.iter().map(|w| w.kind.as_str()).collect();
-        // Variables, a plot and values only; expert XCP widgets stay in the
+        // Variables, a plot, values and parameters only; expert XCP widgets stay in the
         // catalog (DEV-DEC-056).
         assert_eq!(
             kinds,
-            ["builtin.xcp.symbols", "builtin.graphics", "builtin.numeric"]
+            [
+                "builtin.xcp.symbols",
+                "builtin.graphics",
+                "builtin.numeric",
+                "builtin.xcp.calibration"
+            ]
         );
         assert!(kinds.iter().all(|kind| builtin(kind).is_some()));
         let ids: HashSet<_> = page.widgets.iter().map(|w| w.id.as_str()).collect();
@@ -4464,7 +4632,7 @@ mod tests {
         assert_eq!(views.graphics.len(), 3);
         assert!(pages
             .graphics_panels()
-            .any(|(panel, _, numeric)| numeric && panel == views.graphics[2].0));
+            .any(|(panel, _, kind)| kind == DisplayKind::Numeric && panel == views.graphics[2].0));
         let first = views.graphics[0].0;
         let second = views.graphics[1].0;
         assert_ne!(first, second);
@@ -4959,6 +5127,58 @@ mod tests {
     }
 
     #[test]
+    fn generator_widgets_exist_until_deleted_and_the_send_panel_stays_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let page = active_page(pages.model()).clone();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let command = builtin_add_command(&page, 0, GENERATOR_KIND, "Generator").unwrap();
+            let WorkspaceCommand::AddWidget { widget, .. } = &command else {
+                panic!("expected add command");
+            };
+            ids.push(widget.id.clone());
+            pages.apply(command).unwrap();
+        }
+        let generators = pages.bindings.iter_mut().filter_map(Binding::generator);
+        assert_eq!(generators.count(), 2, "independent instances");
+        // Its sequences, triggers and send lists have no replacement yet.
+        assert!(pages.bindings.iter().any(
+            |binding| binding.instance.kind == "builtin.send" && binding.panel() == Panel::Send
+        ));
+
+        // Neither minimizing nor another page counts as a removal.
+        pages
+            .apply(WorkspaceCommand::MinimizeWidget {
+                widget: ids[0].clone(),
+            })
+            .unwrap();
+        let other = pages.model().pages().iter().find(|p| p.id != page.id);
+        let other = other.unwrap().id.clone();
+        pages
+            .apply(WorkspaceCommand::SelectPage { page: other })
+            .unwrap();
+        assert!(ids.iter().all(|id| pages.contains_widget(id)));
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: ids[0].clone(),
+            })
+            .unwrap();
+        assert!(!pages.contains_widget(&ids[0]));
+        pages
+            .apply(WorkspaceCommand::RemovePage {
+                page: page.id,
+                discard_widgets: true,
+            })
+            .unwrap();
+        assert!(!pages.contains_widget(&ids[1]));
+    }
+
+    #[test]
     fn minimized_toolbar_lists_widgets_and_is_hidden_when_empty() {
         let mut page = sample_project_workspace().unwrap().pages()[0].clone();
         let context = egui::Context::default();
@@ -5151,7 +5371,7 @@ mod demo_page_tests {
     use super::*;
 
     /// Every bundled demo widget configuration decodes, including the XCP
-    /// plot and numeric display bound to the dynamic DAQ signals.
+    /// plot, values and calibration table bound to the dynamic DAQ signals.
     #[test]
     fn bundled_demo_pages_decode_every_widget() {
         let dir = tempfile::tempdir().unwrap();
@@ -5164,7 +5384,10 @@ mod demo_page_tests {
                 let slot = candidate(&widget.kind, &HashSet::new());
                 let view = read_view(widget, dir.path(), slot)
                     .unwrap_or_else(|error| panic!("{}: {error}", widget.kind));
-                if let View::Plot(preferences) | View::Numeric(preferences) = view {
+                if let View::Plot(preferences)
+                | View::Numeric(preferences)
+                | View::Calibration(preferences) = view
+                {
                     xcp_bindings += preferences
                         .bindings
                         .iter()
@@ -5173,6 +5396,7 @@ mod demo_page_tests {
                 }
             }
         }
-        assert_eq!(xcp_bindings, 8);
+        // Four plotted, five shown as values and one parameter.
+        assert_eq!(xcp_bindings, 10);
     }
 }

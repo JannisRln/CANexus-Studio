@@ -8,6 +8,7 @@
 //! components at discovery and again immediately before opening.
 
 mod channel_map;
+mod dbc_folder;
 mod definition;
 mod diagnostic;
 pub mod discovery;
@@ -21,6 +22,7 @@ pub mod objects;
 mod page_storage;
 mod parse;
 mod plugin_requirements;
+mod project_folders;
 mod revision;
 mod workspace;
 mod workspace_commands;
@@ -59,6 +61,9 @@ pub use parse::{
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,
+};
+pub use project_folders::{
+    create_project_folders, standard_folders, ProjectFolderError, PROJECT_FOLDER_ROOT,
 };
 pub use revision::{
     FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput,
@@ -213,7 +218,7 @@ pub enum ResourceStatus {
 pub struct ResolvedResource {
     /// Resource kind.
     pub kind: ResourceKind,
-    /// Index within the kind, explicit resources first, then discovered ECU artifacts.
+    /// Index within the kind, explicit resources first, then discovered files.
     pub index: usize,
     /// Expression as saved in the file.
     pub expression: String,
@@ -241,6 +246,18 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// DBC files found in the project folder without a manifest reference.
+    pub fn discovered_dbcs(&self) -> impl Iterator<Item = &ResolvedResource> {
+        let explicit = self
+            .definition
+            .resources
+            .get(&ResourceKind::Dbc)
+            .map_or(0, Vec::len);
+        self.resources
+            .iter()
+            .filter(move |entry| entry.kind == ResourceKind::Dbc && entry.index >= explicit)
+    }
+
     /// Adopt a worker-observed ELF metadata revision without reloading the
     /// project or changing configuration. The caller revokes old bindings
     /// before publishing this observation. Actual file use still verifies
@@ -484,7 +501,11 @@ fn resolve_definition(
     mut diagnostics: Vec<Diagnostic>,
 ) -> Result<LoadedProject, LoadError> {
     let project_file = instance.project_file();
-    let (objects, lists) = objects::Catalog::read(project_file, &definition)?;
+    let (objects, mut lists) = objects::Catalog::read(project_file, &definition)?;
+    diagnostics.extend(dbc_folder::extend(
+        &instance,
+        lists.entry(ResourceKind::Dbc).or_default(),
+    ));
     let (resources, resource_diagnostics) = resolve_lists(&instance, &lists);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {

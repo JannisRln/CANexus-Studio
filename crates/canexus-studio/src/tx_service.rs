@@ -447,8 +447,8 @@ impl TxGate {
         service: &mut AppService,
         request: SdoRequest,
     ) -> Result<(), String> {
-        if self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
-            return Err("A diagnostic operation is already approved".into());
+        if self.canopen.is_some() {
+            return Err("An SDO operation is still running".into());
         }
         if !request.exclusive_bench || (request.plan.is_write() && !request.write_confirmed) {
             return Err("Explicit CANopen operation confirmation is missing".into());
@@ -480,7 +480,7 @@ impl TxGate {
                 Ok(())
             }
             Err(error) => {
-                service.revoke(client, scope, permission);
+                self.release_grant(service, client, permission);
                 Err(describe(&error))
             }
         }
@@ -492,8 +492,8 @@ impl TxGate {
         service: &mut AppService,
         request: crate::send_engine::nmt::Request,
     ) -> Result<(), String> {
-        if self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
-            return Err("A diagnostic operation is already approved".into());
+        if self.nmt.is_some() {
+            return Err("An NMT command is still pending".into());
         }
         if !request.valid() {
             return Err("Invalid NMT confirmation or heartbeat timeout".into());
@@ -507,15 +507,33 @@ impl TxGate {
         service: &mut AppService,
         probe: crate::send_engine::xcp::Probe,
     ) -> Result<(), String> {
-        if !probe.valid() || self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
-            return Err(
-                "Missing exclusive confirmation or diagnostic operation already in progress".into(),
-            );
+        if !probe.valid() || self.xcp.is_some() {
+            return Err("Missing XCP confirmation or an XCP session is already running".into());
         }
         // XCP may also reach the simulated ECU on the in-process virtual bus.
         let (client, id, permission) = self.begin_diagnostic(service, probe.channel.get(), true)?;
         self.xcp = Some((client, id, permission, probe));
         Ok(())
+    }
+
+    /// Ends the grant of one finished operation. SDO, NMT and XCP can share
+    /// the permission of one endpoint; it lasts until the last of them ends.
+    fn release_grant(
+        &self,
+        service: &mut AppService,
+        client: ClientHandle,
+        permission: Permission,
+    ) {
+        let xcp = self
+            .xcp
+            .map(|(client, id, permission, _)| (client, id, permission));
+        let shared = [self.canopen, self.nmt, xcp]
+            .into_iter()
+            .flatten()
+            .any(|(other, _, held)| other == client && held == permission);
+        if !shared {
+            service.revoke(client, Scope::Session(self.session), permission);
+        }
     }
 
     fn begin_diagnostic(
@@ -545,7 +563,7 @@ impl TxGate {
         match admitted {
             Ok(id) => Ok((client, id, permission)),
             Err(error) => {
-                service.revoke(client, scope, permission);
+                self.release_grant(service, client, permission);
                 Err(describe(&error))
             }
         }
@@ -564,8 +582,11 @@ impl TxGate {
             }
             return;
         };
-        let approved = engine.probe_current()
-            && engine.probe_status().probe == Some(probe)
+        if engine.probe_status().busy() && !engine.probe_current() {
+            // A rebuilt ELF ends this session only, not other transmission.
+            engine.cancel_probe("ELF binding revoked. Verify ECU allocation before retrying.");
+        }
+        let approved = engine.probe_status().probe == Some(probe)
             && self.armed
             && service.operation_status(client, id).is_ok_and(|op| {
                 op.state == canexus_core::app_service::OperationState::Running
@@ -575,7 +596,8 @@ impl TxGate {
             && service
                 .verify_approval(client, self.session, permission)
                 .is_ok();
-        if !approved {
+        // Stop all already ended the session; that keeps the measurement ready.
+        if !approved && engine.probe_status().busy() {
             self.stop_all(service);
             engine.cancel_probe("Diagnostic permission revoked");
             engine.force_disarm("XCP approval lost", now);
@@ -599,7 +621,7 @@ impl TxGate {
             }
         }
         self.xcp = None;
-        service.revoke(client, scope, permission);
+        self.release_grant(service, client, permission);
     }
 
     /// Recheck the operation-specific grant before every scheduler pass.
@@ -636,7 +658,7 @@ impl TxGate {
                 describe(&error)
             ));
         }
-        service.revoke(client, scope, permission);
+        self.release_grant(service, client, permission);
     }
 
     /// Check the exact service approval on every worker pass, before the
@@ -687,7 +709,7 @@ impl TxGate {
                 describe(&error)
             ));
         }
-        service.revoke(client, scope, permission);
+        self.release_grant(service, client, permission);
     }
 
     /// Keeps engine and service in step; call once per worker pass, before
@@ -2452,10 +2474,12 @@ pub(crate) mod tests {
                 .verify_approval(client, rig.session, permission)
                 .is_err());
             rig.gate.begin_probe(&mut rig.service, probe).unwrap();
-            assert!(rig
-                .gate
+            // An SDO read may run next to it; its end keeps the shared grant.
+            rig.gate
                 .begin_canopen(&mut rig.service, physical_sdo_request(false))
-                .is_err());
+                .unwrap();
+            rig.gate.finish_canopen(&mut rig.service, &mut rig.engine);
+            assert!(rig.gate.canopen.is_none());
             assert!(rig
                 .service
                 .verify_approval(client, rig.session, permission)
@@ -2464,9 +2488,9 @@ pub(crate) mod tests {
                 source: SOURCE,
                 channel: probe.channel,
                 generation: 1,
-                queue_empty: true,
                 capture_loss: 0,
                 virtual_bus: false,
+                relay: false,
                 health: Health {
                     phase: WorkerPhase::Running,
                     tx_armed: true,
@@ -2549,10 +2573,7 @@ pub(crate) mod tests {
             "{:?}",
             rig.engine.nmt_status()
         );
-        assert!(rig
-            .gate
-            .begin_canopen(&mut rig.service, physical_sdo_request(false))
-            .is_err());
+        assert!(rig.gate.begin_nmt(&mut rig.service, request).is_err());
         let frames = rig.engine.step(Duration::ZERO, 1);
         assert_eq!(frames.len(), 1);
         rig.service.revoke(client, scope, permission);

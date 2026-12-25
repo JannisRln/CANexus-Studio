@@ -33,6 +33,11 @@ Replacement consent is separate from the exclusive diagnostic grant.
   timeout lifecycle. An unsolicited DTO never advances the transaction.
   Any negative configuration response or uncertain delivery requires
   recovery; no automatic retry, implicit stop or rollback.
+- When an earlier session of the same measurement and route ended without a
+  disconnect (disturbance, Stop all, timeout), the ECU may still send its
+  lists. The next requested session first sends CONNECT and DISCONNECT to end
+  them, ignores their data until then and connects normally. Lists already
+  running in any other case are still refused.
 - A completed layout can be copied from the owning host before start.
   Construct a decoder from that exact layout; generic predefined layout
   construction still refuses dynamic list IDs. GET_DAQ_LIST_MODE must
@@ -71,7 +76,7 @@ command set with DTO timestamps. The desktop hosts it on virtual channel 0
 ELF (`crates/canexus-studio/assets/demo-firmware`). Capture tests run the full
 Studio dynamic DAQ path against it, on the plain virtual source and on the busy
 virtual vehicle bus. The virtual drain evidence gates only route-relevant
-frames (local transmissions and simulated ECU responses); background bus
+frames (requests to the simulated ECU and its responses); background bus
 traffic on other IDs never holds the barrier open. Physical-target gates are
 unchanged. The simulation is not physical ECU qualification.
 

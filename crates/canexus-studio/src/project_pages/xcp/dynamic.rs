@@ -152,19 +152,21 @@ pub(super) struct Key {
     pub(super) route: Probe,
     pub(super) mapping: Vec<ElementMap>,
     pub(super) ieee: bool,
-    /// Event channel per selection (measurement rate); empty measures every
-    /// selection in one list on the route's event. The route's spec must
-    /// use the lowest of these events: it becomes list 0.
-    pub(super) events: Vec<u16>,
+    /// Event channel per selection (measurement rate), `None` for a polled
+    /// selection; empty measures every selection in one list on the route's
+    /// event. The route's spec must use the lowest of these events: it
+    /// becomes list 0. Without any event the route's mode is polling.
+    pub(super) events: Vec<Option<u16>>,
 }
 
 /// One DAQ list per distinct event in ascending event order, numbered from
-/// 0; signal IDs are the one-based selection positions.
+/// 0; signal IDs are the one-based selection positions. Selections without
+/// an event are in no list.
 pub(super) fn group_lists(
     base: canexus_core::xcp::daq::ListSpec,
-    events: &[u16],
+    events: &[Option<u16>],
 ) -> Vec<canexus_core::xcp::dynamic_daq::ListRequest> {
-    let mut distinct: Vec<u16> = events.to_vec();
+    let mut distinct: Vec<u16> = events.iter().copied().flatten().collect();
     distinct.sort_unstable();
     distinct.dedup();
     distinct
@@ -180,7 +182,7 @@ pub(super) fn group_lists(
                 signals: events
                     .iter()
                     .enumerate()
-                    .filter(|(_, &other)| other == event)
+                    .filter(|(_, &other)| other == Some(event))
                     .map(|(index, _)| index as u64 + 1)
                     .collect(),
             },
@@ -193,7 +195,7 @@ pub(super) fn ecu_ranges(
     ranges: &[canexus_project::xcp_ecu::DaqRange],
 ) -> Result<Vec<ElementMap>, &'static str> {
     if ranges.is_empty() {
-        return Err("Add the readable address ranges of this ECU in its setup.");
+        return Err("Add the readable address ranges of this ECU: ECU setup, RAM from ELF.");
     }
     ranges
         .iter()
@@ -271,7 +273,10 @@ impl Key {
             .map(|&mapping| MemoryMap {
                 mapping,
                 readable: true,
-                writable: false,
+                // Whether a variable can be written is decided per variable:
+                // not constant, in writable memory of the ELF, and only with
+                // a verified identity.
+                writable: true,
             })
             .collect();
         let session = CalibrationSession::new_prepared(
@@ -282,7 +287,7 @@ impl Key {
                 endpoint: self.route.generation,
                 maps: &maps,
                 identity_contract: contract,
-                max_cto: 8,
+                max_cto: MAX_CTO as u8,
                 max_dto: 8,
                 padding: Padding::AllowTrailing,
                 dwarf_limits: dwarf::Limits::default(),
@@ -347,21 +352,37 @@ impl Key {
                 descriptors,
             ));
         }
-        let Mode::Daq(base) = self.route.mode else {
-            return Err("Invalid DAQ route".into());
-        };
         if self.events.len() != self.selected.len() {
-            return Err("Every signal needs a rate".into());
+            return Err("Invalid measurement rates".into());
         }
+        let polled: Vec<u64> = self
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.is_none())
+            .map(|(index, _)| index as u64 + 1)
+            .collect();
+        let all_polled = polled.len() == self.selected.len();
+        let lists = match self.route.mode {
+            Mode::Daq(base) if !all_polled => group_lists(base, &self.events),
+            Mode::Poll(0) if all_polled => Vec::new(),
+            _ => return Err("Invalid DAQ route".into()),
+        };
+        let prepared = prepared.with_polled(polled, MAX_CTO).map_err(|_| {
+            "A variable without a rate is larger than 7 bytes and cannot be polled on Classic CAN. Set a rate or remove it."
+        })?;
         Ok(DynamicPlan::grouped(
             self.route,
             prepared,
             elf.monitor(),
             descriptors,
-            group_lists(base, &self.events),
+            lists,
         ))
     }
 }
+
+/// Largest XCP command and response on Classic CAN.
+const MAX_CTO: usize = 8;
 
 type ResultPlan = Result<Arc<DynamicPlan>, String>;
 
@@ -659,14 +680,14 @@ mod tests {
             prescaler: 2,
             timestamp: true,
         };
-        let lists = group_lists(base, &[5, 1, 5, 9]);
+        let lists = group_lists(base, &[Some(5), Some(1), None, Some(5), Some(9)]);
         let summary: Vec<_> = lists
             .iter()
             .map(|list| (list.spec.list, list.spec.event, list.signals.clone()))
             .collect();
         assert_eq!(
             summary,
-            [(0, 1, vec![2]), (1, 5, vec![1, 3]), (2, 9, vec![4])]
+            [(0, 1, vec![2]), (1, 5, vec![1, 4]), (2, 9, vec![5])]
         );
         assert!(lists
             .iter()
@@ -717,6 +738,14 @@ mod tests {
             ieee: false,
             events: Vec::new(),
         };
+        let mut polling = key.clone();
+        polling.events = vec![None];
+        assert!(
+            polling.prepare(&project).is_err(),
+            "a DAQ route needs a rate"
+        );
+        polling.route.mode = Mode::Poll(0);
+        polling.prepare(&project).unwrap();
         let plan = key.prepare(&project).unwrap();
         assert!(plan.current());
         let mut setup = Setup::default();

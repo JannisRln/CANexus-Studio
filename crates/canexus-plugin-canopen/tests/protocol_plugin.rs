@@ -52,6 +52,7 @@ impl ProtocolPlugin for Independent {
         contract_version: CONTRACT_VERSION,
         input: Input::TransportPacket,
         request_planning: false,
+        project_folders: &[],
     };
     type Config = u32;
     type Instance = u32;

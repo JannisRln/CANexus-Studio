@@ -652,3 +652,47 @@ fn stale_or_invalid_anchors_fall_back_or_are_rejected() {
     }];
     assert!(WorkspaceDefinition::new("analysis".into(), vec![unknown]).is_err());
 }
+
+#[test]
+fn renamed_and_reordered_dock_nodes_are_the_same_layout() {
+    let original = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    let mut renamed = page();
+    renamed.root = Some("node-0".into());
+    renamed.floating_groups[0].root = "node-3".into();
+    let names = [
+        ("split", "node-0"),
+        ("left", "node-1"),
+        ("right", "node-2"),
+        ("detached", "node-3"),
+    ];
+    let rename = |id: &mut String| {
+        *id = names.iter().find(|(old, _)| old == id).unwrap().1.into();
+    };
+    for node in &mut renamed.nodes {
+        match node {
+            DockNode::Tabs { id, active, .. } => {
+                rename(id);
+                *active = 0;
+            }
+            DockNode::Split {
+                id, first, second, ..
+            } => {
+                rename(id);
+                rename(first);
+                rename(second);
+            }
+        }
+    }
+    renamed.nodes.reverse();
+    let same = WorkspaceDefinition::new("analysis".into(), vec![renamed.clone()]).unwrap();
+    assert!(same.same_portable_layout(&original));
+
+    // Swapped sides are another layout, whatever the names are.
+    for node in &mut renamed.nodes {
+        if let DockNode::Split { first, second, .. } = node {
+            std::mem::swap(first, second);
+        }
+    }
+    let swapped = WorkspaceDefinition::new("analysis".into(), vec![renamed]).unwrap();
+    assert!(!swapped.same_portable_layout(&original));
+}
