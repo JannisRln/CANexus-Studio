@@ -40,6 +40,8 @@ pub enum Access {
     Scalar,
     /// Scalar signals that are not const qualified.
     Mutable,
+    /// Arrays, structures and unions with a static address candidate.
+    Aggregate,
 }
 
 /// Inputs to an optional secondary ranking score.

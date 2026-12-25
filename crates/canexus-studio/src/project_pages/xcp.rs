@@ -2,11 +2,15 @@
 //!
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+mod array;
+mod blocks;
 pub(crate) mod calibration;
 mod dynamic;
 mod ecu_create;
 mod ecu_setup;
 mod explorer;
+mod history;
+pub(crate) mod limits;
 mod link;
 mod link_check;
 mod measure;
@@ -51,8 +55,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{capture::Snapshot, project_ui::ProjectUi};
 
+pub(crate) use array::ArrayView;
 pub(crate) use ecu_setup::EcuSetup;
-pub(crate) use measure::{EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest};
+pub(crate) use measure::{
+    EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray,
+};
 pub(crate) use routes::Routes;
 pub(crate) use signal_list::{
     set_measured_signals, take_setup_request, take_signal_removals, Place as SignalPlace,

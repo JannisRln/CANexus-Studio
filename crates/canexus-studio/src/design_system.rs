@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub mod components;
 pub mod craft_next;
+pub mod heartbeat;
 pub mod legacy_host;
 pub mod symbol_search;
 

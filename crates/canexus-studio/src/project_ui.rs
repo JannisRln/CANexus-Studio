@@ -634,6 +634,29 @@ impl ProjectUi {
         ) {
             return Err("Expected a symbol binding owner".into());
         }
+        self.stage_object(id, table)?;
+        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Stage changed limits of calibration parameters. They do not affect
+    /// symbols, so loaded symbol indexes stay valid.
+    pub(crate) fn stage_xcp_metadata(
+        &mut self,
+        id: ObjectId,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation before editing limits".into());
+        }
+        if id.0 != ObjectKind::Metadata {
+            return Err("Expected parameter metadata".into());
+        }
+        self.stage_object(id, table)
+    }
+
+    /// Stage one shared object; the saved content discards its draft.
+    fn stage_object(&mut self, id: ObjectId, table: toml::Table) -> Result<(), String> {
         let project = self.open.as_ref().ok_or("No project is open")?;
         let mut edit = self.symbol_draft.as_ref().map_or_else(
             || ObjectEdit::from_open_project(project),
@@ -650,7 +673,13 @@ impl ProjectUi {
             })
             .transpose()
             .map_err(|e| e.to_string())?;
-        if original.as_ref() == Some(&table) {
+        // A new metadata file without an entry is not worth creating.
+        let empty = original.is_none()
+            && table
+                .get("metadata")
+                .and_then(toml::Value::as_table)
+                .is_some_and(toml::Table::is_empty);
+        if original.as_ref() == Some(&table) || empty {
             edit.discard(&id);
         } else {
             edit.stage(id, Some(table)).map_err(|e| e.to_string())?;
@@ -659,7 +688,6 @@ impl ProjectUi {
             .staged_catalog(&project.definition)
             .map_err(|e| e.to_string())?;
         self.symbol_draft = (!edit.drafts().is_empty()).then_some((edit, view));
-        self.symbol_generation = self.symbol_generation.wrapping_add(1);
         Ok(())
     }
 

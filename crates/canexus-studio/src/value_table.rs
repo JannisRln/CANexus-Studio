@@ -14,9 +14,11 @@ use canexus_core::{
     time::{EventTimestamp, TimestampQuality},
     xcp::scalar::{ParseError, RawValue, ScalarType},
 };
+use canexus_project::xcp_limits::Limits;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    heartbeat::{self, Pulse},
     TypographyRole,
 };
 use eframe::egui;
@@ -24,7 +26,10 @@ use eframe::egui;
 use crate::{
     dbc_library::DbcSlot,
     plot::{clock_text, reading_text},
-    project_pages::calibration::{self, Entry},
+    project_pages::{
+        calibration::{self, Entry},
+        limits,
+    },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
     signals::{add_signal_button, DisplayKind},
@@ -208,6 +213,8 @@ fn mono(value: &str) -> egui::RichText {
 struct Columns {
     name: f32,
     value: f32,
+    /// Heartbeat beside the value; 0 where the State column shows it.
+    beat: f32,
     /// Hidden (0) without any unit or when the table is narrow; the value
     /// then has its unit.
     unit: f32,
@@ -215,6 +222,8 @@ struct Columns {
     edit: f32,
     start: f32,
     write: f32,
+    /// Width of the Min and of the Max column; hidden (0) unless asked for.
+    limit: f32,
     /// Hidden (0) when narrow; the calibration result is then on a line of
     /// its own.
     state: f32,
@@ -222,12 +231,13 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(ui: &egui::Ui, calibration: bool, units: bool) -> Self {
+    fn new(ui: &egui::Ui, calibration: bool, units: bool, limits: bool) -> Self {
         let width = ui.available_width();
         let wide = width >= if calibration { 640.0 } else { 520.0 };
         let mut columns = Self {
             name: 0.0,
             value: 90.0,
+            beat: if calibration { heartbeat::SIZE.x } else { 0.0 },
             unit: if wide && units { 48.0 } else { 0.0 },
             raw: if !calibration && width >= 680.0 {
                 150.0
@@ -236,26 +246,39 @@ impl Columns {
             },
             edit: match (calibration, wide) {
                 (true, true) => 100.0,
-                (true, false) => 72.0,
+                (true, false) if !limits => 72.0,
                 _ => 0.0,
             },
-            start: if calibration && wide { 70.0 } else { 0.0 },
-            write: if calibration { 52.0 } else { 0.0 },
+            start: if calibration && wide && (!limits || width >= 820.0) {
+                70.0
+            } else {
+                0.0
+            },
+            // A narrow table shows either the limits or the new values.
+            write: if calibration && (wide || !limits) {
+                52.0
+            } else {
+                0.0
+            },
+            limit: if limits { 64.0 } else { 0.0 },
             state: match (calibration, wide) {
                 (true, true) => (width * 0.2).clamp(140.0, 320.0),
                 (true, false) => 0.0,
-                (false, true) => 100.0,
-                (false, false) => 72.0,
+                (false, true) => 130.0,
+                (false, false) => 102.0,
             },
             menu: compact_icon_width(ui),
         };
         let fixed = [
             columns.value,
+            columns.beat,
             columns.unit,
             columns.raw,
             columns.edit,
             columns.start,
             columns.write,
+            columns.limit,
+            columns.limit,
             columns.state,
             columns.menu,
         ];
@@ -275,10 +298,13 @@ impl Columns {
             for (width, label, right) in [
                 (self.name, names[0], false),
                 (self.value, names[1], true),
+                (self.beat, "", false),
                 (self.unit, "Unit", false),
                 (self.raw, "Raw", false),
                 (self.edit, "New value", false),
                 (self.write, "", false),
+                (self.limit, "Min", false),
+                (self.limit, "Max", false),
                 (self.start, "Start value", true),
                 (self.state, "State", false),
             ] {
@@ -299,6 +325,7 @@ pub(crate) fn show(
     hub: &SignalHub,
     keys: &HashSet<SignalKey>,
     slots: &[DbcSlot],
+    measuring: bool,
     precision: &mut Option<usize>,
     add: &mut bool,
     dragged: &mut Option<SignalKey>,
@@ -309,15 +336,30 @@ pub(crate) fn show(
             let digits = precision.filter(|_| !calibration);
             (state.data_generation(), numeric_rows(state, keys, digits))
         });
+        let limits_id = ui.scope_id().with("show-limits");
+        let mut show_limits = calibration && ui.data(|data| data.get_temp(limits_id) == Some(true));
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             *add = add_signal_button(ui);
             ui.separator();
             if calibration {
                 write_all(ui, &rows);
+                ui.separator();
+                history_controls(ui);
+                ui.separator();
+                if ds::toggle_button(ui, show_limits, "Limits", true)
+                    .on_hover_text("Show and change the allowed range of each parameter")
+                    .clicked()
+                {
+                    show_limits = !show_limits;
+                    ui.data_mut(|data| data.insert_temp(limits_id, show_limits));
+                }
             } else {
                 precision_controls(ui, precision);
             }
         });
+        if let Some((path, reason)) = limits::problem().filter(|_| show_limits) {
+            ds::status(ui, StatusKind::Error, &format!("{path}: {reason}"));
+        }
         let mut actions = Actions::default();
         if rows.is_empty() {
             ds::empty_state(
@@ -331,7 +373,7 @@ pub(crate) fn show(
         } else {
             ui.spacing_mut().item_spacing.x = 12.0;
             let units = rows.iter().any(|row| !row.unit.is_empty());
-            let columns = Columns::new(ui, calibration, units);
+            let columns = Columns::new(ui, calibration, units, show_limits);
             columns.header(ui, calibration);
             ui.separator();
             egui::ScrollArea::vertical()
@@ -354,6 +396,7 @@ pub(crate) fn show(
                                     ui,
                                     row,
                                     slots,
+                                    measuring,
                                     &columns,
                                     calibration
                                         .then(|| (editors[index], editors.get(index + 1).copied())),
@@ -420,9 +463,45 @@ fn write_all(ui: &mut egui::Ui, rows: &[NumericRow]) {
         .on_hover_text("Drop the new values of this table; the ECU keeps its values")
         .clicked()
     {
-        for (key, _) in &drafts {
-            calibration::set_draft(key, String::new());
+        calibration::set_drafts(
+            drafts
+                .iter()
+                .map(|(key, _)| ((*key).clone(), String::new()))
+                .collect(),
+        );
+    }
+}
+
+/// Undo and redo of new values, with the usual keys while no text field of
+/// another widget uses them.
+fn history_controls(ui: &mut egui::Ui) {
+    for (redo, label) in [(false, "Undo"), (true, "Redo")] {
+        let next = calibration::history_text(redo);
+        let button = ds::button(ui, ButtonKind::Quiet, label, next.is_some());
+        let button = match &next {
+            Some(text) => button.on_hover_text(format!(
+                "{text}\nOnly new values change; nothing is written to the ECU"
+            )),
+            None => button,
+        };
+        if button.clicked() {
+            calibration::step_history(redo);
         }
+    }
+}
+
+/// Takes Undo and Redo keys; `None` if none was pressed.
+fn history_key(input: &mut egui::InputState) -> Option<bool> {
+    use egui::{Key, Modifiers};
+    // Shift first: Ctrl+Z alone also matches Ctrl+Shift+Z.
+    if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+        || input.consume_key(Modifiers::COMMAND, Key::Y)
+    {
+        Some(true)
+    } else {
+        input
+            .consume_key(Modifiers::COMMAND, Key::Z)
+            .then_some(false)
     }
 }
 
@@ -466,8 +545,8 @@ fn measurement_state(row: &NumericRow, slots: &[DbcSlot]) -> (StatusKind, String
         return (StatusKind::Warning, "Clock jump".into());
     }
     match row.freshness {
-        Freshness::Fresh if row.valid => (StatusKind::Neutral, "Fresh".into()),
-        // The value already says what is wrong with the reading.
+        // The heartbeat shows it, and the value says what is wrong with the
+        // reading.
         Freshness::Fresh => (StatusKind::Neutral, String::new()),
         Freshness::Stale => (
             StatusKind::Warning,
@@ -561,6 +640,7 @@ fn show_row(
     ui: &mut egui::Ui,
     row: &NumericRow,
     slots: &[DbcSlot],
+    measuring: bool,
     columns: &Columns,
     editor: Option<(egui::Id, Option<egui::Id>)>,
     actions: &mut Actions,
@@ -578,6 +658,7 @@ fn show_row(
             draft: String::new(),
             start: None,
             write: None,
+            limits: None,
         },
     });
     // Parameters are written as raw values, so the exact one is shown.
@@ -592,7 +673,7 @@ fn show_row(
     let state = entry
         .as_ref()
         .and_then(|entry| calibration_state(entry, row))
-        .unwrap_or((measured, measured_text));
+        .unwrap_or_else(|| (measured, measured_text.clone()));
     let written = state.0 == StatusKind::Success;
     ui.horizontal(|ui| {
         cell(ui, columns.name, false, |ui| {
@@ -636,6 +717,11 @@ fn show_row(
             };
             text(ui, styled).on_hover_text(hover);
         });
+        if columns.beat > 0.0 {
+            cell(ui, columns.beat, false, |ui| {
+                beat(ui, row, measured, measuring, &measured_text);
+            });
+        }
         if columns.unit > 0.0 {
             cell(ui, columns.unit, false, |ui| {
                 text(ui, egui::RichText::new(&row.unit).weak())
@@ -647,7 +733,12 @@ fn show_row(
             });
         }
         if let (Some(entry), Some((id, next))) = (&entry, editor) {
-            edit_cells(ui, row, entry, columns, id, next);
+            if columns.edit > 0.0 {
+                edit_cells(ui, row, entry, columns, id, next);
+            }
+            if columns.limit > 0.0 {
+                limit_cells(ui, row, entry, columns);
+            }
         }
         if columns.start > 0.0 {
             cell(ui, columns.start, true, |ui| {
@@ -660,7 +751,13 @@ fn show_row(
         }
         if columns.state > 0.0 {
             cell(ui, columns.state, false, |ui| {
-                state_label(ui, &state, written);
+                if columns.beat == 0.0 {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    beat(ui, row, state.0, measuring, &state.1);
+                }
+                if !state.1.is_empty() {
+                    state_label(ui, &state, written);
+                }
             });
         }
         let menu = compact_icon(
@@ -676,6 +773,39 @@ fn show_row(
     if editor.is_some() && columns.state == 0.0 && state.0 != StatusKind::Neutral {
         state_label(ui, &state, written);
     }
+}
+
+/// What the heartbeat of a row says; `state` is the state of its value.
+fn pulse(row: &NumericRow, state: StatusKind, measuring: bool) -> Pulse {
+    let nothing_yet = row.freshness == Freshness::NoData && state == StatusKind::Neutral;
+    if state == StatusKind::Error {
+        Pulse::Bad
+    } else if !measuring || nothing_yet {
+        Pulse::Idle
+    } else if row.freshness == Freshness::Fresh && row.valid {
+        Pulse::Good
+    } else {
+        Pulse::Bad
+    }
+}
+
+/// Shows whether samples arrive, also while the value stays the same.
+fn beat(ui: &mut egui::Ui, row: &NumericRow, state: StatusKind, measuring: bool, reason: &str) {
+    let id = ui.scope_id().with("heartbeat");
+    let arrived = row.timestamp.map(|(_, time)| time.to_bits());
+    let pulse = pulse(row, state, measuring);
+    let label = match pulse {
+        Pulse::Good => "Values arrive",
+        Pulse::Bad if !reason.is_empty() => reason,
+        Pulse::Bad => "No usable value",
+        Pulse::Idle if !measuring => "Not measuring",
+        Pulse::Idle => "No value yet",
+    };
+    let hover = match row.age_s {
+        Some(age) if measuring => format!("{label}\nLast value {age:.1} s ago"),
+        _ => label.to_owned(),
+    };
+    heartbeat::heartbeat(ui, id, arrived, pulse, label).on_hover_text(hover);
 }
 
 fn state_label(ui: &mut egui::Ui, (kind, label): &(StatusKind, String), written: bool) {
@@ -702,6 +832,13 @@ fn calibration_state(entry: &Entry, row: &NumericRow) -> Option<(StatusKind, Str
         _ => None,
     };
     if let Some(problem) = problem {
+        return Some((StatusKind::Error, problem));
+    }
+    let limits = entry.limit_problem().or_else(|| {
+        let unreadable = entry.limits.filter(Result::is_err)?;
+        limits::refusal(Some(unreadable), RawValue::Unsigned(0))
+    });
+    if let Some(problem) = limits {
         return Some((StatusKind::Error, problem));
     }
     if let Some((value, state)) = entry.write {
@@ -752,11 +889,14 @@ fn edit_cells(
     };
     let mut draft = entry.draft.clone();
     let mut write = false;
+    let mut history = None;
+    let mut left = false;
     cell(ui, columns.edit, false, |ui| {
         if ui.memory(|memory| memory.has_focus(id)) {
             // Take the keys before the text field moves its cursor with them.
             let by = ui.input_mut(|input| {
                 write = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+                history = history_key(input);
                 [
                     (egui::Key::ArrowUp, 1),
                     (egui::Key::ArrowDown, -1),
@@ -772,12 +912,16 @@ fn edit_cells(
                 draft = stepped;
             }
         }
-        if matches!(entry.parsed(), Some(Err(_))) {
+        if matches!(entry.parsed(), Some(Err(_))) || entry.limit_problem().is_some() {
             ds::mark_invalid(ui);
         }
         let hint = row
             .exact
             .map_or_else(String::new, |value| value.to_string());
+        let mut help = "Enter keeps the new value and goes to the next row\nCtrl+Enter writes it to the ECU\nArrow and Page keys change it in steps · Esc discards it".to_owned();
+        if let Some(Ok(range)) = entry.limits {
+            help = format!("{}\n{help}", limits::text(range));
+        }
         let edit = ui
             .add(
                 ds::line_edit(&mut draft)
@@ -787,11 +931,10 @@ fn edit_cells(
                     .char_limit(calibration::MAX_DRAFT_BYTES)
                     .desired_width(f32::INFINITY),
             )
-            .on_hover_text(
-                "Enter keeps the new value and goes to the next row\nCtrl+Enter writes it to the ECU\nArrow and Page keys change it in steps · Esc discards it",
-            );
+            .on_hover_text(help);
         let name = format!("New value of {}", row.name);
         edit.clone().accessible_name(name);
+        left = edit.lost_focus();
         if edit.lost_focus() {
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 draft.clear();
@@ -802,8 +945,13 @@ fn edit_cells(
             }
         }
     });
-    if draft != entry.draft {
-        calibration::set_draft(key, draft);
+    if let Some(redo) = history {
+        calibration::step_history(redo);
+    } else if draft != entry.draft {
+        calibration::type_draft(key, draft);
+    }
+    if left {
+        calibration::typing_ended();
     }
     // The value may have changed in this frame.
     let ready = calibration::entry(key).ready();
@@ -825,6 +973,81 @@ fn edit_cells(
         calibration::write(key, value);
         ui.ctx().request_repaint();
     }
+}
+
+/// Fields for the allowed range of a parameter. A change is stored in the
+/// project when the field is left.
+fn limit_cells(ui: &mut egui::Ui, row: &NumericRow, entry: &Entry, columns: &Columns) {
+    let ecu = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?)));
+    let range = entry.limits.and_then(Result::ok).unwrap_or_default();
+    for (label, side) in [("Minimum", range.min), ("Maximum", range.max)] {
+        cell(ui, columns.limit, false, |ui| {
+            let Some((key, ecu)) = ecu else {
+                return;
+            };
+            let stored = side.map_or_else(String::new, |value| value.to_string());
+            let hover = "Values outside the limits are not written. Saved with the project.";
+            let name = format!("{label} of {}", row.name);
+            if let Some(value) = limit_field(ui, &name, &stored, hover) {
+                let changed = if label == "Minimum" {
+                    Limits {
+                        min: value,
+                        ..range
+                    }
+                } else {
+                    Limits {
+                        max: value,
+                        ..range
+                    }
+                };
+                limits::request(ecu.as_str(), key.name(), changed);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+}
+
+/// A number that may be empty. Returns the new value once it is entered; an
+/// unusable text or Esc keeps the stored one.
+pub(crate) fn limit_field(
+    ui: &mut egui::Ui,
+    name: &str,
+    stored: &str,
+    hover: &str,
+) -> Option<Option<f64>> {
+    let id = ui.make_persistent_id(name);
+    let mut text = ui
+        .data(|data| data.get_temp::<String>(id))
+        .unwrap_or_else(|| stored.to_owned());
+    let parsed = limits::parse(&text);
+    let edit = ui
+        .scope(|ui| {
+            if parsed.is_err() {
+                ds::mark_invalid(ui);
+            }
+            ui.add(
+                ds::line_edit(&mut text)
+                    .font(TypographyRole::MonoMd.font())
+                    .hint_text("none")
+                    .char_limit(32)
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner
+        .on_hover_text(hover);
+    edit.clone().accessible_name(name.to_owned());
+    if edit.has_focus() {
+        ui.data_mut(|data| data.insert_temp(id, text));
+        return None;
+    }
+    if !edit.lost_focus() {
+        return None;
+    }
+    ui.data_mut(|data| data.remove_temp::<String>(id));
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) || text.trim() == stored {
+        return None;
+    }
+    limits::parse(&text).ok()
 }
 
 #[cfg(test)]
@@ -866,9 +1089,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_draft_error_is_shown_before_an_older_write_result() {
-        let row = NumericRow {
+    fn sample_row() -> NumericRow {
+        NumericRow {
             key: canexus_core::measurement::MeasurementObjectKey::dbc(
                 canexus_core::dbc::DbcSourceId::new(1),
                 canexus_core::can::CanId::standard(1).unwrap(),
@@ -885,13 +1107,43 @@ mod tests {
             age_s: None,
             sample: None,
             timestamp: None,
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_is_red_only_for_trouble_during_a_measurement() {
+        let of = |freshness, valid, value: &str, measuring| {
+            let row = NumericRow {
+                freshness,
+                valid,
+                value: value.into(),
+                ..sample_row()
+            };
+            pulse(&row, StatusKind::Neutral, measuring)
         };
+        assert_eq!(of(Freshness::Fresh, true, "1", true), Pulse::Good);
+        assert_eq!(of(Freshness::Fresh, false, "invalid", true), Pulse::Bad);
+        assert_eq!(of(Freshness::Stale, true, "1", true), Pulse::Bad);
+        assert_eq!(of(Freshness::Unavailable, false, "1", true), Pulse::Bad);
+        // Nothing arrived yet, or nothing is expected.
+        assert_eq!(of(Freshness::NoData, false, "no data", true), Pulse::Idle);
+        for freshness in [Freshness::Fresh, Freshness::Stale, Freshness::Unavailable] {
+            assert_eq!(of(freshness, true, "1", false), Pulse::Idle);
+        }
+        // A missing database is a problem at any time.
+        assert_eq!(pulse(&sample_row(), StatusKind::Error, false), Pulse::Bad);
+    }
+
+    #[test]
+    fn a_draft_error_is_shown_before_an_older_write_result() {
+        let row = sample_row();
         let mut entry = Entry {
             kind: Some(ScalarType::Unsigned(Width::One)),
             blocked: None,
             draft: "300".into(),
             start: None,
             write: Some((RawValue::Unsigned(2), WriteState::Rejected(0x22))),
+            limits: None,
         };
         assert_eq!(
             calibration_state(&entry, &row).unwrap().1,

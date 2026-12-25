@@ -249,12 +249,13 @@ impl Pending {
     }
 }
 
-fn refusal(error: canexus_core::xcp::calibration::Error) -> &'static str {
+pub(super) fn refusal(error: canexus_core::xcp::calibration::Error) -> &'static str {
     use canexus_core::xcp::{calibration::Error, scalar::MapError, Error as Protocol};
     match error {
         Error::DynamicDaqIdentityRequired => "The ECU's firmware identity is not verified",
         Error::PhysicalLimit => "The value is outside the variable's limits",
         Error::WriteDenied => "This variable cannot be written",
+        Error::ReadDenied => "This variable cannot be read",
         Error::Mapping(MapError::Protocol(Protocol::CalibrationUnavailable)) => {
             "The ECU offers no calibration access (CAL/PAG) over XCP"
         }

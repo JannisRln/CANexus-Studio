@@ -1,0 +1,1024 @@
+//! XCP Array widget: one array or data block of an ECU as an editable grid.
+//!
+//! Values, new values and transfers belong to the array and live in
+//! [`super::blocks`]; the project stores only what is shown and how. Rows and
+//! columns follow the declaration in the firmware. Nothing is inferred about
+//! axes or units (REQ-XCP-UX-009).
+
+mod grid;
+mod values;
+
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use canexus_core::xcp::{
+    calibration::{PreparedBlock, MAX_BLOCKS},
+    scalar::{RawValue, ScalarType, Width},
+};
+use canexus_project::xcp_limits::Limits;
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    heartbeat::{self, Pulse},
+    theme_for, ThemeTokens, TypographyRole,
+};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    blocks::{self, Block, ElementLimits},
+    calibration::state_text,
+    limits,
+    measure::ShownArray,
+    variable_search::{searchable_ecus, VariableSearch},
+    Selection,
+};
+use crate::{
+    project_ui::ProjectUi, send_engine::xcp::WriteState, toolbar_icons::ToolbarIcon,
+    value_table::limit_field,
+};
+use grid::{Content, Grid, Shape};
+use values::Operation;
+
+/// A wider chart only flattens the curve.
+const MAX_CHART_WIDTH: f32 = 800.0;
+/// Height that leaves room for some rows below the chart.
+const MIN_CHART_ROOM: f32 = 270.0;
+
+/// Period of the live view.
+const LIVE: Duration = Duration::from_secs(1);
+
+/// Saved settings of the widget.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    array: Option<Selection>,
+    /// Values per row; 0 follows the array.
+    #[serde(skip_serializing_if = "is_default")]
+    columns: u32,
+    #[serde(skip_serializing_if = "is_default")]
+    hex: bool,
+    /// Color cells by their value.
+    #[serde(skip_serializing_if = "is_default")]
+    heat: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    chart: bool,
+    /// Read the values again every second.
+    #[serde(skip_serializing_if = "is_default")]
+    live: bool,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ArrayView {
+    settings: Settings,
+    #[serde(skip)]
+    runtime: Rc<RefCell<Runtime>>,
+}
+
+/// State of the open widget that is not saved.
+#[derive(Debug, Default)]
+struct Runtime {
+    grid: Grid,
+    operand: String,
+    picker: Option<Picker>,
+}
+
+impl ArrayView {
+    pub(crate) fn valid(&self) -> bool {
+        self.settings.columns <= grid::MAX_COLUMNS
+    }
+
+    /// The array this widget needs from its ECU.
+    pub(crate) fn shown(&self) -> Option<ShownArray> {
+        self.settings.array.clone().map(ShownArray)
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, project: &ProjectUi) {
+        let runtime = Rc::clone(&self.runtime);
+        let mut runtime = runtime.borrow_mut();
+        design_system::native_scope(ui, |ui| self.contents(ui, project, &mut runtime));
+        let id = ui.scope_id().with("array-picker");
+        if let Some(picker) = &mut runtime.picker {
+            let (open, chosen) = picker.show(ui.ctx(), id, project);
+            if let Some(array) = chosen {
+                self.settings.array = Some(array);
+                runtime.grid = Grid::default();
+                runtime.picker = None;
+            } else if !open {
+                runtime.picker = None;
+            }
+        }
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, project: &ProjectUi, runtime: &mut Runtime) {
+        let Some(key) = self.settings.array.clone() else {
+            ds::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Table,
+                "No array chosen",
+                "Show an array, a table or a structure of an ECU as a grid, change several values at once and write them together.",
+            );
+            ui.vertical_centered(|ui| {
+                if ds::button(ui, ButtonKind::Primary, "Choose array…", true).clicked() {
+                    runtime.picker = Some(Picker::new(project, None));
+                }
+            });
+            return;
+        };
+        let mut block = blocks::checkout(&key);
+        self.array(ui, project, runtime, &key, &mut block);
+        blocks::checkin(key, block);
+    }
+
+    fn array(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &ProjectUi,
+        runtime: &mut Runtime,
+        key: &Selection,
+        block: &mut Block,
+    ) {
+        if self.settings.live && block.online {
+            let age = block.read_at.map(|at| at.elapsed());
+            if age.is_none_or(|age| age >= LIVE) && block.problem.is_none() {
+                block.read();
+            }
+            ui.ctx().request_repaint_after(
+                LIVE.saturating_sub(age.unwrap_or_default())
+                    .max(Duration::from_millis(50)),
+            );
+        }
+        let info = block.info().cloned();
+        let element_limits = info
+            .as_ref()
+            .map(|info| ElementLimits::new(key, info.dimensions()));
+        self.toolbar(
+            ui,
+            project,
+            runtime,
+            key,
+            block,
+            info.as_ref().zip(element_limits.as_ref()),
+        );
+        let (Some(info), Some(element_limits)) = (info, element_limits) else {
+            unavailable(ui, key, block);
+            return;
+        };
+        let raw = info.raw();
+        let shape = Shape::new(info.len(), info.dimensions(), raw, self.settings.columns);
+        let name = key.label();
+        let content = Content {
+            shape,
+            dimensions: info.dimensions(),
+            kind: info.kind(),
+            name: &name,
+            writable: info.write().is_ok(),
+            hex: self.settings.hex || raw,
+            heat: self.settings.heat,
+            limits: &element_limits,
+        };
+        if content.writable {
+            operations(ui, runtime, &content, block);
+        }
+        if let Some(notice) = &runtime.grid.notice {
+            ds::status(ui, StatusKind::Error, notice);
+        }
+        if self.settings.chart && ui.available_height() < MIN_CHART_ROOM {
+            // The values matter more than their picture.
+            ui.weak("Enlarge the widget to see the chart");
+        } else if self.settings.chart {
+            if let Some(index) = chart(ui, &content, &runtime.grid, block) {
+                runtime.grid.marked = grid::Marked::cell(index);
+            }
+        }
+        footer(
+            ui,
+            &content,
+            &runtime.grid,
+            &info,
+            block,
+            self.settings.live,
+        );
+        runtime.grid.show(ui, &content, block);
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &ProjectUi,
+        runtime: &mut Runtime,
+        key: &Selection,
+        block: &mut Block,
+        ready: Option<(&PreparedBlock, &ElementLimits)>,
+    ) {
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            let label = key.label();
+            if ds::icon_button(ui, ButtonKind::Quiet, ToolbarIcon::Search, &label, true)
+                .on_hover_text("Choose another array")
+                .clicked()
+            {
+                runtime.picker = Some(Picker::new(project, key.ecu.clone()));
+            }
+            ui.separator();
+            let idle = block.online && !block.busy();
+            let offline = "The ECU is not measured now";
+            if ds::icon_button(ui, ButtonKind::Quiet, ToolbarIcon::Refresh, "Read", idle)
+                .on_hover_text("Read all values from the ECU")
+                .on_disabled_hover_text(if block.online {
+                    "A transfer is running"
+                } else {
+                    offline
+                })
+                .clicked()
+            {
+                block.read();
+            }
+            if ds::toggle_button(ui, self.settings.live, "Live", true)
+                .on_hover_text("Read the values again every second")
+                .clicked()
+            {
+                self.settings.live = !self.settings.live;
+                // Another try after a failed read.
+                block.problem = None;
+            }
+            if let Some((info, element_limits)) = ready.filter(|(info, _)| info.write().is_ok()) {
+                ui.separator();
+                write_controls(ui, block, element_limits, offline);
+                for (redo, label) in [(false, "Undo"), (true, "Redo")] {
+                    if ds::button(ui, ButtonKind::Quiet, label, block.can_step(redo))
+                        .on_hover_text("Only new values change; nothing is written to the ECU")
+                        .clicked()
+                    {
+                        runtime.grid.step_history(block, redo);
+                    }
+                }
+                ui.separator();
+                let whole = element_limits.whole;
+                let caption = if whole.is_some() {
+                    "Limits set"
+                } else {
+                    "Limits"
+                };
+                ds::form_menu(ui, caption, |ui| {
+                    // Fields keep their frame inside the menu.
+                    design_system::native_scope(ui, |ui| limit_menu(ui, key, info, whole));
+                });
+            }
+            ds::form_menu(ui, "View", |ui| {
+                design_system::native_scope(ui, |ui| self.view_menu(ui, ready.map(|r| r.0)));
+            });
+        });
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui, info: Option<&PreparedBlock>) {
+        ui.set_min_width(220.0);
+        let settings = &mut self.settings;
+        let integer = info.is_none_or(|info| info.kind().integer_range().is_some() && !info.raw());
+        ui.add_enabled_ui(integer, |ui| {
+            ds::checkbox(ui, &mut settings.hex, "Hexadecimal");
+        });
+        ds::checkbox(ui, &mut settings.heat, "Color cells by value");
+        ds::checkbox(ui, &mut settings.chart, "Chart of the selected row");
+        ui.separator();
+        ui.horizontal(|ui| {
+            let edit = egui::DragValue::new(&mut settings.columns)
+                .range(0..=grid::MAX_COLUMNS)
+                .speed(0.1)
+                .custom_formatter(|value, _| {
+                    if value == 0.0 {
+                        "Automatic".into()
+                    } else {
+                        format!("{value}")
+                    }
+                })
+                .custom_parser(|text| {
+                    let text = text.trim();
+                    if text.is_empty() || text.eq_ignore_ascii_case("automatic") {
+                        Some(0.0)
+                    } else {
+                        text.parse().ok()
+                    }
+                });
+            ds::numeric_field(ui, "Values per row", edit)
+                .on_hover_text("0 follows the declaration of the array");
+        });
+    }
+}
+
+/// Write, discard and their reasons.
+fn write_controls(ui: &mut egui::Ui, block: &mut Block, limits: &ElementLimits, offline: &str) {
+    let count = block.drafts.len();
+    let refused = block
+        .drafts
+        .iter()
+        .filter(|(index, value)| limits.problem(**index, **value).is_some())
+        .count();
+    let reason = if count == 0 {
+        "No new values".to_owned()
+    } else if refused > 0 {
+        format!("{refused} new values are outside the limits")
+    } else if !block.online {
+        offline.to_owned()
+    } else if block.busy() {
+        "A transfer is running".to_owned()
+    } else {
+        String::new()
+    };
+    let label = if count == 0 {
+        "Write".to_owned()
+    } else {
+        format!("Write ({count})")
+    };
+    if ds::button(ui, ButtonKind::Primary, &label, reason.is_empty())
+        .on_hover_text("Write the new values to the ECU and read them back")
+        .on_disabled_hover_text(reason)
+        .clicked()
+    {
+        block.write(block.drafts.iter().map(|(&i, &value)| (i, value)).collect());
+    }
+    if ds::button(ui, ButtonKind::Quiet, "Discard", count > 0)
+        .on_hover_text("Discard all new values")
+        .clicked()
+    {
+        let all: Vec<_> = block.drafts.keys().map(|&index| (index, None)).collect();
+        block.edit(all);
+    }
+}
+
+fn limit_menu(
+    ui: &mut egui::Ui,
+    key: &Selection,
+    info: &PreparedBlock,
+    whole: Option<Result<Limits, canexus_project::xcp_limits::Unreadable>>,
+) {
+    ui.set_width(220.0);
+    let Some(ecu) = &key.ecu else {
+        return;
+    };
+    let what = if info.len() == 1 {
+        "Allowed range"
+    } else {
+        "Allowed range of every element"
+    };
+    ui.label(what);
+    let range = whole.and_then(Result::ok).unwrap_or_default();
+    let path = key.label();
+    let hover = "Values outside the limits are not written. Saved with the project.";
+    for (label, side) in [("Minimum", range.min), ("Maximum", range.max)] {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [64.0, ui.spacing().interact_size.y],
+                egui::Label::new(label),
+            );
+            let stored = side.map_or_else(String::new, |value| value.to_string());
+            if let Some(value) = limit_field(ui, &format!("{label} of {path}"), &stored, hover) {
+                let changed = if label == "Minimum" {
+                    Limits {
+                        min: value,
+                        ..range
+                    }
+                } else {
+                    Limits {
+                        max: value,
+                        ..range
+                    }
+                };
+                limits::request(ecu, &path, changed);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+    if let Some((_, reason)) = limits::problem().filter(|(of, _)| *of == path) {
+        ds::status(ui, StatusKind::Error, &reason);
+    }
+}
+
+/// Changes all selected values at once.
+fn operations(ui: &mut egui::Ui, runtime: &mut Runtime, content: &Content<'_>, block: &mut Block) {
+    ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+        let count = runtime.grid.marked.indices(content.shape).len();
+        let noun = if count == 1 { "value" } else { "values" };
+        ui.label(format!("{count} {noun} selected"));
+        let edit = ui.add(
+            ds::line_edit(&mut runtime.operand)
+                .font(TypographyRole::MonoMd.font())
+                .hint_text("Value")
+                .char_limit(64)
+                .desired_width(90.0),
+        );
+        edit.clone().accessible_name("Value for the selected cells");
+        let entered = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let ready = !runtime.operand.trim().is_empty();
+        let mut chosen = (entered && ready).then_some(Operation::Set);
+        for (operation, label, hover) in [
+            (
+                Operation::Set,
+                "Set",
+                "Give all selected cells this new value",
+            ),
+            (Operation::Add, "Add", "Add this to all selected values"),
+            (
+                Operation::Multiply,
+                "Multiply",
+                "Multiply all selected values by this",
+            ),
+        ] {
+            if ds::button(ui, ButtonKind::Secondary, label, ready)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                chosen = Some(operation);
+            }
+        }
+        if let Some(operation) = chosen {
+            let result = runtime
+                .grid
+                .marked
+                .indices(content.shape)
+                .into_iter()
+                .map(|index| {
+                    let current = block.shown(index);
+                    values::calculate(content.kind, operation, &runtime.operand, current)
+                        .map(|value| (index, value))
+                        .map_err(|reason| {
+                            format!(
+                                "Nothing changed: {}{}: {reason}",
+                                content.name,
+                                blocks::subscript(index, content.dimensions)
+                            )
+                        })
+                })
+                .collect();
+            runtime.grid.apply(block, result);
+        }
+        ui.separator();
+        let marked = runtime.grid.marked.indices(content.shape);
+        let first: Vec<_> = block
+            .start
+            .as_ref()
+            .map(|start| {
+                marked
+                    .iter()
+                    .filter_map(|&index| Some((index, *start.get(index as usize)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let differs = first
+            .iter()
+            .any(|&(index, value)| block.shown(index) != Some(value));
+        if ds::button(ui, ButtonKind::Quiet, "First values", differs)
+            .on_hover_text("Offer the values that were read first as new values")
+            .clicked()
+        {
+            runtime.grid.apply(block, Ok(first));
+        }
+    });
+}
+
+/// Why there is no grid yet.
+fn unavailable(ui: &mut egui::Ui, key: &Selection, block: &Block) {
+    let ecu = key.ecu.as_deref().unwrap_or("the ECU");
+    let (title, detail) = match &block.facts {
+        Some(Err(reason)) => ("This variable cannot be shown", reason.clone()),
+        _ if block.measured => (
+            "Waiting for the ECU",
+            format!("The measurement of {ecu} restarts to include this array. At most {MAX_BLOCKS} arrays of one ECU are shown at a time."),
+        ),
+        _ => (
+            "No values yet",
+            format!("Start the measurement (F9). The values are read as soon as {ecu} is measured; its state is in the status bar."),
+        ),
+    };
+    ds::empty_state_with_icon(ui, ToolbarIcon::Table, title, &detail);
+}
+
+/// Type and state of the array and the details of the active cell.
+fn footer(
+    ui: &mut egui::Ui,
+    content: &Content<'_>,
+    grid: &Grid,
+    info: &PreparedBlock,
+    block: &Block,
+    live: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if live {
+            let id = ui.scope_id().with("array-heartbeat");
+            let (pulse, label) = if block.problem.is_some() {
+                (Pulse::Bad, "Live values cannot be read")
+            } else if block.online {
+                (Pulse::Good, "Live values arrive")
+            } else {
+                (Pulse::Idle, "Not measured now")
+            };
+            let reads = block.read_at.map(|_| block.reads);
+            heartbeat::heartbeat(ui, id, reads, pulse, label)
+                .on_hover_text(format!("{label}\nBeats with every complete read"));
+        }
+        let (kind, text) = transfer_state(block, info);
+        ds::status(ui, kind, &text);
+        ui.separator();
+        ui.weak(describe(info));
+        if let Err(reason) = info.write() {
+            ui.weak(format!("Read only: {reason}"));
+        }
+        ui.separator();
+        cell_state(ui, content, grid.marked.cursor, block);
+    });
+}
+
+/// Value of the active cell and why it cannot be or was not written.
+fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Block) {
+    let Some(shown) = block.shown(index) else {
+        return;
+    };
+    let mut text = format!(
+        "{} = {}",
+        blocks::subscript(index, content.dimensions),
+        values::text(shown, content.kind, content.hex)
+    );
+    if block.drafts.contains_key(&index) {
+        match block.value(index) {
+            Some(value) => {
+                let value = values::text(value, content.kind, content.hex);
+                text.push_str(&format!(" · new value, the ECU holds {value}"));
+            }
+            None => text.push_str(" · new value"),
+        }
+    }
+    let problem = block
+        .drafts
+        .get(&index)
+        .and_then(|&value| content.limits.problem(index, value));
+    let failed = block
+        .results
+        .get(&index)
+        .filter(|state| state.finished() && **state != WriteState::Verified);
+    ui.label(egui::RichText::new(text).font(TypographyRole::MonoSm.font()));
+    if let Some(problem) = problem {
+        ds::status(ui, StatusKind::Error, &problem);
+    } else if let Some(&state) = failed {
+        ds::status(ui, StatusKind::Error, &state_text(shown, state));
+    }
+}
+
+fn describe(info: &PreparedBlock) -> String {
+    let width = |width: Width| width.bytes() * 8;
+    let kind = match info.kind() {
+        _ if info.raw() => return format!("structure, {} bytes", info.len()),
+        ScalarType::Unsigned(w) => format!("unsigned {} bit", width(w)),
+        ScalarType::Signed(w) => format!("signed {} bit", width(w)),
+        ScalarType::Float32 => "float 32 bit".into(),
+        ScalarType::Float64 => "float 64 bit".into(),
+        ScalarType::Bool => "true/false".into(),
+    };
+    let size: Vec<_> = info.dimensions().iter().map(u32::to_string).collect();
+    if size.is_empty() {
+        kind
+    } else {
+        format!("{kind}, {} values", size.join(" × "))
+    }
+}
+
+/// What the last or running transfer did, in words.
+fn transfer_state(block: &Block, info: &PreparedBlock) -> (StatusKind, String) {
+    if block.busy() {
+        let verb = if block.writing() {
+            "Writing"
+        } else {
+            "Reading"
+        };
+        // Short transfers would only flicker.
+        return match block.progress {
+            Some((done, total)) if total > 0 => {
+                (StatusKind::Info, format!("{verb} {done} of {total}"))
+            }
+            _ => (StatusKind::Info, format!("{verb}…")),
+        };
+    }
+    if let Some(problem) = &block.problem {
+        return (StatusKind::Error, problem.clone());
+    }
+    let mut failed: BTreeMap<String, usize> = BTreeMap::new();
+    for state in block.results.values() {
+        let reason = match state {
+            WriteState::Verified => continue,
+            WriteState::Differs(_) => "the ECU holds another value".to_owned(),
+            state => state_text(RawValue::Unsigned(0), *state)
+                .replace("No answer: 0", "No answer: the value")
+                .replace("Written 0", "written"),
+        };
+        *failed.entry(reason).or_default() += 1;
+    }
+    if let Some((reason, _)) = failed.iter().max_by_key(|(_, count)| **count) {
+        let count: usize = failed.values().sum();
+        return (
+            StatusKind::Error,
+            format!("{count} of {} not verified · {reason}", block.results.len()),
+        );
+    }
+    if !block.results.is_empty() {
+        let count = block.results.len();
+        let noun = if count == 1 { "value" } else { "values" };
+        return (
+            StatusKind::Success,
+            format!("{count} {noun} written · verified"),
+        );
+    }
+    let age = block.read_at.map(|at| Instant::now().duration_since(at));
+    match age {
+        None => (StatusKind::Neutral, "Not read yet".into()),
+        Some(age) if !block.online => (
+            StatusKind::Warning,
+            format!("Not measured now · read {} ago", duration(age)),
+        ),
+        Some(age) if age < Duration::from_secs(2) => (StatusKind::Success, "Read just now".into()),
+        Some(age) => (
+            StatusKind::Neutral,
+            format!("{} values read {} ago", info.len(), duration(age)),
+        ),
+    }
+}
+
+fn duration(age: Duration) -> String {
+    match age.as_secs() {
+        seconds @ 0..=119 => format!("{seconds} s"),
+        seconds @ 120..=7199 => format!("{} min", seconds / 60),
+        seconds => format!("{} h", seconds / 3600),
+    }
+}
+
+/// Fill of a cell whose value is `share` of the way from the smallest to the
+/// largest: one hue, light to strong, and weak enough for the text on it.
+fn heat(tokens: &ThemeTokens, share: f32) -> egui::Color32 {
+    tokens
+        .surface_container_lowest
+        .lerp_to_gamma(tokens.primary, 0.04 + 0.34 * share)
+}
+
+/// Line chart of the row of the active cell. The grid is its value table.
+/// Returns the element that was clicked.
+fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -> Option<u32> {
+    let (row, _) = content.shape.place(grid.marked.cursor);
+    let indices: Vec<u32> = (0..content.shape.columns)
+        .filter_map(|column| content.shape.at(row, column))
+        .collect();
+    let held = |index: &u32| block.value(*index).and_then(values::finite);
+    let shown = |index: &u32| block.shown(*index).and_then(values::finite);
+    let changed = indices.iter().any(|index| block.drafts.contains_key(index));
+    // Keep the raw values for exact labels.
+    let numbers: Vec<(f64, RawValue)> = indices
+        .iter()
+        .flat_map(|index| [block.value(*index), block.shown(*index)])
+        .flatten()
+        .filter_map(|raw| Some((values::finite(raw)?, raw)))
+        .collect();
+    let (min, min_raw) = *numbers.iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (max, max_raw) = *numbers.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let tokens = theme_for(ui.visuals());
+    let font = TypographyRole::MonoSm.font();
+    ui.horizontal(|ui| {
+        let first = indices.first().copied().unwrap_or_default();
+        let last = indices.last().copied().unwrap_or_default();
+        ui.small(format!(
+            "{} to {}",
+            blocks::subscript(first, content.dimensions),
+            blocks::subscript(last, content.dimensions)
+        ));
+        if changed {
+            for (name, color) in [
+                ("New values", tokens.primary),
+                ("In the ECU", tokens.outline),
+            ] {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 8.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [rect.left_center(), rect.right_center()],
+                    egui::Stroke::new(2.0, color),
+                );
+                ui.small(name);
+            }
+        }
+    });
+    let size = egui::vec2(ui.available_width().min(MAX_CHART_WIDTH), 112.0);
+    let (area, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!(
+                "Chart of row {row} of {}, {min_raw} to {max_raw}",
+                content.name
+            ),
+        )
+    });
+    let painter = ui.painter_at(area);
+    let labels = [max_raw, min_raw].map(|value| {
+        let text = values::fitted(value, content.kind, false, 11);
+        painter.layout_no_wrap(text, font.clone(), tokens.on_surface_variant)
+    });
+    let left = labels[0].size().x.max(labels[1].size().x) + 12.0;
+    let plot = egui::Rect::from_min_max(
+        area.min + egui::vec2(left, 10.0),
+        area.max - egui::vec2(12.0, 10.0),
+    );
+    let hairline = egui::Stroke::new(1.0, tokens.outline_variant);
+    for (y, galley) in [plot.top(), plot.bottom()].into_iter().zip(labels) {
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            hairline,
+        );
+        if min < max || y == plot.bottom() {
+            let at = egui::pos2(
+                plot.left() - 8.0 - galley.size().x,
+                y - galley.size().y / 2.0,
+            );
+            painter.galley(at, galley, tokens.on_surface_variant);
+        }
+    }
+    let steps = indices.len().saturating_sub(1).max(1) as f32;
+    let x = |position: usize| plot.left() + plot.width() * position as f32 / steps;
+    let point = |position: usize, value: f64| {
+        // Halved, because the range of two large values may not be finite.
+        let span = max / 2.0 - min / 2.0;
+        let share = if span > 0.0 {
+            ((value / 2.0 - min / 2.0) / span) as f32
+        } else {
+            0.0
+        };
+        egui::pos2(x(position), plot.bottom() - plot.height() * share)
+    };
+    let line = |value: &dyn Fn(&u32) -> Option<f64>, color: egui::Color32| {
+        // A value that is no number leaves a gap.
+        let points: Vec<Option<egui::Pos2>> = indices
+            .iter()
+            .enumerate()
+            .map(|(at, index)| Some(point(at, value(index)?)))
+            .collect();
+        for part in points.split(Option::is_none) {
+            let part: Vec<_> = part.iter().flatten().copied().collect();
+            if part.len() > 1 {
+                painter.add(egui::Shape::line(part, egui::Stroke::new(2.0, color)));
+            }
+        }
+    };
+    if changed {
+        line(&held, tokens.outline);
+    }
+    line(&shown, tokens.primary);
+    let dot = |at: usize, index: &u32| {
+        if let Some(value) = shown(index) {
+            let center = point(at, value);
+            painter.circle_filled(center, 6.0, tokens.surface);
+            painter.circle_filled(center, 4.0, tokens.primary);
+        }
+    };
+    for (at, index) in indices.iter().enumerate() {
+        // Dots on every value while they do not touch, else on new values.
+        if plot.width() / steps >= 16.0 || block.drafts.contains_key(index) {
+            dot(at, index);
+        }
+    }
+    let position = response.hover_pos()?;
+    let at = ((position.x - plot.left()) / plot.width() * steps)
+        .round()
+        .clamp(0.0, (indices.len() - 1) as f32) as usize;
+    let index = indices[at];
+    painter.line_segment(
+        [
+            egui::pos2(x(at), plot.top()),
+            egui::pos2(x(at), plot.bottom()),
+        ],
+        egui::Stroke::new(1.0, tokens.outline),
+    );
+    dot(at, &index);
+    let mut text = format!(
+        "{}: {}",
+        blocks::subscript(index, content.dimensions),
+        block
+            .shown(index)
+            .map_or_else(|| "–".into(), |value| value.to_string())
+    );
+    if block.drafts.contains_key(&index) {
+        if let Some(value) = block.value(index) {
+            text.push_str(&format!("\nIn the ECU: {value}"));
+        }
+    }
+    let clicked = response.clicked();
+    response.on_hover_text_at_pointer(text);
+    clicked.then_some(index)
+}
+
+/// Search for the array to show.
+#[derive(Debug)]
+struct Picker {
+    query: String,
+    search: VariableSearch,
+    focus: bool,
+}
+
+impl Picker {
+    fn new(project: &ProjectUi, ecu: Option<String>) -> Self {
+        let ecus = searchable_ecus(project);
+        let mut search = VariableSearch::for_aggregates();
+        search.set_ecu(
+            ecu.filter(|id| ecus.iter().any(|known| known.id == *id))
+                .or_else(|| Some(ecus.first()?.id.clone())),
+        );
+        Self {
+            query: String::new(),
+            search,
+            focus: true,
+        }
+    }
+
+    /// Whether the window stays open, and the chosen array.
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        project: &ProjectUi,
+    ) -> (bool, Option<Selection>) {
+        self.search.update(project, ctx, &self.query);
+        let mut open = true;
+        let mut close = false;
+        let mut chosen = None;
+        egui::Window::new("Choose array")
+            .id(id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .default_size([520.0, 440.0])
+            .min_height(280.0)
+            .show(ctx, |ui| {
+                design_system::native_scope(ui, |ui| {
+                    chosen = self.contents(ui, project);
+                    ui.separator();
+                    close = ds::button(ui, ButtonKind::Secondary, "Close", true).clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape));
+                });
+            });
+        (open && !close, chosen)
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, project: &ProjectUi) -> Option<Selection> {
+        let ecus = searchable_ecus(project);
+        if ecus.is_empty() {
+            ds::empty_state(
+                ui,
+                "Add an ECU with an ELF file in Measurement setup › ECUs first.",
+            );
+            return None;
+        }
+        if ecus.len() > 1 {
+            let mut chosen = self.search.ecu().map(str::to_owned);
+            let current = ecus
+                .iter()
+                .find(|ecu| Some(&ecu.id) == chosen.as_ref())
+                .map(|ecu| ecu.label.clone())
+                .unwrap_or_default();
+            ds::combo(ui, "array-ecu", "ECU", &current, |ui| {
+                for ecu in &ecus {
+                    ui.selectable_value(&mut chosen, Some(ecu.id.clone()), &ecu.label);
+                }
+            });
+            self.search.set_ecu(chosen);
+        }
+        let response = ui.add(
+            ds::line_edit(&mut self.query)
+                .hint_text("Name or path of an array or structure")
+                .desired_width(f32::INFINITY),
+        );
+        response.clone().accessible_name("Search arrays");
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        }
+        if let Some(message) = &self.search.message {
+            ds::status(ui, StatusKind::Error, message);
+        }
+        if self.search.busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching the firmware…");
+            });
+        }
+        let found = self.search.aggregates();
+        if found.is_empty() {
+            if !self.search.busy() && self.search.message.is_none() {
+                ds::empty_state(ui, "No arrays or structures match.");
+            }
+            return None;
+        }
+        if self.search.total() > found.len() {
+            ui.weak(format!(
+                "Showing {} of {} matches. Refine the search for more.",
+                found.len(),
+                self.search.total()
+            ));
+        }
+        let mut chosen = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 44.0).max(80.0))
+            .show(ui, |ui| {
+                for (path, ty, selection) in found {
+                    ui.horizontal(|ui| {
+                        let button =
+                            ds::button(ui, ButtonKind::Secondary, "Show", selection.is_ok());
+                        button.clone().accessible_name(format!("Show {path}"));
+                        match selection {
+                            Ok(selection) => {
+                                if button.clicked() {
+                                    chosen = Some(selection);
+                                }
+                            }
+                            Err(reason) => {
+                                button.on_disabled_hover_text(reason);
+                            }
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(&path);
+                            ui.small(&ty);
+                        });
+                    });
+                }
+            });
+        chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colored_cells_stay_readable_in_both_themes() {
+        fn luminance(color: egui::Color32) -> f32 {
+            let color = egui::Rgba::from(color);
+            0.2126 * color.r() + 0.7152 * color.g() + 0.0722 * color.b()
+        }
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let tokens = design_system::theme_tokens(theme);
+            for share in [0.0, 0.5, 1.0] {
+                // The selection lies on top of the fill.
+                for selection in [0.0, 0.14] {
+                    let fill = heat(&tokens, share).lerp_to_gamma(tokens.primary, selection);
+                    let (a, b) = (luminance(fill), luminance(tokens.on_surface));
+                    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(contrast >= 4.5, "{theme:?} {share} {selection}: {contrast}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_changed_settings_are_saved() {
+        let encode = |view: &ArrayView| serde_json::to_string(view).unwrap();
+        assert_eq!(encode(&ArrayView::default()), "{}");
+        let text = r#"{"array":{"root":"map","unit":"a.c","scope":[],"ecu":"ecu"},"columns":4,"hex":true}"#;
+        let view: ArrayView = serde_json::from_str(text).unwrap();
+        assert!(view.valid() && view.shown().is_some());
+        assert_eq!(encode(&view), text);
+        assert!(serde_json::from_str::<ArrayView>(r#"{"axis":1}"#).is_err());
+        let wide: ArrayView = serde_json::from_str(r#"{"columns":2000}"#).unwrap();
+        assert!(!wide.valid());
+    }
+
+    #[test]
+    fn partly_failed_writes_name_the_reason_and_number() {
+        let info = blocks::tests::prepared("cal_boost_curve_hpa");
+        let mut block = blocks::tests::block(Some(info.clone()), vec![RawValue::Unsigned(1); 8]);
+        block.results = [
+            (0, WriteState::Verified),
+            (1, WriteState::Rejected(0x23)),
+            (2, WriteState::Rejected(0x23)),
+            (3, WriteState::Unknown),
+        ]
+        .into();
+        let (kind, text) = transfer_state(&block, &info);
+        assert_eq!(kind, StatusKind::Error);
+        assert_eq!(
+            text,
+            "3 of 4 not verified · ECU refused: memory is write protected (0x23)"
+        );
+        block
+            .results
+            .retain(|_, state| *state == WriteState::Verified);
+        assert_eq!(
+            transfer_state(&block, &info).1,
+            "1 value written · verified"
+        );
+        assert_eq!(describe(&info), "unsigned 16 bit, 8 values");
+    }
+}

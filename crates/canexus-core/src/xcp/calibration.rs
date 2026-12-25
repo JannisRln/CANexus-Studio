@@ -16,6 +16,9 @@ use super::{
     Status, UnsolicitedKind, WriteAccess, MAX_IDENTITY_BYTES,
 };
 
+mod block;
+pub use block::{BlockError, PreparedBlock, MAX_BLOCKS, MAX_BLOCK_ELEMENTS};
+
 const MAX_MAPS: usize = 256;
 
 /// Explicit project/target mapping policy, independent of ECU protection.
@@ -198,6 +201,8 @@ pub struct PreparedDaq {
     writes: Vec<Result<Target, WriteBlock>>,
     /// Targets read with SHORT_UPLOAD instead of being assigned to a list.
     polled: Vec<u64>,
+    /// Arrays and data blocks read and written next to the targets.
+    blocks: Vec<Result<PreparedBlock, BlockError>>,
     token: std::sync::Arc<()>,
 }
 
@@ -822,13 +827,15 @@ impl<'a> CalibrationSession<'a> {
             writes: signals.iter().map(|_| Err(WriteBlock::NotMapped)).collect(),
             targets: self.daq_targets(signals, None)?,
             polled: Vec::new(),
+            blocks: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
 
     /// Like [`Self::prepare_daq`] with an explicit identity mode. `artifact`
     /// must be the exact bytes this session was created from; an EPK is
-    /// captured from its read-only loadable segments.
+    /// captured from its read-only loadable segments. Without signals the plan
+    /// serves only its blocks ([`PreparedDaq::with_blocks`]).
     pub fn prepare_daq_with(
         &self,
         signals: &[super::dynamic_daq::Signal<'_>],
@@ -870,7 +877,11 @@ impl<'a> CalibrationSession<'a> {
             }
             DaqIdentity::Unverified => PreparedIdentity::Unverified,
         };
-        let targets = self.daq_targets(signals, None)?;
+        let targets = if signals.is_empty() {
+            Vec::new()
+        } else {
+            self.daq_targets(signals, None)?
+        };
         let writes = if identity == PreparedIdentity::Unverified {
             signals
                 .iter()
@@ -889,6 +900,7 @@ impl<'a> CalibrationSession<'a> {
             targets,
             writes,
             polled: Vec::new(),
+            blocks: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -1312,6 +1324,7 @@ mod prepared_tests {
                 metadata: Metadata::default(),
             })],
             polled: Vec::new(),
+            blocks: Vec::new(),
             token: std::sync::Arc::new(()),
         }
     }

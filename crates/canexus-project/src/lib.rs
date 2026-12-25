@@ -29,6 +29,7 @@ mod workspace_commands;
 mod workspace_save;
 pub mod xcp_context;
 pub mod xcp_ecu;
+pub mod xcp_limits;
 
 use std::fmt;
 use std::fs;

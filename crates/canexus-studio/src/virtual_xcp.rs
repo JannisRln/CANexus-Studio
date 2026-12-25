@@ -47,7 +47,7 @@ const MAX_EVENTS_PER_PASS: usize = 4;
 
 /// Data scratchpad RAM (DSPR0) of the demo firmware (`.data` and `.bss`).
 pub(crate) const RAM_BASE: u32 = 0x7000_0000;
-pub(crate) const RAM_LEN: usize = 0x20;
+pub(crate) const RAM_LEN: usize = 0xA0;
 /// Program flash with code, `cal_idle_rpm` and the EPK.
 const FLASH_BASE: u32 = 0x8000_0000;
 const FLASH_LEN: usize = 0x34;
@@ -65,6 +65,20 @@ const CAL_FAN_ON_TEMP_C: u32 = 0x7000_0010;
 const VEHICLE_SPEED_KMH: u32 = 0x7000_0014;
 const TASK_COUNTER_10MS: u32 = 0x7000_0018;
 const FAN_ACTIVE: u32 = 0x7000_001c;
+/// Calibration arrays and their initial values in the firmware.
+const CAL_BOOST_CURVE_HPA: u32 = 0x7000_0020;
+const BOOST_CURVE_HPA: [u16; 8] = [1000, 1080, 1220, 1410, 1600, 1720, 1680, 1550];
+const CAL_IGNITION_MAP_DDEG: u32 = 0x7000_0030;
+const IGNITION_MAP_DDEG: [[i16; 8]; 6] = [
+    [120, 160, 210, 260, 300, 330, 345, 350],
+    [110, 150, 200, 250, 290, 320, 335, 340],
+    [90, 130, 180, 225, 265, 295, 310, 315],
+    [60, 100, 145, 190, 230, 260, 275, 280],
+    [30, 65, 110, 150, 190, 220, 235, 240],
+    [-10, 25, 70, 110, 145, 175, 190, 200],
+];
+const CAL_INJECTOR_TRIM: u32 = 0x7000_0090;
+const INJECTOR_TRIM: [f32; 4] = [1.0, 0.98, 1.015, 1.0];
 const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
 /// One simulated ECU and its CAN route.
@@ -116,6 +130,9 @@ impl VirtualXcpEcu {
             slave: CanId::standard(SLAVE_ID).ok_or("Invalid XCP slave ID")?,
         };
         ecu.sim.write(0, CAL_FAN_ON_TEMP_C, &95.0_f32.to_le_bytes());
+        for (address, bytes) in calibration_arrays() {
+            ecu.sim.write(0, address, &bytes);
+        }
         ecu.update(Duration::ZERO);
         Ok(ecu)
     }
@@ -267,6 +284,34 @@ pub(crate) fn model(t: f64, fan_on_c: f64) -> EngineState {
     }
 }
 
+/// Address and initial content of the calibration arrays.
+fn calibration_arrays() -> [(u32, Vec<u8>); 3] {
+    [
+        (
+            CAL_BOOST_CURVE_HPA,
+            BOOST_CURVE_HPA
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        ),
+        (
+            CAL_IGNITION_MAP_DDEG,
+            IGNITION_MAP_DDEG
+                .iter()
+                .flatten()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        ),
+        (
+            CAL_INJECTOR_TRIM,
+            INJECTOR_TRIM
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,11 +329,22 @@ mod tests {
             (b"task_counter_10ms", TASK_COUNTER_10MS),
             (b"fan_active", FAN_ACTIVE),
             (b"cal_idle_rpm", CAL_IDLE_RPM),
+            (b"cal_boost_curve_hpa", CAL_BOOST_CURVE_HPA),
+            (b"cal_ignition_map_ddeg", CAL_IGNITION_MAP_DDEG),
+            (b"cal_injector_trim", CAL_INJECTOR_TRIM),
         ] {
             let symbol = catalog.resolve(name).expect("demo symbol");
             assert_eq!(symbol.value, u64::from(address), "{name:?}");
         }
         assert!(u64::from(RAM_BASE) + RAM_LEN as u64 > u64::from(FAN_ACTIVE));
+        // The arrays start with the values the firmware has in its image.
+        for (address, bytes) in calibration_arrays() {
+            assert!(address as usize + bytes.len() <= RAM_BASE as usize + RAM_LEN);
+            assert!(
+                DEMO_ELF.windows(bytes.len()).any(|window| window == bytes),
+                "{address:#x}"
+            );
+        }
         let _ = (COOLANT_TEMP_DC, THROTTLE_PCT, GEAR);
     }
 
@@ -396,6 +452,18 @@ mod tests {
         );
     }
 
+    /// Arrays need no measured variable; writing them needs the EPK check.
+    #[test]
+    fn arrays_are_transferred_in_a_session_without_signals() {
+        for epk in [true, false] {
+            dynamic_daq_against_the_demo_elf(
+                crate::capture::CaptureSource::Virtual,
+                epk,
+                Layout::Arrays,
+            );
+        }
+    }
+
     /// One DAQ list per rate: the float on the 10 ms event (alone it cannot
     /// carry the 4-byte timestamp in an 8-byte DTO, so its list runs
     /// without one) and the engine speed on the 100 ms event.
@@ -469,6 +537,8 @@ mod tests {
         Polled,
         /// One DAQ list plus a polled parameter that is written.
         Calibrated,
+        /// Only arrays, no measured variable.
+        Arrays,
         /// `Calibrated` while six rows send every millisecond.
         Loaded,
     }
@@ -638,6 +708,9 @@ mod tests {
                 steps: vec![],
             });
         }
+        if layout == Layout::Arrays {
+            keys.clear();
+        }
         let symbols: Vec<_> = keys
             .iter()
             .map(|key| SymbolRef::Direct {
@@ -674,7 +747,7 @@ mod tests {
             timestamp: true,
         };
         let route = Probe {
-            mode: if layout == Layout::Polled {
+            mode: if matches!(layout, Layout::Polled | Layout::Arrays) {
                 Mode::Poll(0)
             } else {
                 Mode::Daq(spec)
@@ -712,9 +785,31 @@ mod tests {
             Layout::Mixed => prepared.with_polled(vec![2], 8).unwrap(),
             Layout::Calibrated => prepared.with_polled(vec![3], 8).unwrap(),
             Layout::Polled => prepared.with_polled(vec![1, 2], 8).unwrap(),
+            Layout::Arrays => prepared
+                .with_blocks(
+                    [
+                        "cal_ignition_map_ddeg",
+                        "cal_injector_trim",
+                        "no_such_array",
+                        "cal_idle_rpm",
+                    ]
+                    .map(|name| {
+                        let key = SymbolKey {
+                            root: name.into(),
+                            unit: Some("demo_ecu.c".into()),
+                            scope: Some(vec![]),
+                            steps: vec![],
+                        };
+                        session.prepare_block(&key, artifact.bytes())
+                    })
+                    .into(),
+                )
+                .with_polled(vec![], 8)
+                .unwrap(),
             _ => prepared,
         };
-        let plan = if layout == Layout::Polled {
+        let polled = matches!(layout, Layout::Polled | Layout::Arrays);
+        let plan = if polled {
             DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, Vec::new())
         } else if layout == Layout::Mixed {
             let lists = vec![ListRequest {
@@ -748,13 +843,13 @@ mod tests {
             DynamicPlan::new(route, prepared, artifact.monitor(), descriptors)
         };
         let target = Probe {
-            mode: if layout == Layout::Polled {
+            mode: if polled {
                 Mode::Poll(plan.id)
             } else {
                 Mode::Dynamic(spec, plan.id)
             },
             exclusive_confirmed: true,
-            allocation_confirmed: layout != Layout::Polled,
+            allocation_confirmed: !polled,
             ..route
         };
         link.send(TxCommand::XcpDynamic(target, plan.clone()))
@@ -770,7 +865,7 @@ mod tests {
                     status.reason
                 );
                 matches!(status.phase, Phase::Measuring { packets, .. }
-                    if packets >= 5 || layout == Layout::Polled)
+                    if packets >= 5 || polled)
                     && status.signals.iter().all(|(_, value)| value.is_some())
             }),
         );
@@ -779,6 +874,17 @@ mod tests {
             status.compatibility,
             epk.then_some(canexus_core::xcp::identity::Compatibility::Match)
         );
+        if layout == Layout::Arrays {
+            arrays_are_read_and_written(&link, target, &plan, epk);
+            link.send(TxCommand::XcpEnd(target)).unwrap();
+            wait(
+                "stop after the transfers",
+                Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
+            );
+            capture.stop();
+            wait("capture end", Box::new(|| capture.is_finished()));
+            return;
+        }
         let rpm = status.signals[1].1.unwrap();
         assert!((800.0..=6500.0).contains(&rpm), "{rpm}");
         // DTOs are ordinary virtual frames on the slave ID in the Trace.
@@ -923,5 +1029,106 @@ mod tests {
         );
         capture.stop();
         wait("capture end", Box::new(|| capture.is_finished()));
+    }
+
+    /// Reads, writes and refuses arrays in a running session without signals.
+    fn arrays_are_read_and_written(
+        link: &crate::capture::TxLink,
+        target: crate::send_engine::xcp::Probe,
+        plan: &crate::send_engine::xcp::DynamicPlan,
+        epk: bool,
+    ) {
+        use crate::send_engine::{
+            xcp::{BlockAction, BlockRequest, BlockState, WriteState},
+            TxCommand,
+        };
+        use canexus_core::xcp::{
+            calibration::WriteBlock,
+            scalar::{RawValue, ScalarType, Width},
+        };
+        let transfer = |block, token, plan, action| {
+            link.send(TxCommand::XcpBlock(
+                target,
+                BlockRequest {
+                    plan,
+                    block,
+                    token,
+                    action,
+                },
+            ))
+            .unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let (_, status) = link.probe_status();
+                assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
+                match status.blocks.get(&block) {
+                    Some((known, state)) if *known == token && state.finished() => {
+                        return state.clone()
+                    }
+                    _ => {}
+                }
+                assert!(std::time::Instant::now() < end, "transfer {token} hangs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let read = |block, token| match transfer(block, token, plan.id, BlockAction::Read) {
+            BlockState::Read(values) => values.to_vec(),
+            other => panic!("{other:?}"),
+        };
+        let blocks = plan.blocks();
+        let map = blocks[0].as_ref().unwrap();
+        assert_eq!(map.kind(), ScalarType::Signed(Width::Two));
+        assert_eq!(&map.dimensions()[..], [6, 8]);
+        // One unusable array does not affect the others.
+        assert!(blocks[2].is_err());
+
+        let mut expected: Vec<_> = IGNITION_MAP_DDEG
+            .iter()
+            .flatten()
+            .map(|&value| RawValue::Signed(value.into()))
+            .collect();
+        assert_eq!(read(0, 1), expected);
+        // Elements that are apart, next to each other and at both ends.
+        let changes: Vec<_> = [(0, -5), (7, 7), (8, 8), (9, 9), (10, 10), (47, 200 - 1)]
+            .map(|(index, value)| (index, RawValue::Signed(value)))
+            .into();
+        let written = transfer(0, 2, plan.id, BlockAction::Write(changes.clone().into()));
+        let BlockState::Written(states) = written else {
+            panic!("{written:?}");
+        };
+        assert_eq!(states.len(), changes.len());
+        if epk {
+            assert!(states.iter().all(|(_, s)| *s == WriteState::Verified));
+            for (index, value) in changes {
+                expected[index as usize] = value;
+            }
+        } else {
+            assert_eq!(map.write(), Err(WriteBlock::IdentityUnchecked));
+            assert!(states
+                .iter()
+                .all(|(_, s)| matches!(s, WriteState::NotSent(_))));
+        }
+        // Nothing beside the changed elements was touched.
+        assert_eq!(read(0, 3), expected);
+        let trim = INJECTOR_TRIM.map(|value| RawValue::Float32Bits(value.to_bits()));
+        assert_eq!(read(1, 4), trim);
+
+        // Another type, an element outside and another plan send nothing.
+        let one = |index, value| BlockAction::Write([(index, value)].into());
+        for (token, plan, action) in [
+            (5, plan.id, one(0, RawValue::Unsigned(1))),
+            (6, plan.id, one(48, RawValue::Signed(1))),
+            (7, plan.id + 1000, one(0, RawValue::Signed(1))),
+        ] {
+            let BlockState::Written(states) = transfer(0, token, plan, action) else {
+                panic!("a write ends with its results");
+            };
+            assert!(matches!(states[0].1, WriteState::NotSent(_)), "{states:?}");
+        }
+        assert!(matches!(
+            transfer(2, 8, plan.id, BlockAction::Read),
+            BlockState::NotRead(_)
+        ));
+        assert_eq!(read(0, 9), expected);
     }
 }

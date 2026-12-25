@@ -157,6 +157,8 @@ pub(super) struct Key {
     /// event. The route's spec must use the lowest of these events: it
     /// becomes list 0. Without any event the route's mode is polling.
     pub(super) events: Vec<Option<u16>>,
+    /// Arrays and data blocks, which are read and written on request.
+    pub(super) blocks: Vec<Selection>,
 }
 
 /// One DAQ list per distinct event in ascending event order, numbered from
@@ -315,7 +317,13 @@ impl Key {
                     "The EPK address and length are not inside a read-only ELF segment.".to_owned()
                 }
                 e => format!("DAQ mapping: {e:?}"),
-            })?;
+            })?
+            .with_blocks(
+                self.blocks
+                    .iter()
+                    .map(|block| session.prepare_block(&block.key(), elf.bytes()))
+                    .collect(),
+            );
         let descriptors = self
             .selected
             .iter()
@@ -565,6 +573,7 @@ impl Setup {
             mapping,
             ieee: self.mapping.ieee,
             events: Vec::new(),
+            blocks: Vec::new(),
         };
         if self.key.as_ref() != Some(&key) {
             self.clear();
@@ -737,6 +746,7 @@ mod tests {
             mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
             ieee: false,
             events: Vec::new(),
+            blocks: Vec::new(),
         };
         let mut polling = key.clone();
         polling.events = vec![None];

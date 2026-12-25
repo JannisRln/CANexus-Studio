@@ -1,0 +1,12 @@
+schema_version = 1
+id = "demo_ecu"
+ecu = "demo_ecu"
+
+# Values outside these limits are never written to the ECU.
+[metadata."cal_fan_on_temp_c"]
+min = 60.0
+max = 120.0
+
+[metadata."cal_ignition_map_ddeg"]
+min = -100.0
+max = 450.0

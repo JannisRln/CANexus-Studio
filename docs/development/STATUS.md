@@ -1,5 +1,18 @@
 # Implementation status
 
+## DEV-044 / DEV-025 — XCP Array, limits and undo for calibration (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: limits and undo in the Calibration Table, a widget for arrays and data blocks); branch `claude/relaxed-lamport-u57im3`; base `7b8a5ea2`. Owned scope: `xcp/calibration/block.rs` in the Core, `xcp_limits.rs` in `canexus-project`, `send_engine/xcp/block.rs`, `project_pages/xcp/{array,array/*,blocks,history,limits}.rs`, `design_system/heartbeat.rs` (all new), `value_table.rs`, `project_pages/xcp/{calibration,measure,dynamic}.rs`, `Access::Aggregate` in the signal engine, demo firmware and `demo-project-v8`. [DEV-DEC-087](DECISIONS.md); REQ-XCP-ELF-004, REQ-XCP-UX-006/007/009/012, REQ-CAL-006/011 (partial).
+- Implemented, **XCP Array** ([use](xcp-daq-workspace-ui.md#xcp-array)): one array or structure of an ECU as a grid, read on request or every second. Several cells can be set, added to or multiplied, copied and pasted as a table. Write sends only the changed elements, reads them back and shows the result per cell. Optional: colors by value, hexadecimal, chart of a row. A session can consist of arrays only.
+- Implemented, Calibration Table: Undo and Redo of new values (Ctrl+Z, Ctrl+Y), optional Min and Max columns.
+- Implemented, heartbeat (owner request, 2026-12-25): a small ECG line in the Numeric Display (in place of "Fresh"), the Calibration Table and a live XCP Array shows that samples arrive while a value stays the same. It beats at most every 1.2 s. Green: values arrive. Red: during the measurement a value is stale, unavailable or unusable, or its database is missing. Gray and flat: no new sample and no known rate, no value yet, or not measuring. The state text stays beside it. No measurable CPU cost in a debug build (two runs each: 151 and 152 % without, 148 and 153 % with it).
+- Implemented, limits: stored per parameter in `canexus/metadata`, valid for every element of an array. A value outside them is refused in the widgets and again right before sending. Unreadable limits block writing.
+- Limits of this step: raw values without conversion; no curves or maps with axes, no data sets; structures are read only; at most 16 arrays per ECU and 16,384 elements per array; elements up to 6 bytes can be written. Choosing another array restarts the XCP session of that ECU, which leaves a short gap in its signals. New values are not saved.
+- Tests: `canexus-core/tests/xcp_block.rs`; the unit tests of the new modules; `arrays_are_transferred_in_a_session_without_signals` (virtual capture and simulated ECU, with and without identity check); `undo_goes_back_through_entered_and_written_values`, `a_value_outside_the_limits_is_never_sent`. The limit for repeated "busy" answers of an ECU has no test.
+- Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3084 passed, 0 failed, 66 ignored (benchmarks not run); `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): reading, selecting, multiplying, writing and undoing in the ignition map, a value outside its limits, the chart, choosing another array during the measurement, limits and undo in the Calibration Table.
+- After merging `main` `bf1a4d71` (#556, #557, #569) and adding the heartbeat: formatting, Clippy, project state, workspace tests (3116 passed, 0 failed, 70 ignored) and `test_x11_workflow.py --project-start` pass; the heartbeat was viewed under Xvfb in both themes: running, DAQ stopped during the measurement, and measurement stopped.
+- Remaining: CI for this branch, a real ECU (transfer times, page switching, protected memory), native Windows check.
+
 ## DEV-026 / DEV-025 — Plugins compute their own Trace columns (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request: plugins shall implement their own views for the Trace widget); branch `claude/sleepy-ride-33z2h5`; base `09f322d`, main `bc0b95a` merged. Owned scope: `plugin_host/{wire,trace_view}`, `panel_session.rs`, Studio `trace_values.rs`, Trace column and Plugin Manager integration, `sdk/native` Trace View example. REQ-TRACE-067 partial, REQ-PLG-004/012.
@@ -18,7 +31,8 @@
 - Implemented, channel names: CANopen PDO signals, XCP signals without an ECU and the bus of a plotted signal use `CAN 2` instead of `ch1`. The signal search therefore finds `CAN 2`, no longer `ch1`.
 - Tests: the unit tests of `system_diagnostics.rs`, `source_labels_count_channels_from_one`, `pdo_signals_match_by_name_address_node_and_identifier`.
 - Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3049 passed, 0 failed, 66 ignored (benchmarks not run); `source_labels_count_channels_from_one` was added after that run and passed with the `canexus-core` unit tests; `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): the diagnostics window during a virtual measurement, and a cut tab title with its tooltip.
-- Remaining: CI for this branch, real hardware (hardware queues, relay and controller counters in the new window).
+- Integrated: [PR #568](https://github.com/JannisRln/canexus-studio/pull/568), merge `7b8a5ea2`; CI on the PR head passed.
+- Remaining: real hardware (hardware queues, relay and controller counters in the new window).
 
 ## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
 

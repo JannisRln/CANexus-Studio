@@ -38,6 +38,11 @@ impl Catalog {
         &self.0
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_files(files: impl IntoIterator<Item = (ObjectId, Fragment)>) -> Self {
+        Self(files.into_iter().collect())
+    }
+
     pub(crate) fn read(
         project: &Path,
         definition: &ProjectDefinition,

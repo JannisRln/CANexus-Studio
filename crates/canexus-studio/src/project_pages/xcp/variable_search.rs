@@ -10,7 +10,7 @@ use eframe::egui;
 use super::{
     artifact_index, plot_binding, share_index, shared_index,
     symbol_index::{Access, Page, Request, View},
-    Job, MAX_SEARCH_BYTES,
+    Job, Selection, MAX_SEARCH_BYTES,
 };
 use crate::project_ui::ProjectUi;
 
@@ -38,6 +38,8 @@ pub(crate) struct Variable {
 #[derive(Debug, Default)]
 pub(crate) struct VariableSearch {
     ecu: Option<String>,
+    /// Search arrays and structures instead of single values.
+    aggregates: bool,
     /// Query of the shown results (or of the running job).
     searched: Option<(String, String)>,
     job: Option<Job>,
@@ -71,6 +73,15 @@ pub(crate) fn searchable_ecus(project: &ProjectUi) -> Vec<SearchableEcu> {
 }
 
 impl VariableSearch {
+    /// A search for arrays and structures. Unlike single values, they are
+    /// listed without a query too.
+    pub(super) fn for_aggregates() -> Self {
+        Self {
+            aggregates: true,
+            ..Self::default()
+        }
+    }
+
     /// The ECU searched, if any.
     pub(crate) fn ecu(&self) -> Option<&str> {
         self.ecu.as_deref()
@@ -81,6 +92,7 @@ impl VariableSearch {
         if self.ecu != ecu {
             *self = Self {
                 ecu,
+                aggregates: self.aggregates,
                 ..Self::default()
             };
         }
@@ -104,7 +116,7 @@ impl VariableSearch {
             return;
         };
         let query = query.trim();
-        if query.is_empty() {
+        if query.is_empty() && !self.aggregates {
             self.page = None;
             self.searched = None;
             self.message = None;
@@ -143,7 +155,11 @@ impl VariableSearch {
             filter: query.to_owned(),
             view: View {
                 tree: Some(false),
-                access: Access::Scalar,
+                access: if self.aggregates {
+                    Access::Aggregate
+                } else {
+                    Access::Scalar
+                },
                 ecu: Some(ecu.id.clone()),
                 ..View::default()
             },
@@ -199,6 +215,30 @@ impl VariableSearch {
     /// Total matches of the shown search.
     pub(crate) fn total(&self) -> usize {
         self.page.as_ref().map_or(0, |page| page.total)
+    }
+
+    /// The shown arrays and structures: path, type and what to show, or why
+    /// that is not possible.
+    pub(super) fn aggregates(&self) -> Vec<(String, String, Result<Selection, &'static str>)> {
+        let Some(page) = &self.page else {
+            return Vec::new();
+        };
+        page.candidates
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|candidate| {
+                let row = &page.rows[candidate.id];
+                let selection = row
+                    .selection
+                    .clone()
+                    .map(|mut selection| {
+                        selection.ecu = page.request.view.ecu.clone();
+                        selection
+                    })
+                    .ok_or("Inside an array: search for one element, for example name[0]");
+                (candidate.name.clone(), row.ty.clone(), selection)
+            })
+            .collect()
     }
 
     /// The shown results, at most [`MAX_RESULTS`].
