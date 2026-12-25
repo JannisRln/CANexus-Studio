@@ -33,6 +33,7 @@ use craft_ui_next::{
     },
     shell::embed,
     style::UiTokens,
+    tabs::PanelTabLook,
 };
 use craft_window::system::SystemWindows;
 use eframe::egui;
@@ -48,6 +49,10 @@ pub(crate) trait TabIcons {
     fn tab_icon(&self, panel: &Panel) -> ToolbarIcon;
 }
 
+/// The shown tab is a raised block, and a title that does not fit ends in an
+/// ellipsis; Craft shows the whole title as its tooltip.
+const TAB_LOOK: PanelTabLook = PanelTabLook::Block;
+
 /// The icon slot of a tab drawn at `tab`, matching Craft's own tab layout.
 fn tab_icon_slot(tab: egui::Rect, tokens: &UiTokens) -> egui::Rect {
     let side = tokens.size.icon.sm;
@@ -59,7 +64,8 @@ fn tab_icon_slot(tab: egui::Rect, tokens: &UiTokens) -> egui::Rect {
 }
 
 /// Paints each widget's icon into the icon slot of its tab. Craft only draws
-/// data-colour swatches there, so the swatch is covered in the tab's own fill.
+/// data-colour swatches there, so the swatch is covered in the tab's own fill,
+/// that of [`TAB_LOOK`].
 fn paint_tab_icons(
     ui: &egui::Ui,
     sources: &[DockSource<Panel>],
@@ -80,11 +86,6 @@ fn paint_tab_icons(
             .ctx()
             .read_response(source.id)
             .is_some_and(|response| response.hovered());
-        let fill = if shown || hovered {
-            colors.surface.panel
-        } else {
-            colors.surface.background
-        };
         let ink = if shown {
             colors.text.normal
         } else {
@@ -92,7 +93,15 @@ fn paint_tab_icons(
         };
         let slot = tab_icon_slot(source.rect, tokens);
         let painter = ui.painter().with_clip_rect(source.rect);
-        painter.rect_filled(slot.expand(1.0), 0.0, color32(fill));
+        let covered = slot.expand(1.0);
+        if shown {
+            painter.rect_filled(covered, 0.0, color32(colors.surface.control));
+        } else {
+            painter.rect_filled(covered, 0.0, color32(colors.surface.canvas));
+            if hovered {
+                painter.rect_filled(covered, 0.0, color32(colors.state.hover));
+            }
+        }
         paint_icon(
             &painter,
             icons.tab_icon(panel),
@@ -482,6 +491,7 @@ impl Host {
             .native_windows(false)
             .new_dock_zones(false)
             .close_menu_items(false)
+            .tab_look(TAB_LOOK)
             .close_button(false);
         let mut bodies = Bodies(content, HashSet::new());
         let (output, transfer) = ui

@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-025 — System Diagnostics, cut tab titles and channel names (2026-12-25)
+
+- In Progress; owner/session: Claude Code session (owner request: next round of UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `a0d6cb2`. Owned scope: `system_diagnostics.rs` (new), `developer_diagnostics_window` in `main.rs`, `channel_table` in `bus_stats_panel.rs`, the tab look in `craft_next_host.rs`, the source labels in `canexus-core/src/measurement/{frame_source,xcp,runtime}.rs`. REQ-UX-024 (partial).
+- Implemented, System Diagnostics: the first line says whether losses were reported. Tables list every loss counter with its meaning and every queue with fill level, peak, size and losses. The channel table is the one of Bus Statistics. Evicted history is shown as removed, not as a loss.
+- Implemented, tabs: a title that does not fit ends in an ellipsis and its tooltip shows the whole title. The shown tab is a raised block (Craft `PanelTabLook::Block`).
+- Implemented, channel names: CANopen PDO signals, XCP signals without an ECU and the bus of a plotted signal use `CAN 2` instead of `ch1`. The signal search therefore finds `CAN 2`, no longer `ch1`.
+- Tests: the unit tests of `system_diagnostics.rs`, `source_labels_count_channels_from_one`, `pdo_signals_match_by_name_address_node_and_identifier`.
+- Local evidence (Linux, 2026-12-25): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3049 passed, 0 failed, 66 ignored (benchmarks not run); `source_labels_count_channels_from_one` was added after that run and passed with the `canexus-core` unit tests; `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark and light, compact, 1440×900): the diagnostics window during a virtual measurement, and a cut tab title with its tooltip.
+- Remaining: CI for this branch, real hardware (hardware queues, relay and controller counters in the new window).
+
 ## DEV-025 — Bus Statistics, new pages and false unsaved changes (2026-12-24)
 
 - In Progress; owner/session: Claude Code session (owner request: more UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `32595d5`. Owned scope: `bus_stats_panel.rs`, `create_page_menu` in `project_pages.rs`, the tree arrows in `project_pages/xcp/explorer.rs`, `same_portable_layout` in `canexus-project/src/workspace.rs`, demo page `xcp.toml`. REQ-CAN-013, REQ-UX-024 (partial).
@@ -8,7 +18,8 @@
 - Limits: a demo project that was already created keeps its files, so its XCP page is marked as changed once.
 - Tests: `renamed_and_reordered_dock_nodes_are_the_same_layout`, `selecting_a_tab_or_page_is_not_an_unsaved_change`, `page_file_names_follow_titles_and_are_valid`; `test_x11_workflow.py --project-start` creates its page from the title.
 - Local evidence (Linux, 2026-12-24): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3045 passed, 0 failed, 66 ignored (benchmarks not run); `test_x11_workflow.py --project-start` passed. Native look under Xvfb with the demo project (dark, compact, 1440×900): both statistics layouts, tree arrows, a page created from its title, no change mark after switching tabs and pages.
-- Remaining: CI for this branch, real hardware (controller states and bus load in the new table).
+- Integrated: [PR #567](https://github.com/JannisRln/canexus-studio/pull/567), merge `a0d6cb2c`; CI on the PR head and on `main` passed.
+- Remaining: real hardware (controller states and bus load in the new table).
 
 ## DEV-025 — Command palette, menus and Signal Explorer (2026-12-24)
 
@@ -17,7 +28,7 @@
 - Implemented, menus and window: every command has an icon and its shortcut; the File menu is regrouped; Ctrl+N and Ctrl+O also work in an open project; the window title names the project and marks unsaved changes. The Bus Statistics and Access & Audit commands and the counters in the status bar bring an open widget to the front.
 - Implemented, keys: F9 starts and Shift+F9 stops the measurement in every window; menus, palette and toolbar tooltips show the keys.
 - Implemented, Signal Explorer: chevrons, a fixed ID column, signal count, size and cycle time per message, `CAN 1` instead of `channel 0`, one toolbar row less. Text in single-line fields is centred vertically.
-- Limits: plugin widgets and the XCP page template are only in the Widgets menu. The source text of CANopen PDO and XCP signals without an ECU still counts channels from zero (`ch1`).
+- Limits: plugin widgets and the XCP page template are only in the Widgets menu.
 - Tests: the unit tests of `command_palette.rs`, `the_window_title_names_the_project_and_unsaved_changes`, `the_palette_opens_pages_adds_widgets_and_shows_an_open_one`, `f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs`, the unit tests of `measurement_keys.rs`.
 - Local evidence (Linux, 2026-12-24): fmt check, workspace Clippy with `-D warnings`, workspace build and project state passed; workspace tests 3042 passed, 0 failed, 66 ignored (benchmarks not run). F9 and Shift+F9 were pressed in the main window, a floating panel and a detached page; holding F9 after a stop did not start again. `test_x11_workflow.py --project-start` passed; it found that the page label had lost its accessible name, which is fixed. The palette was read and used over AT-SPI in the demo project. Native look under Xvfb in the dark and light theme, compact density, at 1600×950 and 1280×720.
 - Not proven locally: `test_x11_keyboard.py` and the default, `--setup-workflow` and `--floating-panels` phases of `test_x11_workflow.py` fail in this container on the unchanged base as well (the application is not found on the accessibility bus or leaves it during a capture). `--trace-filters` passed its checks but exceeded the time limit.
