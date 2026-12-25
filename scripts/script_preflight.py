@@ -29,8 +29,22 @@ def simulate(script, fixture):
         "on_timer",
     ):
         setattr(sdk, name, getattr(registry, name))
+    registry._list_channels = lambda: [{"name": name} for name in channels]
+    registry._find_signal = lambda key: [
+        name
+        for name in channels
+        if any(
+            frame["logical_channel"] == name
+            and (frame["can_id"], frame["extended"], signal["name"]) == key
+            for frame in frames
+            for signal in frame["signals"]
+        )
+    ]
     sdk.signal_key = worker["signal_key"]
     sdk.write = lambda text, level="info": print(f"[{level}] {text}")
+    # Outgoing frames are validated by the real SDK and printed, never sent.
+    sdk.send = worker["send"]
+    sdk.send_signals = worker["send_signals"]
     sys.modules["canexus"] = sdk
     completed = []
 
@@ -108,6 +122,11 @@ def simulate(script, fixture):
     digest = hashlib.sha256(script.read_bytes()).hexdigest()
 
     def control(method, params):
+        if method in ("send", "send_signals"):
+            if params.get("channel", channels[0]) not in channels:
+                raise ValueError(f"unknown logical channel {params['channel']!r}")
+            print(f"[{method}] {params}")
+            return {}
         if method == "prepare_plan":
             return {"source_sha256": digest, "warmup": True}
         if method not in ("prepare_ready", "prepare_failed"):

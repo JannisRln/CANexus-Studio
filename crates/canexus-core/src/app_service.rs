@@ -1884,6 +1884,24 @@ impl AppService {
         );
     }
 
+    /// Owner-only: withdraws the `Transmit` approvals of every script client
+    /// of `session`. A free-running script would otherwise continue to send
+    /// after a Stop all; only a newly started script receives an approval.
+    pub fn revoke_script_transmit(&mut self, session: SessionHandle) {
+        let scripts: Vec<ClientHandle> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.origin == Origin::Script)
+            .map(|(&handle, _)| handle)
+            .collect();
+        let scope = Scope::Session(session);
+        self.revoke_active(RevokeReason::StopAll, |client, granted, permission| {
+            granted == scope
+                && matches!(permission, Permission::Transmit(_))
+                && scripts.contains(&client)
+        });
+    }
+
     /// Owner-only: revokes the approvals and armed state of expired or
     /// revoked clients. Dispatch and connect call this too; the host should
     /// also call it periodically so an idle expired client cannot stay armed.

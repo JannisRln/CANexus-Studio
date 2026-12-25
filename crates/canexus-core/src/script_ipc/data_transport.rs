@@ -283,6 +283,8 @@ mod tests {
                     project_info: false,
                     trace: false,
                     can_channels: Vec::new(),
+                    queue_batches: 1,
+                    transmit: None,
                 },
                 None,
             )

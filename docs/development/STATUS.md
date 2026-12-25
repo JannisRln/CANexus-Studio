@@ -118,6 +118,15 @@
 - Integrated: [PR #560](https://github.com/JannisRln/canexus-studio/pull/560), merge `41398890`; CI on the PR head and on `main` passed.
 - Remaining: see the section above.
 
+## DEV-042 — Scripts run with the measurement, on hardware, and can send (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: scripts as in CANalyzer/CAPL, but in Python); branch `claude/inspiring-mccarthy-iy8sst`; base `09f322d`. Owned scope: `script_ipc/transmit.rs`, `script_engine/{worker.py,canexus.pyi}`, Studio `script_ui`, `script_tx.rs`, script binding in `service_link.rs`/`capture.rs`. [DEV-DEC-076](DECISIONS.md); partial REQ-SCR-003/006/008/010/011/013/017/023.
+- Implemented: scripts bind to virtual and hardware measurements with logical channel names and DBCs; enabled scripts start and end with the measurement; `canexus.send` and `canexus.send_signals`; handlers without `channel` observe all channels; readable API errors; `canexus.run()` returns when the measurement ends. The trust checkbox, the offline/live choice and the save button are gone. `canexus.pyi` (and `canexus/__init__.pyi`, because editors take the import for that folder) gives VS Code completion and help. See [scripts as measurement nodes](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22).
+- Fixed: a capture accepted only two receivers, so a script with two channels could not start next to J1939.
+- Tests: `script_ipc::transmit`, `script_frames_need_their_own_live_approval`, `real_python_script_runs_with_the_measurement_and_sends_until_stop_all`, `local_settings_are_stored_without_a_save_action`, `test_script_stub.py`, `test_script_event_decorators.py`.
+- Local Linux (1.100.0): formatting, workspace Clippy with `-D warnings`, build of all targets, all library, binary, integration and example tests (3056 passed, 0 failed, 68 ignored with main `a0d6cb2` merged), the ignored script tests with real CPython, Python worker tests, project state. Benchmarks were built, not run to the end. A script start under load failed in 4 of 60 runs during development (channel query during a short service contention); fixed, 0 of 60 afterwards.
+- Remaining: Vector hardware on Windows, native look of the Script Manager, CI. Cyclic native jobs, replay time and calibration/diagnostic access from scripts stay open.
+
 ## DEV-029 / DEV-017 / DEV-025 — Standard and plugin folders in new projects (2026-12-22)
 
 - In Progress; owner/session: Claude Code session (owner request); branch `claude/admiring-meitner-gscian`; base `09f322d`. Owned scope: `canexus-project/src/project_folders.rs` (new), `project_folders` in `plugin_package.rs` and `protocol_plugin.rs`, project creation in `project_ui.rs`, `FolderRegistrations` in `plugin_ui.rs`. [DEV-DEC-075](DECISIONS.md); REQ-PROJ-015, REQ-PLG-015.

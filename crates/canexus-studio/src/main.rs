@@ -40,6 +40,7 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod replay_triggers;
+mod script_tx;
 mod script_ui;
 mod send_engine;
 mod send_list_file;
@@ -9402,6 +9403,7 @@ impl eframe::App for App {
                 .filter(|capture| !capture.is_stopping())
                 .and_then(Capture::live_service),
             self.capture.is_some(),
+            self.signals.dbc_library(),
             ui.ctx(),
         );
         self.observe_write_console();

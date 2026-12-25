@@ -32,6 +32,8 @@ use test_runner::{TestLimits, TestPhase, TestReport, TestRun, TestSelection};
 
 /// Maximum number of retained sessions, including finished sessions.
 pub const MAX_SCRIPT_SESSIONS: usize = 16;
+/// Type stub (`canexus.pyi`) of the script API for editors.
+pub const SDK_STUB: &str = include_str!("script_engine/canexus.pyi");
 /// Maximum number of queued chunks per output stream.
 pub const OUTPUT_CHUNKS: usize = 64;
 /// Maximum bytes in an output chunk.
@@ -1409,6 +1411,8 @@ print("denial success")
                         project_info: approved,
                         trace: approved,
                         can_channels: Vec::new(),
+                        queue_batches: 1,
+                        transmit: None,
                     },
                 )
                 .unwrap();
@@ -1497,6 +1501,8 @@ print("write done")
                     project_info: false,
                     trace: false,
                     can_channels: Vec::new(),
+                    queue_batches: 1,
+                    transmit: None,
                 },
             )
             .unwrap();
@@ -1802,14 +1808,18 @@ print("event success")
                             source,
                             channel: ChannelId::new(1),
                             dbc: Some(dbc),
+                            transmit: None,
                         },
                         ScriptCanChannel {
                             name: "body".into(),
                             source: secondary,
                             channel: ChannelId::new(2),
                             dbc: None,
+                            transmit: None,
                         },
                     ],
+                    queue_batches: 1,
+                    transmit: None,
                 },
             )
             .unwrap();
@@ -1974,6 +1984,8 @@ print("event success")
             project_info: false,
             trace: false,
             can_channels: Vec::new(),
+            queue_batches: 1,
+            transmit: None,
         }
     }
 
@@ -2762,6 +2774,7 @@ def start():
                         source,
                         channel: ChannelId::new(1),
                         dbc: None,
+                        transmit: None,
                     });
                     PreparedActivation {
                         id,
@@ -2934,6 +2947,7 @@ def start():
             source,
             channel: ChannelId::new(1),
             dbc: None,
+            transmit: None,
         });
         engine.activate_prepared(1, revision, access).unwrap();
         finished(&mut engine, 1);
@@ -3367,7 +3381,10 @@ assert not worker.is_alive()
                         source,
                         channel: ChannelId::new(1),
                         dbc: None,
+                        transmit: None,
                     }],
+                    queue_batches: 1,
+                    transmit: None,
                 },
             )
             .unwrap();
