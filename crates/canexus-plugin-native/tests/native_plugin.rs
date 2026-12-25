@@ -83,8 +83,11 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
     let binary = build.join(target.filename());
     let receiving = variant.starts_with("rx_");
     let panel = variant == "panel_fixture";
+    let trace_rows = variant == "trace_rows_fixture";
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(if panel {
         "tests/fixtures/panel.rs"
+    } else if trace_rows {
+        "tests/fixtures/trace_rows.rs"
     } else if receiving {
         "tests/fixtures/capture.rs"
     } else {
@@ -117,7 +120,7 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
         "capabilities": {
             "discover_capture": false,
             "read_capture_health": false,
-            "receive_capture": receiving
+            "receive_capture": receiving || trace_rows
         },
         "actions": [
             {"id": "echo", "title": "Echo", "max_request_bytes": 4, "max_reply_bytes": 4},
@@ -136,6 +139,13 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
             {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
             {"id": "add", "title": "Add", "max_request_bytes": 1, "max_reply_bytes": 1},
             {"id": "read", "title": "Read", "max_request_bytes": 0, "max_reply_bytes": 16}
+        ]);
+    } else if trace_rows {
+        value["kind"] = json!("panel");
+        value["actions"] = json!([
+            {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
+            {"id": "trace_view.rows", "title": "Trace values", "max_request_bytes": 8192, "max_reply_bytes": 65536},
+            {"id": "about", "title": "About", "max_request_bytes": 0, "max_reply_bytes": 16}
         ]);
     } else if receiving {
         value["actions"] = json!([
@@ -1113,4 +1123,127 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     assert_eq!(service.client_summaries().len(), 1);
     service.stop_capture(capture).unwrap();
     service.close_project(project);
+}
+
+#[test]
+fn trace_only_plugin_computes_columns_without_further_consent() {
+    use canexus_core::{
+        can::{CanFrame, CanFrameFlags, CanId},
+        event::{ChannelId, EventDirection, Observed, RawEventId},
+        plugin_host::trace_view::{self, Value},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+        SourceId,
+    };
+    use canexus_plugin_native::panel_session::{
+        Error as SessionError, Operation, Prepared, Session, Update,
+    };
+    use std::{
+        sync::{Arc, RwLock},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn poll(session: &mut Session) -> Update {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(update) = session.poll() {
+                return update;
+            }
+            assert!(Instant::now() < deadline, "panel owner did not respond");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let row = |sequence, data: &[u8]| Observed {
+        id: RawEventId {
+            source: SourceId::new(1),
+            sequence,
+        },
+        channel: ChannelId::new(0),
+        timestamp: EventTimestamp::new(
+            sequence,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: CanFrame::new(
+            CanId::standard(0x100).unwrap(),
+            CanFrameFlags::CLASSIC,
+            data.len() as u8,
+            data,
+        )
+        .unwrap(),
+    };
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("stage");
+    let (store, image, _) = build(&fixture, "trace_rows_fixture");
+    let image = Arc::new(image);
+    let trust = Arc::new(RwLock::new(store));
+    let prepare = {
+        let (image, trust, stage_root) = (image.clone(), trust.clone(), root.clone());
+        move || {
+            Ok(Prepared {
+                image,
+                trust,
+                stage_root,
+                trust_path: None,
+                workspace_file: None,
+            })
+        }
+    };
+    // SAFETY: independently compiled fixture and owner-private staging root.
+    let mut session = unsafe { Session::start(prepare, None) }.unwrap();
+    let ready = poll(&mut session).snapshot.unwrap();
+    // A plugin may contribute Trace Views without any dockable panel.
+    assert!(ready.panels.is_empty());
+    assert_eq!(ready.trace_views.unwrap().unwrap().views().len(), 2);
+    session
+        .submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(1, &[3, 4]), row(2, &[])],
+        })
+        .unwrap();
+    let update = poll(&mut session);
+    assert!(update.snapshot.is_none() && !update.closed);
+    assert_eq!(update.result, Ok(None));
+    assert_eq!(
+        update.trace_rows,
+        Some(vec![
+            vec![Value::Integer(7), Value::Number(1.5)],
+            vec![Value::Integer(0), Value::Missing],
+        ])
+    );
+    // A reply that does not match the request is rejected as a whole.
+    session
+        .submit(Operation::TraceRows {
+            view: "broken".into(),
+            rows: vec![row(3, &[1])],
+        })
+        .unwrap();
+    assert_eq!(
+        poll(&mut session).result,
+        Err(SessionError::TraceView(trace_view::Error::InvalidReply))
+    );
+    assert_eq!(
+        session.submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(4, &[1]); trace_view::MAX_ROWS + 1],
+        }),
+        Err(SessionError::InvalidRequest)
+    );
+    // Revoked trust fences rows like every other native command.
+    assert!(trust.write().unwrap().revoke(image.pin()));
+    session
+        .submit(Operation::TraceRows {
+            view: "values".into(),
+            rows: vec![row(5, &[1])],
+        })
+        .unwrap();
+    assert!(poll(&mut session).result.is_err());
+    session.submit(Operation::Shutdown).unwrap();
+    assert!(poll(&mut session).closed);
 }

@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-026 / DEV-025 — Plugins compute their own Trace columns (2026-12-22)
+
+- In Progress; owner/session: Claude Code session (owner request: plugins shall implement their own views for the Trace widget); branch `claude/sleepy-ride-33z2h5`; base `09f322d`, main `bc0b95a` merged. Owned scope: `plugin_host/{wire,trace_view}`, `panel_session.rs`, Studio `trace_values.rs`, Trace column and Plugin Manager integration, `sdk/native` Trace View example. REQ-TRACE-067 partial, REQ-PLG-004/012.
+- Before: a plugin view could only choose and rename host columns. Now it may also declare typed value columns that the plugin computes for the displayed CAN frames; see the [semantic Trace register](DEV-025-semantic-trace.md#columns-computed-by-plugins-2026-12-22) and the [SDK README](../../sdk/native/README.md#trace-views).
+- Needs `receive_capture` in the package. The owner decided on 2026-12-25 that no separate consent is asked ([DEV-DEC-086](DECISIONS.md), Accepted); the extra Plugin Manager checkbox was removed.
+- Local Linux (1.100.0) with main `bc0b95a` merged: formatting, workspace Clippy with `-D warnings`, all workspace test targets (2950 passed, 0 failed, 65 ignored), project state, SDK Python and Rust tests, and the ignored `sdk_preview` tests with packages built here (4 passed). After the final column width change only the `canexus-studio` tests were repeated.
+- Manual (Xvfb, software GL, demo project with virtual capture, C example package): activation with and without frame consent, Fixed and Chronological, pause, tooltips. With Follow at about 1,000 frames/s the values stay pending because rows scroll past faster than they are computed; they appear as soon as the Trace is paused.
+- 2026-12-25: main `a0d6cb2` and then `7b8a5ea` merged into the branch; the decision was renumbered from DEV-DEC-073, which main uses for XCP. Local Linux: formatting, workspace Clippy with `-D warnings`, project state, and all workspace test targets (3054 passed, 0 failed, 67 ignored) at `a0d6cb2`. At `7b8a5ea` formatting, Clippy and project state were repeated; PR CI runs the tests of that merge. After the checkbox was removed: the test targets of `canexus-core`, `canexus-studio` and `canexus-plugin-native` (2497 passed, 0 failed, 56 ignored), Clippy, SDK Python tests and the ignored `sdk_preview` tests. The manual check above was done before the removal and not repeated.
+- Remaining: CI, native Windows check, performance measurement, and the parts of REQ-TRACE-067 listed as open in the register.
+
 ## DEV-025 — System Diagnostics, cut tab titles and channel names (2026-12-25)
 
 - In Progress; owner/session: Claude Code session (owner request: next round of UI and UX improvements); branch `claude/relaxed-lamport-u57im3`; base `a0d6cb2`. Owned scope: `system_diagnostics.rs` (new), `developer_diagnostics_window` in `main.rs`, `channel_table` in `bus_stats_panel.rs`, the tab look in `craft_next_host.rs`, the source labels in `canexus-core/src/measurement/{frame_source,xcp,runtime}.rs`. REQ-UX-024 (partial).

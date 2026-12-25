@@ -731,6 +731,12 @@ impl TraceTools {
                     }
                 }
             }
+            // Plugin values arrive after their rows.
+            input
+                .view
+                .plugin
+                .map(|plugin| plugin.revision)
+                .hash(&mut hasher);
             hasher.finish()
         };
         if first_match || previous || next {

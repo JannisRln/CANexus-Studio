@@ -5,138 +5,40 @@
 
 use crate::runtime::{FAULT_BOUNDS, FAULT_WORKER};
 use canexus_core::{
-    can::{CanFormat, CanFrame},
-    event::{EventDirection, Observed},
-    ingest::BudgetedBytes,
+    event::Observed,
     plugin_host::{
         capture::{Batch, Delivery},
+        wire::{write_event, Header, Payload, TRANSPORT_CAN, TRANSPORT_ETHERNET},
         Fault,
     },
-    time::{TimestampOrigin, TimestampQuality},
 };
 
-pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
-pub const MAX_CHUNK_EVENTS: usize = 256;
-pub const HEADER_BYTES: usize = 120;
-pub const RECORD_BYTES: usize = 60;
+pub use canexus_core::plugin_host::wire::{
+    HEADER_BYTES, MAX_CHUNK_BYTES, MAX_CHUNK_EVENTS, RECORD_BYTES,
+};
 
-#[derive(Clone, Copy)]
-struct Header {
-    transport: u8,
-    generation: u64,
-    subscription: u64,
-    source: u64,
-    counters: [u64; 9],
-}
-
-impl Header {
-    fn new(delivery: &Delivery<'_>, transport: u8) -> Self {
-        let status = delivery.status;
-        Self {
-            transport,
-            generation: delivery.session.generation().get(),
-            subscription: status.id.get(),
-            source: delivery.source.get(),
-            counters: [
-                status.overflow_events,
-                status.discarded_events,
-                status.received_events,
-                status.pending_events,
-                status.delivery.queued_batches,
-                status.delivery.queued_events,
-                status.delivery.dropped_batches,
-                status.delivery.dropped_events,
-                status.peak_pending_batches as u64,
-            ],
-        }
-    }
-
-    fn write(self, out: &mut Vec<u8>, total: u32, offset: u32, count: u32) {
-        out.extend_from_slice(b"CXB2");
-        out.extend_from_slice(&[self.transport, 0, 0, 0]);
-        for value in [self.generation, self.subscription, self.source] {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in [total, offset, count, 0] {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in self.counters {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        debug_assert_eq!(out.len(), HEADER_BYTES);
+fn header(delivery: &Delivery<'_>, transport: u8) -> Header {
+    let status = delivery.status;
+    Header {
+        transport,
+        generation: delivery.session.generation().get(),
+        subscription: status.id.get(),
+        source: delivery.source.get(),
+        counters: [
+            status.overflow_events,
+            status.discarded_events,
+            status.received_events,
+            status.pending_events,
+            status.delivery.queued_batches,
+            status.delivery.queued_events,
+            status.delivery.dropped_batches,
+            status.delivery.dropped_events,
+            status.peak_pending_batches as u64,
+        ],
     }
 }
 
-trait WirePayload {
-    fn payload(&self) -> &[u8];
-    /// Arbitration ID, flag bits and DLC; Ethernet uses zeroes.
-    fn can_fields(&self) -> (u32, u8, u8);
-}
-
-impl WirePayload for CanFrame {
-    fn payload(&self) -> &[u8] {
-        self.data()
-    }
-
-    fn can_fields(&self) -> (u32, u8, u8) {
-        let flags = self.flags();
-        let bits = u8::from(self.id().is_extended())
-            | (u8::from(flags.format == CanFormat::Fd) << 1)
-            | (u8::from(flags.bit_rate_switch) << 2)
-            | (u8::from(flags.error_state_indicator) << 3)
-            | (u8::from(flags.remote) << 4);
-        (self.id().raw(), bits, self.dlc())
-    }
-}
-
-impl WirePayload for BudgetedBytes {
-    fn payload(&self) -> &[u8] {
-        self.as_slice()
-    }
-
-    fn can_fields(&self) -> (u32, u8, u8) {
-        (0, 0, 0)
-    }
-}
-
-fn write_event<T: WirePayload>(out: &mut Vec<u8>, event: &Observed<T>) {
-    let time = event.timestamp;
-    let direction = match event.direction {
-        EventDirection::Rx => 0,
-        EventDirection::Tx => 1,
-    };
-    let origin = match time.origin {
-        TimestampOrigin::Hardware => 0,
-        TimestampOrigin::Host => 1,
-        TimestampOrigin::Synthetic => 2,
-        TimestampOrigin::Imported => 3,
-    };
-    let quality = match time.quality {
-        TimestampQuality::Uncorrelated => 0,
-        TimestampQuality::Estimated => 1,
-        TimestampQuality::Synchronized => 2,
-        TimestampQuality::Discontinuous => 3,
-    };
-    out.extend_from_slice(&event.id.sequence.to_le_bytes());
-    out.extend_from_slice(&event.channel.get().to_le_bytes());
-    out.extend_from_slice(&[direction, origin, quality, 0]);
-    for value in [
-        time.ticks,
-        time.domain.get(),
-        time.resolution.numerator_ns(),
-        time.resolution.denominator(),
-    ] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    let payload = event.value.payload();
-    let (id, flags, dlc) = event.value.can_fields();
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&id.to_le_bytes());
-    out.extend_from_slice(&[flags, dlc, 0, 0]);
-    out.extend_from_slice(payload);
-}
-
-fn encode<T: WirePayload>(
+fn encode<T: Payload>(
     header: Header,
     events: &[Observed<T>],
     mut send: impl FnMut(Vec<u8>) -> Result<(), Fault>,
@@ -182,8 +84,8 @@ pub(crate) fn deliver(
     send: impl FnMut(Vec<u8>) -> Result<(), Fault>,
 ) -> Result<(), Fault> {
     match &delivery.batch {
-        Batch::Can(events) => encode(Header::new(&delivery, 1), events, send),
-        Batch::Ethernet(events) => encode(Header::new(&delivery, 2), events, send),
+        Batch::Can(events) => encode(header(&delivery, TRANSPORT_CAN), events, send),
+        Batch::Ethernet(events) => encode(header(&delivery, TRANSPORT_ETHERNET), events, send),
     }
 }
 
@@ -191,9 +93,11 @@ pub(crate) fn deliver(
 mod tests {
     use super::*;
     use canexus_core::{
-        event::{ChannelId, RawEventId},
-        ingest::BatchBudget,
-        time::{ClockDomainId, EventTimestamp, TimestampResolution},
+        event::{ChannelId, EventDirection, RawEventId},
+        ingest::{BatchBudget, BudgetedBytes},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
         SourceId,
     };
 

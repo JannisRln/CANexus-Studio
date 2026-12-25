@@ -5,7 +5,7 @@
 //! has: which columns it shows and how a row is interpreted. It never
 //! changes capture, recording, event order, filters or another view.
 
-use canexus_core::plugin_host::trace_view::{self, Field};
+use canexus_core::plugin_host::trace_view::{self, Field, Source};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
@@ -815,10 +815,20 @@ impl ProviderView {
         let mode = descriptor_mode(mode);
         let mut columns = Vec::new();
         if self.view.supports(mode) {
+            let mut plugin = 0;
             columns.extend(
                 self.view
                     .columns_in(mode)
-                    .map(|column| field_column(column.field)),
+                    .map(|column| match &column.source {
+                        Source::Field(field) => field_column(*field),
+                        Source::Value(value) => {
+                            plugin += 1;
+                            Column::Plugin {
+                                index: plugin - 1,
+                                numeric: value.kind.numeric(),
+                            }
+                        }
+                    }),
             );
             // Stable: only Sequence moves to the front.
             columns.sort_by_key(|&column| column != Column::Sequence);
@@ -829,13 +839,26 @@ impl ProviderView {
         columns
     }
 
-    /// Header override of the descriptor, if any.
-    pub(crate) fn title(&self, column: Column) -> Option<&str> {
-        self.view
-            .columns
-            .iter()
-            .find(|candidate| field_column(candidate.field) == column)
-            .and_then(|candidate| candidate.title.as_deref())
+    /// Header text of the descriptor, if any.
+    pub(crate) fn title(&self, column: Column) -> Option<String> {
+        let mut plugin = 0;
+        self.view.columns.iter().find_map(|candidate| {
+            let title = candidate.title.as_deref();
+            match &candidate.source {
+                Source::Field(field) if field_column(*field) == column => title.map(str::to_owned),
+                Source::Field(_) => None,
+                Source::Value(value) => {
+                    plugin += 1;
+                    matches!(column, Column::Plugin { index, .. } if index == plugin - 1)
+                        .then(|| crate::trace_values::header(value, title))
+                }
+            }
+        })
+    }
+
+    /// Whether the plugin computes any column of this view.
+    pub(crate) fn computes_values(&self) -> bool {
+        self.view.value_columns().next().is_some()
     }
 
     pub(crate) const fn summary(&self) -> SummaryPolicy {
