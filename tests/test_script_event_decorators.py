@@ -24,7 +24,7 @@ def registry_with(run):
     names = {"_EventRegistry", "_channel_params", "signal_key", "ScriptApiError"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
-    namespace = {"run": run, "time": Clock()}
+    namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
     return namespace["_EventRegistry"](), namespace["time"], namespace
 
@@ -172,7 +172,7 @@ class EventDecoratorTests(unittest.TestCase):
             self.assertEqual(kwargs["channel"], "CAN1")
             return pages.pop(0)
 
-        namespace = {"time": Clock(), "_MAX_RESPONSE": 65536, "wait_can": wait_can}
+        namespace = {"time": Clock(), "_ERROR_HINTS": {}, "_MAX_RESPONSE": 65536, "wait_can": wait_can}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
         registry = namespace["_EventRegistry"]()
         registry.on_message(can_id=0x123, channel="CAN1")(received.append)
@@ -185,7 +185,7 @@ class EventDecoratorTests(unittest.TestCase):
                  "SignalCache", "_EventRegistry", "run_can_batches", "_wait_timeout"}
         parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
         nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
-        namespace = {"time": Clock(), "_MAX_RESPONSE": 65536,
+        namespace = {"time": Clock(), "_ERROR_HINTS": {}, "_MAX_RESPONSE": 65536,
                      "wait_can": lambda *args, **kwargs: {
                          "frames": [frame()], "overflow_events": 0}}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
@@ -311,7 +311,7 @@ class EventDecoratorTests(unittest.TestCase):
              "overflow_events": 0, "frames": [dict(frame(), logical_channel="CAN2",
                  signals_omitted=0, signals=[{"name": "Speed", "physical": 42}])]},
         ])
-        namespace = {"time": Clock(), "_MAX_RESPONSE": 65536, "wait_can_any": waiter}
+        namespace = {"time": Clock(), "_ERROR_HINTS": {}, "_MAX_RESPONSE": 65536, "wait_can_any": waiter}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
         registry = namespace["_EventRegistry"]()
         registry.on_message(can_id=0x123, channel="CAN1")(
@@ -321,6 +321,85 @@ class EventDecoratorTests(unittest.TestCase):
         registry.run(stop=lambda: len(received) == 2)
         self.assertEqual(received, ["CAN1", 42])
         self.assertEqual(waiter.call_count, 2)
+
+    def test_handlers_without_channel_observe_every_channel(self):
+        calls = []
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            self.assertEqual(options["signals_by_channel"],
+                             {"CAN2": [(0x123, False, "Speed")]})
+            for name in channels:
+                options["on_frame"](dict(frame(), logical_channel=name))
+            options["on_signal"]({"name": "Speed", "physical": 7},
+                                 dict(frame(), logical_channel="CAN2"))
+            # Seen on CAN2 only: a timeout without a channel means any channel.
+            clock.now = 0.09
+            options["on_frame"](dict(frame(), logical_channel="CAN2"))
+            clock.now = 0.15
+            options["on_timer"]()
+
+        registry, clock, namespace = registry_with(Mock())
+        namespace["run_can_channels"] = consume
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry._find_signal = lambda key: ["CAN2"]
+        registry.on_message(can_id=0x123)(lambda f: calls.append(f["logical_channel"]))
+        registry.on_signal("Speed", can_id=0x123)(lambda s, _: calls.append(s["physical"]))
+        registry.on_message_timeout(can_id=0x123, timeout_ms=100)(
+            lambda: calls.append("timeout"))
+        registry.run()
+        self.assertEqual(calls, ["CAN1", "CAN2", 7, "CAN2"])
+
+        registry._find_signal = lambda key: []
+        with self.assertRaises(namespace["ScriptApiError"]) as raised:
+            registry.run()
+        self.assertEqual(raised.exception.code, "unknown_signal")
+
+    def test_explicit_frame_callback_without_channel_observes_every_channel(self):
+        losses = []
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            options["on_loss"]("CAN1", 2)
+            options["on_loss"]("CAN2", 3)
+
+        run = Mock()
+        registry, _, namespace = registry_with(run)
+        namespace["run_can_channels"] = consume
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry.run(on_frame=Mock(), on_loss=losses.append)
+        self.assertEqual(losses, [2, 5])
+        run.assert_not_called()
+        registry.run(on_frame=Mock(), channel="CAN1")
+        run.assert_called_once()
+
+    def test_measurement_end_is_a_normal_return(self):
+        failure = {}
+
+        def consume(**_options):
+            raise failure["error"]
+
+        registry, _, namespace = registry_with(consume)
+        registry.on_timer(interval_ms=10)(lambda: None)
+        failure["error"] = namespace["ScriptApiError"]("stale_handle")
+        self.assertIsNone(registry.run())
+        failure["error"] = namespace["ScriptApiError"]("unknown_client")
+        with self.assertRaises(namespace["ScriptApiError"]):
+            registry.run()
+
+    def test_loss_without_a_channel_is_one_total(self):
+        def consume(_channels, **options):
+            options["on_loss"]("CAN1", 2)
+            options["on_loss"]("CAN2", 5)
+            options["on_loss"]("CAN1", 3)
+
+        registry, _, namespace = registry_with(Mock())
+        namespace["run_can_channels"] = consume
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry.on_message(can_id=0x123)(lambda _: None)
+        totals = []
+        registry.run(on_loss=totals.append)
+        self.assertEqual(totals, [2, 7, 8])
 
     def test_multi_channel_signal_identity_and_loss_are_channel_local(self):
         calls = []

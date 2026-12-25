@@ -7,10 +7,11 @@ use crate::{
     },
     j1939_transport::{TransferCollector, TransferLog},
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
+    script_tx::ScriptTxQueue,
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     service_link::{
-        service_channel, LiveService, ServiceEnds, ServiceLink, ServiceWorker, SharedService,
-        Target,
+        service_channel, LiveService, ScriptPort, ServiceEnds, ServiceLink, ServiceWorker,
+        SharedService, Target,
     },
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue, ScriptQueue},
@@ -70,6 +71,12 @@ const CAPTURE_QUEUE_BATCHES: usize = 128;
 const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// One optional read-only J1939 subscription on the primary capture source.
 pub(crate) const J1939_QUEUE_BATCHES: usize = 16;
+/// Batches one script channel may fall behind before frames are dropped and
+/// counted for that script only.
+pub(crate) const SCRIPT_QUEUE_BATCHES: usize = 128;
+/// Script receivers next to the capture worker and J1939.
+const SCRIPT_CONSUMERS: usize = canexus_core::script_engine::MAX_SCRIPT_SESSIONS
+    * canexus_core::script_ipc::MAX_SCRIPT_CAN_CHANNELS;
 /// Batches the spill writer may queue; reserved in the RAM headroom.
 const SPILL_QUEUE_BATCHES: usize = 8;
 /// Longest wait for the spill writer to drain and seal at capture stop.
@@ -836,6 +843,7 @@ impl Capture {
         let discard = Arc::new(AtomicU64::new(0));
         let worker_discard = Arc::clone(&discard);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
+        let script_tx = Arc::new(ScriptTxQueue::new(tx_commands.clone()));
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
         let worker_status = Arc::clone(&tx_status);
         let safety = Arc::new(AtomicU8::new(0));
@@ -860,6 +868,7 @@ impl Capture {
                     safety: &worker_safety,
                     jobs: &worker_jobs,
                     adapters: &worker_adapter,
+                    scripts: &script_tx,
                 };
                 let triggers = TriggerPort {
                     commands: &trigger_receiver,
@@ -867,6 +876,7 @@ impl Capture {
                     logging: &worker_logging,
                     scripts: &worker_scripts,
                 };
+                let _close_scripts = CloseScriptsOnDrop(Arc::clone(&script_tx));
                 let result = run(
                     &source,
                     &worker_target,
@@ -1024,8 +1034,18 @@ impl Drop for Capture {
     }
 }
 
+/// Refuses script frames as soon as the worker ends, on every exit path.
+struct CloseScriptsOnDrop(Arc<ScriptTxQueue>);
+
+impl Drop for CloseScriptsOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Worker-side ends of the transmit channel and status slot.
 struct TxPort<'a> {
+    scripts: &'a Arc<ScriptTxQueue>,
     commands: &'a mpsc::Receiver<TxCommand>,
     status: &'a Mutex<TxStatus>,
     safety: &'a AtomicU8,
@@ -2418,6 +2438,8 @@ impl CaptureRuntime {
         self.gate.finish_canopen(&mut service, engine);
         self.gate.finish_nmt(&mut service, engine);
         service.stop_measurement_tx_jobs(self.handle);
+        // A free-running script would simply send its next frame.
+        service.revoke_script_transmit(self.handle);
     }
 
     /// Mirrors safety requests after the scheduler and adapter queues have
@@ -2464,15 +2486,68 @@ impl CaptureRuntime {
         }
     }
 
+    /// Starts the frames approved scripts queued. Every frame is checked
+    /// against the approval of its own script, so nothing queued before a
+    /// Stop all, disarm or script end is sent afterwards.
+    fn send_scripts(&self, queue: &ScriptTxQueue, engine: &mut TxEngine, now: Duration) {
+        let requests = queue.take(crate::send_engine::SCRIPT_JOBS);
+        if requests.is_empty() {
+            return;
+        }
+        let approved: Vec<_> = {
+            let service = self.service.lock();
+            requests
+                .into_iter()
+                .filter(|request| {
+                    request.session == self.handle
+                        && self.gate.endpoint_of(request.channel.get()) == Some(request.endpoint)
+                        && service
+                            .verify_approval(
+                                request.client,
+                                request.session,
+                                Permission::Transmit(request.endpoint),
+                            )
+                            .is_ok()
+                })
+                .collect()
+        };
+        for request in approved {
+            if let Err(reason) = engine.send_script(request.channel, request.frame, now) {
+                engine.note(&format!(
+                    "Script frame on CAN {} not sent: {reason}",
+                    request.channel.get() + 1
+                ));
+            }
+        }
+    }
+
     /// The service session entry points may share. Only a virtual capture
     /// exposes a virtual endpoint (the explorer never arms a real bus).
-    fn live_service(&self, virtual_capture: bool) -> LiveService {
+    fn live_service(&self, source: &CaptureSource, scripts: &Arc<ScriptTxQueue>) -> LiveService {
+        let virtual_capture = !matches!(source, CaptureSource::Hardware(_));
+        let channels = match source {
+            CaptureSource::Hardware(request) => request
+                .channels
+                .iter()
+                .map(|channel| channel.desktop_channel)
+                .collect(),
+            CaptureSource::Virtual | CaptureSource::VirtualVehicle => {
+                crate::send_engine::VIRTUAL_CHANNELS.to_vec()
+            }
+        };
         LiveService::new(
             &self.service,
             self.project,
             self.handle,
             virtual_capture.then_some(TxEndpoint::Virtual(0)),
         )
+        .with_scripts(ScriptPort {
+            channels: channels
+                .into_iter()
+                .map(|channel| (channel, self.gate.endpoint_of(channel)))
+                .collect(),
+            transmit: Arc::clone(scripts),
+        })
     }
 }
 
@@ -2499,7 +2574,8 @@ fn run(
     service_ends: ServiceEnds,
 ) -> Result<(), String> {
     let config = SessionConfig {
-        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 2).expect("fixed ingest limits"),
+        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 2 + SCRIPT_CONSUMERS)
+            .expect("fixed ingest limits"),
         flush_after: Duration::from_millis(15),
         stop_grace: Duration::from_millis(300),
         clock: FlushClock::RealTime,
@@ -2533,6 +2609,9 @@ fn run(
         + J1939_QUEUE_BATCHES
         + 1
         + spill_batches
+        // One script's channel queues; more slow scripts shorten the retained
+        // Trace history (trim_for_headroom), never the capture.
+        + canexus_core::script_ipc::MAX_SCRIPT_CAN_CHANNELS * SCRIPT_QUEUE_BATCHES
         + relay_batches
         + RECORDING_HEADROOM_BATCHES)
         .checked_mul(batch_bytes)
@@ -2567,9 +2646,6 @@ fn run(
     let signals = bound_signals.as_ref();
     let receiver = capture_runtime.subscribe()?;
     let mut service_worker = ServiceWorker::new(service_ends);
-    service_worker.set_live(Some(
-        capture_runtime.live_service(!matches!(source, CaptureSource::Hardware(_))),
-    ));
     let limits =
         HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
             .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
@@ -2759,6 +2835,9 @@ fn run(
         &probe,
         transfers.log(),
     )?;
+    // Published after TX readiness, so a script that starts with the
+    // measurement can send its first frame.
+    service_worker.set_live(Some(capture_runtime.live_service(source, tx.scripts)));
     while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
         if probe.has_request() {
@@ -2832,6 +2911,7 @@ fn run(
         );
         let stop_requested = safety_flags != 0;
         if stop_requested {
+            tx.scripts.clear();
             capture_runtime.apply_safety(safety_flags, &mut runtime.engine);
         }
         // Apply queued revocations before checking either TX gate and emitting.
@@ -2927,6 +3007,7 @@ fn run(
                     capture_runtime.upstream_loss(&receiver),
                 ));
         }
+        capture_runtime.send_scripts(tx.scripts, &mut runtime.engine, now);
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
@@ -3167,6 +3248,9 @@ fn run(
         }
         if let Some(due) = virtual_xcp.as_ref().and_then(|ecu| ecu.next_wake()) {
             wake = wake.min(due);
+        }
+        if !tx.scripts.is_empty() {
+            wake = now;
         }
         let wait = wake.saturating_sub(clock.elapsed());
         if commands_open {
@@ -4817,6 +4901,72 @@ mod tests {
     }
 
     #[test]
+    fn script_frames_need_their_own_live_approval() {
+        use canexus_core::app_service::{Origin, Scope};
+        use canexus_core::script_ipc::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+
+        let mut harness = Harness::start();
+        harness.wait_for("live service", |h| h.capture.live_service().is_some());
+        let live = harness.capture.live_service().unwrap();
+        let port = live.scripts.clone().expect("scripts are bound");
+        let (channel, endpoint) = port.channels[0];
+        let endpoint = endpoint.expect("the virtual channels transmit");
+        let state = live.service.upgrade().unwrap();
+        let service = state.app();
+        let connect = |granted| {
+            let mut service = service.lock().unwrap();
+            let lease = Instant::now() + Duration::from_secs(60);
+            let client = service
+                .connect(live.project, Origin::Script, lease)
+                .unwrap();
+            if granted {
+                let scope = Scope::Session(live.session);
+                let permission = Permission::Transmit(endpoint);
+                service.grant(client, scope, permission).unwrap();
+            }
+            client
+        };
+        let request = |client, byte| ScriptTxRequest {
+            client,
+            session: live.session,
+            endpoint,
+            channel: ChannelId::new(channel),
+            frame: CanFrame::new(
+                CanId::standard(TEST_ID).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[byte],
+            )
+            .unwrap(),
+        };
+        let (stranger, script) = (connect(false), connect(true));
+        port.transmit.submit(request(stranger, 1)).unwrap();
+        port.transmit.submit(request(script, 2)).unwrap();
+        harness.wait_for("approved frame", |h| !h.test_frames().is_empty());
+        assert!(harness.test_frames().iter().all(|f| f.value.data() == [2]));
+        // Stop all withdraws the approval; readiness of the panel stays.
+        harness.tx.request_stop_all();
+        harness.wait_for("withdrawn approval", |h| {
+            let permission = Permission::Transmit(endpoint);
+            h.tx.status().armed
+                && service
+                    .lock()
+                    .unwrap()
+                    .verify_approval(script, live.session, permission)
+                    .is_err()
+        });
+        port.transmit.submit(request(script, 3)).unwrap();
+        harness.wait_for("drained queue", |_| port.transmit.is_empty());
+        thread::sleep(Duration::from_millis(100));
+        assert!(harness.test_frames().iter().all(|f| f.value.data() == [2]));
+        harness.finish();
+        assert_eq!(
+            port.transmit.submit(request(script, 4)),
+            Err(ScriptTxRefusal::Closed)
+        );
+    }
+
+    #[test]
     fn stop_all_cancels_jobs_but_preserves_measurement_readiness() {
         let mut harness = Harness::start();
         harness.wait_for("ready", |h| h.tx.status().armed);
@@ -5658,6 +5808,7 @@ mod tests {
                 safety: &link.safety,
                 jobs: &link.jobs,
                 adapters: &link.adapters,
+                scripts: &Arc::new(ScriptTxQueue::new(link.commands.clone())),
             };
             publish_test_row(&link, Schedule::OneShot);
             let mut engine = TxEngine::new();

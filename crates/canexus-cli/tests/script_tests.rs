@@ -286,6 +286,8 @@ def test_skip():
                         project_info: false,
                         trace: false,
                         can_channels: Vec::new(),
+                        queue_batches: 1,
+                        transmit: None,
                     },
                     limits: TestLimits::default(),
                     selection: TestSelection::Only(vec!["test_skip".into(), "test_pass".into()]),
@@ -611,7 +613,10 @@ os._exit(7)
                         source,
                         channel,
                         dbc: None,
+                        transmit: None,
                     }],
+                    queue_batches: 1,
+                    transmit: None,
                 },
             )
             .unwrap();
