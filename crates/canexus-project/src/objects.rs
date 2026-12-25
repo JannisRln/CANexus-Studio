@@ -226,7 +226,7 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
         return Ok(disk.into());
     }
     let mut doc = parse_edit(disk)?;
-    let generated = parse_edit(&toml::to_string(&after).map_err(edit)?)?;
+    let generated = render(&after)?;
     patch_table(doc.as_table_mut(), generated.as_table(), &before, &after);
     let mut text = doc.to_string();
     if disk.starts_with('\u{feff}') {
@@ -239,6 +239,39 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
         return Err(edit("object edit did not round-trip"));
     }
     Ok(text)
+}
+
+fn render(table: &Table) -> Result<toml_edit::DocumentMut, Error> {
+    let mut document = parse_edit(&toml::to_string(table).map_err(edit)?)?;
+    rows_on_lines(document.as_table_mut());
+    Ok(document)
+}
+
+/// Puts each row of a table of numbers on its own line, so that a changed
+/// row is one changed line for version control.
+fn rows_on_lines(table: &mut toml_edit::Table) {
+    for (_, item) in table.iter_mut() {
+        if let Some(table) = item.as_table_mut() {
+            rows_on_lines(table);
+        } else if let Some(array) = item.as_array_mut() {
+            split_rows(array, 1);
+        }
+    }
+}
+
+fn split_rows(array: &mut toml_edit::Array, level: usize) {
+    if array.is_empty() || !array.iter().all(toml_edit::Value::is_array) {
+        return;
+    }
+    let indent = "    ".repeat(level);
+    for row in array.iter_mut() {
+        row.decor_mut().set_prefix(format!("\n{indent}"));
+        if let Some(row) = row.as_array_mut() {
+            split_rows(row, level + 1);
+        }
+    }
+    array.set_trailing_comma(true);
+    array.set_trailing(format!("\n{}", "    ".repeat(level - 1)));
 }
 
 /// A session owns only staged edits. Successful writes leave the retry set.
@@ -424,7 +457,7 @@ impl ObjectEdit {
                         id.clone(),
                         Fragment {
                             root: self.discovery.roots(id.0)[0].clone(),
-                            text: toml::to_string(table).map_err(edit)?,
+                            text: render(table)?.to_string(),
                         },
                     );
                 }
@@ -578,6 +611,29 @@ impl PersonalPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_row_of_an_array_is_one_changed_line() {
+        let table = |cell: i64| -> Table {
+            format!("list = [1, 2]\n[arrays.map]\nvalues = [[1, 2], [3, {cell}]]\n[arrays.deep]\nvalues = [[[1], [2]]]")
+                .parse()
+                .unwrap()
+        };
+        let first = render(&table(4)).unwrap().to_string();
+        assert!(first.contains("list = [1, 2]\n"), "{first}");
+        assert!(first.contains("values = [\n    [1, 2],\n    [3, 4],\n]\n"));
+        assert!(first.contains("values = [\n    [\n        [1],\n        [2],\n    ],\n]\n"));
+        assert_eq!(parse(&first).unwrap(), table(4));
+        let changed = merge(&first, &table(5), &first).unwrap();
+        let different = first
+            .lines()
+            .zip(changed.lines())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(different, 1, "{changed}");
+        assert_eq!(first.lines().count(), changed.lines().count());
+    }
+
     #[test]
     fn partial_failure_retains_only_unpublished_drafts() {
         let dir = tempfile::tempdir().unwrap();

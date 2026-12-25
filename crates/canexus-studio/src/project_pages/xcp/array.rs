@@ -6,6 +6,7 @@
 //! axes or units (REQ-XCP-UX-009).
 
 mod grid;
+mod sets;
 mod values;
 
 use std::{
@@ -34,11 +35,15 @@ use super::{
     calibration::state_text,
     limits,
     measure::ShownArray,
+    parameter_sets::Cells,
     variable_search::{searchable_ecus, VariableSearch},
     Selection,
 };
 use crate::{
-    project_ui::ProjectUi, send_engine::xcp::WriteState, toolbar_icons::ToolbarIcon,
+    parameter_set_menu::{Chooser, Current},
+    project_ui::ProjectUi,
+    send_engine::xcp::WriteState,
+    toolbar_icons::ToolbarIcon,
     value_table::limit_field,
 };
 use grid::{Content, Grid, Shape};
@@ -91,6 +96,7 @@ struct Runtime {
     grid: Grid,
     operand: String,
     picker: Option<Picker>,
+    lookup: sets::Lookup,
 }
 
 impl ArrayView {
@@ -162,6 +168,18 @@ impl ArrayView {
         let element_limits = info
             .as_ref()
             .map(|info| ElementLimits::new(key, info.dimensions()));
+        // Structures and constants cannot be set, so there is nothing to keep.
+        let mut chooser = info
+            .as_ref()
+            .is_none_or(|info| !info.raw() && info.write().is_ok())
+            .then_some(key.ecu.as_deref())
+            .flatten()
+            .map(|ecu| {
+                let current = info.as_ref().map_or_else(Current::default, |info| {
+                    sets::current_values(key, info, block)
+                });
+                Chooser::new(ui, current, Some(ecu))
+            });
         self.toolbar(
             ui,
             project,
@@ -169,11 +187,18 @@ impl ArrayView {
             key,
             block,
             info.as_ref().zip(element_limits.as_ref()),
+            chooser.as_mut(),
         );
+        let chosen = chooser.as_ref().and_then(Chooser::chosen);
+        if let Some(chooser) = chooser {
+            chooser.finish(ui);
+            sets::problem(ui);
+        }
         let (Some(info), Some(element_limits)) = (info, element_limits) else {
             unavailable(ui, key, block);
             return;
         };
+        let reference = chosen.map(|set| runtime.lookup.cells(&set, key, &info));
         let raw = info.raw();
         let shape = Shape::new(info.len(), info.dimensions(), raw, self.settings.columns);
         let name = key.label();
@@ -186,9 +211,13 @@ impl ArrayView {
             hex: self.settings.hex || raw,
             heat: self.settings.heat,
             limits: &element_limits,
+            reference: reference.as_deref(),
         };
         if content.writable {
             operations(ui, runtime, &content, block);
+        }
+        if let Some(cells) = content.reference {
+            sets::summary(ui, cells, &mut runtime.grid, block);
         }
         if let Some(notice) = &runtime.grid.notice {
             ds::status(ui, StatusKind::Error, notice);
@@ -212,6 +241,7 @@ impl ArrayView {
         runtime.grid.show(ui, &content, block);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toolbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -220,6 +250,7 @@ impl ArrayView {
         key: &Selection,
         block: &mut Block,
         ready: Option<(&PreparedBlock, &ElementLimits)>,
+        chooser: Option<&mut Chooser>,
     ) {
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let label = key.label();
@@ -279,6 +310,9 @@ impl ArrayView {
                     // Fields keep their frame inside the menu.
                     design_system::native_scope(ui, |ui| limit_menu(ui, key, info, whole));
                 });
+            }
+            if let Some(chooser) = chooser {
+                chooser.menu(ui);
             }
             ds::form_menu(ui, "View", |ui| {
                 design_system::native_scope(ui, |ui| self.view_menu(ui, ready.map(|r| r.0)));
@@ -561,6 +595,10 @@ fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Bloc
             }
             None => text.push_str(" · new value"),
         }
+    }
+    if let Some(stored) = sets::different(content.reference, index, block) {
+        let stored = values::text(stored, content.kind, content.hex);
+        text.push_str(&format!(" · the set has {stored}"));
     }
     let problem = block
         .drafts

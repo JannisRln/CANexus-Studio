@@ -4,6 +4,10 @@
 //! A set holds raw values by qualified path, like the limits in the project
 //! metadata, and the type each value was read as. It is offline data: reading
 //! or comparing it never sends anything. Fields of other tools are kept.
+//!
+//! Single values are in `[values]` with their type in `[contracts]`. A whole
+//! array is one entry of `[arrays]`, nested like its dimensions. A cell has
+//! one place only: in its array if the set has that, else in `[values]`.
 
 use std::collections::BTreeMap;
 
@@ -49,6 +53,17 @@ pub struct Entry {
     pub converted: bool,
 }
 
+/// The cells of one array in the order of the memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Array {
+    pub dimensions: Vec<u32>,
+    pub numbers: Vec<Number>,
+    pub expected_type: Option<String>,
+    /// As in [`Entry`]; also set if the file has another form than expected,
+    /// and then there are no numbers.
+    pub converted: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParameterSet {
     /// Name of its file without the extension.
@@ -56,6 +71,58 @@ pub struct ParameterSet {
     pub name: String,
     pub ecu: String,
     pub values: BTreeMap<String, Entry>,
+    pub arrays: BTreeMap<String, Array>,
+}
+
+impl ParameterSet {
+    /// Value of a parameter, which may be a cell of an array.
+    #[must_use]
+    pub fn value(&self, path: &str) -> Option<Entry> {
+        if let Some(entry) = self.values.get(path) {
+            return Some(entry.clone());
+        }
+        let (array, position) = split(path)?;
+        let array = self.arrays.get(array)?;
+        let number = *array.numbers.get(offset(&position, &array.dimensions)?)?;
+        Some(Entry {
+            number,
+            expected_type: array.expected_type.clone(),
+            converted: array.converted,
+        })
+    }
+}
+
+/// `map[1][2]` as the path of the array and the position of the cell.
+#[must_use]
+pub fn split(path: &str) -> Option<(&str, Vec<u32>)> {
+    let mut rest = path;
+    let mut position = Vec::new();
+    while let Some((before, index)) = rest
+        .strip_suffix(']')
+        .and_then(|inside| inside.rsplit_once('['))
+    {
+        position.push(index.parse().ok()?);
+        rest = before;
+    }
+    position.reverse();
+    (!position.is_empty() && !rest.is_empty()).then_some((rest, position))
+}
+
+/// Place of a cell in the order of the memory.
+#[must_use]
+pub fn offset(position: &[u32], dimensions: &[u32]) -> Option<usize> {
+    if position.len() != dimensions.len() {
+        return None;
+    }
+    position
+        .iter()
+        .zip(dimensions)
+        .try_fold(0usize, |offset, (&at, &length)| {
+            (at < length).then_some(())?;
+            offset
+                .checked_mul(length as usize)?
+                .checked_add(at as usize)
+        })
 }
 
 /// Every parameter set of a project, by name.
@@ -68,10 +135,20 @@ pub fn read(catalog: &Catalog) -> Vec<ParameterSet> {
         .filter_map(|(id, file)| {
             let table = parse(&file.text)?;
             let contracts = table.get("contracts");
+            let arrays: BTreeMap<_, _> = table
+                .get("arrays")
+                .and_then(Value::as_table)
+                .into_iter()
+                .flatten()
+                .map(|(path, value)| (path.clone(), array(value)))
+                .collect();
             let values = table
                 .get("values")?
                 .as_table()?
                 .iter()
+                .filter(|(path, _)| {
+                    split(path).is_none_or(|(array, _)| !arrays.contains_key(array))
+                })
                 .filter_map(|(path, value)| {
                     let contract = contracts.and_then(|contracts| contracts.get(path));
                     Some((path.clone(), entry(value, contract)?))
@@ -88,6 +165,7 @@ pub fn read(catalog: &Catalog) -> Vec<ParameterSet> {
                     .to_owned(),
                 ecu: table.get("ecu")?.as_str()?.to_owned(),
                 values,
+                arrays,
             })
         })
         .collect();
@@ -99,13 +177,93 @@ fn parse(text: &str) -> Option<Table> {
     text.trim_start_matches('\u{feff}').parse().ok()
 }
 
-fn entry(value: &Value, contract: Option<&Value>) -> Option<Entry> {
-    let number = match value {
+fn number(value: &Value) -> Option<Number> {
+    Some(match value {
         Value::Integer(value) => Number::Integer(*value),
         Value::Float(value) if value.is_finite() => Number::Float(*value),
         Value::Boolean(value) => Number::Bool(*value),
         _ => return None,
+    })
+}
+
+fn toml_number(number: Number) -> Value {
+    match number {
+        Number::Integer(value) => Value::Integer(value),
+        Number::Float(value) => Value::Float(value),
+        Number::Bool(value) => Value::Boolean(value),
+    }
+}
+
+fn array(value: &Value) -> Array {
+    // The entry of an array has the fields of a contract beside its values.
+    let facts = entry(&Value::Integer(0), Some(value));
+    let mut dimensions = Vec::new();
+    let mut numbers = Vec::new();
+    let read = value
+        .get("values")
+        .is_some_and(|values| flatten(values, 0, &mut dimensions, &mut numbers));
+    if !read {
+        dimensions.clear();
+        numbers.clear();
+    }
+    Array {
+        dimensions,
+        numbers,
+        converted: !read || facts.as_ref().is_none_or(|facts| facts.converted),
+        expected_type: facts.and_then(|facts| facts.expected_type),
+    }
+}
+
+/// Collects the cells of nested lists; `false` unless all lists of a level
+/// are equally long.
+fn flatten(
+    value: &Value,
+    level: usize,
+    dimensions: &mut Vec<u32>,
+    numbers: &mut Vec<Number>,
+) -> bool {
+    let Value::Array(items) = value else {
+        // Only below at least one list, and not beside further lists.
+        let Some(number) = number(value).filter(|_| level > 0 && dimensions.len() == level) else {
+            return false;
+        };
+        numbers.push(number);
+        return true;
     };
+    let Ok(length) = u32::try_from(items.len()) else {
+        return false;
+    };
+    match dimensions.get(level) {
+        Some(known) if *known != length => return false,
+        Some(_) => {}
+        // A list where an earlier one had numbers.
+        None if !numbers.is_empty() => return false,
+        None => dimensions.push(length),
+    }
+    length > 0
+        && items
+            .iter()
+            .all(|item| flatten(item, level + 1, dimensions, numbers))
+}
+
+/// Nested lists of the given lengths.
+fn nested(numbers: &[Number], dimensions: &[u32]) -> Value {
+    match dimensions {
+        [] | [_] => Value::Array(numbers.iter().copied().map(toml_number).collect()),
+        [_, inner @ ..] => {
+            let size = inner.iter().map(|&length| length as usize).product();
+            Value::Array(
+                numbers
+                    .chunks(size)
+                    .map(|part| nested(part, inner))
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn entry(value: &Value, contract: Option<&Value>) -> Option<Entry> {
+    let number = number(value)?;
     let field = |key: &str| contract.and_then(|contract| contract.get(key));
     let raw = field("representation").is_none_or(|value| value.as_str() == Some("raw"));
     // A contract or type that is no text of the expected form says something
@@ -128,13 +286,28 @@ pub struct NewValue {
     pub type_name: &'static str,
 }
 
+/// The raw cells of an array to store, in the order of the memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewArray {
+    pub dimensions: Vec<u32>,
+    pub numbers: Vec<Number>,
+    pub type_name: &'static str,
+}
+
+/// What to store in a set, by qualified path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewValues {
+    pub values: BTreeMap<String, NewValue>,
+    pub arrays: BTreeMap<String, NewArray>,
+}
+
 /// Content of a new set. Refuses an ID that is already used.
 pub fn create(
     catalog: &Catalog,
     id: &str,
     name: &str,
     ecu: &str,
-    values: &BTreeMap<String, NewValue>,
+    values: &NewValues,
 ) -> Result<(ObjectId, Table), &'static str> {
     let name = name.trim();
     if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
@@ -163,7 +336,7 @@ pub fn update(
     catalog: &Catalog,
     id: &str,
     ecu: &str,
-    values: &BTreeMap<String, NewValue>,
+    values: &NewValues,
 ) -> Result<(ObjectId, Table), &'static str> {
     let key = ObjectId(Kind::Calibration, id.to_owned());
     let mut table = catalog
@@ -178,48 +351,100 @@ pub fn update(
     Ok((key, table))
 }
 
-fn put(table: &mut Table, values: &BTreeMap<String, NewValue>) -> Result<(), &'static str> {
+fn put(table: &mut Table, new: &NewValues) -> Result<(), &'static str> {
     const UNREADABLE: &str = "The parameter set is unreadable";
-    if values.is_empty() {
+    if new.values.is_empty() && new.arrays.is_empty() {
         return Err("There is no current ECU value to save");
     }
-    if values
+    let mut numbers = new
+        .values
         .values()
-        .any(|value| matches!(value.number, Number::Float(number) if !number.is_finite()))
-    {
+        .map(|value| &value.number)
+        .chain(new.arrays.values().flat_map(|array| &array.numbers));
+    if numbers.any(|number| matches!(number, Number::Float(number) if !number.is_finite())) {
         return Err("Only finite values can be saved");
     }
-    let stored = table
-        .get_mut("values")
-        .and_then(Value::as_table_mut)
-        .ok_or(UNREADABLE)?;
-    for (path, value) in values {
-        let number = match value.number {
-            Number::Integer(value) => Value::Integer(value),
-            Number::Float(value) => Value::Float(value),
-            Number::Bool(value) => Value::Boolean(value),
-        };
-        stored.insert(path.clone(), number);
+    for (path, array) in &new.arrays {
+        let cells = array
+            .dimensions
+            .iter()
+            .try_fold(1usize, |cells, &length| cells.checked_mul(length as usize));
+        if array.dimensions.is_empty() || cells != Some(array.numbers.len()) || cells == Some(0) {
+            return Err("The array has another size than its values");
+        }
+        // Its cells have no second place in the set.
+        for section in ["values", "contracts"] {
+            if let Some(entries) = table.get_mut(section).and_then(Value::as_table_mut) {
+                entries.retain(|key, _| split(key).is_none_or(|(array, _)| array != path));
+            }
+        }
+        let contract = subtable(table, "arrays", path).ok_or(UNREADABLE)?;
+        describe(contract, array.type_name);
+        contract.insert("values".into(), nested(&array.numbers, &array.dimensions));
     }
-    let contracts = table
-        .entry("contracts")
+    for (path, value) in &new.values {
+        if let Some((array, position)) = split(path).filter(|(array, _)| {
+            table
+                .get("arrays")
+                .is_some_and(|arrays| arrays.get(array).is_some())
+        }) {
+            set_cell(table, array, &position, *value)?;
+            continue;
+        }
+        table
+            .get_mut("values")
+            .and_then(Value::as_table_mut)
+            .ok_or(UNREADABLE)?
+            .insert(path.clone(), toml_number(value.number));
+        let contract = subtable(table, "contracts", path).ok_or(UNREADABLE)?;
+        describe(contract, value.type_name);
+    }
+    Ok(())
+}
+
+fn subtable<'a>(table: &'a mut Table, section: &str, path: &str) -> Option<&'a mut Table> {
+    table
+        .entry(section)
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()?
+        .entry(path)
         .or_insert_with(|| Value::Table(Table::new()))
         .as_table_mut()
-        .ok_or(UNREADABLE)?;
-    for (path, value) in values {
-        let contract = contracts
-            .entry(path)
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .ok_or(UNREADABLE)?;
-        // The new number is a raw value, whatever the old one was.
-        contract.remove("conversion");
-        contract.insert(
-            "expected_type".into(),
-            Value::String(value.type_name.to_owned()),
-        );
-        contract.insert("representation".into(), Value::String("raw".into()));
+}
+
+/// Marks new numbers as raw values, whatever the old ones were.
+fn describe(contract: &mut Table, type_name: &str) {
+    contract.remove("conversion");
+    contract.insert("expected_type".into(), Value::String(type_name.to_owned()));
+    contract.insert("representation".into(), Value::String("raw".into()));
+}
+
+/// Changes one cell of a stored array. The other cells keep their meaning, so
+/// the type must be the same.
+fn set_cell(
+    table: &mut Table,
+    path: &str,
+    position: &[u32],
+    value: NewValue,
+) -> Result<(), &'static str> {
+    const DIFFERENT: &str =
+        "The set has the whole array in another form. Update it in the XCP Array widget";
+    let stored = table
+        .get_mut("arrays")
+        .and_then(|arrays| arrays.get_mut(path))
+        .ok_or(DIFFERENT)?;
+    let known = array(stored);
+    if known.converted
+        || known.expected_type.as_deref() != Some(value.type_name)
+        || offset(position, &known.dimensions).is_none()
+    {
+        return Err(DIFFERENT);
     }
+    let mut cell = stored.get_mut("values").ok_or(DIFFERENT)?;
+    for &at in position {
+        cell = cell.get_mut(at as usize).ok_or(DIFFERENT)?;
+    }
+    *cell = toml_number(value.number);
     Ok(())
 }
 
@@ -242,6 +467,13 @@ mod tests {
 
     fn new(number: Number, type_name: &'static str) -> NewValue {
         NewValue { number, type_name }
+    }
+
+    fn scalars(values: &[(String, NewValue)]) -> NewValues {
+        NewValues {
+            values: values.iter().cloned().collect(),
+            ..NewValues::default()
+        }
     }
 
     const BASE: &str = "schema_version = 1\nid = \"base\"\necu = \"motor\"\nauthor = \"x\"\n\
@@ -268,8 +500,8 @@ mod tests {
             ("limit".to_owned(), new(Number::Integer(7), "int32")),
             ("scaled".to_owned(), new(Number::Integer(900), "int16")),
             ("new".to_owned(), new(Number::Float(0.1), "float32")),
-        ]
-        .into();
+        ];
+        let values = scalars(&values);
         let (id, table) = update(&files, "base", "motor", &values).unwrap();
         assert_eq!(id.1, "base");
         assert_eq!(table["author"].as_str(), Some("x"));
@@ -286,14 +518,13 @@ mod tests {
         assert_eq!(sets[0].values["new"].number, Number::Float(0.1));
         assert!(update(&files, "base", "other", &values).is_err());
         assert!(update(&files, "gone", "motor", &values).is_err());
-        assert!(update(&files, "base", "motor", &BTreeMap::new()).is_err());
+        assert!(update(&files, "base", "motor", &NewValues::default()).is_err());
     }
 
     #[test]
     fn a_new_set_never_replaces_another_one() {
         let files = catalog(&[("base", BASE)]);
-        let values: BTreeMap<_, _> =
-            [("limit".to_owned(), new(Number::Integer(7), "uint16"))].into();
+        let values = scalars(&[("limit".to_owned(), new(Number::Integer(7), "uint16"))]);
         let (id, table) = create(&files, "winter", " Winter ", "motor", &values).unwrap();
         assert_eq!(id, ObjectId(Kind::Calibration, "winter".into()));
         let sets = read(&catalog(&[("winter", &toml::to_string(&table).unwrap())]));
@@ -301,7 +532,88 @@ mod tests {
         for (id, name) in [("base", "Base"), ("", "…"), ("con", "con"), ("x", " ")] {
             assert!(create(&files, id, name, "motor", &values).is_err(), "{id}");
         }
-        let nan = [("a".to_owned(), new(Number::Float(f64::NAN), "float32"))].into();
+        let nan = scalars(&[("a".to_owned(), new(Number::Float(f64::NAN), "float32"))]);
         assert!(create(&files, "nan", "nan", "motor", &nan).is_err());
+    }
+
+    fn grid(dimensions: &[u32], numbers: &[i64]) -> NewValues {
+        let array = NewArray {
+            dimensions: dimensions.to_vec(),
+            numbers: numbers.iter().copied().map(Number::Integer).collect(),
+            type_name: "int16",
+        };
+        NewValues {
+            arrays: [("map".to_owned(), array)].into(),
+            ..NewValues::default()
+        }
+    }
+
+    #[test]
+    fn an_array_is_stored_once_and_its_cells_are_found() {
+        let cell =
+            |value| scalars(&[("map[1][2]".to_owned(), new(Number::Integer(value), "int16"))]);
+        let files = catalog(&[("base", BASE)]);
+        let next = |files: &Catalog, new: &NewValues| {
+            let (_, table) = update(files, "base", "motor", new).unwrap();
+            catalog(&[("base", &toml::to_string(&table).unwrap())])
+        };
+        let files = next(&files, &cell(9));
+        assert_eq!(
+            read(&files)[0].value("map[1][2]").unwrap().number,
+            Number::Integer(9)
+        );
+        // The whole array replaces the single cell.
+        let files = next(&files, &grid(&[2, 3], &[1, 2, 3, 4, 5, 6]));
+        let set = &read(&files)[0];
+        assert!(!set.values.contains_key("map[1][2]"));
+        assert_eq!(set.arrays["map"].dimensions, [2, 3]);
+        assert_eq!(set.value("map[1][2]").unwrap().number, Number::Integer(6));
+        assert_eq!(set.value("map[1][3]"), None);
+        assert_eq!(set.value("map[1]"), None);
+        assert!(set.value("limit").is_some());
+        // A single cell changes the array.
+        let files = next(&files, &cell(-7));
+        let set = &read(&files)[0];
+        assert_eq!(set.arrays["map"].numbers[5], Number::Integer(-7));
+        assert_eq!(set.arrays["map"].numbers[4], Number::Integer(5));
+        assert!(!set.values.contains_key("map[1][2]"));
+        for (path, type_name) in [("map[1][2]", "uint16"), ("map[9][0]", "int16")] {
+            let new = scalars(&[(path.to_owned(), new(Number::Integer(1), type_name))]);
+            assert!(update(&files, "base", "motor", &new).is_err(), "{path}");
+        }
+        assert!(update(&files, "base", "motor", &grid(&[2, 3], &[1])).is_err());
+        assert!(update(&files, "base", "motor", &grid(&[], &[1])).is_err());
+    }
+
+    #[test]
+    fn an_irregular_array_is_kept_but_not_used() {
+        for values in [
+            "[[1, 2], [3]]",
+            "[1, [2]]",
+            "[[1], 2]",
+            "[[], []]",
+            "[\"1\"]",
+            "[nan]",
+            "3",
+        ] {
+            let text = format!("{BASE}[arrays.map]\nvalues = {values}\n");
+            let array = &read(&catalog(&[("base", &text)]))[0].arrays["map"];
+            assert!(array.converted && array.numbers.is_empty(), "{values}");
+        }
+        let text = format!("{BASE}[arrays.map]\nvalues = [[[1], [2]], [[3], [4]]]\n");
+        let array = &read(&catalog(&[("base", &text)]))[0].arrays["map"];
+        assert_eq!(
+            (&array.dimensions[..], array.numbers.len()),
+            (&[2, 2, 1][..], 4)
+        );
+        assert!(!array.converted);
+    }
+
+    #[test]
+    fn only_trailing_indices_name_a_cell() {
+        assert_eq!(split("a[1].b[2][3]"), Some(("a[1].b", vec![2, 3])));
+        for path in ["a", "a[1].b", "a[x]", "a[-1]", "[1]", "a]"] {
+            assert_eq!(split(path), None, "{path}");
+        }
     }
 }

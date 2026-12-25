@@ -28,6 +28,7 @@ mod msg_timing;
 mod native_monitors;
 mod native_renderer;
 mod offline_source;
+mod parameter_set_menu;
 mod plot;
 mod plugin_ui;
 mod project_navigation;
