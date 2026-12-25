@@ -50,10 +50,9 @@ use crate::{
     dbc_library::DbcSlot,
     j1939_transport::TransferLog,
     trace_controls::{numeric_sort_key, Column, TraceFilters},
-    trace_format::{TimeOrigins, ViewContext},
+    trace_format::{FrameName, TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
     trace_signal_filter::undecodable_note,
-    xcp_names::FrameName,
 };
 
 /// Default entry cap of one result index. About 40 bytes per entry, so the

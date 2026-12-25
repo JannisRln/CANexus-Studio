@@ -5,7 +5,8 @@
 //! answer. Nothing is decoded beyond that: the meaning of DAQ data and of a
 //! response depends on earlier frames that a Trace page may not contain.
 
-use std::{fmt, ops::Deref, sync::Arc};
+use crate::trace_format::FrameName;
+use std::{ops::Deref, sync::Arc};
 
 use canexus_core::{
     can::{CanFrame, CanId},
@@ -39,29 +40,6 @@ impl FromIterator<Route> for XcpNames {
     }
 }
 
-/// Name of a frame: its DBC message, or the ECU and XCP packet.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct FrameName<'a> {
-    name: &'a str,
-    packet: &'static str,
-}
-
-impl<'a> FrameName<'a> {
-    pub(crate) const fn message(name: &'a str) -> Self {
-        Self { name, packet: "" }
-    }
-}
-
-impl fmt::Display for FrameName<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name)?;
-        if !self.packet.is_empty() {
-            write!(f, " {}", self.packet)?;
-        }
-        Ok(())
-    }
-}
-
 /// Name of an XCP frame of a project ECU.
 pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
     let id = event.value.id();
@@ -84,10 +62,7 @@ pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Optio
             _ => "DAQ",
         },
     };
-    Some(FrameName {
-        name: &route.ecu,
-        packet,
-    })
+    Some(FrameName::xcp(&route.ecu, packet))
 }
 
 /// Command names of ASAM MCD-1 XCP; the packet identifier selects them.
@@ -230,6 +205,24 @@ pub(crate) mod tests {
         let mut other = frame(0x7f0, &[0xff], 1);
         other.channel = ChannelId::new(1);
         assert_eq!(name(&routes, &other), None, "same ID on another channel");
+    }
+
+    #[test]
+    fn configured_xcp_takes_priority_over_diagnostic_ids() {
+        let event = frame(0x7e8, &[3, 0x7f, 0x22, 0x78], 1);
+        let mut route = routes()[0].clone();
+        route.slave = event.value.id();
+        let routes = [route];
+        let ctx = ViewContext {
+            xcp: &routes,
+            ..ViewContext::default()
+        };
+        assert_eq!(ctx.frame_name(&event).unwrap().to_string(), "demo_ecu DAQ");
+        assert!(ViewContext::default()
+            .frame_name(&event)
+            .unwrap()
+            .to_string()
+            .contains("ResponsePending"));
     }
 
     #[test]
