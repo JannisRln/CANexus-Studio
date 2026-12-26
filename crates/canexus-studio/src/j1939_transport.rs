@@ -20,7 +20,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
     protocol_plugin::j1939::{
-        Config, Error, FrameRole, Incomplete, Interruption, Message, Monitor, Outcome, Pgn,
+        Config, Error, FrameRole, Header, Incomplete, Interruption, Message, Monitor, Outcome, Pgn,
         Transport, BAM_TIMEOUT,
     },
     time::EventTimestamp,
@@ -203,6 +203,17 @@ impl Transfer {
 
 type FrameKey = (RawEventId, ChannelId);
 
+/// Whether a monitor decodes `event`: transport frames, address claims, DM1
+/// and DM2. Of all other frames only the sender matters.
+fn needs_decoding(event: &Observed<CanFrame>) -> bool {
+    let flags = event.value.flags();
+    flags.format == CanFormat::Classic
+        && !flags.remote
+        && Header::decode(event.value.id()).is_some_and(|header| {
+            matches!(header.pgn.raw(), 0xEB00 | 0xEC00 | 0xEE00 | 0xFECA | 0xFECB)
+        })
+}
+
 #[derive(Debug, Default)]
 struct Links {
     frames: HashMap<FrameKey, Arc<Transfer>>,
@@ -211,10 +222,12 @@ struct Links {
     linked: usize,
 }
 
-/// Finished transfers of one capture or replay, shared by its worker and views.
+/// Finished transfers and J1939 nodes of one capture or replay, shared by its
+/// worker and views.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TransferLog {
     j1939: Arc<Mutex<Links>>,
+    nodes: Nodes,
     pub(crate) uds: crate::uds_capture::Completions,
 }
 
@@ -262,6 +275,51 @@ impl TransferLog {
                 }
             }
         }
+    }
+}
+
+/// The monitors of all routes. The worker writes them once per batch; a view
+/// copies the few values it draws.
+#[derive(Clone, Default)]
+struct Nodes(Arc<Mutex<Vec<Route>>>);
+
+impl std::fmt::Debug for Nodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nodes").finish_non_exhaustive()
+    }
+}
+
+impl Nodes {
+    fn lock(&self) -> MutexGuard<'_, Vec<Route>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl TransferLog {
+    /// Channels with J1939 identifiers, in ascending order.
+    pub(crate) fn j1939_channels(&self) -> Vec<ChannelId> {
+        let mut channels: Vec<_> = self
+            .nodes
+            .lock()
+            .iter()
+            .filter(|route| route.monitor.senders().next().is_some())
+            .map(|route| route.channel)
+            .collect();
+        channels.sort_unstable_by_key(|channel| channel.get());
+        channels.dedup();
+        channels
+    }
+
+    /// Reads the J1939 evidence of `channel`, if it has any. Keep `read`
+    /// short, because the capture worker waits for it.
+    pub(crate) fn with_nodes<T>(
+        &self,
+        channel: ChannelId,
+        read: impl FnOnce(&Monitor) -> T,
+    ) -> Option<T> {
+        let routes = self.nodes.lock();
+        let route = routes.iter().find(|route| route.channel == channel)?;
+        Some(read(&route.monitor))
     }
 }
 
@@ -361,7 +419,8 @@ impl Route {
 #[derive(Default)]
 pub(crate) struct TransferCollector {
     log: TransferLog,
-    routes: Vec<Route>,
+    /// A route had an unfinished transfer after the last call.
+    pending: bool,
     loss: u64,
 }
 
@@ -373,19 +432,28 @@ impl TransferCollector {
     /// Consumes ordered frames. Call it before views can see them, because a
     /// running filter evaluates each frame only once.
     pub(crate) fn observe(&mut self, events: &[Observed<CanFrame>]) {
-        for event in events.iter().filter(|event| is_transport(event)) {
-            let index = self.routes.iter().position(|route| route.matches(event));
+        // 11-bit identifiers alone take the lock only while a transfer waits.
+        if !self.pending && !events.iter().any(|event| event.value.id().is_extended()) {
+            return;
+        }
+        let mut routes = self.log.nodes.lock();
+        for event in events.iter().filter(|event| event.value.id().is_extended()) {
+            let index = routes.iter().position(|route| route.matches(event));
             let route = match index {
-                Some(index) => &mut self.routes[index],
-                None if self.routes.len() < MAX_ROUTES => {
-                    self.routes.push(Route::new(event));
-                    self.routes.last_mut().expect("just added")
+                Some(index) => &mut routes[index],
+                None if routes.len() < MAX_ROUTES => {
+                    routes.push(Route::new(event));
+                    routes.last_mut().expect("just added")
                 }
                 None => continue,
             };
-            route.observe(event, &self.log);
+            if needs_decoding(event) {
+                route.observe(event, &self.log);
+            } else {
+                route.monitor.note_traffic(event);
+            }
         }
-        for route in &mut self.routes {
+        for route in routes.iter_mut() {
             if route.monitor.pending() == 0 {
                 continue;
             }
@@ -393,6 +461,7 @@ impl TransferCollector {
                 route.expire(event.timestamp, &self.log);
             }
         }
+        self.pending = routes.iter().any(|route| route.monitor.pending() != 0);
     }
 
     /// Reports the cumulative capture loss. When it grew, transfers in
@@ -406,14 +475,14 @@ impl TransferCollector {
 
     /// Frames are missing at this position.
     pub(crate) fn note_gap(&mut self) {
-        for route in &mut self.routes {
+        for route in self.log.nodes.lock().iter_mut() {
             route.note_loss(&self.log);
         }
     }
 
-    /// Forgets transfers in progress after a position jump.
+    /// Forgets transfers in progress and all nodes after a position jump.
     pub(crate) fn restart(&mut self) {
-        self.routes.clear();
+        self.log.nodes.lock().clear();
     }
 }
 

@@ -258,7 +258,8 @@ fn describe(
     }
 }
 
-fn ecu_text(name: Name) -> String {
+/// The fields that tell ECUs of one vehicle apart.
+pub(crate) fn ecu_text(name: Name) -> String {
     format!(
         "manufacturer {}, function {}, instance {}, identity {}",
         name.manufacturer_code(),
@@ -388,37 +389,42 @@ fn details(ui: &mut egui::Ui, control: &Control<'_>) {
         Control::AddressClaimed(name)
         | Control::CannotClaim(name)
         | Control::CommandedAddress { name, .. } => {
-            ds::property_grid(ui, "j1939-name", |ui| {
-                for (label, value) in [
-                    ("NAME", format!("0x{:016X}", name.0)),
-                    ("Manufacturer", name.manufacturer_code().to_string()),
-                    ("Function", name.function().to_string()),
-                    ("Function instance", name.function_instance().to_string()),
-                    ("ECU instance", name.ecu_instance().to_string()),
-                    ("Identity number", name.identity_number().to_string()),
-                    ("Vehicle system", name.vehicle_system().to_string()),
-                    (
-                        "Vehicle system instance",
-                        name.vehicle_system_instance().to_string(),
-                    ),
-                    ("Industry group", name.industry_group().to_string()),
-                    (
-                        "Can change its address",
-                        if name.arbitrary_address_capable() {
-                            "Yes".to_owned()
-                        } else {
-                            "No".to_owned()
-                        },
-                    ),
-                ] {
-                    ui.label(label);
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
+            name_fields(ui, *name);
         }
         _ => {}
     }
+}
+
+/// All fields of a NAME.
+pub(crate) fn name_fields(ui: &mut egui::Ui, name: Name) {
+    ds::property_grid(ui, "j1939-name", |ui| {
+        for (label, value) in [
+            ("NAME", format!("0x{:016X}", name.0)),
+            ("Manufacturer", name.manufacturer_code().to_string()),
+            ("Function", name.function().to_string()),
+            ("Function instance", name.function_instance().to_string()),
+            ("ECU instance", name.ecu_instance().to_string()),
+            ("Identity number", name.identity_number().to_string()),
+            ("Vehicle system", name.vehicle_system().to_string()),
+            (
+                "Vehicle system instance",
+                name.vehicle_system_instance().to_string(),
+            ),
+            ("Industry group", name.industry_group().to_string()),
+            (
+                "Can change its address",
+                if name.arbitrary_address_capable() {
+                    "Yes".to_owned()
+                } else {
+                    "No".to_owned()
+                },
+            ),
+        ] {
+            ui.label(label);
+            ui.label(value);
+            ui.end_row();
+        }
+    });
 }
 
 #[cfg(test)]

@@ -783,3 +783,52 @@ fn repeated_holds_cannot_grow_the_frame_list() {
         next + 3 - MAX_TRANSFER_FRAMES as u64
     );
 }
+
+#[test]
+fn senders_and_address_changes_are_listed_without_a_name() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let observe = |monitor: &mut Monitor, event: &Observed<CanFrame>| {
+        let _ = monitor.observe(event, ms(event.id.sequence));
+    };
+    // Ordinary traffic lists its sender but claims nothing.
+    observe(&mut monitor, &frame(1, 0x0CF0_0400, &[0; 8]));
+    let mut own = frame(2, 0x18EA_FFF9, &[0xCA, 0xFE, 0]);
+    own.direction = EventDirection::Tx;
+    observe(&mut monitor, &own);
+    monitor.note_traffic(&frame(3, 0x0CF0_0400, &[0; 8]));
+    // Not J1939, no address, or another channel.
+    monitor.note_traffic(&frame(4, 0x1AF0_0407, &[0; 8]));
+    monitor.note_traffic(&frame(4, 0x18FE_CAFF, &[0; 8]));
+    let mut foreign = frame(4, 0x0CF0_0408, &[0; 8]);
+    foreign.channel = ChannelId::new(3);
+    monitor.note_traffic(&foreign);
+    let seen: Vec<_> = monitor
+        .senders()
+        .map(|(address, sender)| {
+            let ids = (sender.first.id.sequence, sender.last.id.sequence);
+            (address, sender.frames, ids, sender.received)
+        })
+        .collect();
+    assert_eq!(seen, [(0, 2, (1, 3), true), (0xF9, 1, (2, 2), false)]);
+    assert_eq!(monitor.claims().count(), 0);
+
+    // The same NAME moves from 0x10 to 0x20, repeats its claim and gives up.
+    let name = 0x8000_1234_5678_9ABC_u64;
+    let claim = |sequence, address: u32, name: u64| {
+        frame(sequence, 0x18EE_FF00 | address, &name.to_le_bytes())
+    };
+    observe(&mut monitor, &claim(5, 0x10, name));
+    assert_eq!(monitor.claim(0x10).unwrap().moved_from, None);
+    observe(&mut monitor, &claim(6, 0x20, name));
+    observe(&mut monitor, &claim(7, 0x20, name));
+    assert_eq!(monitor.claim(0x20).unwrap().moved_from, Some(0x10));
+    let left = monitor.departure(0x10).unwrap();
+    assert_eq!((left.name, left.moved_to), (Name(name), Some(0x20)));
+    observe(&mut monitor, &claim(8, 0xFE, name));
+    assert!(monitor.claim(0x20).is_none());
+    assert_eq!(monitor.departure(0x20).unwrap().moved_to, None);
+    // Another ECU takes the free address.
+    observe(&mut monitor, &claim(9, 0x10, name + 1));
+    assert!(monitor.departure(0x10).is_none());
+    assert_eq!(monitor.claim(0x10).unwrap().moved_from, None);
+}

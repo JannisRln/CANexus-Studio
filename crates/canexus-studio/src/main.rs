@@ -24,6 +24,7 @@ mod import;
 mod inspector_diff;
 mod j1939_frames;
 mod j1939_transport;
+mod j1939_widgets;
 mod measurement_keys;
 mod msg_timing;
 mod native_monitors;

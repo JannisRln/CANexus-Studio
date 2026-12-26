@@ -1,0 +1,563 @@
+//! J1939 Network Explorer and J1939 Diagnostics (DEV-046, REQ-J1939-007).
+//!
+//! Both widgets only read what the capture or replay worker has observed (see
+//! [`crate::j1939_transport`]). They send nothing, so opening, selecting and
+//! restoring them has no effect on the bus. Each instance has its own channel,
+//! ECU and filter.
+
+use canexus_core::{
+    event::ChannelId,
+    protocol_plugin::j1939::{
+        diagnostics::Snapshot as FaultList,
+        network::{Departure, Sender},
+        Claim, Dtc, Monitor,
+    },
+    time::EventTimestamp,
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ChromeKind, StatusKind},
+};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    capture::Snapshot,
+    j1939_frames::{ecu_text, lamp_fields, name_fields, LAMPS},
+    msg_timing::channel_text,
+    trace_format::{format_seconds, ViewContext},
+};
+
+pub(crate) const NETWORK_KIND: &str = "builtin.j1939.network";
+pub(crate) const DIAGNOSTICS_KIND: &str = "builtin.j1939.diagnostics";
+
+/// Number of ordinary ECU addresses; 0xFE and 0xFF belong to no ECU.
+const ADDRESSES: u8 = 0xFE;
+const MAX_SEARCH: usize = 128;
+/// Channels that can be chosen before anything was received.
+const CHANNELS: u32 = 8;
+
+/// Saved settings of one widget. They hold no received data.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct J1939View {
+    /// Zero-based channel number, as in the Trace.
+    channel: u32,
+    ecu: Option<u8>,
+    /// Diagnostics shows the previously active faults (DM2).
+    previous: bool,
+    search: String,
+    conflicts: bool,
+}
+
+impl J1939View {
+    pub(crate) fn valid(&self) -> bool {
+        self.ecu.is_none_or(|address| address < ADDRESSES)
+            && self.search.chars().count() <= MAX_SEARCH
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, kind: &str, snapshot: &Snapshot) {
+        design_system::native_scope(ui, |ui| {
+            if kind == NETWORK_KIND {
+                self.network(ui, snapshot);
+            } else {
+                self.diagnostics(ui, snapshot);
+            }
+        });
+    }
+
+    /// Copies the rows of the chosen channel.
+    fn rows(&self, snapshot: &Snapshot) -> Vec<Row> {
+        snapshot
+            .transfers
+            .with_nodes(ChannelId::new(self.channel), rows)
+            .unwrap_or_default()
+    }
+
+    fn channel_combo(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let observed = snapshot.transfers.j1939_channels();
+        ds::combo(
+            ui,
+            "j1939-channel",
+            "Channel",
+            &channel_text(self.channel),
+            |ui| {
+                let mut channels: Vec<_> = (0..CHANNELS)
+                    .chain(observed.iter().map(|channel| channel.get()))
+                    .chain([self.channel])
+                    .collect();
+                channels.sort_unstable();
+                channels.dedup();
+                for channel in channels {
+                    let mut text = channel_text(channel);
+                    if observed.contains(&ChannelId::new(channel)) {
+                        text.push_str(" \u{b7} J1939 seen");
+                    }
+                    if ui.selectable_label(self.channel == channel, text).clicked() {
+                        self.channel = channel;
+                    }
+                }
+            },
+        );
+    }
+
+    /// Explains why there are no rows.
+    fn nothing_seen(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let others: Vec<_> = snapshot
+            .transfers
+            .j1939_channels()
+            .into_iter()
+            .map(|channel| channel_text(channel.get()))
+            .collect();
+        let channel = channel_text(self.channel);
+        let text = if others.is_empty() {
+            format!(
+                "No J1939 messages on {channel} yet. Start the measurement or play a recording."
+            )
+        } else {
+            format!(
+                "No J1939 messages on {channel}. There are some on {}.",
+                others.join(", ")
+            )
+        };
+        ds::empty_state(ui, &text);
+    }
+
+    fn network(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            self.channel_combo(ui, snapshot);
+            ds::search_field_with_limit(
+                ui,
+                "j1939-search",
+                "Search ECUs",
+                &mut self.search,
+                "Address or NAME field",
+                MAX_SEARCH,
+            );
+            ds::checkbox(ui, &mut self.conflicts, "Conflicts only");
+        });
+        let rows = self.rows(snapshot);
+        if rows.is_empty() {
+            self.nothing_seen(ui, snapshot);
+            return;
+        }
+        let homeless = snapshot
+            .transfers
+            .with_nodes(ChannelId::new(self.channel), Monitor::last_cannot_claim)
+            .flatten();
+        let time = |timestamp: &EventTimestamp| time_text(snapshot, timestamp);
+        egui::ScrollArea::both()
+            .id_salt("j1939-network")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(claim) = homeless {
+                    ds::status(
+                        ui,
+                        StatusKind::Error,
+                        &format!(
+                            "An ECU found no free address at {} s: {}",
+                            time(&claim.observation.timestamp),
+                            ecu_text(claim.name)
+                        ),
+                    );
+                }
+                let shown: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.matches(&self.search))
+                    .filter(|row| !self.conflicts || row.contested())
+                    .collect();
+                if shown.is_empty() {
+                    ds::empty_state(ui, "No ECU matches the search and filter.");
+                    return;
+                }
+                ds::table(ui, "j1939-ecus", true, |ui| {
+                    for title in ["Address", "Status", "Last message (s)", "Messages", "ECU"] {
+                        ds::table_header(ui, title);
+                    }
+                    ui.end_row();
+                    for row in &shown {
+                        self.address_cell(ui, row.address);
+                        let (kind, status) = row.status();
+                        ds::status(ui, kind, &status);
+                        ds::table_number(
+                            ui,
+                            row.sender.map_or_else(
+                                || "\u{2014}".to_owned(),
+                                |sender| time(&sender.last.timestamp),
+                            ),
+                        );
+                        ds::table_number(
+                            ui,
+                            row.sender.map_or(0, |sender| sender.frames).to_string(),
+                        );
+                        ui.label(row.name_text());
+                        ui.end_row();
+                    }
+                });
+                if let Some(row) = shown.iter().find(|row| self.ecu == Some(row.address)) {
+                    ui.separator();
+                    row.details(ui, &time);
+                }
+            });
+    }
+
+    fn address_cell(&mut self, ui: &mut egui::Ui, address: u8) {
+        let selected = self.ecu == Some(address);
+        let text = egui::RichText::new(format!("0x{address:02X}")).monospace();
+        if ui.selectable_label(selected, text).clicked() {
+            self.ecu = (!selected).then_some(address);
+        }
+    }
+
+    fn diagnostics(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let rows = self.rows(snapshot);
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            self.channel_combo(ui, snapshot);
+            let selected = self
+                .ecu
+                .map_or_else(|| "All".to_owned(), |address| format!("0x{address:02X}"));
+            ds::combo(ui, "j1939-ecu", "ECU", &selected, |ui| {
+                if ui.selectable_label(self.ecu.is_none(), "All").clicked() {
+                    self.ecu = None;
+                }
+                for row in &rows {
+                    let text = format!("0x{:02X} \u{b7} {}", row.address, row.name_text());
+                    if ui
+                        .selectable_label(self.ecu == Some(row.address), text)
+                        .clicked()
+                    {
+                        self.ecu = Some(row.address);
+                    }
+                }
+            });
+            if self.ecu.is_some() {
+                for (previous, label) in [(false, "Active (DM1)"), (true, "Previous (DM2)")] {
+                    if ui
+                        .selectable_label(self.previous == previous, label)
+                        .clicked()
+                    {
+                        self.previous = previous;
+                    }
+                }
+            }
+        });
+        if rows.is_empty() {
+            self.nothing_seen(ui, snapshot);
+            return;
+        }
+        egui::ScrollArea::both()
+            .id_salt("j1939-diagnostics")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.ecu {
+                Some(address) => self.fault_list(ui, snapshot, address),
+                None => self.fault_overview(ui, &rows),
+            });
+    }
+
+    /// One line per ECU that has sent a fault list.
+    fn fault_overview(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
+        if rows.iter().all(|row| row.faults == [None, None]) {
+            ds::empty_state(
+                ui,
+                "No fault lists yet. ECUs send active faults (DM1) on their own and \
+                 previous faults (DM2) only on request.",
+            );
+            return;
+        }
+        ds::table(ui, "j1939-faults-overview", true, |ui| {
+            for title in ["Address", "Active faults", "Previous faults", "ECU"] {
+                ds::table_header(ui, title);
+            }
+            ui.end_row();
+            for row in rows.iter().filter(|row| row.faults != [None, None]) {
+                self.address_cell(ui, row.address);
+                for faults in row.faults {
+                    let (kind, text) = match faults {
+                        None => (StatusKind::Neutral, "Not received".to_owned()),
+                        Some(count) if count.uncertain => (
+                            StatusKind::Warning,
+                            format!("{}, may be outdated", count.faults),
+                        ),
+                        Some(FaultCount { faults: 0, .. }) => {
+                            (StatusKind::Success, "None".to_owned())
+                        }
+                        Some(count) => (StatusKind::Error, count.faults.to_string()),
+                    };
+                    ds::status(ui, kind, &text);
+                }
+                ui.label(row.name_text());
+                ui.end_row();
+            }
+        });
+    }
+
+    fn fault_list(&self, ui: &mut egui::Ui, snapshot: &Snapshot, address: u8) {
+        let faults = snapshot
+            .transfers
+            .with_nodes(ChannelId::new(self.channel), |monitor| {
+                let ecu = monitor.diagnostics().ecu(address)?;
+                let list = if self.previous {
+                    &ecu.previously_active
+                } else {
+                    &ecu.active
+                };
+                list.as_ref().map(Faults::from)
+            })
+            .flatten();
+        let Some(faults) = faults else {
+            let text = if self.previous {
+                format!(
+                    "0x{address:02X} has not sent its previous faults (DM2). ECUs send them \
+                     only on request; the Interactive Generator can ask for them."
+                )
+            } else {
+                format!("0x{address:02X} has not sent active faults (DM1) yet.")
+            };
+            ds::empty_state(ui, &text);
+            return;
+        };
+        let kind = if self.previous { "previous" } else { "active" };
+        let (status, summary) = match faults.dtcs.len() {
+            0 => (StatusKind::Success, format!("No {kind} faults")),
+            1 => (StatusKind::Error, format!("1 {kind} fault")),
+            count => (StatusKind::Error, format!("{count} {kind} faults")),
+        };
+        ui.horizontal_wrapped(|ui| {
+            // An old list says nothing about the state now.
+            let status = if faults.uncertain {
+                StatusKind::Neutral
+            } else {
+                status
+            };
+            ds::status(ui, status, &summary);
+            ui.label(format!(
+                "received at {} s",
+                time_text(snapshot, &faults.received)
+            ));
+        });
+        if faults.uncertain {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "May be outdated: messages were lost or the address changed hands since",
+            );
+        }
+        ds::table(ui, "j1939-lamps", false, |ui| {
+            for title in ["Lamp", "Status", "Flashing"] {
+                ds::table_header(ui, title);
+            }
+            ui.end_row();
+            for (lamp, shift) in LAMPS {
+                let (status, flashing) = lamp_fields(faults.lamps, faults.flash, shift);
+                ui.label(lamp);
+                let kind = match status {
+                    "On" | "Error" => StatusKind::Warning,
+                    _ => StatusKind::Neutral,
+                };
+                ds::status(ui, kind, status);
+                ui.label(flashing);
+                ui.end_row();
+            }
+        });
+        if faults.dtcs.is_empty() {
+            return;
+        }
+        ui.separator();
+        ds::table(ui, "j1939-faults", true, |ui| {
+            for title in ["SPN", "FMI", "Occurrences"] {
+                ds::table_header(ui, title);
+            }
+            ui.end_row();
+            for fault in &faults.dtcs {
+                ds::table_number(ui, fault.spn.to_string());
+                ds::table_number(ui, fault.fmi.to_string());
+                ds::table_number(
+                    ui,
+                    fault
+                        .occurrence_count
+                        .map_or_else(|| "\u{2014}".to_owned(), |count| count.to_string()),
+                );
+                ui.end_row();
+            }
+        });
+    }
+}
+
+/// Seconds since the first frame, as in the Trace, to the millisecond. "~"
+/// marks a value that has no exact start.
+fn time_text(snapshot: &Snapshot, timestamp: &EventTimestamp) -> String {
+    let view = ViewContext {
+        origins: Some(&snapshot.time_origins),
+        ..ViewContext::default()
+    };
+    let (ns, exact) = view.relative_ns(timestamp);
+    let text = format_seconds(ns, 3);
+    if exact {
+        text
+    } else {
+        format!("~{text}")
+    }
+}
+
+/// Size and quality of one fault list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FaultCount {
+    faults: usize,
+    uncertain: bool,
+}
+
+/// Copy of one fault list.
+struct Faults {
+    received: EventTimestamp,
+    lamps: u8,
+    flash: u8,
+    uncertain: bool,
+    dtcs: Vec<Dtc>,
+}
+
+impl From<&FaultList> for Faults {
+    fn from(list: &FaultList) -> Self {
+        Self {
+            received: list.last.timestamp,
+            lamps: list.lamps,
+            flash: list.flash,
+            uncertain: list.uncertain,
+            dtcs: list.dtcs().to_vec(),
+        }
+    }
+}
+
+/// What is known about one source address.
+#[derive(Clone, Debug)]
+struct Row {
+    address: u8,
+    sender: Option<Sender>,
+    claim: Option<Claim>,
+    departure: Option<Departure>,
+    /// Active and previously active faults.
+    faults: [Option<FaultCount>; 2],
+}
+
+fn rows(monitor: &Monitor) -> Vec<Row> {
+    (0..ADDRESSES)
+        .filter_map(|address| {
+            let count = |list: &Option<FaultList>| {
+                list.as_ref().map(|list| FaultCount {
+                    faults: list.dtcs().len(),
+                    uncertain: list.uncertain,
+                })
+            };
+            let ecu = monitor.diagnostics().ecu(address);
+            let row = Row {
+                address,
+                sender: monitor.sender(address),
+                claim: monitor.claim(address),
+                departure: monitor.departure(address),
+                faults: ecu.map_or([None, None], |ecu| {
+                    [count(&ecu.active), count(&ecu.previously_active)]
+                }),
+            };
+            // Claims and fault lists come from frames of the same address.
+            row.sender.is_some().then_some(row)
+        })
+        .collect()
+}
+
+impl Row {
+    fn contested(&self) -> bool {
+        self.claim.is_some_and(|claim| claim.contested)
+    }
+
+    fn name_text(&self) -> String {
+        match (self.claim, self.departure) {
+            (Some(claim), _) if claim.contested => "Several ECUs".to_owned(),
+            (Some(claim), _) => ecu_text(claim.name),
+            (None, Some(_)) => "Unknown since the address change".to_owned(),
+            (None, None) => "Unknown, no address claim seen".to_owned(),
+        }
+    }
+
+    /// The most important thing to know about the address.
+    fn status(&self) -> (StatusKind, String) {
+        if self.sender.is_some_and(|sender| !sender.received) {
+            return (StatusKind::Info, "Sent by CANexus".to_owned());
+        }
+        match (self.claim, self.departure) {
+            (Some(claim), _) if claim.contested => {
+                (StatusKind::Error, "Address conflict".to_owned())
+            }
+            (Some(claim), _) if claim.uncertain => {
+                (StatusKind::Warning, "Claim may be outdated".to_owned())
+            }
+            (
+                Some(Claim {
+                    moved_from: Some(old),
+                    ..
+                }),
+                _,
+            ) => (StatusKind::Success, format!("Claimed, was 0x{old:02X}")),
+            (Some(_), _) => (StatusKind::Success, "Claimed".to_owned()),
+            (
+                None,
+                Some(Departure {
+                    moved_to: Some(new),
+                    ..
+                }),
+            ) => (StatusKind::Neutral, format!("Moved to 0x{new:02X}")),
+            (None, Some(_)) => (StatusKind::Warning, "Gave up its address".to_owned()),
+            (None, None) => (StatusKind::Neutral, "Sends without claim".to_owned()),
+        }
+    }
+
+    fn matches(&self, search: &str) -> bool {
+        let text = format!(
+            "0x{:02X} {} {}",
+            self.address,
+            self.status().1,
+            self.name_text()
+        )
+        .to_lowercase();
+        search
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| text.contains(word))
+    }
+
+    fn details(&self, ui: &mut egui::Ui, time: &dyn Fn(&EventTimestamp) -> String) {
+        ui.strong(format!("ECU 0x{:02X}", self.address));
+        if let Some(departure) = self.departure {
+            let at = time(&departure.observation.timestamp);
+            let to = departure.moved_to.map_or_else(
+                || "found no free address".to_owned(),
+                |address| format!("claimed 0x{address:02X}"),
+            );
+            ui.label(format!("{} {to} at {at} s", ecu_text(departure.name)));
+        }
+        let Some(claim) = self.claim else {
+            ui.label("No address claim seen, so the ECU behind this address is not known.");
+            return;
+        };
+        ui.label(format!(
+            "Last address claim at {} s",
+            time(&claim.observation.timestamp)
+        ));
+        if claim.contested {
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "Another ECU also claimed this address. The NAME is the one of the last claim.",
+            );
+        }
+        if claim.uncertain {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Messages were lost since; a later claim may be missing",
+            );
+        }
+        name_fields(ui, claim.name);
+    }
+}
+
+#[cfg(test)]
+mod tests;

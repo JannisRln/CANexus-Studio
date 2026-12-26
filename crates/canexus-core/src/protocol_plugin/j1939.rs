@@ -7,8 +7,13 @@ pub mod control;
 pub mod dbc;
 pub mod diagnostics;
 pub mod live;
+pub mod network;
 pub mod request;
 
+use self::{
+    network::{Departure, Sender, Senders},
+    request::NULL_ADDRESS,
+};
 use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
 use crate::{
     can::{CanFormat, CanFrame, CanId},
@@ -454,6 +459,8 @@ pub struct Claim {
     pub contested: bool,
     /// Capture loss may have hidden a claim or departure.
     pub uncertain: bool,
+    /// Address that the same NAME had claimed before.
+    pub moved_from: Option<u8>,
 }
 
 struct Transfer {
@@ -492,6 +499,8 @@ pub struct Monitor {
     expired_total: u64,
     claims: [Option<Claim>; 254],
     cannot_claim: Option<Claim>,
+    departures: BTreeMap<u8, Departure>,
+    senders: Senders,
     diagnostics: diagnostics::Inventory,
 }
 
@@ -529,6 +538,8 @@ impl Monitor {
             expired_total: 0,
             claims: [None; 254],
             cannot_claim: None,
+            departures: BTreeMap::new(),
+            senders: Senders::default(),
             diagnostics: diagnostics::Inventory::default(),
         })
     }
@@ -551,6 +562,35 @@ impl Monitor {
         self.cannot_claim
     }
 
+    /// The ECU that last gave up `address`, until another one claims it.
+    pub fn departure(&self, address: u8) -> Option<Departure> {
+        self.departures.get(&address).copied()
+    }
+
+    /// Traffic seen with the source address `address`.
+    pub fn sender(&self, address: u8) -> Option<Sender> {
+        self.senders.get(address)
+    }
+
+    /// Every source address with traffic, in ascending order.
+    pub fn senders(&self) -> impl Iterator<Item = (u8, Sender)> + '_ {
+        self.senders.iter()
+    }
+
+    /// Counts a frame that needs no decoding, instead of
+    /// [`observe`](Self::observe). It ends no transfer and has no effect on
+    /// the order of observations.
+    pub fn note_traffic(&mut self, event: &Observed<CanFrame>) {
+        let flags = event.value.flags();
+        if event.id.source == self.config.source
+            && event.channel == self.config.channel
+            && flags.format == CanFormat::Classic
+            && !flags.remote
+        {
+            self.senders.observe(event);
+        }
+    }
+
     /// Returns bounded, last-observed diagnostic evidence for this route.
     pub fn diagnostics(&self) -> &diagnostics::Inventory {
         &self.diagnostics
@@ -558,10 +598,21 @@ impl Monitor {
 
     fn observe_claim(&mut self, source: u8, name: Name, event: &Observed<CanFrame>) {
         // A NAME observed at a new address invalidates its old association.
+        let mut moved_from = None;
         for (address, entry) in self.claims.iter_mut().enumerate() {
             if address != usize::from(source) && entry.is_some_and(|claim| claim.name == name) {
                 *entry = None;
-                self.diagnostics.invalidate_address(address as u8);
+                let address = address as u8;
+                self.diagnostics.invalidate_address(address);
+                self.departures.insert(
+                    address,
+                    Departure {
+                        name,
+                        moved_to: (source != NULL_ADDRESS).then_some(source),
+                        observation: event.into(),
+                    },
+                );
+                moved_from = Some(address);
             }
         }
         let mut claim = Claim {
@@ -569,13 +620,19 @@ impl Monitor {
             observation: event.into(),
             contested: false,
             uncertain: false,
+            moved_from,
         };
         if source == 254 {
             self.cannot_claim = Some(claim);
             return;
         }
+        self.departures.remove(&source);
         let slot = &mut self.claims[usize::from(source)];
         if let Some(previous) = slot {
+            // A repeated claim is not another move.
+            if previous.name == name {
+                claim.moved_from = previous.moved_from;
+            }
             claim.contested = !previous.uncertain && (previous.contested || previous.name != name);
             if previous.name != name {
                 self.diagnostics.invalidate_address(source);
@@ -716,6 +773,7 @@ impl Monitor {
         if header.pgn.raw() & 0x20000 != 0 {
             return Ok(Outcome::Ignored);
         }
+        self.senders.observe(event);
         if header.source == 255 || (header.source == 254 && header.pgn.raw() != ADDRESS_CLAIM) {
             return Err(Error::InvalidSource);
         }
