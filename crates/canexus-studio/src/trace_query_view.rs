@@ -219,8 +219,9 @@ struct SpecKey {
     keep_last: bool,
     /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
     dbc: Vec<(u64, bool, crate::dbc_library::ChannelScope)>,
-    /// XCP routes, under the same condition.
+    /// XCP routes, under the same condition or while their frames are hidden.
     xcp: crate::xcp_names::XcpNames,
+    hide_xcp: bool,
     max_results: usize,
     first_visible: u64,
 }
@@ -401,6 +402,7 @@ impl ViewQuery {
             || controls.sort == Column::Name
             || !controls.signal.trim().is_empty()
             || input.controls.groups.active();
+        let hide_xcp = input.controls.leaves_out_xcp();
         SpecKey {
             mode: input.mode,
             keep_last: input.follow_tail,
@@ -411,7 +413,8 @@ impl ViewQuery {
             } else {
                 Vec::new()
             },
-            xcp: if name_used {
+            hide_xcp,
+            xcp: if name_used || hide_xcp {
                 input.controls.xcp.clone()
             } else {
                 Default::default()

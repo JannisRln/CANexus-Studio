@@ -310,13 +310,17 @@ fn controller_status(state: Option<BusState>) -> StatusKind {
 /// Counters and controller state per channel, also in System Diagnostics:
 /// a row per channel if that fits, else a column per channel.
 pub(crate) fn channel_table(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
-    let wide = use_table(ui.available_width());
+    let width = ui.available_width();
+    let wide = use_table(width);
+    // The whole width, but at most what keeps a row readable as one line.
+    let columns = HEADERS.len() as f32;
+    let min_column = (width / columns - components::TABLE_COLUMN_GAP).clamp(0.0, 150.0);
     egui::ScrollArea::horizontal()
         .id_salt(("bus-statistics-channels", wide))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             if wide {
-                grid(ui, stats);
+                grid(ui, stats, min_column);
             } else {
                 channel_columns(ui, stats);
             }
@@ -581,7 +585,17 @@ fn message_timing(
         .show(ui, |ui| {
             components::table(ui, "message-timing-grid", true, |ui| {
                 for (column, header) in TimingColumn::ALL.into_iter().zip(TIMING_HEADERS) {
-                    if sort_header(ui, header, column, sort) {
+                    // The titles of numbers stand over their last digit.
+                    let clicked = match column {
+                        TimingColumn::Channel
+                        | TimingColumn::Message
+                        | TimingColumn::Id
+                        | TimingColumn::Timeout => sort_header(ui, header, column, sort),
+                        _ => {
+                            components::table_right(ui, |ui| sort_header(ui, header, column, sort))
+                        }
+                    };
+                    if clicked {
                         sort = sort.clicked(column);
                     }
                 }
@@ -680,16 +694,18 @@ fn timing_row(ui: &mut egui::Ui, row: &TimingRow) {
     ui.label(&*row.name)
         .on_hover_text(format!("Defined in {}", row.dbc));
     ui.monospace(msg_timing::id_text(row.id));
-    ui.monospace(msg_timing::ms_text(
-        row.expected.map(|cycle| cycle.as_nanos() as f64),
-    ));
-    ui.monospace(row.observations.to_string());
     let periods = row.periods;
-    ui.monospace(msg_timing::ms_text(periods.map(|p| p.mean_ns)));
-    ui.monospace(msg_timing::ms_text(periods.map(|p| p.minimum_ns)));
-    ui.monospace(msg_timing::ms_text(periods.map(|p| p.maximum_ns)));
-    ui.monospace(msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())));
-    ui.monospace(msg_timing::deviation_text(row.mean_error_ns));
+    for text in [
+        msg_timing::ms_text(row.expected.map(|cycle| cycle.as_nanos() as f64)),
+        row.observations.to_string(),
+        msg_timing::ms_text(periods.map(|p| p.mean_ns)),
+        msg_timing::ms_text(periods.map(|p| p.minimum_ns)),
+        msg_timing::ms_text(periods.map(|p| p.maximum_ns)),
+        msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())),
+        msg_timing::deviation_text(row.mean_error_ns),
+    ] {
+        components::table_number(ui, text);
+    }
     let kind = match row.state {
         TimeoutState::Exceeded => StatusKind::Error,
         TimeoutState::WithinLimit => StatusKind::Success,
@@ -706,22 +722,30 @@ fn timing_row(ui: &mut egui::Ui, row: &TimingRow) {
     }
 }
 
-fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
-    components::table(ui, "bus-statistics-grid", true, |ui| {
+fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot, min_column: f32) {
+    components::wide_table(ui, "bus-statistics-grid", true, min_column, |ui| {
         for header in HEADERS {
-            components::table_header(ui, header);
+            if matches!(header, "Channel" | "Bus state") {
+                components::table_header(ui, header);
+            } else {
+                components::table_right(ui, |ui| components::table_header(ui, header));
+            }
         }
         ui.end_row();
         for row in &stats.channels {
             ui.label(channel_name(row));
-            ui.monospace(fps_text(row.rx_fps));
-            ui.monospace(fps_text(row.tx_fps));
-            ui.monospace(row.rx_total.to_string());
-            ui.monospace(row.tx_total.to_string());
-            ui.monospace(error_frames(row));
-            ui.monospace(load_text(row.bus_load_percent));
+            for text in [
+                fps_text(row.rx_fps),
+                fps_text(row.tx_fps),
+                row.rx_total.to_string(),
+                row.tx_total.to_string(),
+                error_frames(row),
+                load_text(row.bus_load_percent),
+            ] {
+                components::table_number(ui, text);
+            }
             bus_state(ui, row);
-            ui.monospace(driver_overflows(row));
+            components::table_number(ui, driver_overflows(row));
             ui.end_row();
         }
     });

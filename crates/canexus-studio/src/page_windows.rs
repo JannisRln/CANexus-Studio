@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use canexus_project::{WorkspaceCommand, WorkspaceDefinition, MAX_WORKSPACE_PAGES};
+use canexus_project::{WorkspaceCommand, WorkspaceDefinition, WorkspacePage, MAX_WORKSPACE_PAGES};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -39,8 +39,7 @@ pub(crate) enum WindowCommand {
     /// Create an explicitly named empty page in an existing native window.
     CreatePage {
         window: u64,
-        id: String,
-        name: String,
+        page: Box<WorkspacePage>,
     },
     Select {
         window: u64,
@@ -233,7 +232,8 @@ impl WindowPlacement {
                         .map_err(|error| error.to_string())?;
                 }
             }
-            WindowCommand::CreatePage { window, id, name } => {
+            WindowCommand::CreatePage { window, page } => {
+                let id = page.id.clone();
                 let group = next
                     .groups
                     .iter_mut()
@@ -241,10 +241,7 @@ impl WindowPlacement {
                     .ok_or("Unknown destination window")?;
                 let root_active = draft.active_page().to_owned();
                 draft
-                    .apply(WorkspaceCommand::AddPage {
-                        id: id.clone(),
-                        name,
-                    })
+                    .apply(WorkspaceCommand::InsertPage { page })
                     .map_err(|error| error.to_string())?;
                 let (_, mut pages) = draft.clone().into_parts();
                 let page = pages
@@ -333,6 +330,20 @@ mod tests {
         .unwrap()
     }
 
+    fn new_page(id: &str) -> WorkspacePage {
+        WorkspacePage {
+            id: id.into(),
+            name: "New page".into(),
+            floating: false,
+            root: None,
+            widgets: Vec::new(),
+            nodes: Vec::new(),
+            floating_groups: Vec::new(),
+            minimized: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+
     #[test]
     fn detach_group_select_and_close_preserve_all_pages() {
         let mut model = model();
@@ -399,8 +410,7 @@ mod tests {
                     &mut model,
                     WindowCommand::CreatePage {
                         window,
-                        id: page.into(),
-                        name: "New page".into(),
+                        page: Box::new(new_page(page)),
                     },
                 )
                 .is_err());
@@ -412,8 +422,7 @@ mod tests {
                 &mut model,
                 WindowCommand::CreatePage {
                     window: id,
-                    id: "new-page".into(),
-                    name: "New page".into(),
+                    page: Box::new(new_page("new-page")),
                 },
             )
             .unwrap();
