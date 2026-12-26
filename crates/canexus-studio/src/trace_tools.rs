@@ -355,7 +355,9 @@ impl TraceTools {
     /// Row background of selected and matching rows, if any.
     pub(crate) fn row_fill(&self, key: u64, visuals: &egui::Visuals) -> Option<egui::Color32> {
         if self.selection.contains(key) {
-            Some(canexus_studio::design_system::theme_for(visuals).surface_container_highest)
+            Some(crate::trace_style::selected_fill(
+                &canexus_studio::design_system::theme_for(visuals),
+            ))
         } else if self.search.open && self.search.is_current(key) {
             Some(StatusKind::Warning.container(visuals).0)
         } else if self.search.open && self.search.is_match(key) {
@@ -1497,7 +1499,9 @@ mod tests {
             let visuals = &style.visuals;
             assert_eq!(
                 tools.row_fill(1, visuals),
-                Some(canexus_studio::design_system::theme_for(visuals).surface_container_highest)
+                Some(crate::trace_style::selected_fill(
+                    &canexus_studio::design_system::theme_for(visuals),
+                ))
             );
             assert_eq!(
                 tools.row_fill(2, visuals),

@@ -1084,6 +1084,8 @@ enum CellStyle {
     Value,
     /// Nothing changed; muted so changed signals stand out.
     Quiet,
+    /// A change, in the color of changed payload bytes.
+    Changed,
 }
 
 fn signal_cell(
@@ -1100,8 +1102,45 @@ fn signal_cell(
         CellStyle::Quiet => egui::RichText::new(text)
             .monospace()
             .color(ui.visuals().weak_text_color()),
+        CellStyle::Changed => egui::RichText::new(text)
+            .monospace()
+            .color(canexus_studio::design_system::theme_for(ui.visuals()).primary),
     };
     crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(hover);
+}
+
+/// Background, tree line and signal symbol before the cells of a child line,
+/// so that the lines of an expanded message read as one block.
+fn child_lead(ui: &mut egui::Ui, row_width: f32, signal: bool) {
+    let height = line_height(ui);
+    let size = egui::vec2(DISCLOSURE_WIDTH * 2.0, height);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let theme = canexus_studio::design_system::theme_for(ui.visuals());
+    // The gap below belongs to the block as well.
+    let gap = 1.0;
+    let row = egui::Rect::from_min_size(rect.min, egui::vec2(row_width, height + gap));
+    ui.painter().rect_filled(row, 0.0, theme.surface_container);
+    let x = rect.left() + DISCLOSURE_WIDTH / 2.0;
+    ui.painter().line_segment(
+        [egui::pos2(x, row.top()), egui::pos2(x, row.bottom())],
+        egui::Stroke::new(1.0, theme.outline),
+    );
+    if signal {
+        // One period of a wave.
+        let center = egui::pos2(x + DISCLOSURE_WIDTH, rect.center().y);
+        let wave = (0..=12_u8).map(|step| {
+            let phase = f32::from(step) / 12.0;
+            let y = -3.0 * (phase * std::f32::consts::TAU).sin();
+            center + egui::vec2(10.0 * phase - 5.0, y)
+        });
+        ui.painter().add(egui::Shape::line(
+            wave.collect(),
+            egui::Stroke::new(1.2, theme.on_surface_variant),
+        ));
+    }
 }
 
 /// Draws the visible child lines belonging to one merged item. The frame
@@ -1182,7 +1221,7 @@ pub(crate) fn draw_children(
             let id = ui.make_persistent_id(("signal-header", key));
             let builder = row_builder(ui, id);
             ui.scope_builder(builder, |ui| {
-                ui.add_space(DISCLOSURE_WIDTH * 2.0);
+                child_lead(ui, table.width, false);
                 for &(label, width) in &columns {
                     signal_cell(ui, width, height, label, label, CellStyle::Header);
                 }
@@ -1192,7 +1231,7 @@ pub(crate) fn draw_children(
         let id = ui.make_persistent_id(("signal-child", key, index));
         let builder = row_builder(ui, id);
         ui.scope_builder(builder, |ui| {
-            ui.add_space(DISCLOSURE_WIDTH * 2.0);
+            child_lead(ui, table.width, index < entries.len().min(MAX_CHILD_LINES));
             let line = text.get(index).map_or("", String::as_str);
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
@@ -1253,6 +1292,8 @@ pub(crate) fn draw_children(
                     // The current value always stays fully readable.
                     let delta = if unchanged {
                         CellStyle::Quiet
+                    } else if texts[2] != "Unknown" && !texts[2].starts_with("Unknown: ") {
+                        CellStyle::Changed
                     } else {
                         CellStyle::Value
                     };

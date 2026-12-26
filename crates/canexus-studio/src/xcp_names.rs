@@ -5,7 +5,7 @@
 //! answer. Nothing is decoded beyond that: the meaning of DAQ data and of a
 //! response depends on earlier frames that a Trace page may not contain.
 
-use crate::trace_format::FrameName;
+use crate::{trace_format::FrameName, trace_style::RowKind};
 use std::{ops::Deref, sync::Arc};
 
 use canexus_core::{
@@ -70,7 +70,14 @@ pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Optio
             _ => "DAQ",
         },
     };
-    Some(FrameName::xcp(&route.ecu, packet))
+    let kind = match (event.value.data(), command) {
+        // Code 0 answers SYNCH and reports no failure.
+        ([0xfe, code, ..], false) if *code != 0 => RowKind::XcpError,
+        ([0xfe], false) => RowKind::XcpError,
+        ([0..=0xbf, ..], true) | ([0..=0xfb, ..], false) => RowKind::XcpData,
+        _ => RowKind::Xcp,
+    };
+    Some(FrameName::xcp(&route.ecu, packet, kind))
 }
 
 /// Command names of ASAM MCD-1 XCP; the packet identifier selects them.
@@ -210,9 +217,45 @@ pub(crate) mod tests {
         assert_eq!(text(0x7f1, &[0, 1, 2]).as_deref(), Some("demo_ecu DAQ"));
         assert_eq!(text(0x7f1, &[]), None, "an empty frame is no XCP packet");
         assert_eq!(text(0x7f2, &[0xff]), None);
+        let kind = |id, data: &[u8]| name(&routes, &frame(id, data, 1)).map(|name| name.kind());
+        assert_eq!(kind(0x7f0, &[0xff, 0]), Some(RowKind::Xcp));
+        assert_eq!(kind(0x7f0, &[0x01]), Some(RowKind::XcpData));
+        assert_eq!(kind(0x7f1, &[0xff, 4]), Some(RowKind::Xcp));
+        assert_eq!(kind(0x7f1, &[0xfe, 0x24]), Some(RowKind::XcpError));
+        assert_eq!(kind(0x7f1, &[0xfe]), Some(RowKind::XcpError));
+        assert_eq!(
+            kind(0x7f1, &[0xfe, 0]),
+            Some(RowKind::Xcp),
+            "the answer to SYNCH is no failure"
+        );
+        assert_eq!(kind(0x7f1, &[0, 1, 2]), Some(RowKind::XcpData));
         let mut other = frame(0x7f0, &[0xff], 1);
         other.channel = ChannelId::new(1);
         assert_eq!(name(&routes, &other), None, "same ID on another channel");
+    }
+
+    #[test]
+    fn diagnostic_frames_are_separated_by_role_and_result() {
+        let ctx = ViewContext::default();
+        let kind = |id, data: &[u8]| ctx.row_kind(&frame(id, data, 1));
+        assert_eq!(
+            kind(0x7e0, &[3, 0x22, 0xf1, 0x90]),
+            RowKind::DiagnosticRequest
+        );
+        assert_eq!(
+            kind(0x7e8, &[5, 0x62, 0xf1, 0x90, 1, 2]),
+            RowKind::DiagnosticResponse
+        );
+        assert_eq!(
+            kind(0x7e8, &[3, 0x7f, 0x22, 0x78]),
+            RowKind::DiagnosticPending
+        );
+        assert_eq!(
+            kind(0x7e8, &[3, 0x7f, 0x22, 0x33]),
+            RowKind::DiagnosticNegative
+        );
+        assert_eq!(kind(0x7e0, &[0x30, 0, 0]), RowKind::Transport);
+        assert_eq!(kind(0x123, &[1, 2]), RowKind::Raw);
     }
 
     #[test]

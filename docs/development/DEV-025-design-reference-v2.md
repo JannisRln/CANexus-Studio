@@ -267,3 +267,16 @@ windows the row wraps; a label stays with its field. Record has no ellipsis beca
 
 Headless checks cover 740 and 1260 points. Xvfb views covered dark compact and light comfortable at 1440×900 and light
 comfortable at 760 points. Native Windows, DPI and assistive technology qualification remain open.
+
+### DEV-025 Trace row colors and symbols
+
+`trace_style.rs` maps the typed interpretation of a row to one of 13 kinds, each with its own outline and explanation
+on hover. Colors come from the V2 roles: `primary` for requests, `success`, `warning` and `error` for the result of an
+exchange and for bus events, `on-surface-variant` for supporting traffic. The background is `surface-container-lowest`
+mixed with `error-container` for failures, with `primary` (light) or `primary-container` (dark) for the selection and
+with a signal hue for messages the user has colored. The lines of an expanded message share one background, a tree line
+and a signal symbol.
+
+A unit test checks a contrast of at least 4.5:1 for every text color on every row background in both themes. Xvfb views
+covered dark and light, compact, at 1440×900. Comfortable density, native Windows, DPI and assistive technology
+qualification remain open, and color vision was not tested; the symbols and texts do not depend on color.

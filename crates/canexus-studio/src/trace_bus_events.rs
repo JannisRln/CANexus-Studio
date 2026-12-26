@@ -32,6 +32,7 @@ use crate::{
     trace_controls::{Column, ModeControls},
     trace_format::{direction_name, time_provenance_lines, TimeMode, ViewContext},
     trace_projection::{TraceMode, TraceRow},
+    trace_style::RowKind,
 };
 
 /// Per-Trace-view state of bus-event display. Independent per view.
@@ -841,20 +842,20 @@ fn channel_text(event: &Observed<CanBusEvent>) -> String {
     }
 }
 
-fn color(ui: &egui::Ui, event: &CanBusEvent) -> egui::Color32 {
+/// Symbol and color of a bus-event row.
+pub(crate) fn row_kind(event: &CanBusEvent) -> RowKind {
     match event {
-        event if event.is_error() => StatusKind::Error.foreground(ui.visuals()),
+        event if event.is_error() => RowKind::BusError,
         CanBusEvent::StateChange {
             state: CanBusState::ErrorActive,
             ..
-        } => StatusKind::Success.foreground(ui.visuals()),
-        _ => StatusKind::Warning.foreground(ui.visuals()),
+        } => RowKind::BusActive,
+        _ => RowKind::BusWarning,
     }
 }
 
 /// Draws one bus-event row aligned with the visible columns; returns whether
-/// it was clicked. Rows are italic and coloured so they cannot be mistaken
-/// for frames; unrelated columns show a dash.
+/// it was clicked. Symbol and color separate the rows from frames; unrelated columns show a dash.
 pub(crate) fn draw_row(
     ui: &mut egui::Ui,
     event: &Observed<CanBusEvent>,
@@ -868,9 +869,10 @@ pub(crate) fn draw_row(
         projected_time,
         count,
     } = presentation;
-    let tint = color(ui, &event.value);
+    let theme = canexus_studio::design_system::theme_for(ui.visuals());
+    let tint = row_kind(&event.value).text_color(&theme);
     let height = crate::trace_signals::line_height(ui);
-    let text = |value: String| egui::RichText::new(value).italics().color(tint);
+    let text = |value: String| egui::RichText::new(value).color(tint);
     let description = match count {
         Some(count) => format!("{} × {count} (retained)", event.value.describe()),
         None => event.value.describe(),

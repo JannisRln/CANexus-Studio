@@ -12,6 +12,7 @@ use crate::trace_pins::{self, SignalPin};
 use crate::trace_profile::{self, SummaryChoice, SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
+use crate::trace_style::{self, ColoredMessage};
 use crate::xcp_names::XcpNames;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -132,6 +133,8 @@ pub(crate) struct TraceControls {
     pub(crate) pins: Vec<SignalPin>,
     /// Per-message summary signals of this view (REQ-TRACE-063).
     pub(crate) choices: Vec<SummaryChoice>,
+    /// Messages the user gave a row color in this view (REQ-TRACE-016).
+    pub(crate) colors: Vec<ColoredMessage>,
     /// Hidden columns of the fixed-column profiles (REQ-TRACE-072).
     pub(crate) layouts: Vec<trace_profile::ProfileLayout>,
     /// Fixed rows whose newest frame changed are tinted for this many
@@ -191,6 +194,9 @@ pub(crate) struct TracePreferences {
     /// Per-message summary signal choices.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) summary_signals: Vec<SummaryChoice>,
+    /// Row colors of messages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) message_colors: Vec<ColoredMessage>,
     /// Per-profile column layouts of Semantic, Combined and Raw.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) profile_columns: Vec<trace_profile::ProfileLayout>,
@@ -233,6 +239,7 @@ impl Default for TracePreferences {
             provider: None,
             pins: Vec::new(),
             summary_signals: Vec::new(),
+            message_colors: Vec::new(),
             profile_columns: Vec::new(),
             change_highlight_s: None,
             change_highlight_ms: None,
@@ -351,6 +358,7 @@ impl TraceControls {
             provider: self.provider.clone(),
             pins: self.pins.clone(),
             summary_signals: self.choices.clone(),
+            message_colors: self.colors.clone(),
             profile_columns: self.layouts.clone(),
             change_highlight_s: None,
             change_highlight_ms: self.highlight_ms,
@@ -388,6 +396,7 @@ impl TraceControls {
             .filter(|binding| binding.validate().is_ok());
         self.pins = trace_pins::sanitize(preferences.pins);
         self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
+        self.colors = trace_style::sanitize_colors(preferences.message_colors);
         self.layouts = trace_profile::sanitize_layouts(preferences.profile_columns);
         self.highlight_ms = preferences
             .change_highlight_ms
@@ -1862,6 +1871,14 @@ mod tests {
         restored.restore_preferences(chosen);
         assert_eq!(restored.choices.len(), 1);
         assert_eq!(restored.preferences().summary_signals, restored.choices);
+        // Row colors persist per view, one per message.
+        let colored: TracePreferences = serde_json::from_str(
+            r#"{"message_colors":[{"channel":0,"id":256,"extended":false,"color":"amber"},{"channel":0,"id":256,"extended":false,"color":"cyan"}]}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(colored);
+        assert_eq!(restored.colors.len(), 1);
+        assert_eq!(restored.preferences().message_colors, restored.colors);
         // Per-profile column layouts persist per view and are validated;
         // files without them keep their saved form.
         assert!(

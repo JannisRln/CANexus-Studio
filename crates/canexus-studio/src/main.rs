@@ -76,6 +76,7 @@ mod trace_query_view;
 mod trace_search;
 mod trace_signal_filter;
 mod trace_signals;
+mod trace_style;
 mod trace_tools;
 mod trace_unseen;
 mod trace_values;
@@ -273,6 +274,8 @@ struct Trace {
     diff_reference: Option<Observed<CanFrame>>,
     /// Presentation-time change highlight state of the Fixed rows.
     change_marks: trace_change_marks::ChangeMarks,
+    /// Payloads shown last in Fixed rows, to emphasize changed bytes.
+    shown_payloads: trace_style::ShownPayloads,
     /// Bus-event display state of this view (REQ-TRACE-019).
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
@@ -342,6 +345,7 @@ impl Default for Trace {
             selected_in: TraceMode::Chronological,
             diff_reference: None,
             change_marks: trace_change_marks::ChangeMarks::default(),
+            shown_payloads: trace_style::ShownPayloads::default(),
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
@@ -499,6 +503,7 @@ impl Trace {
         self.bus_events.selected = None;
         self.tools.selection.reset();
         self.change_marks.clear();
+        self.shown_payloads.clear();
         self.expansion.clear();
         self.query.reset();
         self.page_anchor = SequenceAnchor::Latest;
@@ -2955,8 +2960,13 @@ impl Panels<'_> {
             // Virtual row content must not inherit the taller toolbar control minimum.
             ui.spacing_mut().interact_size.y = line_height;
             ui.horizontal(|ui| {
-                // Aligns the headers with the disclosure cell of each row.
-                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
+                // Aligns the headers with the disclosure and symbol cells of
+                // each row.
+                let (lead, _) = ui.allocate_exact_size(
+                    egui::vec2(trace_style::LEAD_WIDTH, line_height),
+                    egui::Sense::hover(),
+                );
+                paint_header_fill(ui, lead);
                 let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
                 stretch_columns(&mut header_columns, viewport);
                 let visible: Vec<_> = header_columns.iter().map(|&(column, _, _)| column).collect();
@@ -2999,12 +3009,19 @@ impl Panels<'_> {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
                     paint_trace_header(ui, &header, background, sorted, descending);
+                    let filter_shown = column.filterable()
+                        && (active_filter
+                            || header.has_focus()
+                            || ui.rect_contains_pointer(header.rect)
+                            || header.rect.width() >= HEADER_FILTER_SHOWN_FROM);
                     let areas = trace_header_areas(
-                        header.rect, column_align(column), column.filterable(), active_filter, sorted,
+                        header.rect, column_align(column), filter_shown, sorted,
                     );
                     paint_trace_header_label(ui, areas.label, &label, column);
                     let filter_clicked = column.filterable()
-                        && trace_header_filter(ui, &header, areas.filter, &label, active_filter);
+                        && trace_header_filter(
+                            ui, &header, areas.filter, &label, (filter_shown, active_filter),
+                        );
                     header.clone().on_hover_text(if column.sortable() {
                         format!(
                             "{}Click to sort; funnel, right-click or Shift+F10 to filter",
@@ -3241,7 +3258,7 @@ impl Panels<'_> {
                     ui.allocate_ui(egui::vec2(viewport, line_height), |ui| {
                         ui.add_space(line_height);
                         ui.horizontal(|ui| {
-                            ui.add_space(trace_signals::DISCLOSURE_WIDTH);
+                            ui.add_space(trace_style::LEAD_WIDTH);
                             ds::empty_state(ui, hint);
                         });
                     });
@@ -3270,7 +3287,7 @@ impl Panels<'_> {
                     .any(|(column, _, _)| *column == Column::Change);
             let measurement_widgets = Rc::clone(&trace.measurement_widgets);
             let signal_table = trace_signals::SignalTable {
-                width: trace_signals::DISCLOSURE_WIDTH
+                width: trace_style::LEAD_WIDTH
                     + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
                 compare: compare_signals,
                 widgets: &measurement_widgets,
@@ -3357,11 +3374,14 @@ impl Panels<'_> {
                                 bus.id.sequence,
                             ));
                             let builder = trace_signals::row_builder(ui, row_id);
-                            ui.scope_builder(builder, |ui| {
+                            let background = ui.painter().add(egui::Shape::Noop);
+                            let scope = ui.scope_builder(builder, |ui| {
                                 ui.allocate_space(egui::vec2(
                                     trace_signals::DISCLOSURE_WIDTH,
                                     line_height,
                                 ));
+                                let kind = trace_bus_events::row_kind(&bus.value);
+                                kind.symbol(ui, line_height);
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -3400,7 +3420,20 @@ impl Panels<'_> {
                                     trace.bus_events.selected = Some(*bus);
                                     *inspector_source = *panel;
                                 }
+                                (selected, kind)
                             });
+                            let (selected, kind) = scope.inner;
+                            let rect = scope.response.rect;
+                            let fill = if selected {
+                                trace_style::paint_bar(ui, rect, theme.primary);
+                                trace_style::selected_fill(&theme)
+                            } else {
+                                kind.tint(&theme).unwrap_or_else(|| {
+                                    zebra_fill(&theme, this_item)
+                                })
+                            };
+                            ui.painter()
+                                .set(background, egui::Shape::rect_filled(rect, 0.0, fill));
                             continue;
                         }
                     };
@@ -3416,6 +3449,8 @@ impl Panels<'_> {
                         previous: frame_index.checked_sub(1).map(|i| rows[i].event.timestamp),
                         ..view
                     };
+                    let kind = view.row_kind(event);
+                    let color = trace_style::message_color(&trace.controls.colors, event);
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
                     let builder = trace_signals::row_builder(ui, row_id);
                     let background = ui.painter().add(egui::Shape::Noop);
@@ -3435,6 +3470,7 @@ impl Panels<'_> {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
                         }
+                        kind.symbol(ui, line_height);
                         for (index, &(column, _, width)) in row_columns.iter().enumerate() {
                             let is_anchor = index == anchor;
                             let cell = trace_cell(row, column, &view);
@@ -3462,6 +3498,7 @@ impl Panels<'_> {
                                 egui::RichText::new(&cell).color(ui.visuals().weak_text_color())
                             } else {
                                 egui::RichText::new(&cell)
+                                    .color(cell_color(&theme, column, kind, color.is_some()))
                             };
                             let text = if matches!(
                                 column,
@@ -3479,10 +3516,14 @@ impl Panels<'_> {
                             ) {
                                 text.font(design_system::TypographyRole::MonoMd.font())
                             } else if column == Column::Dir {
-                                text.color(match event.direction {
-                                    canexus_core::event::EventDirection::Rx => theme.primary,
-                                    canexus_core::event::EventDirection::Tx => theme.tertiary,
-                                })
+                                // Received is the ordinary case; what this
+                                // application sent stands out.
+                                match event.direction {
+                                    canexus_core::event::EventDirection::Rx => text,
+                                    canexus_core::event::EventDirection::Tx => {
+                                        text.color(theme.tertiary)
+                                    }
+                                }
                             } else if column == Column::Status {
                                 // The text carries the state; color only reinforces it.
                                 match cell.as_str() {
@@ -3521,6 +3562,24 @@ impl Panels<'_> {
                                 }
                                 response
                             } else {
+                                let bytes = if column == Column::Data {
+                                    let (changes, due) = if mode == TraceMode::Fixed {
+                                        trace.shown_payloads.changes(row, now)
+                                    } else {
+                                        (trace_style::previous_changes(row), None)
+                                    };
+                                    if let Some(due) = due {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_secs_f64(due),
+                                        );
+                                    }
+                                    trace_style::data_text(&cell, changes, &theme)
+                                } else {
+                                    None
+                                };
+                                let text = bytes
+                                    .filter(|_| !empty_data)
+                                    .map_or_else(|| text.into(), egui::WidgetText::from);
                                 aligned_cell(ui, width, line_height, text, column_align(column))
                             };
                             let response = if column == Column::Name {
@@ -3532,6 +3591,8 @@ impl Panels<'_> {
                                         ui.label(transfer.note(view.dbc, event));
                                     }
                                 })
+                            } else if empty_data {
+                                response
                             } else if matches!(
                                 column,
                                 Column::Data
@@ -3642,6 +3703,37 @@ for candidate in rows.iter().filter(|candidate| {
                                         ui.close();
                                     }
                                 }
+                                ui.menu_button("Row color", |ui| {
+                                    // A row of the selection stands for all selected rows.
+                                    let selection = &trace.tools.selection;
+                                    let in_selection = selection.contains(row.first_sequence);
+                                    let targets = rows.iter().filter(|candidate| {
+                                        if in_selection {
+                                            selection.contains(candidate.first_sequence)
+                                        } else {
+                                            candidate.first_sequence == row.first_sequence
+                                        }
+                                    });
+                                    if let Some(chosen) = message_color_menu(ui, color) {
+                                        let colors = &mut trace.controls.colors;
+                                        match chosen {
+                                            ColorChoice::Set(color) => {
+                                                for target in targets {
+                                                    trace_style::set_message_color(
+                                                        colors, target.event, color,
+                                                    );
+                                                }
+                                            }
+                                            ColorChoice::RemoveAll => colors.clear(),
+                                        }
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Color every row of this message in this view, in both \
+                                     display modes. Capture and other views stay unchanged.",
+                                );
                                 ui.separator();
                                 if ui.add(icon_button(ToolbarIcon::Copy, "Copy cell")).clicked() {
                                     ui.ctx().copy_text(cell.clone());
@@ -3802,27 +3894,37 @@ for candidate in rows.iter().filter(|candidate| {
                                 }
                             });
                         }
+                        selected
                     });
                     // A recent change tints the row in a neutral accent; it
                     // is information, not an alarm (REQ-TRACE-069).
                     let recent_change = highlight_ms
                         .is_some_and(|duration| trace.change_marks.highlighted(row, now, duration));
-                    let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        if recent_change {
-                            Some(theme.secondary_container)
-                        } else if ui.rect_contains_pointer(scope.response.rect) {
-                            Some(theme.surface_container_high)
-                        } else {
-                            Some(if this_item % 2 == 1 {
-                                theme.surface_container_low
+                    let rect = scope.response.rect;
+                    let selected = scope.inner
+                        || trace.tools.selection.contains(row.first_sequence);
+                    let fill = trace
+                        .tools
+                        .row_fill(row.first_sequence, ui.visuals())
+                        .or_else(|| selected.then(|| trace_style::selected_fill(&theme)))
+                        .or_else(|| recent_change.then_some(theme.secondary_container))
+                        .or_else(|| color.map(|color| color.tint(ui.visuals())))
+                        .or_else(|| kind.tint(&theme))
+                        .unwrap_or_else(|| {
+                            if ui.rect_contains_pointer(rect) {
+                                theme.surface_container_high
                             } else {
-                                theme.surface_container_lowest
-                            })
-                        }
-                    });
-                    if let Some(fill) = fill {
-                        ui.painter()
-                            .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
+                                zebra_fill(&theme, this_item)
+                            }
+                        });
+                    ui.painter()
+                        .set(background, egui::Shape::rect_filled(rect, 0.0, fill));
+                    // The color of the message stays visible on a selected row.
+                    let bar = color
+                        .map(|color| color.color(ui.visuals()))
+                        .or_else(|| selected.then_some(theme.primary));
+                    if let Some(bar) = bar {
+                        trace_style::paint_bar(ui, rect, bar);
                     }
                     let child = trace_signals::draw_children(
                         ui, item_lines, row, dbc, &mut trace.expansion, &signal_table,
@@ -3914,7 +4016,7 @@ fn trace_header_button(
 }
 
 /// From this width a filterable header always shows its funnel.
-const HEADER_FILTER_SHOWN_FROM: f32 = 72.0;
+const HEADER_FILTER_SHOWN_FROM: f32 = 84.0;
 
 struct TraceHeaderAreas {
     filter: egui::Rect,
@@ -3927,8 +4029,7 @@ struct TraceHeaderAreas {
 fn trace_header_areas(
     rect: egui::Rect,
     align: egui::Align,
-    filterable: bool,
-    active_filter: bool,
+    filter_shown: bool,
     sorted: bool,
 ) -> TraceHeaderAreas {
     const SORT_INDICATOR_WIDTH: f32 = 12.0;
@@ -3946,7 +4047,7 @@ fn trace_header_areas(
     if sorted {
         label.max.x -= SORT_INDICATOR_WIDTH;
     }
-    if filterable && (active_filter || rect.width() >= HEADER_FILTER_SHOWN_FROM) {
+    if filter_shown {
         if at_right {
             label.max.x = filter.left();
         } else {
@@ -4014,26 +4115,117 @@ fn paint_trace_header(
     }
 }
 
+/// Header background above the disclosure and symbol cells.
+fn paint_header_fill(ui: &egui::Ui, rect: egui::Rect) {
+    let theme = design_system::theme_for(ui.visuals());
+    ui.painter().rect_filled(rect, 0.0, theme.surface_container);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+}
+
+/// Background of an ordinary row.
+fn zebra_fill(theme: &design_system::ThemeTokens, item: usize) -> egui::Color32 {
+    if item % 2 == 1 {
+        theme.surface_container_low
+    } else {
+        theme.surface_container_lowest
+    }
+}
+
+/// Text color of one cell: the name and the meaning carry the color of the
+/// row, the values stay neutral and the technical details step back.
+fn cell_color(
+    theme: &design_system::ThemeTokens,
+    column: Column,
+    kind: trace_style::RowKind,
+    colored: bool,
+) -> egui::Color32 {
+    let row = kind.text_color(theme);
+    match column {
+        Column::Sequence
+        | Column::Channel
+        | Column::Dir
+        | Column::Format
+        | Column::Flags
+        | Column::Dlc
+        | Column::Length
+        | Column::Count => theme.on_surface_variant,
+        // Only the identifier stands in for the name of an undefined frame.
+        Column::Name if kind == trace_style::RowKind::Raw => theme.on_surface_variant,
+        // A message the user has colored is never supporting traffic.
+        _ if colored && row == theme.on_surface_variant => theme.on_surface,
+        Column::Name | Column::Interpretation => row,
+        _ if row == theme.on_surface_variant => row,
+        _ => theme.on_surface,
+    }
+}
+
+/// Choice in the Row color menu.
+enum ColorChoice {
+    Set(Option<trace_style::MessageColor>),
+    RemoveAll,
+}
+
+fn message_color_menu(
+    ui: &mut egui::Ui,
+    current: Option<trace_style::MessageColor>,
+) -> Option<ColorChoice> {
+    let mut chosen = None;
+    for color in trace_style::MessageColor::ALL {
+        // The indentation of the label holds the color swatch.
+        let response = ui
+            .add(
+                egui::Button::selectable(
+                    current == Some(color),
+                    format!("      {}", color.label()),
+                )
+                .right_text(""),
+            )
+            .accessible_name(color.label());
+        let center = response.rect.left_center() + egui::vec2(12.0, 0.0);
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(center, egui::Vec2::splat(10.0)),
+            2.0,
+            color.color(ui.visuals()),
+        );
+        if response.clicked() {
+            chosen = Some(ColorChoice::Set(Some(color)));
+        }
+    }
+    ui.separator();
+    if ui
+        .add_enabled(current.is_some(), egui::Button::new("No color"))
+        .clicked()
+    {
+        chosen = Some(ColorChoice::Set(None));
+    }
+    if ui
+        .button("Remove all row colors")
+        .on_hover_text("Remove the colors of all messages in this view")
+        .clicked()
+    {
+        chosen = Some(ColorChoice::RemoveAll);
+    }
+    chosen
+}
+
 /// Funnel of a filterable header (see [`trace_header_areas`]); returns whether it was
 /// clicked. It is a pointer target only: the header itself stays the single
 /// keyboard stop and opens the same editor with Shift+F10. A narrow column
-/// shows an idle funnel on hover only, so it never covers the title.
+/// shows an idle funnel on hover or focus only; the title then makes room.
 fn trace_header_filter(
     ui: &egui::Ui,
     header: &egui::Response,
     rect: egui::Rect,
     label: &str,
-    active: bool,
+    (shown, active): (bool, bool),
 ) -> bool {
     let response = ui.interact(rect, header.id.with("filter"), egui::Sense::CLICK);
     let visuals = ui.visuals();
     let hovered = response.contains_pointer();
-    if active
-        || hovered
-        || header.contains_pointer()
-        || header.has_focus()
-        || header.rect.width() >= HEADER_FILTER_SHOWN_FROM
-    {
+    if shown {
         let theme = design_system::theme_for(visuals);
         if hovered {
             ui.painter()
@@ -4422,8 +4614,7 @@ fn empty_data_marker(frame: &canexus_core::can::CanFrame) -> &'static str {
 /// Presentation only: the stored width is unchanged and wins whenever the
 /// columns are wider than the pane (then the table scrolls horizontally).
 fn stretch_columns(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
-    let used =
-        trace_signals::DISCLOSURE_WIDTH + columns.iter().map(|&(_, _, width)| width).sum::<f32>();
+    let used = trace_style::LEAD_WIDTH + columns.iter().map(|&(_, _, width)| width).sum::<f32>();
     let surplus = viewport - used;
     if !viewport.is_finite() || surplus <= 0.0 {
         return;
@@ -4439,10 +4630,25 @@ fn stretch_columns(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
         for (column, _, width) in columns {
             *width += surplus * share(*column) / total;
         }
-    } else if let Some(last) = columns.last_mut() {
-        last.2 += surplus;
+        return;
+    }
+    // Long diagnostic names need the space more than the empty end of the
+    // last column, which keeps most of it for long payloads.
+    let name = columns
+        .split_last_mut()
+        .and_then(|(_, others)| others.iter_mut().find(|column| column.0 == Column::Name))
+        .map_or(0.0, |name| {
+            let share = (surplus / 3.0).min(NAME_SURPLUS);
+            name.2 += share;
+            share
+        });
+    if let Some(last) = columns.last_mut() {
+        last.2 += surplus - name;
     }
 }
+
+/// Most points of spare pane width that the Name column takes.
+const NAME_SURPLUS: f32 = 160.0;
 
 /// Height available to inline Trace editors (filters, columns) above the table.
 ///
@@ -4454,8 +4660,7 @@ fn inline_editor_limit(available: f32) -> f32 {
 }
 
 /// Horizontal alignment shared by the header and the cells of `column`:
-/// quantities line up by digit, text starts at the left edge and short
-/// categories stay centered.
+/// quantities line up by digit and text starts at the left edge.
 fn column_align(column: Column) -> egui::Align {
     match column {
         Column::Time
@@ -4472,13 +4677,13 @@ fn column_align(column: Column) -> egui::Align {
         | Column::Change
         | Column::Reference
         | Column::Plugin { numeric: false, .. }
-        | Column::Data => egui::Align::Min,
-        Column::Sequence
+        | Column::Data
         | Column::Channel
         | Column::Dir
         | Column::Format
         | Column::Flags
-        | Column::Status => egui::Align::Center,
+        | Column::Status => egui::Align::Min,
+        Column::Sequence => egui::Align::Center,
     }
 }
 
@@ -4541,13 +4746,13 @@ fn anchor_cell(
 fn paint_cell_text(
     ui: &egui::Ui,
     rect: egui::Rect,
-    text: egui::RichText,
+    text: impl Into<egui::WidgetText>,
     align: egui::Align,
 ) -> String {
     let inset = design_system::Spacing::GutterSm
         .points()
         .min(rect.width() / 4.0);
-    let galley = egui::WidgetText::from(text).into_galley(
+    let galley = text.into().into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
         (rect.width() - 2.0 * inset).max(0.0),
@@ -4573,7 +4778,7 @@ fn aligned_cell(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
-    text: egui::RichText,
+    text: impl Into<egui::WidgetText>,
     align: egui::Align,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::CLICK);
@@ -9598,8 +9803,10 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
         self.comparison_trace.diff_reference = None;
-        self.trace.change_marks.clear();
-        self.comparison_trace.change_marks.clear();
+        for trace in [&mut self.trace, &mut self.comparison_trace] {
+            trace.change_marks.clear();
+            trace.shown_payloads.clear();
+        }
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
         self.trace.tools.reset_session();
@@ -11145,7 +11352,7 @@ mod tests {
                 for sorted in [false, true] {
                     let rect =
                         egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(width, 20.0));
-                    let areas = trace_header_areas(rect, align, true, false, sorted);
+                    let areas = trace_header_areas(rect, align, true, sorted);
                     assert!(rect.contains_rect(areas.filter) && rect.contains_rect(areas.label));
                     assert!(
                         areas.filter.right() <= areas.label.left()
@@ -11264,7 +11471,7 @@ mod tests {
 
     #[test]
     fn last_trace_column_fills_the_pane_without_shrinking() {
-        let base = trace_signals::DISCLOSURE_WIDTH;
+        let base = trace_style::LEAD_WIDTH;
         let mut columns = vec![
             (Column::Sequence, "Sequence", 100.0),
             (Column::Data, "Data", 82.0),
@@ -11280,6 +11487,12 @@ mod tests {
         assert_eq!(wide[1].2, 500.0);
         let mut empty: Vec<(Column, &'static str, f32)> = Vec::new();
         stretch_columns(&mut empty, 800.0);
+        // A Name column takes a bounded part of the spare width.
+        for (spare, name, data) in [(90.0, 130.0, 160.0), (900.0, 260.0, 840.0)] {
+            let mut named = vec![(Column::Name, "Name", 100.0), (Column::Data, "Data", 100.0)];
+            stretch_columns(&mut named, base + 200.0 + spare);
+            assert_eq!((named[0].2, named[1].2), (name, data));
+        }
         stretch_columns(&mut wide, f32::INFINITY);
         assert_eq!(wide[1].2, 500.0);
     }
@@ -15201,7 +15414,7 @@ mod tests {
 
     #[test]
     fn semantic_text_columns_share_the_spare_pane_width() {
-        let base = trace_signals::DISCLOSURE_WIDTH;
+        let base = trace_style::LEAD_WIDTH;
         let mut columns = vec![
             (Column::Interpretation, "Interpretation", 300.0),
             (Column::Change, "Change", 200.0),
@@ -15242,6 +15455,27 @@ mod tests {
         assert_eq!(columns.len(), 1);
         // The standalone fixture keeps its sequence numbers.
         assert!(workspace_layout::TraceColumns::fixture().visible(Column::Sequence));
+    }
+
+    #[test]
+    fn cell_colors_follow_the_kind_and_the_choice_of_the_user() {
+        use trace_style::RowKind;
+        let theme = design_system::theme_for(&egui::Visuals::light());
+        let color = |column, kind, colored| cell_color(&theme, column, kind, colored);
+        let quiet = theme.on_surface_variant;
+        for column in [Column::Name, Column::Data, Column::Id, Column::Time] {
+            assert_eq!(color(column, RowKind::Message, false), theme.on_surface);
+            assert_eq!(color(column, RowKind::XcpData, false), quiet);
+            // A color of the user makes supporting traffic readable again.
+            assert_eq!(color(column, RowKind::XcpData, true), theme.on_surface);
+        }
+        assert_eq!(color(Column::Channel, RowKind::Message, true), quiet);
+        assert_eq!(color(Column::Name, RowKind::Raw, false), quiet);
+        assert_eq!(color(Column::Data, RowKind::Raw, false), theme.on_surface);
+        // The failure is named in color; its bytes stay neutral.
+        let failed = RowKind::DiagnosticNegative;
+        assert_eq!(color(Column::Name, failed, true), theme.error);
+        assert_eq!(color(Column::Data, failed, false), theme.on_surface);
     }
 
     #[test]

@@ -32,7 +32,8 @@ CANexus Studio supports **Light**, **Dark**, and **System** (OS-following) theme
 
 - **Engineering Blue (`primary`):** Focus rings, active page/dock indicators, primary actions, and selected table rows.
 - **Slate Neutral (`secondary` / `surface-*`):** Structural chrome, toolbars, dockable panes, and property grids.
-- **Semantic States (`success`, `warning`, `error`):** Strictly reserved for bus/measurement state (Online/Running, Bus Warning/Passive, Bus Off/Error Frame) and validation feedback.
+- **Semantic States (`success`, `warning`, `error`):** Strictly reserved for bus/measurement state (Online/Running, Bus Warning/Passive, Bus Off/Error Frame), the result of a diagnostic or XCP exchange in the Trace (DEV-DEC-092) and validation feedback.
+- **Trace Rows:** A symbol per row kind, always with the matching text. The name carries the color; only failures tint the row. Supporting traffic uses `on-surface-variant`. Colors chosen by the user come from the signal palette, never from the semantic states.
 - **Signal Plot Palette:** Candidate trace hues; contrast and color-vision qualification required (`#3B82F6`, `#10B981`, `#F59E0B`, `#EC4899`, `#8B5CF6`, `#06B6D4`) paired with distinct line styles or markers.
 
 ```yaml
