@@ -1,54 +1,39 @@
-//! Qualified pre-V2 appearance for the legacy docking host.
+//! Appearance of the legacy docking host.
 //!
-//! This temporary compatibility projection preserves the existing desktop
-//! geometry and palette until the Craft-next host passes native parity.
-//! New components must use the canonical Stitch V2 tokens instead.
+//! The host keeps the qualified toolkit geometry until the Craft-next host
+//! passes native parity. Its colours are the Stitch V2 tokens, so that the
+//! docking area and the V2 components in it share one neutral background
+//! (DEV-DEC-091). New components use the canonical design system instead.
 
 use eframe::egui::{self, Color32};
 
+use super::theme_tokens;
+
 /// Builds the same theme for the root and all native viewports.
 fn visuals(theme: egui::Theme) -> egui::Visuals {
-    let color = Color32::from_rgb;
-    match theme {
-        egui::Theme::Dark => {
-            let mut dark = egui::Visuals::dark();
-            dark.panel_fill = color(11, 18, 26);
-            dark.window_fill = color(16, 28, 39);
-            dark.faint_bg_color = color(21, 37, 50);
-            dark.extreme_bg_color = color(16, 28, 39);
-            dark.widgets.inactive.weak_bg_fill = color(21, 37, 50);
-            dark.widgets.hovered.weak_bg_fill = color(29, 51, 66);
-            dark.selection.bg_fill = color(29, 51, 66);
-            dark.selection.stroke.color = color(37, 211, 191);
-            dark.override_text_color = Some(color(232, 242, 247));
-            dark.weak_text_color = Some(color(152, 175, 190));
-            dark.hyperlink_color = color(105, 191, 245);
-            dark.warn_fg_color = color(255, 195, 107);
-            dark.error_fg_color = color(255, 116, 136);
-            dark
-        }
-        egui::Theme::Light => {
-            let mut light = egui::Visuals::light();
-            light.panel_fill = color(244, 247, 250);
-            light.window_fill = color(255, 255, 255);
-            light.faint_bg_color = color(235, 240, 245);
-            light.extreme_bg_color = color(255, 255, 255);
-            light.widgets.noninteractive.bg_fill = color(235, 240, 245);
-            light.widgets.noninteractive.bg_stroke.color = color(186, 199, 210);
-            light.widgets.noninteractive.fg_stroke.color = color(32, 45, 59);
-            light.widgets.inactive.weak_bg_fill = color(226, 234, 241);
-            light.widgets.inactive.fg_stroke.color = color(32, 45, 59);
-            light.widgets.hovered.weak_bg_fill = color(211, 226, 239);
-            light.selection.bg_fill = color(190, 223, 242);
-            light.selection.stroke.color = color(16, 74, 105);
-            light.override_text_color = Some(color(23, 42, 56));
-            light.weak_text_color = Some(color(81, 104, 121));
-            light.hyperlink_color = color(23, 108, 176);
-            light.warn_fg_color = color(138, 80, 0);
-            light.error_fg_color = color(177, 39, 67);
-            light
-        }
-    }
+    let t = theme_tokens(theme);
+    let mut v = match theme {
+        egui::Theme::Dark => egui::Visuals::dark(),
+        egui::Theme::Light => egui::Visuals::light(),
+    };
+    v.panel_fill = t.surface;
+    v.window_fill = t.surface_container_low;
+    v.extreme_bg_color = t.surface_container_lowest;
+    v.faint_bg_color = t.surface_container;
+    v.widgets.noninteractive.bg_fill = t.surface_container;
+    v.widgets.noninteractive.bg_stroke.color = t.outline_variant;
+    v.widgets.noninteractive.fg_stroke.color = t.on_surface;
+    v.widgets.inactive.weak_bg_fill = t.surface_container;
+    v.widgets.inactive.fg_stroke.color = t.on_surface;
+    v.widgets.hovered.weak_bg_fill = t.surface_container_high;
+    v.selection.bg_fill = t.surface_container_high;
+    v.selection.stroke.color = t.primary;
+    v.override_text_color = Some(t.on_surface);
+    v.weak_text_color = Some(t.on_surface_variant);
+    v.hyperlink_color = t.primary;
+    v.warn_fg_color = t.warning;
+    v.error_fg_color = t.error;
+    v
 }
 
 /// Installs both palettes without overriding the user's System/Light/Dark choice.
@@ -59,11 +44,7 @@ pub fn configure_theme(ctx: &egui::Context) {
 
 /// Semantic positive state, always paired with a meaningful text label.
 pub fn success_color(visuals: &egui::Visuals) -> Color32 {
-    if visuals.dark_mode {
-        Color32::from_rgb(76, 214, 161)
-    } else {
-        Color32::from_rgb(23, 117, 78)
-    }
+    super::success_color(visuals)
 }
 
 #[cfg(test)]

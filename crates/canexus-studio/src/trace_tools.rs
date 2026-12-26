@@ -370,10 +370,9 @@ impl TraceTools {
         }
     }
 
-    /// Toolbar tail: Export and Find. Also polls a running export so the
-    /// result arrives while the dialog is shut.
-    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, panel: Panel) {
-        let comparison = panel == Panel::ComparisonTrace;
+    /// Takes the result of a finished export and shows it, also while the
+    /// dialog is shut.
+    pub(crate) fn poll_export(&mut self, ui: &egui::Ui) {
         if let Some(job) = &self.export.job {
             if let Some(result) = job.poll() {
                 self.export.job = None;
@@ -387,20 +386,16 @@ impl TraceTools {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
-        let button = crate::toolbar_icons::toolbar_icon(
-            ui,
-            crate::toolbar_icons::ToolbarIcon::Export,
-            "Export…",
-            "Export displayed rows, all retained history or the selection as ASC, BLF or CSV.",
-            None,
-            true,
-        );
-        if comparison {
-            button.clone().accessible_name("Comparison Export");
-        }
-        if button.clicked() {
-            self.export.open = true;
-        }
+    }
+
+    /// Opens the export window.
+    pub(crate) fn open_export(&mut self) {
+        self.export.open = true;
+    }
+
+    /// Toolbar toggle of the search in the loaded rows.
+    pub(crate) fn find_button(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        let comparison = panel == Panel::ComparisonTrace;
         let name = if comparison {
             "Comparison Find"
         } else {
@@ -1191,7 +1186,7 @@ mod tests {
         };
         let mut scroll = None;
         let mut output = ctx.run_ui(raw, |ui| {
-            tools.toolbar(ui, Panel::Trace);
+            tools.poll_export(ui);
             scroll = tools.frame(
                 ui,
                 &FrameInput {

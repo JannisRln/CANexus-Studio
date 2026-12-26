@@ -166,6 +166,17 @@ fn style_button(v: &mut egui::Visuals, kind: ButtonKind) {
     }
 }
 
+/// Stops a running action. Only a running one is red, so that red means that
+/// something is sent now; an idle one stays operable where the caller allows it.
+pub fn stop_button(ui: &mut egui::Ui, label: &str, running: bool, enabled: bool) -> egui::Response {
+    let kind = if running {
+        ButtonKind::Destructive
+    } else {
+        ButtonKind::Secondary
+    };
+    button(ui, kind, label, enabled)
+}
+
 /// Native selectable action; the caller owns the selected value.
 pub fn toggle_button(
     ui: &mut egui::Ui,
@@ -536,11 +547,43 @@ pub fn table<R>(
     striped: bool,
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
+    wide_table(ui, id, striped, 0.0, rows)
+}
+
+/// Least gap between two columns of [`table`], in points. The normal control
+/// spacing makes neighbouring numbers read as one.
+pub const TABLE_COLUMN_GAP: f32 = 14.0;
+
+/// [`table`] with columns of at least `min_column` points, to use the width
+/// of the panel.
+pub fn wide_table<R>(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    striped: bool,
+    min_column: f32,
+    rows: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
     let height = table_row_content_height(ui);
+    let spacing = ui.spacing().item_spacing;
     egui::Grid::new(id)
         .min_row_height(height)
+        .min_col_width(min_column)
+        .spacing(egui::vec2(spacing.x.max(TABLE_COLUMN_GAP), spacing.y))
         .striped(striped)
         .show(ui, rows)
+}
+
+/// A table cell with its content at the right edge of the column, so that
+/// numbers line up at their last digit.
+pub fn table_right<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), contents)
+        .inner
+}
+
+/// A right-aligned number of a table.
+pub fn table_number(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let text = egui::RichText::new(text).monospace();
+    table_right(ui, |ui| ui.label(text))
 }
 
 /// A virtualized row's content height, excluding the existing egui row gap.

@@ -644,7 +644,7 @@ impl SendPanel {
                 components::table(ui, "messages", true, |ui| {
                     for header in [
                         "Name",
-                        "Stop",
+                        "",
                         "Enabled",
                         "Channel",
                         "ID",
@@ -654,7 +654,11 @@ impl SendPanel {
                         "Draft payload",
                         "Job status",
                     ] {
-                        components::table_header(ui, header);
+                        if matches!(header, "Cycle" | "DLC") {
+                            components::table_right(ui, |ui| components::table_header(ui, header));
+                        } else {
+                            components::table_header(ui, header);
+                        }
                     }
                     ui.end_row();
                     for (index, row) in self.rows.iter().enumerate() {
@@ -694,14 +698,11 @@ impl SendPanel {
                         });
                         let status = self.status.rows.get(&row.id);
                         ui.push_id((row.id, "stop"), |ui| {
-                            if components::button(
-                                ui,
-                                ButtonKind::Destructive,
-                                "Stop",
-                                link.is_some(),
-                            )
-                            .accessible_name(format!("Stop message {}", row.name))
-                            .clicked()
+                            let running =
+                                status.is_some_and(|status| status.state == RowState::Running);
+                            if components::stop_button(ui, "Stop", running, link.is_some())
+                                .accessible_name(format!("Stop message {}", row.name))
+                                .clicked()
                             {
                                 action = Some((index, RowAction::Stop));
                             }
@@ -730,13 +731,13 @@ impl SendPanel {
                             (FrameFormat::Fd, true) => "CAN FD BRS",
                         });
                         if row.mode == SendMode::Cyclic {
-                            ui.monospace(format!("{} ms", row.period_ms));
+                            components::table_number(ui, format!("{} ms", row.period_ms));
                         } else {
-                            ui.label("One-shot");
+                            components::table_right(ui, |ui| ui.label("One-shot"));
                         }
                         match frame {
                             Ok(frame) => {
-                                ui.monospace(frame.dlc().to_string());
+                                components::table_number(ui, frame.dlc().to_string());
                                 ui.monospace(hex(frame.data()));
                             }
                             Err(error) => {
@@ -1081,14 +1082,13 @@ impl SendPanel {
                         RowAction::Start
                     });
                 }
-                if components::button(ui, ButtonKind::Destructive, "Stop", link.is_some()).clicked()
-                {
+                if components::stop_button(ui, "Stop", running, link.is_some()).clicked() {
                     action = Some(RowAction::Stop);
                 }
                 if components::button(ui, ButtonKind::Secondary, "Duplicate", true).clicked() {
                     action = Some(RowAction::Duplicate);
                 }
-                if components::button(ui, ButtonKind::Destructive, "Delete", true).clicked() {
+                if components::button(ui, ButtonKind::Secondary, "Delete", true).clicked() {
                     action = Some(RowAction::Delete);
                 }
                 if let Some(status) = &status {

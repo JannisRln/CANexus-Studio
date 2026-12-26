@@ -15,6 +15,10 @@ pub enum WorkspaceCommand {
         id: String,
         name: String,
     },
+    /// Adds a prepared page, for example from a template, and selects it.
+    InsertPage {
+        page: Box<WorkspacePage>,
+    },
     /// Duplicates portable layout and settings, remapping every dock widget reference.
     DuplicatePage {
         page: String,
@@ -44,6 +48,16 @@ pub enum WorkspaceCommand {
     AddWidget {
         page: String,
         tabs: String,
+        widget: WidgetInstance,
+    },
+    /// Adds a widget next to the docked widget `peer`: in a group of its own
+    /// that is split beside the peer's group, or without `split` as a tab of
+    /// that group. The desktop regenerates dock node IDs, so the widget ID is
+    /// the stable reference.
+    AddWidgetBeside {
+        page: String,
+        peer: String,
+        split: Option<DockSplit>,
         widget: WidgetInstance,
     },
     RenameWidget {
@@ -111,6 +125,11 @@ impl WorkspaceDefinition {
                     minimized: Vec::new(),
                     anchors: Vec::new(),
                 });
+            }
+            WorkspaceCommand::InsertPage { page } => {
+                active.clone_from(&page.id);
+                renames.remove(&page.id);
+                pages.push(*page);
             }
             WorkspaceCommand::DuplicatePage {
                 page,
@@ -231,6 +250,21 @@ impl WorkspaceDefinition {
             }
             WorkspaceCommand::AddWidget { page, tabs, widget } => {
                 insert_widget(find_page(&mut pages, &page)?, tabs, widget)?;
+            }
+            WorkspaceCommand::AddWidgetBeside {
+                page,
+                peer,
+                split,
+                widget,
+            } => {
+                let page = find_page(&mut pages, &page)?;
+                let (tabs, _) =
+                    tabs_of(page, &peer).ok_or_else(|| invalid("neighbour is not docked"))?;
+                let tabs = tabs.to_owned();
+                match split {
+                    Some(split) => split_beside(page, &tabs, split, widget)?,
+                    None => insert_widget(page, tabs, widget)?,
+                }
             }
             WorkspaceCommand::RenameWidget { widget, title } => {
                 let (page, index) = widget_index(&pages, &widget)?;
@@ -470,8 +504,8 @@ fn split_beside(
             .find(|id| page.nodes.iter().all(|node| node.id() != id))
             .unwrap_or_else(|| stem.to_owned())
     };
-    let group = fresh("restored");
-    let parent = fresh("restored-split");
+    let group = fresh("group");
+    let parent = fresh("split");
     for node in &mut page.nodes {
         if let DockNode::Split { first, second, .. } = node {
             for child in [first, second] {

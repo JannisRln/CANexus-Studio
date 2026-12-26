@@ -2035,7 +2035,7 @@ impl ProjectUi {
                 });
                 self.apply_selection(can_change_project && ui.is_enabled(), open, create, None);
                 ui.add_space(Spacing::GutterMd.points());
-                self.status(ui, 0);
+                self.status(ui, 0, false);
                 if let Some(warning) = &self.recent.warning {
                     ds::status(ui, StatusKind::Warning, warning);
                 }
@@ -2483,7 +2483,9 @@ impl ProjectUi {
 
     /// Keep project identity, background progress and stale-resource warnings
     /// visible independently of the project editor.
-    pub fn status(&self, ui: &mut egui::Ui, project_dbcs: usize) {
+    ///
+    /// `narrow` leaves the number of databases to the tooltip.
+    pub fn status(&self, ui: &mut egui::Ui, project_dbcs: usize, narrow: bool) {
         if let Some(job) = &self.job {
             ui.spinner();
             ui.label(format!("Opening {}", job.label));
@@ -2494,7 +2496,7 @@ impl ProjectUi {
             if diagnostics > 0 {
                 text.push_str(&format!(" · {diagnostics} diagnostics"));
             }
-            if project_dbcs > 0 {
+            if project_dbcs > 0 && !narrow {
                 text.push_str(&format!(" · {project_dbcs} DBC"));
             }
             ui.label(text).on_hover_text(format!(

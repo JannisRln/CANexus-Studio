@@ -768,20 +768,16 @@ impl GeneratorUi {
                     enabled.iter().map(|row| row.id.clone()).collect(),
                 ));
             }
-            if components::button(
-                ui,
-                ButtonKind::Destructive,
-                "Stop selected",
-                !keys.is_empty(),
-            )
-            .clicked()
-            {
+            let sending = selected
+                .iter()
+                .any(|row| row.status.active || row.status.pending);
+            if components::stop_button(ui, "Stop selected", sending, !keys.is_empty()).clicked() {
                 actions.push(Action::Stop(keys.clone()));
             }
             if components::button(ui, ButtonKind::Secondary, "Duplicate", can_duplicate).clicked() {
                 actions.push(Action::Duplicate(keys.clone()));
             }
-            if components::button(ui, ButtonKind::Destructive, "Delete", can_delete).clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Delete", can_delete).clicked() {
                 actions.push(Action::Delete(keys.clone()));
             }
             if components::button(ui, ButtonKind::Secondary, "Copy", !keys.is_empty()).clicked() {
@@ -1095,7 +1091,7 @@ impl GeneratorUi {
                     if start.clicked() {
                         actions.push(Action::Start(vec![row.id.clone()]));
                     }
-                    let stop = components::button(ui, ButtonKind::Destructive, "Stop", !idle);
+                    let stop = components::stop_button(ui, "Stop", !idle, !idle);
                     if stop.clicked() {
                         actions.push(Action::Stop(vec![row.id.clone()]));
                     }

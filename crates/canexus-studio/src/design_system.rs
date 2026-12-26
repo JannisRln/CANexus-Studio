@@ -336,8 +336,7 @@ struct NativeTokens {
     motion: [MotionToken; 3],
     application_chrome: ChromeMetrics,
     signal: [Color32; 6],
-    proposed_light_signal: [Color32; 6],
-    legacy_light_signal: [Color32; 16],
+    light_signal: [Color32; 6],
 }
 
 fn color(value: &Value) -> Color32 {
@@ -389,12 +388,12 @@ fn tokens() -> &'static NativeTokens {
             "signal-cyan",
         ];
         let signal = signal_keys.map(|key| color(&colors[key]));
-        let proposed_light_signal = signal_keys.map(|key| {
-            let proposed = &source["proposed_light_signal_overrides"][key];
-            if proposed.is_null() {
+        let light_signal = signal_keys.map(|key| {
+            let light = &source["light_signal_overrides"][key];
+            if light.is_null() {
                 color(&colors[key])
             } else {
-                color(proposed)
+                color(light)
             }
         });
         NativeTokens {
@@ -446,10 +445,7 @@ fn tokens() -> &'static NativeTokens {
                 separator: number(&chrome["separator"]),
             },
             signal,
-            proposed_light_signal,
-            legacy_light_signal: std::array::from_fn(|i| {
-                color(&source["native_light_signal_fallback"][i])
-            }),
+            light_signal,
         }
     })
 }
@@ -471,10 +467,11 @@ pub fn theme_for(visuals: &egui::Visuals) -> ThemeTokens {
     })
 }
 
-/// Returns a reference hue. Light corrections are explicit previews only.
-pub fn reference_signal_color(slot: usize, preview_light_correction: bool) -> Color32 {
-    let palette = if preview_light_correction {
-        &tokens().proposed_light_signal
+/// Returns a reference hue. `light` selects the darker shade of the same hue
+/// where the reference lacks contrast on a light background.
+pub fn reference_signal_color(slot: usize, light: bool) -> Color32 {
+    let palette = if light {
+        &tokens().light_signal
     } else {
         &tokens().signal
     };
@@ -507,21 +504,15 @@ pub struct SignalStyle {
     pub marker: SignalMarker,
 }
 
-/// Resolves the shared production signal palette. Light retains the explicit
-/// transitional legacy palette until the proposed V2 corrections are approved.
+/// Resolves the shared production signal palette. A signal keeps its hue and
+/// marker when the theme changes.
 pub fn signal_style(slot: usize, theme: egui::Theme) -> SignalStyle {
-    match theme {
-        egui::Theme::Dark => SignalStyle {
-            color: reference_signal_color(slot, false),
-            marker: match (slot / 6) % 3 {
-                0 => SignalMarker::None,
-                1 => SignalMarker::Circle,
-                _ => SignalMarker::Square,
-            },
-        },
-        egui::Theme::Light => SignalStyle {
-            color: tokens().legacy_light_signal[slot % 16],
-            marker: SignalMarker::None,
+    SignalStyle {
+        color: reference_signal_color(slot, theme == egui::Theme::Light),
+        marker: match (slot / 6) % 3 {
+            0 => SignalMarker::None,
+            1 => SignalMarker::Circle,
+            _ => SignalMarker::Square,
         },
     }
 }
@@ -1124,19 +1115,19 @@ mod tests {
     }
 
     #[test]
-    fn original_and_proposed_signal_colors_are_distinct() {
+    fn signal_colors_have_contrast_in_both_themes() {
         let light = visuals(egui::Theme::Light).extreme_bg_color;
         let dark = visuals(egui::Theme::Dark).extreme_bg_color;
         for index in 0..6 {
             let original = reference_signal_color(index, false);
-            let proposed = reference_signal_color(index, true);
+            let in_light = reference_signal_color(index, true);
             assert!(contrast(original, dark) >= 3.0);
-            assert!(contrast(proposed, light) >= 3.0);
+            assert!(contrast(in_light, light) >= 3.0);
             if [1, 2, 5].contains(&index) {
                 assert!(contrast(original, light) < 3.0);
-                assert_ne!(original, proposed);
+                assert_ne!(original, in_light);
             } else {
-                assert_eq!(original, proposed);
+                assert_eq!(original, in_light);
                 assert!(contrast(original, light) >= 3.0);
             }
         }

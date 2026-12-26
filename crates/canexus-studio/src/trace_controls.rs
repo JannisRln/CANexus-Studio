@@ -207,6 +207,9 @@ pub(crate) struct TracePreferences {
     /// Changed only keeps the Unknown category too; absent when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) changed_unknown: bool,
+    /// XCP frames of project ECUs are left out; absent when they are shown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hide_xcp: bool,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -235,6 +238,7 @@ impl Default for TracePreferences {
             change_highlight_ms: None,
             changed_only: false,
             changed_unknown: false,
+            hide_xcp: false,
         }
     }
 }
@@ -326,6 +330,12 @@ impl TraceControls {
         }
     }
 
+    /// Leaves the XCP frames of project ECUs out of both modes of this view.
+    pub(crate) fn set_hide_xcp(&mut self, hide: bool) {
+        self.chronological.hide_xcp = hide;
+        self.fixed.hide_xcp = hide;
+    }
+
     pub(crate) fn preferences(&self) -> TracePreferences {
         TracePreferences {
             chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
@@ -346,6 +356,7 @@ impl TraceControls {
             change_highlight_ms: self.highlight_ms,
             changed_only: self.changed_only,
             changed_unknown: self.changed_unknown,
+            hide_xcp: self.chronological.hide_xcp,
         }
     }
 
@@ -390,6 +401,7 @@ impl TraceControls {
             });
         self.changed_only = preferences.changed_only;
         self.changed_unknown = preferences.changed_unknown;
+        self.set_hide_xcp(preferences.hide_xcp);
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -462,6 +474,8 @@ impl ModePreferences {
             follow,
             groups: FilterGroups::default(),
             xcp,
+            // One choice for both modes; the view restores it.
+            hide_xcp: false,
         };
     }
 }
@@ -528,6 +542,8 @@ pub(crate) struct ModeControls {
     pub(crate) groups: FilterGroups,
     /// XCP routes that name frames; set by the host, never saved.
     pub(crate) xcp: XcpNames,
+    /// Leave out the frames on these XCP routes. Same in both modes.
+    pub(crate) hide_xcp: bool,
 }
 
 const SEQUENCE_FILTER_ERROR: &str =
@@ -566,6 +582,7 @@ impl Default for ModeControls {
             follow: true,
             groups: FilterGroups::starter(),
             xcp: XcpNames::default(),
+            hide_xcp: false,
         }
     }
 }
@@ -731,6 +748,13 @@ impl ModeControls {
         .any(|column| self.column_filter_active(column))
             || self.signal_filter_active()
             || self.groups.active()
+            || self.leaves_out_xcp()
+    }
+
+    /// Whether frames can be missing because XCP is hidden. Without an ECU in
+    /// the project the choice has no effect.
+    pub(crate) fn leaves_out_xcp(&self) -> bool {
+        self.hide_xcp && !self.xcp.is_empty()
     }
 
     /// Whether a signal-value filter text is set (valid or not).
@@ -844,6 +868,7 @@ impl ModeControls {
     pub(crate) fn parse_filters_with(&self, dbc: &[DbcSlot]) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
             xcp: self.xcp.clone(),
+            hide_xcp: self.hide_xcp,
             groups: self.groups.compile(dbc),
             signal: trace_signal_filter::parse(&self.signal, dbc).ok().flatten(),
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
@@ -888,6 +913,7 @@ pub(crate) struct TraceFilters {
     groups: Result<Compiled, String>,
     /// Names the Name filter and sort compare besides the DBC messages.
     pub(crate) xcp: XcpNames,
+    hide_xcp: bool,
 }
 
 impl TraceFilters {
@@ -905,9 +931,11 @@ impl TraceFilters {
 
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
-        self.groups
-            .as_ref()
-            .is_ok_and(|groups| groups.matches(ctx.dbc, event))
+        !(self.hide_xcp && crate::xcp_names::carries_xcp(&self.xcp, event))
+            && self
+                .groups
+                .as_ref()
+                .is_ok_and(|groups| groups.matches(ctx.dbc, event))
             && self
                 .sequence
                 .as_ref()

@@ -9,6 +9,10 @@ Status: implementation increment; acceptance pending. Related owner UX proposal:
 | REQ-UX-017, #339 §10 | No changes to acquisition, recording, protocol or project storage services. Existing capture-before-command and stable renderer slot lifecycle are reused. | Existing `project_trace_runtime_survives_page_switch_move_and_duplicate` regression; native live-capture acceptance remains pending. |
 | REQ-UX-007, #339 §§11,13 | Keep Manage page and Manage widget keyboard alternatives; transfer strip is optional and scrollable. | Existing width smoke test extended to render the transfer strip; pending execution and native accessibility review. |
 
+## Update 2026-12-26
+
+The Move widgets strip and the Manage widget form were removed ([DEV-DEC-091](DECISIONS.md)). A widget is moved or copied with **Move to page…** in its More menu. Each page strip has one **Page actions** menu (⋯), which replaces Manage page; the same entries are in the context menu of a page tab. The rows above and the checklist below describe the first version.
+
 ## Boundaries
 
 No native detached Page windows, cross-OS-window drag/drop, direct Craft title-bar drag transfer, maximize/restore, mixed-DPI or monitor recovery changes are included. Page/Widget removal and explicit save/conflict behavior remain unchanged. No shared configuration schema changes. Trace toolbar work is separate (#337/#338). A transfer changes the draft model and uses the existing explicit project save path; it does not introduce automatic filesystem writes.

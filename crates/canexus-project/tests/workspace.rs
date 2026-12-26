@@ -350,6 +350,76 @@ fn page_and_widget_commands_preserve_independent_identity_and_prune_dock_trees()
 }
 
 #[test]
+fn a_widget_is_added_next_to_its_neighbour() {
+    use canexus_project::{DockSplit, WorkspaceCommand as Command};
+
+    let beside = |peer: &str, split, id: &str| Command::AddWidgetBeside {
+        page: "analysis".into(),
+        peer: peer.into(),
+        split,
+        widget: widget(id, "builtin.numeric", ""),
+    };
+    let tabs_of = |workspace: &WorkspaceDefinition, id: &str| {
+        workspace.pages()[0]
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                DockNode::Tabs { widgets, .. } if widgets.iter().any(|w| w == id) => {
+                    Some(widgets.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    workspace.apply(beside("monitor", None, "tab")).unwrap();
+    assert_eq!(tabs_of(&workspace, "tab"), ["monitor", "tab"]);
+
+    let below = DockSplit {
+        axis: DockAxis::Vertical,
+        ratio_per_mille: 650,
+        first: false,
+    };
+    // Twice, so that the generated node names must differ.
+    workspace
+        .apply(beside("monitor", Some(below), "below"))
+        .unwrap();
+    workspace
+        .apply(beside("monitor", Some(below), "between"))
+        .unwrap();
+    assert_eq!(tabs_of(&workspace, "below"), ["below"]);
+    assert_eq!(tabs_of(&workspace, "between"), ["between"]);
+    assert_eq!(tabs_of(&workspace, "monitor"), ["monitor", "tab"]);
+
+    let before = workspace.clone();
+    assert!(workspace
+        .apply(beside("missing", Some(below), "lost"))
+        .is_err());
+    assert_eq!(workspace, before);
+}
+
+#[test]
+fn a_prepared_page_is_inserted_and_selected() {
+    use canexus_project::WorkspaceCommand as Command;
+
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    workspace
+        .apply(Command::InsertPage {
+            page: Box::new(calibration()),
+        })
+        .unwrap();
+    assert_eq!(workspace.active_page(), "calibration");
+    assert_eq!(workspace.pages().len(), 2);
+    let before = workspace.clone();
+    assert!(workspace
+        .apply(Command::InsertPage {
+            page: Box::new(calibration()),
+        })
+        .is_err());
+    assert_eq!(workspace, before);
+}
+
+#[test]
 fn failed_widget_transactions_leave_workspace_unchanged() {
     use canexus_project::WorkspaceCommand as Command;
 

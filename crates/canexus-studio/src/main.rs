@@ -2147,9 +2147,6 @@ impl Panels<'_> {
                      (at most eight). Expand a row for every signal.",
                 );
         }
-        if !resolved_plugin {
-            Self::profile_column_menu(ui, trace, panel, prefix);
-        }
         if trace.mode == TraceMode::Fixed {
             let highlight = &mut trace.controls.highlight_ms;
             let text = highlight.map_or_else(
@@ -2207,53 +2204,6 @@ impl Panels<'_> {
         }
     }
 
-    /// Show/hide menu of the fixed-column profiles; Classic keeps its own
-    /// column editor (REQ-TRACE-072).
-    fn profile_column_menu(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel, prefix: &str) {
-        let profile = trace.controls.display.profile;
-        let mode = trace.mode;
-        let Some(columns) = profile.columns(mode) else {
-            return;
-        };
-        let layouts = &mut trace.controls.layouts;
-        // Opt-in columns are off by default and not worth a hint.
-        let hidden = trace_profile::hidden_columns(layouts, profile, mode)
-            .iter()
-            .filter(|column| !trace_profile::opt_in_columns(profile).contains(column))
-            .count();
-        let text = if hidden == 0 {
-            "Columns".to_owned()
-        } else {
-            format!("Columns ({hidden} hidden)")
-        };
-        egui::ComboBox::from_id_salt((*panel, "trace-profile-columns"))
-            .selected_text(text)
-            .show_ui(ui, |ui| {
-                for &column in columns {
-                    let mut shown =
-                        !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
-                    if ui.checkbox(&mut shown, column_label(column)).changed() {
-                        // Hiding the last column is refused; the box re-reads it.
-                        trace_profile::set_hidden(layouts, profile, mode, column, !shown);
-                    }
-                }
-                ui.separator();
-                if ui
-                    .add(icon_button(ToolbarIcon::Reset, "Default columns"))
-                    .clicked()
-                {
-                    trace_profile::reset_columns(layouts, profile, mode);
-                }
-            })
-            .response
-            .accessible_name(format!("{prefix}{} columns", profile.label()))
-            .on_hover_text(format!(
-                "Columns of the {} profile in this mode, saved with this view. \
-                 Rarely needed columns are off by default.",
-                profile.label()
-            ));
-    }
-
     /// Only interactive controls belong to this wrapping row. Live counters
     /// and worker messages must never move a button under the pointer.
     fn trace_toolbar(
@@ -2263,12 +2213,11 @@ impl Panels<'_> {
         panel: &Panel,
         (jump_to_live, freeze_toggle, clear_request): TraceRequests<'_>,
     ) {
-        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            // Tighter spacing keeps paging, mode and view toggles on one line.
+        let row = ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            // Tighter spacing keeps the groups on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
-            // Keep the existing scope so later controls retain stable ids.
-            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
-            ui.separator();
+            let mode = trace.mode;
+            // What the rows show: order, profile and columns.
             // One toggle switches between chronological and fixed-position
             // display, like the mode button of established bus analyzers.
             let is_fixed = trace.mode == TraceMode::Fixed;
@@ -2297,34 +2246,78 @@ impl Panels<'_> {
                     TraceMode::Fixed
                 };
             }
-            // Time and age share one column; this button switches between them.
-            let age_applies = is_fixed && {
-                let provider = trace.provider_view().and_then(Result::ok);
-                trace
-                    .drawn_columns(provider.as_ref(), TraceMode::Fixed)
-                    .iter()
-                    .any(|(column, _, _)| *column == Column::Time)
-            };
-            let age = trace.controls.display.age;
-            let age_button = ui
-                .add_enabled(age_applies, egui::Button::selectable(age, "Age"))
-                .on_hover_text(if age {
-                    "Age: the Time column shows the seconds since the newest frame of each \
-                     row. Click for the timestamp."
-                } else {
-                    "Timestamp: the Time column shows the time of the newest frame of each \
-                     row. Click for its age."
-                })
-                .on_disabled_hover_text(
-                    "Age needs the Fixed position display with a visible Time column.",
-                );
-            if *panel == Panel::ComparisonTrace {
-                age_button.clone().accessible_name("Comparison Age");
-            }
-            if age_button.clicked() {
-                trace.controls.display.age = !age;
-            }
             Self::profile_controls(ui, trace, panel);
+            let columns = toolbar_icon(
+                ui,
+                ToolbarIcon::Columns,
+                "Columns",
+                "Columns — configure visibility, widths, presets, time and number format.",
+                Some(trace.columns_open),
+                true,
+            );
+            if *panel == Panel::ComparisonTrace {
+                columns.clone().accessible_name("Comparison Columns");
+            }
+            if columns.clicked() {
+                trace.columns_open = !trace.columns_open;
+                if trace.tool_edge.is_side() && trace.columns_open {
+                    trace.filters_open = false;
+                }
+            }
+            ui.separator();
+            // Which rows: filters, bus events, XCP and the search.
+            let controls = trace.controls.get_mut(mode);
+            let active = FilterSummary::new(controls, mode).total();
+            let filter_name = filters_toggle_label(trace.filters_open, active);
+            let filter_icon = if active > 0 {
+                ToolbarIcon::ActiveFilter
+            } else {
+                ToolbarIcon::Filter
+            };
+            let filter_tooltip = format!(
+                "View filters — {active} active. Show or hide filter settings; capture is unchanged."
+            );
+            let toggle = toolbar_icon(
+                ui,
+                filter_icon,
+                &filter_name,
+                &filter_tooltip,
+                Some(trace.filters_open),
+                true,
+            );
+            if *panel == Panel::ComparisonTrace {
+                toggle
+                    .clone()
+                    .accessible_name(comparison_filters_accessible_name(active));
+            }
+            if toggle.clicked() {
+                if trace.filters_open {
+                    trace.filters_open = false;
+                } else {
+                    trace.open_filters();
+                }
+            }
+            trace_bus_events::toolbar(
+                ui,
+                &mut trace.bus_events,
+                mode,
+                *panel == Panel::ComparisonTrace,
+            );
+            Self::xcp_toggle(ui, trace, panel);
+            trace.tools.find_button(ui, *panel);
+            ui.separator();
+            // Where the view stands: live end, pause and pages.
+            // Always here: inside a short filter editor it could scroll away.
+            let controls = trace.controls.get_mut(mode);
+            let response = ui.add_enabled(
+                mode == TraceMode::Chronological,
+                egui::Checkbox::new(&mut controls.follow, "Follow"),
+            );
+            // Following needs the newest page, sequence order and a resumed
+            // view, so ticking it is the same as Jump to Live.
+            if response.changed() && controls.follow {
+                *jump_to_live = Some(*panel);
+            }
             let jump = toolbar_icon(
                 ui,
                 ToolbarIcon::Live,
@@ -2359,26 +2352,97 @@ impl Panels<'_> {
             if toolbar_icon(ui, icon, label, tooltip, None, true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
-            let clear = toolbar_icon(
-                ui,
-                ToolbarIcon::Delete,
-                if *panel == Panel::ComparisonTrace {
-                    "Clear comparison view"
-                } else {
-                    "Clear view"
-                },
-                "Clear view — hide everything captured so far from this Trace only. Capture, \
-                 recording and other views continue. Right-click to show it again.",
-                None,
-                true,
-            );
-            if clear.clicked() {
-                *clear_request = Some((*panel, ClearAction::Clear));
-            }
-            clear.context_menu(|ui| {
-                if ds::button(
+            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
+            ui.separator();
+            Self::trace_more_menu(ui, trace, panel, clear_request);
+            trace.bookmarks.borrow_mut().toolbar(ui, *panel);
+            ui.cursor().min
+        });
+        // The status feedback uses what is left of the last toolbar row.
+        let room = egui::Rect::from_min_max(
+            row.inner,
+            egui::pos2(
+                row.response.rect.right(),
+                row.inner.y + ui.spacing().interact_size.y,
+            ),
+        );
+        ui.data_mut(|data| data.insert_temp(Self::status_room_id(*panel), room));
+    }
+
+    fn status_room_id(panel: Panel) -> egui::Id {
+        egui::Id::unique(("trace-status-room", panel))
+    }
+
+    /// Shows or hides the XCP frames of the project's ECUs. Absent without
+    /// such an ECU, where it could not do anything.
+    fn xcp_toggle(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
+        let controls = trace.controls.get(trace.mode);
+        if controls.xcp.is_empty() {
+            return;
+        }
+        let shown = !controls.hide_xcp;
+        let response = ds::icon_toggle_button(ui, shown, ToolbarIcon::Network, "XCP", true)
+            .on_hover_text(if shown {
+                "XCP frames of the project ECUs are shown. Click to leave them out of this Trace; \
+                 the measurement and recordings keep them."
+            } else {
+                "XCP frames of the project ECUs are left out of this Trace. Click to show them."
+            });
+        if *panel == Panel::ComparisonTrace {
+            response.clone().accessible_name("Comparison XCP");
+        }
+        if response.clicked() {
+            trace.controls.set_hide_xcp(shown);
+        }
+    }
+
+    /// Actions used now and then, so that the toolbar keeps to the frequent
+    /// ones.
+    fn trace_more_menu(
+        ui: &mut egui::Ui,
+        trace: &mut Trace,
+        panel: &Panel,
+        clear_request: &mut Option<(Panel, ClearAction)>,
+    ) {
+        trace.tools.poll_export(ui);
+        // Time and age share one column; this item switches between them.
+        let age_applies = trace.mode == TraceMode::Fixed && {
+            let provider = trace.provider_view().and_then(Result::ok);
+            trace
+                .drawn_columns(provider.as_ref(), TraceMode::Fixed)
+                .iter()
+                .any(|(column, _, _)| *column == Column::Time)
+        };
+        let menu = ui.menu_button(
+            toolbar_icons::icon_atom(ToolbarIcon::More, toolbar_icons::BUTTON_ICON_SIZE),
+            |ui| {
+                let icon = |ui: &mut egui::Ui, icon, label: &str, enabled| {
+                    ds::icon_button(ui, ButtonKind::Quiet, icon, label, enabled)
+                };
+                if icon(ui, ToolbarIcon::Export, "Export…", true)
+                    .on_hover_text(
+                        "Export displayed rows, all retained history or the selection as ASC, \
+                         BLF or CSV.",
+                    )
+                    .clicked()
+                {
+                    trace.tools.open_export();
+                    ui.close();
+                }
+                ui.separator();
+                if icon(ui, ToolbarIcon::Delete, "Clear view", true)
+                    .on_hover_text(
+                        "Hide everything captured so far from this Trace only. Capture, \
+                         recording and other views continue.",
+                    )
+                    .clicked()
+                {
+                    *clear_request = Some((*panel, ClearAction::Clear));
+                    ui.close();
+                }
+                if icon(
                     ui,
-                    ButtonKind::Quiet,
+                    ToolbarIcon::Reset,
                     "Show cleared frames",
                     trace.cleared.is_some(),
                 )
@@ -2387,85 +2451,35 @@ impl Panels<'_> {
                     *clear_request = Some((*panel, ClearAction::ShowAll));
                     ui.close();
                 }
-            });
-            let mode = trace.mode;
-            // Always here: inside a short filter editor it could scroll away.
-            let controls = trace.controls.get_mut(mode);
-            let response = ui.add_enabled(
-                mode == TraceMode::Chronological,
-                egui::Checkbox::new(&mut controls.follow, "Follow"),
-            );
-            // Following needs the newest page, sequence order and a resumed
-            // view, so ticking it is the same as Jump to Live.
-            if response.changed() && controls.follow {
-                *jump_to_live = Some(*panel);
-            }
-            let controls = trace.controls.get_mut(mode);
-            let active = FilterSummary::new(controls, mode).total();
-            let filter_name = filters_toggle_label(trace.filters_open, active);
-            let filter_icon = if active > 0 {
-                ToolbarIcon::ActiveFilter
+                ui.separator();
+                ui.add_enabled(
+                    age_applies,
+                    egui::Checkbox::new(&mut trace.controls.display.age, "Age instead of time"),
+                )
+                .on_hover_text(
+                    "The Time column shows the seconds since the newest frame of each row.",
+                )
+                .on_disabled_hover_text(
+                    "Age needs the Fixed position display with a visible Time column.",
+                );
+            },
+        );
+        menu.response
+            .on_hover_text("Export, clear view, age")
+            .accessible_name(if *panel == Panel::ComparisonTrace {
+                "Comparison More Trace actions"
             } else {
-                ToolbarIcon::Filter
-            };
-            let filter_tooltip = format!(
-                "View filters — {active} active. Show or hide filter settings; capture is unchanged."
-            );
-            let toggle = toolbar_icon(
-                ui,
-                filter_icon,
-                &filter_name,
-                &filter_tooltip,
-                Some(trace.filters_open),
-                true,
-            );
-            if *panel == Panel::ComparisonTrace {
-                toggle
-                    .clone()
-                    .accessible_name(comparison_filters_accessible_name(active));
-            }
-            if toggle.clicked() {
-                if trace.filters_open {
-                    trace.filters_open = false;
-                } else {
-                    trace.open_filters();
-                }
-            }
-            let columns = toolbar_icon(
-                ui,
-                ToolbarIcon::Columns,
-                "Columns",
-                "Columns — configure visibility, widths, presets, time and number format.",
-                Some(trace.columns_open),
-                true,
-            );
-            if *panel == Panel::ComparisonTrace {
-                columns.clone().accessible_name("Comparison Columns");
-            }
-            if columns.clicked() {
-                trace.columns_open = !trace.columns_open;
-                if trace.tool_edge.is_side() && trace.columns_open {
-                    trace.filters_open = false;
-                }
-            }
-            trace_bus_events::toolbar(
-                ui,
-                &mut trace.bus_events,
-                mode,
-                *panel == Panel::ComparisonTrace,
-            );
-            // Keep Find and Export together before the bookmark controls.
-            trace.tools.toolbar(ui, *panel);
-            trace.bookmarks.borrow_mut().toolbar(ui, *panel);
-        });
+                "More Trace actions"
+            });
     }
 
     /// Transient warnings and explicit user-action feedback.
     ///
-    /// The feedback floats over the right end of the table header without
-    /// reserving layout space: an idle Trace has no empty band between toolbar
+    /// The feedback floats over the free end of the toolbar, or over the right
+    /// end of the table header if it does not fit there, without reserving
+    /// layout space: an idle Trace has no empty band between toolbar
     /// and table, and appearing or disappearing status never moves controls or
-    /// rows. Loss and overflow indications stay visible on an opaque backdrop.
+    /// rows. Over the header it has an opaque backdrop.
     /// The overlay is display-only: clicks reach the header underneath.
     fn trace_status(
         ui: &mut egui::Ui,
@@ -2476,13 +2490,32 @@ impl Panels<'_> {
         panel: Panel,
     ) {
         let id = ui.scope_id().with(("trace-status-overlay", panel));
-        let anchor = egui::pos2(ui.max_rect().right(), ui.cursor().top());
+        // In the free end of the toolbar if the text of the last frame fits
+        // there, so that it does not cover the column titles.
+        let width_id = id.with("width");
+        let (room, width) = ui.data(|data| {
+            (
+                data.get_temp::<egui::Rect>(Self::status_room_id(panel)),
+                data.get_temp::<f32>(width_id),
+            )
+        });
+        let room = room.filter(|room| width.is_some_and(|width| width + 12.0 <= room.width()));
+        let (pivot, anchor) = match room {
+            Some(room) => (
+                egui::Align2::RIGHT_CENTER,
+                egui::pos2(room.right() - 6.0, room.center().y),
+            ),
+            None => (
+                egui::Align2::RIGHT_TOP,
+                egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+            ),
+        };
         let max_width = ui.available_width();
         let fill = ui.visuals().panel_fill;
         let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
         egui::Area::new(id)
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::RIGHT_TOP)
+            .pivot(pivot)
             .fixed_pos(anchor)
             // Pointer input passes through to the header below, so sorting and
             // column resizing keep working while feedback is shown.
@@ -2511,12 +2544,18 @@ impl Panels<'_> {
                                 ui.label(text);
                             }
                             Self::page_status(ui, snapshot, trace, index, frozen);
+                            if trace.controls.get(trace.mode).leaves_out_xcp() {
+                                ds::status(ui, StatusKind::Neutral, "XCP hidden");
+                            }
                             trace.tools.status(ui);
                             trace.bookmarks.borrow_mut().status(ui, panel);
                         })
                     });
                 let rect = inner.inner.response.rect;
-                if rect.width() > 1.0 {
+                if width.is_none_or(|width| (width - rect.width()).abs() > 0.5) {
+                    ui.data_mut(|data| data.insert_temp(width_id, rect.width()));
+                }
+                if rect.width() > 1.0 && room.is_none() {
                     ui.painter().set(
                         backdrop,
                         egui::epaint::RectShape::new(
@@ -2630,121 +2669,104 @@ impl Panels<'_> {
                 ui.ctx().request_repaint();
             }
         }
-        let columns_open = trace.columns_open;
-        let mut columns_body = |ui: &mut egui::Ui| {
-            ui.horizontal_wrapped(|ui| {
-                let selected = if trace.selected_preset.is_empty() {
-                    "Select preset"
-                } else {
-                    &trace.selected_preset
-                };
-                egui::ComboBox::from_id_salt("trace-column-preset")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for preset in preset_ui.presets.iter() {
-                            ui.selectable_value(
-                                &mut trace.selected_preset,
-                                preset.name.clone(),
-                                &preset.name,
-                            );
-                        }
-                    });
-                let selected_preset = preset_ui
-                    .presets
-                    .iter()
-                    .find(|preset| preset.name == trace.selected_preset)
-                    .cloned();
-                if toolbar_icon(
-                    ui,
-                    ToolbarIcon::Apply,
-                    "Apply preset",
-                    "Apply the selected column preset to this Trace only.",
-                    None,
-                    selected_preset.is_some(),
-                )
-                .clicked()
-                {
-                    if let Some(preset) = selected_preset.as_ref() {
-                        apply_column_preset(trace, preset);
-                        *preset_ui.message = Some(format!(
-                            "Applied preset '{}' to {}.",
-                            preset.name,
-                            panel_label(panel)
-                        ));
+        if trace.columns_open {
+            Self::column_settings(ui, mode, trace, panel, preset_ui);
+        }
+    }
+
+    /// The one column editor of a Trace. It always lists the columns of the
+    /// selected view: those of a fixed-column profile, or the free layout of
+    /// Classic with its presets.
+    fn column_settings(
+        ui: &mut egui::Ui,
+        mode: TraceMode,
+        trace: &mut Trace,
+        panel: &Panel,
+        preset_ui: PresetUi<'_>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let display = &mut trace.controls.display;
+            ui.label("Time");
+            egui::ComboBox::from_id_salt("trace-time-mode")
+                .selected_text(display.time_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in TimeMode::ALL {
+                        ui.selectable_value(&mut display.time_mode, mode, mode.label());
                     }
-                }
-                if ui
-                    .add_enabled(
-                        selected_preset.is_some(),
-                        icon_button(ToolbarIcon::Delete, "Delete preset"),
-                    )
-                    .clicked()
-                {
-                    if let Some(name) = delete_selected_preset(
-                        preset_ui.presets,
-                        &mut trace.selected_preset,
-                        preset_ui.other_selected_preset,
-                    ) {
-                        *preset_ui.message = Some(format!(
-                            "Deleted preset '{}'. Applied layouts are unchanged. Use Save layout to persist it.",
-                            name
-                        ));
-                    }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(preset_ui.name)
-                        .hint_text("New preset name")
-                        .desired_width(150.0),
+                });
+            if display.time_mode == TimeMode::Absolute {
+                ui.checkbox(&mut display.utc, "UTC").on_hover_text(
+                    "Show wall-clock time in UTC instead of the host's local zone. \
+                     ASC dates carry no zone and are shown as written.",
                 );
-                if toolbar_icon(
-                    ui,
-                    ToolbarIcon::Save,
-                    "Save preset",
-                    "Save the current columns and widths under the entered preset name.",
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    let name = preset_ui.name.trim().to_owned();
-                    match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
-                        Ok(()) => {
-                            trace.selected_preset = name.clone();
-                            preset_ui.name.clear();
-                            *preset_ui.message = Some(format!(
-                                "Saved preset '{}'. Use Save layout to persist it.",
-                                name
-                            ));
-                        }
-                        Err(message) => *preset_ui.message = Some(message.into()),
+            }
+            ui.label("ID and data");
+            ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
+            ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
+        });
+        let profile = trace.controls.display.profile;
+        let plugin = trace.provider_view().and_then(Result::ok);
+        if let Some(view) = &plugin {
+            ds::note(
+                ui,
+                &format!("The plugin view {} defines its own columns.", view.label()),
+            );
+        } else if let Some(columns) = profile.columns(mode) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Columns of {}", profile.label()))
+                    .on_hover_text(
+                        "Each view profile keeps its own columns for the chronological and \
+                         the fixed display.",
+                    );
+                let layouts = &mut trace.controls.layouts;
+                for &column in columns {
+                    let mut shown =
+                        !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
+                    if ui.checkbox(&mut shown, column_label(column)).changed() {
+                        // Hiding the last column is refused; the box re-reads it.
+                        trace_profile::set_hidden(layouts, profile, mode, column, !shown);
                     }
                 }
-                if let Some(message) = preset_ui.message.as_deref() {
-                    ui.label(message);
-                }
             });
-            ui.horizontal_wrapped(|ui| {
-                let display = &mut trace.controls.display;
-                ui.label("Time");
-                egui::ComboBox::from_id_salt("trace-time-mode")
-                    .selected_text(display.time_mode.label())
-                    .show_ui(ui, |ui| {
-                        for mode in TimeMode::ALL {
-                            ui.selectable_value(&mut display.time_mode, mode, mode.label());
-                        }
-                    });
-                if display.time_mode == TimeMode::Absolute {
-                    ui.checkbox(&mut display.utc, "UTC").on_hover_text(
-                        "Show wall-clock time in UTC instead of the host's local zone. \
-                         ASC dates carry no zone and are shown as written.",
-                    );
+            if ui
+                .add(icon_button(ToolbarIcon::Reset, "Reset columns"))
+                .on_hover_text(format!(
+                    "Show the default columns of {}. Widths stay.",
+                    profile.label()
+                ))
+                .clicked()
+            {
+                trace_profile::reset_columns(&mut trace.controls.layouts, profile, mode);
+            }
+        } else {
+            Self::classic_columns(ui, mode, trace, panel, preset_ui);
+        }
+        Self::column_widths(ui, mode, trace, panel, plugin.as_ref());
+    }
+
+    /// Free column layout of the Classic profile, with named presets.
+    fn classic_columns(
+        ui: &mut egui::Ui,
+        mode: TraceMode,
+        trace: &mut Trace,
+        panel: &Panel,
+        preset_ui: PresetUi<'_>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Columns of Classic").on_hover_text(
+                "Rows are selected in the Sequence cell, or in the first column while Sequence \
+                 is hidden.",
+            );
+            for &(column, label, _) in COLUMNS.iter().chain(&OPTIONAL_COLUMNS) {
+                if !column.applies_in(mode) {
+                    continue;
                 }
-                ui.label("ID and data");
-                ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
-                ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
-            });
+                if let Some(visible) = trace.columns.visible_mut(column) {
+                    ui.checkbox(visible, label);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Analysis columns")
                 .on_hover_text("Show message name, direction and DLC with a wide data column.")
@@ -2758,55 +2780,138 @@ impl Panels<'_> {
                 .clicked()
             {
                 trace.reset_columns();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let selected = if trace.selected_preset.is_empty() {
+                "Select preset"
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Visible columns")
-                        .on_hover_text("Rows are selected in the Sequence cell, or in the first column while Sequence is hidden.");
-                    for &(column, label, _) in COLUMNS.iter().chain(&OPTIONAL_COLUMNS) {
-                        if !column.applies_in(mode) {
-                            continue;
-                        }
-                        if let Some(visible) = trace.columns.visible_mut(column) {
-                            ui.checkbox(visible, label);
-                        }
+                &trace.selected_preset
+            };
+            egui::ComboBox::from_id_salt("trace-column-preset")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for preset in preset_ui.presets.iter() {
+                        ui.selectable_value(
+                            &mut trace.selected_preset,
+                            preset.name.clone(),
+                            &preset.name,
+                        );
                     }
                 });
-                // Width editors are advanced presentation controls. Their disclosure
-                // is transient, scoped to this Trace and mode, not project data.
-                let widths_id = ui.make_persistent_id("trace-column-widths");
-                let mut widths_open = ui
-                    .data(|data| data.get_temp::<bool>(widths_id))
-                    .unwrap_or(false);
-                let widths = ui
-                    .selectable_label(widths_open, "Column widths")
-                    .on_hover_text("Show exact column width controls (40–500 px).");
-                if *panel == Panel::ComparisonTrace {
-                    widths.clone().accessible_name("Comparison Column widths");
-                }
-                if widths.clicked() {
-                    widths_open = !widths_open;
-                    ui.data_mut(|data| data.insert_temp(widths_id, widths_open));
-                }
-                if widths_open {
-                    ui.horizontal_wrapped(|ui| {
-                        for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                            if !column.applies_in(mode) || !trace.columns.visible(column) {
-                                continue;
-                            }
-                            ui.label(label);
-                            ui.add(
-                                egui::DragValue::new(trace.columns.width_mut(column))
-                                    .range(40.0..=500.0)
-                                    .suffix(" px"),
-                            );
-                        }
-                    });
+            let selected_preset = preset_ui
+                .presets
+                .iter()
+                .find(|preset| preset.name == trace.selected_preset)
+                .cloned();
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Apply,
+                "Apply preset",
+                "Apply the selected column preset to this Trace only.",
+                None,
+                selected_preset.is_some(),
+            )
+            .clicked()
+            {
+                if let Some(preset) = selected_preset.as_ref() {
+                    apply_column_preset(trace, preset);
+                    *preset_ui.message = Some(format!(
+                        "Applied preset '{}' to {}.",
+                        preset.name,
+                        panel_label(panel)
+                    ));
                 }
             }
-        };
-        // The Columns toggle lives on the paging row; only its body is drawn here.
-        if columns_open {
-            columns_body(ui);
+            if ui
+                .add_enabled(
+                    selected_preset.is_some(),
+                    icon_button(ToolbarIcon::Delete, "Delete preset"),
+                )
+                .clicked()
+            {
+                if let Some(name) = delete_selected_preset(
+                    preset_ui.presets,
+                    &mut trace.selected_preset,
+                    preset_ui.other_selected_preset,
+                ) {
+                    *preset_ui.message = Some(format!(
+                        "Deleted preset '{}'. Applied layouts are unchanged.",
+                        name
+                    ));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(preset_ui.name)
+                    .hint_text("New preset name")
+                    .desired_width(150.0),
+            );
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Save,
+                "Save preset",
+                "Save the current columns and widths under the entered preset name.",
+                None,
+                true,
+            )
+            .clicked()
+            {
+                let name = preset_ui.name.trim().to_owned();
+                match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
+                    Ok(()) => {
+                        trace.selected_preset = name.clone();
+                        preset_ui.name.clear();
+                        *preset_ui.message = Some(format!(
+                            "Saved preset '{}' for this session. The project keeps the columns of each Trace.",
+                            name
+                        ));
+                    }
+                    Err(message) => *preset_ui.message = Some(message.into()),
+                }
+            }
+            if let Some(message) = preset_ui.message.as_deref() {
+                ui.label(message);
+            }
+        });
+    }
+
+    /// Exact widths of the drawn columns. An advanced control: its disclosure
+    /// is transient, scoped to this Trace and mode, not project data.
+    fn column_widths(
+        ui: &mut egui::Ui,
+        mode: TraceMode,
+        trace: &mut Trace,
+        panel: &Panel,
+        plugin: Option<&trace_profile::ProviderView>,
+    ) {
+        let widths_id = ui.make_persistent_id("trace-column-widths");
+        let mut widths_open = ui
+            .data(|data| data.get_temp::<bool>(widths_id))
+            .unwrap_or(false);
+        let widths = ui
+            .selectable_label(widths_open, "Column widths")
+            .on_hover_text("Show exact column width controls (40–500 px).");
+        if *panel == Panel::ComparisonTrace {
+            widths.clone().accessible_name("Comparison Column widths");
+        }
+        if widths.clicked() {
+            widths_open = !widths_open;
+            ui.data_mut(|data| data.insert_temp(widths_id, widths_open));
+        }
+        if widths_open {
+            let drawn = trace.drawn_columns(plugin, mode);
+            ui.horizontal_wrapped(|ui| {
+                for (column, label, _) in drawn {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(trace.columns.width_mut(column))
+                            .range(40.0..=500.0)
+                            .suffix(" px"),
+                    );
+                }
+            });
         }
     }
 
@@ -4943,6 +5048,8 @@ struct App {
     /// Latest Bus Statistics of the running or last capture (REQ-CAN-013);
     /// cleared when a new capture starts.
     bus_stats: bus_stats::BusStatsSnapshot,
+    /// Start of the measurement and the time it has run, kept after Stop.
+    measurement_time: Option<(Instant, Duration)>,
     developer_diagnostics_open: bool,
     /// Timeout policy of the live message timing table (DEV-032).
     timing_choice: msg_timing::TimeoutChoice,
@@ -5693,6 +5800,7 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             bus_stats: bus_stats::BusStatsSnapshot::default(),
+            measurement_time: None,
             developer_diagnostics_open: false,
             timing_choice: msg_timing::TimeoutChoice::default(),
             recording: recording_ui::RecordingUi::new(),
@@ -5838,8 +5946,6 @@ impl App {
                     );
                 }
             });
-            ui.add_enabled(false, egui::Button::new("Edit"))
-                .on_disabled_hover_text("Editing commands are provided by the focused widget.");
             ui.menu_button("View", |ui| {
                 if !self.project_first && self.project.open_project().is_none() {
                     self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
@@ -6300,6 +6406,10 @@ impl App {
         recorder_budget: Option<canexus_core::ingest::BatchBudget>,
         project_dirty: bool,
     ) {
+        // Only with something in it: the settings hold the group choice as well.
+        if overflow.is_empty() {
+            return;
+        }
         ds::icon_menu(ui, ToolbarIcon::More, "More", |ui| {
             for group in overflow {
                 ui.strong(group.label());
@@ -6690,11 +6800,15 @@ impl App {
 
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
     fn measurement_status(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        // Without room for everything, details that Bus Statistics and the
+        // tooltips have as well give way, so that the project stays readable.
+        let narrow = self.project_first && ui.available_width() < STATUS_FULL_WIDTH;
         // Measurement counters must not wrap and move every docked panel.
         stable_status_strip(ui, "measurement-status", |ui| {
             if self.project_first {
                 // Separate state, counters, project and messages visibly (REQ-UX-024).
-                ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.max(16.0);
+                let gap = if narrow { 8.0 } else { 16.0 };
+                ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.max(gap);
             }
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
@@ -6735,10 +6849,27 @@ impl App {
             let loss = snapshot.rejected != 0 || snapshot.receiver_loss != 0;
             if self.project_first {
                 // Essential facts only; engineering details live in the tooltip and Diagnostics.
+                if let Some((_, elapsed)) = self.measurement_time {
+                    let time = elapsed_text(elapsed);
+                    ui.monospace(&time)
+                        .on_hover_text("Time since the start of the measurement")
+                        .widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Label,
+                                true,
+                                format!("Measurement time {time}"),
+                            )
+                        });
+                }
                 let counter_response = counter_slot(ui, essential_counters_job(ui, snapshot));
-                counter_response
-                    .clone()
-                    .accessible_name(essential_counters_text(snapshot));
+                // The spoken text always has both loss counters.
+                counter_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Label,
+                        true,
+                        essential_counters_text(snapshot),
+                    )
+                });
                 if loss {
                     // Non-color cue for observable acquisition loss (REQ-UX-024).
                     ds::status_with_icon(
@@ -6758,12 +6889,20 @@ impl App {
                     counter_response.id.with("open-bus-statistics"),
                     egui::Sense::click(),
                 );
+                let loads = if narrow && self.capture.is_some() {
+                    format!("{}\n", channel_loads_text(&self.bus_stats.channels))
+                } else {
+                    String::new()
+                };
                 area.clone().on_hover_text(format!(
-                    "{}\n{managed}\nClick to open Bus Statistics.",
+                    "{loads}{}\n{managed}\nClick to open Bus Statistics.",
                     secondary_details_text(snapshot)
                 ));
                 if area.clicked() {
                     self.execute_command(CommandId::ShowBusStatistics);
+                }
+                if self.capture.is_some() && !narrow {
+                    channel_loads(ui, &self.bus_stats.channels);
                 }
             } else {
                 let counters = format!(
@@ -6852,7 +6991,8 @@ impl App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            self.project.status(ui, self.signals.project_dbc_count());
+            self.project
+                .status(ui, self.signals.project_dbc_count(), narrow);
             self.spill.status(ui, self.recording.directory());
             if self.project_first {
                 if let Some(message) = &self.layout_message {
@@ -7012,6 +7152,7 @@ impl App {
             self.signals.reset_session();
             self.trace.bookmarks.borrow_mut().begin_live_session();
             self.bus_stats = bus_stats::BusStatsSnapshot::default();
+            self.measurement_time = None;
             self.canopen_live = canopen_live::Snapshot::default();
             self.canopen_read = send_engine::canopen::SdoStatus::default();
             self.canopen.reset_live_session();
@@ -8100,6 +8241,7 @@ impl App {
             Ok(capture) => {
                 self.plugins.set_capture(Some(capture.service()));
                 self.capture = Some(capture);
+                self.measurement_time = Some((Instant::now(), Duration::ZERO));
             }
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
         }
@@ -8118,6 +8260,7 @@ impl App {
         self.signals.reset_session();
         self.trace.bookmarks.borrow_mut().begin_live_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
+        self.measurement_time = None;
         self.canopen_live = canopen_live::Snapshot::default();
         self.canopen_read = send_engine::canopen::SdoStatus::default();
         self.canopen.reset_live_session();
@@ -9547,6 +9690,13 @@ impl eframe::App for App {
             capture
                 .configure_message_timing(self.signals.dbc_library().slots(), self.timing_choice);
             self.bus_stats = capture.bus_statistics();
+            if let Some((started, elapsed)) = &mut self.measurement_time {
+                if !capture.is_stopping() {
+                    *elapsed = started.elapsed();
+                    // The status bar counts seconds also on a silent bus.
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+            }
             self.canopen_live = capture.canopen_snapshot();
             self.canopen_read = capture.tx().canopen_status();
         }
@@ -10632,9 +10782,9 @@ fn essential_counters_text(snapshot: &Snapshot) -> String {
     )
 }
 
-/// [`essential_counters_text`] with emphasis: names are muted, the accepted
-/// count stands out, and a loss counter turns to the warning colour only when it
-/// is non-zero. The text itself is unchanged, so its accessible name is too.
+/// What the status bar draws for [`essential_counters_text`]: without loss only
+/// that there is none, with loss every counter that is not zero in the warning
+/// colour.
 fn essential_counters_job(ui: &egui::Ui, snapshot: &Snapshot) -> egui::text::LayoutJob {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let muted = ui.visuals().weak_text_color();
@@ -10646,15 +10796,73 @@ fn essential_counters_job(ui: &egui::Ui, snapshot: &Snapshot) -> egui::text::Lay
     };
     push("Accepted ", muted);
     push(&snapshot.accepted.to_string(), strong);
+    if snapshot.rejected == 0 && snapshot.receiver_loss == 0 {
+        push("   No loss", muted);
+    }
     for (name, value) in [
-        ("   RAM rejected ", snapshot.rejected),
-        ("   Queue lost ", snapshot.receiver_loss),
+        ("RAM rejected", snapshot.rejected),
+        ("Queue lost", snapshot.receiver_loss),
     ] {
-        let color = if value == 0 { muted } else { warn };
-        push(name, color);
-        push(&value.to_string(), if value == 0 { muted } else { warn });
+        if value != 0 {
+            push(&format!("   {name} {value}"), warn);
+        }
     }
     job
+}
+
+/// `h:mm:ss` of the measurement time.
+fn elapsed_text(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!(
+        "{}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// Channels named in the status bar; Bus Statistics has all of them.
+const STATUS_CHANNELS: usize = 4;
+
+/// Load of one channel, or its frame rate where the bit rate is unknown.
+fn channel_load_text(channel: &bus_stats::ChannelStats) -> String {
+    let load = channel.bus_load_percent.map_or_else(
+        || format!("{:.0} fps", channel.rx_fps + channel.tx_fps),
+        |load| format!("{load:.0} %"),
+    );
+    format!("CAN {} {load}", u64::from(channel.channel) + 1)
+}
+
+/// Below this width of the status strip its details are left out.
+const STATUS_FULL_WIDTH: f32 = 1060.0;
+
+fn channel_loads_text(channels: &[bus_stats::ChannelStats]) -> String {
+    let mut text = channels
+        .iter()
+        .take(STATUS_CHANNELS)
+        .map(channel_load_text)
+        .collect::<Vec<_>>()
+        .join("  ");
+    if channels.len() > STATUS_CHANNELS {
+        text.push_str(&format!("  +{}", channels.len() - STATUS_CHANNELS));
+    }
+    text
+}
+
+fn channel_loads(ui: &mut egui::Ui, channels: &[bus_stats::ChannelStats]) {
+    if channels.is_empty() {
+        return;
+    }
+    counter_slot_of(
+        ui,
+        "channel-loads",
+        16,
+        egui::RichText::new(channel_loads_text(channels)).monospace(),
+    )
+    .on_hover_text(
+        "Estimated bus load per channel, or frames per second where the bit rate is unknown. \
+         Details: Bus Statistics.",
+    );
 }
 
 /// Secondary engineering details shown in the counter tooltip.
@@ -10674,11 +10882,21 @@ fn secondary_details_text(snapshot: &Snapshot) -> String {
 /// Show a monospace counter label in a slot that only ever grows, so digits changing
 /// never shift the controls after it.
 fn counter_slot(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
-    let id = ui.scope_id().with("counter-slot-width");
+    // Reserve room for "Accepted 0000000   No loss".
+    counter_slot_of(ui, "counter-slot-width", 26, text)
+}
+
+/// [`counter_slot`] named `name` with room for `characters`.
+fn counter_slot_of(
+    ui: &mut egui::Ui,
+    name: &str,
+    characters: u8,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let id = ui.scope_id().with(name);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
-    // Reserve room for "Accepted 0000000   RAM rejected 0000   Queue lost 0000".
-    let minimum = char_width * 56.0;
+    let minimum = char_width * f32::from(characters);
     let remembered: f32 = ui.ctx().data(|data| data.get_temp(id)).unwrap_or(minimum);
     let height = ui.spacing().interact_size.y;
     let response = ui
@@ -10980,10 +11198,23 @@ mod tests {
         assert_eq!(essential, "Accepted 61   RAM rejected 0   Queue lost 0");
         let context = egui::Context::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            // The emphasized strip shows exactly the accessible text.
-            assert_eq!(essential_counters_job(ui, &snapshot).text, essential);
+            // Short without loss; a loss is named with its number.
+            assert_eq!(
+                essential_counters_job(ui, &snapshot).text,
+                "Accepted 61   No loss"
+            );
+            let lossy = Snapshot {
+                accepted: 61,
+                receiver_loss: 7,
+                ..Snapshot::default()
+            };
+            assert_eq!(
+                essential_counters_job(ui, &lossy).text,
+                "Accepted 61   Queue lost 7"
+            );
         });
         output.textures_delta.clear();
+        assert_eq!(elapsed_text(Duration::from_secs(3_725)), "1:02:05");
         assert!(!essential.contains("evicted") && !essential.contains("Receiver"));
         let secondary = secondary_details_text(&snapshot);
         assert!(secondary.contains("Trace evicted 3"));
@@ -11358,11 +11589,16 @@ mod tests {
         assert_eq!(show, Entry::Command(CommandId::ShowBusStatistics));
         app.run_palette_action(show.clone());
         assert!(app.layout.contains(&Panel::BusStatistics));
-        let widgets = app.layout.panels().len();
         let trace = app.resolve_command_panel(Panel::Trace);
-        app.layout
-            .apply_with_permissions(Action::Activate { panel: trace }, panel_permissions)
-            .unwrap();
+        assert!(
+            trace_panel_visible(&app.layout, trace),
+            "the tool does not hide the Trace"
+        );
+        // Transmit shares the place of the tools and covers it.
+        let add = best(&app, "add transmit");
+        assert_eq!(add, Entry::AddWidget("builtin.send"));
+        app.run_palette_action(add);
+        let widgets = app.layout.panels().len();
         assert!(!trace_panel_visible(&app.layout, Panel::BusStatistics));
         app.run_palette_action(show);
         assert!(trace_panel_visible(&app.layout, Panel::BusStatistics));
@@ -11371,20 +11607,20 @@ mod tests {
         let add = best(&app, "add numeric");
         assert_eq!(add, Entry::AddWidget("builtin.numeric"));
         app.run_palette_action(add);
-        assert_eq!(app.layout.panels().len(), widgets + 1);
+        assert_eq!(
+            app.layout.panels().len(),
+            widgets + 1,
+            "{:?}",
+            app.layout_message
+        );
 
         // A widget that exists once per page is shown when asked for again.
-        let add = best(&app, "add transmit");
-        assert_eq!(add, Entry::AddWidget("builtin.send"));
-        app.run_palette_action(add);
         let widgets = app.layout.panels().len();
-        app.layout
-            .apply_with_permissions(Action::Activate { panel: trace }, panel_permissions)
-            .unwrap();
+        assert!(!trace_panel_visible(&app.layout, Panel::Send));
         let show = best(&app, "add transmit");
         assert!(matches!(show, Entry::ShowWidget(_)), "{show:?}");
         app.run_palette_action(show);
-        assert!(!trace_panel_visible(&app.layout, trace));
+        assert!(trace_panel_visible(&app.layout, Panel::Send));
         assert_eq!(app.layout.panels().len(), widgets);
 
         let page = best(&app, "page xcp");

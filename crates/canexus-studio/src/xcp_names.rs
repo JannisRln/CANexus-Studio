@@ -40,6 +40,14 @@ impl FromIterator<Route> for XcpNames {
     }
 }
 
+/// Whether the frame uses a CAN ID on which a project ECU speaks XCP.
+pub(crate) fn carries_xcp(routes: &[Route], event: &Observed<CanFrame>) -> bool {
+    let id = event.value.id();
+    routes
+        .iter()
+        .any(|route| route.channel == event.channel && (id == route.master || id == route.slave))
+}
+
 /// Name of an XCP frame of a project ECU.
 pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
     let id = event.value.id();
@@ -253,5 +261,49 @@ pub(crate) mod tests {
         assert_eq!(hits("connect"), [1]);
         assert_eq!(hits("ECU daq"), [3]);
         assert_eq!(hits(""), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn hidden_xcp_leaves_only_the_frames_of_other_ids() {
+        let mut view = crate::trace_controls::TraceControls::default();
+        view.set_xcp_names(&routes());
+        let hits = |view: &crate::trace_controls::TraceControls| {
+            let controls = view.get(crate::trace_projection::TraceMode::Chronological);
+            let filters = controls.parse_filters_with(&[]).unwrap();
+            let mut other_channel = frame(0x7f0, &[0xff], 4);
+            other_channel.channel = ChannelId::new(1);
+            let events = [
+                frame(0x7f0, &[0xff, 0], 1),
+                frame(0x7f1, &[0, 9], 2),
+                frame(0x100, &[0xff], 3),
+                other_channel,
+            ];
+            let ctx = ViewContext::default();
+            events
+                .iter()
+                .filter(|event| filters.matches(&TraceRow::new(event), &ctx))
+                .map(|event| event.id.sequence)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(&view), [1, 2, 3, 4]);
+        view.set_hide_xcp(true);
+        assert_eq!(hits(&view), [3, 4]);
+
+        // Saved with the view, for both modes; the routes come from the project.
+        let mut restored = crate::trace_controls::TraceControls::default();
+        restored.restore_preferences(view.preferences());
+        for mode in [
+            crate::trace_projection::TraceMode::Chronological,
+            crate::trace_projection::TraceMode::Fixed,
+        ] {
+            assert!(restored.get(mode).hide_xcp);
+            assert!(
+                !restored.get(mode).leaves_out_xcp(),
+                "without an ECU nothing is hidden"
+            );
+        }
+        assert_eq!(hits(&restored), [1, 2, 3, 4]);
+        restored.set_xcp_names(&routes());
+        assert_eq!(hits(&restored), [3, 4]);
     }
 }

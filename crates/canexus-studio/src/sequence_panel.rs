@@ -314,6 +314,9 @@ impl SequencePanel {
         let blocker = self.start_blocker(index, rows, armed, link);
         let channels = link.map_or_else(|| VIRTUAL_CHANNELS.to_vec(), |l| l.target().channels());
         let status = self.status.get(&id).cloned();
+        let running = status
+            .as_ref()
+            .is_some_and(|status| matches!(status.state, SeqState::Running | SeqState::Waiting));
         let validation = self.sequences[index].validate(rows);
         let mut action = None;
         let filter = &mut self.picker_filter;
@@ -337,13 +340,13 @@ impl SequencePanel {
                 if start.clicked() {
                     action = Some(SeqAction::Start);
                 }
-                let stop = components::button(ui, ButtonKind::Destructive, "Stop", link.is_some())
+                let stop = components::stop_button(ui, "Stop", running, link.is_some())
                     .on_hover_text("Cancel this sequence now");
                 let stop = stop.accessible_name(format!("Stop sequence {name}"));
                 if stop.clicked() {
                     action = Some(SeqAction::Stop);
                 }
-                let delete = components::button(ui, ButtonKind::Destructive, "Delete", true);
+                let delete = components::button(ui, ButtonKind::Secondary, "Delete", true);
                 let delete = delete.accessible_name(format!("Delete sequence {name}"));
                 if delete.clicked() {
                     action = Some(SeqAction::Delete);

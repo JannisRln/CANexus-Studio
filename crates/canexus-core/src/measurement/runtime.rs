@@ -1027,6 +1027,13 @@ impl StoreState {
         }
     }
 
+    /// Fixes the time origin before the first decoded frame.
+    fn start_at(&mut self, timestamp: EventTimestamp) {
+        if let Some(ns) = timestamp.elapsed_ns() {
+            self.origin = Some((timestamp.domain, ns));
+        }
+    }
+
     fn project_time(&mut self, timestamp: EventTimestamp) -> Option<f64> {
         let Some(ns) = timestamp.elapsed_ns() else {
             self.counters.untimed += 1;
@@ -1610,6 +1617,9 @@ struct Shared {
     queue_dropped_samples: AtomicU64,
     /// Frames were dropped at the decode queue since the last frame chunk.
     frame_gap: AtomicBool,
+    /// Live producer whose first frame is noted in `live_start`.
+    live_started: AtomicU64,
+    live_start: Mutex<Option<EventTimestamp>>,
     queue: DecodeQueue,
     shutdown: AtomicBool,
 }
@@ -1625,6 +1635,14 @@ impl Shared {
 
     fn reset(&self) {
         self.reset_locked(&mut lock(&self.state));
+    }
+
+    /// Start of the measurement of `producer`: its first frame, whether or
+    /// not a signal was selected when it arrived.
+    fn live_start(&self, producer: Producer) -> Option<EventTimestamp> {
+        // The lock covers both values, see `note_start`.
+        let start = lock(&self.live_start);
+        start.filter(|_| self.live_started.load(Ordering::SeqCst) == producer.id)
     }
 
     fn owns(&self, origin: FeedOrigin, producer: Producer) -> bool {
@@ -1713,6 +1731,7 @@ impl SignalFeed {
     /// history released before the decoder reached it is lost; that loss is
     /// counted and marked as a gap.
     pub fn submit_batch(&self, batch: &SharedBatch<CanFrame>) {
+        self.note_start(batch.events().first());
         let Some((producer, epoch)) = self.admission() else {
             return;
         };
@@ -1725,6 +1744,31 @@ impl SignalFeed {
             source: first.id.source,
         };
         self.push(producer, epoch, input, batch.len() as u64);
+    }
+
+    /// Notes the first frame of a live measurement as its time zero, so that
+    /// signals selected later share the time axis of the Trace. After that it
+    /// is one comparison per call.
+    fn note_start(&self, first: Option<&Observed<CanFrame>>) {
+        let (Some(producer), Some(first)) = (self.producer, first) else {
+            return;
+        };
+        if self.origin != FeedOrigin::Live
+            || self.shared.live_started.load(Ordering::SeqCst) == producer.id
+            || first.timestamp.elapsed_ns().is_none()
+            || !self.shared.owns(self.origin, producer)
+        {
+            return;
+        }
+        let mut start = lock(&self.shared.live_start);
+        // Another channel of the same measurement may have been faster.
+        if self.shared.live_started.load(Ordering::SeqCst) == producer.id {
+            return;
+        }
+        *start = Some(first.timestamp);
+        self.shared
+            .live_started
+            .store(producer.id, Ordering::SeqCst);
     }
 
     /// Waits up to `timeout` until the decoder has processed every queued entry,
@@ -1758,10 +1802,11 @@ impl SignalFeed {
 
     /// Like [`submit`](Self::submit) for an iterator of frames.
     pub fn submit_iter(&self, events: impl Iterator<Item = Observed<CanFrame>>) {
+        let mut events = events.peekable();
+        self.note_start(events.peek());
         let Some((producer, epoch)) = self.admission() else {
             return;
         };
-        let mut events = events.peekable();
         while self.accepts(producer, epoch) && events.peek().is_some() {
             let mut chunk = Vec::with_capacity(events.size_hint().0.clamp(1, FRAMES_PER_CHUNK));
             chunk.extend(events.by_ref().take(FRAMES_PER_CHUNK));
@@ -1948,6 +1993,8 @@ impl SignalHub {
             queue_dropped: AtomicU64::new(0),
             queue_dropped_samples: AtomicU64::new(0),
             frame_gap: AtomicBool::new(false),
+            live_started: AtomicU64::new(0),
+            live_start: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             queue: DecodeQueue::new(QUEUE_CHUNKS),
         });
@@ -2045,6 +2092,11 @@ fn run_worker(shared: &Shared) {
             continue;
         }
         state.session = Some(chunk.producer.session);
+        if chunk.origin == FeedOrigin::Live && state.origin.is_none() {
+            if let Some(start) = shared.live_start(chunk.producer) {
+                state.start_at(start);
+            }
+        }
         let (events, timeline_ns) = match chunk.input {
             Input::Xcp { batch, timeline_ns } => {
                 state.process_xcp(batch, timeline_ns.as_deref());
@@ -2728,6 +2780,58 @@ mod tests {
         assert_eq!(series(&state, &key).samples()[0].t, 0.0);
     }
 
+    /// The Trace counts from the first frame of the measurement; a signal
+    /// that is selected later has to use the same zero.
+    #[test]
+    fn a_signal_selected_later_keeps_the_start_of_the_measurement() {
+        let hub = SignalHub::with_capacity(32).unwrap();
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let snapshot = library.snapshot();
+        let later = |seconds: u64| -> Vec<_> {
+            virtual_frames(1)
+                .into_iter()
+                .map(|mut event| {
+                    event.timestamp.ticks += seconds * 1000;
+                    event.id.sequence += seconds * 1000;
+                    event
+                })
+                .collect()
+        };
+        let live = hub.feed(FeedOrigin::Live).bind_fixture();
+        live.submit(&later(5));
+        let key = hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&snapshot));
+            select(
+                state,
+                &snapshot,
+                CanId::standard(0x123).unwrap(),
+                "Throttle",
+            )
+        });
+        let first_time = |hub: &SignalHub| {
+            assert!(live.drain(Duration::from_secs(5)));
+            hub.with_state(|state| series(state, &key).samples()[0].t)
+        };
+        live.submit(&later(12));
+        assert_eq!(first_time(&hub), 7.0);
+
+        // The next measurement starts at zero again.
+        let next = hub.feed(FeedOrigin::Live).bind_fixture();
+        next.submit(&later(40));
+        assert!(next.drain(Duration::from_secs(5)));
+        assert_eq!(
+            hub.with_state(|state| series(state, &key).samples()[0].t),
+            0.0
+        );
+    }
+
     #[test]
     fn hub_decodes_off_thread_and_drops_are_counted() {
         let hub = SignalHub::with_capacity(32).unwrap();
@@ -2952,6 +3056,8 @@ mod tests {
             queue_dropped: AtomicU64::new(0),
             queue_dropped_samples: AtomicU64::new(0),
             frame_gap: AtomicBool::new(false),
+            live_started: AtomicU64::new(0),
+            live_start: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             queue: DecodeQueue::new(limit),
         })

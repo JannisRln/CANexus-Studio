@@ -1417,8 +1417,7 @@ pub fn build_frame(
     capture(state, plot, cursor).into_frame(columns)
 }
 
-/// Theme-aware signal hue. Light retains the previous palette pending approval
-/// of the contrast-corrected V2 candidate; dark uses the V2 reference hues.
+/// Theme-aware signal colour; the hue is the same in both themes.
 #[must_use]
 pub fn palette(slot: usize, dark: bool) -> Color32 {
     crate::design_system::signal_style(
@@ -3786,19 +3785,14 @@ mod tests {
     }
 
     #[test]
-    fn light_palette_slots_are_distinct_within_the_selection_limit() {
-        let colors: std::collections::HashSet<_> =
-            (0..16).map(|slot| palette(slot, false)).collect();
-        assert_eq!(colors.len(), 16);
-    }
-
-    #[test]
-    fn dark_palette_matches_the_reference_hues() {
+    fn a_signal_keeps_its_reference_hue_in_both_themes() {
         for slot in 0..16 {
-            assert_eq!(
-                palette(slot, true),
-                crate::design_system::reference_signal_color(slot, false)
-            );
+            for dark in [true, false] {
+                assert_eq!(
+                    palette(slot, dark),
+                    crate::design_system::reference_signal_color(slot, !dark)
+                );
+            }
         }
     }
 

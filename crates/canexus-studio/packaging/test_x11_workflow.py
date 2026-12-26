@@ -1368,7 +1368,7 @@ def verify_trace_live():
     find("Filters", "toggle button")
     poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
          else None, "primary filter editor should remain closed during live navigation")
-    tab_to_accessible("Export…", "Sequence ↑", panel="primary")
+    tab_to_accessible("More Trace actions", "Sequence ↑", panel="primary")
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↓") else None,
          "Space on the focused Sequence header did not sort descending")
