@@ -8,7 +8,7 @@ use canexus_project::{
     WidgetInstance, WorkspaceCommand, WorkspacePage,
 };
 
-use super::{builtin, empty_page, fresh_id, widget};
+use super::{builtin, empty_page, fresh_id, widget, NETWORK_KIND};
 
 /// The user's choice in the Widgets menu.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -60,7 +60,9 @@ enum Role {
 
 fn role(kind: &str) -> Role {
     match kind {
-        "builtin.signals" | "builtin.xcp.symbols" | "builtin.canopen" => Role::Explorer,
+        "builtin.signals" | "builtin.xcp.symbols" | "builtin.canopen" | NETWORK_KIND => {
+            Role::Explorer
+        }
         "builtin.inspector" => Role::Detail,
         "builtin.send"
         | GENERATOR_KIND

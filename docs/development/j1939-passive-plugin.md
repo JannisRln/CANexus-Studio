@@ -154,6 +154,8 @@ loss even when no batch arrives. REQ-J1939-004/005 partial, CI pending.
 
 ## Desktop integration increment
 
+Historical: the window of this section was removed on 2026-12-26. The [J1939 widgets](DEV-046-j1939-integration.md#j1939-widgets-2026-12-26) replace it.
+
 Plugin Manager exposes a separate built-in J1939 Network & Diagnostics
 window. The user explicitly selects a source/channel and activates a
 read-only subscription to the current capture generation. A dedicated

@@ -37,7 +37,6 @@ use crate::{
     trace_values::SharedValues,
 };
 
-mod j1939;
 mod maintenance;
 
 const MAX_PATH: usize = 4096;
@@ -1076,7 +1075,6 @@ pub(crate) struct PluginUi {
     capture: Option<ServiceLink>,
     message: Option<String>,
     provider_messages: BTreeMap<String, String>,
-    j1939: j1939::Panel,
 }
 
 impl PluginUi {
@@ -1107,12 +1105,10 @@ impl PluginUi {
             capture: None,
             message: None,
             provider_messages: BTreeMap::new(),
-            j1939: j1939::Panel::default(),
         }
     }
 
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
-        self.j1939.retire();
         self.retire_session();
         self.maintenance.cancel_confirmation();
         // A running capture belongs to the project that started it, not to
@@ -1140,7 +1136,6 @@ impl PluginUi {
     /// Called by the application on capture start and final stop.
     /// No plugin is implicitly reactivated across a capture boundary.
     pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
-        self.j1939.retire();
         self.retire_session();
         self.maintenance.cancel_confirmation();
         self.capture = capture;
@@ -1193,8 +1188,6 @@ impl PluginUi {
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         self.maintenance.poll(ctx);
-        self.j1939
-            .poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if let Some(job) = &self.job {
             let result = match job.receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -1385,8 +1378,6 @@ impl PluginUi {
     }
 
     pub(crate) fn window(&mut self, ctx: &egui::Context) {
-        self.j1939
-            .window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if !self.open {
             return;
         }
@@ -1519,16 +1510,6 @@ impl PluginUi {
                 ui.end_row();
             }
         });
-        if ds::button(
-            ui,
-            ButtonKind::Secondary,
-            "J1939 Network & Diagnostics",
-            true,
-        )
-        .clicked()
-        {
-            self.j1939.open();
-        }
         ui.separator();
         let Some(project) = &self.project else {
             ds::empty_state(

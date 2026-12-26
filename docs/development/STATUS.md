@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-046 / DEV-025 — J1939 Network Explorer and Diagnostics widgets (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4f5df633`. Owned scope: `canexus-core/src/protocol_plugin/j1939/network.rs` (new) and the address changes in `j1939.rs`, `j1939_widgets.rs` (new), `j1939_transport.rs`, the catalog entries in `project_pages.rs`. Work package B and the shared monitor of A; REQ-J1939-007 (partial); [DEV-DEC-096](DECISIONS.md).
+- Implemented: two catalog widgets on the monitor of the Trace, live and in replay: senders, address claims, moves, conflicts and lost addresses; DM1 and DM2 lists with lamps, time and quality ([meaning and limits](DEV-046-j1939-integration.md#j1939-widgets-2026-12-26)). They send nothing.
+- Removed: the window "J1939 Network & Diagnostics" of the Plugin Manager with its timeline and its two worker tests, and the capture queue that was reserved for it.
+- Limits: no requests from the widgets; SPN, FMI and manufacturer only as numbers.
+- Tests: `senders_and_address_changes_are_listed_without_a_name` in `j1939_plugin.rs`, four in `j1939_widgets/tests.rs` (status and filter, independent and outdated lists, empty channel, timeout without further 29-bit frames), `j1939_widgets_keep_their_own_settings_across_save_and_reopen`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3209 passed, 0 failed, 71 ignored (benchmarks not run). Noting the sender of an ordinary 29-bit frame took about 22 ns (release build of the Core, 1 million synthetic frames, 50 senders, in the container; without the lock and the rest of the capture).
+- Looked at under Xvfb with an imported ASC file made for this test, compact: conflict, move, ECU without address, details of a NAME, active faults of a multi-frame DM1 with lamps, dark and light. Not seen on screen: a live measurement, outdated lists, two instances.
+- Remaining: CI, native Windows check, a recording of a real J1939 network, load measurement with many 29-bit frames.
+
 ## DEV-046 / DEV-012 — J1939 requests from the Interactive Generator (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7c3aeb2f`. Owned scope: `canexus-core/src/protocol_plugin/j1939/request.rs` (new), the source address check in `transmit/interactive.rs` and its call in `send_engine.rs`, `interactive_generator{,_binding}.rs` in `canexus-project`, `generator_panel.rs`, `interactive_generator_{host,ui}.rs`. Part of work package D; REQ-J1939-009 (partial); [DEV-DEC-095](DECISIONS.md). #578 (DEV-039) changes other lines of `send_engine.rs` and `capture.rs`.
@@ -10,7 +21,8 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3192 passed, 0 failed, 71 ignored (benchmarks not run). Repeated after merging `main` with #578: 3212 passed, 0 failed, 71 ignored.
 - Looked at under Xvfb (dark, compact) with a project on the virtual bus: refused rows with their reason, search by number, new row, cyclic request with its frames in the Trace, stop. Not seen on screen: an address conflict, light theme.
 - CI evidence (Windows and Linux): all checks passed on `7ba2875f`, before `main` with #578 was merged into the branch ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593248), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593397)).
-- Remaining: CI of the merged head, native Windows check, a virtual ECU that answers, real hardware.
+- Integrated with [PR #580](https://github.com/JannisRln/CANexus-Studio/pull/580) as `4f5df633` after all checks had passed on its head `43e0a50e` (Windows and Linux); on `main` [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215215) passed, [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215327) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215300) were still running at the time of this entry.
+- Remaining: native Windows check, a virtual ECU that answers, real hardware.
 
 ## DEV-039 — UDS requests on the measurement bus (2026-12-26)
 

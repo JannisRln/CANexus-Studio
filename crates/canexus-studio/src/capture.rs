@@ -69,12 +69,10 @@ const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
 /// Longest wait for the signal decoder when a capture stops.
 const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// One optional read-only J1939 subscription on the primary capture source.
-pub(crate) const J1939_QUEUE_BATCHES: usize = 16;
 /// Batches one script channel may fall behind before frames are dropped and
 /// counted for that script only.
 pub(crate) const SCRIPT_QUEUE_BATCHES: usize = 128;
-/// Script receivers next to the capture worker and J1939.
+/// Script receivers next to the capture worker.
 const SCRIPT_CONSUMERS: usize = canexus_core::script_engine::MAX_SCRIPT_SESSIONS
     * canexus_core::script_ipc::MAX_SCRIPT_CAN_CHANNELS;
 /// Batches the spill writer may queue; reserved in the RAM headroom.
@@ -2610,7 +2608,7 @@ fn run(
     service_ends: ServiceEnds,
 ) -> Result<(), String> {
     let config = SessionConfig {
-        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 2 + SCRIPT_CONSUMERS)
+        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1 + SCRIPT_CONSUMERS)
             .expect("fixed ingest limits"),
         flush_after: Duration::from_millis(15),
         stop_grace: Duration::from_millis(300),
@@ -2642,8 +2640,6 @@ fn run(
     };
     let headroom = (CAPTURE_QUEUE_BATCHES
         + 2
-        + J1939_QUEUE_BATCHES
-        + 1
         + spill_batches
         // One script's channel queues; more slow scripts shorten the retained
         // Trace history (trim_for_headroom), never the capture.

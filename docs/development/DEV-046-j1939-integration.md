@@ -127,13 +127,37 @@ Limits:
 - The answer is an ordinary Trace line and is not linked to the request.
 - The list of read-only groups follows public descriptions, not the current SAE text.
 
+## J1939 widgets (2026-12-26)
+
+**J1939 Network Explorer** and **J1939 Diagnostics** are ordinary widgets of the catalog ([DEV-DEC-096](DECISIONS.md)). They work during a measurement, after it and in replay, and send nothing. Each instance saves its own channel, ECU and filter in the project.
+
+| Network Explorer: status of an address | Meaning |
+|---|---|
+| Claimed; Claimed, was 0x… | Last address claim; the ECU had another address before |
+| Address conflict | Two ECUs with different NAMEs claimed the address |
+| Moved to 0x…; Gave up its address | The ECU claimed another address, or found none |
+| Sends without claim | Messages, but no address claim seen |
+| Claim may be outdated | Frames were lost since |
+| Sent by CANexus | Only own transmissions use the address |
+
+A click on an address shows all NAME fields. An ECU that found no free address is named above the table.
+
+**Diagnostics** first lists every ECU with a fault list. For one ECU it shows the active (DM1) or previous (DM2) faults with lamps, SPN, FMI, occurrences and the time of reception. "No faults" means that the ECU reported an empty list; a list that was never received is shown as such. DM2 does not change DM1. After lost frames or a change of the address the last list stays and is marked as possibly outdated.
+
+Limits:
+
+- An entry says that the address was seen, not that the ECU is still there. A jump in a replay starts again.
+- Every 29-bit identifier without the extended data page counts as J1939, also of other protocols on the channel.
+- SPN, FMI and manufacturer are numbers, and ECUs have no names, because the DBC import has no such definitions.
+- Requests from the widgets are open: address claims, VIN and component identification, DM1, DM2 and clearing faults (REQ-J1939-007 and 010). Until then the Interactive Generator sends requests. Opening Diagnostics from the Network Explorer is open too.
+
 ## Acceptance and evidence matrix
 
 | Requirement | Baseline / gap | Required test evidence (not run) |
 |---|---|---|
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
 | 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
-| 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
+| 004/007 | Both widgets on the common catalog and the shared monitor present, with tests; open: requests from the widgets, native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
 | 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Requests from the generator present, with tests; open: address claim, virtual ECU that answers, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |

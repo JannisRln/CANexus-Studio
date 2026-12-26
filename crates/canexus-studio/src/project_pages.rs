@@ -33,6 +33,7 @@ use crate::{
     capture::Snapshot,
     command_palette,
     generator_panel::GeneratorWidget,
+    j1939_widgets::{J1939View, DIAGNOSTICS_KIND, NETWORK_KIND},
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
@@ -89,6 +90,8 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new(NETWORK_KIND, "J1939 Network Explorer"),
+    Builtin::new(DIAGNOSTICS_KIND, "J1939 Diagnostics"),
     Builtin::new("builtin.xcp.calibration", "Calibration Table")
         .in_measurement()
         .in_group(XCP_GROUP),
@@ -128,9 +131,9 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
         "builtin.signals" => ToolbarIcon::Tree,
-        "builtin.canopen" => ToolbarIcon::Network,
+        "builtin.canopen" | NETWORK_KIND => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
-        "builtin.diagnostics" => ToolbarIcon::Pulse,
+        "builtin.diagnostics" | DIAGNOSTICS_KIND => ToolbarIcon::Pulse,
         "builtin.send" | GENERATOR_KIND => ToolbarIcon::Send,
         "builtin.trigger" => ToolbarIcon::Bolt,
         "builtin.bus_statistics" => ToolbarIcon::Bars,
@@ -299,6 +302,7 @@ enum View {
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
     XcpArray(Box<ArrayView>),
+    J1939(Box<J1939View>),
     Scripts,
     WriteConsole,
     Native(NativeWidget),
@@ -386,6 +390,7 @@ impl Binding {
             }
             View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
             View::XcpArray(view) => view.show(ui, project),
+            View::J1939(view) => view.show(ui, &self.instance.kind, snapshot),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
@@ -568,6 +573,13 @@ fn read_view(
             value.open_tool(&instance.kind);
             Ok(View::Xcp(Box::new(value)))
         }
+        NETWORK_KIND | DIAGNOSTICS_KIND => {
+            let value: J1939View = decode(config)?;
+            if !value.valid() {
+                return Err("Invalid J1939 widget configuration".into());
+            }
+            Ok(View::J1939(Box::new(value)))
+        }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
         "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
         "builtin.write_console" if config.is_empty() => Ok(View::WriteConsole),
@@ -611,6 +623,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Xcp(value) => encode(value),
         View::XcpArray(value) => encode(value),
+        View::J1939(value) => encode(value),
         View::Native(value) => encode(value),
         View::Generator(widget) => widget.config().encode(),
         View::Scripts
@@ -677,6 +690,7 @@ fn projected_binding(
         | View::Inspector
         | View::Xcp(_)
         | View::XcpArray(_)
+        | View::J1939(_)
         | View::Scripts
         | View::WriteConsole
         | View::Native(_)
@@ -3802,6 +3816,37 @@ mod tests {
             read_view(&page.widgets[0], Path::new("."), None),
             Ok(View::Xcp(_))
         ));
+    }
+
+    #[test]
+    fn j1939_widgets_keep_their_own_settings_across_save_and_reopen() {
+        let directory = Path::new(".");
+        for kind in [NETWORK_KIND, DIAGNOSTICS_KIND] {
+            assert_ne!(widget_icon(kind), ToolbarIcon::Plugin);
+            // Two instances on one page, next to other widgets.
+            let mut slots = WidgetSlots::default();
+            let mut used = HashSet::new();
+            let mut first = widget("a", kind, "A");
+            first.configuration = r#"{"channel":1,"ecu":3,"previous":true}"#.into();
+            let second = widget("b", kind, "B");
+            let bindings = [first, second].map(|instance| {
+                projected_binding(instance, &mut slots, &mut used, directory, true).unwrap()
+            });
+            assert_ne!(bindings[0].panel, bindings[1].panel);
+            let saved = bindings.map(|binding| encode_view(&binding.view, directory).unwrap());
+            assert_ne!(saved[0], saved[1]);
+            for configuration in saved {
+                let mut instance = widget("a", kind, "A");
+                instance.configuration.clone_from(&configuration);
+                let view = read_view(&instance, directory, None).unwrap();
+                assert_eq!(encode_view(&view, directory).unwrap(), configuration);
+            }
+            for invalid in [r#"{"ecu":254}"#, r#"{"unknown":1}"#] {
+                let mut instance = widget("a", kind, "A");
+                instance.configuration = invalid.into();
+                assert!(read_view(&instance, directory, None).is_err(), "{invalid}");
+            }
+        }
     }
 
     #[test]
