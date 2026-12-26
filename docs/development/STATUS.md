@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-046 / DEV-025 — J1939 control and diagnostic messages in Trace (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `e0a4a7b0`. Owned scope: `canexus-core/src/protocol_plugin/j1939/control.rs` (new) and the shared payload readers in `j1939.rs`, Studio `j1939_frames.rs` (new), their use in `j1939_transport.rs`, `trace_format.rs`, `trace_profile.rs`, `trace_style.rs`, the Inspector and the J1939 widget (lamp texts only). Last part of work package C; REQ-J1939-003/008 (partial); [DEV-DEC-094](DECISIONS.md). No overlap with #578 (DEV-039) in source files except one line of `main.rs`.
+- Implemented: on a channel with a J1939 DBC, the Trace names and explains requests, acknowledgements, address claims, commanded addresses, DM1, DM2, DM22 and transport frames, live and in replay. A DBC definition comes first. Name filter and sort use the names, the colors are those of diagnostic requests and answers. The Inspector shows PGN, sender, destination and priority, the complete fault list with lamps, and the fields of a NAME. See the [DEV-046 register](DEV-046-j1939-integration.md#control-and-diagnostic-messages-in-trace-2026-12-26).
+- Limits: requests and answers are not linked; old SPN formats, abort and refusal reasons are not translated; the layouts were not checked against a real ECU or the current SAE text.
+- Tests: `canexus-core/tests/j1939_control.rs` (byte-exact, with invalid payloads), `j1939_frames/tests.rs` (names, kinds, texts, order of the DBC, foreign channels, Inspector), an addition to `queries_filter_and_sort_by_the_name_of_the_last_frame`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, workspace build of all targets and project state passed; workspace tests 3176 passed, 0 failed, 71 ignored (benchmarks not run). After a last change of one text only Clippy and the `canexus-studio` tests were repeated (1442 passed, 0 failed).
+- Looked at under Xvfb in dark and light with J1939 frames fed into the virtual bus by a temporary patch that is not part of the branch: Semantic and Classic, Chronological, Inspector of a multi-frame DM1. Not seen on screen: Fixed.
+- Also corrected in the backlog: merged parts of DEV-012, DEV-013 and DEV-031 were still listed as open branches or missing.
+- Remaining: CI, native Windows check, a recording of a real J1939 network.
+
 ## DEV-025 — Trace colors and symbols (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: steer attention with color, make the Trace look as ordered as in CANalyzer); branch `claude/epic-hawking-j19rd3`; base `9624c142`. Owned scope: `trace_style.rs` (new), row and header drawing in `main.rs`, `trace_{bus_events,controls,format,signals,tools}.rs`, `xcp_names.rs`. [DEV-DEC-092](DECISIONS.md); REQ-TRACE-016/019/069, REQ-UX-024 (all partial).

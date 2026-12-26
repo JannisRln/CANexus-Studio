@@ -30,6 +30,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{DbcMessageRef, DbcSlot},
+    j1939_frames,
     trace_format::ViewContext,
     trace_signals::{self, FrameSignals},
 };
@@ -148,18 +149,27 @@ impl Transfer {
             })
     }
 
-    /// `Name (PGN 0xFECA)` or `PGN 0xFECA`.
-    fn group_text(&self, slots: &[DbcSlot]) -> String {
-        let pgn = format!("PGN 0x{:04X}", self.pgn.raw());
-        self.message(slots).map_or(pgn.clone(), |(_, found)| {
-            format!("{} ({pgn})", found.message.name)
-        })
+    pub(crate) fn pgn(&self) -> Pgn {
+        self.pgn
+    }
+
+    pub(crate) fn channel(&self) -> ChannelId {
+        self.channel
+    }
+
+    pub(crate) fn sender(&self) -> u8 {
+        self.sender
+    }
+
+    /// Address of the receiver; 255 for a broadcast.
+    pub(crate) fn destination(&self) -> u8 {
+        self.destination
     }
 
     /// One line on the transfer that `event` belongs to.
     pub(crate) fn note(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> String {
-        let group = self.group_text(slots);
         let sender = self.sender;
+        let group = j1939_frames::group_text(slots, self.channel, self.pgn, sender);
         match &self.end {
             End::Complete { last, .. } if *last == event.id.sequence => format!(
                 "{group} from 0x{sender:02X}, {} bytes, complete",
@@ -409,7 +419,7 @@ impl TransferCollector {
 
 /// Whether an enabled DBC of `channel` declares J1939 messages. Without one
 /// nothing says that the channel carries J1939 at all.
-fn is_j1939_channel(slots: &[DbcSlot], channel: ChannelId) -> bool {
+pub(crate) fn is_j1939_channel(slots: &[DbcSlot], channel: ChannelId) -> bool {
     slots
         .iter()
         .any(|slot| slot.enabled && slot.scope.applies_to(channel) && slot.entry.is_j1939())
@@ -518,7 +528,10 @@ pub(crate) fn inspector_section(
         }
     });
     if let End::Complete { payload, .. } = &transfer.end {
-        signals(ui, view.dbc, &transfer, payload);
+        let known = j1939_frames::transferred_section(ui, view.dbc, &transfer, payload);
+        if !known || transfer.message(view.dbc).is_some() {
+            signals(ui, view.dbc, &transfer, payload);
+        }
         ds::tree_branch(ui, "j1939-payload", "Complete payload", |ui| {
             lines(
                 ui,
@@ -593,7 +606,12 @@ fn signals(ui: &mut egui::Ui, slots: &[DbcSlot], transfer: &Transfer, payload: &
 }
 
 /// Bounded list that draws only its visible lines.
-fn lines(ui: &mut egui::Ui, id: &str, count: usize, mut draw: impl FnMut(&mut egui::Ui, usize)) {
+pub(crate) fn lines(
+    ui: &mut egui::Ui,
+    id: &str,
+    count: usize,
+    mut draw: impl FnMut(&mut egui::Ui, usize),
+) {
     let height = trace_signals::line_height(ui);
     egui::ScrollArea::vertical()
         .id_salt(id)

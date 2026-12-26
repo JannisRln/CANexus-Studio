@@ -59,7 +59,7 @@ pub(crate) fn config_dbc(id: u64) -> DbcSlot {
     slot(id, &[(0x18FE_E300, "EngineConfig")], true)
 }
 
-fn slot(id: u64, messages: &[(u32, &str)], j1939: bool) -> DbcSlot {
+pub(crate) fn slot(id: u64, messages: &[(u32, &str)], j1939: bool) -> DbcSlot {
     let mut text: String = messages
         .iter()
         .map(|(id, name)| {
@@ -481,6 +481,11 @@ fn queries_filter_and_sort_by_the_name_of_the_last_frame() {
     };
     assert_eq!(sequences(&named, TraceMode::Chronological), [2]);
     assert_eq!(sequences(&named, TraceMode::Fixed).len(), 1);
+    let announced = ModeControls {
+        name: "tp.cm".into(),
+        ..ModeControls::default()
+    };
+    assert_eq!(sequences(&announced, TraceMode::Chronological), [0]);
     let mut sorted = ModeControls {
         sort: Column::Name,
         ..ModeControls::default()
@@ -488,8 +493,9 @@ fn queries_filter_and_sort_by_the_name_of_the_last_frame() {
     let up = sequences(&sorted, TraceMode::Chronological);
     sorted.descending = true;
     let down = sequences(&sorted, TraceMode::Chronological);
-    assert_eq!(up.len(), 4);
-    assert!(up[0] == 2 || down[0] == 2, "{up:?} {down:?}");
+    // No name, EngineConfig, TP.CM BAM, TP.DT.
+    assert_eq!(up, [3, 2, 0, 1]);
+    assert_eq!(down, [1, 0, 2, 3]);
 }
 
 #[test]

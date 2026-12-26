@@ -40,6 +40,11 @@ impl<'a> FrameName<'a> {
         }
     }
 
+    /// Message that a protocol defines itself.
+    pub(crate) fn protocol(name: &'static str, kind: RowKind) -> Self {
+        Self::xcp(name, "", kind)
+    }
+
     /// What the named frame is.
     pub(crate) const fn kind(&self) -> RowKind {
         self.kind
@@ -639,7 +644,7 @@ impl<'a> ViewContext<'a> {
     }
 
     /// Prefer explicit DBC and XCP mappings before conventional
-    /// diagnostic CAN identifiers.
+    /// diagnostic CAN identifiers and the messages that J1939 defines.
     pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
         dbc_message_name(self.dbc, self.transfers, event)
             .map(FrameName::message)
@@ -655,6 +660,10 @@ impl<'a> ViewContext<'a> {
                     None => crate::uds_names::name(&event.value)?,
                 };
                 Some(FrameName::diagnostic(label))
+            })
+            .or_else(|| {
+                let transfer = self.transfers.and_then(|log| log.get(event));
+                crate::j1939_frames::name(self.dbc, transfer.as_deref(), event)
             })
     }
 
