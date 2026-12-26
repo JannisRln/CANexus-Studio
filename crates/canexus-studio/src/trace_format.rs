@@ -15,7 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog};
+use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog, trace_style::RowKind};
+
+/// Negative response code of an ECU that needs more time for its answer.
+const RESPONSE_PENDING: u8 = 0x78;
 
 /// Shared display and sort key. Keep DBC names and ECU names in the
 /// same alphabetical order, without allocating strings during queries.
@@ -24,15 +27,22 @@ pub(crate) struct FrameName<'a> {
     name: &'a str,
     packet: &'static str,
     diagnostic: Option<crate::uds_names::Label>,
+    kind: RowKind,
 }
 
 impl<'a> FrameName<'a> {
-    pub(crate) fn xcp(name: &'a str, packet: &'static str) -> Self {
+    pub(crate) fn xcp(name: &'a str, packet: &'static str, kind: RowKind) -> Self {
         Self {
             name,
             packet,
             diagnostic: None,
+            kind,
         }
+    }
+
+    /// What the named frame is.
+    pub(crate) const fn kind(&self) -> RowKind {
+        self.kind
     }
 
     fn message(name: &'a str) -> Self {
@@ -40,19 +50,30 @@ impl<'a> FrameName<'a> {
             name,
             packet: "",
             diagnostic: None,
+            kind: RowKind::Message,
         }
     }
 
     fn diagnostic(label: crate::uds_names::Label) -> Self {
         use crate::uds_names::Label;
-        let name = match label {
-            Label::Flow(_) | Label::Consecutive(_) => "ISO-TP",
-            _ => "UDS",
+        let (name, kind) = match label {
+            Label::Flow(_) | Label::Consecutive(_) => ("ISO-TP", RowKind::Transport),
+            Label::Service { response, .. } => (
+                "UDS",
+                if response {
+                    RowKind::DiagnosticResponse
+                } else {
+                    RowKind::DiagnosticRequest
+                },
+            ),
+            Label::Negative(_, RESPONSE_PENDING) => ("UDS", RowKind::DiagnosticPending),
+            Label::Negative(..) => ("UDS", RowKind::DiagnosticNegative),
         };
         Self {
             name,
             packet: "",
             diagnostic: Some(label),
+            kind,
         }
     }
 }
@@ -635,6 +656,12 @@ impl<'a> ViewContext<'a> {
                 };
                 Some(FrameName::diagnostic(label))
             })
+    }
+
+    /// What the frame is, from the same interpretation as its name.
+    pub(crate) fn row_kind(&self, event: &Observed<CanFrame>) -> RowKind {
+        self.frame_name(event)
+            .map_or(RowKind::Raw, |name| name.kind())
     }
 }
 

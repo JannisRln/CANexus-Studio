@@ -1,5 +1,18 @@
 # Implementation status
 
+## DEV-025 — Trace colors and symbols (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: steer attention with color, make the Trace look as ordered as in CANalyzer); branch `claude/epic-hawking-j19rd3`; base `9624c142`. Owned scope: `trace_style.rs` (new), row and header drawing in `main.rs`, `trace_{bus_events,controls,format,signals,tools}.rs`, `xcp_names.rs`. [DEV-DEC-092](DECISIONS.md); REQ-TRACE-016/019/069, REQ-UX-024 (all partial).
+- Implemented, rows: a symbol per kind of row; diagnostic requests blue, positive responses green, pending ones amber, negative ones red with a tinted row; XCP errors and bus errors likewise. XCP measurement data and ISO-TP frames are muted, so that messages stand out. Rx is neutral, Tx keeps its color. The selected row is clearly visible.
+- Implemented, Fixed: changed payload bytes are blue, unchanged ones muted; a change stays visible for one second. In an expanded message a changed Delta is blue too. In Chronological this applies while the Change column is shown.
+- Implemented, "Row color" in the context menu: one of six colors for a message, or for all selected rows, in both modes. It is saved with the view, for at most 64 messages.
+- Implemented, order: text columns start at the left edge; the Name column takes up to 160 points of free width, so that diagnostic names are readable; expanded signals form one block with a tree line; the Channel title is no longer cut.
+- Limits: the kind follows the shown name, so a diagnostic frame that a DBC defines counts as a message. Diagnostics are recognized on the conventional IDs and the configured pair only. A row color belongs to channel, identifier and frame format, not to signals or values.
+- Tests: the unit tests of `trace_style.rs` (contrast, colors, changed bytes), `diagnostic_frames_are_separated_by_role_and_result`, `cell_colors_follow_the_kind_and_the_choice_of_the_user`, and additions to existing tests of names, settings and column widths.
+- Local evidence (Linux): fmt, workspace Clippy with `-D warnings`, workspace build and project-state check passed. The full workspace test run had 3164 passed and 1 failed (`header_funnel_never_overlaps_the_title_or_sort_indicator`); after the fix all `canexus-studio` tests passed (1448, 0 failed), the other crates had not changed. `test_x11_workflow.py --project-start` passed. `--trace-filters` hit its time limit in this container, with unchanged `main` as well, so it is no local evidence. CI runs on the PR.
+- Looked at under Xvfb (1440 × 900, compact): Chronological and Fixed in dark and light, expanded message, row colors, selection, a UDS recording. Not seen on screen: bus error rows.
+- Remaining: integration, native Windows check by hand, comfortable density, color vision.
+
 ## DEV-025 — Trace toolbar, widget placement, status bar and colors (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: improve the UI and UX; the owner approved all 14 proposals); branch `claude/brave-johnson-b7n7jx`; base `4a722c0b`. Owned scope: the Trace toolbar, column editor, status bar and menus in `main.rs`, `trace_{controls,tools,query_view}.rs`, `xcp_names.rs`, `project_pages.rs`, `project_pages/placement.rs` (new), `page_windows.rs`, Stop buttons and tables in `send_panel.rs`, `interactive_generator_ui.rs`, `sequence_panel.rs`, `bus_stats_panel.rs`, `design_system.rs`, `design_system/{components,legacy_host}.rs`, the time origin in `canexus-core/src/measurement/runtime.rs`, `InsertPage` and `AddWidgetBeside` in `canexus-project`. [DEV-DEC-091](DECISIONS.md); REQ-UX-015/021/024 (partial).
