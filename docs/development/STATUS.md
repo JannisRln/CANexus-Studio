@@ -11,7 +11,8 @@
 - Limits: the bus load needs a channel with a known bit rate and a controller that allows an estimate, otherwise the frame rate is shown (as on the virtual bus). The chosen place in the Widgets menu is kept until the program ends. Files opened for replay keep the first decoded frame as time zero.
 - Tests: `a_signal_selected_later_keeps_the_start_of_the_measurement`, `a_widget_is_added_next_to_its_neighbour`, `a_prepared_page_is_inserted_and_selected`, `hidden_xcp_leaves_only_the_frames_of_other_ids`, `a_signal_keeps_its_reference_hue_in_both_themes`, the unit tests of `placement.rs`.
 - Local evidence (Linux, 2026-12-26): formatting, workspace build, workspace Clippy with `-D warnings` and project state pass; workspace tests 3157 passed, 0 failed, 71 ignored (benchmarks not run); `test_x11_workflow.py` passes with `--project-start` and `--trace-filters`; `--trace-preferences` and `--floating-panels` fail in this container with unchanged `main` as well (the application leaves the accessibility bus during a measurement). Native look under Xvfb with the demo project (dark and light, compact, 1440×900 and 1024×700): toolbar and its menu, column editor, hidden XCP, freeze, common time axis, page templates, automatic places, empty page, Page actions, Move widget, Transmit, Bus Statistics, status bar.
-- Remaining: CI for this branch, native Windows check by hand, comfortable density, bus load on real hardware.
+- CI by manual dispatch for `1f665e0` passed on Linux and Windows: [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/51915668062) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51915669594). Later commits of the branch change this file only.
+- Remaining: integration, native Windows check by hand, comfortable density, bus load on real hardware.
 
 ## DEV-025 / DEV-044 — Parameter sets, and unreadable variables no longer stop an ECU (2026-12-25)
 
