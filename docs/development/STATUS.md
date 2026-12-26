@@ -1,5 +1,17 @@
 # Implementation status
 
+## DEV-046 / DEV-012 — J1939 requests from the Interactive Generator (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7c3aeb2f`. Owned scope: `canexus-core/src/protocol_plugin/j1939/request.rs` (new), the source address check in `transmit/interactive.rs` and its call in `send_engine.rs`, `interactive_generator{,_binding}.rs` in `canexus-project`, `generator_panel.rs`, `interactive_generator_{host,ui}.rs`. Part of work package D; REQ-J1939-009 (partial); [DEV-DEC-095](DECISIONS.md). #578 (DEV-039) changes other lines of `send_engine.rs` and `capture.rs`.
+- Implemented: **+ J1939 request** adds a request by name, from a J1939 DBC or by PGN; the expanded row has message, source, destination and priority, the columns show the frame. Groups known as read-only can be requested cyclically, others once per Start, those that clear faults not at all. If another node uses the source address, the capture worker refuses the start or stops the request, also with a hidden window. See the [DEV-046 register](DEV-046-j1939-integration.md#requests-from-the-interactive-generator-2026-12-26).
+- Fixed: a click into the search field of **+ DBC message** closed the list.
+- Limits: no address claim and no own RTS/CTS, so a long directed answer is not received; the answer is not linked to the request.
+- Tests: `canexus-core/tests/j1939_request.rs` (byte-exact, addresses, classification), two in `interactive_tx.rs` (refused start, stop on conflict), three in `canexus-project/tests/interactive_generator.rs`, `a_received_frame_with_the_same_j1939_address_withdraws_the_request`, `a_request_stops_and_says_why_when_an_ecu_has_its_source_address`, two in `generator_panel.rs`, three in `interactive_generator_ui.rs`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3192 passed, 0 failed, 71 ignored (benchmarks not run). Repeated after merging `main` with #578: 3212 passed, 0 failed, 71 ignored.
+- Looked at under Xvfb (dark, compact) with a project on the virtual bus: refused rows with their reason, search by number, new row, cyclic request with its frames in the Trace, stop. Not seen on screen: an address conflict, light theme.
+- CI evidence (Windows and Linux): all checks passed on `7ba2875f`, before `main` with #578 was merged into the branch ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593248), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593397)).
+- Remaining: CI of the merged head, native Windows check, a virtual ECU that answers, real hardware.
+
 ## DEV-039 — UDS requests on the measurement bus (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: continue with the functions of the app, UDS); branch `claude/eager-pasteur-syqk8s`; base `81c00dd`. Owned scope: `session.rs` and `sim.rs` in `canexus-plugin-uds` (new), `send_engine/uds.rs` (new), `uds_live.rs`, `diagnostics.rs`, `diagnostics_panel.rs`, the UDS parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. [DEV-DEC-093](DECISIONS.md); REQ-DIAG-002/003/004/006/007/009, REQ-SIM-003 (all partial).
@@ -20,7 +32,8 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, workspace build of all targets and project state passed; workspace tests 3176 passed, 0 failed, 71 ignored (benchmarks not run). After a last change of one text only Clippy and the `canexus-studio` tests were repeated (1442 passed, 0 failed).
 - Looked at under Xvfb in dark and light with J1939 frames fed into the virtual bus by a temporary patch that is not part of the branch: Semantic and Classic, Chronological, Inspector of a multi-frame DM1. Not seen on screen: Fixed.
 - Also corrected in the backlog: merged parts of DEV-012, DEV-013 and DEV-031 were still listed as open branches or missing.
-- Remaining: CI, native Windows check, a recording of a real J1939 network.
+- CI evidence (Windows and Linux): all checks passed on the PR head `eb2ced3c`. Integrated with [PR #579](https://github.com/JannisRln/CANexus-Studio/pull/579) as `7c3aeb2f`; on `main` [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51943327831), [layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/51943327859), [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/51943327849) and [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51943327905) passed.
+- Remaining: native Windows check, a recording of a real J1939 network.
 
 ## DEV-025 — Trace colors and symbols (2026-12-26)
 

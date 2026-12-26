@@ -16,7 +16,8 @@ const NO_ADDRESS: u8 = 0xff;
 
 impl Pgn {
     /// Common name of a parameter group that J1939 itself defines for control,
-    /// diagnostics or identification. Application groups need a DBC.
+    /// diagnostics or identification, or that is usually sent on request only.
+    /// Other application groups need a DBC.
     pub const fn standard_name(self) -> Option<&'static str> {
         Some(match self.0 {
             ACKNOWLEDGEMENT => "Acknowledgement",
@@ -30,9 +31,17 @@ impl Pgn {
             0xfecc => "DM3 clear previous faults",
             0xfed3 => "DM11 clear active faults",
             DM22 => "DM22 clear single fault",
+            0xfece => "DM5 diagnostic readiness",
+            0xfecf => "DM6 pending faults",
+            0xfed4 => "DM12 emission-related faults",
+            0xfdc5 => "ECU identification",
             0xfeda => "Software identification",
             0xfeeb => "Component identification",
             0xfeec => "Vehicle identification",
+            0xfee0 => "Vehicle distance",
+            0xfee5 => "Engine hours",
+            0xfee6 => "Time and date",
+            0xfee9 => "Fuel consumption",
             _ => return None,
         })
     }

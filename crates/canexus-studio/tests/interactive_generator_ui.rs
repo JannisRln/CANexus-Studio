@@ -68,6 +68,7 @@ fn assert_inert_rendering(density: design_system::Density) {
                                             channels: &channels,
                                             groups: &[],
                                             dbc: &[],
+                                            requests: &[],
                                         },
                                         |_, _, _| None,
                                     )
@@ -84,30 +85,19 @@ fn assert_inert_rendering(density: design_system::Density) {
 
 /// Exercise the UI start intent against portable definitions and the real
 /// scheduler; rendering and request construction alone never start a job.
-#[test]
-fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
-    use std::{
-        collections::BTreeMap,
-        time::{Duration, Instant},
-    };
+/// Generation of a virtual measurement, which only the service can create.
+fn generation() -> canexus_core::session::Generation {
+    use std::time::{Duration, Instant};
 
     use canexus_core::{
         app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
-        event::ChannelId,
         ingest::{BatchBudget, IngestConfig},
         session::{
             provider::{CaptureProviders, ProviderId},
             FlushClock, SessionConfig,
         },
-        transmit::{
-            interactive::{InteractiveOutcome, InteractiveRuntime},
-            TargetKind, TxAuthorization, TxConfig, TxScheduler,
-        },
         SourceId,
     };
-    use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
-    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
-    use interactive_generator_ui::Action;
 
     let mut host = AppService::new(
         CaptureProviders::new(false),
@@ -146,7 +136,25 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     else {
         panic!("expected virtual measurement");
     };
-    let generation = session.generation();
+    session.generation()
+}
+
+#[test]
+fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use canexus_core::{
+        event::ChannelId,
+        transmit::{
+            interactive::{InteractiveOutcome, InteractiveRuntime},
+            TargetKind, TxAuthorization, TxConfig, TxScheduler,
+        },
+    };
+    use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
+    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
+    use interactive_generator_ui::Action;
+
+    let generation = generation();
     let channel = ChannelId::new(0);
     let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
     scheduler
@@ -172,6 +180,7 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         repetitions: 2,
         dbc: None,
         waveform: None,
+        requested_pgn: None,
     });
     let channels = BTreeMap::from([("powertrain".into(), channel)]);
     let mut identities = MeasurementIdentities::new(generation);
@@ -453,6 +462,7 @@ fn clipboard_round_trip_preserves_definitions_and_allocates_fresh_ids() {
         repetitions: 2,
         dbc: None,
         waveform: None,
+        requested_pgn: None,
     });
     let text = copy_messages(&config, &["row-a".into()]).unwrap();
     let candidate = paste_messages(&config, &text).unwrap();
@@ -470,4 +480,97 @@ fn clipboard_round_trip_preserves_definitions_and_allocates_fresh_ids() {
     assert!(copy_messages(&config, &["missing".into()]).is_err());
     assert!(paste_messages(&config, "invalid config").is_err());
     assert_eq!(config.messages.len(), 1);
+}
+
+/// REQ-J1939-009: the request goes through the shared scheduler and stops when
+/// an ECU turns out to have the same address.
+#[test]
+fn a_request_stops_and_says_why_when_an_ecu_has_its_source_address() {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use canexus_core::{
+        can::CanId,
+        event::ChannelId,
+        transmit::{
+            interactive::InteractiveRuntime, TargetKind, TxAuthorization, TxConfig, TxScheduler,
+        },
+    };
+    use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
+    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
+
+    let generation = generation();
+    let channel = ChannelId::new(0);
+    let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+    scheduler
+        .register_channel(channel, TargetKind::Virtual)
+        .unwrap();
+    let auth = TxAuthorization::new([channel]);
+    let mut worker = InteractiveRuntime::new(generation);
+    let mut config = GeneratorConfig::default();
+    config.messages.push(MessageConfig {
+        id: "vin".into(),
+        name: "Request VIN".into(),
+        group: None,
+        enabled: true,
+        channel: "drive".into(),
+        can_id: 0x18EA_FFF9,
+        extended: true,
+        fd: false,
+        brs: false,
+        payload: Vec::new(),
+        mode: SendMode::Cyclic,
+        period_ms: 1000,
+        delay_ms: 0,
+        repetitions: 0,
+        dbc: None,
+        waveform: None,
+        requested_pgn: Some(0xFEEC),
+    });
+    let channels = BTreeMap::from([("drive".to_owned(), channel)]);
+    let row = ["vin".to_owned()];
+    let mut ids = MeasurementIdentities::new(generation);
+    ids.register("widget", &config).unwrap();
+    let start = |ids: &mut MeasurementIdentities,
+                 worker: &mut InteractiveRuntime,
+                 scheduler: &mut TxScheduler,
+                 now| {
+        let snapshot = worker.snapshot(scheduler);
+        ids.start(
+            &snapshot,
+            "widget",
+            &config,
+            &row,
+            &channels,
+            |_| None,
+            |request| {
+                let _ = worker.apply(scheduler, request, &auth, now);
+                Ok(())
+            },
+        )
+        .unwrap();
+        ids.reconcile(&worker.snapshot(scheduler));
+    };
+    start(&mut ids, &mut worker, &mut scheduler, Duration::ZERO);
+    assert_eq!(ids.notice("widget", "vin"), None);
+    let sent = scheduler.poll(Duration::ZERO).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].frame.id().raw(), 0x18EA_FFF9);
+    assert_eq!(sent[0].frame.data(), [0xEC, 0xFE, 0x00]);
+
+    let ecu = CanId::extended(0x18FE_CAF9).unwrap();
+    assert!(worker.observe_received(&mut scheduler, channel, ecu));
+    let snapshot = worker.snapshot(&scheduler);
+    let status = ids.status(&snapshot, "widget", "vin");
+    let shown = project_message(&config.messages[0], status, false, None);
+    assert!(!shown.status.active);
+    let reason = shown.status.error.unwrap();
+    assert!(reason.contains("0xF9"), "{reason}");
+    let later = Duration::from_secs(5);
+    assert!(scheduler.poll(later).unwrap().is_empty());
+
+    // Starting again is refused with the same reason.
+    start(&mut ids, &mut worker, &mut scheduler, later);
+    let notice = ids.notice("widget", "vin").unwrap();
+    assert!(notice.contains("0xF9"), "{notice}");
+    assert!(scheduler.poll(later).unwrap().is_empty());
 }

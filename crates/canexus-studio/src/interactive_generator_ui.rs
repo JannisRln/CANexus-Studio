@@ -10,7 +10,13 @@ use crate::design_system::{
     components::{self, ButtonKind, ChromeKind, StatusKind},
     Spacing,
 };
-use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
+use canexus_core::{
+    can::{payload_len_from_dlc, CanFormat, CanId},
+    protocol_plugin::j1939::{
+        request::{Request, RequestEffect, GLOBAL_ADDRESS},
+        Pgn,
+    },
+};
 use eframe::egui;
 
 const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.
@@ -72,6 +78,8 @@ pub struct Draft {
     pub mode: Mode,
     /// Host-resolved portable resource/message key, never a hardware path.
     pub dbc: Option<DbcKey>,
+    /// Set for a J1939 request, which determines the identifier and payload.
+    pub request: Option<Request>,
 }
 
 impl Default for Draft {
@@ -90,11 +98,17 @@ impl Default for Draft {
             cycle_ms: 100,
             mode: Mode::OneShot,
             dbc: None,
+            request: None,
         }
     }
 }
 
 impl Draft {
+    /// Whether identifier and payload follow from something else.
+    fn is_derived(&self) -> bool {
+        self.dbc.is_some() || self.request.is_some()
+    }
+
     /// Validate the literal frame representation before offering Start.
     pub fn validate(&self) -> Result<(), &'static str> {
         let id = parse_can_id(&self.can_id).ok_or("Invalid hexadecimal CAN ID")?;
@@ -227,12 +241,20 @@ pub struct DbcChoice {
     pub label: String,
 }
 
+/// A parameter group offered for a J1939 request.
+pub struct RequestChoice {
+    pub pgn: Pgn,
+    pub name: String,
+}
+
 /// Explicit intents for the integration adapter. It must allocate identities,
 /// validate edits, fence stale sessions and dispatch through the shared TX service.
 #[derive(Debug, PartialEq)]
 pub enum Action {
     AddManual,
     AddDbc(DbcKey),
+    /// Add a request for this parameter group.
+    AddRequest(Pgn),
     Edit(MessageId, Draft),
     SignalValue(MessageId, String, f64),
     Start(Vec<MessageId>),
@@ -253,6 +275,9 @@ enum Field {
     Name,
     CanId,
     Payload,
+    RequestedPgn,
+    Source,
+    Destination,
 }
 
 /// The field being typed into, with its text as entered.
@@ -285,6 +310,9 @@ pub struct GeneratorUi {
     group: Option<String>,
     new_group: String,
     dbc_filter: String,
+    request_filter: String,
+    /// Rows that existed when a request was added; the new row opens itself.
+    before_request: Option<BTreeSet<MessageId>>,
     notice: Option<String>,
     editing: Option<TextEdit>,
     focus_next: Option<MessageId>,
@@ -311,7 +339,51 @@ pub struct View<'a> {
     pub channels: &'a [Channel],
     pub groups: &'a [Group],
     pub dbc: &'a [DbcChoice],
+    pub requests: &'a [RequestChoice],
 }
+
+/// Lines of an expanded request: group, source, destination and priority.
+const REQUEST_LINES: usize = 4;
+
+/// Lines below an expanded row.
+fn detail_lines(row: &Message) -> usize {
+    if row.draft.request.is_some() {
+        REQUEST_LINES
+    } else {
+        row.signals.len()
+    }
+}
+
+/// Reads a number as people write J1939 groups and addresses: hexadecimal
+/// with `0x` or with a letter in it, otherwise decimal.
+fn parse_number(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let prefixed = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+    let digits = prefixed.unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let decimal = prefixed.is_none() && digits.bytes().all(|b| b.is_ascii_digit());
+    u32::from_str_radix(digits, if decimal { 10 } else { 16 }).ok()
+}
+
+fn parse_pgn(text: &str) -> Option<Pgn> {
+    parse_number(text).and_then(Pgn::new)
+}
+
+fn parse_address(text: &str) -> Option<u8> {
+    u8::try_from(parse_number(text)?).ok()
+}
+
+fn pgn_text(pgn: Pgn) -> String {
+    format!("0x{:04X}", pgn.raw())
+}
+
+fn address_text(address: u8) -> String {
+    format!("0x{address:02X}")
+}
+
+const NUMBER_HINT: &str = "Decimal, or hexadecimal with 0x";
 
 fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
     let mut order: Vec<_> = (0..rows.len()).collect();
@@ -689,6 +761,9 @@ impl GeneratorUi {
         let ids: BTreeSet<_> = view.rows.iter().map(|row| row.id.clone()).collect();
         self.selected.retain(|id| ids.contains(id));
         self.expanded.retain(|id| ids.contains(id));
+        if let Some(before) = self.before_request.take() {
+            self.expanded.extend(ids.difference(&before).cloned());
+        }
         #[cfg(test)]
         self.test_controls.clear();
         let focus = self.toolbar(ui, view, &ids, &mut actions);
@@ -715,6 +790,74 @@ impl GeneratorUi {
             .collect()
     }
 
+    /// Offers known groups by name and any other group by its number.
+    fn request_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        ids: &BTreeSet<MessageId>,
+        actions: &mut Vec<Action>,
+    ) {
+        let picker = egui::ComboBox::from_id_salt("request-picker")
+            .selected_text("+ J1939 request")
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.request_filter)
+                        .hint_text("Name, 65260 or 0xFEEC")
+                        .char_limit(128),
+                );
+                #[cfg(test)]
+                self.test_controls
+                    .insert(("request".into(), "search"), search.rect);
+                let _ = search;
+                let mut chosen = None;
+                let typed = parse_pgn(&self.request_filter);
+                let filter = self.request_filter.trim().to_lowercase();
+                let known = view.requests.iter().filter(|choice| {
+                    typed == Some(choice.pgn) || choice.name.to_lowercase().contains(&filter)
+                });
+                for (index, choice) in known.take(100).enumerate() {
+                    let label = format!("{} ({})", choice.name, pgn_text(choice.pgn));
+                    ui.push_id(index, |ui| {
+                        if ui.selectable_label(false, label).clicked() {
+                            chosen = Some(choice.pgn);
+                        }
+                    });
+                }
+                if let Some(pgn) =
+                    typed.filter(|pgn| !view.requests.iter().any(|choice| choice.pgn == *pgn))
+                {
+                    let clears = pgn.request_effect() == RequestEffect::ClearsFaults;
+                    let label = if clears {
+                        format!("PGN {} clears faults", pgn_text(pgn))
+                    } else {
+                        format!("Unknown message ({})", pgn_text(pgn))
+                    };
+                    let typed = ui
+                        .add_enabled(!clears, egui::Button::selectable(false, label))
+                        .on_disabled_hover_text(
+                            "The generator does not send requests that clear faults",
+                        );
+                    #[cfg(test)]
+                    self.test_controls
+                        .insert(("request".into(), "typed"), typed.rect);
+                    if typed.clicked() {
+                        chosen = Some(pgn);
+                    }
+                }
+                if let Some(pgn) = chosen {
+                    actions.push(Action::AddRequest(pgn));
+                    self.before_request = Some(ids.clone());
+                    ui.close();
+                }
+            });
+        #[cfg(test)]
+        self.test_controls
+            .insert(("request".into(), "picker"), picker.response.rect);
+        let _ = picker;
+    }
+
     fn toolbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -739,6 +882,8 @@ impl GeneratorUi {
             ui.add_enabled_ui(capacity > 0, |ui| {
                 egui::ComboBox::from_id_salt("dbc-picker")
                     .selected_text("+ DBC message")
+                    // A click into the search field must not close the list.
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show_ui(ui, |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dbc_filter)
@@ -754,9 +899,13 @@ impl GeneratorUi {
                         {
                             if ui.selectable_label(false, &choice.label).clicked() {
                                 actions.push(Action::AddDbc(choice.key.clone()));
+                                ui.close();
                             }
                         }
                     });
+            });
+            ui.add_enabled_ui(capacity > 0, |ui| {
+                self.request_picker(ui, view, ids, actions);
             });
             if components::button(ui, ButtonKind::Primary, "Start selected", can_start)
                 .on_disabled_hover_text(
@@ -912,7 +1061,7 @@ impl GeneratorUi {
                 for &index in order {
                     total = total.saturating_add(1);
                     if self.expanded.contains(&view.rows[index].id) {
-                        total = total.saturating_add(view.rows[index].signals.len());
+                        total = total.saturating_add(detail_lines(&view.rows[index]));
                     }
                     ends.push(total);
                 }
@@ -935,7 +1084,9 @@ impl GeneratorUi {
                         let signal = (line - start).checked_sub(1);
                         let row = &view.rows[order[position]];
                         ui.push_id(&row.id, |ui| {
-                            if let Some(index) = signal {
+                            if let (Some(index), Some(request)) = (signal, row.draft.request) {
+                                self.request_row(ui, view, row, request, index, actions);
+                            } else if let Some(index) = signal {
                                 let signal = &row.signals[index];
                                 ui.push_id(&signal.name, |ui| {
                                     self.signal_row(ui, row, signal, signal_editor, actions);
@@ -952,6 +1103,127 @@ impl GeneratorUi {
         focus_ids
             .into_iter()
             .find_map(|(id, focus)| (Some(focus) == focused).then_some(id))
+    }
+
+    /// One line of an expanded J1939 request.
+    fn request_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        row: &Message,
+        request: Request,
+        line: usize,
+        actions: &mut Vec<Action>,
+    ) {
+        let idle = removable(row);
+        let mut edited = request;
+        ui.push_id(line, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(SELECT + EXPAND + 2.0 * cell_gap());
+                let label = [
+                    "Requested message",
+                    "Source address",
+                    "Destination",
+                    "Priority",
+                ];
+                cell(ui, "request-label", 150.0, |ui| ui.label(label[line]));
+                cell(ui, "request-value", 110.0, |ui| {
+                    ui.add_enabled_ui(idle, |ui| match line {
+                        0 => {
+                            let mut text = pgn_text(request.pgn);
+                            let field = Field::RequestedPgn;
+                            self.edit_text(ui, &row.id, field, &mut text, idle, |text| {
+                                parse_pgn(text).map(pgn_text)
+                            });
+                            edited.pgn = parse_pgn(&text).unwrap_or(request.pgn);
+                        }
+                        1 => {
+                            let mut text = address_text(request.source);
+                            self.edit_text(ui, &row.id, Field::Source, &mut text, idle, |text| {
+                                let source = parse_address(text)?;
+                                let changed = Request { source, ..request };
+                                changed.validate().is_ok().then(|| address_text(source))
+                            });
+                            edited.source = parse_address(&text).unwrap_or(request.source);
+                        }
+                        2 if request.destination == GLOBAL_ADDRESS => {
+                            ui.label(address_text(GLOBAL_ADDRESS));
+                        }
+                        2 => {
+                            let mut text = address_text(request.destination);
+                            let field = Field::Destination;
+                            self.edit_text(ui, &row.id, field, &mut text, idle, |text| {
+                                let destination = parse_address(text)?;
+                                let changed = Request {
+                                    destination,
+                                    ..request
+                                };
+                                changed
+                                    .validate()
+                                    .is_ok()
+                                    .then(|| address_text(destination))
+                            });
+                            edited.destination =
+                                parse_address(&text).unwrap_or(request.destination);
+                        }
+                        _ => {
+                            ui.add(egui::DragValue::new(&mut edited.priority).range(0..=7));
+                        }
+                    })
+                    .response
+                    .on_hover_text(if line < 3 {
+                        NUMBER_HINT
+                    } else {
+                        "0 is the highest priority, 6 is usual"
+                    });
+                });
+                cell(ui, "request-note", 480.0, |ui| match line {
+                    0 => {
+                        let name = view
+                            .requests
+                            .iter()
+                            .find(|choice| choice.pgn == request.pgn)
+                            .map(|choice| choice.name.as_str())
+                            .or(request.pgn.standard_name());
+                        let note = match (name, request.pgn.request_effect()) {
+                            (Some(name), RequestEffect::Unknown) => {
+                                format!("{name} · One-shot only, not known to be read-only")
+                            }
+                            (None, RequestEffect::Unknown) => {
+                                "Unknown message · One-shot only, not known to be read-only".into()
+                            }
+                            (name, _) => name.unwrap_or_default().to_owned(),
+                        };
+                        ui.label(note);
+                    }
+                    1 => {
+                        ui.label("Address of CANexus. It must not belong to an ECU on this bus.");
+                    }
+                    2 => {
+                        ui.add_enabled_ui(idle, |ui| {
+                            let mut all = request.destination == GLOBAL_ADDRESS;
+                            if components::checkbox(ui, &mut all, "All ECUs").changed() {
+                                edited.destination = match (all, request.source) {
+                                    (true, _) => GLOBAL_ADDRESS,
+                                    (false, 0) => 1,
+                                    (false, _) => 0,
+                                };
+                            }
+                        });
+                    }
+                    _ => {}
+                });
+            });
+        });
+        if edited != request {
+            let mut draft = row.draft.clone();
+            // Repeating is only for groups known to be plain information.
+            if edited.pgn.request_effect() != RequestEffect::ReadOnly {
+                draft.mode = Mode::OneShot;
+            }
+            draft.request = Some(edited);
+            actions.push(Action::Edit(row.id.clone(), draft));
+        }
     }
 
     fn signal_row(
@@ -1063,8 +1335,8 @@ impl GeneratorUi {
                     let expanded = self.expanded.contains(&row.id);
                     let symbol = if expanded { "−" } else { "+" };
                     let toggle = ui
-                        .add_enabled(!row.signals.is_empty(), egui::Button::new(symbol))
-                        .on_hover_text("Expand or collapse DBC signals");
+                        .add_enabled(detail_lines(row) > 0, egui::Button::new(symbol))
+                        .on_hover_text("Expand or collapse DBC signals or request settings");
                     #[cfg(test)]
                     self.test_controls
                         .insert((row.id.clone(), "expand"), toggle.rect);
@@ -1173,7 +1445,7 @@ impl GeneratorUi {
                     });
                 });
                 cell(ui, "can-id", CAN_ID, |ui| {
-                    ui.add_enabled_ui(idle && draft.dbc.is_none(), |ui| {
+                    ui.add_enabled_ui(idle && !draft.is_derived(), |ui| {
                         let extended = draft.extended;
                         self.edit_text(
                             ui,
@@ -1194,7 +1466,7 @@ impl GeneratorUi {
                     });
                 });
                 cell(ui, "flags", FLAGS, |ui| {
-                    ui.add_enabled_ui(idle, |ui| {
+                    ui.add_enabled_ui(idle && draft.request.is_none(), |ui| {
                         ui.add_enabled(
                             draft.dbc.is_none(),
                             egui::Checkbox::new(&mut draft.extended, "Ext"),
@@ -1212,7 +1484,7 @@ impl GeneratorUi {
                     let limit = if draft.fd { 15 } else { 8 };
                     let changed = ui
                         .add_enabled(
-                            idle && draft.dbc.is_none(),
+                            idle && !draft.is_derived(),
                             egui::DragValue::new(&mut draft.dlc)
                                 .range(0..=limit)
                                 .clamp_existing_to_range(false),
@@ -1223,7 +1495,7 @@ impl GeneratorUi {
                     }
                 });
                 cell(ui, "payload", PAYLOAD, |ui| {
-                    ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
+                    ui.add_enabled_ui(!draft.is_derived(), |ui| {
                         let (fd, dlc) = (draft.fd, draft.dlc);
                         self.edit_text(
                             ui,
@@ -1258,7 +1530,17 @@ impl GeneratorUi {
                             .width(ui.available_width())
                             .selected_text(draft.mode.label())
                             .show_ui(ui, |ui| {
-                                for mode in [Mode::OneShot, Mode::Cyclic, Mode::OnChange] {
+                                let modes: &[Mode] = match draft.request {
+                                    None => &[Mode::OneShot, Mode::Cyclic, Mode::OnChange],
+                                    Some(request)
+                                        if request.pgn.request_effect()
+                                            == RequestEffect::ReadOnly =>
+                                    {
+                                        &[Mode::OneShot, Mode::Cyclic]
+                                    }
+                                    Some(_) => &[Mode::OneShot],
+                                };
+                                for &mode in modes {
                                     ui.selectable_value(&mut draft.mode, mode, mode.label());
                                 }
                             });
@@ -1450,6 +1732,7 @@ mod tests {
                     channels,
                     groups: &[],
                     dbc: &[],
+                    requests: &[],
                 },
                 |_, _, _| None,
             );
@@ -1578,7 +1861,7 @@ mod tests {
                     let value = match field {
                         Field::Name => &mut draft.name,
                         Field::CanId => &mut draft.can_id,
-                        Field::Payload => &mut draft.payload,
+                        _ => &mut draft.payload,
                     };
                     let id = ui.next_auto_id();
                     state.edit_text(ui, &rows[0].id, field, value, !active, normalize_payload);
@@ -1718,6 +2001,7 @@ mod tests {
                             channels: &channels,
                             groups: &[],
                             dbc: &[],
+                            requests: &[],
                         },
                         |ui, _, signal| {
                             rendered += 1;
@@ -1733,5 +2017,110 @@ mod tests {
             rendered > 0 && rendered < 128,
             "{rendered} signals rendered"
         );
+    }
+
+    #[test]
+    fn groups_and_addresses_are_read_as_people_write_them() {
+        let pgn = |text| parse_pgn(text).map(Pgn::raw);
+        assert_eq!(pgn("65260"), Some(0xFEEC));
+        assert_eq!(pgn(" 0xfeec "), Some(0xFEEC));
+        assert_eq!(pgn("FEEC"), Some(0xFEEC));
+        assert_eq!(
+            pgn("0xEA01"),
+            None,
+            "a destination is not part of the group"
+        );
+        assert_eq!(pgn("0x40000"), None);
+        assert_eq!(pgn(""), None);
+        assert_eq!(parse_address("249"), Some(0xF9));
+        assert_eq!(parse_address("0x10"), Some(16));
+        assert_eq!(parse_address("256"), None);
+        let shown = Pgn::new(0xFEEC).map(pgn_text).unwrap();
+        assert_eq!(pgn(&shown), Some(0xFEEC));
+    }
+
+    fn request_fixture() -> (Vec<Message>, Vec<Channel>) {
+        let (mut rows, channels) = fixture();
+        rows[0].draft = Draft {
+            channel: "can".into(),
+            can_id: "0x18EA00F9".into(),
+            extended: true,
+            dlc: 3,
+            payload: "EC FE 00".into(),
+            request: Some(Request {
+                pgn: Pgn::new(0xFEEC).unwrap(),
+                source: 0xF9,
+                destination: 0,
+                priority: 6,
+            }),
+            ..Draft::default()
+        };
+        (rows, channels)
+    }
+
+    #[test]
+    fn a_new_request_opens_its_settings_and_showing_them_changes_nothing() {
+        let context = egui::Context::default();
+        let mut state = GeneratorUi::default();
+        let (rows, channels) = request_fixture();
+        state.before_request = Some(BTreeSet::new());
+        for _ in 0..3 {
+            assert!(frame(&context, &mut state, &rows, &channels, 1440.0, Vec::new()).is_empty());
+        }
+        assert!(state.expanded.contains("frame"));
+        assert_eq!(detail_lines(&rows[0]), REQUEST_LINES);
+        assert!(startable(&rows[0], &channels));
+    }
+
+    fn click(position: egui::Pos2) -> [Vec<egui::Event>; 2] {
+        [true, false].map(|pressed| {
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        })
+    }
+
+    #[test]
+    fn a_request_can_be_searched_by_its_number() {
+        let context = egui::Context::default();
+        let mut state = GeneratorUi::default();
+        let (rows, channels) = fixture();
+        let mut run = |state: &mut GeneratorUi, events| {
+            frame(&context, state, &rows, &channels, 1440.0, events)
+        };
+        let settle = |run: &mut dyn FnMut(&mut GeneratorUi, Vec<egui::Event>) -> Vec<Action>,
+                      state: &mut GeneratorUi| {
+            for _ in 0..3 {
+                assert!(run(state, Vec::new()).is_empty());
+            }
+        };
+        let center = |state: &GeneratorUi, control| {
+            state.test_controls[&("request".into(), control)].center()
+        };
+        settle(&mut run, &mut state);
+        for events in click(center(&state, "picker")) {
+            assert!(run(&mut state, events).is_empty());
+        }
+        settle(&mut run, &mut state);
+        for events in click(center(&state, "search")) {
+            assert!(run(&mut state, events).is_empty());
+        }
+        assert!(run(&mut state, vec![egui::Event::Text("65296".into())]).is_empty());
+        settle(&mut run, &mut state);
+        assert_eq!(state.request_filter, "65296", "the list stayed open");
+        let [press, release] = click(center(&state, "typed"));
+        assert!(run(&mut state, press).is_empty());
+        let added = Pgn::new(0xFF10).unwrap();
+        assert_eq!(run(&mut state, release), [Action::AddRequest(added)]);
+        settle(&mut run, &mut state);
+        assert!(!state
+            .test_controls
+            .contains_key(&("request".into(), "search")));
     }
 }

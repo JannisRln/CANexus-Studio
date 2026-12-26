@@ -3,6 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use canexus_core::{
+    can::CanId,
+    protocol_plugin::j1939::{request::Request, Pgn},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -65,6 +69,10 @@ pub struct MessageConfig {
     pub repetitions: u32,
     pub dbc: Option<DbcReference>,
     pub waveform: Option<WaveformConfig>,
+    /// The parameter group that a J1939 request asks for. `can_id` then holds
+    /// the priority and both addresses, and `payload` stays empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_pgn: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -369,6 +377,7 @@ impl GeneratorConfig {
                 repetitions: row.repetitions,
                 dbc: None,
                 waveform: None,
+                requested_pgn: None,
             };
             config.messages.push(message);
         }
@@ -387,6 +396,7 @@ impl GeneratorConfig {
         let mut rows = Vec::new();
         for message in &self.messages {
             if message.dbc.is_some()
+                || message.requested_pgn.is_some()
                 || message.waveform.is_some()
                 || !matches!(message.mode, SendMode::OneShot | SendMode::Cyclic)
                 || message.name.chars().count() > 64
@@ -513,7 +523,25 @@ impl MessageConfig {
             }
             waveform.validate()?;
         }
+        if self.requested_pgn.is_some() {
+            if self.fd || self.dbc.is_some() || !self.payload.is_empty() {
+                return Err(
+                    "a J1939 request has no FD, DBC reference or payload of its own".into(),
+                );
+            }
+            self.j1939_request()
+                .ok_or("invalid J1939 request, parameter group or address")?;
+        }
         Ok(())
+    }
+
+    /// The J1939 request this row sends. `None` for every other row and for an
+    /// invalid request.
+    #[must_use]
+    pub fn j1939_request(&self) -> Option<Request> {
+        let pgn = Pgn::new(self.requested_pgn?)?;
+        let id = CanId::extended(self.can_id).filter(|_| self.extended)?;
+        Request::from_id(id, pgn)
     }
 }
 

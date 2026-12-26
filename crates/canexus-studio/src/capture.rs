@@ -4657,6 +4657,7 @@ mod tests {
                         )
                         .unwrap(),
                     }),
+                    source_address: None,
                 }),
             }))
         };
@@ -4700,6 +4701,7 @@ mod tests {
             repetitions: 0,
             dbc: None,
             waveform: None,
+            requested_pgn: None,
         });
         let channels = std::collections::BTreeMap::from([("body".to_owned(), ChannelId::new(1))]);
         let mut harness = Harness::start();

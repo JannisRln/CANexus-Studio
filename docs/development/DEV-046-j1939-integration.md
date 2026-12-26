@@ -102,6 +102,31 @@ Limits:
 
 Package C is implemented except for signals of multi-frame messages in Graphics, Numeric and filters. Its qualification (native Windows, real J1939 DBC and recording) is open.
 
+## Requests from the Interactive Generator (2026-12-26)
+
+**+ J1939 request** adds a row that asks for a parameter group ([DEV-DEC-095](DECISIONS.md)). The list has the identification and diagnostic groups of J1939 and the J1939 messages of the enabled DBCs; any other PGN can be typed, decimal or as `0x…`. A new row is off and goes to all ECUs from address 0xF9 with priority 6. Its settings are in the expanded row; CAN ID and payload show the resulting frame.
+
+| Requested message | One-shot | Cyclic |
+|---|---|---|
+| Address claims, DM1, DM2, DM5, DM6, DM12, vehicle, component, software and ECU identification, engine hours, fuel consumption, vehicle distance, time and date | Yes | Yes |
+| Any other PGN, also from a DBC | Yes | No |
+| DM3, DM11, DM22 (clear faults) | No | No |
+
+| Source address | Result |
+|---|---|
+| Used by another node on the channel since the start of the measurement | Start is refused; a running request stops and names the address |
+| 0xFE (no address) | Only for a request for address claims |
+| 0xFF, or the same as the destination | Refused |
+
+The request uses the shared scheduler, so TX authorization, Use, Stop and Stop all apply as for every row. Nothing is sent when a project is opened, a row is duplicated or a measurement starts.
+
+Limits:
+
+- CANexus does not claim its source address and does not answer other nodes. An ECU that answers with a directed multi-frame message (RTS/CTS) therefore gets no CTS and gives up; an answer as broadcast (BAM) is received.
+- An address counts as used until the measurement ends, even if the ECU is switched off. Every 29-bit identifier without the extended data page counts, also of other protocols.
+- The answer is an ordinary Trace line and is not linked to the request.
+- The list of read-only groups follows public descriptions, not the current SAE text.
+
 ## Acceptance and evidence matrix
 
 | Requirement | Baseline / gap | Required test evidence (not run) |
@@ -110,7 +135,7 @@ Package C is implemented except for signals of multi-frame messages in Graphics,
 | 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
 | 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
 | 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
-| 009 | Request decode exists; generator service integration gap | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
+| 009 | Requests from the generator present, with tests; open: address claim, virtual ECU that answers, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
 | DEV-009 / NET-014 | Bounds present, multi-widget budgets/SDK qualification open | Same-route decoder count remains one per compatible authorization scope; compare 0/1/2/4/8 views, queues, CPU, RSS, GUI responsiveness and loss under accepted reference load. No public SDK freeze before NET-014. |

@@ -176,6 +176,13 @@ impl DbcEntry {
         !self.j1939.is_empty()
     }
 
+    /// Every J1939 message with its parameter group, sorted by group.
+    pub fn j1939_messages(&self) -> impl Iterator<Item = (Pgn, &DbcMessageRef)> {
+        self.j1939
+            .iter()
+            .filter_map(|&(pgn, _, index)| Some((Pgn::new(pgn)?, self.messages.get(index)?)))
+    }
+
     /// Finds the J1939 message for a parameter group from `sender`, e.g. of a
     /// reassembled payload, which has no CAN identifier of its own.
     #[must_use]

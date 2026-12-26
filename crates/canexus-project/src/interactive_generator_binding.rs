@@ -13,6 +13,7 @@ use canexus_core::{
     can::{payload_len_from_dlc, CanFrame, CanFrameFlags, CanId},
     dbc::{codec::DbcMessageEncodeError, import::DbcMessage},
     event::ChannelId,
+    protocol_plugin::j1939::request::{RequestEffect, NULL_ADDRESS},
     session::Generation,
     transmit::{
         interactive::{
@@ -115,6 +116,10 @@ impl GeneratorBinding<'_> {
                 group,
                 enabled: true,
                 plan: compile(row, channel, &mut resolve)?,
+                source_address: row
+                    .j1939_request()
+                    .map(|request| request.source)
+                    .filter(|&source| source != NULL_ADDRESS),
             });
         }
         Ok(self.request(serial, InteractiveAction::StartGroup(starts)))
@@ -188,6 +193,12 @@ impl LiveValue {
     /// Encodes the saved definition. A DBC row needs its current definition;
     /// a missing or different message is refused, never replaced silently.
     pub fn of(row: &MessageConfig, dbc: Option<&ResolvedDbc>) -> Result<Self, String> {
+        if row.requested_pgn.is_some() {
+            return Ok(Self {
+                frame: request_frame(row)?,
+                signals: None,
+            });
+        }
         let id = row_can_id(row).ok_or("invalid CAN identifier")?;
         let flags = if row.fd {
             CanFrameFlags {
@@ -248,6 +259,31 @@ impl LiveValue {
             frame,
             signals: (row.mode == SendMode::Cyclic).then_some(signals),
         })
+    }
+}
+
+/// The frame of a J1939 request. Requests that clear faults are refused here:
+/// they need a confirmation of their own. Only groups known to be plain
+/// information may be requested repeatedly.
+fn request_frame(row: &MessageConfig) -> Result<CanFrame, String> {
+    let request = row.j1939_request().ok_or("invalid J1939 request")?;
+    let pgn = request.pgn;
+    let name = pgn
+        .standard_name()
+        .map_or_else(|| format!("PGN 0x{:X}", pgn.raw()), str::to_owned);
+    match (pgn.request_effect(), row.mode) {
+        (RequestEffect::ClearsFaults, _) => Err(format!(
+            "{name}: the generator does not send requests that clear faults"
+        )),
+        (_, SendMode::OnChange | SendMode::Waveform) => {
+            Err("a request is sent once or cyclically".into())
+        }
+        (RequestEffect::Unknown, SendMode::Cyclic) => Err(format!(
+            "{name} is not known to be read-only; request it with One-shot"
+        )),
+        _ => request
+            .frame()
+            .map_err(|error| format!("invalid J1939 request: {error:?}")),
     }
 }
 
