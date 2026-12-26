@@ -11,6 +11,17 @@
 - Looked at under Xvfb (virtual bus, compact, dark and light, 740 to 1440 points wide): VIN, NRC, session, write with NRC 0x78, DTC table, blocked request, timeout, keeping the session active switched on.
 - Remaining: integration, a real ECU on an authorized bench, native Windows check by hand, SecurityAccess form, accessibility check by hand.
 
+## DEV-046 / DEV-025 — J1939 control and diagnostic messages in Trace (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `e0a4a7b0`. Owned scope: `canexus-core/src/protocol_plugin/j1939/control.rs` (new) and the shared payload readers in `j1939.rs`, Studio `j1939_frames.rs` (new), their use in `j1939_transport.rs`, `trace_format.rs`, `trace_profile.rs`, `trace_style.rs`, the Inspector and the J1939 widget (lamp texts only). Last part of work package C; REQ-J1939-003/008 (partial); [DEV-DEC-094](DECISIONS.md). No overlap with #578 (DEV-039) in source files except one line of `main.rs`.
+- Implemented: on a channel with a J1939 DBC, the Trace names and explains requests, acknowledgements, address claims, commanded addresses, DM1, DM2, DM22 and transport frames, live and in replay. A DBC definition comes first. Name filter and sort use the names, the colors are those of diagnostic requests and answers. The Inspector shows PGN, sender, destination and priority, the complete fault list with lamps, and the fields of a NAME. See the [DEV-046 register](DEV-046-j1939-integration.md#control-and-diagnostic-messages-in-trace-2026-12-26).
+- Limits: requests and answers are not linked; old SPN formats, abort and refusal reasons are not translated; the layouts were not checked against a real ECU or the current SAE text.
+- Tests: `canexus-core/tests/j1939_control.rs` (byte-exact, with invalid payloads), `j1939_frames/tests.rs` (names, kinds, texts, order of the DBC, foreign channels, Inspector), an addition to `queries_filter_and_sort_by_the_name_of_the_last_frame`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, workspace build of all targets and project state passed; workspace tests 3176 passed, 0 failed, 71 ignored (benchmarks not run). After a last change of one text only Clippy and the `canexus-studio` tests were repeated (1442 passed, 0 failed).
+- Looked at under Xvfb in dark and light with J1939 frames fed into the virtual bus by a temporary patch that is not part of the branch: Semantic and Classic, Chronological, Inspector of a multi-frame DM1. Not seen on screen: Fixed.
+- Also corrected in the backlog: merged parts of DEV-012, DEV-013 and DEV-031 were still listed as open branches or missing.
+- Remaining: CI, native Windows check, a recording of a real J1939 network.
+
 ## DEV-025 — Trace colors and symbols (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: steer attention with color, make the Trace look as ordered as in CANalyzer); branch `claude/epic-hawking-j19rd3`; base `9624c142`. Owned scope: `trace_style.rs` (new), row and header drawing in `main.rs`, `trace_{bus_events,controls,format,signals,tools}.rs`, `xcp_names.rs`. [DEV-DEC-092](DECISIONS.md); REQ-TRACE-016/019/069, REQ-UX-024 (all partial).
@@ -20,9 +31,10 @@
 - Implemented, order: text columns start at the left edge; the Name column takes up to 160 points of free width, so that diagnostic names are readable; expanded signals form one block with a tree line; the Channel title is no longer cut.
 - Limits: the kind follows the shown name, so a diagnostic frame that a DBC defines counts as a message. Diagnostics are recognized on the conventional IDs and the configured pair only. A row color belongs to channel, identifier and frame format, not to signals or values.
 - Tests: the unit tests of `trace_style.rs` (contrast, colors, changed bytes), `diagnostic_frames_are_separated_by_role_and_result`, `cell_colors_follow_the_kind_and_the_choice_of_the_user`, and additions to existing tests of names, settings and column widths.
-- Local evidence (Linux): fmt, workspace Clippy with `-D warnings`, workspace build and project-state check passed. The full workspace test run had 3164 passed and 1 failed (`header_funnel_never_overlaps_the_title_or_sort_indicator`); after the fix all `canexus-studio` tests passed (1448, 0 failed), the other crates had not changed. `test_x11_workflow.py --project-start` passed. `--trace-filters` hit its time limit in this container, with unchanged `main` as well, so it is no local evidence. CI runs on the PR.
+- Local evidence (Linux): fmt, workspace Clippy with `-D warnings`, workspace build and project-state check passed. The full workspace test run had 3164 passed and 1 failed (`header_funnel_never_overlaps_the_title_or_sort_indicator`); after the fix all `canexus-studio` tests passed (1448, 0 failed), the other crates had not changed. `test_x11_workflow.py --project-start` passed. `--trace-filters` hit its time limit in this container, with unchanged `main` as well, so it is no local evidence.
+- CI evidence (Windows and Linux): all checks passed on the PR head `a00b3f5a`, including `--trace-filters` ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51927045075), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51927045063)). Integrated with [PR #576](https://github.com/JannisRln/CANexus-Studio/pull/576) as `81c00dd2`; the runs on `main` passed ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51930314971), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51930314969)).
 - Looked at under Xvfb (1440 × 900, compact): Chronological and Fixed in dark and light, expanded message, row colors, selection, a UDS recording. Not seen on screen: bus error rows.
-- Remaining: integration, native Windows check by hand, comfortable density, color vision.
+- Remaining: native Windows check by hand, comfortable density, color vision.
 
 ## DEV-025 — Trace toolbar, widget placement, status bar and colors (2026-12-26)
 

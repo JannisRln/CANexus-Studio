@@ -3,6 +3,7 @@
 //! The owner supplies ordered observations, monotonic elapsed time and loss
 //! notifications. This module never opens hardware or transmits frames.
 
+pub mod control;
 pub mod dbc;
 pub mod diagnostics;
 pub mod live;
@@ -276,12 +277,7 @@ impl Message<'_> {
         if self.destination != Some(255) {
             return Err(Error::InvalidPayload);
         }
-        let bytes = self
-            .payload
-            .as_ref()
-            .try_into()
-            .map_err(|_| Error::InvalidPayload)?;
-        Ok(Some(u64::from_le_bytes(bytes)))
+        name_bytes(&self.payload).map(|name| Some(name.0))
     }
 
     /// Decodes the requested canonical PGN; does not issue a request.
@@ -289,11 +285,7 @@ impl Message<'_> {
         if self.pgn.raw() != REQUEST {
             return Ok(None);
         }
-        let bytes = self.payload.as_ref();
-        if bytes.len() != 3 {
-            return Err(Error::InvalidPayload);
-        }
-        read_pgn(bytes).map(Some)
+        request_pgn(&self.payload).map(Some)
     }
 
     /// Decodes DM1 lamp bytes and modern-format DTC records.
@@ -312,33 +304,37 @@ impl Message<'_> {
         if self.pgn.raw() != pgn {
             return Ok(None);
         }
-        let bytes = self.payload.as_ref();
-        let bytes = if self.priority.is_some() && bytes.len() == 8 {
-            if bytes[6..] != [0xff, 0xff] {
-                return Err(Error::InvalidPayload);
-            }
-            &bytes[..6]
-        } else {
-            bytes
-        };
-        if bytes.len() < 6 || !(bytes.len() - 2).is_multiple_of(4) {
+        diagnostic_list(&self.payload, self.priority.is_some()).map(Some)
+    }
+}
+
+/// Decodes lamps and DTC records. A `single` frame fills its unused bytes.
+fn diagnostic_list(bytes: &[u8], single: bool) -> Result<Dm1<'_>, Error> {
+    let bytes = if single && bytes.len() == 8 {
+        if bytes[6..] != [0xff, 0xff] {
             return Err(Error::InvalidPayload);
         }
-        let mut records = &bytes[2..];
-        if records == [0, 0, 0, 0] {
-            records = &[];
-        }
-        for record in records.as_chunks::<4>().0 {
-            if record[3] & 0x80 != 0 {
-                return Err(Error::UnsupportedConversion);
-            }
-        }
-        Ok(Some(Dm1 {
-            lamps: bytes[0],
-            flash: bytes[1],
-            records,
-        }))
+        &bytes[..6]
+    } else {
+        bytes
+    };
+    if bytes.len() < 6 || !(bytes.len() - 2).is_multiple_of(4) {
+        return Err(Error::InvalidPayload);
     }
+    let mut records = &bytes[2..];
+    if records == [0, 0, 0, 0] {
+        records = &[];
+    }
+    for record in records.as_chunks::<4>().0 {
+        if record[3] & 0x80 != 0 {
+            return Err(Error::UnsupportedConversion);
+        }
+    }
+    Ok(Dm1 {
+        lamps: bytes[0],
+        flash: bytes[1],
+        records,
+    })
 }
 
 /// Raw lamp and flash encodings, with allocation-free DTC iteration.
@@ -352,16 +348,11 @@ pub struct Dm1<'a> {
 impl Dm1<'_> {
     /// Iterates modern-format DTCs. An occurrence value of 127 is unavailable.
     pub fn dtcs(&self) -> impl Iterator<Item = Dtc> + '_ {
-        self.records.as_chunks::<4>().0.iter().map(|record| Dtc {
-            spn: u32::from(record[0])
-                | (u32::from(record[1]) << 8)
-                | (u32::from(record[2] & 0xe0) << 11),
-            fmi: record[2] & 0x1f,
-            occurrence_count: match record[3] & 0x7f {
-                127 => None,
-                count => Some(count),
-            },
-        })
+        self.records
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|record| Dtc::decode(*record))
     }
 }
 
@@ -371,6 +362,19 @@ pub struct Dtc {
     pub spn: u32,
     pub fmi: u8,
     pub occurrence_count: Option<u8>,
+}
+
+impl Dtc {
+    const fn decode(record: [u8; 4]) -> Self {
+        Self {
+            spn: record[0] as u32 | ((record[1] as u32) << 8) | (((record[2] & 0xe0) as u32) << 11),
+            fmi: record[2] & 0x1f,
+            occurrence_count: match record[3] & 0x7f {
+                127 => None,
+                count => Some(count),
+            },
+        }
+    }
 }
 
 /// Outcome of an observed frame.
@@ -493,6 +497,20 @@ pub struct Monitor {
 fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
     Pgn::new(u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16))
         .ok_or(Error::InvalidPayload)
+}
+
+/// Decodes the payload of a request, which has exactly three bytes.
+fn request_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
+    if bytes.len() != 3 {
+        return Err(Error::InvalidPayload);
+    }
+    read_pgn(bytes)
+}
+
+/// Decodes a NAME, which has exactly eight bytes.
+fn name_bytes(bytes: &[u8]) -> Result<Name, Error> {
+    let bytes = bytes.try_into().map_err(|_| Error::InvalidPayload)?;
+    Ok(Name(u64::from_le_bytes(bytes)))
 }
 
 impl Monitor {

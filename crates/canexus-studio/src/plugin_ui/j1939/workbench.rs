@@ -1,6 +1,7 @@
 //! Presentation-only state for the built-in passive J1939 workbench.
 
 use super::{List, Row, View};
+use crate::j1939_frames::{lamp_fields, LAMPS};
 use canexus_core::protocol_plugin::j1939::{Claim, Dtc, Message};
 use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
 use eframe::egui;
@@ -162,22 +163,6 @@ fn traffic_matches(key: TrafficKey, query: &str) -> bool {
         || key
             .destination
             .is_some_and(|address| number_matches(u64::from(address), query))
-}
-
-fn lamp_fields(lamps: u8, flash: u8, shift: u8) -> (&'static str, &'static str) {
-    let status = match (lamps >> shift) & 3 {
-        0 => "Off",
-        1 => "On",
-        2 => "Error",
-        _ => "Unavailable",
-    };
-    let flashing = match (flash >> shift) & 3 {
-        0 => "Slow (1 Hz)",
-        1 => "Fast (2 Hz)",
-        2 => "Reserved",
-        _ => "Unavailable / no flash",
-    };
-    (status, flashing)
 }
 
 fn list_count(list: Option<&List>) -> String {
@@ -414,12 +399,7 @@ impl Preferences {
                     ds::table_header(ui, label);
                 }
                 ui.end_row();
-                for (label, shift) in [
-                    ("Malfunction (MIL)", 6),
-                    ("Red stop (RSL)", 4),
-                    ("Amber warning (AWL)", 2),
-                    ("Protect (PL)", 0),
-                ] {
+                for (label, shift) in LAMPS {
                     let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
                     ui.label(label);
                     ui.strong(status);

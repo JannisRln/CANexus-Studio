@@ -612,13 +612,17 @@ pub(crate) fn interpretation(
     bounded(signals_text(decoded, limit).unwrap_or_else(|| fallback(event.value.data())))
 }
 
-/// [`interpretation`] of a frame of a finished J1939 multi-frame message: the
-/// signals on its last frame, otherwise what the frame belongs to.
+/// [`interpretation`] of a frame whose meaning comes from its protocol: UDS
+/// exchanges, finished J1939 multi-frame messages (the signals on the last
+/// frame, otherwise what the frame belongs to) and the messages that J1939
+/// defines itself.
 pub(crate) fn transfer_interpretation(
     view: &crate::trace_format::ViewContext<'_>,
     event: &Observed<CanFrame>,
 ) -> Option<String> {
-    if view.message_name(event).is_none() && crate::xcp_names::name(view.xcp, event).is_none() {
+    let undefined =
+        view.message_name(event).is_none() && crate::xcp_names::name(view.xcp, event).is_none();
+    if undefined {
         if let Some(canexus_plugin_uds::capture::TraceValue::Interpretation(x)) = view
             .transfers
             .and_then(|log| log.uds.field(Field::Interpretation, event))
@@ -626,14 +630,23 @@ pub(crate) fn transfer_interpretation(
             return Some(bounded(crate::uds_live::summary(&x)));
         }
     }
-    let transfer = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event)?;
+    let Some(transfer) = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event)
+    else {
+        return undefined
+            .then(|| crate::j1939_frames::text(view.dbc, event))
+            .flatten()
+            .map(bounded);
+    };
     let text = match transfer.completed_by(event) {
         Some(payload) => {
             let limit = view.summary.limit();
             let decoded = decode_transfer(view.dbc, &transfer, payload, limit.max(1));
-            signals_text(decoded, limit).unwrap_or_else(|| {
-                format!("{}: {}", transfer.note(view.dbc, event), fallback(payload))
-            })
+            // The row names the message, so its content comes first.
+            signals_text(decoded, limit)
+                .or_else(|| crate::j1939_frames::transferred_text(view.dbc, &transfer, payload))
+                .unwrap_or_else(|| {
+                    format!("{}: {}", transfer.note(view.dbc, event), fallback(payload))
+                })
         }
         None => transfer.note(view.dbc, event),
     };

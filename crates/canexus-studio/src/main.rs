@@ -22,6 +22,7 @@ mod generator_panel;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+mod j1939_frames;
 mod j1939_transport;
 mod measurement_keys;
 mod msg_timing;
@@ -5132,6 +5133,7 @@ fn inspector(
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
+    j1939_frames::inspector_section(ui, event, view);
     *jump = j1939_transport::inspector_section(ui, event, view);
     if let Some(x) = view.transfers.and_then(|log| log.uds.exchange(event)) {
         *jump = uds_live::inspect(ui, &x).or(*jump);
