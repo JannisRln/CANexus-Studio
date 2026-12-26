@@ -25,7 +25,7 @@ const BAR_WIDTH: f32 = 3.0;
 /// What one Trace row is, derived from its typed interpretation.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum RowKind {
-    /// A message defined in an enabled DBC.
+    /// A message defined in an enabled DBC or by J1939.
     Message,
     /// A frame without any interpretation.
     Raw,
@@ -34,7 +34,7 @@ pub(crate) enum RowKind {
     /// Negative response 0x78: the ECU needs more time.
     DiagnosticPending,
     DiagnosticNegative,
-    /// ISO-TP consecutive and flow control frames.
+    /// ISO-TP consecutive and flow control frames, J1939 transport frames.
     Transport,
     /// XCP command, answer, event or service request.
     Xcp,
@@ -80,13 +80,13 @@ impl RowKind {
     /// Explanation of the symbol.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Message => "Message of the DBC",
+            Self::Message => "Message of a DBC or of J1939",
             Self::Raw => "Frame without a definition",
-            Self::DiagnosticRequest => "Diagnostic request",
-            Self::DiagnosticResponse => "Positive diagnostic response",
-            Self::DiagnosticPending => "Diagnostic response pending",
-            Self::DiagnosticNegative => "Negative diagnostic response",
-            Self::Transport => "ISO-TP transport frame",
+            Self::DiagnosticRequest => "Diagnostic or J1939 request",
+            Self::DiagnosticResponse => "Positive response",
+            Self::DiagnosticPending => "Response pending",
+            Self::DiagnosticNegative => "Negative response",
+            Self::Transport => "Transport frame of a longer message",
             Self::Xcp => "XCP command or answer",
             Self::XcpData => "XCP measurement data",
             Self::XcpError => "XCP error",

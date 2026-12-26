@@ -1,6 +1,6 @@
 # DEV-046 — Integrated J1939
 
-Status: Planned. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original design baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); updated against 4721ab7d8c4d30e409c20b0a25db01ff6cab50e0 (#505), preserving the isolated Signal Engine DEV-045 and DEV-DEC-046 on main; refreshed again against fa1df8132010293fb8d9a1ee2d1af21246e313e0 (#500, DEV-DEC-048); #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
+Status: In Progress. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original design baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); updated against 4721ab7d8c4d30e409c20b0a25db01ff6cab50e0 (#505), preserving the isolated Signal Engine DEV-045 and DEV-DEC-046 on main; refreshed again against fa1df8132010293fb8d9a1ee2d1af21246e313e0 (#500, DEV-DEC-048); #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
 
 ## Work packages and ownership
 
@@ -75,7 +75,32 @@ Lost frames, an unreadable record or a jump in a replay end a transfer; frames b
 
 Reassembled signals are text only: they cannot be dragged or added to Graphics and Numeric, because these use one CAN identifier. The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
 
-Open in package C: control and diagnostic PGNs in the ordinary Trace.
+## Control and diagnostic messages in Trace (2026-12-26)
+
+J1939 defines these messages itself, so no DBC has to contain them ([DEV-DEC-094](DECISIONS.md)). They are named on a channel with an enabled DBC that has J1939 messages, live and in replay. A definition in an enabled DBC comes first.
+
+| Message | Name | Interpretation |
+|---|---|---|
+| Request (0xEA00) | PGN request | Requested message and ECU, or "all" |
+| Acknowledgement (0xE800) | Acknowledgement, Negative acknowledgement, Access denied, Cannot respond | Message and the address that asked, if reported |
+| Address Claimed (0xEE00) | Address claimed, Cannot claim address | Main fields of the NAME |
+| Commanded Address (0xFED8) | Commanded address | New address and the ECU it is for |
+| DM1 (0xFECA), DM2 (0xFECB) | DM1 active faults, DM2 previous faults | Number of faults, lamps that are on, the first four faults |
+| DM22 (0xC300) | DM22 clear single fault, DM22 accepted, DM22 refused | List and fault, reported reason code |
+| TP.CM (0xEC00), TP.DT (0xEB00) | TP.CM BAM, RTS, CTS, EndOfMsgAck, Abort; TP.DT | Announced message and length, packet number. After the end of the transfer the text of [Multi-frame messages](#multi-frame-messages-in-trace-2026-12-23) |
+
+A message of several frames, such as a DM1 with more than one fault, has its name and text on its last frame. Name filter and sort use these names. The Inspector shows PGN, sender, destination and priority of every J1939 frame, all faults with the lamps and flash codes, and all fields of a NAME.
+
+DM3, DM11, Software, Component and Vehicle identification have a name only, for example in the text of a request. Their content is not decoded.
+
+Limits:
+
+- The text describes one frame. A request is not linked to its answer, and an accepted clearing does not mean that a fault is gone.
+- A payload that breaks the format keeps the name and says so. This includes fault lists in the old SPN formats and a single-frame DM1 whose two unused bytes are not 0xFF.
+- Codes for the reason of an abort or a DM22 refusal are shown as numbers.
+- The layouts follow public descriptions of J1939-21, -73 and -81, not the current SAE text. They were not checked against a real ECU.
+
+Package C is implemented except for signals of multi-frame messages in Graphics, Numeric and filters. Its qualification (native Windows, real J1939 DBC and recording) is open.
 
 ## Acceptance and evidence matrix
 
@@ -84,7 +109,7 @@ Open in package C: control and diagnostic PGNs in the ordinary Trace.
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
 | 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
 | 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
-| 005/008 | PGN-aware Core DBC catalog; PGN matching and reassembled transport payloads in the normal Trace present; control and diagnostic PGNs open | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
+| 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Request decode exists; generator service integration gap | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
