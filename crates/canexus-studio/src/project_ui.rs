@@ -634,7 +634,7 @@ impl ProjectUi {
         ) {
             return Err("Expected a symbol binding owner".into());
         }
-        self.stage_object(id, table)?;
+        self.stage_object(id, Some(table))?;
         self.symbol_generation = self.symbol_generation.wrapping_add(1);
         Ok(())
     }
@@ -652,11 +652,30 @@ impl ProjectUi {
         if id.0 != ObjectKind::Metadata {
             return Err("Expected parameter metadata".into());
         }
+        self.stage_object(id, Some(table))
+    }
+
+    /// Stage a new or changed parameter set, or its deletion with `None`.
+    /// Like limits, sets do not affect symbols.
+    pub(crate) fn stage_parameter_set(
+        &mut self,
+        id: ObjectId,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err(
+                "Finish the pending project operation before editing parameter sets".into(),
+            );
+        }
+        if id.0 != ObjectKind::Calibration {
+            return Err("Expected a parameter set".into());
+        }
         self.stage_object(id, table)
     }
 
-    /// Stage one shared object; the saved content discards its draft.
-    fn stage_object(&mut self, id: ObjectId, table: toml::Table) -> Result<(), String> {
+    /// Stage one shared object or, with `None`, its deletion. The saved
+    /// content discards its draft.
+    fn stage_object(&mut self, id: ObjectId, table: Option<toml::Table>) -> Result<(), String> {
         let project = self.open.as_ref().ok_or("No project is open")?;
         let mut edit = self.symbol_draft.as_ref().map_or_else(
             || ObjectEdit::from_open_project(project),
@@ -676,13 +695,14 @@ impl ProjectUi {
         // A new metadata file without an entry is not worth creating.
         let empty = original.is_none()
             && table
-                .get("metadata")
+                .as_ref()
+                .and_then(|table| table.get("metadata"))
                 .and_then(toml::Value::as_table)
                 .is_some_and(toml::Table::is_empty);
-        if original.as_ref() == Some(&table) || empty {
+        if original == table || empty {
             edit.discard(&id);
         } else {
-            edit.stage(id, Some(table)).map_err(|e| e.to_string())?;
+            edit.stage(id, table).map_err(|e| e.to_string())?;
         }
         let view = edit
             .staged_catalog(&project.definition)
@@ -995,6 +1015,23 @@ impl ProjectUi {
     pub(crate) fn configuration_dirty(&self) -> bool {
         self.save_recovery_required
             || self.symbol_draft.is_some()
+            || self.channel_draft_dirty()
+            || self.dbc_draft_dirty()
+            || self.script_draft.is_some()
+            || self.scripts.borrow().pending_reference_edit()
+    }
+
+    /// Whether an unsaved change could affect a running measurement. Limits
+    /// and parameter sets apply as soon as they are entered and are only
+    /// written to their files, so they can be saved at any time.
+    pub(crate) fn save_needs_stop(&self) -> bool {
+        let objects = self.symbol_draft.as_ref().is_some_and(|(edit, _)| {
+            edit.drafts()
+                .keys()
+                .any(|id| !matches!(id.0, ObjectKind::Calibration | ObjectKind::Metadata))
+        });
+        self.save_recovery_required
+            || objects
             || self.channel_draft_dirty()
             || self.dbc_draft_dirty()
             || self.script_draft.is_some()
@@ -3587,6 +3624,63 @@ mod tests {
         assert!(saved.contains("after") && saved.contains("# keep"));
         assert_eq!(ui.open_project().unwrap().objects.files()[&id].text, saved);
         assert_eq!(fs::read(file).unwrap(), manifest);
+    }
+
+    #[test]
+    fn parameter_sets_are_saved_changed_and_deleted_without_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let ecus = dir.path().join("canexus/ecus");
+        fs::create_dir_all(&ecus).unwrap();
+        fs::write(ecus.join("engine.toml"), "schema_version=1\nid='engine'").unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        open(&mut ui, &mut SignalWorkspace::new(), &file);
+        let id = ObjectId(ObjectKind::Calibration, "winter".into());
+        let target = dir.path().join("canexus/calibration/winter.toml");
+        let set = |value: u16| {
+            format!("schema_version=1\nid='winter'\nname='Winter'\necu='engine'\n[values]\nspeed={value}\n[contracts.speed]\nexpected_type='uint16'\nrepresentation='raw'\n")
+                .parse::<toml::Table>()
+                .unwrap()
+        };
+        let save = |ui: &mut ProjectUi| {
+            assert!(ui.configuration_dirty());
+            assert!(!ui.save_needs_stop());
+            ui.request_project_save(None).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.is_loading() {
+                ui.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(ui.workspace_message(), Some("Project saved"));
+            assert!(!ui.configuration_dirty());
+        };
+        let symbols = ui.symbol_generation();
+        assert!(ui
+            .stage_parameter_set(ObjectId(ObjectKind::Ecus, "engine".into()), None)
+            .is_err());
+        // Deleting a set that was never saved leaves nothing to save.
+        ui.stage_parameter_set(id.clone(), Some(set(1))).unwrap();
+        ui.stage_parameter_set(id.clone(), None).unwrap();
+        assert!(!ui.configuration_dirty());
+        ui.stage_parameter_set(id.clone(), Some(set(1))).unwrap();
+        assert!(!target.exists(), "only Save Project writes");
+        assert_eq!(ui.symbol_generation(), symbols, "symbols are unaffected");
+        save(&mut ui);
+        ui.stage_parameter_set(id.clone(), Some(set(2))).unwrap();
+        save(&mut ui);
+        assert!(fs::read_to_string(&target).unwrap().contains("speed = 2"));
+        ui.stage_parameter_set(id.clone(), None).unwrap();
+        assert!(target.exists());
+        save(&mut ui);
+        assert!(!target.exists());
+
+        ui.stage_new_xcp_ecu(
+            "gearbox".into(),
+            "schema_version=1\nid='gearbox'".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(ui.save_needs_stop(), "an ECU affects the measurement");
     }
 
     #[test]

@@ -27,13 +27,15 @@ column was checked in the code or in the running demo project.
 | Curves and maps | Formats exist in the Core, no editor | Yes |
 | Units, conversions and limits | Units only as far as known; raw values are written; limits are set in the project | From A2L |
 | Undo of new values | Yes | Yes |
-| Parameter sets, offline data set, compare | No | Yes |
+| Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
+| Compare two sets | New: list of the differences, without the ECU | Yes |
+| Edit or copy parts of a set offline | No | Yes |
 | Calibration pages, flash | No | Yes |
 
 ## Largest remaining gaps, in suggested order
 
 1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
-2. Parameter sets: save, load, compare (REQ-CAL-007).
+2. Parameter sets: editing and merging offline (REQ-CAL-007, REQ-XCP-UX-009).
 3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 4. Decoded XCP command parameters in the Trace, bound to the session.
 

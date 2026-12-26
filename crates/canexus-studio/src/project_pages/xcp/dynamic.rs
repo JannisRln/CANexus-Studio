@@ -11,7 +11,7 @@ use canexus_core::xcp::{
     dynamic_daq::Signal,
     identity::{elf_build_id, BuildIdContract, DaqIdentity},
     metadata::{Definitions, SymbolRef},
-    scalar::ElementMap,
+    scalar::{ElementMap, MapError},
     AddressGranularity, Padding,
 };
 use canexus_project::{ElfWatchWorker, FileRevision};
@@ -224,11 +224,49 @@ pub(super) fn ecu_ranges(
 pub(super) enum Build {
     Working,
     Ready(Arc<DynamicPlan>),
+    /// These variables are not in the readable address ranges of the ECU.
+    /// The others can be measured with a plan without them.
+    Unreadable(Vec<Selection>),
     Failed(String),
 }
 
+/// Why a plan could not be prepared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Problem {
+    Unreadable(Vec<Selection>),
+    Other(String),
+}
+
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl From<&str> for Problem {
+    fn from(text: &str) -> Self {
+        Self::Other(text.to_owned())
+    }
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(variables) => {
+                let names: Vec<_> = variables.iter().map(Selection::label).collect();
+                write!(
+                    f,
+                    "Outside the readable address ranges of this ECU: {}.",
+                    names.join(", ")
+                )
+            }
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
 impl Key {
-    fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, String> {
+    fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, Problem> {
         let expected = self.route.identity.ok_or("Choose an ECU identity check")?;
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
@@ -302,6 +340,23 @@ impl Key {
             .iter()
             .map(|s| SymbolRef::Direct { selector: s.key() })
             .collect();
+        let unreadable: Vec<_> = self
+            .selected
+            .iter()
+            .zip(&symbols)
+            .filter(|(_, symbol)| {
+                matches!(
+                    session.check_readable(symbol),
+                    Err(canexus_core::xcp::calibration::Error::Mapping(
+                        MapError::OutsideRange
+                    ))
+                )
+            })
+            .map(|(selection, _)| selection.clone())
+            .collect();
+        if !unreadable.is_empty() {
+            return Err(Problem::Unreadable(unreadable));
+        }
         let signals: Vec<_> = symbols
             .iter()
             .enumerate()
@@ -392,7 +447,7 @@ impl Key {
 /// Largest XCP command and response on Classic CAN.
 const MAX_CTO: usize = 8;
 
-type ResultPlan = Result<Arc<DynamicPlan>, String>;
+type ResultPlan = Result<Arc<DynamicPlan>, Problem>;
 
 #[derive(Default)]
 pub(super) struct Setup {
@@ -401,7 +456,7 @@ pub(super) struct Setup {
     pending: Option<mpsc::Receiver<ResultPlan>>,
     plan: Option<Arc<DynamicPlan>>,
     watch: Option<ElfWatchWorker>,
-    message: Option<String>,
+    problem: Option<Problem>,
 }
 
 impl std::fmt::Debug for Setup {
@@ -418,7 +473,7 @@ impl Setup {
         self.pending = None;
         self.plan = None;
         self.key = None;
-        self.message = None;
+        self.problem = None;
     }
 
     pub(super) fn refresh(&mut self, project: &ProjectUi, view: &XcpView) {
@@ -451,7 +506,7 @@ impl Setup {
         Ok(())
     }
 
-    fn poll(&mut self, project: &ProjectUi) -> Result<(), String> {
+    fn poll(&mut self, project: &ProjectUi) -> Result<(), Problem> {
         let Some(receiver) = &self.pending else {
             return Ok(());
         };
@@ -491,8 +546,8 @@ impl Setup {
             self.clear();
             self.key = Some(key);
         }
-        if let Err(message) = self.poll(project) {
-            self.message = Some(message);
+        if let Err(problem) = self.poll(project) {
+            self.problem = Some(problem);
         }
         if let Some(plan) = self.plan.as_ref().filter(|plan| plan.current()) {
             return Build::Ready(Arc::clone(plan));
@@ -500,8 +555,10 @@ impl Setup {
         if self.pending.is_some() {
             return Build::Working;
         }
-        if let Some(message) = &self.message {
-            return Build::Failed(message.clone());
+        match &self.problem {
+            Some(Problem::Unreadable(variables)) => return Build::Unreadable(variables.clone()),
+            Some(Problem::Other(message)) => return Build::Failed(message.clone()),
+            None => {}
         }
         let Some(opened) = project.open_project() else {
             return Build::Failed("No project is open.".into());
@@ -509,7 +566,7 @@ impl Setup {
         match self.start(opened.clone(), ctx.clone()) {
             Ok(()) => Build::Working,
             Err(message) => {
-                self.message = Some(message.clone());
+                self.problem = Some(message.clone().into());
                 Build::Failed(message)
             }
         }
@@ -579,8 +636,8 @@ impl Setup {
             self.clear();
             self.key = Some(key);
         }
-        if let Err(message) = self.poll(project) {
-            self.message = Some(message);
+        if let Err(problem) = self.poll(project) {
+            self.problem = Some(problem);
         }
         if self.pending.is_some() {
             ui.spinner();
@@ -600,13 +657,14 @@ impl Setup {
         )
         .clicked()
         {
-            self.message = self
+            self.problem = self
                 .start(project.open_project()?.clone(), ui.ctx().clone())
-                .err();
+                .err()
+                .map(Problem::from);
             ui.ctx().request_repaint();
         }
-        if let Some(message) = &self.message {
-            ui.label(message);
+        if let Some(problem) = &self.problem {
+            ui.label(problem.to_string());
         }
         None
     }
@@ -704,6 +762,59 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_in_flash_does_not_stop_the_other_variables() {
+        use canexus_core::{can::CanId, event::ChannelId};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = crate::demo_project::materialize(dir.path()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let ecu = canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+            .into_iter()
+            .find_map(Result::ok)
+            .unwrap();
+        let artifact = ecu.elf.clone().unwrap();
+        let index = artifact_index(&project, &artifact).unwrap();
+        let variable = |name: &str| Selection {
+            root: name.into(),
+            unit: "demo_ecu.c".into(),
+            ecu: Some(ecu.id.clone()),
+            ..Default::default()
+        };
+        let mut key = Key {
+            generation: 1,
+            revision: ElfArtifact::load(&project, index, MAX_ELF_BYTES)
+                .unwrap()
+                .revision(),
+            artifact,
+            selected: vec![variable("cal_fan_on_temp_c"), variable("cal_idle_rpm")],
+            route: Probe {
+                generation: 1,
+                source: crate::capture::SOURCE,
+                channel: ChannelId::new(0),
+                master: CanId::standard(0x7f0).unwrap(),
+                slave: CanId::standard(0x7f1).unwrap(),
+                mode: Mode::Poll(0),
+                identity: Some(Expected::Unverified),
+                exclusive_confirmed: false,
+                allocation_confirmed: false,
+            },
+            mapping: ecu_ranges(&ecu.daq.ranges).unwrap(),
+            ieee: true,
+            events: vec![None, None],
+            blocks: Vec::new(),
+        };
+        let problem = key.prepare(&project).unwrap_err();
+        assert_eq!(
+            problem,
+            Problem::Unreadable(vec![variable("cal_idle_rpm")]),
+            "{problem}"
+        );
+        assert!(problem.to_string().contains("cal_idle_rpm"));
+        key.selected.pop();
+        key.events.pop();
+        key.prepare(&project).unwrap();
+    }
+
+    #[test]
     fn preparation_checks_build_and_mapping_and_revokes_on_owner_drop() {
         use canexus_core::{can::CanId, event::ChannelId, xcp::daq::ListSpec};
         let dir = tempfile::tempdir().unwrap();
@@ -769,9 +880,17 @@ mod tests {
         assert!(!plan.current());
         key.mapping =
             vec![ElementMap::new(0x3000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()];
-        assert!(key.prepare(&project).is_err());
+        assert_eq!(
+            key.prepare(&project).unwrap_err(),
+            Problem::Unreadable(key.selected.clone()),
+            "only the variables outside the ranges are named"
+        );
         key.route.identity = Expected::new(128, &[0]);
-        assert!(key.prepare(&project).unwrap_err().contains("build changed"));
+        assert!(key
+            .prepare(&project)
+            .unwrap_err()
+            .to_string()
+            .contains("build changed"));
         // A new project revision must not reuse a selection key from the old build.
         let mut bytes = crate::xcp_fixture::identified_fixture(0x2000);
         bytes.push(0);
@@ -780,6 +899,7 @@ mod tests {
         assert!(key
             .prepare(&reloaded)
             .unwrap_err()
+            .to_string()
             .contains("revision changed"));
     }
 }

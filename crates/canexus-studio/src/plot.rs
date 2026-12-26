@@ -688,6 +688,11 @@ pub struct PlotState {
     manual_y: HashMap<SignalKey, (f64, f64)>,
     /// Shows the "+ Signal" button (project plots that can take bindings).
     pub(crate) offers_add: bool,
+    /// Signals in the order the user added them; the legend and the lanes keep
+    /// it, whichever signal arrives first.
+    pub(crate) order: Vec<SignalKey>,
+    /// A measurement runs, so missing values are unexpected.
+    pub(crate) measuring: bool,
     add_requested: bool,
     /// Signal the user started to drag out of the legend.
     dragged: Option<SignalKey>,
@@ -719,6 +724,8 @@ impl Default for PlotState {
             hidden: HashSet::new(),
             manual_y: HashMap::new(),
             offers_add: false,
+            order: Vec::new(),
+            measuring: false,
             add_requested: false,
             dragged: None,
         }
@@ -1325,6 +1332,21 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             },
         });
     }
+    let place = |key: &SignalKey| {
+        let own = plot.order.iter().position(|known| known == key);
+        let any = state.selection().iter().position(|meta| meta.key == *key);
+        (own.unwrap_or(usize::MAX), any)
+    };
+    let mut order: Vec<usize> = (0..legend.len()).collect();
+    // Stable: series of one signal keep the order of their channels.
+    order.sort_by_cached_key(|&index| place(&legend[index].key));
+    let mut legend = arranged(legend, &order);
+    let windows = arranged(windows, &order);
+    let measurements = if measurements.len() == order.len() {
+        arranged(measurements, &order)
+    } else {
+        measurements
+    };
     for index in 0..legend.len() {
         let entry: &LegendEntry = &legend[index];
         let repeated = legend.iter().filter(|other| other.key == entry.key).count() > 1;
@@ -1338,6 +1360,15 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         windows,
         measurements,
     }
+}
+
+/// `items` in the order of `order`, a permutation of their positions.
+fn arranged<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut items: Vec<_> = items.into_iter().map(Some).collect();
+    order
+        .iter()
+        .filter_map(|&index| items.get_mut(index)?.take())
+        .collect()
 }
 
 impl Capture {
@@ -1848,7 +1879,7 @@ impl PlotState {
                 }
             }
         };
-        let warning = legend_warning(entry);
+        let warning = legend_warning(entry, self.measuring);
         if active {
             let row = Rect::from_min_size(
                 ui.available_rect_before_wrap().min,
@@ -1909,7 +1940,23 @@ impl PlotState {
                     } else {
                         LEGEND_COLUMN_WIDTH
                     };
+                    // The widest value so far keeps its room, so that the name
+                    // does not change with the number of digits.
+                    let widest_id = ui.scope_id().with(("widest-value", &entry.key));
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let widest = ui
+                        .painter()
+                        .layout_no_wrap(entry.readout.clone(), font, Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                        .max(ui.data(|data| data.get_temp(widest_id)).unwrap_or(0.0))
+                        .min(width);
+                    // Not for texts like "no data", which numbers replace.
+                    if entry.freshness == Freshness::Fresh {
+                        ui.data_mut(|data| data.insert_temp(widest_id, widest));
+                    }
                     let value = |ui: &mut egui::Ui| {
+                        ui.set_min_width(widest);
                         number(ui, &entry.readout).on_hover_ui(details);
                     };
                     if columns.is_empty() {
@@ -2510,7 +2557,7 @@ struct LegendRow<'a> {
 
 /// The end of a signal path that still tells signals apart: the last name, with
 /// the array indices before it (`[2].speed` of `wheels[2].speed`).
-fn telling_end(name: &str) -> &str {
+pub(crate) fn telling_end(name: &str) -> &str {
     let Some((mut parent, _)) = name.rsplit_once('.') else {
         return name;
     };
@@ -2543,11 +2590,14 @@ fn legend_cell(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::U
 
 /// Reasons to distrust a legend value, or `None` for fresh valid data. States
 /// that the readout already spells out are not repeated.
-fn legend_warning(entry: &LegendEntry) -> Option<String> {
+fn legend_warning(entry: &LegendEntry, measuring: bool) -> Option<String> {
     let mut reasons = Vec::new();
     match entry.freshness {
         Freshness::Stale => reasons.push("Stale".to_owned()),
-        Freshness::Unavailable if !entry.readout.eq_ignore_ascii_case("unavailable") => {
+        // After a measurement was stopped that is expected.
+        Freshness::Unavailable
+            if measuring && !entry.readout.eq_ignore_ascii_case("unavailable") =>
+        {
             reasons.push("Unavailable".to_owned());
         }
         _ => {}
@@ -3050,6 +3100,30 @@ mod tests {
     }
 
     #[test]
+    fn legend_and_lanes_keep_the_order_of_the_user() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState::default();
+        let names = |plot: &PlotState| {
+            hub.with_state(|state| {
+                let frame = build_frame(state, plot, 50, None);
+                let colors: Vec<_> = frame.traces.iter().map(|trace| trace.color).collect();
+                let legend: Vec<_> = frame.legend.iter().map(|entry| entry.color).collect();
+                assert_eq!(colors, legend, "a trace keeps its legend entry");
+                let keys: Vec<_> = frame.legend.into_iter().map(|entry| entry.key).collect();
+                keys
+            })
+        };
+        let mut order = names(&plot);
+        order.dedup();
+        assert!(order.len() > 1);
+        order.reverse();
+        plot.order.clone_from(&order);
+        let mut shown = names(&plot);
+        shown.dedup();
+        assert_eq!(shown, order);
+    }
+
+    #[test]
     fn legend_entries_take_one_line_whatever_they_report() {
         let (hub, _) = demo_hub();
         let mut plot = PlotState::default();
@@ -3059,7 +3133,7 @@ mod tests {
         noisy.invalid = 3;
         noisy.readout = "123456789.1234 km/h (a very long value label)".to_owned();
         assert_eq!(
-            legend_warning(noisy).as_deref(),
+            legend_warning(noisy, true).as_deref(),
             Some("Stale · 3 non-valid readings")
         );
         plot.hidden.insert(frame.legend[1].key.clone());

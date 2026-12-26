@@ -159,6 +159,8 @@ pub(super) struct Content<'a> {
     pub(super) hex: bool,
     pub(super) heat: bool,
     pub(super) limits: &'a ElementLimits,
+    /// Values of the chosen parameter set.
+    pub(super) reference: Option<&'a super::Cells>,
 }
 
 const ARROWS: egui::EventFilter = egui::EventFilter {
@@ -303,6 +305,19 @@ impl Grid {
                         egui::Stroke::NONE,
                     ));
                 }
+                let stored = super::sets::different(content.reference, index, block);
+                if stored.is_some() {
+                    let corner = rect.left_bottom();
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            corner,
+                            corner - egui::vec2(0.0, 7.0),
+                            corner + egui::vec2(7.0, 0.0),
+                        ],
+                        if draft.is_some() { ink } else { tokens.primary },
+                        egui::Stroke::NONE,
+                    ));
+                }
                 let text = shown.map_or_else(
                     || "–".to_owned(),
                     |value| values::fitted(value, content.kind, content.hex, metrics.characters),
@@ -332,11 +347,19 @@ impl Grid {
                     if failed {
                         name.push_str(", last write failed");
                     }
+                    if let Some(stored) = stored {
+                        name.push_str(&format!(", the set has {stored}"));
+                    }
                     if selected {
                         name.push_str(", selected");
                     }
                     egui::WidgetInfo::labeled(egui::Role::Label, true, name)
                 });
+                if let Some(stored) = stored {
+                    let text = |value| values::text(value, content.kind, content.hex);
+                    let ecu = block.value(index).map_or_else(String::new, text);
+                    cell.on_hover_text(format!("Set: {}\nECU: {ecu}", text(stored)));
+                }
             }
         }
         // Outline of the selection and of the active cell.
@@ -889,6 +912,7 @@ mod tests {
                 hex: false,
                 heat: true,
                 limits: &limits,
+                reference: None,
             };
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

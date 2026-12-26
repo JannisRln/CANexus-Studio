@@ -327,6 +327,7 @@ pub fn mux_info(message: &DbcMessage, signal: &DbcSignal) -> Option<String> {
 /// Live values of the selected signals, one entry per observed bus.
 #[derive(Default)]
 struct Live {
+    measuring: bool,
     selected: HashSet<SignalKey>,
     views: HashMap<SignalKey, Vec<(String, LatestView)>>,
 }
@@ -752,10 +753,12 @@ impl ProjectGraphics {
             view.resolved_bindings.clear();
             view.display
                 .retain(|binding, _| view.bindings.contains(binding));
+            view.plot.order.clear();
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_OBJECTS {
                         if view.resolved.insert(meta.key.clone()) {
+                            view.plot.order.push(meta.key.clone());
                             requests.push(Request {
                                 owner: match view.panel {
                                     Panel::ProjectWidget(id) => ConsumerId::Widget(u64::from(id)),
@@ -1407,6 +1410,7 @@ impl SignalWorkspace {
         };
         hub.with_state(|state| {
             let mut live = Live {
+                measuring: self.measuring,
                 selected: if let Some(graphics) = &self.project_graphics {
                     graphics
                         .instances
@@ -2093,6 +2097,16 @@ impl SignalWorkspace {
         Some((title, view.bindings.clone()))
     }
 
+    /// Whether `panel` changes ECU parameters, so DBC signals are of no use.
+    pub(crate) fn is_calibration(&self, panel: Panel) -> bool {
+        self.project_graphics.as_ref().is_some_and(|graphics| {
+            graphics
+                .active
+                .iter()
+                .any(|(id, _, kind)| *id == panel && *kind == DisplayKind::Calibration)
+        })
+    }
+
     pub(crate) fn add_project_bindings(
         &mut self,
         panel: Panel,
@@ -2420,6 +2434,7 @@ impl SignalWorkspace {
             )
         } else {
             view.plot.offers_add = true;
+            view.plot.measuring = self.measuring;
             let removed = view.plot.show(ui, hub);
             add = view.plot.take_add_request();
             dragged = view.plot.take_dragged();
@@ -2539,6 +2554,7 @@ impl SignalWorkspace {
             ui.label("Signal decoder unavailable.");
             return;
         };
+        self.plot.measuring = self.measuring;
         let removed = self.plot.show(ui, hub);
         if !removed.is_empty() {
             hub.with_state(|state| {
@@ -2583,16 +2599,23 @@ fn catalog_row(
         if !meta.unit.is_empty() {
             ui.weak(format!("[{}]", meta.unit));
         }
-        for (bus, view) in latest.views.get(&meta.key).into_iter().flatten() {
-            ui.monospace(format!("{bus} · {}", view.text));
+        let views = latest.views.get(&meta.key).map_or(&[][..], |views| views);
+        for (bus, view) in views {
+            if views.len() == 1 {
+                // The detail names the channel already.
+                ui.monospace(&view.text).on_hover_text(bus.to_string());
+            } else {
+                ui.monospace(format!("{bus} · {}", view.text));
+            }
             match view.freshness {
                 Freshness::Stale => {
                     ds::status(ui, StatusKind::Warning, "Stale");
                 }
-                Freshness::Unavailable => {
+                Freshness::Unavailable if latest.measuring => {
                     ds::status(ui, StatusKind::Warning, "Unavailable");
                 }
-                Freshness::Fresh | Freshness::NoData => {}
+                // The section says that nothing is measured now.
+                Freshness::Unavailable | Freshness::Fresh | Freshness::NoData => {}
             }
         }
     });

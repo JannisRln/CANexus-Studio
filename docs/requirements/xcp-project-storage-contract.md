@@ -165,3 +165,19 @@ name = "1 ms"
 [daq.rates]
 "engine.engine_speed_rpm" = 2
 ```
+
+## Parameter sets (2026-12-25, [DEV-DEC-089](../development/DECISIONS.md))
+
+Studio reads and writes the scalar part of "Dataset v1" in `canexus/calibration/<id>.toml`: `name` (display text, at most 128 bytes), `[values]` and `[contracts."path"]` with `expected_type` and `representation`. Paths are qualified signal paths as in `[daq.rates]`. Studio writes `representation = "raw"`; a value with `"physical"` is listed but not used, because there is no conversion yet. Updating a set keeps its other parameters and unknown fields. `[provenance]` is kept but not written or checked.
+
+Arrays ([DEV-DEC-090](../development/DECISIONS.md)): `[arrays."path"]` holds a whole array with `expected_type`, `representation` and `values`, nested like the dimensions of the variable and in the order of the memory. All lists of one level have the same length, else the array is listed but not used. Studio uses an array only if its dimensions and its kind of type are those of the firmware. A cell belongs to its array: Studio removes single entries such as `"map[1][2]"` from `[values]` when it saves the array, changes the array when it saves the cell, and ignores a single entry beside an array. Axes are not stored; the "Rich dataset" of curves and maps remains open.
+
+```toml
+[arrays.cal_ignition_map_ddeg]
+expected_type = "int16"
+representation = "raw"
+values = [
+    [120, 160, 210],
+    [110, 150, 200],
+]
+```

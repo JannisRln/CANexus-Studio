@@ -66,6 +66,22 @@ pub fn icon_button(
     })
 }
 
+/// Icon without a caption for well-known actions in a crowded toolbar. `name`
+/// is the accessible name; the caller explains the action in a tooltip.
+pub fn bare_icon_button(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    name: &str,
+    enabled: bool,
+) -> egui::Response {
+    let response = styled(ui, ButtonKind::Quiet, |ui| {
+        let icon = crate::toolbar_icons::icon_atom(icon, crate::toolbar_icons::BUTTON_ICON_SIZE);
+        ui.add_enabled(enabled, egui::Button::new(icon))
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    response
+}
+
 /// Shared icon for a button label that starts with a common action verb.
 ///
 /// The mapping is deliberately conservative: it matches the leading verb only

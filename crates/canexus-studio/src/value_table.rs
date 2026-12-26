@@ -4,6 +4,8 @@
 //! Calibration Table adds a new value, an explicit write and its result; the
 //! drafts and writes live in [`crate::project_pages::calibration`].
 
+mod sets;
+
 use std::collections::HashSet;
 
 use canexus_core::{
@@ -25,16 +27,18 @@ use eframe::egui;
 
 use crate::{
     dbc_library::DbcSlot,
-    plot::{clock_text, reading_text},
+    plot::{clock_text, reading_text, telling_end},
     project_pages::{
         calibration::{self, Entry},
-        limits,
+        is_unreadable, limits,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
     signals::{add_signal_button, DisplayKind},
     toolbar_icons::{compact_icon, compact_icon_width, icon_button, ToolbarIcon},
 };
+
+use sets::{Compared, Sets};
 
 /// A latest-value projection contains no historical sample copies.
 pub(crate) struct NumericRow {
@@ -222,6 +226,9 @@ struct Columns {
     edit: f32,
     start: f32,
     write: f32,
+    /// Value of the chosen parameter set; hidden (0) without one or when
+    /// narrow, where a difference is then on a line of its own.
+    set: f32,
     /// Width of the Min and of the Max column; hidden (0) unless asked for.
     limit: f32,
     /// Hidden (0) when narrow; the calibration result is then on a line of
@@ -231,7 +238,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(ui: &egui::Ui, calibration: bool, units: bool, limits: bool) -> Self {
+    fn new(ui: &egui::Ui, calibration: bool, units: bool, limits: bool, set: bool) -> Self {
         let width = ui.available_width();
         let wide = width >= if calibration { 640.0 } else { 520.0 };
         let mut columns = Self {
@@ -249,7 +256,7 @@ impl Columns {
                 (true, false) if !limits => 72.0,
                 _ => 0.0,
             },
-            start: if calibration && wide && (!limits || width >= 820.0) {
+            start: if calibration && wide && (!(limits || set) || width >= 820.0) {
                 70.0
             } else {
                 0.0
@@ -260,6 +267,7 @@ impl Columns {
             } else {
                 0.0
             },
+            set: if set && wide { 84.0 } else { 0.0 },
             limit: if limits { 64.0 } else { 0.0 },
             state: match (calibration, wide) {
                 (true, true) => (width * 0.2).clamp(140.0, 320.0),
@@ -277,6 +285,7 @@ impl Columns {
             columns.edit,
             columns.start,
             columns.write,
+            columns.set,
             columns.limit,
             columns.limit,
             columns.state,
@@ -300,6 +309,7 @@ impl Columns {
                 (self.value, names[1], true),
                 (self.beat, "", false),
                 (self.unit, "Unit", false),
+                (self.set, "Set value", true),
                 (self.raw, "Raw", false),
                 (self.edit, "New value", false),
                 (self.write, "", false),
@@ -336,6 +346,7 @@ pub(crate) fn show(
             let digits = precision.filter(|_| !calibration);
             (state.data_generation(), numeric_rows(state, keys, digits))
         });
+        let mut sets = calibration.then(|| Sets::new(ui, &rows, measuring));
         let limits_id = ui.scope_id().with("show-limits");
         let mut show_limits = calibration && ui.data(|data| data.get_temp(limits_id) == Some(true));
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
@@ -346,6 +357,9 @@ pub(crate) fn show(
                 ui.separator();
                 history_controls(ui);
                 ui.separator();
+                if let Some(sets) = &mut sets {
+                    sets.menu(ui);
+                }
                 if ds::toggle_button(ui, show_limits, "Limits", true)
                     .on_hover_text("Show and change the allowed range of each parameter")
                     .clicked()
@@ -360,6 +374,9 @@ pub(crate) fn show(
         if let Some((path, reason)) = limits::problem().filter(|_| show_limits) {
             ds::status(ui, StatusKind::Error, &format!("{path}: {reason}"));
         }
+        if let Some(sets) = &mut sets {
+            sets.summary(ui, &rows);
+        }
         let mut actions = Actions::default();
         if rows.is_empty() {
             ds::empty_state(
@@ -372,18 +389,27 @@ pub(crate) fn show(
             );
         } else {
             ui.spacing_mut().item_spacing.x = 12.0;
+            let comparing = sets.as_ref().is_some_and(|sets| !sets.compared.is_empty());
+            let shown: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| sets.as_ref().is_none_or(|sets| sets.shows(*index)))
+                .collect();
             let units = rows.iter().any(|row| !row.unit.is_empty());
-            let columns = Columns::new(ui, calibration, units, show_limits);
+            let columns = Columns::new(ui, calibration, units, show_limits, comparing);
             columns.header(ui, calibration);
             ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let editors: Vec<egui::Id> = rows
+                    if shown.is_empty() {
+                        ds::empty_state(ui, "No differences from the parameter set.");
+                    }
+                    let editors: Vec<egui::Id> = shown
                         .iter()
-                        .map(|row| ui.scope_id().with(("new-value", &row.key, &row.bus)))
+                        .map(|(_, row)| ui.scope_id().with(("new-value", &row.key, &row.bus)))
                         .collect();
-                    for (index, row) in rows.iter().enumerate() {
+                    for (index, (position, row)) in shown.iter().enumerate() {
                         ui.push_id((&row.key, &row.bus), |ui| {
                             let striped = index % 2 == 1;
                             let fill = if striped {
@@ -398,14 +424,20 @@ pub(crate) fn show(
                                     slots,
                                     measuring,
                                     &columns,
-                                    calibration
-                                        .then(|| (editors[index], editors.get(index + 1).copied())),
+                                    sets.as_ref().map(|sets| Editor {
+                                        id: editors[index],
+                                        next: editors.get(index + 1).copied(),
+                                        set: sets.compared.get(*position),
+                                    }),
                                     &mut actions,
                                 );
                             });
                         });
                     }
                 });
+        }
+        if let Some(sets) = sets {
+            sets.finish(ui);
         }
         *dragged = actions.dragged;
         (
@@ -475,14 +507,17 @@ fn write_all(ui: &mut egui::Ui, rows: &[NumericRow]) {
 /// Undo and redo of new values, with the usual keys while no text field of
 /// another widget uses them.
 fn history_controls(ui: &mut egui::Ui) {
-    for (redo, label) in [(false, "Undo"), (true, "Redo")] {
+    for (redo, icon, label) in [
+        (false, ToolbarIcon::Reset, "Undo"),
+        (true, ToolbarIcon::Refresh, "Redo"),
+    ] {
         let next = calibration::history_text(redo);
-        let button = ds::button(ui, ButtonKind::Quiet, label, next.is_some());
+        let button = ds::bare_icon_button(ui, icon, label, next.is_some());
         let button = match &next {
             Some(text) => button.on_hover_text(format!(
-                "{text}\nOnly new values change; nothing is written to the ECU"
+                "{label}: {text}\nOnly new values change; nothing is written to the ECU"
             )),
-            None => button,
+            None => button.on_disabled_hover_text(format!("Nothing to {}", label.to_lowercase())),
         };
         if button.clicked() {
             calibration::step_history(redo);
@@ -505,6 +540,21 @@ fn history_key(input: &mut egui::InputState) -> Option<bool> {
     }
 }
 
+/// The name, or the end that tells signals apart if it does not fit.
+fn fitting_name<'a>(ui: &egui::Ui, name: &'a str) -> &'a str {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let full = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x;
+    if full > ui.available_width() {
+        telling_end(name)
+    } else {
+        name
+    }
+}
+
 /// Source and clock facts of a row that are not needed at a glance.
 fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     let mut lines = vec![row.name.clone()];
@@ -519,6 +569,12 @@ fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     if !row.bus.is_empty() {
         lines.push(row.bus.clone());
     }
+    if row.key.as_xcp().is_some_and(is_unreadable) {
+        lines.push(
+            "Not measured: outside the readable address ranges of the ECU. Add its range in the ECU setup."
+                .to_owned(),
+        );
+    }
     if !row.raw.is_empty() {
         lines.push(format!("Raw {}", row.raw));
     }
@@ -530,13 +586,16 @@ fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     lines.join("\n")
 }
 
-fn measurement_state(row: &NumericRow, slots: &[DbcSlot]) -> (StatusKind, String) {
+fn measurement_state(row: &NumericRow, slots: &[DbcSlot], measuring: bool) -> (StatusKind, String) {
     let missing = row
         .key
         .dbc_source()
         .is_some_and(|source| !slots.iter().any(|slot| slot.entry.id == source));
     if missing {
         return (StatusKind::Error, "Missing database".into());
+    }
+    if measuring && row.key.as_xcp().is_some_and(is_unreadable) {
+        return (StatusKind::Warning, "Outside readable ranges".into());
     }
     if row
         .timestamp
@@ -557,7 +616,8 @@ fn measurement_state(row: &NumericRow, slots: &[DbcSlot]) -> (StatusKind, String
         ),
         Freshness::NoData if row.value == "no data" => (StatusKind::Neutral, String::new()),
         Freshness::NoData => (StatusKind::Neutral, "No data".into()),
-        Freshness::Unavailable if row.value == "unavailable" => {
+        // After a stop that is expected; the flat heartbeat says it.
+        Freshness::Unavailable if !measuring || row.value == "unavailable" => {
             (StatusKind::Neutral, String::new())
         }
         Freshness::Unavailable => (StatusKind::Warning, "Unavailable".into()),
@@ -634,18 +694,25 @@ fn row_menu(
     }
 }
 
-/// `editor` holds the IDs of this and the next New value field, in a
-/// Calibration Table.
+/// What a row of the Calibration Table has besides the measured value.
+struct Editor<'a> {
+    /// The New value field of this and of the next row.
+    id: egui::Id,
+    next: Option<egui::Id>,
+    set: Option<&'a Compared>,
+}
+
+/// `editor` is set in a Calibration Table.
 fn show_row(
     ui: &mut egui::Ui,
     row: &NumericRow,
     slots: &[DbcSlot],
     measuring: bool,
     columns: &Columns,
-    editor: Option<(egui::Id, Option<egui::Id>)>,
+    editor: Option<Editor<'_>>,
     actions: &mut Actions,
 ) {
-    let entry = editor.map(|_| match row.key.as_xcp() {
+    let entry = editor.as_ref().map(|_| match row.key.as_xcp() {
         Some(key) => {
             if let Some(value) = row.exact.filter(|_| row.freshness == Freshness::Fresh) {
                 calibration::observe(key, value);
@@ -669,9 +736,12 @@ fn show_row(
         },
         _ => row.value.clone(),
     };
-    let (measured, measured_text) = measurement_state(row, slots);
+    let (measured, measured_text) = measurement_state(row, slots, measuring);
+    // Why there is no value matters more than what could be written.
+    let left_out = measuring && row.key.as_xcp().is_some_and(is_unreadable);
     let state = entry
         .as_ref()
+        .filter(|_| !left_out)
         .and_then(|entry| calibration_state(entry, row))
         .unwrap_or_else(|| (measured, measured_text.clone()));
     let written = state.0 == StatusKind::Success;
@@ -679,7 +749,7 @@ fn show_row(
         cell(ui, columns.name, false, |ui| {
             let name = ui
                 .add(
-                    egui::Label::new(&row.name)
+                    egui::Label::new(fitting_name(ui, &row.name))
                         .truncate()
                         .selectable(false)
                         .sense(egui::Sense::click_and_drag()),
@@ -727,14 +797,18 @@ fn show_row(
                 text(ui, egui::RichText::new(&row.unit).weak())
             });
         }
+        let set = editor.as_ref().and_then(|editor| editor.set);
+        if let Some(set) = set.filter(|_| columns.set > 0.0) {
+            cell(ui, columns.set, true, |ui| set_label(ui, set, ""));
+        }
         if columns.raw > 0.0 {
             cell(ui, columns.raw, false, |ui| {
                 text(ui, mono(&row.raw).weak()).on_hover_text(&row.raw)
             });
         }
-        if let (Some(entry), Some((id, next))) = (&entry, editor) {
+        if let (Some(entry), Some(editor)) = (&entry, &editor) {
             if columns.edit > 0.0 {
-                edit_cells(ui, row, entry, columns, id, next);
+                edit_cells(ui, row, entry, columns, editor.id, editor.next);
             }
             if columns.limit > 0.0 {
                 limit_cells(ui, row, entry, columns);
@@ -773,6 +847,20 @@ fn show_row(
     if editor.is_some() && columns.state == 0.0 && state.0 != StatusKind::Neutral {
         state_label(ui, &state, written);
     }
+    let set = editor.as_ref().and_then(|editor| editor.set);
+    if let Some(set) = set.filter(|set| columns.set == 0.0 && set.differs()) {
+        ui.horizontal(|ui| set_label(ui, set, "Set value "));
+    }
+}
+
+/// Value of the chosen parameter set and how it compares.
+fn set_label(ui: &mut egui::Ui, set: &Compared, prefix: &str) {
+    let (value, kind, hover) = set.text();
+    let color = match kind {
+        StatusKind::Neutral => ui.visuals().weak_text_color(),
+        kind => kind.foreground(ui.visuals()),
+    };
+    text(ui, mono(&format!("{prefix}{value}")).color(color)).on_hover_text(hover);
 }
 
 /// What the heartbeat of a row says; `state` is the state of its value.
@@ -881,8 +969,14 @@ fn edit_cells(
     next: Option<egui::Id>,
 ) {
     let Some((key, kind)) = row.key.as_xcp().zip(entry.kind) else {
+        // Before the first measurement it is not known whether it is writable.
+        let label = if entry.blocked.as_deref() == Some(calibration::NOT_MEASURED) {
+            "No value"
+        } else {
+            "Read-only"
+        };
         cell(ui, columns.edit, false, |ui| {
-            text(ui, egui::RichText::new("Read-only").weak());
+            text(ui, egui::RichText::new(label).weak());
         });
         cell(ui, columns.write, false, |_| {});
         return;
@@ -1089,7 +1183,7 @@ mod tests {
         );
     }
 
-    fn sample_row() -> NumericRow {
+    pub(super) fn sample_row() -> NumericRow {
         NumericRow {
             key: canexus_core::measurement::MeasurementObjectKey::dbc(
                 canexus_core::dbc::DbcSourceId::new(1),

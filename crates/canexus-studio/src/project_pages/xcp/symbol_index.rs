@@ -505,11 +505,11 @@ impl Index {
                 return Some(Row {
                     leaf: path[leaf..].to_owned(),
                     name: path,
+                    facts: Err(format!("Search for one element, for example {}", meta.path)),
                     concrete_path: Some(meta.path),
                     ty: meta.type_name,
                     address: String::new(),
                     selection: None,
-                    facts: Err("Choose concrete array indices first".into()),
                     depth: meta.depth,
                     expandable: meta.expandable,
                 });

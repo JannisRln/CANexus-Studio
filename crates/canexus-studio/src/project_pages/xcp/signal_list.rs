@@ -73,6 +73,8 @@ thread_local! {
     /// Measurement and connection test state per ECU, for this frame.
     static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STATES: RefCell<Vec<EcuState>> = const { RefCell::new(Vec::new()) };
+    /// Shown variables outside the readable address ranges of their ECU.
+    static UNREADABLE: RefCell<Vec<XcpSignalKey>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What the measurement controller currently says about one ECU.
@@ -89,6 +91,16 @@ pub(super) struct EcuState {
 pub(super) fn set_states(capturing: bool, states: Vec<EcuState>) {
     CAPTURING.set(capturing);
     STATES.set(states);
+}
+
+pub(super) fn set_unreadable(signals: Vec<XcpSignalKey>) {
+    UNREADABLE.set(signals);
+}
+
+/// Whether the measurement leaves this variable out, because it is outside
+/// the readable address ranges of its ECU.
+pub(crate) fn is_unreadable(key: &XcpSignalKey) -> bool {
+    UNREADABLE.with_borrow(|signals| signals.contains(key))
 }
 
 /// The ECU whose connection test was requested since the last call.
