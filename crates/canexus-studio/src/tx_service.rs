@@ -199,6 +199,9 @@ pub struct TxGate {
     /// Exactly one explicit physical SDO operation, with its independent grant.
     canopen: Option<(ClientHandle, OperationId, Permission)>,
     nmt: Option<(ClientHandle, OperationId, Permission)>,
+    /// The running UDS request, and the session kept active meanwhile.
+    uds: Option<(ClientHandle, OperationId, Permission)>,
+    uds_session: Option<(ClientHandle, OperationId, Permission)>,
     xcp: Option<(
         ClientHandle,
         OperationId,
@@ -251,6 +254,8 @@ impl TxGate {
             armed: false,
             canopen: None,
             nmt: None,
+            uds: None,
+            uds_session: None,
             xcp: None,
         }
     }
@@ -517,7 +522,7 @@ impl TxGate {
         Ok(())
     }
 
-    /// Ends the grant of one finished operation. SDO, NMT and XCP can share
+    /// Ends the grant of one finished operation. SDO, NMT, UDS and XCP can share
     /// the permission of one endpoint; it lasts until the last of them ends.
     fn release_grant(
         &self,
@@ -528,7 +533,7 @@ impl TxGate {
         let xcp = self
             .xcp
             .map(|(client, id, permission, _)| (client, id, permission));
-        let shared = [self.canopen, self.nmt, xcp]
+        let shared = [self.canopen, self.nmt, self.uds, self.uds_session, xcp]
             .into_iter()
             .flatten()
             .any(|(other, _, held)| other == client && held == permission);
@@ -623,6 +628,84 @@ impl TxGate {
         }
         self.xcp = None;
         self.release_grant(service, client, permission);
+    }
+
+    /// Admits one UDS request on a physical or virtual channel.
+    pub(crate) fn begin_uds(
+        &mut self,
+        service: &mut AppService,
+        channel: u32,
+    ) -> Result<(), String> {
+        if self.uds.is_some() {
+            return Err("A UDS request is still running".into());
+        }
+        self.uds = Some(self.begin_diagnostic(service, channel, true)?);
+        Ok(())
+    }
+
+    /// Admits the periodic TesterPresent for one channel. It replaces an
+    /// earlier one.
+    pub(crate) fn begin_uds_session(
+        &mut self,
+        service: &mut AppService,
+        channel: u32,
+    ) -> Result<(), String> {
+        let next = self.begin_diagnostic(service, channel, true)?;
+        let previous = self.uds_session.replace(next);
+        self.end_uds(service, previous, true);
+        Ok(())
+    }
+
+    fn end_uds(
+        &self,
+        service: &mut AppService,
+        operation: Option<(ClientHandle, OperationId, Permission)>,
+        completed: bool,
+    ) {
+        let Some((client, id, permission)) = operation else {
+            return;
+        };
+        let scope = Scope::Session(self.session);
+        // The operation can already be gone with its client; the panel shows
+        // the result of the exchange either way.
+        let _ = if completed {
+            service.complete_operation(id, scope, Vec::new())
+        } else {
+            service.fail_operation(id, scope, ErrorKind::ProviderFailure)
+        };
+        self.release_grant(service, client, permission);
+    }
+
+    /// Rechecks both UDS operations before every scheduler pass and ends
+    /// those whose work is done.
+    pub(crate) fn reconcile_uds(&mut self, service: &mut AppService, engine: &mut TxEngine) {
+        let approved = |operation: Option<(ClientHandle, OperationId, Permission)>| {
+            operation.is_some_and(|(client, _, permission)| {
+                service
+                    .verify_approval(client, self.session, permission)
+                    .is_ok()
+            })
+        };
+        let (request, session) = (approved(self.uds), approved(self.uds_session));
+        if engine.uds_status().busy() && !request {
+            engine.cancel_uds("Diagnostic permission revoked");
+        }
+        if engine.uds_status().keep_alive.is_some() && !session {
+            engine.end_uds_keep_alive("Diagnostic permission revoked");
+        }
+        if !engine.uds_status().busy() {
+            let operation = self.uds.take();
+            let completed = matches!(
+                &engine.uds_status().phase,
+                crate::send_engine::uds::Phase::Done(report) if report.result.is_ok()
+            );
+            self.end_uds(service, operation, completed);
+        }
+        if engine.uds_status().keep_alive.is_none() {
+            let operation = self.uds_session.take();
+            let completed = engine.uds_status().keep_alive_ended.is_none();
+            self.end_uds(service, operation, completed);
+        }
     }
 
     /// Recheck the operation-specific grant before every scheduler pass.
@@ -2602,6 +2685,67 @@ pub(crate) mod tests {
             .service
             .verify_approval(client, rig.session, permission)
             .is_err());
+    }
+
+    #[test]
+    fn uds_grants_end_with_the_request_and_revocation_withdraws_work() {
+        use crate::send_engine::uds::{Phase, Request};
+        use canexus_core::uds::{self, Authorization};
+        use canexus_plugin_uds::Route;
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.engine = TxEngine::with_target(&physical_request(&[OpenMode::Transmit]).target());
+        let route = Route::conventional(ChannelId::new(0), 0).unwrap();
+        let request = |ticket| Request {
+            ticket,
+            route,
+            request: uds::Request::ReadDataByIdentifier { dids: vec![0xf190] },
+            authorization: Authorization::read_only(),
+            timeout: Duration::from_millis(100),
+        };
+        assert!(rig.gate.begin_uds(&mut rig.service, 0).is_err());
+        rig.arm().unwrap();
+        assert!(rig.gate.begin_uds(&mut rig.service, 7).is_err());
+        let client = rig.gate.client().unwrap();
+        let permission = Permission::DiagnosticRequest(rig.gate.endpoints[0]);
+        let granted = |rig: &Rig| {
+            rig.service
+                .verify_approval(client, rig.session, permission)
+                .is_ok()
+        };
+        assert!(!granted(&rig));
+
+        // The request ends, the kept session still needs the shared grant.
+        rig.gate.begin_uds_session(&mut rig.service, 0).unwrap();
+        rig.engine.keep_uds_session(route, Duration::ZERO);
+        rig.gate.begin_uds(&mut rig.service, 0).unwrap();
+        assert!(rig.gate.begin_uds(&mut rig.service, 0).is_err());
+        rig.engine.begin_uds(request(1), Duration::ZERO);
+        rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);
+        assert!(rig.gate.uds.is_some() && granted(&rig));
+        rig.engine
+            .apply(TxCommand::UdsKeepAlive(None), Duration::ZERO);
+        rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);
+        assert!(rig.gate.uds_session.is_none() && granted(&rig));
+
+        // Revocation withdraws the frame that was not handed over yet.
+        let frames = rig.engine.step(Duration::ZERO, 1);
+        assert_eq!(frames.len(), 1);
+        rig.service
+            .revoke(client, Scope::Session(rig.session), permission);
+        rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);
+        assert!(!rig.engine.may_dispatch(frames[0].request));
+        assert!(matches!(&rig.engine.uds_status().phase, Phase::Done(r) if r.result.is_err()));
+        assert!(rig.gate.uds.is_none() && !granted(&rig));
+
+        // Revocation ends a kept session as well, with a visible reason.
+        rig.gate.begin_uds_session(&mut rig.service, 0).unwrap();
+        rig.engine.keep_uds_session(route, Duration::ZERO);
+        rig.service
+            .revoke(client, Scope::Session(rig.session), permission);
+        rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);
+        assert_eq!(rig.engine.uds_status().keep_alive, None);
+        assert!(rig.engine.uds_status().keep_alive_ended.is_some());
+        assert!(rig.gate.uds_session.is_none() && !granted(&rig));
     }
 
     #[test]

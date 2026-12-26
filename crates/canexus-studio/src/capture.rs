@@ -108,6 +108,9 @@ pub const BUS_EVENT_RING_CAPACITY: usize = 4096;
 const BUS_EVENT_DRAIN: usize = 256;
 /// Transmit frames emitted per worker iteration.
 const TX_BATCH: usize = 16;
+/// Most frames of the simulated UDS ECU in one worker pass, so that a long
+/// response never crowds out the other senders of the virtual bus.
+const UDS_FRAMES_PER_PASS: usize = 16;
 /// Minimum spacing of published transmit status snapshots.
 const STATUS_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for waiting on the previous archive before reporting an error.
@@ -589,6 +592,12 @@ impl TxLink {
             .unwrap_or_else(PoisonError::into_inner)
             .nmt
             .clone()
+    }
+
+    /// Latest UDS request, without cloning Send rows.
+    pub(crate) fn uds_status(&self) -> (bool, crate::send_engine::uds::Status) {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        (status.armed && !status.disposed, status.uds.clone())
     }
 
     /// Unbound route selection. The capture worker assigns the generation.
@@ -2330,6 +2339,31 @@ impl CaptureRuntime {
                 }
                 self.gate.finish_nmt(&mut self.service.lock(), engine);
             }
+            TxCommand::Uds(request) => {
+                if engine.uds_status().busy() {
+                    engine.note("A UDS request is still running");
+                    return;
+                }
+                let mut service = self.service.lock();
+                self.gate.reconcile_uds(&mut service, engine);
+                let channel = request.route.channel.get();
+                match self.gate.begin_uds(&mut service, channel) {
+                    Ok(()) => engine.begin_uds(*request, now),
+                    Err(reason) => engine.refuse_uds(request.ticket, &reason),
+                }
+                self.gate.reconcile_uds(&mut service, engine);
+            }
+            TxCommand::UdsKeepAlive(Some(route)) => {
+                let mut service = self.service.lock();
+                match self
+                    .gate
+                    .begin_uds_session(&mut service, route.channel.get())
+                {
+                    Ok(()) => engine.keep_uds_session(route, now),
+                    Err(reason) => engine.end_uds_keep_alive(&reason),
+                }
+                self.gate.reconcile_uds(&mut service, engine);
+            }
             TxCommand::CanopenSdo(request) => {
                 if engine.canopen_busy() {
                     engine.note("An SDO operation is still running");
@@ -2437,6 +2471,7 @@ impl CaptureRuntime {
         let mut service = self.service.lock();
         self.gate.finish_canopen(&mut service, engine);
         self.gate.finish_nmt(&mut service, engine);
+        self.gate.reconcile_uds(&mut service, engine);
         service.stop_measurement_tx_jobs(self.handle);
         // A free-running script would simply send its next frame.
         service.revoke_script_transmit(self.handle);
@@ -2459,6 +2494,7 @@ impl CaptureRuntime {
         self.gate.reconcile(&mut service, engine, now);
         self.gate.reconcile_canopen(&mut service, engine, now);
         self.gate.reconcile_nmt(&mut service, engine);
+        self.gate.reconcile_uds(&mut service, engine);
         self.gate.reconcile_probe(&mut service, engine, now);
     }
 
@@ -2702,18 +2738,18 @@ fn run(
         bus_stats_output,
     );
     let mut transfers = TransferCollector::default();
-    let mut uds = match source {
-        CaptureSource::Hardware(request) => crate::uds_capture::Collector::new(
-            input.generation(),
-            SOURCE,
-            request
-                .channels
-                .iter()
-                .map(|c| ChannelId::new(c.desktop_channel)),
-            transfers.log().uds.clone(),
-        ),
-        _ => None,
+    let uds_channels: Vec<u32> = match source {
+        CaptureSource::Hardware(request) => {
+            request.channels.iter().map(|c| c.desktop_channel).collect()
+        }
+        _ => crate::send_engine::VIRTUAL_CHANNELS.to_vec(),
     };
+    let mut uds = crate::uds_capture::Collector::new(
+        input.generation(),
+        SOURCE,
+        uds_channels.into_iter().map(ChannelId::new),
+        transfers.log().uds.clone(),
+    );
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
@@ -2759,6 +2795,11 @@ fn run(
             crate::virtual_xcp::VirtualXcpEcu::new().ok()
         }
         _ => None,
+    };
+    // It also answers UDS on 7E0/7E8, so diagnostics work without hardware.
+    let mut virtual_uds = match hw.is_none() {
+        true => crate::diagnostics::virtual_bus_ecu(),
+        false => None,
     };
     // The demo vehicle replaces the fixed fixture traffic.
     let mut vehicle = match (source, hw.is_none()) {
@@ -3044,6 +3085,12 @@ fn run(
                         .ok_or("Virtual sequence exhausted")?;
                     runtime.engine.confirm(emission.request, now);
                     publish_at.get_or_insert(now + PUBLISH_DELAY);
+                    if let Some(ecu) = virtual_uds
+                        .as_mut()
+                        .filter(|_| emission.channel == crate::virtual_xcp::CHANNEL)
+                    {
+                        ecu.on_frame(&emission.frame, now);
+                    }
                     let reply = virtual_xcp
                         .as_mut()
                         .and_then(|ecu| ecu.on_tx(emission.channel, &emission.frame, now));
@@ -3062,6 +3109,21 @@ fn run(
                     runtime.engine.fail(emission.request, TxFailure::Rejected);
                 }
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
+            }
+        }
+        if let Some(ecu) = virtual_uds.as_mut() {
+            for _ in 0..UDS_FRAMES_PER_PASS {
+                let Some(frame) = ecu.poll(now) else { break };
+                last_tick = last_tick.max(millis(now));
+                submit_virtual_rx(
+                    &input,
+                    &mut virtual_evidence,
+                    &mut sequence,
+                    last_tick,
+                    frame,
+                    false,
+                )?;
+                publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
         }
         if let Some(ecu) = virtual_xcp.as_mut() {
@@ -3138,6 +3200,9 @@ fn run(
         capture_runtime
             .gate
             .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
+        capture_runtime
+            .gate
+            .reconcile_uds(&mut capture_runtime.service.lock(), &mut runtime.engine);
         capture_runtime.gate.reconcile_probe(
             &mut capture_runtime.service.lock(),
             &mut runtime.engine,
@@ -3249,6 +3314,9 @@ fn run(
         if let Some(due) = virtual_xcp.as_ref().and_then(|ecu| ecu.next_wake()) {
             wake = wake.min(due);
         }
+        if virtual_uds.as_ref().is_some_and(|ecu| ecu.busy()) {
+            wake = wake.min(now + HARDWARE_WAIT);
+        }
         if !tx.scripts.is_empty() {
             wake = now;
         }
@@ -3342,6 +3410,10 @@ fn run(
     capture_runtime
         .gate
         .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
+    runtime.engine.cancel_uds("Measurement stopped");
+    capture_runtime
+        .gate
+        .reconcile_uds(&mut capture_runtime.service.lock(), &mut runtime.engine);
     drop(runtime);
     // Entry points sharing the service lose it before the session stops.
     service_worker.close(&capture_runtime.service);
@@ -3519,6 +3591,8 @@ fn apply_safety_flags(
                 | TxCommand::XcpProbe(_)
                 | TxCommand::XcpDynamic(..)
                 | TxCommand::CanopenNmt(_)
+                | TxCommand::Uds(_)
+                | TxCommand::UdsKeepAlive(Some(_))
                 | TxCommand::Interactive(_)
                 | TxCommand::Arm(true)
         ) {
@@ -3526,6 +3600,8 @@ fn apply_safety_flags(
                 Some(bridge) => bridge.apply(engine, request, now),
                 None => engine.apply(request, now),
             }
+        } else if let TxCommand::Uds(request) = request {
+            engine.refuse_uds(request.ticket, "Stopped by the user");
         } else if let TxCommand::Interactive(request) = request {
             // Report the discarded command, or its widget waits forever.
             engine.refuse_interactive(
@@ -6435,18 +6511,37 @@ mod tests {
 
     #[test]
     #[ignore = "needs CANEXUS_TEST_SHIM"]
-    fn uds_probe_runs_once_through_authorized_mock_channel() {
-        use canexus_plugin_uds::{Probe, Route};
+    fn uds_request_runs_once_through_authorized_mock_channel() {
+        use crate::send_engine::uds::{Phase, Request};
+        use canexus_core::uds::{self, Authorization, ReadDtc};
+        use canexus_plugin_uds::{session::Failure, Route};
         let (mut capture, snapshot) = start_hardware_capture(OpenMode::Transmit);
         let tx = capture.tx();
         wait_until("mock TX armed", || tx.status().armed);
         let route = Route::conventional(ChannelId::new(HARDWARE_CHANNEL), 0).unwrap();
+        let send = |ticket, route| {
+            tx.send(TxCommand::Uds(Box::new(Request {
+                ticket,
+                route,
+                request: uds::Request::ReadDtcInformation(ReadDtc::NumberByStatusMask {
+                    mask: 0xff,
+                }),
+                authorization: Authorization::read_only(),
+                timeout: Duration::from_millis(100),
+            })))
+        };
+        let phase = |ticket| {
+            let (_, status) = tx.uds_status();
+            (status.ticket == ticket).then_some(status.phase)
+        };
         let other = Route {
             channel: ChannelId::new(HARDWARE_CHANNEL + 1),
             ..route
         };
-        assert!(crate::uds_live::queue(&tx, other, Probe::CountDtcs).is_err());
-        crate::uds_live::queue(&tx, route, Probe::CountDtcs).unwrap();
+        send(1, other).unwrap();
+        wait_until("refused channel", || {
+            matches!(phase(1), Some(Phase::Refused(_)))
+        });
         let echoes = || {
             snapshot
                 .lock()
@@ -6457,14 +6552,25 @@ mod tests {
                     row.direction == EventDirection::Tx
                         && row.channel == route.channel
                         && row.value.id() == route.request
-                        && row.value.data() == [3, 0x19, 1, 0xff, 0, 0, 0, 0]
+                        && row.value.data()[..4] == [3, 0x19, 1, 0xff]
                 })
                 .count()
         };
+        send(2, route).unwrap();
+        wait_until("the timeout", || matches!(phase(2), Some(Phase::Done(_))));
+        let Some(Phase::Done(report)) = phase(2) else {
+            unreachable!()
+        };
+        // The mock has no ECU: the request was on the bus, nobody answered.
+        assert!(
+            matches!(report.result, Err(Failure::Uds(uds::UdsError::P2Timeout))),
+            "{:?}",
+            report.result
+        );
         wait_until("one UDS echo", || echoes() == 1);
         tx.request_disarm();
         wait_until("mock disarm", || !tx.status().armed);
-        assert!(crate::uds_live::queue(&tx, route, Probe::TesterPresent).is_err());
+        let _ = send(3, route);
         stop_and_wait(&mut capture);
         assert_eq!(echoes(), 1);
     }

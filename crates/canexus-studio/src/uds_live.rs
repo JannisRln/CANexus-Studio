@@ -1,47 +1,66 @@
-//! Hardware-only UDS controls. The normal service gate owns every TX decision.
+//! UDS on the measurement bus: route, permissions, running request and the
+//! exchanges seen on the channel. The capture worker owns every TX decision.
 use crate::{
     capture::{Snapshot, TxLink},
-    send_engine::{RowJob, Schedule, TxCommand},
+    diagnostics::{link_label, Access, Diagnostics, Outcome},
+    send_engine::{
+        uds::{Phase, Request as BusRequest, Status},
+        TxCommand,
+    },
 };
-use canexus_core::{can::CanId, event::ChannelId};
-use canexus_plugin_uds::{Exchange, Probe, Route};
-use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
+use canexus_core::{can::CanId, event::ChannelId, uds::Request};
+use canexus_plugin_uds::{session::Progress, Exchange, Route};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, ChromeKind, StatusKind};
 use eframe::egui;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
-// Send rows start at 1. Reserve zero for this session's diagnostic one-shot.
-const PROBE_ROW: u64 = 0;
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+/// Default wait for the first response frame. It has to cover P2 of the ECU
+/// and the delivery of the frames to this program.
+const DEFAULT_TIMEOUT_MS: u32 = 1000;
 
-pub(crate) fn queue(tx: &TxLink, route: Route, probe: Probe) -> Result<(), String> {
-    let target = tx.target();
-    if !target.is_physical() || !tx.status().armed {
-        return Err("Physical TX is not armed".into());
-    }
-    if let Some(reason) = target.channel_problem(route.channel.get()) {
-        return Err(reason);
-    }
-    let frame = probe.plan(route).ok_or("Invalid UDS request")?;
-    tx.send(TxCommand::Start {
-        row: PROBE_ROW,
-        job: RowJob::Frame {
-            channel: route.channel,
-            frame,
-            schedule: Schedule::OneShot,
-        },
-    })
-    .map_err(|e| format!("Queue refused request ({e:?})"))
+/// A request whose result is not in the history yet. It keeps its own link,
+/// because the measurement can end first.
+struct Waiting {
+    ticket: u64,
+    request: Request,
+    route: Route,
+    link: TxLink,
 }
 
-#[derive(Clone, Default)]
-struct State {
-    hardware: bool,
-    channel: u32,
+/// State of the measurement bus as a diagnostic target.
+pub(crate) struct Bus {
+    epoch: u64,
+    channel: Option<u32>,
     request: String,
     response: String,
+    timeout_ms: u32,
+    /// Allowed for one measurement only.
+    access: Access,
+    waiting: Option<Waiting>,
     notice: String,
     code: String,
     description: String,
-    hide_value: bool,
-    hide_timing: bool,
+}
+
+impl Default for Bus {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            channel: None,
+            request: "7E0".into(),
+            response: "7E8".into(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            access: Access::default(),
+            waiting: None,
+            notice: String::new(),
+            code: String::new(),
+            description: String::new(),
+        }
+    }
 }
 
 fn parse_id(text: &str) -> Option<CanId> {
@@ -118,209 +137,342 @@ pub(crate) fn inspect(ui: &mut egui::Ui, x: &Exchange) -> Option<u64> {
     jump
 }
 
-/// Returns true when the virtual editor should be hidden.
-pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, tx: Option<&TxLink>) -> bool {
-    let Some(tx) = tx.filter(|tx| tx.target().is_physical()) else {
-        return false;
-    };
-    let key = ui.make_persistent_id(("uds-live", snapshot.epoch));
-    let mut state = ui
-        .data_mut(|d| d.get_temp::<State>(key))
-        .unwrap_or_else(|| State {
-            request: "7E0".into(),
-            response: "7E8".into(),
-            channel: tx.target().channels().first().copied().unwrap_or_default(),
-            ..State::default()
-        });
-    ds::toolbar_group(ui, |ui| {
-        if ds::toggle_button(ui, !state.hardware, "Virtual ECU", true).clicked() {
-            state.hardware = false;
-        }
-        if ds::toggle_button(ui, state.hardware, "Hardware · UDS", true).clicked() {
-            state.hardware = true;
-        }
-    });
-    if state.hardware {
-        egui::ScrollArea::vertical()
-            .id_salt("uds-live-scroll")
-            .show(ui, |ui| state.render(ui, snapshot, tx));
-    }
-    let hardware = state.hardware;
-    ui.data_mut(|d| d.insert_temp(key, state));
-    hardware
-}
-
-impl State {
+impl Bus {
     fn route(&self) -> Option<Route> {
         let route = Route {
-            channel: ChannelId::new(self.channel),
+            channel: ChannelId::new(self.channel?),
             request: parse_id(&self.request)?,
             response: parse_id(&self.response)?,
         };
         (route.request != route.response).then_some(route)
     }
-    fn render(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, tx: &TxLink) {
-        let log = &snapshot.transfers.uds;
-        ui.strong("Physical CAN · UDS");
+
+    /// Takes over a new measurement and the result of a finished request.
+    /// Returns the history entry of that result.
+    pub(crate) fn sync(
+        &mut self,
+        snapshot: &Snapshot,
+        tx: Option<&TxLink>,
+        history: &mut Diagnostics,
+    ) -> Option<u64> {
+        if self.epoch != snapshot.epoch {
+            self.epoch = snapshot.epoch;
+            // Permissions never carry over to another measurement.
+            self.access = Access::default();
+            self.notice.clear();
+        }
+        if let Some(tx) = tx {
+            let channels = tx.target().transmit_channels();
+            if self.channel.is_none_or(|c| !channels.contains(&c)) {
+                self.channel = channels.first().copied();
+            }
+        }
+        let waiting = self.waiting.as_ref()?;
+        let (live, status) = waiting.link.uds_status();
+        let number = match &status.phase {
+            Phase::Done(report) if status.ticket == waiting.ticket => history.record_report(report),
+            Phase::Refused(reason) if status.ticket == waiting.ticket => {
+                history.record_unsent(&waiting.request, waiting.route, failed(reason))
+            }
+            Phase::Active(_) if !live && status.ticket == waiting.ticket => history.record_unsent(
+                &waiting.request,
+                waiting.route,
+                failed("The measurement ended during the request"),
+            ),
+            // The worker ended before it took the request.
+            _ if !live => history.record_unsent(
+                &waiting.request,
+                waiting.route,
+                failed("The measurement ended before the request was sent"),
+            ),
+            _ => return None,
+        };
+        self.waiting = None;
+        Some(number)
+    }
+
+    pub(crate) fn blocked_reason(&self, request: &Request) -> Option<String> {
+        self.access.blocked_reason(request)
+    }
+
+    /// Whether a request can be sent now, or why not.
+    pub(crate) fn problem(&self, tx: &TxLink) -> Option<String> {
+        if self.waiting.is_some() {
+            return Some("A request is still running".into());
+        }
+        let Some(channel) = self.channel else {
+            return Some("No channel of this measurement can send".into());
+        };
+        if let Some(reason) = tx.target().channel_problem(channel) {
+            return Some(reason);
+        }
+        if self.route().is_none() {
+            return Some("Enter two different CAN IDs".into());
+        }
+        (!tx.uds_status().0).then(|| "The measurement is not ready to send".into())
+    }
+
+    /// Sends `request`, or records why it was blocked. Returns the history
+    /// entry of a blocked or refused request.
+    pub(crate) fn send(
+        &mut self,
+        request: Request,
+        snapshot: &Snapshot,
+        tx: &TxLink,
+        history: &mut Diagnostics,
+    ) -> Result<Option<u64>, String> {
+        if let Some(problem) = self.problem(tx) {
+            return Err(problem);
+        }
+        let route = self.route().ok_or("Enter two different CAN IDs")?;
+        if let Some(reason) = self.access.blocked_reason(&request) {
+            let outcome = Outcome::Blocked(reason);
+            return Ok(Some(history.record_unsent(&request, route, outcome)));
+        }
+        // The Trace names the frames of this pair as well.
+        self.decode_in_trace(snapshot);
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        tx.send(TxCommand::Uds(Box::new(BusRequest {
+            ticket,
+            route,
+            request: request.clone(),
+            authorization: self.access.authorization(),
+            timeout: Duration::from_millis(u64::from(self.timeout_ms)),
+        })))
+        .map_err(|error| format!("The measurement did not take the request ({error:?})"))?;
+        self.waiting = Some(Waiting {
+            ticket,
+            request,
+            route,
+            link: tx.clone(),
+        });
+        Ok(None)
+    }
+
+    fn known(&self, snapshot: &Snapshot) -> bool {
+        self.route().is_some_and(|route| {
+            (0..8).any(|i| Route::conventional(route.channel, i) == Some(route))
+                || snapshot.transfers.uds.custom() == Some(route)
+        })
+    }
+
+    fn decode_in_trace(&self, snapshot: &Snapshot) -> bool {
+        self.known(snapshot)
+            || self
+                .route()
+                .is_some_and(|route| snapshot.transfers.uds.configure(route))
+    }
+
+    /// Channel, identifiers, permissions and the state of the ECU.
+    pub(crate) fn target(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, tx: &TxLink) {
+        let (_, status) = tx.uds_status();
+        let route = self.route();
         ds::toolbar_group(ui, |ui| {
-            for ch in tx.target().channels() {
-                if ds::toggle_button(ui, self.channel == ch, &format!("CAN {}", ch + 1), true)
-                    .clicked()
-                {
-                    self.channel = ch;
-                    self.notice.clear();
+            for channel in tx.target().transmit_channels() {
+                let label = format!("CAN {}", channel + 1);
+                if ds::toggle_button(ui, self.channel == Some(channel), &label, true).clicked() {
+                    self.channel = Some(channel);
                 }
             }
-        });
-        ui.label("Hex IDs · 1–3 digits for standard, 4–8 for extended");
-        ds::toolbar_group(ui, |ui| {
             for (label, text) in [
-                ("Request", &mut self.request),
-                ("Response", &mut self.response),
+                ("Request ID", &mut self.request),
+                ("Response ID", &mut self.response),
             ] {
                 let invalid = parse_id(text).is_none();
-                if ds::text_field(
+                ds::text_field(
                     ui,
                     label,
-                    egui::TextEdit::singleline(text).desired_width(90.0),
+                    egui::TextEdit::singleline(text).desired_width(80.0),
                     invalid,
                 )
-                .changed()
-                {
-                    self.notice.clear();
-                }
+                .on_hover_text("Hexadecimal: up to 3 digits for 11 bit, 4 to 8 digits for 29 bit");
             }
-        });
-        let route = self.route();
-        let known = route.is_some_and(|r| {
-            (0..8).any(|i| Route::conventional(r.channel, i) == Some(r)) || log.custom() == Some(r)
-        });
-        if !known
-            && ds::button(ui, ButtonKind::Quiet, "Apply custom pair", route.is_some())
-                .on_hover_text(
-                    "Replace the custom pair for this capture. Standard 7E0–7EF pairs stay active.",
-                )
-                .clicked()
-        {
-            if let Some(r) = route {
-                self.notice = if log.configure(r) {
-                    "Custom pair selected for this capture"
+            ds::numeric_field(
+                ui,
+                "Reply timeout",
+                egui::DragValue::new(&mut self.timeout_ms)
+                    .range(50..=10_000)
+                    .suffix(" ms"),
+            )
+            .on_hover_text("Longest wait for the first frame of the answer");
+            if !self.known(snapshot)
+                && ds::button(ui, ButtonKind::Quiet, "Decode in Trace", route.is_some())
+                    .on_hover_text("Name the frames of this pair in the Trace without sending")
+                    .clicked()
+            {
+                self.notice = if self.decode_in_trace(snapshot) {
+                    String::new()
                 } else {
-                    "Use distinct IDs outside 7DF–7EF"
-                }
-                .into();
+                    "The Trace decodes 7E0 to 7EF only in the standard pairs".into()
+                };
             }
-        }
-        let status = tx.status();
-        let ready = known
-            && status.armed
-            && !status.disposed
-            && tx.target().channel_problem(self.channel).is_none();
-        if !ready {
-            ds::status(ui,StatusKind::Warning,"Monitoring only · sending requires a valid pair, a TX channel and armed measurement");
-        }
-        ui.label("Single request on the physical bus · no automatic repeats");
-        if let Some(r) = route {
-            for (probe, label) in [
-                (Probe::CountDtcs, "Read DTC count"),
-                (Probe::TesterPresent, "Tester present"),
-            ] {
-                if let Some(frame) = probe.plan(r) {
-                    let caption = format!(
-                        "{} · TX 0x{:X} · {}",
-                        label,
-                        r.request.raw(),
-                        crate::diagnostics::hex(frame.data())
-                    );
-                    if ds::button(ui, ButtonKind::Quiet, &caption, ready).clicked() {
-                        self.notice = match queue(tx, r, probe) {
-                            Ok(()) => format!("{label} queued · check Trace for the ECU reply"),
-                            Err(e) => e,
-                        };
+        });
+        ui.horizontal_wrapped(|ui| {
+            ds::checkbox(
+                ui,
+                &mut self.access.state_changing,
+                "Allow state-changing requests",
+            )
+            .on_hover_text(
+                "Other sessions, reset, write and clear. Valid until this measurement ends.",
+            );
+            ds::checkbox(ui, &mut self.access.raw, "Allow unmodelled raw services").on_hover_text(
+                "Services without a form can change the ECU as well. Valid until this measurement ends.",
+            );
+            let mut keep = route.is_some() && status.keep_alive == route;
+            if ui
+                .add_enabled_ui(route.is_some(), |ui| {
+                    ds::checkbox(ui, &mut keep, "Keep session active")
+                })
+                .inner
+                .on_hover_text(
+                    "Sends Tester Present every 2 s while the ECU is in another session than Default",
+                )
+                .changed()
+                && tx.send(TxCommand::UdsKeepAlive(route.filter(|_| keep))).is_err()
+            {
+                self.notice = "The measurement did not take the command".into();
+            }
+        });
+        self.state(ui, tx, route, &status);
+    }
+
+    fn state(&self, ui: &mut egui::Ui, tx: &TxLink, route: Option<Route>, status: &Status) {
+        ui.horizontal_wrapped(|ui| {
+            if self.waiting.is_some() {
+                let text = match &status.phase {
+                    Phase::Active(Progress::Sending { sent, total }) if *sent > 0 => {
+                        format!("Sending {sent} of {total} bytes")
                     }
-                }
-            }
-        }
-        if !self.notice.is_empty() {
-            ui.label(&self.notice);
-        }
-        if let Some(row) = status.rows.get(&PROBE_ROW) {
-            if let Some(error) = &row.error {
-                ds::status(ui, StatusKind::Error, error);
+                    Phase::Active(Progress::Receiving { received, total }) => {
+                        format!("Receiving {received} of {total} bytes")
+                    }
+                    Phase::Active(Progress::Waiting { pending }) if *pending > 0 => {
+                        format!("The ECU needs more time ({pending} × NRC 0x78)")
+                    }
+                    _ => "Waiting for the ECU".into(),
+                };
+                ds::status(ui, StatusKind::Info, &text);
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            } else if let Some(problem) = self.problem(tx) {
+                ds::status(ui, StatusKind::Warning, &problem);
             } else {
+                ds::status(ui, StatusKind::Success, "Ready to send");
+            }
+            if let Some(session) = route.and_then(|route| status.session(route)) {
                 ui.label(format!(
-                    "Adapter job {:?} · {} confirmed",
-                    row.state, row.confirmed
+                    "Last session: {}",
+                    crate::diagnostics::session_label(session)
                 ));
             }
-        }
-        ui.separator();
-        ds::tree_branch(ui, "uds-catalog", "Session DID and DTC catalog", |ui| {
-            ui.label(
-                "Use 4 hex digits for a text DID or 6 for a DTC. Changes apply to new replies.",
-            );
-            ds::text_field(
-                ui,
-                "Code",
-                egui::TextEdit::singleline(&mut self.code).char_limit(6),
-                false,
-            );
-            ds::text_field(
-                ui,
-                "Description",
-                egui::TextEdit::singleline(&mut self.description).char_limit(64),
-                false,
-            );
-            if ds::button(ui, ButtonKind::Quiet, "Add description", true).clicked() {
-                self.notice = if log.describe(&self.code, &self.description) {
-                    "Description queued for new replies"
-                } else {
-                    "Check hex code, description and catalog capacity"
-                }
-                .into();
+            if let Some(reason) = &status.keep_alive_ended {
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!("Session is no longer kept active: {reason}"),
+                );
+            }
+            if !self.notice.is_empty() {
+                ui.label(&self.notice);
             }
         });
-        ui.strong("Recent UDS transactions · selected channel");
-        let rows = log.recent(ChannelId::new(self.channel));
-        if rows.is_empty() {
-            ds::empty_state(ui, "Waiting for a matching request and final response.");
-            return;
-        }
-        ds::toolbar_group(ui, |ui| {
-            ds::checkbox(ui, &mut self.hide_value, "Hide value");
-            ds::checkbox(ui, &mut self.hide_timing, "Hide timing");
-        });
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            egui::Grid::new("uds-rows").striped(true).show(ui, |ui| {
-                for title in ["ECU", "Service / DID", "Result / NRC"] {
-                    ui.strong(title);
+    }
+
+    /// Exchanges of any tester on the channel, and the names for them.
+    pub(crate) fn observed(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let log = &snapshot.transfers.uds;
+        let Some(channel) = self.channel else { return };
+        let rows = log.recent(ChannelId::new(channel));
+        ds::tree_branch(
+            ui,
+            "uds-observed",
+            &format!("Seen on CAN {} ({})", channel + 1, rows.len()),
+            |ui| {
+                if rows.is_empty() {
+                    ds::empty_state(ui, "No complete request and response yet.");
+                    return;
                 }
-                if !self.hide_value {
-                    ui.strong("Value");
-                }
-                if !self.hide_timing {
-                    ui.strong("First reply");
-                    ui.strong("Total");
-                }
-                ui.strong("Pending");
-                ui.end_row();
-                for x in rows {
-                    ui.monospace(format!("0x{:X}", x.route.response.raw()));
-                    ui.label(x.request.to_string());
-                    ui.label(x.result.to_string());
-                    if !self.hide_value {
-                        ui.label(x.value.as_deref().unwrap_or("—"));
-                    }
-                    if !self.hide_timing {
-                        ui.label(time(x.first_response_ns));
-                        ui.label(time(x.elapsed_ns));
-                    }
-                    ui.label(x.pending.to_string());
-                    ui.end_row();
+                egui::ScrollArea::both()
+                    .id_salt("uds-observed-scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("uds-rows").striped(true).show(ui, |ui| {
+                            for title in [
+                                "ECU",
+                                "Request",
+                                "Result",
+                                "Value",
+                                "First reply",
+                                "Total",
+                                "Pending",
+                            ] {
+                                ui.strong(title);
+                            }
+                            ui.end_row();
+                            for x in rows {
+                                ui.monospace(format!("0x{:X}", x.route.response.raw()));
+                                ui.label(x.request.to_string());
+                                ui.label(x.result.to_string());
+                                ui.label(x.value.as_deref().unwrap_or("—"));
+                                ui.label(time(x.first_response_ns));
+                                ui.label(time(x.elapsed_ns));
+                                ui.label(x.pending.to_string());
+                                ui.end_row();
+                            }
+                        });
+                    });
+            },
+        );
+        ds::tree_branch(ui, "uds-catalog", "Names of DIDs and DTCs", |ui| {
+            ui.label("4 hex digits for a DID with text, 6 for a DTC. Used for new replies in the Trace and in the list above.");
+            ds::toolbar_group(ui, |ui| {
+                ds::text_field(
+                    ui,
+                    "Code",
+                    egui::TextEdit::singleline(&mut self.code)
+                        .char_limit(6)
+                        .desired_width(80.0),
+                    false,
+                );
+                ds::text_field(
+                    ui,
+                    "Name",
+                    egui::TextEdit::singleline(&mut self.description)
+                        .char_limit(64)
+                        .desired_width(200.0),
+                    false,
+                );
+                if ds::button(ui, ButtonKind::Quiet, "Add name", true).clicked() {
+                    self.notice = if log.describe(&self.code, &self.description) {
+                        format!("Name added for {}", self.code)
+                    } else {
+                        "Check the code and the name".into()
+                    };
                 }
             });
         });
     }
+
+    /// Short description of the target for the editor.
+    pub(crate) fn label(&self) -> String {
+        self.route().map_or_else(|| "the ECU".into(), link_label)
+    }
+}
+
+fn failed(reason: &str) -> Outcome {
+    Outcome::Failed(reason.to_owned())
+}
+
+/// Switches between the measurement bus and the built-in demo ECU.
+pub(crate) fn target_switch(ui: &mut egui::Ui, demo: &mut bool) {
+    ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+        if ds::toggle_button(ui, !*demo, "Measurement bus", true).clicked() {
+            *demo = false;
+        }
+        if ds::toggle_button(ui, *demo, "Demo ECU without bus", true).clicked() {
+            *demo = true;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -333,5 +485,102 @@ mod tests {
         for invalid in ["800", "-", "20000000", ""] {
             assert_eq!(parse_id(invalid), None);
         }
+    }
+
+    /// The path of the panel: a virtual measurement hosts the simulated ECU,
+    /// the worker authorizes and sends, the Trace decodes the same frames.
+    #[test]
+    fn a_virtual_measurement_answers_reads_and_permitted_writes() {
+        use crate::{
+            capture::{manual_profile, Capture, CaptureSource, PageRequests},
+            recording_ui::RecordingUi,
+        };
+        use canexus_core::{ingest::ResourceManager, uds::SessionType};
+        use std::{
+            sync::{Arc, Mutex},
+            time::Instant,
+        };
+        let wait = |what: &str, condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !condition() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start_with_source(
+            Arc::clone(&shared),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingUi::new().tap(),
+            None,
+            None,
+            CaptureSource::Virtual,
+        )
+        .unwrap();
+        let tx = capture.tx();
+        wait("the measurement", &mut || {
+            tx.uds_status().0 && shared.lock().unwrap().epoch != 0
+        });
+        let mut history = Diagnostics::new();
+        let mut bus = Bus::default();
+        let mut run = |bus: &mut Bus, request: Request| {
+            let snapshot = shared.lock().unwrap().clone();
+            bus.sync(&snapshot, Some(&tx), &mut history);
+            let mut number = bus.send(request, &snapshot, &tx, &mut history).unwrap();
+            if number.is_none() {
+                assert!(bus.problem(&tx).is_some(), "one request at a time");
+            }
+            wait("the result", &mut || {
+                number = number.or(bus.sync(&snapshot, Some(&tx), &mut history));
+                number.is_some()
+            });
+            history.history().back().unwrap().clone()
+        };
+        let vin = run(
+            &mut bus,
+            Request::ReadDataByIdentifier { dids: vec![0xf190] },
+        );
+        assert!(matches!(vin.outcome, Outcome::Positive(_)), "{vin:?}");
+        assert_eq!(&vin.response_bytes[3..], b"WCNX0DEMO00000001");
+        assert_eq!(vin.link.as_deref(), Some("CAN 1 · 7E0 → 7E8"));
+        // Request, first frame, flow control, two consecutive frames.
+        assert_eq!(vin.frames.len(), 5);
+        assert!(vin.first_reply.is_some());
+        let seen = || {
+            let log = shared.lock().unwrap().transfers.uds.clone();
+            log.recent(ChannelId::new(0)).len()
+        };
+        wait("the decoded exchange", &mut || seen() == 1);
+
+        let extended = Request::SessionControl {
+            session: SessionType::Extended,
+            suppress_positive_response: false,
+        };
+        let write = Request::WriteDataByIdentifier {
+            did: 0x0100,
+            data: vec![1, 2, 3],
+        };
+        let blocked = run(&mut bus, extended.clone());
+        assert!(matches!(blocked.outcome, Outcome::Blocked(_)));
+        assert!(blocked.frames.is_empty());
+        assert_eq!(seen(), 1, "a blocked request stays local");
+        bus.access.state_changing = true;
+        for request in [extended, write] {
+            let entry = run(&mut bus, request);
+            assert!(matches!(entry.outcome, Outcome::Positive(_)), "{entry:?}");
+        }
+
+        // The measurement ends: nothing can be sent, and the next one starts
+        // without the permission.
+        capture.stop();
+        wait("the end", &mut || capture.is_finished());
+        assert!(bus.problem(&tx).is_some());
+        let next = Snapshot {
+            epoch: shared.lock().unwrap().epoch + 1,
+            ..Snapshot::default()
+        };
+        bus.sync(&next, None, &mut history);
+        assert_eq!(bus.access, Access::default());
     }
 }

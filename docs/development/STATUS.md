@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-039 — UDS requests on the measurement bus (2026-12-26)
+
+- In Progress; owner/session: Claude Code session (owner request: continue with the functions of the app, UDS); branch `claude/eager-pasteur-syqk8s`; base `81c00dd`. Owned scope: `session.rs` and `sim.rs` in `canexus-plugin-uds` (new), `send_engine/uds.rs` (new), `uds_live.rs`, `diagnostics.rs`, `diagnostics_panel.rs`, the UDS parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. [DEV-DEC-093](DECISIONS.md); REQ-DIAG-002/003/004/006/007/009, REQ-SIM-003 (all partial).
+- Implemented: all requests of the form and the raw input go to an ECU on the bus of the running measurement, hardware or virtual, with ISO-TP in both directions, flow control, NRC 0x78, progress, result, times and frames in the common history ([rules and limits](DEV-039-uds-diagnostics-panel.md#requests-on-the-measurement-bus-2026-12-26-dev-dec-093)). Before, hardware had two fixed single-frame commands.
+- Implemented: consent for state-changing and raw requests per measurement; "Keep session active"; DTC table with code and status in words; a simulated UDS ECU on the virtual CAN 1; UDS names and exchanges in the Trace also on the virtual bus.
+- Limits: normal addressing, Classic CAN; no functional requests, no CAN FD, no SecurityAccess form.
+- Tests: `tests/active_request.rs` (12), the unit tests of `send_engine/uds.rs` (4), `uds_grants_end_with_the_request_and_revocation_withdraws_work`, `a_virtual_measurement_answers_reads_and_permitted_writes` (panel to worker and back), `dtcs_are_named_and_their_status_is_explained`, `an_unanswered_bus_request_shows_no_response_time`, and with the mock adapter `uds_request_runs_once_through_authorized_mock_channel`.
+- Local evidence (Linux, 2026-12-26): formatting, workspace Clippy with `-D warnings`, the `canexus-studio` check without default features and project state pass; workspace tests 3185 passed, 0 failed, 71 ignored (benchmarks not run to the end). After small corrections the `canexus-studio` tests were repeated and pass (1445), as do the 9 capture tests with the mock adapter and `test_x11_workflow.py --project-start`.
+- Looked at under Xvfb (virtual bus, compact, dark and light, 740 to 1440 points wide): VIN, NRC, session, write with NRC 0x78, DTC table, blocked request, timeout, keeping the session active switched on.
+- Remaining: integration, a real ECU on an authorized bench, native Windows check by hand, SecurityAccess form, accessibility check by hand.
+
 ## DEV-025 — Trace colors and symbols (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: steer attention with color, make the Trace look as ordered as in CANalyzer); branch `claude/epic-hawking-j19rd3`; base `9624c142`. Owned scope: `trace_style.rs` (new), row and header drawing in `main.rs`, `trace_{bus_events,controls,format,signals,tools}.rs`, `xcp_names.rs`. [DEV-DEC-092](DECISIONS.md); REQ-TRACE-016/019/069, REQ-UX-024 (all partial).

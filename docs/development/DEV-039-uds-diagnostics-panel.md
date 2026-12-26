@@ -31,8 +31,8 @@ session; answers once with NRC 0x78); DTCs 0x012345, 0x030000, 0xC10028.
 
 ## Limits
 
-Virtual ECU only; no real adapter, no security access, no flashing. The panel is not yet
-exercised by a screenshot or UI-level test.
+This section describes the demo ECU. For a real bus see
+[Requests on the measurement bus](#requests-on-the-measurement-bus-2026-12-26-dev-dec-093).
 
 Compatibility: layouts saved with the Diagnostics panel fall back to the default layout in older
 binaries (the layout version stays 1).
@@ -77,7 +77,7 @@ For the hardware-free Linux check, build the native mock as in CI and run
 `CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so" cargo test --locked -p canexus-studio uds_listen_only_hardware_trace -- --ignored`.
 The special mock-only bitrate 222222 replays a pending response followed by
 a segmented VIN reply. Physical adapter timing, project-specific diagnostic
-routes, and active hardware diagnostics remain open.
+routes remain open.
 
 ### Hardware transactions and built-in plugin
 
@@ -85,12 +85,12 @@ The built-in `org.canexus.uds` protocol factory owns the ISO-TP monitors,
 route correlation, trace labels and catalog. It provides values for the
 host Trace fields Name and Interpretation. The host retains its ordinary
 DBC and configured XCP priority. The provider does not open a driver.
-The virtual Diagnostics editor remains independent of hardware TX.
 
-Start a hardware measurement, open Diagnostics, then select **Hardware · UDS**.
-Select a channel. Standard request IDs 7E0–7E7 pair with responses 7E8–7EF.
-One additional normal-addressed pair can be applied per capture, including
-29-bit IDs. Use four or more hex digits to preserve an extended identifier
+Start a measurement and open Diagnostics. The lists **Seen on CAN n** and
+**Names of DIDs and DTCs** are below the history. The virtual bus is decoded
+in the same way as hardware. Standard request IDs 7E0–7E7 pair with responses 7E8–7EF.
+One additional normal-addressed pair can be used per capture, including
+29-bit IDs; sending to it, or **Decode in Trace**, selects it. Use four or more hex digits to preserve an extended identifier
 with a low numeric value. This pair replaces the previous custom one.
 DID and DTC descriptions apply to subsequent replies in the current capture.
 A text DID accepts printable ASCII up to 64 bytes. VIN requires 17 bytes.
@@ -113,11 +113,49 @@ from the final request frame. A missing reply does not imply success.
 Capture loss and gaps invalidate pending associations. Replay keeps
 frame-level hints. Records on conventional identifiers remain heuristic.
 
-Only **Read DTC count** (19 01 FF) and **Tester present** (3E 00) are active
-hardware commands. Each explicit click requests one padded Classic CAN
-frame through the existing TX scheduler and service authorization. Send row
-zero is reserved for this diagnostic job. No repeated sends, automatic
-flow control, arbitrary raw TX, writes or security operations are offered.
-Test on an authorized bench before physical use. The mock verifies a
-single outgoing request, refusal after disarm and passive segmented VIN
-decoding, without qualifying a real ECU or driver.
+### Requests on the measurement bus (2026-12-26, DEV-DEC-093)
+
+While a measurement runs, the Diagnostics panel has two targets. **Measurement
+bus** is the default and sends on the selected channel, on hardware and on the
+virtual bus. **Demo ECU without bus** is the offline loop described above. Both
+use the same form, raw input, detail view and history; an entry on the bus names
+its channel and identifiers. This replaces the two fixed commands "Read DTC
+count" and "Tester present".
+
+| Layer | Responsibility |
+|---|---|
+| `canexus-plugin-uds/src/session.rs` | `ActiveRequest`, one request without IO or a clock: request, ISO-TP in both directions with flow control, NRC 0x78, result and frames |
+| `send_engine/uds.rs` | Turns its frames into one-shot jobs of the common scheduler; keeps a session active; remembers DID lengths and sessions of this measurement |
+| `tx_service.rs`, `capture.rs` | One service operation with `Permission::DiagnosticRequest` per request, checked before every pass |
+| `uds_live.rs`, `diagnostics_panel.rs` | Target, permissions of the user, progress, history |
+
+Rules:
+
+- Reading services, Tester Present and the default session need no further
+  consent once the measurement may send. **Allow state-changing requests** and
+  **Allow unmodelled raw services** are off at the start of every measurement
+  and are separate from those of the demo ECU. A blocked request is recorded and
+  sends nothing.
+- One request runs at a time. Stop all, disarm, a revoked permission and the end
+  of the measurement withdraw a frame that was not handed over yet and end the
+  request with the reason.
+- The answer counts only after the adapter has reported the own request on the
+  bus. A frame of another sender on the request ID ends the request, because the
+  answer could belong to it. A suppressed Tester Present is exempt.
+- The reply timeout covers the time to the first frame of the answer
+  (50 ms to 10 s, 1 s by default). NRC 0x78 extends it by P2* (5 s).
+- **Keep session active** is off by default. It sends `3E 80` every 2 s, only
+  while the last confirmed session is not the default one.
+- A read of several DIDs can be separated only if the length of each is known.
+  The lengths are learned from reads of a single DID; before that the raw
+  response is shown with this explanation.
+- A list of DTCs is shown as a table with code, status and its meaning.
+
+The virtual bus has a simulated ECU on CAN 1 (7E0/7E8) with the data of the demo
+ECU. It returns to the default session 5 s after the last request.
+
+Limits: normal addressing and Classic CAN with padded frames only; no functional
+requests (7DF), no CAN FD, no SecurityAccess form, no flashing. The simulated ECU
+cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
+would answer as well. Tests use the virtual bus and the mock adapter; no real ECU
+or driver is qualified. Test on an authorized bench before physical use.
