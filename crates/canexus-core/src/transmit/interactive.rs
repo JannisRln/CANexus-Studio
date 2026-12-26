@@ -16,7 +16,12 @@ use super::{
     JobId, TxAuthorization, TxError, TxEvent, TxEventKind, TxFailure, TxJobSpec, TxScheduler,
     TxTimestampKind,
 };
-use crate::{can::CanFrame, event::ChannelId, session::Generation, time::TimestampOrigin};
+use crate::{
+    can::{CanFrame, CanId},
+    event::ChannelId,
+    session::Generation,
+    time::TimestampOrigin,
+};
 
 /// Maximum retained message identities per measurement.
 pub const MAX_INTERACTIVE_MESSAGES: usize = 512;
@@ -93,6 +98,9 @@ pub struct StartMessage {
     pub group: Option<GroupId>,
     pub enabled: bool,
     pub plan: MessagePlan,
+    /// J1939 source address the frame claims to come from. The message is
+    /// refused or stopped if another node uses it on the same channel.
+    pub source_address: Option<u8>,
 }
 
 /// Small runtime commands. Live edits carry an exact run and only the changed
@@ -168,6 +176,11 @@ pub enum InteractiveError {
     Duplicate(MessageKey),
     Disabled(MessageKey),
     Busy(MessageKey),
+    /// Another node sends with the J1939 source address of the message.
+    AddressInUse {
+        key: MessageKey,
+        address: u8,
+    },
     StaleRun(RunId),
     Scheduler {
         key: MessageKey,
@@ -237,6 +250,10 @@ pub struct MessageStatus {
     pub channel: Option<ChannelId>,
     pub group: Option<GroupId>,
     pub enabled: bool,
+    /// J1939 source address of the current run.
+    pub source_address: Option<u8>,
+    /// The run was stopped because another node uses `source_address`.
+    pub address_conflict: bool,
     pub state: MessageState,
     pub counters: MessageCounters,
     /// The next scheduler deadline; idle change jobs have none.
@@ -250,6 +267,8 @@ impl Default for MessageStatus {
             channel: None,
             group: None,
             enabled: true,
+            source_address: None,
+            address_conflict: false,
             state: MessageState::Idle,
             counters: MessageCounters::default(),
             next_due: None,
@@ -269,6 +288,10 @@ pub struct InteractiveSnapshot {
     pub events_dropped: u64,
 }
 
+const fn address_bit(address: u8) -> (usize, u64) {
+    ((address >> 6) as usize, 1 << (address & 63))
+}
+
 /// Single-worker registry sharing all TX resources with other producers.
 pub struct InteractiveRuntime {
     generation: Generation,
@@ -278,6 +301,9 @@ pub struct InteractiveRuntime {
     last_result: Option<(u64, Result<InteractiveOutcome, InteractiveError>)>,
     refusals: VecDeque<(u64, InteractiveError)>,
     events_dropped: u64,
+    /// J1939 source addresses received so far by channel number, one bit per
+    /// address.
+    used_addresses: BTreeMap<u32, [u64; 4]>,
     closed: bool,
 }
 
@@ -292,8 +318,56 @@ impl InteractiveRuntime {
             last_result: None,
             refusals: VecDeque::new(),
             events_dropped: 0,
+            used_addresses: BTreeMap::new(),
             closed: false,
         }
+    }
+
+    /// Notes the J1939 source address of a frame that another node sent on
+    /// `channel`, and stops the messages that use the same address. Returns
+    /// whether work was withdrawn. An address stays in use until the end of
+    /// the measurement.
+    ///
+    /// Call it for received frames only, never for the own transmissions.
+    pub fn observe_received(
+        &mut self,
+        scheduler: &mut TxScheduler,
+        channel: ChannelId,
+        id: CanId,
+    ) -> bool {
+        // Identifiers with the extended data page are not J1939.
+        const EXTENDED_DATA_PAGE: u32 = 1 << 25;
+        if !id.is_extended() || id.raw() & EXTENDED_DATA_PAGE != 0 {
+            return false;
+        }
+        let address = id.raw() as u8;
+        let used = self.used_addresses.entry(channel.get()).or_default();
+        let (word, bit) = address_bit(address);
+        if used[word] & bit != 0 {
+            return false;
+        }
+        used[word] |= bit;
+        let mut stopped = false;
+        for status in self.messages.values_mut() {
+            if status.channel == Some(channel)
+                && status.source_address == Some(address)
+                && status
+                    .run
+                    .is_some_and(|run| scheduler.withdraw_job(run.job))
+            {
+                status.state = MessageState::Stopped;
+                status.address_conflict = true;
+                stopped = true;
+            }
+        }
+        stopped
+    }
+
+    fn address_in_use(&self, channel: ChannelId, address: u8) -> bool {
+        let (word, bit) = address_bit(address);
+        self.used_addresses
+            .get(&channel.get())
+            .is_some_and(|used| used[word] & bit != 0)
     }
 
     fn check_generation(&self, generation: Generation) -> Result<(), InteractiveError> {
@@ -499,8 +573,18 @@ impl InteractiveRuntime {
             if previous.is_none() {
                 additional += 1;
             }
+            let channel = start.plan.channel()?;
+            if let Some(address) = start
+                .source_address
+                .filter(|&address| self.address_in_use(channel, address))
+            {
+                return Err(InteractiveError::AddressInUse {
+                    key: start.key,
+                    address,
+                });
+            }
             scheduler
-                .authorize_channel(start.plan.channel()?, auth)
+                .authorize_channel(channel, auth)
                 .map_err(|error| InteractiveError::Scheduler {
                     key: start.key,
                     error,
@@ -509,8 +593,7 @@ impl InteractiveRuntime {
         if self.messages.len() + additional > MAX_INTERACTIVE_MESSAGES {
             return Err(InteractiveError::Capacity);
         }
-        let mut admitted: Vec<(RunId, ChannelId, Option<GroupId>)> =
-            Vec::with_capacity(starts.len());
+        let mut admitted: Vec<(RunId, MessageStatus)> = Vec::with_capacity(starts.len());
         // Admission order is the supplied group order. No poll is possible
         // inside this transaction; a later refusal withdraws all earlier jobs.
         for start in starts {
@@ -540,37 +623,33 @@ impl InteractiveRuntime {
             let job = match result {
                 Ok(job) => job,
                 Err(error) => {
-                    for (run, _, _) in admitted {
+                    for (run, _) in admitted {
                         scheduler.withdraw_job(run.job);
                     }
                     return Err(error);
                 }
             };
-            admitted.push((
-                RunId {
-                    generation: self.generation,
-                    key: start.key,
-                    job,
-                },
-                channel,
-                start.group,
-            ));
+            let run = RunId {
+                generation: self.generation,
+                key: start.key,
+                job,
+            };
+            let status = MessageStatus {
+                run: Some(run),
+                channel: Some(channel),
+                group: start.group,
+                source_address: start.source_address,
+                state: MessageState::Running,
+                ..MessageStatus::default()
+            };
+            admitted.push((run, status));
         }
         let mut runs = Vec::with_capacity(admitted.len());
-        for (run, channel, group) in admitted {
+        for (run, status) in admitted {
             if let Some(previous) = self.messages.get(&run.key).and_then(|status| status.run) {
                 self.by_job.remove(&previous.job);
             }
-            self.messages.insert(
-                run.key,
-                MessageStatus {
-                    run: Some(run),
-                    channel: Some(channel),
-                    group,
-                    state: MessageState::Running,
-                    ..MessageStatus::default()
-                },
-            );
+            self.messages.insert(run.key, status);
             self.by_job.insert(run.job, run.key);
             runs.push(run);
         }

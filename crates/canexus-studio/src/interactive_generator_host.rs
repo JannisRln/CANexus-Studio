@@ -512,6 +512,10 @@ fn describe(error: &InteractiveError) -> String {
     match error {
         InteractiveError::HostDenied(reason) => reason.clone(),
         InteractiveError::Busy(_) => "a selected frame is still being sent".into(),
+        InteractiveError::AddressInUse { address, .. } => format!(
+            "source address 0x{address:02X} belongs to another ECU on this channel; \
+             choose a free one"
+        ),
         InteractiveError::StaleGeneration | InteractiveError::Closed => {
             "the measurement has ended".into()
         }
@@ -567,10 +571,16 @@ pub fn project_status(runtime: Option<&MessageStatus>, pending: bool) -> Status 
             .last_confirmation
             .as_ref()
             .map(|(_, origin)| format!("{origin:?}")),
-        error: counters
-            .last_failure
-            .as_ref()
-            .map(|failure| format!("{failure:?}")),
+        error: if let Some(address) = runtime.source_address.filter(|_| runtime.address_conflict) {
+            Some(format!(
+                "Stopped: another ECU also uses source address 0x{address:02X}"
+            ))
+        } else {
+            counters
+                .last_failure
+                .as_ref()
+                .map(|failure| format!("{failure:?}"))
+        },
         last_lateness_us: counters.last_lateness.map(micros),
         max_lateness_us: micros(counters.max_lateness),
         max_request_jitter_us: micros(counters.max_request_jitter),
@@ -636,6 +646,13 @@ pub fn project_message(
             }
         }
     }
+    let request = row.j1939_request();
+    if let Some(request) = request {
+        payload = request.payload().to_vec();
+        if let Err(error) = LiveValue::of(row, None) {
+            problem.get_or_insert(error);
+        }
+    }
     let format = if row.fd {
         CanFormat::Fd
     } else {
@@ -671,6 +688,7 @@ pub fn project_message(
                 can_id: row.can_id,
                 extended: row.extended,
             }),
+            request,
         },
         signals,
         problem,

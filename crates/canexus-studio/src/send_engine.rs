@@ -31,7 +31,7 @@ pub(crate) mod xcp;
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
-    event::{ChannelId, Observed},
+    event::{ChannelId, EventDirection, Observed},
     session::Generation,
     time::TimestampOrigin,
     transmit::{
@@ -877,6 +877,17 @@ impl TxEngine {
             .observe(frames, &mut self.scheduler, armed, self.now);
         if let Err(reason) = self.xcp.observe(frames) {
             self.cancel_probe(reason);
+        }
+        if let Some(runtime) = &mut self.interactive {
+            let mut stopped = false;
+            for frame in frames.iter().filter(|f| f.direction == EventDirection::Rx) {
+                stopped |=
+                    runtime.observe_received(&mut self.scheduler, frame.channel, frame.value.id());
+            }
+            if stopped {
+                self.dirty = true;
+                self.purge_cancelled();
+            }
         }
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
@@ -2506,5 +2517,135 @@ mod tests {
         assert_eq!(status.rows[&1].state, RowState::Stopped);
         assert_eq!(status.rows[&1].failed, 0);
         assert!(status.rows[&1].error.is_none());
+    }
+
+    /// Generation of a virtual measurement, which only the service can create.
+    fn generation() -> Generation {
+        use std::time::{Duration, Instant};
+
+        use canexus_core::{
+            app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
+            ingest::{BatchBudget, IngestConfig},
+            session::{
+                provider::{CaptureProviders, ProviderId},
+                FlushClock, SessionConfig,
+            },
+            SourceId,
+        };
+
+        let mut host = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        );
+        let project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let client = host
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+        let Reply::Started(session) = host
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected virtual measurement");
+        };
+        session.generation()
+    }
+
+    #[test]
+    fn a_received_frame_with_the_same_j1939_address_withdraws_the_request() {
+        use canexus_core::{
+            event::RawEventId,
+            time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
+            transmit::interactive::{
+                GeneratorId, InteractiveAction, MessageId, MessageKey, MessagePlan, MessageState,
+                StartMessage,
+            },
+            SourceId,
+        };
+        let observed = |sequence, direction, source: u32| Observed {
+            id: RawEventId {
+                source: SourceId::new(0),
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            direction,
+            timestamp: EventTimestamp::new(
+                sequence,
+                ClockDomainId::new(1),
+                TimestampResolution::new(1_000_000, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            value: CanFrame::new(
+                CanId::extended(0x18EA_FF00 | source).unwrap(),
+                CanFrameFlags::CLASSIC,
+                3,
+                &[0xEC, 0xFE, 0x00],
+            )
+            .unwrap(),
+        };
+        let mut engine = armed();
+        let generation = generation();
+        engine.bind_interactive(generation);
+        let own = observed(1, EventDirection::Tx, 0xF9);
+        let key = MessageKey {
+            generator: GeneratorId(1),
+            message: MessageId(1),
+        };
+        engine.apply(
+            TxCommand::Interactive(Box::new(InteractiveRequest {
+                generation,
+                serial: 1,
+                action: InteractiveAction::Start(StartMessage {
+                    key,
+                    group: None,
+                    enabled: true,
+                    plan: MessagePlan::Scheduled(TxJobSpec::Cyclic {
+                        channel: own.channel,
+                        frame: own.value,
+                        initial_delay: Duration::ZERO,
+                        period: at(10),
+                        repetitions: None,
+                    }),
+                    source_address: Some(0xF9),
+                }),
+            })),
+            at(1),
+        );
+        let state = |engine: &TxEngine| {
+            let snapshot = engine.snapshot().interactive.unwrap();
+            snapshot.messages[&key].state
+        };
+        assert_eq!(engine.step(at(1), 8).len(), 1);
+        // The confirmation of the own request is not another node.
+        engine.feed_frames(&[own], at(2));
+        assert_eq!(state(&engine), MessageState::Running);
+        engine.take_dirty();
+        engine.feed_frames(&[observed(2, EventDirection::Rx, 0xF9)], at(3));
+        assert_eq!(state(&engine), MessageState::Stopped);
+        assert!(engine.take_dirty(), "the view learns of the stop");
+        assert!(engine.step(at(50), 8).is_empty());
     }
 }

@@ -13,6 +13,10 @@ use canexus_core::{
     can::CanId,
     dbc::import::{DbcMessage, DbcSignal},
     event::ChannelId,
+    protocol_plugin::j1939::{
+        request::{Request, RequestEffect, RequestError, DEFAULT_PRIORITY, GLOBAL_ADDRESS},
+        Pgn,
+    },
     transmit::interactive::InteractiveSnapshot,
 };
 use canexus_project::{
@@ -27,13 +31,14 @@ use canexus_studio::{
     design_system::components::{self as ds, StatusKind},
     interactive_generator_host::{self as host, MeasurementIdentities},
     interactive_generator_ui::{
-        Action, Channel, DbcChoice, DbcKey, GeneratorUi, Group, Mode, View,
+        Action, Channel, DbcChoice, DbcKey, GeneratorUi, Group, Mode, RequestChoice, View,
     },
 };
 use eframe::egui;
 
 use crate::{
-    capture::TxLink, dbc_library::DbcSlot, send_engine::TxCommand, send_model::default_physical,
+    capture::TxLink, dbc_library::DbcSlot, j1939_transport, send_engine::TxCommand,
+    send_model::default_physical,
 };
 
 /// Command tracking of the live measurement, shared by all generator widgets.
@@ -159,6 +164,27 @@ impl Project<'_> {
                     label: format!("{} · {}", slot.entry.label, message.message.name),
                 })
             })
+    }
+
+    /// Groups that can be requested: those J1939 defines as information, then
+    /// the J1939 messages of the enabled DBCs. Groups whose request clears
+    /// faults are not offered.
+    fn request_choices(&self) -> Vec<RequestChoice> {
+        let standard =
+            Pgn::read_only_groups().filter_map(|pgn| Some((pgn, pgn.standard_name()?.to_owned())));
+        let from_dbc = self
+            .dbcs
+            .iter()
+            .filter(|slot| slot.enabled)
+            .flat_map(|slot| slot.entry.j1939_messages())
+            .map(|(pgn, message)| (pgn, message.message.name.clone()));
+        let mut offered = BTreeSet::new();
+        standard
+            .chain(from_dbc)
+            .filter(|(pgn, _)| pgn.request_effect() != RequestEffect::ClearsFaults)
+            .filter(|(pgn, _)| offered.insert(pgn.raw()))
+            .map(|(pgn, name)| RequestChoice { pgn, name })
+            .collect()
     }
 
     /// The row's current definition from a DBC assigned to the row's channel.
@@ -349,6 +375,7 @@ impl GeneratorWidget {
                 channels: &channels(),
                 groups: &groups,
                 dbc: &project.choices(),
+                requests: &project.request_choices(),
             },
             |ui, _, signal| {
                 let mut value = signal.value;
@@ -405,7 +432,57 @@ fn new_row(name: String, channel: &str) -> Result<MessageConfig, String> {
         repetitions: 0,
         dbc: None,
         waveform: None,
+        requested_pgn: None,
     })
+}
+
+/// Address that J1939 reserves for the first external diagnostic tool.
+const TOOL_ADDRESS: u8 = 0xF9;
+
+/// A request to all ECUs, sent once per Start. It is off, like every new row.
+fn request_row(pgn: Pgn, project: &Project<'_>) -> Result<MessageConfig, String> {
+    let channel = project
+        .channels
+        .iter()
+        .find(|name| {
+            project
+                .channel_id(name)
+                .is_some_and(|channel| j1939_transport::is_j1939_channel(project.dbcs, channel))
+        })
+        .or(project.channels.first())
+        .ok_or("Add a project channel first")?;
+    let name = project
+        .request_choices()
+        .into_iter()
+        .find(|choice| choice.pgn == pgn)
+        .map_or_else(|| format!("PGN 0x{:04X}", pgn.raw()), |choice| choice.name);
+    let mut row = new_row(format!("Request {name}"), channel)?;
+    row.payload = Vec::new();
+    row.period_ms = 1000;
+    let request = Request {
+        pgn,
+        source: TOOL_ADDRESS,
+        destination: GLOBAL_ADDRESS,
+        priority: DEFAULT_PRIORITY,
+    };
+    set_request(&mut row, request)?;
+    Ok(row)
+}
+
+fn set_request(row: &mut MessageConfig, request: Request) -> Result<(), String> {
+    let id = request.id().map_err(|error| match error {
+        RequestError::Priority(_) => "The priority must be 0 to 7".to_owned(),
+        RequestError::Source(address) => {
+            format!("0x{address:02X} cannot be the source address of this request")
+        }
+        RequestError::Destination(address) => {
+            format!("0x{address:02X} cannot be the destination of this request")
+        }
+    })?;
+    row.requested_pgn = Some(request.pgn.raw());
+    row.can_id = id.raw();
+    row.extended = true;
+    Ok(())
 }
 
 /// Neutral start value: physical zero, else the nearest declared limit, else
@@ -503,6 +580,10 @@ fn apply(
             room(config, 1)?;
             config.messages.push(dbc_row(key, project)?);
         }
+        Action::AddRequest(pgn) => {
+            room(config, 1)?;
+            config.messages.push(request_row(*pgn, project)?);
+        }
         Action::Edit(id, draft) => {
             let row = config
                 .messages
@@ -510,7 +591,9 @@ fn apply(
                 .find(|row| row.id == *id)
                 .ok_or("message no longer exists")?;
             // Identity and payload of a DBC row come from the DBC message.
-            if row.dbc.is_none() {
+            if let Some(request) = draft.request {
+                set_request(row, request)?;
+            } else if row.dbc.is_none() {
                 let digits = draft.can_id.trim();
                 let digits = digits
                     .strip_prefix("0x")
@@ -789,5 +872,97 @@ BO_ 300 Offset: 1 E
         };
         let live = many.view_channels(Some(&tx), true);
         assert!(live[2].problem.is_some(), "no third virtual channel");
+    }
+
+    const J1939_DBC: &str = "VERSION \"\"\nBU_: E\n\
+        BO_ 2565866496 EEC1: 8 E\n SG_ Speed : 24|16@1+ (0.125,0) [0|8031] \"rpm\" E\n\
+        BO_ 2566836992 ClearAll: 8 E\n SG_ X : 0|8@1+ (1,0) [0|255] \"\" E\n\
+        BA_DEF_ BO_ \"VFrameFormat\" ENUM \"StandardCAN\",\"ExtendedCAN\",\"reserved\",\"J1939PG\";\n\
+        BA_DEF_DEF_ \"VFrameFormat\" \"J1939PG\";\n";
+
+    fn j1939_slots(channel: u32) -> Vec<DbcSlot> {
+        let path = Path::new("/p/dbc/truck.dbc").to_path_buf();
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "truck".into(), Some(path), J1939_DBC, false).unwrap();
+        vec![DbcSlot {
+            entry: Arc::new(entry),
+            enabled: true,
+            scope: ChannelScope::Channel(channel),
+        }]
+    }
+
+    #[test]
+    fn requests_are_offered_by_name_without_those_that_clear_faults() {
+        let dbcs = j1939_slots(1);
+        let choices = project(&dbcs).request_choices();
+        let name = |pgn| {
+            let choice = choices.iter().find(|choice| choice.pgn.raw() == pgn);
+            choice.map(|choice| choice.name.as_str())
+        };
+        assert_eq!(name(0xFEEC), Some("Vehicle identification"));
+        assert_eq!(name(0xF004), Some("EEC1"), "from the DBC");
+        // DM11 has another name in this DBC and is still recognized.
+        assert_eq!(dbcs[0].entry.j1939_messages().count(), 2);
+        assert_eq!(name(0xFED3), None);
+    }
+
+    #[test]
+    fn a_new_request_is_off_addressed_to_all_and_editable() {
+        let dbcs = j1939_slots(1);
+        let project = project(&dbcs);
+        let mut widget = GeneratorWidget::default();
+        act(
+            &mut widget,
+            &project,
+            &Action::AddRequest(Pgn::new(0xF004).unwrap()),
+        );
+        let row = widget.config.messages[0].clone();
+        assert_eq!(row.name, "Request EEC1");
+        assert!(!row.enabled);
+        assert_eq!(row.mode, SendMode::OneShot);
+        assert_eq!(row.channel, "Drive", "the channel with the J1939 DBC");
+        let shown = draft(&widget, &project, 0);
+        assert_eq!(shown.problem, None);
+        assert_eq!(shown.draft.can_id, "0x18EAFFF9");
+        assert_eq!(
+            (shown.draft.dlc, shown.draft.payload.as_str()),
+            (3, "04 F0 00")
+        );
+        assert_eq!(shown.draft.validate(), Ok(()));
+
+        let mut edited = shown.draft;
+        edited.request = Some(Request {
+            pgn: Pgn::new(0xFEEC).unwrap(),
+            source: 0xFA,
+            destination: 0x00,
+            priority: 3,
+        });
+        edited.mode = Mode::Cyclic;
+        let edit = Action::Edit(row.id.clone(), edited.clone());
+        act(&mut widget, &project, &edit);
+        let shown = draft(&widget, &project, 0);
+        assert_eq!(shown.problem, None);
+        assert_eq!(shown.draft.can_id, "0xCEA00FA");
+        assert_eq!(shown.draft.payload, "EC FE 00");
+
+        // Repeating an unknown group is shown as a problem, not started.
+        let request = edited.request.as_mut().unwrap();
+        request.pgn = Pgn::new(0xFF10).unwrap();
+        act(
+            &mut widget,
+            &project,
+            &Action::Edit(row.id.clone(), edited.clone()),
+        );
+        let problem = draft(&widget, &project, 0).problem.unwrap();
+        assert!(problem.contains("read-only"), "{problem}");
+
+        // An impossible address changes nothing.
+        let saved = widget.config.clone();
+        edited.request.as_mut().unwrap().source = GLOBAL_ADDRESS;
+        let error = widget
+            .edit(&Action::Edit(row.id, edited), &project, |_| {})
+            .unwrap_err();
+        assert!(error.contains("0xFF"), "{error}");
+        assert_eq!(widget.config, saved);
     }
 }

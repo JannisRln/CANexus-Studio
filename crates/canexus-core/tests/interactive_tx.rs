@@ -284,6 +284,7 @@ fn start(generator: u64) -> StartMessage {
         group: Some(GroupId(1)),
         enabled: true,
         plan: MessagePlan::Scheduled(cyclic(frame(generator as u8), None)),
+        source_address: None,
     }
 }
 
@@ -497,4 +498,83 @@ fn disabled_message_cannot_restart_and_old_run_cannot_edit_new_run() {
         Err(InteractiveError::StaleRun(old[0]))
     );
     assert_eq!(scheduler.poll(at(25)).unwrap()[0].frame, frame(1));
+}
+
+fn j1939_id(source: u8) -> CanId {
+    CanId::extended(0x18F0_0400 | u32::from(source)).unwrap()
+}
+
+/// A start that claims a J1939 source address (REQ-J1939-009).
+fn start_from(generator: u64, address: u8) -> StartMessage {
+    StartMessage {
+        source_address: Some(address),
+        ..start(generator)
+    }
+}
+
+#[test]
+fn an_address_used_by_another_node_refuses_the_whole_start() {
+    let generation = generation();
+    let (mut scheduler, auth) = setup(TxConfig::default());
+    let mut runtime = InteractiveRuntime::new(generation);
+    assert!(!runtime.observe_received(&mut scheduler, CHANNEL, j1939_id(0xF9)));
+    let mut apply = |starts| {
+        runtime.apply(
+            &mut scheduler,
+            request(generation, InteractiveAction::StartGroup(starts)),
+            &auth,
+            at(0),
+        )
+    };
+    assert_eq!(
+        apply(vec![start(1), start_from(2, 0xF9)]),
+        Err(InteractiveError::AddressInUse {
+            key: key(2),
+            address: 0xF9
+        })
+    );
+    // Another address and frames without an address are not affected.
+    assert!(apply(vec![start(1), start_from(2, 0xFA)]).is_ok());
+    assert!(scheduler
+        .poll(at(5))
+        .unwrap()
+        .iter()
+        .all(|request| request.channel == CHANNEL));
+}
+
+#[test]
+fn a_running_message_stops_when_another_node_uses_its_address() {
+    let generation = generation();
+    let (mut scheduler, auth) = setup(TxConfig::default());
+    let mut runtime = InteractiveRuntime::new(generation);
+    let starts = vec![start_from(1, 0xF9), start_from(2, 0xFA), start(3)];
+    let action = InteractiveAction::StartGroup(starts);
+    runtime
+        .apply(&mut scheduler, request(generation, action), &auth, at(0))
+        .unwrap();
+    assert_eq!(scheduler.poll(at(5)).unwrap().len(), 3);
+
+    // Another channel, 11-bit identifiers and other protocols do not count.
+    let other = ChannelId::new(1);
+    assert!(!runtime.observe_received(&mut scheduler, other, j1939_id(0xF9)));
+    let standard = CanId::standard(0xF9).unwrap();
+    assert!(!runtime.observe_received(&mut scheduler, CHANNEL, standard));
+    let extended_page = CanId::extended(0x1AF0_04F9).unwrap();
+    assert!(!runtime.observe_received(&mut scheduler, CHANNEL, extended_page));
+    observe(&mut runtime, &mut scheduler);
+    let snapshot = runtime.snapshot(&scheduler);
+    assert!(snapshot.messages.values().all(|m| !m.address_conflict));
+
+    assert!(runtime.observe_received(&mut scheduler, CHANNEL, j1939_id(0xF9)));
+    observe(&mut runtime, &mut scheduler);
+    let snapshot = runtime.snapshot(&scheduler);
+    let stopped = &snapshot.messages[&key(1)];
+    assert_eq!(stopped.state, MessageState::Stopped);
+    assert!(stopped.address_conflict);
+    for running in [2, 3] {
+        let status = &snapshot.messages[&key(running)];
+        assert_eq!(status.state, MessageState::Running);
+        assert!(!status.address_conflict);
+    }
+    assert_eq!(scheduler.poll(at(15)).unwrap().len(), 2);
 }

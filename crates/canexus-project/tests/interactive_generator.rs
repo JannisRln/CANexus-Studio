@@ -5,6 +5,7 @@ use canexus_project::{
         DbcReference, GeneratorConfig, MessageConfig, MessageGroup, SendMode, SignalWaveform,
         Waveform, WaveformConfig,
     },
+    interactive_generator_binding::LiveValue,
     load, new_workspace_id, DockNode, ProjectInstance, ResourceStatus, WidgetInstance,
     WorkspaceDefinition, WorkspaceEdit, WorkspacePage, WorkspaceSaveOutcome,
 };
@@ -50,6 +51,7 @@ fn config() -> GeneratorConfig {
                 },
             )]),
         }),
+        requested_pgn: None,
     });
     config
 }
@@ -330,4 +332,78 @@ fn separate_worktrees_and_git_merge_of_independent_pages() {
     let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
     assert_eq!(loaded.pages().len(), 2);
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}
+
+/// A cyclic request for the vehicle identification (REQ-J1939-009).
+fn request_config() -> GeneratorConfig {
+    let mut config = config();
+    let message = &mut config.messages[0];
+    message.dbc = None;
+    message.waveform = None;
+    message.mode = SendMode::Cyclic;
+    message.period_ms = 1000;
+    message.can_id = 0x18EA_00F9;
+    message.extended = true;
+    message.payload = Vec::new();
+    message.requested_pgn = Some(0xFEEC);
+    config
+}
+
+#[test]
+fn a_j1939_request_is_saved_without_its_derived_payload() {
+    let config = request_config();
+    let text = config.encode().unwrap();
+    assert!(text.contains("requested_pgn = 65260"), "{text}");
+    assert_eq!(GeneratorConfig::decode(&text).unwrap(), config);
+    let request = config.messages[0].j1939_request().unwrap();
+    assert_eq!((request.source, request.destination), (0xF9, 0x00));
+    // A frame without a request has no trace of the field.
+    assert!(!self::config().encode().unwrap().contains("requested_pgn"));
+    // The old send list has no place for it.
+    let mut plain = config;
+    plain.groups.clear();
+    plain.messages[0].group = None;
+    let channels = BTreeMap::from([("can1".into(), 0)]);
+    assert!(plain.export_send_list(&channels).is_err());
+}
+
+#[test]
+fn a_request_that_contradicts_its_frame_is_refused() {
+    let edits: [fn(&mut MessageConfig); 7] = [
+        |row| row.requested_pgn = Some(0xEA01),
+        |row| row.requested_pgn = Some(0x4_0000),
+        |row| row.can_id = 0x18EB_00F9,
+        |row| row.can_id = 0x18EA_F9F9,
+        |row| row.can_id = 0x18EA_00FF,
+        |row| row.payload = vec![0xEC, 0xFE, 0x00],
+        |row| row.fd = true,
+    ];
+    for edit in edits {
+        let mut config = request_config();
+        edit(&mut config.messages[0]);
+        assert!(config.validate().is_err(), "{:?}", config.messages[0]);
+    }
+}
+
+#[test]
+fn only_harmless_requests_can_be_repeated_and_clearing_ones_never_sent() {
+    let value = |pgn, mode| {
+        let mut config = request_config();
+        config.messages[0].requested_pgn = Some(pgn);
+        config.messages[0].mode = mode;
+        LiveValue::of(&config.messages[0], None)
+    };
+    let sent = value(0xFEEC, SendMode::Cyclic).unwrap();
+    assert_eq!(sent.frame.id().raw(), 0x18EA_00F9);
+    assert_eq!(sent.frame.data(), [0xEC, 0xFE, 0x00]);
+    assert!(value(0xFF10, SendMode::OneShot).is_ok());
+    let refusal = value(0xFF10, SendMode::Cyclic).unwrap_err();
+    assert!(refusal.contains("0xFF10"), "{refusal}");
+    assert!(value(0xFEEC, SendMode::OnChange).is_err());
+    for clearing in [0xFECC, 0xFED3, 0xC300] {
+        for mode in [SendMode::OneShot, SendMode::Cyclic] {
+            let refusal = value(clearing, mode).unwrap_err();
+            assert!(refusal.contains("clear faults"), "{refusal}");
+        }
+    }
 }
