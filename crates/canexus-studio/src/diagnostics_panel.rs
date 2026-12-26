@@ -10,10 +10,12 @@ use canexus_studio::design_system::{
 };
 use eframe::egui;
 
+use crate::capture::{Snapshot, TxLink};
 use crate::diagnostics::{
-    hex, parse_hex_bytes, request_from_bytes, session_label, Diagnostics, DtcSub, FormState,
-    HistoryEntry, Outcome, Service, DID_TEXT_LIMIT,
+    dtc_label, dtc_status_text, hex, parse_hex_bytes, request_from_bytes, session_label,
+    Diagnostics, DtcSub, FormState, HistoryEntry, InputError, Outcome, Service, DID_TEXT_LIMIT,
 };
+use crate::uds_live::{self, Bus};
 
 /// Input mode of the request editor.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -34,44 +36,61 @@ pub(crate) struct DiagnosticsPanel {
     issues_only: bool,
     focus_raw: bool,
     error: Option<String>,
+    bus: Bus,
+    /// The user prefers the demo ECU although a measurement runs.
+    demo: bool,
 }
 
+/// The measurement whose bus the panel can use.
+type Live<'a> = Option<(&'a Snapshot, &'a TxLink)>;
+
 impl DiagnosticsPanel {
-    /// Draws the panel. Sending a request is bounded virtual-time work.
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
-        design_system::native_scope(ui, |ui| self.show_contents(ui));
+    /// Draws the panel. Requests go to the bus of a running measurement, or
+    /// to the demo ECU, which is bounded virtual-time work.
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, tx: Option<&TxLink>) {
+        if let Some(number) = self.bus.sync(snapshot, tx, &mut self.controller) {
+            self.selected = Some(number);
+        }
+        let live = tx.map(|tx| (snapshot, tx));
+        design_system::native_scope(ui, |ui| self.show_contents(ui, live));
     }
 
-    fn show_contents(&mut self, ui: &mut egui::Ui) {
+    fn show_contents(&mut self, ui: &mut egui::Ui, measurement: Live<'_>) {
+        if measurement.is_some() {
+            uds_live::target_switch(ui, &mut self.demo);
+        }
+        let live = measurement.filter(|_| !self.demo);
         egui::ScrollArea::vertical()
             .id_salt("diagnostics-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.target(ui);
+                match live {
+                    Some((snapshot, tx)) => self.bus.target(ui, snapshot, tx),
+                    None => self.target(ui, measurement.is_some()),
+                }
                 ui.separator();
                 if ui.available_width() >= 800.0 {
                     ui.columns(2, |cols| {
-                        self.editor(&mut cols[0]);
+                        self.editor(&mut cols[0], live);
                         self.detail(&mut cols[1]);
                     });
                 } else {
-                    self.editor(ui);
+                    self.editor(ui, live);
                     ui.separator();
                     self.detail(ui);
                 }
                 ui.separator();
                 self.history(ui);
+                if let Some((snapshot, _)) = live {
+                    self.bus.observed(ui, snapshot);
+                }
             });
     }
 
-    fn target(&mut self, ui: &mut egui::Ui) {
+    fn target(&mut self, ui: &mut egui::Ui, measuring: bool) {
         let addressing = self.controller.addressing();
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            components::status(
-                ui,
-                StatusKind::Info,
-                "Virtual ECU · ISO-TP · No hardware TX",
-            );
+            components::status(ui, StatusKind::Info, "Demo ECU · sends nothing to a bus");
             ui.monospace(format!(
                 "TX 0x{:03X} · RX 0x{:03X}",
                 addressing.request_id, addressing.response_id
@@ -81,6 +100,9 @@ impl DiagnosticsPanel {
                 session_label(self.controller.ecu_session())
             ));
         });
+        if !measuring {
+            components::note(ui, "Start a measurement to reach an ECU on the bus.");
+        }
         ui.horizontal_wrapped(|ui| {
             let mut state = self.controller.allow_state_changing();
             if components::checkbox(ui, &mut state, "Allow state-changing requests")
@@ -96,7 +118,7 @@ impl DiagnosticsPanel {
                 self.controller.set_allow_raw(raw);
             }
         });
-        components::tree_branch(ui, "diag-ecu-data", "Virtual ECU data", |ui| {
+        components::tree_branch(ui, "diag-ecu-data", "Demo ECU data", |ui| {
             for did in self.controller.dids() {
                 let access = match did.access {
                     DidAccess::ReadOnly => "read-only",
@@ -114,14 +136,13 @@ impl DiagnosticsPanel {
             for dtc in self.controller.dtcs() {
                 ui.monospace(format!("DTC {:06X} status 0x{:02X}", dtc.code, dtc.status));
             }
-            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked()
-            {
+            if components::button(ui, ButtonKind::Destructive, "Reset demo ECU", true).clicked() {
                 self.controller.reset_ecu();
             }
         });
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui) {
+    fn editor(&mut self, ui: &mut egui::Ui, live: Live<'_>) {
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong("Request");
             if components::toggle_button(ui, self.mode == Mode::Form, "Service form", true)
@@ -158,14 +179,14 @@ impl DiagnosticsPanel {
                 }
                 enter_pressed =
                     response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                parse_hex_bytes(&self.raw).and_then(|b| request_from_bytes(&b))
+                self.request()
             }
         };
         // Same authorization check as the send path: warn before sending.
-        let blocked = preview
-            .as_ref()
-            .ok()
-            .and_then(|request| self.controller.blocked_reason(request));
+        let blocked = preview.as_ref().ok().and_then(|request| match live {
+            Some(_) => self.bus.blocked_reason(request),
+            None => self.controller.blocked_reason(request),
+        });
         let bytes = match &preview {
             Ok(request) => request
                 .encode(canexus_core::uds::DEFAULT_MAX_PAYLOAD)
@@ -195,24 +216,32 @@ impl DiagnosticsPanel {
                 &format!("Not authorized: {reason}"),
             );
         }
+        let ready = live.is_none_or(|(_, tx)| self.bus.problem(tx).is_none());
+        let target = if live.is_some() {
+            self.bus.label()
+        } else {
+            "the demo ECU".into()
+        };
         let clicked = components::button(
             ui,
             ButtonKind::Primary,
             if blocked.is_some() {
                 "Record blocked attempt"
+            } else if live.is_some() {
+                "Send to ECU"
             } else {
-                "Send to virtual ECU"
+                "Send to demo ECU"
             },
-            bytes.is_ok(),
+            bytes.is_ok() && ready,
         )
         .on_hover_text(if blocked.is_some() {
-            "Sending records a blocked attempt; nothing reaches the ECU"
+            "Sending records a blocked attempt; nothing reaches the ECU".into()
         } else {
-            "Send the request to the virtual ECU"
+            format!("Send the request to {target}")
         })
         .clicked();
-        if (clicked || enter_pressed) && bytes.is_ok() {
-            self.send();
+        if (clicked || enter_pressed) && bytes.is_ok() && ready {
+            self.send(live);
         }
         if let Some(error) = &self.error {
             components::status(ui, StatusKind::Error, error);
@@ -221,17 +250,37 @@ impl DiagnosticsPanel {
 
     /// Sends the current editor request; the outcome, including a blocked
     /// attempt, is shown in the history and selected for inspection.
-    fn send(&mut self) {
-        let result = match self.mode {
-            Mode::Form => self.controller.submit_form(&self.form),
-            Mode::Raw => self.controller.submit_raw(&self.raw),
-        };
+    fn send(&mut self, live: Live<'_>) {
+        if let Some((snapshot, tx)) = live {
+            let sent = self
+                .request()
+                .map_err(|error| error.to_string())
+                .and_then(|request| self.bus.send(request, snapshot, tx, &mut self.controller));
+            self.error = match sent {
+                Ok(number) => {
+                    self.selected = number.or(self.selected);
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            return;
+        }
+        let result = self
+            .request()
+            .map(|request| self.controller.submit(request));
         match result {
             Ok(number) => {
                 self.selected = Some(number);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn request(&self) -> Result<canexus_core::uds::Request, InputError> {
+        match self.mode {
+            Mode::Form => self.form.build(),
+            Mode::Raw => parse_hex_bytes(&self.raw).and_then(|bytes| request_from_bytes(&bytes)),
         }
     }
 
@@ -374,7 +423,8 @@ impl DiagnosticsPanel {
                                 outcome_status(&entry.outcome),
                                 &short_result(&entry.outcome),
                             );
-                            ui.monospace(format!("{} ms", entry.elapsed.as_millis()));
+                            ui.monospace(elapsed_text(entry));
+                            ui.label(entry.link.as_deref().unwrap_or("Demo ECU"));
                         });
                         let direction = if matches!(entry.outcome, Outcome::Blocked(_)) {
                             "Blocked"
@@ -420,10 +470,7 @@ impl DiagnosticsPanel {
             } else if !self.controller.history().is_empty() {
                 ui.label("Select a history entry to inspect its response.");
             } else {
-                components::empty_state(
-                    ui,
-                    "Read DID F190 to see the virtual ECU’s VIN and ISO-TP frames.",
-                );
+                components::empty_state(ui, "Read DID F190 to see the VIN and the ISO-TP frames.");
             }
             return;
         };
@@ -496,6 +543,16 @@ fn short_result(outcome: &Outcome) -> String {
     }
 }
 
+/// Time until the response was complete. A request on the bus without one has
+/// no such time.
+fn elapsed_text(entry: &HistoryEntry) -> String {
+    if entry.link.is_some() && entry.elapsed.is_zero() {
+        "—".into()
+    } else {
+        format!("{} ms", entry.elapsed.as_millis())
+    }
+}
+
 fn vin(entry: &HistoryEntry) -> Option<&str> {
     let bytes = entry.response_bytes.strip_prefix(&[0x62, 0xf1, 0x90])?;
     if entry.request_bytes != [0x22, 0xf1, 0x90]
@@ -513,10 +570,36 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry, has_draft: bool) -> bool
         "#{} {} (SID 0x{:02X})",
         entry.number, entry.service, entry.sid
     ));
+    ui.label(entry.link.as_deref().unwrap_or("Demo ECU"));
     if let Some(value) = vin(entry) {
         components::status(ui, StatusKind::Success, &format!("VIN  {value}"));
-    } else {
+    } else if entry.dtcs.is_empty() {
         show_outcome(ui, &entry.outcome);
+    } else {
+        let text = format!("OK: {} DTCs", entry.dtcs.len());
+        components::status(ui, StatusKind::Success, &text);
+    }
+    if !entry.dtcs.is_empty() {
+        egui::ScrollArea::both()
+            .id_salt("diag-dtcs")
+            .max_height(220.0)
+            .show(ui, |ui| {
+                egui::Grid::new("diag-dtc-table")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for title in ["DTC", "Code", "Status", "Meaning"] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for dtc in &entry.dtcs {
+                            ui.monospace(dtc_label(dtc.code));
+                            ui.monospace(format!("{:06X}", dtc.code));
+                            ui.monospace(format!("{:02X}", dtc.status));
+                            ui.label(dtc_status_text(dtc.status));
+                            ui.end_row();
+                        }
+                    });
+            });
     }
     let mut edit = false;
     components::toolbar_group(ui, |ui| {
@@ -548,26 +631,38 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry, has_draft: bool) -> bool
     if !entry.response_bytes.is_empty() {
         ui.monospace(format!("Response  {}", hex(&entry.response_bytes)));
     }
-    if matches!(entry.outcome, Outcome::Blocked(_)) {
+    if matches!(entry.outcome, Outcome::Blocked(_)) || entry.frames.is_empty() {
         return edit;
     }
     components::tree_branch(
         ui,
         "transport",
         &format!(
-            "Timing and ISO-TP · {} ms · {} frames",
-            entry.elapsed.as_millis(),
+            "Timing and ISO-TP · {} · {} frames",
+            elapsed_text(entry),
             entry.frames.len() + entry.frames_dropped
         ),
         |ui| {
-            ui.label(format!(
-                "Elapsed {} ms, P2 limit used {} ms (P2 {} ms, P2* {} ms), {} x NRC 0x78",
-                entry.elapsed.as_millis(),
-                entry.p2_used().as_millis(),
-                entry.p2.as_millis(),
-                entry.p2_star.as_millis(),
-                entry.pending_count
-            ));
+            if entry.link.is_some() {
+                let first = entry.first_reply.map_or_else(
+                    || "—".into(),
+                    |time| format!("{:.1} ms", time.as_secs_f64() * 1000.0),
+                );
+                ui.label(format!(
+                    "On the bus: first reply {first}, complete {}, {} x NRC 0x78",
+                    elapsed_text(entry),
+                    entry.pending_count
+                ));
+            } else {
+                ui.label(format!(
+                    "Elapsed {} ms, P2 limit used {} ms (P2 {} ms, P2* {} ms), {} x NRC 0x78",
+                    entry.elapsed.as_millis(),
+                    entry.p2_used().as_millis(),
+                    entry.p2.as_millis(),
+                    entry.p2_star.as_millis(),
+                    entry.pending_count
+                ));
+            }
             components::status(
                 ui,
                 if entry.frames_dropped != 0 {
@@ -610,7 +705,7 @@ mod tests {
     #[test]
     fn inspect_vin_and_edit_without_transmitting_or_granting_permissions() {
         let mut panel = DiagnosticsPanel::default();
-        panel.send();
+        panel.send(None);
         let entry = panel.controller.history().back().unwrap();
         assert_eq!(vin(entry), Some("WCNX0DEMO00000001"));
         assert!(!is_issue(&entry.outcome));
@@ -624,11 +719,28 @@ mod tests {
         assert!(!panel.controller.allow_state_changing());
         assert!(!panel.controller.allow_raw());
         panel.raw = "22 FF FF".into();
-        panel.send();
+        panel.send(None);
         let negative = panel.controller.history().back().unwrap();
         assert!(is_issue(&negative.outcome));
         assert_eq!(short_result(&negative.outcome), "NRC 0x31");
         assert_eq!(vin(negative), None);
+    }
+
+    #[test]
+    fn an_unanswered_bus_request_shows_no_response_time() {
+        use canexus_core::{event::ChannelId, uds::Request};
+        let mut panel = DiagnosticsPanel::default();
+        panel.send(None);
+        let route = canexus_plugin_uds::Route::conventional(ChannelId::new(1), 0).unwrap();
+        panel.controller.record_unsent(
+            &Request::ReadDataByIdentifier { dids: vec![0xf190] },
+            route,
+            Outcome::Failed("timeout".into()),
+        );
+        let history = panel.controller.history();
+        assert!(elapsed_text(&history[0]).ends_with(" ms"));
+        assert_eq!(elapsed_text(&history[1]), "—");
+        assert_eq!(history[1].link.as_deref(), Some("CAN 2 · 7E0 → 7E8"));
     }
 
     #[test]
@@ -665,7 +777,7 @@ mod tests {
                         };
                         let mut output = ctx.run_ui(input, |ui| {
                             let parent_fill = ui.visuals().panel_fill;
-                            panel.show(ui);
+                            panel.show(ui, &Snapshot::default(), None);
                             assert_eq!(ui.visuals().panel_fill, parent_fill);
                         });
                         output.textures_delta.clear();
@@ -679,10 +791,12 @@ mod tests {
         // A blocked request warns before sending and is recorded only once sent.
         panel.mode = Mode::Raw;
         panel.raw = "85 01".into();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            panel.show(ui, &Snapshot::default(), None)
+        });
         output.textures_delta.clear();
         assert!(panel.controller.history().is_empty());
-        panel.send();
+        panel.send(None);
         assert!(matches!(
             panel.controller.history().back().map(|e| &e.outcome),
             Some(Outcome::Blocked(_))
@@ -692,7 +806,9 @@ mod tests {
         panel.mode = Mode::Form;
         let number = panel.controller.submit_form(&panel.form).unwrap();
         panel.selected = Some(number);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            panel.show(ui, &Snapshot::default(), None)
+        });
         output.textures_delta.clear();
         assert_eq!(panel.controller.history().len(), 1);
         assert_eq!(panel.selected, Some(number));

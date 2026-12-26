@@ -26,6 +26,7 @@ use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
 
 pub(crate) mod canopen;
 pub(crate) mod nmt;
+pub(crate) mod uds;
 pub(crate) mod xcp;
 
 use canexus_core::{
@@ -368,6 +369,11 @@ pub enum TxCommand {
     CanopenSdo(canopen::SdoRequest),
     /// Explicit physical CANopen NMT command; worker admission required.
     CanopenNmt(nmt::Request),
+    /// One explicit UDS request of the Diagnostics panel. Requires worker
+    /// admission.
+    Uds(Box<uds::Request>),
+    /// Keeps the session of one ECU active, or ends that with `None`.
+    UdsKeepAlive(Option<canexus_plugin_uds::Route>),
     /// Explicit physical Classic CAN link check. Requires worker admission.
     XcpProbe(xcp::Probe),
     /// Explicit exclusive DAQ allocation with a revision-bound symbol plan.
@@ -524,6 +530,7 @@ pub struct TxStatus {
     /// Physical CANopen operation owned by this transmit session.
     pub(crate) canopen: canopen::SdoStatus,
     pub(crate) nmt: nmt::Status,
+    pub(crate) uds: uds::Status,
     pub(crate) xcp: xcp::Status,
     /// Independent Interactive Generator message state in this measurement.
     pub interactive: Option<InteractiveSnapshot>,
@@ -558,6 +565,7 @@ pub struct TxEngine {
     sequences: SequenceHost,
     canopen: canopen::Controller,
     nmt: nmt::Controller,
+    uds: uds::Controller,
     xcp: xcp::Controller,
     /// Whether the registered channels are physical.
     physical: bool,
@@ -638,6 +646,7 @@ impl TxEngine {
             sequences,
             canopen: canopen::Controller::default(),
             nmt: nmt::Controller::default(),
+            uds: uds::Controller::default(),
             xcp: xcp::Controller::default(),
             physical,
             target: target.clone(),
@@ -821,6 +830,55 @@ impl TxEngine {
         self.collect_events();
     }
 
+    pub(crate) fn uds_status(&self) -> &uds::Status {
+        self.uds.status()
+    }
+
+    pub(crate) fn refuse_uds(&mut self, ticket: u64, reason: &str) {
+        self.uds.refuse(ticket, reason);
+    }
+
+    /// Ends the running request and the kept session.
+    pub(crate) fn cancel_uds(&mut self, reason: &str) {
+        self.uds.cancel(&mut self.scheduler, reason, self.now);
+        self.purge_cancelled();
+        self.collect_events();
+    }
+
+    pub(crate) fn end_uds_keep_alive(&mut self, reason: &str) {
+        self.uds.end_keep_alive(&mut self.scheduler, reason);
+        self.purge_cancelled();
+        self.collect_events();
+    }
+
+    fn uds_problem(&self, channel: ChannelId) -> Option<String> {
+        if self.is_armed() {
+            self.target.channel_problem(channel.get())
+        } else {
+            Some("Transmission is not active in this measurement".into())
+        }
+    }
+
+    /// Called only by the capture worker after service authorization.
+    pub(crate) fn begin_uds(&mut self, request: uds::Request, now: Duration) {
+        self.now = self.now.max(now);
+        match self.uds_problem(request.route.channel) {
+            Some(reason) => self.uds.refuse(request.ticket, &reason),
+            None => self.uds.begin(request, self.now),
+        }
+    }
+
+    /// Called only by the capture worker after service authorization.
+    pub(crate) fn keep_uds_session(&mut self, route: canexus_plugin_uds::Route, now: Duration) {
+        self.now = self.now.max(now);
+        let problem = self.uds_problem(route.channel);
+        self.uds
+            .keep_alive(Some(route), &mut self.scheduler, self.now);
+        if let Some(reason) = problem {
+            self.end_uds_keep_alive(&reason);
+        }
+    }
+
     /// Whether transmission is currently armed (the check a manual Start and
     /// a trigger-initiated start both rely on).
     #[must_use]
@@ -855,7 +913,8 @@ impl TxEngine {
         let engine = std::mem::take(&mut self.dirty);
         let sequences = self.sequences.take_dirty();
         let canopen = self.canopen.take_dirty();
-        engine || sequences || canopen
+        let uds = self.uds.take_dirty();
+        engine || sequences || canopen || uds
     }
 
     /// Whether the sequence currently executes.
@@ -878,6 +937,7 @@ impl TxEngine {
         if let Err(reason) = self.xcp.observe(frames) {
             self.cancel_probe(reason);
         }
+        self.uds.observe(frames, &mut self.scheduler, self.now);
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
         self.collect_events();
@@ -946,6 +1006,12 @@ impl TxEngine {
             TxCommand::CanopenNmt(request) => {
                 self.refuse_nmt(request, "NMT requires capture-worker authorization");
             }
+            TxCommand::Uds(request) => {
+                self.refuse_uds(request.ticket, "UDS requires capture-worker authorization");
+            }
+            TxCommand::UdsKeepAlive(_) => {
+                self.uds.keep_alive(None, &mut self.scheduler, self.now);
+            }
             TxCommand::CanopenSdo(request) => {
                 let armed = self.is_armed() && self.physical;
                 if let Err(reason) = self.canopen.begin(request, armed, self.now) {
@@ -969,6 +1035,7 @@ impl TxEngine {
         let armed = self.is_armed();
         self.tick_probe();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
+        self.uds.tick(&mut self.scheduler, self.physical, self.now);
         if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
             self.notice = Some(format!("Scheduler: {error:?}"));
         }
@@ -1081,15 +1148,16 @@ impl TxEngine {
         if self.disposed {
             None
         } else if self.outbox.is_empty() {
+            let uds = self.uds.next_wake(self.now);
             // Runners expose no deadline, so active sequences are polled.
             let poll = self
                 .sequences
                 .has_active()
                 .then(|| self.now + SEQUENCE_POLL);
-            match (self.scheduler.next_due(), poll) {
-                (Some(due), Some(poll)) => Some(due.min(poll)),
-                (due, poll) => due.or(poll),
-            }
+            [self.scheduler.next_due(), poll, uds]
+                .into_iter()
+                .flatten()
+                .min()
         } else {
             Some(Duration::ZERO)
         }
@@ -1103,6 +1171,8 @@ impl TxEngine {
             "Capture stopped before NMT confirmation",
         );
         self.canopen.cancel(&mut self.scheduler);
+        self.uds
+            .cancel(&mut self.scheduler, "Measurement stopped", self.now);
         self.sequences.stop_all(self.now, &mut self.scheduler);
         if let Some(runtime) = &mut self.interactive {
             runtime.close(&mut self.scheduler);
@@ -1172,6 +1242,7 @@ impl TxEngine {
             canopen: self.canopen.snapshot(),
             xcp: self.xcp.snapshot(),
             nmt: self.nmt.status().clone(),
+            uds: self.uds.status().clone(),
             interactive: self
                 .interactive
                 .as_ref()
@@ -1384,6 +1455,8 @@ impl TxEngine {
         self.nmt
             .cancel(&mut self.scheduler, "NMT cancelled by Stop all or disarm");
         self.canopen.cancel(&mut self.scheduler);
+        self.uds
+            .cancel(&mut self.scheduler, "Stopped by the user", self.now);
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
         let affected: Vec<RowId> = self
@@ -1484,6 +1557,7 @@ impl TxEngine {
             }
             for event in events {
                 self.nmt.event(&event);
+                self.uds.event(&event, &mut self.scheduler, self.now);
                 if let Some(runtime) = &mut self.interactive {
                     runtime.observe(&event, LATE_TOLERANCE);
                 }
@@ -1491,6 +1565,7 @@ impl TxEngine {
             }
         }
         self.nmt.reconcile(&self.scheduler);
+        self.uds.reconcile(&mut self.scheduler, self.now);
         if let Some(runtime) = &mut self.interactive {
             runtime.reconcile(&self.scheduler);
         }

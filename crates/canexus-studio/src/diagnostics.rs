@@ -15,16 +15,21 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use canexus_core::can::{CanFrameFlags, CanId};
+use canexus_core::event::EventDirection;
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DataRecord, DidAccess, DidEntry, DtcRecord, DtcReport,
     Nrc, ReadDtc, Request, ResetType, Response, ServerConfig, SessionType, Tick, UdsError,
-    VirtualServer,
+    VirtualServer, DEFAULT_MAX_PAYLOAD,
 };
 use canexus_plugin_isotp::{
-    receive::RxConfig,
-    transmit::{Padding, TxConfig, TxLink},
+    receive::{RxConfig, RxError},
+    transmit::{Padding, TxConfig, TxError, TxLink},
     virtual_link::{Error as VirtualError, Event as VirtualEvent, FrameKind, Link},
     Addressing, SeparationTime,
+};
+use canexus_plugin_uds::{
+    session::{unknown_did_length, Failure, Report},
+    Route,
 };
 
 /// Maximum number of retained history entries.
@@ -109,6 +114,9 @@ pub enum Outcome {
 pub struct HistoryEntry {
     /// Monotonic entry number.
     pub number: u64,
+    /// Bus and identifiers of a request on the measurement bus; `None` for
+    /// the built-in demo ECU.
+    pub link: Option<String>,
     /// Service display name.
     pub service: &'static str,
     /// Service identifier of the request.
@@ -119,6 +127,10 @@ pub struct HistoryEntry {
     pub response_bytes: Vec<u8>,
     /// Decoded result.
     pub outcome: Outcome,
+    /// DTCs of a positive DTC list.
+    pub dtcs: Vec<DtcRecord>,
+    /// Time from the request to the first response frame, on the bus only.
+    pub first_reply: Option<Duration>,
     /// Time from confirmed TX to completion.
     pub elapsed: Duration,
     /// P2 limit applied.
@@ -363,7 +375,10 @@ fn describe_response(response: &Response) -> String {
                 "No DTCs".into()
             } else {
                 dtcs.iter()
-                    .map(|d| format!("{:06X} (status 0x{:02X})", d.code, d.status))
+                    .map(|d| {
+                        let label = dtc_label(d.code);
+                        format!("{:06X} {label} (status 0x{:02X})", d.code, d.status)
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -390,7 +405,7 @@ fn describe_response(response: &Response) -> String {
     }
 }
 
-fn describe_error(error: &UdsError) -> String {
+pub(crate) fn describe_error(error: &UdsError) -> String {
     match error {
         UdsError::P2Timeout => "No response within P2".into(),
         UdsError::P2StarTimeout => "No response within P2* after responsePending".into(),
@@ -615,6 +630,14 @@ fn demo_server_config() -> ServerConfig {
     }
 }
 
+/// The demo ECU as a node of the virtual measurement bus (CAN 1, 7E0/7E8).
+pub(crate) fn virtual_bus_ecu() -> Option<canexus_plugin_uds::sim::SimulatedEcu> {
+    canexus_plugin_uds::sim::SimulatedEcu::new(
+        Route::conventional(crate::virtual_xcp::CHANNEL, 0)?,
+        VirtualServer::new(demo_server_config()),
+    )
+}
+
 fn client_config(server: &ServerConfig) -> ClientConfig {
     ClientConfig {
         p2: server.p2,
@@ -637,6 +660,145 @@ pub struct DidInfo {
     pub access: DidAccess,
 }
 
+/// Request classes the user allowed for one target. Off by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Access {
+    /// Sessions other than default, reset, write, clear.
+    pub state_changing: bool,
+    /// Services without a typed form.
+    pub raw: bool,
+}
+
+impl Access {
+    /// The matching client authorization.
+    #[must_use]
+    pub fn authorization(self) -> Authorization {
+        let mut auth = Authorization::read_only();
+        if self.state_changing {
+            auth = auth.with_state_changing();
+        }
+        if self.raw {
+            auth = auth.with_raw();
+        }
+        auth
+    }
+
+    /// Why `request` would be refused, or `None` if it may be sent.
+    #[must_use]
+    pub fn blocked_reason(self, request: &Request) -> Option<String> {
+        (!self.authorization().permits(request)).then(|| blocked_message(request))
+    }
+}
+
+/// Channel and identifiers of a route, for example `CAN 1 · 7E0 → 7E8`.
+#[must_use]
+pub fn link_label(route: Route) -> String {
+    let id = |id: CanId| {
+        if id.is_extended() {
+            format!("{:08X}", id.raw())
+        } else {
+            format!("{:03X}", id.raw())
+        }
+    };
+    format!(
+        "CAN {} · {} → {}",
+        route.channel.get() + 1,
+        id(route.request),
+        id(route.response)
+    )
+}
+
+fn outcome_of(response: &Response) -> Outcome {
+    match response {
+        Response::Negative { nrc, .. } => Outcome::Negative {
+            code: nrc.code(),
+            name: nrc_name(*nrc),
+        },
+        response => Outcome::Positive(describe_response(response)),
+    }
+}
+
+fn dtc_list(response: &Response) -> Vec<DtcRecord> {
+    match response {
+        Response::ReadDtcInformation(DtcReport::List { dtcs, .. }) => dtcs.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// A DTC in the notation of ISO 15031-6, for example `P0123-45`.
+#[must_use]
+pub fn dtc_label(code: u32) -> String {
+    let system = ['P', 'C', 'B', 'U'][(code >> 22 & 3) as usize];
+    format!("{system}{:04X}-{:02X}", code >> 8 & 0x3fff, code & 0xff)
+}
+
+/// The set bits of a DTC status byte in words.
+#[must_use]
+pub fn dtc_status_text(status: u8) -> String {
+    const BITS: [&str; 8] = [
+        "failed now",
+        "failed this cycle",
+        "pending",
+        "confirmed",
+        "not tested since clear",
+        "failed since clear",
+        "not tested this cycle",
+        "warning lamp",
+    ];
+    let set: Vec<&str> = BITS
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| status & (1 << bit) != 0)
+        .map(|(_, text)| *text)
+        .collect();
+    if set.is_empty() {
+        "no bit set".into()
+    } else {
+        set.join(", ")
+    }
+}
+
+fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
+    if let Some(did) = unknown_did_length(failure) {
+        return Outcome::Positive(format!(
+            "The length of DID 0x{did:04X} is not known, so the values cannot be separated. \
+             Read it on its own once, then repeat this request."
+        ));
+    }
+    Outcome::Failed(match failure {
+        Failure::Uds(UdsError::P2Timeout) => "The ECU did not answer in time".into(),
+        Failure::Uds(error) => describe_error(error),
+        Failure::NotOnBus => "The request was not seen on the bus. Check wiring, termination, \
+                              bit rate and whether the ECU is on."
+            .into(),
+        Failure::OtherSender => {
+            "Another sender used the request ID at the same time, so the answer is not certain"
+                .into()
+        }
+        Failure::Request(TxError::FlowTimeout) => {
+            "The ECU did not accept the long request (no flow control)".into()
+        }
+        Failure::Request(error) => format!("Sending the request failed: {error:?}"),
+        Failure::Response(RxError::ConsecutiveTimeout) => {
+            "The response stopped before its end".into()
+        }
+        Failure::Response(error) => format!("The response is damaged: {error:?}"),
+        Failure::EarlyResponse(_) => {
+            if let [0x7f, _, nrc] = response {
+                let nrc = Nrc::from_code(*nrc);
+                return Outcome::Negative {
+                    code: nrc.code(),
+                    name: nrc_name(nrc),
+                };
+            }
+            "The ECU answered before the request was complete".into()
+        }
+        Failure::Overflow => "Too many frames arrived at once".into(),
+        Failure::Send(reason) => format!("The adapter did not send the request: {reason}"),
+        Failure::Cancelled(reason) => reason.clone(),
+    })
+}
+
 /// The diagnostics controller: UDS client, virtual ECU and history.
 pub struct Diagnostics {
     addressing: LinkAddressing,
@@ -646,8 +808,7 @@ pub struct Diagnostics {
     now: Duration,
     history: VecDeque<HistoryEntry>,
     next_number: u64,
-    allow_state_changing: bool,
-    allow_raw: bool,
+    access: Access,
 }
 
 impl Default for Diagnostics {
@@ -671,8 +832,7 @@ impl Diagnostics {
             now: Duration::ZERO,
             history: VecDeque::new(),
             next_number: 1,
-            allow_state_changing: false,
-            allow_raw: false,
+            access: Access::default(),
         }
     }
 
@@ -693,23 +853,23 @@ impl Diagnostics {
     /// Whether state-changing requests are authorized.
     #[must_use]
     pub fn allow_state_changing(&self) -> bool {
-        self.allow_state_changing
+        self.access.state_changing
     }
 
     /// Sets the state-changing authorization (off by default).
     pub fn set_allow_state_changing(&mut self, allow: bool) {
-        self.allow_state_changing = allow;
+        self.access.state_changing = allow;
     }
 
     /// Whether unmodelled raw services are authorized.
     #[must_use]
     pub fn allow_raw(&self) -> bool {
-        self.allow_raw
+        self.access.raw
     }
 
     /// Sets the raw-service authorization (off by default).
     pub fn set_allow_raw(&mut self, allow: bool) {
-        self.allow_raw = allow;
+        self.access.raw = allow;
     }
 
     /// Current ECU session.
@@ -723,7 +883,7 @@ impl Diagnostics {
     /// so the editor can warn before anything is attempted.
     #[must_use]
     pub fn blocked_reason(&self, request: &Request) -> Option<String> {
-        (!self.authorization().permits(request)).then(|| blocked_message(request))
+        self.access.blocked_reason(request)
     }
 
     /// Configured DIDs with their current data.
@@ -761,24 +921,15 @@ impl Diagnostics {
         self.history.clear();
     }
 
-    fn authorization(&self) -> Authorization {
-        let mut auth = Authorization::read_only();
-        if self.allow_state_changing {
-            auth = auth.with_state_changing();
-        }
-        if self.allow_raw {
-            auth = auth.with_raw();
-        }
-        auth
-    }
-
     /// Sends the form request.
+    #[cfg(test)]
     pub fn submit_form(&mut self, form: &FormState) -> Result<u64, InputError> {
         let request = form.build()?;
         Ok(self.submit(request))
     }
 
     /// Parses `text` as hex bytes and sends it as a raw request.
+    #[cfg(test)]
     pub fn submit_raw(&mut self, text: &str) -> Result<u64, InputError> {
         let request = request_from_bytes(&parse_hex_bytes(text)?)?;
         Ok(self.submit(request))
@@ -792,11 +943,14 @@ impl Diagnostics {
         let config = self.client.config().clone();
         let mut entry = HistoryEntry {
             number,
+            link: None,
             service: service_name(&request),
             sid: request.sid(),
             request_bytes: request.encode(config.max_payload).unwrap_or_default(),
             response_bytes: Vec::new(),
             outcome: Outcome::Failed("not run".into()),
+            dtcs: Vec::new(),
+            first_reply: None,
             elapsed: Duration::ZERO,
             p2: config.p2,
             p2_star: config.p2_star,
@@ -807,15 +961,77 @@ impl Diagnostics {
         self.now += Duration::from_millis(5);
         let outcome = self.exchange(request, &mut entry);
         entry.outcome = outcome;
+        self.push(entry);
+        number
+    }
+
+    fn push(&mut self, entry: HistoryEntry) {
         if self.history.len() >= HISTORY_LIMIT {
             self.history.pop_front();
         }
         self.history.push_back(entry);
+    }
+
+    /// Records a request to the measurement bus without any frames.
+    pub fn record_unsent(&mut self, request: &Request, route: Route, outcome: Outcome) -> u64 {
+        let number = self.next_number;
+        self.next_number += 1;
+        self.push(HistoryEntry {
+            number,
+            link: Some(link_label(route)),
+            service: service_name(request),
+            sid: request.sid(),
+            request_bytes: request.encode(DEFAULT_MAX_PAYLOAD).unwrap_or_default(),
+            response_bytes: Vec::new(),
+            outcome,
+            dtcs: Vec::new(),
+            first_reply: None,
+            elapsed: Duration::ZERO,
+            p2: Duration::ZERO,
+            p2_star: Duration::ZERO,
+            pending_count: 0,
+            frames: Vec::new(),
+            frames_dropped: 0,
+        });
+        number
+    }
+
+    /// Records a finished request of the measurement bus.
+    pub fn record_report(&mut self, report: &Report) -> u64 {
+        let outcome = match &report.result {
+            Ok(None) => Outcome::Suppressed,
+            Ok(Some(response)) => outcome_of(response),
+            Err(failure) => describe_failure(failure, &report.response_bytes),
+        };
+        let number = self.record_unsent(&report.request, report.route, outcome);
+        if let Some(entry) = self.history.back_mut() {
+            entry.response_bytes.clone_from(&report.response_bytes);
+            if let Ok(Some(response)) = &report.result {
+                entry.dtcs = dtc_list(response);
+            }
+            entry.first_reply = report.first_response;
+            entry.elapsed = report.elapsed.unwrap_or_default();
+            entry.pending_count = report.pending;
+            entry.frames = report
+                .frames
+                .iter()
+                .map(|frame| TransportFrame {
+                    direction: match frame.direction {
+                        EventDirection::Tx => Direction::Tx,
+                        EventDirection::Rx => Direction::Rx,
+                    },
+                    at: frame.at.unwrap_or_default(),
+                    id: frame.frame.id().raw(),
+                    data: frame.frame.data().to_vec(),
+                })
+                .collect();
+            entry.frames_dropped = report.omitted;
+        }
         number
     }
 
     fn exchange(&mut self, request: Request, entry: &mut HistoryEntry) -> Outcome {
-        let auth = self.authorization();
+        let auth = self.access.authorization();
         let proposal = match self.client.begin(&auth, request.clone(), self.now) {
             Ok(proposal) => proposal,
             Err(UdsError::NotAuthorized { .. }) => {
@@ -831,11 +1047,10 @@ impl Diagnostics {
                 entry.pending_count = done.pending_count;
                 match &done.response {
                     None => Outcome::Suppressed,
-                    Some(Response::Negative { nrc, .. }) => Outcome::Negative {
-                        code: nrc.code(),
-                        name: nrc_name(*nrc),
-                    },
-                    Some(response) => Outcome::Positive(describe_response(response)),
+                    Some(response) => {
+                        entry.dtcs = dtc_list(response);
+                        outcome_of(response)
+                    }
                 }
             }
             Ok(None) => Outcome::Failed("exchange ended without a result".into()),
@@ -1245,6 +1460,17 @@ mod tests {
     }
 
     #[test]
+    fn dtcs_are_named_and_their_status_is_explained() {
+        assert_eq!(dtc_label(0x012345), "P0123-45");
+        assert_eq!(dtc_label(0xc10028), "U0100-28");
+        assert_eq!(dtc_status_text(0x09), "failed now, confirmed");
+        assert_eq!(dtc_status_text(0), "no bit set");
+        let mut diag = Diagnostics::new();
+        diag.submit_raw("19 02 08").unwrap();
+        assert_eq!(diag.history()[0].dtcs.len(), 3);
+    }
+
+    #[test]
     fn suppressed_tester_present_has_no_response() {
         let mut diag = Diagnostics::new();
         diag.submit_raw("3E 80").unwrap();
@@ -1290,11 +1516,14 @@ mod tests {
     fn frame_list_per_entry_is_bounded() {
         let mut entry = HistoryEntry {
             number: 1,
+            link: None,
             service: "x",
             sid: 0,
             request_bytes: vec![],
             response_bytes: vec![],
             outcome: Outcome::Suppressed,
+            dtcs: vec![],
+            first_reply: None,
             elapsed: Duration::ZERO,
             p2: Duration::ZERO,
             p2_star: Duration::ZERO,

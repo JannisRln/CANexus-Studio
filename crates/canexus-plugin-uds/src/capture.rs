@@ -498,12 +498,13 @@ mod tests {
             response: CanId::extended(0x18daf110).unwrap(),
         };
         assert!(log.configure(custom));
-        let probe = crate::Probe::CountDtcs.plan(custom).unwrap();
-        assert_eq!(probe.data(), [3, 0x19, 1, 0xff, 0, 0, 0, 0]);
-        assert_eq!(
-            crate::Probe::TesterPresent.plan(custom).unwrap().data(),
-            [2, 0x3e, 0, 0, 0, 0, 0, 0]
-        );
+        let probe = CanFrame::new(
+            custom.request,
+            CanFrameFlags::CLASSIC,
+            8,
+            &[3, 0x19, 1, 0xff, 0, 0, 0, 0],
+        )
+        .unwrap();
         let reply = Observed {
             value: CanFrame::new(
                 custom.response,

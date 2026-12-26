@@ -1163,9 +1163,8 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => {
-                if !uds_live::show(ui, self.raw_snapshot, self.tx.as_ref()) {
-                    self.diagnostics.show(ui);
-                }
+                self.diagnostics
+                    .show(ui, self.raw_snapshot, self.tx.as_ref());
             }
             Panel::Canopen => self.canopen.show(
                 ui,

@@ -55,7 +55,8 @@ pub struct Exchange {
     pub omitted: usize,
 }
 
-fn elapsed(start: EventTimestamp, end: EventTimestamp) -> Option<u64> {
+/// Bus time between two captured frames of one clock.
+pub(crate) fn elapsed(start: EventTimestamp, end: EventTimestamp) -> Option<u64> {
     if start.origin != end.origin || end.delta_ticks(start)? < 0 {
         return None;
     }
