@@ -74,6 +74,14 @@ impl Format {
         }
     }
 
+    /// Longest request that needs only one frame.
+    pub(crate) const fn single_capacity(self) -> usize {
+        match self {
+            Self::Classic => 7,
+            Self::Fd { .. } => 62,
+        }
+    }
+
     const fn max_dlc(self) -> u8 {
         match self {
             Self::Classic => 8,
@@ -99,6 +107,11 @@ pub fn keep_alive_frame(route: Route, format: Format) -> Option<CanFrame> {
     let mut data = [0xcc; 8];
     data[..3].copy_from_slice(&KEEP_ALIVE);
     CanFrame::new(route.request, format.flags(), 8, &data).ok()
+}
+
+/// Whether this is a TesterPresent without an answer.
+pub(crate) fn is_keep_alive(frame: &CanFrame) -> bool {
+    frame.data().starts_with(&KEEP_ALIVE)
 }
 
 /// Whether `seen` is the echo of `own`. The controller sets the error state
@@ -130,6 +143,8 @@ pub enum Failure {
     Overflow,
     /// The adapter did not send a frame.
     Send(String),
+    /// A request to all ECUs has to fit one frame.
+    NotSingleFrame,
     /// Ended by the host.
     Cancelled(String),
 }
@@ -192,6 +207,8 @@ pub enum Progress {
     Waiting { pending: u8 },
     /// Response bytes received.
     Receiving { received: usize, total: usize },
+    /// Waiting for further ECUs after this many have started to answer.
+    Collecting { ecus: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -243,6 +260,30 @@ impl ActiveRequest {
         did_lengths: Vec<(u16, usize)>,
         now: Duration,
     ) -> Result<Self, Failure> {
+        if route.request == route.response {
+            return Err(Failure::Request(TxError::InvalidConfig));
+        }
+        Self::prepare(
+            route,
+            format,
+            request,
+            authorization,
+            timeout,
+            did_lengths,
+            now,
+        )
+    }
+
+    /// [`Self::begin`] for any route.
+    pub(crate) fn prepare(
+        route: Route,
+        format: Format,
+        request: Request,
+        authorization: &Authorization,
+        timeout: Duration,
+        did_lengths: Vec<(u16, usize)>,
+        now: Duration,
+    ) -> Result<Self, Failure> {
         let mut client = Client::new(
             ClientConfig {
                 p2: timeout,
@@ -259,9 +300,7 @@ impl ActiveRequest {
             .begin(authorization, request.clone(), now)
             .map_err(Failure::Uds)?
             .bytes;
-        let link = link(route, format)
-            .filter(|_| route.request != route.response)
-            .ok_or(Failure::Request(TxError::InvalidConfig))?;
+        let link = link(route, format).ok_or(Failure::Request(TxError::InvalidConfig))?;
         let sender = SendTransfer::new(
             TxConfig {
                 link,
@@ -307,6 +346,25 @@ impl ActiveRequest {
             clock: now,
             report: None,
         })
+    }
+
+    /// Continues with the answer to a request that `echo` has sent already.
+    pub(crate) fn already_sent(
+        mut self,
+        echo: &Observed<CanFrame>,
+        now: Duration,
+    ) -> Result<Self, Failure> {
+        self.sender = None;
+        self.client.confirm_sent(now).map_err(Failure::Uds)?;
+        self.start = Some(echo.timestamp);
+        self.request_end = Some(echo.timestamp);
+        self.keep(echo);
+        Ok(self)
+    }
+
+    /// Whether the first frame of the request was captured.
+    pub(crate) fn on_bus(&self) -> bool {
+        self.start.is_some()
     }
 
     /// The route of this request.
@@ -371,7 +429,7 @@ impl ActiveRequest {
         });
     }
 
-    fn fail(&mut self, failure: Failure) {
+    pub(crate) fn fail(&mut self, failure: Failure) {
         // A captured but unusable response stays visible.
         let raw = match &failure {
             Failure::Uds(UdsError::Mismatch { raw, .. } | UdsError::Malformed { raw, .. })
@@ -491,7 +549,7 @@ impl ActiveRequest {
                     return;
                 }
             }
-            if self.start.is_some() && !event.value.data().starts_with(&KEEP_ALIVE) {
+            if self.start.is_some() && !is_keep_alive(&event.value) {
                 self.fail(Failure::OtherSender);
             }
         } else if id == self.route.response

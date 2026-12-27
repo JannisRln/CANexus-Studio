@@ -700,6 +700,10 @@ pub fn link_label(route: Route) -> String {
             format!("{:03X}", id.raw())
         }
     };
+    if route.is_functional() {
+        let (channel, id) = (route.channel.get() + 1, id(route.request));
+        return format!("CAN {channel} · {id} → all ECUs");
+    }
     format!(
         "CAN {} · {} → {}",
         route.channel.get() + 1,
@@ -758,6 +762,10 @@ pub fn dtc_status_text(status: u8) -> String {
     }
 }
 
+/// Refusal of a functional request with several frames.
+pub(crate) const NOT_SINGLE_FRAME: &str =
+    "A request to all ECUs has to fit one frame: up to 7 bytes, or 62 with CAN FD";
+
 fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
     if let Some(did) = unknown_did_length(failure) {
         return Outcome::Positive(format!(
@@ -768,6 +776,7 @@ fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
     Outcome::Failed(match failure {
         Failure::Uds(UdsError::P2Timeout) => "The ECU did not answer in time".into(),
         Failure::Uds(error) => describe_error(error),
+        Failure::NotSingleFrame => NOT_SINGLE_FRAME.into(),
         Failure::NotOnBus => "The request was not seen on the bus. Check wiring, termination, \
                               bit rate and whether the ECU is on."
             .into(),
@@ -1005,6 +1014,9 @@ impl Diagnostics {
         let outcome = match &report.result {
             Ok(None) => Outcome::Suppressed,
             Ok(Some(response)) => outcome_of(response),
+            Err(Failure::Uds(UdsError::P2Timeout)) if report.route.is_functional() => {
+                Outcome::Failed("No ECU answered in time".into())
+            }
             Err(failure) => describe_failure(failure, &report.response_bytes),
         };
         let number = self.record_unsent(&report.request, report.route, outcome);

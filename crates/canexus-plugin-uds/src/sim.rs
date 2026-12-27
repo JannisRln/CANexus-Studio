@@ -2,7 +2,8 @@
 //!
 //! It joins the headless [`VirtualServer`] with real ISO-TP state machines.
 //! The host supplies time, delivers the frames of the bus and sends what
-//! [`SimulatedEcu::poll`] returns. It never opens a device.
+//! [`SimulatedEcu::poll`] returns. It never opens a device. It also answers
+//! functional requests to all ECUs.
 
 use crate::Route;
 use canexus_core::{
@@ -10,9 +11,10 @@ use canexus_core::{
     uds::{SessionType, VirtualServer, DEFAULT_MAX_PAYLOAD},
 };
 use canexus_plugin_isotp::{
+    decode,
     receive::{FlowPoll, ReceiveTransfer, RxConfig, RxEvent},
     transmit::{Padding, Poll, SendTransfer, Status, TxConfig, TxLink},
-    Addressing, SeparationTime,
+    Addressing, Pci, SeparationTime,
 };
 use std::{collections::VecDeque, time::Duration};
 
@@ -104,6 +106,16 @@ impl SimulatedEcu {
 
     /// Delivers one frame of the ECU's channel.
     pub fn on_frame(&mut self, frame: &CanFrame, now: Duration) {
+        let functional = Route::all_ecus(self.route.channel, self.route.request.is_extended());
+        if functional.is_some_and(|all| all.request == frame.id()) {
+            if let Ok(Pci::Single(request)) = decode(frame, Addressing::Normal) {
+                if self.tx.is_none() {
+                    self.follow_format(frame, now);
+                }
+                self.handle(request, true, now);
+            }
+            return;
+        }
         if frame.id() != self.route.request {
             return;
         }
@@ -114,18 +126,7 @@ impl SimulatedEcu {
                 Err(_) => self.tx = None,
             }
         }
-        let flags = CanFrameFlags {
-            error_state_indicator: false,
-            ..frame.flags()
-        };
-        if flags != self.flags {
-            let Some(link) = link(self.route, flags) else {
-                return;
-            };
-            self.flags = flags;
-            self.link = link;
-            self.reset_receiver(now);
-        }
+        self.follow_format(frame, now);
         let request = match self.rx.on_frame(frame, now) {
             Ok(RxEvent::Complete(data)) => data.to_vec(),
             Ok(_) => return,
@@ -140,13 +141,36 @@ impl SimulatedEcu {
             }
         };
         self.reset_receiver(now);
+        self.handle(&request, false, now);
+    }
+
+    /// Answers go out in the format of `frame`.
+    fn follow_format(&mut self, frame: &CanFrame, now: Duration) {
+        let flags = CanFrameFlags {
+            error_state_indicator: false,
+            ..frame.flags()
+        };
+        if flags != self.flags {
+            if let Some(link) = link(self.route, flags) {
+                self.flags = flags;
+                self.link = link;
+                self.reset_receiver(now);
+            }
+        }
+    }
+
+    fn handle(&mut self, request: &[u8], functional: bool, now: Duration) {
         self.expire_session(now);
         self.last_request = now;
         if self.replies.len() >= REPLY_LIMIT {
             return;
         }
         let mut due = now + LATENCY;
-        for reply in self.server.handle_at(&request, now) {
+        for reply in self.server.handle_at(request, now) {
+            // An ECU stays silent if a request to all does not concern it.
+            if functional && matches!(reply[..], [0x7f, _, 0x11 | 0x12 | 0x31 | 0x7e | 0x7f]) {
+                continue;
+            }
             let pending = matches!(reply[..], [0x7f, _, 0x78]);
             self.replies.push_back((due, reply));
             if pending {

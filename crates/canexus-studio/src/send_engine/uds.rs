@@ -1,6 +1,6 @@
 //! UDS requests of the Diagnostics panel on the shared transmit scheduler.
 //!
-//! One request runs at a time. [`ActiveRequest`] owns the protocol; this file
+//! One request runs at a time. [`Conversation`] owns the protocol; this file
 //! turns its proposals into one-shot jobs and reports their confirmations.
 //! The worker holds a service operation while a request runs and another one
 //! while a session is kept active (see [`crate::tx_service`]).
@@ -12,7 +12,8 @@ use canexus_core::{
     uds::{self, Authorization, KeepAlive, KeepAliveAction, SessionType},
 };
 use canexus_plugin_uds::{
-    session::{keep_alive_frame, ActiveRequest, Failure, Format, Progress, Report},
+    conversation::{Conversation, DidLengths},
+    session::{keep_alive_frame, Failure, Format, Progress, Report},
     Route,
 };
 use std::{sync::Arc, time::Duration};
@@ -47,7 +48,8 @@ pub(crate) enum Phase {
     Active(Progress),
     /// Nothing was sent.
     Refused(String),
-    Done(Arc<Report>),
+    /// One result per answering ECU, never empty.
+    Done(Arc<[Report]>),
 }
 
 /// Snapshot for the panel.
@@ -77,7 +79,7 @@ impl Status {
 }
 
 struct Active {
-    request: ActiveRequest,
+    request: Conversation,
     /// The unconfirmed frame.
     job: Option<JobId>,
 }
@@ -93,7 +95,7 @@ struct Kept {
 pub(super) struct Controller {
     active: Option<Active>,
     kept: Option<Kept>,
-    lengths: Vec<(Route, u16, usize)>,
+    lengths: DidLengths,
     status: Status,
     dirty: bool,
 }
@@ -133,19 +135,13 @@ impl Controller {
         if self.active.is_some() {
             return;
         }
-        let lengths = self
-            .lengths
-            .iter()
-            .filter(|(route, ..)| *route == request.route)
-            .map(|(_, did, length)| (*did, *length))
-            .collect();
-        match ActiveRequest::begin(
+        match Conversation::begin(
             request.route,
             request.format,
             request.request,
             &request.authorization,
             request.timeout,
-            lengths,
+            self.lengths.clone(),
             now,
         ) {
             Ok(active) => {
@@ -159,6 +155,9 @@ impl Controller {
             }
             Err(Failure::Uds(error)) => {
                 self.refuse(request.ticket, &crate::diagnostics::describe_error(&error));
+            }
+            Err(Failure::NotSingleFrame) => {
+                self.refuse(request.ticket, crate::diagnostics::NOT_SINGLE_FRAME);
             }
             Err(error) => self.refuse(request.ticket, &format!("{error:?}")),
         }
@@ -257,7 +256,7 @@ impl Controller {
     /// Publishes the progress, or the result of a finished request.
     fn settle(&mut self, scheduler: &mut TxScheduler, now: Duration) {
         let Some(active) = &self.active else { return };
-        if active.request.report().is_none() {
+        if !active.request.finished() {
             let phase = Phase::Active(active.request.progress());
             self.dirty |= self.status.phase != phase;
             self.status.phase = phase;
@@ -269,10 +268,11 @@ impl Controller {
         if let Some(job) = active.job {
             scheduler.withdraw_job(job);
         }
-        if let Some(report) = active.request.into_report() {
-            self.learn(&report, now);
-            self.status.phase = Phase::Done(Arc::new(report));
+        let reports = active.request.into_reports();
+        for report in reports.iter().filter(|r| !r.route.is_functional()) {
+            self.learn(report, now);
         }
+        self.status.phase = Phase::Done(reports.into());
         self.dirty = true;
     }
 
@@ -463,9 +463,9 @@ mod tests {
             );
         }
 
-        fn report(&self) -> Arc<Report> {
+        fn report(&self) -> Report {
             match &self.engine.uds_status().phase {
-                Phase::Done(report) => Arc::clone(report),
+                Phase::Done(reports) => reports[0].clone(),
                 phase => panic!("{phase:?}"),
             }
         }

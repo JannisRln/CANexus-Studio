@@ -6600,9 +6600,10 @@ mod tests {
         };
         send(2, route).unwrap();
         wait_until("the timeout", || matches!(phase(2), Some(Phase::Done(_))));
-        let Some(Phase::Done(report)) = phase(2) else {
+        let Some(Phase::Done(reports)) = phase(2) else {
             unreachable!()
         };
+        let report = &reports[0];
         // The mock has no ECU: the request was on the bus, nobody answered.
         assert!(
             matches!(report.result, Err(Failure::Uds(uds::UdsError::P2Timeout))),

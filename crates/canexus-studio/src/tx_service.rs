@@ -706,7 +706,8 @@ impl TxGate {
             let operation = self.uds.take();
             let completed = matches!(
                 &engine.uds_status().phase,
-                crate::send_engine::uds::Phase::Done(report) if report.result.is_ok()
+                crate::send_engine::uds::Phase::Done(reports)
+                    if reports.iter().all(|report| report.result.is_ok())
             );
             self.end_diagnostic(service, operation, completed);
         }
@@ -2835,7 +2836,7 @@ pub(crate) mod tests {
             .revoke(client, Scope::Session(rig.session), permission);
         rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);
         assert!(!rig.engine.may_dispatch(frames[0].request));
-        assert!(matches!(&rig.engine.uds_status().phase, Phase::Done(r) if r.result.is_err()));
+        assert!(matches!(&rig.engine.uds_status().phase, Phase::Done(r) if r[0].result.is_err()));
         assert!(rig.gate.uds.is_none() && !granted(&rig));
 
         // Revocation ends a kept session as well, with a visible reason.
