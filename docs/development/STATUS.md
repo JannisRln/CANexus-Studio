@@ -1,13 +1,21 @@
 # Implementation status
 
+## DEV-012 / DEV-011 — DBC start values for transmit rows (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `67165b38`. Owned scope: start values in `canexus-core/src/dbc/attributes.rs` and `import.rs`, new rows in `generator_panel.rs` and `send_model.rs`. REQ-TX-023, REQ-TX-005, REQ-DBC-002.
+- Implemented: `DbcSignal::start_value` from `GenSigStartValue`; new rows in the generator and in Transmit use it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
+- Tests: `start_values_are_raw_and_become_physical`, `a_new_row_takes_the_start_values_of_the_dbc`, `a_binding_starts_with_the_start_values_of_the_dbc`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3265 passed, 0 failed, 71 ignored (benchmarks not run). Not looked at on screen; the controls are unchanged.
+- Remaining: CI; a DBC file from a Vector tool.
+
 ## DEV-046 / DEV-008 — Filters for J1939 multi-frame messages in Trace (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `71dfb93c`. Owned scope: `trace_signal_filter.rs`, `trace_filter_groups.rs`, `trace_controls.rs`, `trace_signals.rs`, `j1939_transport.rs`, the row menu in `main.rs`. Last part of work package C; REQ-J1939-008.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `71dfb93c`, PR #586, merged as `67165b38` with 7 of 7 checks passed on `e58cb4c8`. Owned scope: `trace_signal_filter.rs`, `trace_filter_groups.rs`, `trace_controls.rs`, `trace_signals.rs`, `j1939_transport.rs`, the row menu in `main.rs`. Last part of work package C; REQ-J1939-008.
 - Implemented: the signal filter and Pass/Stop rules cover messages of several frames by their last frame. Their signals can be selected and dragged in Trace ([rules and limits](DEV-046-j1939-integration.md#filters-for-multi-frame-messages-in-trace-2026-12-27)).
 - Tests: `filters_cover_finished_messages_by_their_last_frame` (through the history query), `a_finished_message_is_filtered_by_its_value`, `reassembled_signals_are_dragged_with_the_identifier_of_their_message`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3262 passed, 0 failed, 71 ignored (benchmarks not run).
 - Looked at under Xvfb (imported ASC file made for this test, light, compact, Classic): a signal dragged to Graphics, the same signal as a Pass rule. Not seen on screen: the signal filter field, the menu of the semantic profiles, a live measurement, dark theme.
-- Remaining: CI, native Windows check, a real J1939 DBC and recording.
+- Remaining: native Windows check, a real J1939 DBC and recording.
 
 ## DEV-046 / DEV-011 — Signals of J1939 multi-frame messages in Graphics and Numeric (2026-12-27)
 

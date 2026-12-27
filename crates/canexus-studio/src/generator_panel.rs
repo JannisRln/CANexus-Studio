@@ -485,9 +485,12 @@ fn set_request(row: &mut MessageConfig, request: Request) -> Result<(), String> 
     Ok(())
 }
 
-/// Neutral start value: physical zero, else the nearest declared limit, else
-/// raw zero. Always a value the signal can encode.
+/// Start value of the DBC, else a neutral one: physical zero, else the nearest
+/// declared limit, else raw zero. Always a value the signal can encode.
 fn initial_value(signal: &DbcSignal) -> f64 {
+    if let Some(value) = signal.start_value {
+        return value;
+    }
     let wanted = if signal.minimum < signal.maximum {
         0.0_f64.clamp(signal.minimum, signal.maximum)
     } else {
@@ -504,8 +507,9 @@ fn initial_value(signal: &DbcSignal) -> f64 {
     }
 }
 
-/// Start values of the signals the initial multiplexor values select. Others
-/// get a value when the user selects and sets them.
+/// Start values of the signals the initial multiplexor values select, and of
+/// all with a start value in the DBC. Others get a value when the user selects
+/// and sets them.
 fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
     let values: Vec<f64> = message.signals.iter().map(initial_value).collect();
     let active = message.active_signals(|index| values.get(index).copied());
@@ -514,7 +518,9 @@ fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
         .iter()
         .zip(values)
         .zip(active)
-        .filter(|((_, value), active)| *active && value.is_finite())
+        .filter(|((signal, value), active)| {
+            (*active || signal.start_value.is_some()) && value.is_finite()
+        })
         .map(|((signal, value), _)| (signal.name.clone(), value))
         .collect()
 }
@@ -799,6 +805,42 @@ BO_ 300 Offset: 1 E
         let row = &widget.config.messages[0];
         let value = LiveValue::of(row, project.resolve(row).as_ref()).unwrap();
         assert_eq!(value.frame.data()[..2], [0, 7]);
+    }
+
+    #[test]
+    fn a_new_row_takes_the_start_values_of_the_dbc() {
+        let text = format!(
+            "{DBC}BA_DEF_ SG_ \"GenSigStartValue\" INT 0 0;\n\
+             BA_ \"GenSigStartValue\" SG_ 100 Sel 1;\n\
+             BA_ \"GenSigStartValue\" SG_ 100 A 5;\n"
+        );
+        let mut dbcs = slots(1);
+        let path = Path::new("/p/dbc/bus.dbc").to_path_buf();
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "bus".into(), Some(path), &text, false).unwrap();
+        dbcs[0].entry = Arc::new(entry);
+        let project = project(&dbcs);
+        let mut widget = GeneratorWidget::default();
+        act(
+            &mut widget,
+            &project,
+            &Action::AddDbc(project.choices()[0].key.clone()),
+        );
+        let data = |widget: &GeneratorWidget| {
+            let row = &widget.config.messages[0];
+            let value = LiveValue::of(row, project.resolve(row).as_ref()).unwrap();
+            value.frame.data()[..2].to_vec()
+        };
+        // The multiplexor selects B, which has no start value.
+        assert_eq!(data(&widget), [1, 0]);
+        // A keeps its start value until the multiplexor selects it.
+        let id = widget.config.messages[0].id.clone();
+        act(
+            &mut widget,
+            &project,
+            &Action::SignalValue(id, "Sel".into(), 0.0),
+        );
+        assert_eq!(data(&widget), [0, 5]);
     }
 
     #[test]

@@ -35,7 +35,7 @@ use crate::{
         attributes::{
             self, AttributeIssue, AttributeStatement, DbcAttributeDefinition, DbcAttributeScope,
             DbcAttributeValue, CYCLE_TIME_ATTRIBUTE, FRAME_FORMAT_ATTRIBUTE,
-            MAX_ATTRIBUTE_DEFINITIONS, PROTOCOL_ATTRIBUTE,
+            MAX_ATTRIBUTE_DEFINITIONS, PROTOCOL_ATTRIBUTE, START_VALUE_ATTRIBUTE,
         },
         signal::{
             DbcByteOrder, DbcDecodeError, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness,
@@ -173,6 +173,10 @@ pub struct DbcSignal {
     pub multiplex: Option<DbcMultiplexCondition>,
     /// Value labels sorted by raw value, without duplicates.
     pub value_table: Vec<DbcValueEntry>,
+    /// Physical start value from `GenSigStartValue` (assignment or default).
+    /// The attribute holds a raw value; one the signal cannot store, such as
+    /// a fraction for an integer signal, is ignored.
+    pub start_value: Option<f64>,
 }
 
 /// One DBC message and its supported signals.
@@ -903,13 +907,16 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     for (line, text) in comments {
         apply_comment(line, &text, &mut metadata, &mut diagnostics);
     }
-    let attribute_definitions =
+    let (attribute_definitions, start_values) =
         resolve_attributes(attribute_statements, &mut metadata, &mut diagnostics);
 
     let mut definitions = Vec::with_capacity(messages.len());
     for pending in messages {
         let id = pending.id;
-        let message = finish_message(pending, &mut diagnostics);
+        let mut message = finish_message(pending, &mut diagnostics);
+        for signal in &mut message.signals {
+            signal.start_value = start_values.physical(id, signal);
+        }
         definitions.push((id, message));
     }
     let source = DbcSource::new(id, enabled, definitions).map_err(|_| DbcImportError {
@@ -1710,6 +1717,7 @@ fn parse_signal(line: &str) -> Result<(DbcSignal, Marker, bool), DbcImportErrorK
             is_multiplexor: false,
             multiplex: None,
             value_table: Vec::new(),
+            start_value: None,
         },
         marker,
         out_of_frame,
@@ -1856,13 +1864,41 @@ fn report_attribute(
     diagnostics.push(line, message, name, None, DbcSeverity::Warning, kind);
 }
 
-/// Resolves definitions, then defaults, then message assignments, independent
-/// of their order in the file. Returns the valid definitions.
+/// Raw `GenSigStartValue` numbers of one file.
+#[derive(Default)]
+struct StartValues {
+    assigned: HashMap<CanId, HashMap<String, f64>>,
+    default: Option<f64>,
+}
+
+impl StartValues {
+    /// Physical start value of `signal`, if it can store the raw one. Its
+    /// value type must be final.
+    fn physical(&self, id: CanId, signal: &DbcSignal) -> Option<f64> {
+        let assigned = self.assigned.get(&id);
+        let raw = assigned
+            .and_then(|signals| signals.get(&signal.name).copied())
+            .or(self.default)?;
+        if signal.layout.value_type() == DbcValueType::Integer && raw.fract() != 0.0 {
+            return None;
+        }
+        let physical = signal.conversion.convert_float(raw);
+        signal
+            .layout
+            .physical_to_raw(signal.conversion, physical)
+            .is_ok()
+            .then_some(physical)
+    }
+}
+
+/// Resolves definitions, then defaults, then message and signal assignments,
+/// independent of their order in the file. Returns the valid definitions and
+/// the start values of signals.
 fn resolve_attributes(
     statements: Vec<(usize, AttributeStatement)>,
     metadata: &mut HashMap<CanId, DbcMessageMetadata>,
     diagnostics: &mut Diagnostics,
-) -> Vec<DbcAttributeDefinition> {
+) -> (Vec<DbcAttributeDefinition>, StartValues) {
     let mut definitions: Vec<DbcAttributeDefinition> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut rest = Vec::new();
@@ -1929,13 +1965,15 @@ fn resolve_attributes(
                 name,
                 scope,
                 message,
+                signal,
                 value,
-            } => assignments.push((line, name, scope, message, value)),
+            } => assignments.push((line, name, scope, message, signal, value)),
             AttributeStatement::Definition { .. } | AttributeStatement::Ignored => {}
         }
     }
     let mut protocol = None;
-    for (line, name, scope, message, value) in assignments {
+    let mut start_values = StartValues::default();
+    for (line, name, scope, message, signal, value) in assignments {
         let definition = by_name
             .get(&name)
             .map(|&index| &definitions[index])
@@ -1959,6 +1997,17 @@ fn resolve_attributes(
         };
         if scope == DbcAttributeScope::Network && name == PROTOCOL_ATTRIBUTE && protocol.is_none() {
             protocol = Some(checked);
+            continue;
+        }
+        if let Some(signal) = signal {
+            // Other signal attributes are checked only. The first value counts.
+            if let Some((id, raw)) = message
+                .filter(|_| name == START_VALUE_ATTRIBUTE)
+                .zip(attributes::start_value(&checked))
+            {
+                let signals = start_values.assigned.entry(id).or_default();
+                signals.entry(signal).or_insert(raw);
+            }
             continue;
         }
         // Only message values are retained; other scopes are checked only.
@@ -2013,7 +2062,9 @@ fn resolve_attributes(
                 protocol,
             );
     }
-    definitions
+    start_values.default =
+        default(DbcAttributeScope::Signal, START_VALUE_ATTRIBUTE).and_then(attributes::start_value);
+    (definitions, start_values)
 }
 
 fn directive(line: &str, name: &str) -> bool {

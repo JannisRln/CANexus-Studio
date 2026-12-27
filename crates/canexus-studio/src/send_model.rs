@@ -64,13 +64,18 @@ pub struct DbcBinding {
 }
 
 impl DbcBinding {
-    /// Creates a binding whose values are the physical value of raw zero.
+    /// Creates a binding with the start values of the DBC, else raw zero.
     #[must_use]
     pub fn new(source: String, can_id: CanId, message: Arc<DbcMessage>) -> Self {
         let values = message
             .signals
             .iter()
-            .map(|signal| (signal.name.clone(), default_physical(signal)))
+            .map(|signal| {
+                let value = signal
+                    .start_value
+                    .unwrap_or_else(|| default_physical(signal));
+                (signal.name.clone(), value)
+            })
             .collect();
         Self {
             source,
@@ -625,6 +630,16 @@ mod tests {
         assert!(failed.frame.is_err());
         set(&mut binding, "Throttle", f64::NAN);
         assert!(preview(&binding, CanFrameFlags::CLASSIC).frame.is_err());
+    }
+
+    #[test]
+    fn a_binding_starts_with_the_start_values_of_the_dbc() {
+        let plain = demo_binding("FdSensorBlock");
+        let mut message = (*plain.message).clone();
+        message.signals[0].start_value = Some(165.0);
+        let binding = DbcBinding::new(plain.source, plain.can_id, Arc::new(message));
+        assert_eq!(binding.values[0].1, 165.0);
+        assert_eq!(binding.values[1..], plain.values[1..]);
     }
 
     #[test]

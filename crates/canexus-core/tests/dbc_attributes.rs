@@ -274,3 +274,68 @@ fn quoted_semicolons_and_escapes_stay_inside_string_values() {
         DbcAttributeValue::Text("a;b \"c\"".into())
     );
 }
+
+fn start_values(attributes: &str) -> Vec<(String, Option<f64>)> {
+    let text = format!(
+        "VERSION \"\"\n\nBU_: ECU\n\n\
+         BO_ 256 Climate: 24 ECU\n\
+         \x20SG_ Temperature : 0|8@1+ (0.5,-40) [-40|87] \"C\" ECU\n\
+         \x20SG_ Torque : 8|16@1- (2,0) [0|0] \"Nm\" ECU\n\
+         \x20SG_ Flag : 24|1@1+ (1,0) [0|1] \"\" ECU\n\
+         \x20SG_ Ratio : 32|32@1- (1,0) [0|0] \"\" ECU\n\
+         \x20SG_ Fixed : 64|8@1+ (0,3) [0|0] \"\" ECU\n\n\
+         SIG_VALTYPE_ 256 Ratio : 1;\n{attributes}"
+    );
+    let import = import(&text);
+    assert!(import.diagnostics.is_empty(), "{:?}", import.diagnostics);
+    let message = import.source.message(std_id(0x100)).unwrap();
+    let signals = message.signals.iter();
+    signals.map(|s| (s.name.clone(), s.start_value)).collect()
+}
+
+#[test]
+fn start_values_are_raw_and_become_physical() {
+    let values = |attributes: &str| -> Vec<Option<f64>> {
+        let values = start_values(attributes);
+        values.into_iter().map(|(_, value)| value).collect()
+    };
+    let assigned = "BA_ \"GenSigStartValue\" SG_ 256 Temperature 120;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Temperature 1;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Torque -3;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Flag 2;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Ratio 1.5;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Fixed 1;\n\
+        BA_ \"GenSigStartValue\" SG_ 512 Torque 9;\n\
+        BA_ \"GenSigStartValue\" SG_ 3221225472 Torque 9;\n";
+    let float = "BA_DEF_ SG_ \"GenSigStartValue\" FLOAT 0 0;\n";
+    // The first assignment counts. A flag cannot be 2 and a zero factor
+    // cannot be encoded, so neither has a start value.
+    assert_eq!(
+        values(&format!("{float}{assigned}")),
+        [Some(20.0), Some(-6.0), None, Some(1.5), None]
+    );
+    // The default holds for signals without an assignment, in any order.
+    assert_eq!(
+        values(
+            "BA_ \"GenSigStartValue\" SG_ 256 Torque 7;\n\
+             BA_DEF_DEF_ \"GenSigStartValue\" 1;\n\
+             BA_DEF_ SG_ \"GenSigStartValue\" INT 0 100;\n"
+        ),
+        [Some(-39.5), Some(14.0), Some(1.0), Some(1.0), None]
+    );
+    // An integer signal has no fractional raw value.
+    assert_eq!(
+        values(&format!("{float}BA_DEF_DEF_ \"GenSigStartValue\" 0.5;\n")),
+        [None, None, None, Some(0.5), None]
+    );
+    // Another attribute, another object or text gives no start value.
+    let text = "BA_DEF_ SG_ \"GenSigStartValue\" STRING ;\n\
+        BA_ \"GenSigStartValue\" SG_ 256 Torque \"7\";\n";
+    let message = "BA_DEF_ BO_ \"GenSigStartValue\" INT 0 0;\n\
+        BA_ \"GenSigStartValue\" BO_ 256 7;\n";
+    let other = "BA_DEF_ SG_ \"GenSigInactiveValue\" INT 0 0;\n\
+        BA_ \"GenSigInactiveValue\" SG_ 256 Torque 7;\n";
+    for attributes in ["", text, message, other] {
+        assert_eq!(values(attributes), [None; 5], "{attributes}");
+    }
+}
