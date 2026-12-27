@@ -1,13 +1,20 @@
 # Implementation status
 
+## DEV-025 — Cache of the Windows layout recovery check (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bb4aa96e`; PR opened with this change. Owned scope: `.github/workflows/windows-layout-recovery.yml`.
+- Cause: the check on main after #604 (`a38aa101`) was cancelled after 30 minutes ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/52174184057)). Its build never found a cache, because the key contained its own job name, and took 28 minutes. Three of the recovery cases had passed by then.
+- Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
+- Remaining: CI, which shows whether the cache is found; the check on main.
+
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR opened with this change. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR #605, merged as `bb4aa96e` with 12 of 12 checks passed on `cc4f621c`. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.
 - Implemented: the project setup names each problem with its full path and a remedy; a missing DBC file is replaced or removed there. Files outside the project folder are marked as not portable ([rules](DEV-029-desktop-open-project.md#problems-with-a-remedy-2026-12-27)). Before, the app showed a technical text without the path.
 - Corrected: a missing DBC file could not be replaced by one that was already found in the project folder, such as the renamed file.
 - Checked: relocation, copies, worktrees, missing resources and an unchanged project folder already have tests in `canexus-project` (`loader.rs`, `modular.rs`, `resource_revisions.rs`).
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3390 passed, 0 failed, 73 ignored. Looked at under Xvfb: list with a missing DBC and ELF file; the missing DBC replaced by a renamed file and saved.
-- Remaining: CI, native Windows check.
+- Remaining: native Windows check.
 
 ## DEV-032 — Channel statistics of a recording (2026-12-27)
 
