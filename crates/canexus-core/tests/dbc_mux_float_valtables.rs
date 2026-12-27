@@ -1083,3 +1083,48 @@ fn layout_reports_the_declared_start_bit_and_byte_order() {
         }
     }
 }
+
+#[test]
+fn a_definition_id_changes_with_the_sent_bytes_and_their_meaning_only() {
+    const TEXT: &str = "VERSION \"\"\nBU_: E\nBO_ 100 M: 8 E\n \
+        SG_ Sel M : 0|8@1+ (1,0) [0|1] \"\" E\n \
+        SG_ Speed m0 : 8|16@1+ (0.1,0) [0|255] \"km/h\" E\n \
+        SG_ Load m1 : 8|32@1- (1,0) [0|255] \"\" E\n";
+    let id = |text: &str| message(text, 100).definition_id();
+    let original = id(TEXT);
+    // Saved in projects: a different value here locks every saved DBC row.
+    assert_eq!(original, "7be25461899ca41d");
+    for (from, to) in [
+        ("[0|255] \"km/h\"", "[0|100] \"km/h\""),
+        (
+            "Load m1 : 8|32@1- (1,0) [0|255]",
+            "Load m1 : 8|32@1- (1,0) [5|9]",
+        ),
+    ] {
+        assert_eq!(id(&TEXT.replace(from, to)), original, "{to}");
+    }
+    let mut lines: Vec<_> = TEXT.lines().collect();
+    lines.swap(3, 5);
+    assert_eq!(id(&lines.join("\n")), original, "order of the signals");
+    let mut seen = vec![original];
+    for (from, to) in [
+        ("M: 8 E", "M: 7 E"),
+        ("Speed", "Pace"),
+        ("km/h", "mph"),
+        ("(0.1,0)", "(0.10000000000000002,0)"),
+        ("(0.1,0)", "(0.1,1)"),
+        ("8|16@1+", "9|16@1+"),
+        ("8|16@1+", "8|15@1+"),
+        ("8|16@1+", "8|16@1-"),
+        ("8|16@1+", "8|16@0+"),
+        ("Speed m0", "Speed m2"),
+        ("Speed m0", "Speed"),
+    ] {
+        let text = TEXT.replace(from, to);
+        let changed = id(&text);
+        assert!(!seen.contains(&changed), "{from} to {to}");
+        seen.push(changed);
+    }
+    let float = format!("{TEXT}SIG_VALTYPE_ 100 Load : 1;\n");
+    assert!(!seen.contains(&id(&float)));
+}

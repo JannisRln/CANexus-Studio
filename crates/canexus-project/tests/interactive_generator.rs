@@ -36,6 +36,7 @@ fn config() -> GeneratorConfig {
         dbc: Some(DbcReference {
             path: "config/network.dbc".into(),
             message: "EngineStatus".into(),
+            definition: String::new(),
             signals: BTreeMap::from([("Speed".into(), 12.5)]),
         }),
         waveform: Some(WaveformConfig {

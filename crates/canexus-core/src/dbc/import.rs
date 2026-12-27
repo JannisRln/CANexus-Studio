@@ -29,6 +29,8 @@ use std::{
     time::Duration,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     can::CanId,
     dbc::{
@@ -188,6 +190,64 @@ pub struct DbcMessage {
     pub length: u8,
     /// Signals in source-file order, excluding those rejected by diagnostics.
     pub signals: Vec<DbcSignal>,
+}
+
+/// Hexadecimal digits of a [`DbcMessage::definition_id`].
+pub const DEFINITION_DIGITS: usize = 16;
+
+impl DbcMessage {
+    /// Short fingerprint of everything that decides which bytes the message is
+    /// sent with and what its values mean: length, and for each signal its
+    /// name, bits, type, scaling, unit and multiplexing. The order of the
+    /// signals, limits, value labels and start values do not count. Saved in
+    /// projects, so it must stay stable.
+    #[must_use]
+    pub fn definition_id(&self) -> String {
+        let mut hash = Sha256::new();
+        let mut text = |value: &str| {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value);
+        };
+        text(&self.length.to_string());
+        let mut signals: Vec<_> = self.signals.iter().collect();
+        signals.sort_by(|a, b| a.name.cmp(&b.name));
+        for signal in signals {
+            let layout = signal.layout;
+            text(&signal.name);
+            text(&signal.unit);
+            text(match layout.byte_order() {
+                DbcByteOrder::Intel => "intel",
+                DbcByteOrder::Motorola => "motorola",
+            });
+            text(match (layout.value_type(), layout.signedness()) {
+                (DbcValueType::Integer, DbcSignedness::Unsigned) => "unsigned",
+                (DbcValueType::Integer, DbcSignedness::Signed) => "signed",
+                (DbcValueType::Float32, _) => "float32",
+                (DbcValueType::Float64, _) => "float64",
+            });
+            text(&format!(
+                "{} {} {:x} {:x} {}",
+                layout.start_bit(),
+                layout.bit_length(),
+                signal.conversion.factor().to_bits(),
+                signal.conversion.offset().to_bits(),
+                signal.is_multiplexor
+            ));
+            if let Some(condition) = &signal.multiplex {
+                text(
+                    self.signals
+                        .get(condition.multiplexor)
+                        .map_or("", |multiplexor| &multiplexor.name),
+                );
+                for (first, last) in &condition.ranges {
+                    text(&format!("{first}-{last}"));
+                }
+            }
+        }
+        let digest = hash.finalize();
+        let digits = digest.iter().map(|byte| format!("{byte:02x}"));
+        digits.take(DEFINITION_DIGITS / 2).collect()
+    }
 }
 
 /// A named `VAL_TABLE_` definition.

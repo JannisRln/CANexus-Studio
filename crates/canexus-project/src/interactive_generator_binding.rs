@@ -11,7 +11,10 @@ use std::{
 
 use canexus_core::{
     can::{payload_len_from_dlc, CanFrame, CanFrameFlags, CanId},
-    dbc::{codec::DbcMessageEncodeError, import::DbcMessage},
+    dbc::{
+        codec::DbcMessageEncodeError,
+        import::{DbcMessage, DEFINITION_DIGITS},
+    },
     event::ChannelId,
     protocol_plugin::j1939::request::{RequestEffect, NULL_ADDRESS},
     session::Generation,
@@ -26,12 +29,24 @@ use canexus_core::{
 
 use crate::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
 
+pub(crate) fn is_definition_id(text: &str) -> bool {
+    text.len() == DEFINITION_DIGITS
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Shown for a row whose message is defined differently than accepted.
+pub const DEFINITION_CHANGED: &str = "DBC changed: stop the frame, check its values, then accept";
+
 /// A host-resolved definition from the current verified DBC resource revision.
 /// The host must refuse stale resources rather than fall back to saved bytes.
 pub struct ResolvedDbc {
     pub path: String,
     pub id: CanId,
     pub message: DbcMessage,
+    /// [`DbcMessage::definition_id`] of `message`.
+    pub definition: String,
 }
 
 /// Measurement-local identity and routing snapshot for one widget.
@@ -227,6 +242,9 @@ impl LiveValue {
             return Err("DBC message identity mismatch".into());
         }
         let message = &dbc.message;
+        if dbc.definition != reference.definition {
+            return Err(DEFINITION_CHANGED.into());
+        }
         if let Some(unknown) = reference
             .signals
             .keys()
