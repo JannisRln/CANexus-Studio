@@ -31,9 +31,31 @@ use crate::send_engine::VIRTUAL_CHANNELS;
 
 /// Identifier of one sequence, chosen by the UI.
 pub type SeqId = u64;
-/// Sequences of generator widgets count from here, those of the Transmit
-/// widget from 1.
-pub const FIRST_GENERATOR_SEQUENCE: SeqId = 1 << 63;
+/// Runs of generator sequences have IDs from here on; the sequences of the
+/// Transmit widget count from 1.
+pub const FIRST_GENERATOR_RUN: SeqId = 1 << 62;
+const FIRST_WIDGET_RUN: SeqId = 1 << 63;
+/// Low bits of a run ID with the number of the generator sequence.
+const NUMBER_BITS: u32 = 30;
+const NUMBER_MASK: SeqId = (1 << NUMBER_BITS) - 1;
+
+/// ID of the run a widget starts as its `count`th. Later runs have higher IDs.
+#[must_use]
+pub const fn widget_run(sequence: u32, count: u64) -> SeqId {
+    FIRST_WIDGET_RUN | (count << NUMBER_BITS) | (sequence as SeqId & NUMBER_MASK)
+}
+
+/// ID of the runs triggers start. It is the same each time, because the worker
+/// starts them on its own and the widget must find them.
+#[must_use]
+pub const fn trigger_run(sequence: u32) -> SeqId {
+    FIRST_GENERATOR_RUN | (sequence as SeqId & NUMBER_MASK)
+}
+
+/// Number of the generator sequence a run belongs to.
+fn sequence_number(id: SeqId) -> Option<u32> {
+    (id >= FIRST_GENERATOR_RUN).then_some((id & NUMBER_MASK) as u32)
+}
 
 /// Sequences that may run at the same time.
 pub const MAX_RUNNING_SEQUENCES: usize = 16;
@@ -100,6 +122,8 @@ pub struct SeqStatus {
     pub failure: Option<String>,
     /// Start refusal or other message.
     pub message: Option<String>,
+    /// Engine time of the start or its refusal.
+    pub started: Duration,
 }
 
 /// One entry of the bounded sequence event list.
@@ -169,6 +193,21 @@ impl SequenceHost {
         self.runners.contains_key(&id)
     }
 
+    /// The active run of a generator sequence, whoever started it.
+    #[must_use]
+    pub fn run_of(&self, number: u32) -> Option<SeqId> {
+        let mut runs = self.runners.keys().copied();
+        runs.find(|id| sequence_number(*id) == Some(number))
+    }
+
+    /// Why the start of a sequence was refused.
+    #[must_use]
+    pub fn refusal(&self, id: SeqId) -> Option<&str> {
+        let status = self.status.get(&id)?;
+        let message = status.message.as_deref();
+        message.filter(|_| status.state == SeqState::Refused)
+    }
+
     /// Whether any sequence is executing.
     #[must_use]
     pub fn has_active(&self) -> bool {
@@ -218,6 +257,11 @@ impl SequenceHost {
             self.note(id, "Already running; stop it first", now);
             return;
         }
+        let number = sequence_number(id);
+        if number.is_some_and(|number| self.run_of(number).is_some()) {
+            self.refuse(id, "It is already running", now);
+            return;
+        }
         if self.runners.len() >= MAX_RUNNING_SEQUENCES {
             self.refuse(id, "Too many sequences are running", now);
             return;
@@ -229,7 +273,13 @@ impl SequenceHost {
                 return;
             }
         };
-        self.insert_status(id, SeqStatus::default());
+        self.insert_status(
+            id,
+            SeqStatus {
+                started: now,
+                ..SeqStatus::default()
+            },
+        );
         runner.start(
             now,
             scheduler,
@@ -304,6 +354,7 @@ impl SequenceHost {
             SeqStatus {
                 state: SeqState::Refused,
                 message: Some(message.to_owned()),
+                started: now,
                 ..SeqStatus::default()
             },
         );

@@ -23,7 +23,7 @@ use canexus_core::{
         request::{Request, RequestEffect, RequestError, DEFAULT_PRIORITY, GLOBAL_ADDRESS},
         Pgn,
     },
-    transmit::interactive::InteractiveSnapshot,
+    transmit::{interactive::InteractiveSnapshot, sequence::SequenceDefinition},
 };
 use canexus_project::{
     generator_sequence::{SequenceConfig, SignalReference, SignalSource},
@@ -94,13 +94,15 @@ impl GeneratorHost {
             .is_none_or(MeasurementIdentities::is_empty)
     }
 
-    /// Rows of all generators, for the choice in the trigger form.
+    /// Rows and sequences of all generators, for the choice in the trigger
+    /// form.
     pub(crate) fn trigger_rows(&mut self, sources: &[Source<'_>]) -> Vec<(RowId, String)> {
-        self.triggers.names(sources)
+        self.triggers.names(sources, &mut self.sequences)
     }
 
-    /// Hands the rows that triggers use to the running measurement. Call it
-    /// after drawing, so that edits of this frame are included.
+    /// Hands the rows and sequences that triggers use to the running
+    /// measurement. Call it after drawing, so that edits of this frame are
+    /// included.
     pub(crate) fn publish_trigger_rows(
         &mut self,
         wanted: &BTreeSet<RowId>,
@@ -111,8 +113,15 @@ impl GeneratorHost {
         let (_, snapshot) = tx.interactive_status();
         self.attach(snapshot.as_ref());
         if let (Some(ids), Some(snapshot)) = (&mut self.ids, snapshot) {
-            self.triggers
-                .publish(wanted, sources, project, ids, &snapshot, tx);
+            self.triggers.publish(
+                wanted,
+                sources,
+                project,
+                ids,
+                &mut self.sequences,
+                &snapshot,
+                tx,
+            );
         }
     }
 
@@ -347,6 +356,20 @@ impl Project<'_> {
         })
     }
 
+    /// What a start of the sequence runs now.
+    fn compile(
+        &self,
+        config: &GeneratorConfig,
+        sequence: &SequenceConfig,
+        channels: &BTreeMap<String, ChannelId>,
+    ) -> Result<SequenceDefinition, String> {
+        let frame = |row: &MessageConfig| self.frame(row);
+        let source = |signal: &SignalReference| self.signal_source(signal);
+        sequence
+            .compile(config, channels, frame, source)
+            .map_err(|problem| problem.to_string())
+    }
+
     /// The frame a row sends now.
     fn frame(&self, row: &MessageConfig) -> Result<CanFrame, String> {
         LiveValue::of(row, self.resolve(row).as_ref()).map(|value| value.frame)
@@ -534,14 +557,8 @@ impl GeneratorWidget {
         for id in sequence_starts.iter().filter(|_| !failed) {
             let sequence = self.config.sequences.iter().find(|s| s.id == *id);
             let Some(sequence) = sequence else { continue };
-            self.message = sequence
-                .compile(
-                    &self.config,
-                    &channels,
-                    |row| project.frame(row),
-                    |signal| project.signal_source(signal),
-                )
-                .map_err(|problem| problem.to_string())
+            self.message = project
+                .compile(&self.config, sequence, &channels)
                 .and_then(|definition| runs.start(widget, sequence, definition, &published, tx))
                 .err();
         }
@@ -1601,13 +1618,8 @@ BA_ "GenSigStartValue" SG_ 100 Leaf 9;
         };
         let mut config = GeneratorConfig::default();
         config.messages.push(row);
-        let definition = sequence
-            .compile(
-                &config,
-                &project.channel_ids(),
-                |row| project.frame(row),
-                |signal| project.signal_source(signal),
-            )
+        let definition = project
+            .compile(&config, &sequence, &project.channel_ids())
             .unwrap();
         let ms = Duration::from_millis;
         let received = |at: u64, direction, rpm: f64| {

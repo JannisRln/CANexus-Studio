@@ -1,19 +1,25 @@
-//! Rows of the Interactive Generator that triggers start and stop.
+//! Rows and sequences of the Interactive Generator that triggers start and
+//! stop.
 //!
 //! The capture worker starts them without a UI round trip, so it needs their
-//! current definitions, also of widgets on pages that are not shown. Only rows
-//! a trigger uses are published. This module starts and stops nothing.
+//! current definitions, also of widgets on pages that are not shown. Only what
+//! a trigger uses is published. This module starts and stops nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use canexus_core::{event::ChannelId, transmit::interactive::InteractiveSnapshot};
+use canexus_core::{
+    event::ChannelId,
+    transmit::{interactive::InteractiveSnapshot, sequence::SequenceDefinition},
+};
 use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig};
 use canexus_studio::interactive_generator_host::MeasurementIdentities;
 
-use super::Project;
+use super::{sequences::SequenceRuns, Project};
 use crate::{
     capture::TxLink,
-    send_engine::{FrameDefinition, RowId, FIRST_GENERATOR_ROW},
+    send_engine::{
+        GeneratorDefinition, GeneratorJob, RowId, FIRST_GENERATOR_ROW, FIRST_GENERATOR_SEQUENCE,
+    },
 };
 
 /// Definition of one generator widget of the project.
@@ -31,21 +37,28 @@ pub(crate) struct Source<'a> {
     pub(crate) definition: Definition<'a>,
 }
 
-/// Everything the job of a row depends on.
+/// Everything a job depends on.
 #[derive(Clone, Debug, PartialEq)]
-struct Input {
-    name: String,
-    row: MessageConfig,
-    channel: Option<ChannelId>,
-    /// Definition ID of the DBC message in use.
-    dbc: Option<String>,
+enum Input {
+    Row {
+        name: String,
+        row: Box<MessageConfig>,
+        channel: Option<ChannelId>,
+        /// Definition ID of the DBC message in use.
+        dbc: Option<String>,
+    },
+    Sequence {
+        name: String,
+        start: Result<SequenceDefinition, String>,
+    },
 }
 
-/// Numbers of the rows for triggers, and what the worker knows about them.
+/// Numbers of the rows and sequences for triggers, and what the worker knows
+/// about them.
 #[derive(Default)]
 pub(super) struct TriggerRows {
     /// Never reused, so a trigger cannot end up with another row.
-    numbers: BTreeMap<(String, String), RowId>,
+    rows: BTreeMap<(String, String), RowId>,
     /// Decoded configurations of widgets that are not shown.
     saved: BTreeMap<String, (String, GeneratorConfig)>,
     published: Option<BTreeMap<RowId, Input>>,
@@ -57,10 +70,10 @@ impl TriggerRows {
         self.published = None;
     }
 
-    fn number(&mut self, widget: &str, row: &str) -> RowId {
-        let next = FIRST_GENERATOR_ROW + self.numbers.len() as RowId;
+    fn row_number(&mut self, widget: &str, row: &str) -> RowId {
+        let next = FIRST_GENERATOR_ROW + self.rows.len() as RowId;
         let key = (widget.to_owned(), row.to_owned());
-        *self.numbers.entry(key).or_insert(next)
+        *self.rows.entry(key).or_insert(next)
     }
 
     /// Decodes a saved configuration once; `None` if it is not readable.
@@ -78,65 +91,88 @@ impl TriggerRows {
         Some(config)
     }
 
-    /// Numbers and names of all rows, for the choice in the trigger form.
-    pub(super) fn names(&mut self, sources: &[Source<'_>]) -> Vec<(RowId, String)> {
+    /// Numbers and names of all rows and sequences, for the choice in the
+    /// trigger form.
+    pub(super) fn names(
+        &mut self,
+        sources: &[Source<'_>],
+        runs: &mut SequenceRuns,
+    ) -> Vec<(RowId, String)> {
         let mut names = Vec::new();
         for source in sources {
             let Some(config) = self.decode(source) else {
                 continue;
             };
             for row in &config.messages {
-                names.push((self.number(source.widget, &row.id), label(source, row)));
+                let number = self.row_number(source.widget, &row.id);
+                names.push((number, label(source, &row.name)));
+            }
+            for sequence in &config.sequences {
+                let number = sequence_number(runs, source.widget, &sequence.id);
+                names.push((
+                    number,
+                    format!("{} (sequence)", label(source, &sequence.name)),
+                ));
             }
         }
         names
     }
 
-    /// Hands the current definitions of the rows in `wanted` to the worker.
+    /// Hands the current definitions of the jobs in `wanted` to the worker.
     ///
-    /// Call it once per frame after drawing. Rows that no longer exist are
-    /// left out, so the worker refuses to start them.
+    /// Call it once per frame after drawing. Rows and sequences that no longer
+    /// exist are left out, so the worker refuses to start them.
+    #[allow(clippy::too_many_arguments)] // Flat measurement context, one call site.
     pub(super) fn publish(
         &mut self,
         wanted: &BTreeSet<RowId>,
         sources: &[Source<'_>],
         project: &Project<'_>,
         ids: &mut MeasurementIdentities,
+        runs: &mut SequenceRuns,
         snapshot: &InteractiveSnapshot,
         tx: &TxLink,
     ) {
         if snapshot.closed {
             return;
         }
-        let table = tx.generator_rows();
-        let used: BTreeMap<(String, String), RowId> = self
-            .numbers
-            .iter()
-            .filter(|(_, number)| wanted.contains(number))
-            .map(|(key, number)| (key.clone(), *number))
-            .collect();
-        let mut configs = BTreeMap::new();
+        let table = tx.generator_jobs();
+        let channels = project.channel_ids();
+        let mut states = None;
         let mut inputs = BTreeMap::new();
-        for source in sources {
-            if !used.keys().any(|(widget, _)| widget == source.widget) {
-                continue;
-            }
+        let mut rows = Vec::new();
+        for source in sources.iter().filter(|_| !wanted.is_empty()) {
             let Some(config) = self.decode(source) else {
                 continue;
             };
             for row in &config.messages {
-                let Some(number) = used.get(&(source.widget.to_owned(), row.id.clone())) else {
+                let number = self.row_number(source.widget, &row.id);
+                if !wanted.contains(&number) {
                     continue;
-                };
-                let input = Input {
-                    name: label(source, row),
-                    row: row.clone(),
+                }
+                let input = Input::Row {
+                    name: label(source, &row.name),
+                    row: Box::new(row.clone()),
                     channel: project.channel_id(&row.channel),
                     dbc: project.resolve(row).map(|dbc| dbc.definition),
                 };
-                inputs.insert(*number, input);
+                inputs.insert(number, input);
+                rows.push((number, source.widget, row.id.clone(), config.clone()));
             }
-            configs.insert(source.widget, config);
+            for sequence in &config.sequences {
+                let number = sequence_number(runs, source.widget, &sequence.id);
+                if !wanted.contains(&number) {
+                    continue;
+                }
+                let states = states.get_or_insert_with(|| tx.sequence_status());
+                runs.follow_trigger(source.widget, sequence, states);
+                // Its runs are counted and stopped with the widget.
+                let start = ids
+                    .register(source.widget, &config)
+                    .and_then(|()| project.compile(&config, sequence, &channels));
+                let name = label(source, &sequence.name);
+                inputs.insert(number, Input::Sequence { name, start });
+            }
         }
         let changed = self.published.as_ref() != Some(&inputs);
         if !changed && !table.is_stale() {
@@ -147,32 +183,41 @@ impl TriggerRows {
         } else {
             table.edit_generation()
         };
-        let channels = project.channel_ids();
         let mut definitions = BTreeMap::new();
-        for ((widget, row), number) in &used {
-            let (Some(input), Some(config)) = (inputs.get(number), configs.get(widget.as_str()))
-            else {
+        for (number, input) in &inputs {
+            if let Input::Sequence { name, start } = input {
+                let definition = GeneratorDefinition {
+                    name: name.clone(),
+                    job: GeneratorJob::Sequence(start.clone().map(Box::new)),
+                };
+                definitions.insert(*number, definition);
+            }
+        }
+        for (number, widget, row, config) in &rows {
+            let Some(Input::Row { name, .. }) = inputs.get(number) else {
                 continue;
             };
             let start = ids.register(widget, config).and_then(|()| {
                 ids.start_message(widget, config, row, &channels, |row| project.resolve(row))
             });
-            definitions.insert(
-                *number,
-                FrameDefinition {
-                    name: input.name.clone(),
-                    key: ids.key(widget, row),
-                    start: start.map(Box::new),
-                },
-            );
+            let job = GeneratorJob::Row {
+                key: ids.key(widget, row),
+                start: start.map(Box::new),
+            };
+            let name = name.clone();
+            definitions.insert(*number, GeneratorDefinition { name, job });
         }
         // If the worker is reading right now, the next frame tries again.
         self.published = table.replace(definitions, generation).then_some(inputs);
     }
 }
 
-fn label(source: &Source<'_>, row: &MessageConfig) -> String {
-    format!("{}: {}", source.title, row.name)
+fn sequence_number(runs: &mut SequenceRuns, widget: &str, sequence: &str) -> RowId {
+    FIRST_GENERATOR_SEQUENCE + RowId::from(runs.number(widget, sequence))
+}
+
+fn label(source: &Source<'_>, name: &str) -> String {
+    format!("{}: {name}", source.title)
 }
 
 #[cfg(test)]
@@ -183,7 +228,10 @@ mod tests {
         transmit::interactive::MessageState,
         trigger::{TriggerId, TxJobRef},
     };
-    use canexus_project::interactive_generator::SendMode;
+    use canexus_project::{
+        generator_sequence::{SequenceConfig, StepConfig},
+        interactive_generator::SendMode,
+    };
 
     use super::{super::new_row, *};
     use crate::{
@@ -239,6 +287,7 @@ mod tests {
         host: TriggerHost,
         rows: TriggerRows,
         ids: MeasurementIdentities,
+        runs: SequenceRuns,
         gate: Gate,
         stop_all: bool,
         now: u64,
@@ -256,6 +305,7 @@ mod tests {
                 host: TriggerHost::new(),
                 rows: TriggerRows::default(),
                 ids: MeasurementIdentities::new(generation),
+                runs: SequenceRuns::default(),
                 gate: Gate(Ok(())),
                 stop_all: false,
                 now: 0,
@@ -263,7 +313,7 @@ mod tests {
         }
 
         fn number(&mut self, sources: &[Source<'_>], name: &str) -> RowId {
-            let names = self.rows.names(sources);
+            let names = self.rows.names(sources, &mut self.runs);
             names.iter().find(|(_, n)| n == name).unwrap().0
         }
 
@@ -279,6 +329,7 @@ mod tests {
                 sources,
                 &project(),
                 &mut self.ids,
+                &mut self.runs,
                 &snapshot,
                 &self.tx,
             );
@@ -358,6 +409,110 @@ mod tests {
         assert_eq!(bench.fire(EffectKind::StopTx, row).tx_stop_not_running, 1);
     }
 
+    /// Sends `a`, waits 10 ms and sends `b`, eleven times.
+    fn with_sequence(rows: &[(&str, u32)]) -> GeneratorConfig {
+        let mut config = config(rows);
+        let send = |message: &str| StepConfig::Send {
+            message: message.into(),
+        };
+        config.sequences.push(SequenceConfig {
+            id: "s".into(),
+            name: "Warm-up".into(),
+            steps: vec![
+                send("a"),
+                StepConfig::Wait { ms: 10 },
+                send("b"),
+                StepConfig::Wait { ms: 10 },
+                StepConfig::Jump { step: 1, times: 10 },
+            ],
+        });
+        config
+    }
+
+    #[test]
+    fn a_trigger_starts_and_stops_a_sequence_of_a_page_that_is_not_shown() {
+        let saved = with_sequence(&[("a", 0x100), ("b", 0x200)]);
+        let saved = saved.encode().unwrap();
+        let sources = [Source {
+            widget: "w",
+            title: "Gen",
+            definition: Definition::Saved(&saved),
+        }];
+        let mut bench = Bench::new();
+        let sequence = bench.number(&sources, "Gen: Warm-up (sequence)");
+        assert_eq!(bench.start(sequence).tx_refused_stale, 1);
+        bench.publish(&[sequence], &sources);
+        assert_eq!(bench.start(sequence).tx_started, 1);
+        assert!(
+            bench
+                .note()
+                .contains("Generator sequence \"Gen: Warm-up\" started"),
+            "{}",
+            bench.note()
+        );
+        assert_eq!(bench.work(15), [(0x100, 0), (0x200, 0)]);
+
+        // The generator sees it like a run of its own.
+        let published = bench.engine.snapshot().sequences;
+        assert_eq!(bench.runs.active("w", &published), 1);
+        assert!(!bench.ids.is_empty(), "removing the widget stops it");
+        assert_eq!(bench.start(sequence).tx_rejected, 1, "it runs already");
+        assert_eq!(bench.fire(EffectKind::StopTx, sequence).tx_stopped, 1);
+        assert!(bench.work(30).is_empty());
+        let stats = bench.fire(EffectKind::StopTx, sequence);
+        assert_eq!(stats.tx_stop_not_running, 1);
+
+        // The next firing starts it from the first step.
+        assert_eq!(bench.start(sequence).tx_started, 2);
+        assert_eq!(bench.work(5), [(0x100, 0)]);
+    }
+
+    #[test]
+    fn a_sequence_start_has_the_same_limits_as_the_start_button() {
+        let mut config = with_sequence(&[("a", 0x100), ("b", 0x200)]);
+        let mut bench = Bench::new();
+        let name = "Gen: Warm-up (sequence)";
+        let sequence = bench.number(&[open("w", &config)], name);
+        bench.publish(&[sequence], &[open("w", &config)]);
+        bench.gate = Gate(Err("not approved".into()));
+        assert_eq!(bench.start(sequence).tx_rejected, 1);
+        bench.gate = Gate(Ok(()));
+        bench.stop_all = true;
+        assert_eq!(bench.start(sequence).tx_rejected, 2);
+        bench.stop_all = false;
+
+        // A row it sends has Use off; then the sequence is deleted.
+        config.messages[1].enabled = false;
+        bench.publish(&[sequence], &[open("w", &config)]);
+        assert_eq!(bench.start(sequence).tx_refused_missing_row, 1);
+        assert!(bench.note().contains("cannot start"), "{}", bench.note());
+        config.sequences.clear();
+        bench.publish(&[sequence], &[open("w", &config)]);
+        assert_eq!(bench.start(sequence).tx_refused_missing_row, 2);
+
+        let config = with_sequence(&[("a", 0x100), ("b", 0x200)]);
+        bench.publish(&[sequence], &[open("w", &config)]);
+        bench.engine.apply(TxCommand::Arm(false), Duration::ZERO);
+        assert_eq!(bench.start(sequence).tx_refused_disarmed, 1);
+        assert_eq!(bench.host.status().actions.tx_started, 0);
+        assert!(bench.work(30).is_empty());
+    }
+
+    #[test]
+    fn an_edited_frame_reaches_the_next_start_of_a_sequence() {
+        let mut config = with_sequence(&[("a", 0x100), ("b", 0x200)]);
+        let mut bench = Bench::new();
+        let sequence = bench.number(&[open("w", &config)], "Gen: Warm-up (sequence)");
+        bench.publish(&[sequence], &[open("w", &config)]);
+        config.messages[0].payload[0] = 7;
+        bench.publish(&[sequence], &[open("w", &config)]);
+        bench.start(sequence);
+        assert_eq!(bench.work(5), [(0x100, 7)]);
+        let edits = bench.tx.generator_jobs().edit_generation();
+        bench.publish(&[sequence], &[open("w", &config)]);
+        assert_eq!(bench.tx.generator_jobs().edit_generation(), edits);
+    }
+
     #[test]
     fn a_start_has_the_same_limits_as_the_start_button() {
         let mut config = config(&[("a", 0x100)]);
@@ -396,14 +551,14 @@ mod tests {
         let mut bench = Bench::new();
         let row = bench.number(&[open("w", &config)], "Gen: Frame a");
         bench.publish(&[row], &[open("w", &config)]);
-        let first = bench.tx.generator_rows().edit_generation();
+        let first = bench.tx.generator_jobs().edit_generation();
         bench.publish(&[row], &[open("w", &config)]);
-        assert_eq!(bench.tx.generator_rows().edit_generation(), first);
+        assert_eq!(bench.tx.generator_jobs().edit_generation(), first);
 
         config.messages[0].payload[0] = 7;
         {
             let tx = bench.tx.clone();
-            let _reading = tx.generator_rows().hold_lock();
+            let _reading = tx.generator_jobs().hold_lock();
             bench.publish(&[row], &[open("w", &config)]);
         }
         assert_eq!(bench.start(row).tx_refused_stale, 1, "never the old frame");
@@ -480,14 +635,18 @@ mod tests {
     fn numbers_stay_with_their_rows() {
         let two = config(&[("a", 0x100), ("b", 0x200)]);
         let mut rows = TriggerRows::default();
-        let names = rows.names(&[open("w", &two), open("v", &two)]);
+        let mut runs = SequenceRuns::default();
+        let names = rows.names(&[open("w", &two), open("v", &two)], &mut runs);
         let numbers: BTreeSet<_> = names.iter().map(|(number, _)| *number).collect();
         assert_eq!(numbers.len(), 4);
         assert!(numbers.iter().all(|number| *number >= FIRST_GENERATOR_ROW));
         let one = config(&[("b", 0x200)]);
-        assert_eq!(rows.names(&[open("w", &one)]), [names[1].clone()]);
+        assert_eq!(
+            rows.names(&[open("w", &one)], &mut runs),
+            [names[1].clone()]
+        );
         let three = config(&[("c", 0x300), ("a", 0x100)]);
-        let after = rows.names(&[open("w", &three)]);
+        let after = rows.names(&[open("w", &three)], &mut runs);
         assert!(!numbers.contains(&after[0].0), "no number is used again");
         assert_eq!(after[1], names[0]);
     }

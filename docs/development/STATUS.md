@@ -1,13 +1,21 @@
 # Implementation status
 
+## DEV-012 / DEV-041 — Triggers start and stop generator sequences (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c84cc689`. Owned scope: `canexus-studio/src/generator_panel/{triggers,sequences}.rs`, `trigger_actions.rs`, run IDs in `sequence_host.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
+- Implemented: Start TX and Stop TX of a trigger work with the sequences of all generators of the project, also of pages that are not shown ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Before, only their rows could be chosen.
+- Tests: start, stop and every refusal through the dispatch of the capture worker, an edited frame, a run started on one side and stopped on the other, runs withdrawn when the widget is removed.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3354 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger on another page starts a sequence once, the generator shows it running, stops it and starts it again by hand.
+- Remaining: CI, native Windows check, hardware.
+
 ## DEV-012 / DEV-041 — Generator sequences wait for a signal value (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `130602c5`. Owned scope: the signal step in `canexus-project/src/generator_sequence.rs` and `canexus-studio/src/generator_panel/sequences.rs`, thresholds and identifiers in `canexus-core/src/trigger/condition.rs`, `DbcEntry::id_match`. REQ-TX-001, REQ-TX-011, REQ-TX-021.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `130602c5`; PR #600, merged as `c84cc689` with 10 of 10 checks passed on `284ff509`. Owned scope: the signal step in `canexus-project/src/generator_sequence.rs` and `canexus-studio/src/generator_panel/sequences.rs`, thresholds and identifiers in `canexus-core/src/trigger/condition.rs`, `DbcEntry::id_match`. REQ-TX-001, REQ-TX-011, REQ-TX-021.
 - Implemented: the step **Wait for signal** compares a received DBC signal with a value ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
 - Fixed for triggers too: "= 0.3" never matched a signal with steps of 0.1, because the decoded value is 0.30000000000000004; and a signal of a J1939 message only counted with exactly the identifier in the DBC, not from other senders or with another priority.
 - Tests: thresholds for all raw values of two scalings, identifiers of a condition against the matching in Trace, saved form and refusals, the picker, and a sequence that sends after a J1939 signal of another sender.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3350 passed, 0 failed, 72 ignored, with #596 merged in. Looked at under Xvfb on the virtual bus: a signal is found and chosen, the sequence sends when its value is received and fails after the time limit when it is not.
-- Remaining: CI, native Windows check, hardware.
+- Remaining: native Windows check, hardware.
 
 ## DEV-012 — Import and export in the Interactive Generator (2026-12-27)
 

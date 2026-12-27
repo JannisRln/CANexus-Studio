@@ -4,7 +4,10 @@
 //! The capture worker runs the steps. A start hands over the frames the rows
 //! have at that moment; later edits do not reach a running sequence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use canexus_core::transmit::sequence::SequenceDefinition;
 use canexus_project::{
@@ -20,7 +23,7 @@ use eframe::egui;
 use crate::{
     capture::TxLink,
     send_engine::{SeqStatusMap, TxCommand},
-    sequence_host::{SeqId, SeqState, SeqStatus, FIRST_GENERATOR_SEQUENCE},
+    sequence_host::{trigger_run, widget_run, SeqId, SeqState, SeqStatus},
     toolbar_icons::{icon_button, ToolbarIcon},
 };
 
@@ -30,51 +33,91 @@ const MAX_WAIT_MS: u64 = 3_600_000;
 const MAX_SIGNALS: usize = 100;
 const STOP_FAILED: &str = "Stop failed. Stop all requested.";
 
+/// Widget and sequence ID.
+type Key = (String, String);
+
 struct Run {
     id: SeqId,
     /// Rows whose frames the sequence sends.
     rows: BTreeSet<String>,
-    stopping: bool,
+    by_trigger: bool,
+    /// Set once a stop was sent; the start time of that run.
+    stopped: Option<Duration>,
 }
 
-/// The newest run of each sequence in the live measurement, by widget and
-/// sequence ID.
+impl Run {
+    fn started(&self, published: &Published) -> Option<Duration> {
+        published.get(&self.id).map(|status| status.started)
+    }
+
+    fn is_active(&self, published: &Published) -> bool {
+        match published.get(&self.id) {
+            Some(status) => !status.state.is_final(),
+            None if self.by_trigger => false,
+            // The worker takes starts in order and forgets old results.
+            // Without a result, only the newest start can still be waiting.
+            None => published.keys().next_back().is_none_or(|id| *id < self.id),
+        }
+    }
+
+    /// Runs of triggers share one ID, so a stop counts only for the run it
+    /// was sent to.
+    fn is_stopping(&self, published: &Published) -> bool {
+        self.stopped
+            .is_some_and(|at| !self.by_trigger || self.started(published) == Some(at))
+    }
+}
+
+/// The newest run of each sequence in the live measurement.
 #[derive(Default)]
 pub(super) struct SequenceRuns {
+    /// Never reused, so a trigger cannot end up with another sequence.
+    numbers: BTreeMap<Key, u32>,
     /// Counts on across measurements, so an old run is never mistaken for a
     /// new one.
     started: u64,
-    runs: BTreeMap<(String, String), Run>,
+    /// Started in the widget.
+    runs: BTreeMap<Key, Run>,
+    /// Sequences the worker may start or has started for a trigger.
+    triggered: BTreeMap<Key, Run>,
 }
 
 /// What the worker has published about sequences of generators.
 pub(super) type Published = SeqStatusMap;
 
-fn is_active(run: &Run, published: &Published) -> bool {
-    match published.get(&run.id) {
-        Some(status) => !status.state.is_final(),
-        // The worker takes starts in order and forgets old results. Without a
-        // result, only the newest start can still be waiting.
-        None => published.keys().next_back().is_none_or(|id| *id < run.id),
-    }
+fn rows(sequence: &SequenceConfig) -> BTreeSet<String> {
+    sequence.messages().into_iter().map(str::to_owned).collect()
 }
 
 impl SequenceRuns {
     /// Forgets the runs of an ended measurement.
     pub(super) fn clear(&mut self) {
         self.runs.clear();
+        self.triggered.clear();
     }
 
     /// The state of the runs; empty without any, to save the copy.
     pub(super) fn published(&self, tx: &TxLink) -> Published {
-        if self.runs.is_empty() {
+        if self.runs.is_empty() && self.triggered.is_empty() {
             return Published::new();
         }
         tx.sequence_status()
     }
 
-    fn find(&self, widget: &str, sequence: &str) -> Option<&Run> {
-        self.runs.get(&(widget.to_owned(), sequence.to_owned()))
+    /// The number the worker knows a sequence by.
+    pub(super) fn number(&mut self, widget: &str, sequence: &str) -> u32 {
+        let next = u32::try_from(self.numbers.len()).unwrap_or(u32::MAX);
+        let key = (widget.to_owned(), sequence.to_owned());
+        *self.numbers.entry(key).or_insert(next)
+    }
+
+    /// The active run of a sequence, else the one that started last.
+    fn find(&self, widget: &str, sequence: &str, published: &Published) -> Option<&Run> {
+        let key = (widget.to_owned(), sequence.to_owned());
+        let runs = [self.triggered.get(&key), self.runs.get(&key)];
+        runs.into_iter()
+            .flatten()
+            .max_by_key(|run| (run.is_active(published), run.started(published)))
     }
 
     pub(super) fn start(
@@ -85,11 +128,11 @@ impl SequenceRuns {
         published: &Published,
         tx: &TxLink,
     ) -> Result<(), String> {
-        let run = self.find(widget, &sequence.id);
-        if run.is_some_and(|run| is_active(run, published)) {
+        let run = self.find(widget, &sequence.id, published);
+        if run.is_some_and(|run| run.is_active(published)) {
             return Err(format!("{} is already running", sequence.name));
         }
-        let id = FIRST_GENERATOR_SEQUENCE + self.started;
+        let id = widget_run(self.number(widget, &sequence.id), self.started);
         tx.send(TxCommand::SeqStart {
             id,
             def: Box::new(definition),
@@ -98,12 +141,36 @@ impl SequenceRuns {
         self.started += 1;
         let run = Run {
             id,
-            rows: sequence.messages().into_iter().map(str::to_owned).collect(),
-            stopping: false,
+            rows: rows(sequence),
+            by_trigger: false,
+            stopped: None,
         };
         self.runs
             .insert((widget.to_owned(), sequence.id.clone()), run);
         Ok(())
+    }
+
+    /// Follows the runs the worker starts for a trigger. `sequence` is the
+    /// definition a start uses from now on.
+    pub(super) fn follow_trigger(
+        &mut self,
+        widget: &str,
+        sequence: &SequenceConfig,
+        published: &Published,
+    ) {
+        let id = trigger_run(self.number(widget, &sequence.id));
+        let key = (widget.to_owned(), sequence.id.clone());
+        let run = self.triggered.entry(key).or_insert(Run {
+            id,
+            rows: BTreeSet::new(),
+            by_trigger: true,
+            stopped: None,
+        });
+        // A running one still sends the rows of its own definition.
+        if !run.is_active(published) {
+            run.rows.clear();
+        }
+        run.rows.extend(rows(sequence));
     }
 
     /// Stops the runs `selected` picks. A stop that cannot be queued becomes
@@ -115,15 +182,15 @@ impl SequenceRuns {
         selected: impl Fn(&str, &str, &Run) -> bool,
     ) -> Result<(), String> {
         let mut result = Ok(());
-        for ((widget, sequence), run) in &mut self.runs {
-            if !is_active(run, published) || !selected(widget, sequence, run) {
+        for ((widget, sequence), run) in self.runs.iter_mut().chain(&mut self.triggered) {
+            if !run.is_active(published) || !selected(widget, sequence, run) {
                 continue;
             }
             if tx.send(TxCommand::SeqStop(run.id)).is_err() {
                 tx.request_stop_all();
                 result = Err(STOP_FAILED.to_owned());
             }
-            run.stopping = true;
+            run.stopped = Some(run.started(published).unwrap_or_default());
         }
         result
     }
@@ -153,7 +220,7 @@ impl SequenceRuns {
         };
         self.stop_where(published, tx, |w, sequence, run| {
             w == widget
-                && !run.stopping
+                && !run.is_stopping(published)
                 && !(config.sequences.iter().any(|s| s.id == sequence)
                     && run.rows.iter().all(permitted))
         })
@@ -167,14 +234,13 @@ impl SequenceRuns {
         tx: &TxLink,
     ) -> Result<(), String> {
         self.stop_where(published, tx, |widget, _, run| {
-            !run.stopping && !exists(widget)
+            !run.is_stopping(published) && !exists(widget)
         })
     }
 
     pub(super) fn active(&self, widget: &str, published: &Published) -> usize {
-        self.runs
-            .iter()
-            .filter(|((w, _), run)| w == widget && is_active(run, published))
+        let runs = self.runs.iter().chain(&self.triggered);
+        runs.filter(|((w, _), run)| w == widget && run.is_active(published))
             .count()
     }
 }
@@ -295,7 +361,7 @@ impl SequencesUi {
             .show(ui, |ui| {
                 for config in sequences {
                     let (problem, unavailable) = view(config);
-                    let run = runs.find(widget, &config.id);
+                    let run = runs.find(widget, &config.id, published);
                     let view = SequenceView {
                         config,
                         problem,
@@ -329,7 +395,7 @@ impl SequencesUi {
         actions: &mut Vec<Action>,
     ) {
         let config = view.config;
-        let active = run.is_some_and(|run| is_active(run, published));
+        let active = run.is_some_and(|run| run.is_active(published));
         let mut changed = config.clone();
         ui.horizontal_wrapped(|ui| {
             let name = self.text(ui, "name", &config.name, 150.0, |text| {
@@ -962,6 +1028,58 @@ mod tests {
     }
 
     #[test]
+    fn the_widget_and_a_trigger_control_the_same_sequence() {
+        let mut bench = Bench::new();
+        let config = config();
+        let number = bench.runs.number("w", "s");
+        let published = bench.published();
+        bench
+            .runs
+            .follow_trigger("w", &config.sequences[0], &published);
+        assert_eq!(bench.active("w"), 0);
+
+        // Started by the trigger, stopped in the widget.
+        let start = |bench: &mut Bench| {
+            let now = Duration::from_millis(bench.now);
+            let definition = Box::new(definition(&config));
+            bench.engine.start_sequence(number, definition, now)
+        };
+        start(&mut bench).unwrap();
+        assert_eq!(bench.active("w"), 1);
+        assert!(bench.start("w", &config).is_err(), "it runs already");
+        let published = bench.published();
+        bench.runs.stop("w", "s", &published, &bench.tx).unwrap();
+        bench.work(5);
+        assert_eq!(bench.active("w"), 0);
+
+        // Started in the widget, stopped by the trigger.
+        bench.start("w", &config).unwrap();
+        bench.work(5);
+        assert_eq!(bench.active("w"), 1);
+        assert!(start(&mut bench).is_err());
+        let now = Duration::from_millis(bench.now);
+        assert!(bench.engine.stop_sequence(number, now));
+        assert!(!bench.engine.stop_sequence(number, now));
+        assert_eq!(bench.active("w"), 0);
+
+        // Each run of the trigger is withdrawn on its own.
+        for _ in 0..2 {
+            start(&mut bench).unwrap();
+            let published = bench.published();
+            for _ in 0..2 {
+                bench
+                    .runs
+                    .stop_removed(|_| false, &published, &bench.tx)
+                    .unwrap();
+            }
+            assert_eq!(bench.commands.try_iter().count(), 1);
+            bench.now += 1;
+            let now = Duration::from_millis(bench.now);
+            assert!(bench.engine.stop_sequence(number, now));
+        }
+    }
+
+    #[test]
     fn a_result_the_worker_has_forgotten_does_not_block_the_next_start() {
         let mut short = config();
         short.sequences[0].steps.truncate(1);
@@ -972,7 +1090,11 @@ mod tests {
             bench.start("w", &short).unwrap();
         }
         bench.work(2);
-        let first = bench.runs.find("first", "s").unwrap().id;
+        let first = bench
+            .runs
+            .find("first", "s", &bench.published())
+            .unwrap()
+            .id;
         assert!(!bench.published().contains_key(&first));
         assert_eq!(bench.active("first"), 0);
         bench.start("first", &short).unwrap();
