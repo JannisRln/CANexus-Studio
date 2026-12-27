@@ -113,6 +113,15 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
 - Remaining: native Windows check.
 
+## DEV-025 — Eye icons for the observers of a Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: an open and a closed eye instead of a check mark); branch `claude/charming-dijkstra-xjhjuw`; base `25b841e4`. Owned scope: `visibility` in `design_system/components.rs`, `ToolbarIcon::Conceal`, the side view in `trace_observers.rs`. REQ-TRACE-074 partial.
+- Implemented: the side view **Observers** shows an open eye for an observer that is on, and a closed eye with a muted title for one that is off. Keyboard and screen readers still use it like a check box.
+- Tests: `a_click_on_the_eye_switches_one_observer`.
+- Local evidence (Linux, 1.100.0): fmt check, project state and the tests of `trace_observers` passed; the workspace tests are left to the CI of the pull request.
+- Looked at under Xvfb (dark): all on, UDS and CANopen off.
+- Remaining: light theme on screen, native Windows check.
+
 ## DEV-025 — CANopen as an observer in the Trace (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: every protocol uses the observer interface of the Trace); branch `claude/charming-dijkstra-xjhjuw`; PR #596. Owned scope: `canexus-plugin-canopen/src/observer.rs`, its registration in `trace_observers.rs`, the recognition in `j1939_transport.rs`, updates of name filters in `trace_query_view.rs`. REQ-TRACE-074 partial.

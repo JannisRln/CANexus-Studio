@@ -604,6 +604,7 @@ impl App {
                 (ToolbarIcon::Disconnect, "Disconnect", true),
                 (ToolbarIcon::Target, "Jump", true),
                 (ToolbarIcon::Reveal, "Reveal", true),
+                (ToolbarIcon::Conceal, "Conceal", true),
                 (ToolbarIcon::Import, "Import", true),
                 (ToolbarIcon::Send, "Send", true),
                 (ToolbarIcon::Record, "Record", true),
