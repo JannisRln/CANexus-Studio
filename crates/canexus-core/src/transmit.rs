@@ -28,7 +28,7 @@ pub mod sequence;
 
 pub use event::{StopReason, TxEvent, TxEventKind, TxFailure, TxTimestampKind};
 pub use job::{DataMatch, RxMatch, TimeoutAction, TxJobKind, TxJobSpec, TxStep};
-pub use scheduler::{ActiveJob, TxRequest, TxScheduler, TxStats};
+pub use scheduler::{ActiveJob, FrameUpdateError, TxRequest, TxScheduler, TxStats};
 
 use std::time::Duration;
 
