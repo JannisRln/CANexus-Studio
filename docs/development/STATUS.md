@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-039 — UDS requests to all ECUs (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `1388ac07`. Owned scope: `canexus-plugin-uds` (`conversation.rs`, `session.rs`, `sim.rs`, `Route`), `send_engine/uds.rs`, `uds_live.rs`. REQ-DIAG-001, REQ-DIAG-002, REQ-DIAG-007.
+- Implemented: functional requests on 7DF or 18DB33F1 with one history entry per answering ECU ([rules](DEV-039-uds-diagnostics-panel.md#requests-on-the-measurement-bus-2026-12-26-dev-dec-093)).
+- Tests: three ECUs with mixed long answers and NRC 0x78, 29-bit identifiers, silence, suppressed answers, too long and not permitted requests, stop, another tester, and the panel path over the virtual measurement.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3279 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus, which has one simulated ECU.
+- Remaining: CI, native Windows check, a bus with several real ECUs.
+
 ## DEV-039 — UDS requests with CAN FD (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bcf34f09`. Owned scope: `canexus-plugin-uds` (`session.rs`, `sim.rs`), `send_engine/uds.rs`, `uds_live.rs`, `TxTarget::fd_problem`. REQ-DIAG-001, REQ-DIAG-002, REQ-DIAG-007.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bcf34f09`, PR #591, merged as `1388ac07` with 6 of 6 checks passed on `5255e41f`. Owned scope: `canexus-plugin-uds` (`session.rs`, `sim.rs`), `send_engine/uds.rs`, `uds_live.rs`, `TxTarget::fd_problem`. REQ-DIAG-001, REQ-DIAG-002, REQ-DIAG-007.
 - Implemented: the Diagnostics panel sends requests on the measurement bus with CAN FD, optionally with bit rate switch ([rules](DEV-039-uds-diagnostics-panel.md#requests-on-the-measurement-bus-2026-12-26-dev-dec-093)).
 - Tests: requests and answers of 4000 bytes in 64-byte frames, error state indicator in the echo, answer in the other format, refusal on a Classic CAN channel, and the panel path over the virtual measurement.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3274 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: the VIN read has 2 frames instead of 5.
-- Remaining: CI, native Windows check, a real ECU and adapter with CAN FD.
+- Remaining: native Windows check, a real ECU and adapter with CAN FD.
 
 ## DEV-012 — Generator rows for messages with more than 64 signals (2026-12-27)
 

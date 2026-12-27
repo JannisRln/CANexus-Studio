@@ -41,6 +41,8 @@ pub(crate) struct Bus {
     request: String,
     response: String,
     timeout_ms: u32,
+    /// Functional request instead of one to a single ECU.
+    all_ecus: bool,
     fd: bool,
     bit_rate_switch: bool,
     /// Allowed for one measurement only.
@@ -59,6 +61,7 @@ impl Default for Bus {
             request: "7E0".into(),
             response: "7E8".into(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            all_ecus: false,
             fd: false,
             bit_rate_switch: true,
             access: Access::default(),
@@ -154,6 +157,21 @@ impl Bus {
         (route.request != route.response).then_some(route)
     }
 
+    /// All ECUs of the channel, with identifiers as long as the entered ones.
+    fn everyone(&self) -> Option<Route> {
+        let extended = parse_id(&self.request).is_some_and(|id| id.is_extended());
+        Route::all_ecus(ChannelId::new(self.channel?), extended)
+    }
+
+    /// Where the next request goes.
+    fn target_route(&self) -> Option<Route> {
+        if self.all_ecus {
+            self.everyone()
+        } else {
+            self.route()
+        }
+    }
+
     fn format(&self) -> Format {
         if self.fd {
             Format::Fd {
@@ -187,7 +205,12 @@ impl Bus {
         let waiting = self.waiting.as_ref()?;
         let (live, status) = waiting.link.uds_status();
         let number = match &status.phase {
-            Phase::Done(report) if status.ticket == waiting.ticket => history.record_report(report),
+            Phase::Done(reports) if status.ticket == waiting.ticket => {
+                let mut numbers = reports.iter().map(|report| history.record_report(report));
+                let first = numbers.next()?;
+                numbers.for_each(drop);
+                first
+            }
             Phase::Refused(reason) if status.ticket == waiting.ticket => {
                 history.record_unsent(&waiting.request, waiting.route, failed(reason))
             }
@@ -226,7 +249,7 @@ impl Bus {
         if let Some(reason) = tx.target().fd_problem(channel).filter(|_| self.fd) {
             return Some(reason);
         }
-        if self.route().is_none() {
+        if self.target_route().is_none() {
             return Some("Enter two different CAN IDs".into());
         }
         (!tx.uds_status().0).then(|| "The measurement is not ready to send".into())
@@ -244,13 +267,15 @@ impl Bus {
         if let Some(problem) = self.problem(tx) {
             return Err(problem);
         }
-        let route = self.route().ok_or("Enter two different CAN IDs")?;
+        let route = self.target_route().ok_or("Enter two different CAN IDs")?;
         if let Some(reason) = self.access.blocked_reason(&request) {
             let outcome = Outcome::Blocked(reason);
             return Ok(Some(history.record_unsent(&request, route, outcome)));
         }
         // The Trace names the frames of this pair as well.
-        self.decode_in_trace(snapshot);
+        if !self.all_ecus {
+            self.decode_in_trace(snapshot);
+        }
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         tx.send(TxCommand::Uds(Box::new(BusRequest {
             ticket,
@@ -300,14 +325,25 @@ impl Bus {
                 ("Response ID", &mut self.response),
             ] {
                 let invalid = parse_id(text).is_none();
-                ds::text_field(
-                    ui,
-                    label,
-                    egui::TextEdit::singleline(text).desired_width(80.0),
-                    invalid,
-                )
+                ui.add_enabled_ui(!self.all_ecus, |ui| {
+                    ds::text_field(
+                        ui,
+                        label,
+                        egui::TextEdit::singleline(text).desired_width(80.0),
+                        invalid,
+                    )
+                })
+                .inner
                 .on_hover_text("Hexadecimal: up to 3 digits for 11 bit, 4 to 8 digits for 29 bit");
             }
+            let everyone = if parse_id(&self.request).is_some_and(|id| id.is_extended()) {
+                "All ECUs (18DB33F1)"
+            } else {
+                "All ECUs (7DF)"
+            };
+            ds::checkbox(ui, &mut self.all_ecus, everyone).on_hover_text(
+                "Send one request that every ECU of the channel receives. Each ECU that answers within the reply timeout gets its own entry.",
+            );
             ds::numeric_field(
                 ui,
                 "Reply timeout",
@@ -350,12 +386,12 @@ impl Bus {
             let kept = route.map(|route| (route, self.format()));
             let mut keep = kept.is_some() && status.keep_alive == kept;
             if ui
-                .add_enabled_ui(route.is_some(), |ui| {
+                .add_enabled_ui(route.is_some() && (keep || !self.all_ecus), |ui| {
                     ds::checkbox(ui, &mut keep, "Keep session active")
                 })
                 .inner
                 .on_hover_text(
-                    "Sends Tester Present every 2 s while the ECU is in another session than Default",
+                    "Sends Tester Present to the ECU with these CAN IDs every 2 s while it is in another session than Default",
                 )
                 .changed()
                 && tx.send(TxCommand::UdsKeepAlive(kept.filter(|_| keep))).is_err()
@@ -378,6 +414,9 @@ impl Bus {
                     }
                     Phase::Active(Progress::Waiting { pending }) if *pending > 0 => {
                         format!("The ECU needs more time ({pending} × NRC 0x78)")
+                    }
+                    Phase::Active(Progress::Collecting { ecus }) => {
+                        format!("Waiting for all ECUs · {ecus} answered")
                     }
                     _ => "Waiting for the ECU".into(),
                 };
@@ -484,7 +523,8 @@ impl Bus {
 
     /// Short description of the target for the editor.
     pub(crate) fn label(&self) -> String {
-        self.route().map_or_else(|| "the ECU".into(), link_label)
+        self.target_route()
+            .map_or_else(|| "the ECU".into(), link_label)
     }
 }
 
@@ -608,6 +648,31 @@ mod tests {
         assert_eq!(&vin.response_bytes[3..], b"WCNX0DEMO00000001");
         assert_eq!(vin.frames.len(), 2, "one CAN FD frame holds the answer");
         wait("the decoded CAN FD exchange", &mut || seen() == 4);
+
+        // One simulated ECU answers a request to all of them.
+        bus.fd = false;
+        bus.all_ecus = true;
+        let vin = run(
+            &mut bus,
+            Request::ReadDataByIdentifier { dids: vec![0xf190] },
+        );
+        assert_eq!(&vin.response_bytes[3..], b"WCNX0DEMO00000001");
+        assert_eq!(vin.link.as_deref(), Some("CAN 1 · 7E0 → 7E8"));
+        let unknown = run(
+            &mut bus,
+            Request::ReadDataByIdentifier { dids: vec![0x9999] },
+        );
+        assert_eq!(
+            unknown.outcome,
+            Outcome::Failed("No ECU answered in time".into())
+        );
+        assert_eq!(unknown.link.as_deref(), Some("CAN 1 · 7DF → all ECUs"));
+        let long = Request::ReadDataByIdentifier {
+            dids: vec![0xf190; 4],
+        };
+        assert!(
+            matches!(run(&mut bus, long).outcome, Outcome::Failed(why) if why.contains("one frame"))
+        );
 
         // The measurement ends: nothing can be sent, and the next one starts
         // without the permission.
