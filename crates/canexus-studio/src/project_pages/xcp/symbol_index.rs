@@ -7,11 +7,11 @@
 //! numbers are generation-local engine ordinals; never send one to a device.
 use super::{
     artifact_index, elf_build_id, resolution::Owners, scalar_facts, Arc, AtomicUsize, ElfArtifact,
-    LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES, PAGE_SIZE,
+    Kind, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES, PAGE_SIZE,
 };
 use canexus_core::{
     symbol_search::{Hit, Options, Query},
-    xcp::identity::ElfIdentityError,
+    xcp::{identity::ElfIdentityError, metadata::Opaque},
 };
 use canexus_project::PreparedElfCatalog;
 use canexus_signal_engine::{
@@ -24,6 +24,12 @@ use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock, Weak},
 };
+
+mod behind;
+pub(super) use behind::{is_behind, Casts};
+
+/// Most rows behind opened pointers on one page.
+const MAX_BEHIND: usize = 512;
 
 #[derive(Default, Debug)]
 pub(super) struct Progress {
@@ -38,6 +44,8 @@ pub(super) struct View {
     pub tree: Option<bool>,
     pub expanded: BTreeSet<usize>,
     pub collapsed: BTreeSet<usize>,
+    /// Types chosen for pointers instead of the declared ones.
+    pub casts: Casts,
     pub favorites: BTreeSet<usize>,
     pub only_favorites: bool,
     pub access: Access,
@@ -57,6 +65,7 @@ pub(super) enum Access {
     Mutable,
     /// Arrays and structures, for the XCP Array widget.
     Aggregate,
+    Pointer,
 }
 
 impl From<Access> for engine::Access {
@@ -67,6 +76,7 @@ impl From<Access> for engine::Access {
             Access::Scalar => Self::Scalar,
             Access::Mutable => Self::Mutable,
             Access::Aggregate => Self::Aggregate,
+            Access::Pointer => Self::Pointer,
         }
     }
 }
@@ -103,6 +113,18 @@ pub(super) struct Row {
     pub facts: Result<ScalarFacts, String>,
     pub depth: usize,
     pub expandable: bool,
+    /// For a pointer, whether the firmware says what it refers to.
+    pub pointer: Option<Result<(), Opaque>>,
+    /// Levels behind a pointer with a fixed address; 0 for other rows.
+    pub level: usize,
+}
+
+impl Row {
+    /// Whether this row stays closed until the user opens it, in contrast to
+    /// structures around a match.
+    pub fn opens_by_hand(&self) -> bool {
+        self.pointer.is_some() || self.level > 0
+    }
 }
 
 /// Rows referenced by one page (results, outline, ancestors and marks).
@@ -133,6 +155,8 @@ pub(super) struct Index {
     epk: Option<canexus_core::xcp::identity::EpkCandidate>,
     pub build_identity_error: Option<ElfIdentityError>,
     monitor: canexus_project::ElfRevisionMonitor,
+    /// Rows made for opened pointers.
+    behind: Mutex<behind::Nodes>,
 }
 
 impl std::fmt::Debug for Index {
@@ -329,13 +353,15 @@ impl Index {
 
     /// Ancestors of a row, from its parent up to the root.
     pub fn ancestors(&self, id: usize) -> Vec<usize> {
+        let behind = self.behind_ancestors(id);
+        let id = behind.last().copied().unwrap_or(id);
         let mut ancestors: Vec<usize> = self
             .signals()
             .ancestors(self.id(id))
             .map(|ids| ids.into_iter().map(|a| a.ordinal as usize).collect())
             .unwrap_or_default();
         ancestors.reverse();
-        ancestors
+        behind.into_iter().chain(ancestors).collect()
     }
 
     /// Rows whose qualified path equals `path` (duplicates across units
@@ -371,6 +397,9 @@ impl Index {
     /// Array lengths whose elements can be chosen for a row: the array itself
     /// and, for a `generic` row (`wheels[*].speed`), every array on its path.
     pub fn selectable_dimensions(&self, id: usize, generic: bool) -> Vec<u64> {
+        if is_behind(id) {
+            return self.behind_dimensions(id);
+        }
         let signals = self.signals();
         let dimensions = |id| signals.array_dimensions(self.id(id)).unwrap_or_default();
         let mut all = dimensions(self.first_element(id));
@@ -395,6 +424,11 @@ impl Index {
         const MAX_VISITED: usize = 4096;
         if self.is_description(id) {
             return Err("Description only · not in the firmware's debug information".into());
+        }
+        if !generic {
+            if let Some(values) = self.behind_values(id, elements, limit) {
+                return values;
+            }
         }
         let signals = self.signals();
         let base = self.id(self.first_element(id));
@@ -484,6 +518,9 @@ impl Index {
     }
 
     fn row_mode(&self, id: usize, generic: bool) -> Option<Row> {
+        if is_behind(id) {
+            return self.behind_row(id);
+        }
         let signals = self.signals();
         if let Some(entry) = self.annotations.descriptive(id as u64) {
             return Some(Row {
@@ -496,6 +533,8 @@ impl Index {
                 facts: Err("Description only · no verified DWARF selector".into()),
                 depth: 0,
                 expandable: false,
+                pointer: None,
+                level: 0,
             });
         }
         let meta = signals.metadata(self.id(id)).ok()?;
@@ -512,6 +551,8 @@ impl Index {
                     selection: None,
                     depth: meta.depth,
                     expandable: meta.expandable,
+                    pointer: None,
+                    level: 0,
                 });
             }
         }
@@ -538,6 +579,10 @@ impl Index {
             .map_or_else(String::new, |resolved| {
                 format!("0x{:X}", resolved.address_candidate())
             });
+        let pointer = selection
+            .as_ref()
+            .filter(|_| !meta.local && !meta.expandable)
+            .and_then(|selection| self.pointer(selection));
         Some(Row {
             concrete_path: None,
             leaf: meta.leaf().to_owned(),
@@ -546,7 +591,9 @@ impl Index {
             selection,
             facts,
             depth: meta.depth,
-            expandable: meta.expandable,
+            expandable: meta.expandable || matches!(pointer, Some(Ok(()))),
+            pointer,
+            level: 0,
             name: meta.path,
         })
     }
@@ -589,12 +636,19 @@ impl Index {
                 .key
                 .cloned()
                 .and_then(|key| Selection::from_key(key, None));
+            // The value of a pointer is an address. It can be measured, but is
+            // not listed or added among ordinary values.
+            let pointer = facts
+                .root
+                .zip(selection.as_ref())
+                .and_then(|(root, s)| super::metadata::resolve_root(dwarf, root, &s.steps).ok())
+                .is_some_and(|resolved| resolved.ty().kind == Kind::Pointer);
             match facts_for(dwarf, selection.as_ref(), facts.root) {
-                Ok(scalar) => TemplateClass {
+                Ok(scalar) if !pointer => TemplateClass {
                     scalar: true,
                     read_only: scalar.read_only,
                 },
-                Err(_) => TemplateClass::default(),
+                _ => TemplateClass::default(),
             }
         };
         let source = engine::source_identity(artifact.bytes());
@@ -650,6 +704,7 @@ impl Index {
             epk,
             build_identity_error,
             monitor: artifact.monitor(),
+            behind: Mutex::default(),
         };
         let mut impact: BTreeMap<String, Impact> = BTreeMap::new();
         for (i, binding) in index.owners.bindings.iter().enumerate() {
@@ -707,6 +762,8 @@ pub(super) struct Page {
     /// matches.
     pub hidden_locals: usize,
     pub candidates: Vec<Candidate>,
+    /// Not every row behind the opened pointers fits on this page.
+    pub cut: bool,
     pub filtered_tree: Vec<usize>,
     /// Rows of candidates, the outline, candidate ancestors and marks.
     pub rows: Rows,
@@ -775,6 +832,8 @@ pub(super) fn inspect(
                 facts: Err(String::new()),
                 depth: input.depth,
                 expandable: false,
+                pointer: None,
+                level: 0,
             });
             let extra = index.owners.fields(view.ecu.as_deref(), &row.name);
             evidence.score(&row, extra)
@@ -828,7 +887,12 @@ pub(super) fn inspect(
     let mut outline = BTreeSet::new();
     let mut retained = BTreeSet::new();
     let (total, candidates) = if view.tree(&request.filter) && search.only.is_none() {
-        let expanded: BTreeSet<u64> = view.expanded.iter().map(|&id| id as u64).collect();
+        let expanded: BTreeSet<u64> = view
+            .expanded
+            .iter()
+            .filter(|&&id| !is_behind(id))
+            .map(|&id| id as u64)
+            .collect();
         let collapsed: BTreeSet<u64> = view.collapsed.iter().map(|&id| id as u64).collect();
         let tree = index
             .engine
@@ -920,6 +984,30 @@ pub(super) fn inspect(
     } else {
         0
     };
+    let mut cut = false;
+    let mut room = MAX_BEHIND;
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .flat_map(|(id, hit)| {
+            let mut below = Vec::new();
+            if view.expanded.contains(&id)
+                && index
+                    .row_mode(id, search.generic_arrays)
+                    .is_some_and(|row| row.opens_by_hand())
+            {
+                cut |= !index.opened(id, view, &mut room, &mut below);
+            }
+            let behind = below.into_iter().map(|id| {
+                let hit = Hit {
+                    rank: 0,
+                    spans: vec![],
+                    evidence: "Behind a pointer".into(),
+                };
+                (id, hit)
+            });
+            std::iter::once((id, hit)).chain(behind).collect::<Vec<_>>()
+        })
+        .collect();
     retained.extend(candidates.iter().map(|(id, _)| *id));
     retained.extend(outline.iter().copied());
     let mut rows = BTreeMap::new();
@@ -927,7 +1015,10 @@ pub(super) fn inspect(
         if progress.cancel.is_cancelled() {
             return Err(cancelled.into());
         }
-        if let Some(row) = index.row_mode(id, search.generic_arrays) {
+        if let Some(mut row) = index.row_mode(id, search.generic_arrays) {
+            if let Some(cast) = view.casts.get(&id) {
+                index.cast(&mut row, cast);
+            }
             rows.insert(id, row);
         }
     }
@@ -957,6 +1048,7 @@ pub(super) fn inspect(
         total: usize::try_from(total).unwrap_or(usize::MAX),
         hidden_locals,
         candidates,
+        cut,
         filtered_tree: outline.into_iter().collect(),
         rows: Rows(rows),
         checked,

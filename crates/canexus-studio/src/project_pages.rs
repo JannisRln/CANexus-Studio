@@ -5461,7 +5461,7 @@ mod demo_page_tests {
                 }
             }
         }
-        // Four plotted, five shown as values and one parameter.
-        assert_eq!(xcp_bindings, 10);
+        // Four plotted, seven shown as values and one parameter.
+        assert_eq!(xcp_bindings, 12);
     }
 }

@@ -25,6 +25,9 @@ use std::time::Duration;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
+/// Type category code of pointers.
+pub(crate) const TYPE_POINTER: u8 = 7;
+
 pub(crate) const KIND_ROOT: u8 = 0;
 pub(crate) const KIND_MEMBER: u8 = 1;
 pub(crate) const KIND_ELEMENT: u8 = 2;
@@ -257,6 +260,11 @@ impl SignalIndex {
             out.push_str("::");
         }
         out.push_str(self.strings.get(self.name[root_template as usize]));
+    }
+
+    /// True if a template is a pointer.
+    pub(crate) fn is_pointer(&self, template: u32) -> bool {
+        self.types[self.ty[template as usize] as usize].kind == TYPE_POINTER
     }
 
     /// Display type name of a template.

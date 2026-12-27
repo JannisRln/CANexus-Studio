@@ -58,6 +58,7 @@ impl Reference {
                 Access::Scalar => meta.scalar,
                 Access::Mutable => meta.scalar && !meta.read_only,
                 Access::Aggregate => meta.expandable && meta.address.is_some(),
+                Access::Pointer => meta.pointer && meta.address.is_some(),
             };
             let allowed = allowed && (request.locals || !meta.local);
             if !allowed || request.only.is_some_and(|only| !only.contains(&ordinal)) {

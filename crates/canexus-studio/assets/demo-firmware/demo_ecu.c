@@ -11,7 +11,8 @@
  * Rebuild (clang/lld), then set e_machine to 44 and e_flags to 0:
  *   clang --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mfloat-abi=hard \
  *     -g -gdwarf-2 -O1 -ffreestanding -nostdlib -fuse-ld=lld \
- *     -Wl,--build-id=none -Wl,-T,demo_ecu.ld -Wl,-z,max-page-size=16 \
+ *     -fdebug-compilation-dir=. -Wl,--build-id=none -Wl,-T,demo_ecu.ld \
+ *     -Wl,-z,max-page-size=16 \
  *     demo_ecu.c -o demo_ecu.elf
  *   python3 -c "import struct;p='demo_ecu.elf';b=bytearray(open(p,'rb').read());\
  *     b[18:20]=struct.pack('<H',44);b[36:40]=bytes(4);open(p,'wb').write(b)"
@@ -53,6 +54,37 @@ CAL_RAM volatile int16_t cal_ignition_map_ddeg[6][8] = {
     {-10, 25, 70, 110, 145, 175, 190, 200}};
 /* Injection correction per cylinder. */
 CAL_RAM volatile float cal_injector_trim[4] = {1.0f, 0.98f, 1.015f, 1.0f};
+
+/* Pointers and what they point to, behind the variables above. */
+#define PTR_RAM __attribute__((section(".ptr")))
+/* Fault memory as a linked list. */
+typedef struct fault_entry {
+    uint16_t code;
+    uint8_t count;
+    uint8_t active : 1;
+    uint8_t severity : 3;
+    float value;
+    struct fault_entry *next;
+} fault_entry_t;
+PTR_RAM volatile fault_entry_t fault_memory[3] = {
+    {0x0117, 2, 1, 3, 98.5f, (fault_entry_t *)&fault_memory[1]},
+    {0x0562, 1, 0, 1, 10.9f, (fault_entry_t *)&fault_memory[2]},
+    {0x0300, 7, 0, 5, 2250.0f, 0}};
+PTR_RAM volatile fault_entry_t *volatile fault_list = &fault_memory[0];
+/* The pointer follows the engaged gear. */
+typedef struct {
+    float ratio;
+    uint16_t shift_up_rpm;
+    uint16_t shift_down_rpm;
+} gear_data_t;
+PTR_RAM volatile gear_data_t gear_table[6] = {
+    {0.0f, 0, 0},        {3.82f, 3200, 0},    {2.20f, 3000, 1400},
+    {1.52f, 2900, 1500}, {1.22f, 2800, 1600}, {1.02f, 0, 1700}};
+PTR_RAM volatile gear_data_t *volatile active_gear = &gear_table[0];
+/* Not used by this variant. */
+PTR_RAM volatile uint16_t *volatile knock_map = 0;
+void _start(void);
+PTR_RAM void (*volatile idle_hook)(void) = _start;
 
 /* Calibration parameter in flash (reference page). */
 volatile const uint16_t cal_idle_rpm = 800;

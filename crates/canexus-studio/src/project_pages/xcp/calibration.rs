@@ -421,6 +421,9 @@ pub(crate) fn state_text(value: RawValue, state: WriteState) -> String {
         WriteState::Verified => "Written · verified".to_owned(),
         WriteState::Differs(read) => format!("Written {value}, but the ECU holds {read}"),
         WriteState::Unread => format!("Written {value} · could not be read back"),
+        WriteState::Moved => format!(
+            "Written {value}, but the pointer changed meanwhile: it may be in the previous object"
+        ),
         WriteState::Rejected(code) => format!("ECU refused: {}", error_name(code)),
         WriteState::NotSent(reason) => format!("Not written: {reason}"),
         WriteState::Unknown => format!("No answer: {value} may or may not be written"),

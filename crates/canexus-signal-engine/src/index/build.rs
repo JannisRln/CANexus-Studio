@@ -207,7 +207,7 @@ fn kind_code(kind: Kind) -> u8 {
         Kind::Union => 4,
         Kind::Array => 5,
         Kind::Enumeration => 6,
-        Kind::Pointer => 7,
+        Kind::Pointer => TYPE_POINTER,
         Kind::Reference => 8,
         _ => 0,
     }
@@ -255,7 +255,13 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         let (label, kind, encoding, byte_size) = match ty {
             None => ("Unknown".to_owned(), 0, 0, 0),
             Some(node) => (
-                utf8(node).map_or_else(|| format!("{:?}", node.kind), str::to_owned),
+                utf8(node).map_or_else(
+                    || match node.kind {
+                        Kind::Pointer => self.catalog.type_label(Fact::Value(node.id)),
+                        kind => format!("{kind:?}"),
+                    },
+                    str::to_owned,
+                ),
                 kind_code(node.kind),
                 match node.encoding {
                     Fact::Value(value) => value,

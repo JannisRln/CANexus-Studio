@@ -42,6 +42,8 @@ pub enum Access {
     Mutable,
     /// Arrays, structures and unions with a static address candidate.
     Aggregate,
+    /// Pointers with a static address candidate of their own.
+    Pointer,
 }
 
 /// Inputs to an optional secondary ranking score.

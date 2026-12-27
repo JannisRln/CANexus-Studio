@@ -45,7 +45,7 @@ use crate::{
     capture::TxLink,
     project_ui::ProjectUi,
     send_engine::{
-        xcp::{Expected, Mode, Phase, Probe},
+        xcp::{Expected, Mode, Phase, PointerNote, PointerNotes, Probe},
         TxCommand,
     },
     toolbar_icons::ToolbarIcon,
@@ -194,6 +194,9 @@ struct Ecu {
     test: Test,
     /// Polled variables the ECU refused to read in the running session.
     refused: usize,
+    /// Signals behind pointers of the running session that have no value or
+    /// are polled instead of measured by DAQ.
+    pointers: PointerNotes,
     unreadable: Unreadable,
     /// Names of the shown variables that are left out as unreadable.
     left_out: Vec<String>,
@@ -520,10 +523,12 @@ impl EcuMeasurements {
             ecu.left_out.sort();
             ecu.left_out.dedup();
             ecu.view = Self::step(ecu, definition, &inputs, ctx, now);
-            ecu.refused = inputs
+            let running = inputs
                 .tx
                 .filter(|_| matches!(ecu.view, View::Measuring { .. }))
-                .map_or(0, |link| link.probe_status().1.refused);
+                .map(|link| link.probe_status().1);
+            ecu.refused = running.as_ref().map_or(0, |status| status.refused);
+            ecu.pointers = running.map_or_else(Default::default, |status| status.pointers);
             ecu.text = view_text(definition, ecu);
         }
         signal_list::set_unreadable(unreadable);
@@ -795,7 +800,12 @@ impl EcuMeasurements {
                         packets: *packets,
                         changed,
                         unverified: definition.identity == xcp_ecu::IdentityContract::None,
-                        unreadable: ecu.left_out.len(),
+                        unreadable: ecu.left_out.len()
+                            + ecu
+                                .pointers
+                                .iter()
+                                .filter(|(_, note)| matches!(note, PointerNote::Fault(_)))
+                                .count(),
                     }
                 }
                 Phase::Preparing(step) => View::Connecting(step),
@@ -1193,6 +1203,7 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
                     ecu.left_out.join(", ")
                 ));
             }
+            text.push_str(&pointer_text(&ecu.pointers));
             if *unverified {
                 text.push_str(" No identity check is configured: the ECU could run other firmware. Set the EPK in the ECU setup.");
             }
@@ -1201,6 +1212,36 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
         View::Waiting(text) | View::Failed(text) => text.clone(),
         View::OtherSession => "Another XCP session is running on this measurement.".to_owned(),
     }
+}
+
+/// Signals behind pointers that are not measured as requested, and why.
+fn pointer_text(notes: &[(String, PointerNote)]) -> String {
+    let mut text = String::new();
+    let missing: Vec<_> = notes
+        .iter()
+        .filter_map(|(name, note)| match note {
+            PointerNote::Fault(fault) => Some(format!("{name} ({fault})")),
+            PointerNote::Polled => None,
+        })
+        .collect();
+    if !missing.is_empty() {
+        text += &format!(
+            " No value now: {}. It is read as soon as the pointer is valid.",
+            missing.join(", ")
+        );
+    }
+    let polled: Vec<_> = notes
+        .iter()
+        .filter(|(_, note)| *note == PointerNote::Polled)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !polled.is_empty() {
+        text += &format!(
+            " Read every 100 ms instead of by DAQ, because the pointer changed after the start: {}. Restart DAQ to measure at the selected rate.",
+            polled.join(", ")
+        );
+    }
+    text
 }
 
 /// State with the reason of the last failed attempt.
@@ -1326,6 +1367,20 @@ mod tests {
         );
         assert!(!settled(&mut pending, 2, at(1_200)));
         assert!(settled(&mut pending, 2, at(1_300)));
+    }
+
+    #[test]
+    fn signals_behind_unusable_pointers_say_why() {
+        use canexus_core::xcp::calibration::PointerFault;
+        let note = |name: &str, note| (name.to_owned(), note);
+        assert_eq!(pointer_text(&[]), "");
+        assert_eq!(
+            pointer_text(&[
+                note("*map", PointerNote::Fault(PointerFault::Null)),
+                note("gear->ratio", PointerNote::Polled),
+            ]),
+            " No value now: *map (the pointer is null). It is read as soon as the pointer is valid. Read every 100 ms instead of by DAQ, because the pointer changed after the start: gear->ratio. Restart DAQ to measure at the selected rate."
+        );
     }
 
     #[test]

@@ -125,6 +125,11 @@ pub enum Kind {
     Other(u16),
 }
 
+impl Kind {
+    /// Type of a function, as a pointer to it refers to.
+    pub const SUBROUTINE: Self = Self::Other(gimli::DW_TAG_subroutine_type.0);
+}
+
 fn kind(tag: gimli::DwTag) -> Kind {
     match tag {
         gimli::DW_TAG_compile_unit => Kind::CompilationUnit,
@@ -245,6 +250,7 @@ pub struct Catalog<'a> {
     limits: Limits,
     nodes: Vec<Node<'a>>,
     variable_index: Vec<usize>,
+    type_index: Vec<usize>,
     byte_order: ByteOrder,
     artifact: ArtifactContext,
     units: Vec<CompilationContext<'a>>,
@@ -504,6 +510,7 @@ impl<'a> Catalog<'a> {
             limits,
             nodes: Vec::new(),
             variable_index: Vec::new(),
+            type_index: Vec::new(),
             byte_order: elf.reader.order,
             artifact: ArtifactContext {
                 elf_address_bytes: match elf.reader.class {
@@ -681,7 +688,18 @@ impl<'a> Catalog<'a> {
             }
         }
         catalog.complete_declarations(&completions);
-        catalog.index_variables()?;
+        catalog.variable_index = catalog.index_names(|kind| kind == Kind::Variable)?;
+        catalog.type_index = catalog.index_names(|kind| {
+            matches!(
+                kind,
+                Kind::Structure
+                    | Kind::Class
+                    | Kind::Union
+                    | Kind::Typedef
+                    | Kind::BaseType
+                    | Kind::Enumeration
+            )
+        })?;
         Ok(catalog)
     }
 
@@ -741,29 +759,38 @@ impl<'a> Catalog<'a> {
         }
     }
 
-    fn index_variables(&mut self) -> Result<(), Error> {
-        let count = self
-            .nodes
-            .iter()
-            .filter(|node| node.kind == Kind::Variable && node.name.is_some())
-            .count();
-        self.variable_index
-            .try_reserve_exact(count)
+    /// Positions of all named entries of the chosen kinds in name/DIE order.
+    fn index_names(&self, wanted: impl Fn(Kind) -> bool) -> Result<Vec<usize>, Error> {
+        let named = |node: &Node<'_>| wanted(node.kind) && node.name.is_some();
+        let mut index = Vec::new();
+        index
+            .try_reserve_exact(self.nodes.iter().filter(|node| named(node)).count())
             .map_err(|_| Error::AllocationFailed)?;
-        self.variable_index.extend(
+        index.extend(
             self.nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, node)| node.kind == Kind::Variable && node.name.is_some())
-                .map(|(index, _)| index),
+                .filter(|(_, node)| named(node))
+                .map(|(position, _)| position),
         );
-        self.variable_index.sort_unstable_by(|&a, &b| {
+        index.sort_unstable_by(|&a: &usize, &b: &usize| {
             self.nodes[a]
                 .name
                 .cmp(&self.nodes[b].name)
                 .then(self.nodes[a].id.cmp(&self.nodes[b].id))
         });
-        Ok(())
+        Ok(index)
+    }
+
+    /// Entries of a name index with exactly this name.
+    fn named<'b>(
+        &'b self,
+        index: &'b [usize],
+        name: &[u8],
+    ) -> impl Iterator<Item = &'b Node<'a>> + 'b {
+        let start = index.partition_point(|&at| self.nodes[at].name < Some(name));
+        let end = index.partition_point(|&at| self.nodes[at].name <= Some(name));
+        index[start..end].iter().map(move |&at| &self.nodes[at])
     }
 
     /// A prepared catalog may only be reused with its exact immutable input
@@ -829,15 +856,18 @@ impl<'a> Catalog<'a> {
     /// Returns all exact-name variable matches, including unavailable ones.
     /// Lookup uses O(log n + matches) index comparisons, in DIE order.
     pub fn variables<'b>(&'b self, name: &[u8]) -> impl Iterator<Item = &'b Node<'a>> + 'b {
-        let start = self
-            .variable_index
-            .partition_point(|&index| self.nodes[index].name < Some(name));
-        let end = self
-            .variable_index
-            .partition_point(|&index| self.nodes[index].name <= Some(name));
-        self.variable_index[start..end]
-            .iter()
-            .map(move |&index| &self.nodes[index])
+        self.named(&self.variable_index, name)
+    }
+
+    /// Named types in deterministic name/DIE order, including declarations.
+    pub fn named_types(&self) -> impl Iterator<Item = &Node<'a>> {
+        self.type_index.iter().map(|&index| &self.nodes[index])
+    }
+
+    /// Returns all types with this exact name, aliases and declarations
+    /// included, like [`Self::variables`].
+    pub fn types<'b>(&'b self, name: &[u8]) -> impl Iterator<Item = &'b Node<'a>> + 'b {
+        self.named(&self.type_index, name)
     }
 
     /// Unwraps only aliases and qualifiers, never a pointer or reference.
@@ -856,6 +886,50 @@ impl<'a> Catalog<'a> {
             }
         }
         Err(ResolveError::ReferenceCycleOrLimit)
+    }
+
+    /// Readable name of a type, for example `Node *` or `unnamed struct`.
+    /// Qualifiers are left out and a missing type is `void`. It is only for
+    /// display and never identifies a type.
+    #[must_use]
+    pub fn type_label(&self, reference: Fact<DieId>) -> String {
+        let mut reference = reference;
+        let mut signs = String::new();
+        let label = |name: &str, signs: &str| {
+            if signs.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} {}", signs.chars().rev().collect::<String>())
+            }
+        };
+        for _ in 0..16 {
+            let id = match reference {
+                Fact::Value(id) => id,
+                Fact::Missing => return label("void", &signs),
+                Fact::Unsupported => break,
+            };
+            let Some(node) = self.get(id) else { break };
+            match node.kind {
+                Kind::Const | Kind::Volatile | Kind::Restrict => {}
+                Kind::Pointer => signs.push('*'),
+                Kind::Reference => signs.push('&'),
+                kind => {
+                    let name = match (node.name, kind) {
+                        (Some(name), _) => String::from_utf8_lossy(name),
+                        (None, Kind::Structure) => "unnamed struct".into(),
+                        (None, Kind::Class) => "unnamed class".into(),
+                        (None, Kind::Union) => "unnamed union".into(),
+                        (None, Kind::Enumeration) => "unnamed enum".into(),
+                        (None, Kind::Array) => "array".into(),
+                        (None, Kind::SUBROUTINE) => "function".into(),
+                        _ => break,
+                    };
+                    return label(&name, &signs);
+                }
+            }
+            reference = node.type_ref;
+        }
+        label("unknown", &signs)
     }
 
     /// Returns a supported type's target byte size, including packed arrays
