@@ -3,7 +3,7 @@
 //! This module only builds and classifies the frame. It grants no permission
 //! to transmit and does not claim an address.
 
-use super::{Header, Pgn, ADDRESS_CLAIM, DM1, DM2, REQUEST};
+use super::{Header, Pgn, ADDRESS_CLAIM, DM1, DM11, DM2, DM22, DM3, REQUEST};
 use crate::can::{CanFrame, CanFrameFlags, CanId};
 
 /// Destination address that every ECU listens to.
@@ -12,10 +12,6 @@ pub const GLOBAL_ADDRESS: u8 = 0xff;
 pub const NULL_ADDRESS: u8 = 0xfe;
 /// Priority that J1939 recommends for a request.
 pub const DEFAULT_PRIORITY: u8 = 6;
-
-const DM3: u32 = 0xfecc;
-const DM11: u32 = 0xfed3;
-const DM22: u32 = 0xc300;
 
 /// What an ECU does when a parameter group is requested from it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

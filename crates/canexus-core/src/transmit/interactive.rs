@@ -363,7 +363,10 @@ impl InteractiveRuntime {
         stopped
     }
 
-    fn address_in_use(&self, channel: ChannelId, address: u8) -> bool {
+    /// Whether another node has sent with this J1939 source address on
+    /// `channel` in this measurement.
+    #[must_use]
+    pub fn address_in_use(&self, channel: ChannelId, address: u8) -> bool {
         let (word, bit) = address_bit(address);
         self.used_addresses
             .get(&channel.get())

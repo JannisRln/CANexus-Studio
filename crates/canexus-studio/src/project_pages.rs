@@ -33,7 +33,7 @@ use crate::{
     capture::Snapshot,
     command_palette,
     generator_panel::GeneratorWidget,
-    j1939_widgets::{J1939View, DIAGNOSTICS_KIND, NETWORK_KIND},
+    j1939_widgets::{J1939View, J1939Widget, DIAGNOSTICS_KIND, NETWORK_KIND},
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
@@ -302,7 +302,7 @@ enum View {
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
     XcpArray(Box<ArrayView>),
-    J1939(Box<J1939View>),
+    J1939(Box<J1939Widget>),
     Scripts,
     WriteConsole,
     Native(NativeWidget),
@@ -390,7 +390,7 @@ impl Binding {
             }
             View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
             View::XcpArray(view) => view.show(ui, project),
-            View::J1939(view) => view.show(ui, &self.instance.kind, snapshot),
+            View::J1939(widget) => widget.show(ui, &self.instance.kind, snapshot, tx),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
@@ -578,7 +578,7 @@ fn read_view(
             if !value.valid() {
                 return Err("Invalid J1939 widget configuration".into());
             }
-            Ok(View::J1939(Box::new(value)))
+            Ok(View::J1939(Box::new(value.into())))
         }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
         "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
@@ -623,7 +623,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Xcp(value) => encode(value),
         View::XcpArray(value) => encode(value),
-        View::J1939(value) => encode(value),
+        View::J1939(value) => encode(&value.view),
         View::Native(value) => encode(value),
         View::Generator(widget) => widget.config().encode(),
         View::Scripts
