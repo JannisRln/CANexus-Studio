@@ -12,6 +12,7 @@ mod channel_map_ui;
 mod command_palette;
 mod craft_next_host;
 mod dbc_library;
+mod dbc_observer;
 mod demo_project;
 mod demo_traffic;
 mod diagnostics;
@@ -70,6 +71,7 @@ mod trace_export;
 mod trace_filter_groups;
 mod trace_filter_ui;
 mod trace_format;
+mod trace_observers;
 mod trace_pins;
 mod trace_profile;
 mod trace_projection;
@@ -89,7 +91,6 @@ mod trigger_panel;
 mod tx_service;
 mod uds_live;
 use canexus_plugin_uds::capture as uds_capture;
-use canexus_plugin_uds::names as uds_names;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
@@ -294,6 +295,8 @@ struct Trace {
     filters_open: bool,
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
+    /// Whether the observer editor is shown.
+    observers_open: bool,
     /// Per-view placement preference; narrow panes keep the inline editors.
     tool_edge: trace_filter_ui::Edge,
     /// Unseen-event reference of this view; see `trace_unseen`.
@@ -355,6 +358,7 @@ impl Default for Trace {
             last_offset: 0.0,
             filters_open: false,
             columns_open: false,
+            observers_open: false,
             tool_edge: trace_filter_ui::Edge::Left,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
@@ -1525,10 +1529,17 @@ fn collapsed_filters(ui: &mut egui::Ui, trace: &mut Trace, mode: TraceMode) {
 
 impl Trace {
     fn open_filters(&mut self) {
-        self.filters_open = true;
+        self.open_tool(|trace| &mut trace.filters_open);
+    }
+
+    /// Shows one of the editors. A side has room for one at a time.
+    fn open_tool(&mut self, open: impl FnOnce(&mut Self) -> &mut bool) {
         if self.tool_edge.is_side() {
+            self.filters_open = false;
             self.columns_open = false;
+            self.observers_open = false;
         }
+        *open(self) = true;
     }
 }
 
@@ -1621,8 +1632,10 @@ impl Panels<'_> {
         } else {
             (&mut *self.primary, self.snapshot)
         };
-        let xcp = trace.controls.get(trace.mode).xcp.clone();
+        let controls = trace.controls.get(trace.mode);
+        let (xcp, observers) = (controls.xcp.clone(), controls.observers.clone());
         let view = ViewContext {
+            observers: &observers,
             origins: Some(&snapshot.time_origins),
             dbc: self.signals.dbc_library().slots(),
             xcp: &xcp,
@@ -2272,9 +2285,10 @@ impl Panels<'_> {
                 columns.clone().accessible_name("Comparison Columns");
             }
             if columns.clicked() {
-                trace.columns_open = !trace.columns_open;
-                if trace.tool_edge.is_side() && trace.columns_open {
-                    trace.filters_open = false;
+                if trace.columns_open {
+                    trace.columns_open = false;
+                } else {
+                    trace.open_tool(|trace| &mut trace.columns_open);
                 }
             }
             ui.separator();
@@ -2317,6 +2331,7 @@ impl Panels<'_> {
                 *panel == Panel::ComparisonTrace,
             );
             Self::xcp_toggle(ui, trace, panel);
+            Self::observers_toggle(ui, trace, panel);
             trace.tools.find_button(ui, *panel);
             ui.separator();
             // Where the view stands: live end, pause and pages.
@@ -2406,6 +2421,38 @@ impl Panels<'_> {
         }
         if response.clicked() {
             trace.controls.set_hide_xcp(shown);
+        }
+    }
+
+    /// Shows or hides the editor of the observers that explain the frames.
+    fn observers_toggle(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
+        let off = trace.controls.get(trace.mode).observers.disabled();
+        let name = match off {
+            0 => "Observers".to_owned(),
+            off => format!("Observers ({off} off)"),
+        };
+        let response = toolbar_icon(
+            ui,
+            ToolbarIcon::Reveal,
+            &name,
+            &format!(
+                "{name} — choose which protocols name and color the frames of this Trace. No \
+                 frame is hidden."
+            ),
+            Some(trace.observers_open),
+            true,
+        );
+        if *panel == Panel::ComparisonTrace {
+            response
+                .clone()
+                .accessible_name(format!("Comparison {name}"));
+        }
+        if response.clicked() {
+            if trace.observers_open {
+                trace.observers_open = false;
+            } else {
+                trace.open_tool(|trace| &mut trace.observers_open);
+            }
         }
     }
 
@@ -2598,7 +2645,7 @@ impl Panels<'_> {
         if !trace.filters_open {
             collapsed_filters(ui, trace, mode);
         }
-        if trace.filters_open || trace.columns_open {
+        if trace.filters_open || trace.columns_open || trace.observers_open {
             let edge = trace.tool_edge;
             edge.show(ui, |ui| {
                 if trace.filters_open {
@@ -2624,9 +2671,21 @@ impl Panels<'_> {
                         trace.controls.set_groups(groups);
                         ui.ctx().request_repaint();
                     }
-                    if trace.tool_edge.is_side() {
-                        trace.columns_open = false;
-                    }
+                }
+                if trace.observers_open {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Observers");
+                        if !trace.filters_open {
+                            trace.tool_edge.placement_buttons(ui, "observers");
+                        }
+                    });
+                }
+                if trace.tool_edge.is_side() && trace.filters_open {
+                    // The editor may just have moved from an edge with room
+                    // for several.
+                    trace.open_filters();
+                } else if trace.tool_edge.is_side() && trace.observers_open {
+                    trace.open_tool(|trace| &mut trace.observers_open);
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("trace-tools")
@@ -2679,6 +2738,13 @@ impl Panels<'_> {
             );
             if groups != trace.controls.get(mode).groups {
                 trace.controls.set_groups(groups);
+                ui.ctx().request_repaint();
+            }
+        }
+        if trace.observers_open {
+            let mut observers = trace.controls.get(mode).observers.clone();
+            if trace_observers::show(ui, &mut observers) {
+                trace.controls.set_observers(observers);
                 ui.ctx().request_repaint();
             }
         }
@@ -3154,6 +3220,7 @@ impl Panels<'_> {
             // Copied (one frame) so the row menus may set or clear it.
             let reference = trace.diff_reference;
             let xcp = trace.controls.get(mode).xcp.clone();
+            let observers = trace.controls.get(mode).observers.clone();
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
@@ -3176,6 +3243,7 @@ impl Panels<'_> {
                 reference: reference.as_ref(),
                 plugin: plugin_cells,
                 xcp: &xcp,
+                observers: &observers,
                 signal_bytes: 0,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
@@ -3391,7 +3459,7 @@ impl Panels<'_> {
                                     line_height,
                                 ));
                                 let kind = trace_bus_events::row_kind(&bus.value);
-                                kind.symbol(ui, line_height);
+                                kind.symbol(ui, line_height, None, None);
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -3459,7 +3527,8 @@ impl Panels<'_> {
                         previous: frame_index.checked_sub(1).map(|i| rows[i].event.timestamp),
                         ..view
                     };
-                    let kind = view.row_kind(event);
+                    let look = trace_observers::look(&view, event);
+                    let kind = look.kind;
                     let color = trace_style::message_color(&trace.controls.colors, event);
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
                     let builder = trace_signals::row_builder(ui, row_id);
@@ -3480,7 +3549,7 @@ impl Panels<'_> {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
                         }
-                        kind.symbol(ui, line_height);
+                        kind.symbol(ui, line_height, look.symbol, look.source);
                         for (index, &(column, _, width)) in row_columns.iter().enumerate() {
                             let is_anchor = index == anchor;
                             let cell = trace_cell(row, column, &view);
@@ -4586,10 +4655,8 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
             None => String::new(),
         },
-        Column::Interpretation => trace_profile::transfer_interpretation(view, event)
-            .unwrap_or_else(|| {
-                trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
-            }),
+        Column::Interpretation => trace_observers::detail(view, event)
+            .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
@@ -13672,6 +13739,11 @@ mod tests {
         };
         trace.open_filters();
         assert!(trace.filters_open && !trace.columns_open);
+        trace.open_tool(|trace| &mut trace.observers_open);
+        assert!(trace.observers_open && !trace.filters_open);
+        trace.tool_edge = trace_filter_ui::Edge::Top;
+        trace.open_filters();
+        assert!(trace.observers_open && trace.filters_open, "room for both");
     }
 
     #[test]
@@ -15512,21 +15584,32 @@ mod tests {
 
     #[test]
     fn cell_colors_follow_the_kind_and_the_choice_of_the_user() {
+        use canexus_core::observer::{Role, Status};
         use trace_style::RowKind;
         let theme = design_system::theme_for(&egui::Visuals::light());
         let color = |column, kind, colored| cell_color(&theme, column, kind, colored);
         let quiet = theme.on_surface_variant;
         for column in [Column::Name, Column::Data, Column::Id, Column::Time] {
             assert_eq!(color(column, RowKind::Message, false), theme.on_surface);
-            assert_eq!(color(column, RowKind::XcpData, false), quiet);
+            assert_eq!(
+                color(
+                    column,
+                    RowKind::Observed(Role::Data, Status::Neutral),
+                    false
+                ),
+                quiet
+            );
             // A color of the user makes supporting traffic readable again.
-            assert_eq!(color(column, RowKind::XcpData, true), theme.on_surface);
+            assert_eq!(
+                color(column, RowKind::Observed(Role::Data, Status::Neutral), true),
+                theme.on_surface
+            );
         }
         assert_eq!(color(Column::Channel, RowKind::Message, true), quiet);
         assert_eq!(color(Column::Name, RowKind::Raw, false), quiet);
         assert_eq!(color(Column::Data, RowKind::Raw, false), theme.on_surface);
         // The failure is named in color; its bytes stay neutral.
-        let failed = RowKind::DiagnosticNegative;
+        let failed = RowKind::Observed(Role::Response, Status::Bad);
         assert_eq!(color(Column::Name, failed, true), theme.error);
         assert_eq!(color(Column::Data, failed, false), theme.on_surface);
     }

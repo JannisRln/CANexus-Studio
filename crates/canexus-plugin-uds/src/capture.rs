@@ -35,37 +35,10 @@ struct History {
 #[derive(Clone, Debug, Default)]
 pub struct Completions(Arc<Mutex<History>>, Arc<std::sync::atomic::AtomicBool>);
 
-/// Typed values for the existing host Trace fields.
-pub enum TraceValue {
-    Name(Label),
-    Interpretation(Arc<Exchange>),
-}
-
 impl Completions {
-    pub fn field(
-        &self,
-        field: canexus_core::plugin_host::trace_view::Field,
-        event: &Observed<CanFrame>,
-    ) -> Option<TraceValue> {
-        use canexus_core::plugin_host::trace_view::Field;
-        let id = event.value.id();
-        let physical = !id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw());
-        let custom = self.1.load(std::sync::atomic::Ordering::Relaxed);
-        match field {
-            Field::Name => {
-                let hint = crate::names::name(&event.value);
-                let label = if custom || (physical && matches!(hint, Some(Label::Consecutive(_)))) {
-                    self.get(event).or(hint)
-                } else {
-                    hint
-                };
-                label.map(TraceValue::Name)
-            }
-            Field::Interpretation if physical || custom => {
-                self.exchange(event).map(TraceValue::Interpretation)
-            }
-            _ => None,
-        }
+    /// Whether a route outside the usual diagnostic IDs is configured.
+    pub fn routed(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Extend the session catalog for subsequent completions.
     pub fn describe(&self, code: &str, name: &str) -> bool {

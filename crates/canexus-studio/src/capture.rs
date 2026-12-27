@@ -6519,7 +6519,7 @@ mod tests {
             assert_eq!(x.pending, 1);
             assert_eq!(x.frames.len(), 6);
             assert_eq!(x.value.as_deref(), Some("VIN · ABCDEFGHJKLMNPRST"));
-            assert!(crate::trace_profile::transfer_interpretation(&ctx, row)
+            assert!(crate::trace_observers::detail(&ctx, row)
                 .unwrap()
                 .contains("VIN"));
         }
