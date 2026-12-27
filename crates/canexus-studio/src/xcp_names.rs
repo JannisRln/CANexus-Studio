@@ -5,12 +5,13 @@
 //! answer. Nothing is decoded beyond that: the meaning of DAQ data and of a
 //! response depends on earlier frames that a Trace page may not contain.
 
-use crate::{trace_format::FrameName, trace_style::RowKind};
 use std::{ops::Deref, sync::Arc};
 
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed},
+    observer::{Info, Meaning, Name, Observer, Role, Status},
+    protocol_plugin::{builtin::Xcp, ProtocolPlugin},
 };
 
 /// XCP on CAN route of one project ECU.
@@ -48,8 +49,25 @@ pub(crate) fn carries_xcp(routes: &[Route], event: &Observed<CanFrame>) -> bool 
         .any(|route| route.channel == event.channel && (id == route.master || id == route.slave))
 }
 
-/// Name of an XCP frame of a project ECU.
-pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
+/// Recognizes the frames of these XCP routes.
+pub(crate) struct XcpObserver<'a>(pub(crate) &'a [Route]);
+
+impl<'a> Observer<'a> for XcpObserver<'a> {
+    fn info(&self) -> Info<'a> {
+        Info {
+            id: Xcp::MANIFEST.id,
+            title: "XCP",
+            description: "Commands, answers and measurement data on the CAN IDs of the project \
+                          ECUs.",
+        }
+    }
+
+    fn observe(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
+        meaning(self.0, event)
+    }
+}
+
+fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
     let id = event.value.id();
     let (route, command) = routes
         .iter()
@@ -70,14 +88,18 @@ pub(crate) fn name<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Optio
             _ => "DAQ",
         },
     };
-    let kind = match (event.value.data(), command) {
+    let (role, status) = match (event.value.data(), command) {
         // Code 0 answers SYNCH and reports no failure.
-        ([0xfe, code, ..], false) if *code != 0 => RowKind::XcpError,
-        ([0xfe], false) => RowKind::XcpError,
-        ([0..=0xbf, ..], true) | ([0..=0xfb, ..], false) => RowKind::XcpData,
-        _ => RowKind::Xcp,
+        ([0xfe, code, ..], false) if *code != 0 => (Role::Control, Status::Bad),
+        ([0xfe], false) => (Role::Control, Status::Bad),
+        ([0..=0xbf, ..], true) | ([0..=0xfb, ..], false) => (Role::Data, Status::Neutral),
+        _ => (Role::Control, Status::Neutral),
     };
-    Some(FrameName::xcp(&route.ecu, packet, kind))
+    Some(Meaning {
+        name: Name::pair(&route.ecu, packet),
+        role,
+        status,
+    })
 }
 
 /// Command names of ASAM MCD-1 XCP; the packet identifier selects them.
@@ -174,6 +196,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         trace_controls::ModeControls, trace_format::ViewContext, trace_projection::TraceRow,
+        trace_style::RowKind,
     };
     use canexus_core::can::CanFrameFlags;
 
@@ -199,8 +222,9 @@ pub(crate) mod tests {
     #[test]
     fn packets_of_a_project_ecu_are_named_by_id_and_first_byte() {
         let routes = routes();
-        let text =
-            |id, data: &[u8]| name(&routes, &frame(id, data, 1)).map(|name| name.to_string());
+        let text = |id, data: &[u8]| {
+            meaning(&routes, &frame(id, data, 1)).map(|found| found.name.to_string())
+        };
         assert_eq!(text(0x7f0, &[0xff, 0]).as_deref(), Some("demo_ecu CONNECT"));
         assert_eq!(
             text(0x7f0, &[0xf4, 4, 0, 0]).as_deref(),
@@ -217,21 +241,41 @@ pub(crate) mod tests {
         assert_eq!(text(0x7f1, &[0, 1, 2]).as_deref(), Some("demo_ecu DAQ"));
         assert_eq!(text(0x7f1, &[]), None, "an empty frame is no XCP packet");
         assert_eq!(text(0x7f2, &[0xff]), None);
-        let kind = |id, data: &[u8]| name(&routes, &frame(id, data, 1)).map(|name| name.kind());
-        assert_eq!(kind(0x7f0, &[0xff, 0]), Some(RowKind::Xcp));
-        assert_eq!(kind(0x7f0, &[0x01]), Some(RowKind::XcpData));
-        assert_eq!(kind(0x7f1, &[0xff, 4]), Some(RowKind::Xcp));
-        assert_eq!(kind(0x7f1, &[0xfe, 0x24]), Some(RowKind::XcpError));
-        assert_eq!(kind(0x7f1, &[0xfe]), Some(RowKind::XcpError));
+        let kind = |id, data: &[u8]| {
+            meaning(&routes, &frame(id, data, 1)).map(|found| RowKind::of(false, Some(&found)))
+        };
+        assert_eq!(
+            kind(0x7f0, &[0xff, 0]),
+            Some(RowKind::Observed(Role::Control, Status::Neutral))
+        );
+        assert_eq!(
+            kind(0x7f0, &[0x01]),
+            Some(RowKind::Observed(Role::Data, Status::Neutral))
+        );
+        assert_eq!(
+            kind(0x7f1, &[0xff, 4]),
+            Some(RowKind::Observed(Role::Control, Status::Neutral))
+        );
+        assert_eq!(
+            kind(0x7f1, &[0xfe, 0x24]),
+            Some(RowKind::Observed(Role::Control, Status::Bad))
+        );
+        assert_eq!(
+            kind(0x7f1, &[0xfe]),
+            Some(RowKind::Observed(Role::Control, Status::Bad))
+        );
         assert_eq!(
             kind(0x7f1, &[0xfe, 0]),
-            Some(RowKind::Xcp),
+            Some(RowKind::Observed(Role::Control, Status::Neutral)),
             "the answer to SYNCH is no failure"
         );
-        assert_eq!(kind(0x7f1, &[0, 1, 2]), Some(RowKind::XcpData));
+        assert_eq!(
+            kind(0x7f1, &[0, 1, 2]),
+            Some(RowKind::Observed(Role::Data, Status::Neutral))
+        );
         let mut other = frame(0x7f0, &[0xff], 1);
         other.channel = ChannelId::new(1);
-        assert_eq!(name(&routes, &other), None, "same ID on another channel");
+        assert_eq!(meaning(&routes, &other), None, "same ID on another channel");
     }
 
     #[test]
@@ -240,21 +284,24 @@ pub(crate) mod tests {
         let kind = |id, data: &[u8]| ctx.row_kind(&frame(id, data, 1));
         assert_eq!(
             kind(0x7e0, &[3, 0x22, 0xf1, 0x90]),
-            RowKind::DiagnosticRequest
+            RowKind::Observed(Role::Request, Status::Neutral)
         );
         assert_eq!(
             kind(0x7e8, &[5, 0x62, 0xf1, 0x90, 1, 2]),
-            RowKind::DiagnosticResponse
+            RowKind::Observed(Role::Response, Status::Good)
         );
         assert_eq!(
             kind(0x7e8, &[3, 0x7f, 0x22, 0x78]),
-            RowKind::DiagnosticPending
+            RowKind::Observed(Role::Response, Status::Caution)
         );
         assert_eq!(
             kind(0x7e8, &[3, 0x7f, 0x22, 0x33]),
-            RowKind::DiagnosticNegative
+            RowKind::Observed(Role::Response, Status::Bad)
         );
-        assert_eq!(kind(0x7e0, &[0x30, 0, 0]), RowKind::Transport);
+        assert_eq!(
+            kind(0x7e0, &[0x30, 0, 0]),
+            RowKind::Observed(Role::Transport, Status::Neutral)
+        );
         assert_eq!(kind(0x123, &[1, 2]), RowKind::Raw);
     }
 

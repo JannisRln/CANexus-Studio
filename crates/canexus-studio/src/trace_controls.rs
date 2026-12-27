@@ -8,6 +8,7 @@ use canexus_core::event::EventDirection;
 use crate::dbc_library::DbcSlot;
 use crate::trace_filter_groups::{Compiled, FilterGroups};
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
+use crate::trace_observers;
 use crate::trace_pins::{self, SignalPin};
 use crate::trace_profile::{self, SummaryChoice, SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
@@ -216,6 +217,9 @@ pub(crate) struct TracePreferences {
     /// XCP frames of project ECUs are left out; absent when they are shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) hide_xcp: bool,
+    /// Observer settings; absent for all observers in their default order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) observers: Vec<trace_observers::Setting>,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -246,6 +250,7 @@ impl Default for TracePreferences {
             changed_only: false,
             changed_unknown: false,
             hide_xcp: false,
+            observers: Vec::new(),
         }
     }
 }
@@ -343,6 +348,12 @@ impl TraceControls {
         self.fixed.hide_xcp = hide;
     }
 
+    /// Uses these observers in both modes of this view.
+    pub(crate) fn set_observers(&mut self, observers: trace_observers::Settings) {
+        self.fixed.observers = observers.clone();
+        self.chronological.observers = observers;
+    }
+
     pub(crate) fn preferences(&self) -> TracePreferences {
         TracePreferences {
             chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
@@ -365,6 +376,7 @@ impl TraceControls {
             changed_only: self.changed_only,
             changed_unknown: self.changed_unknown,
             hide_xcp: self.chronological.hide_xcp,
+            observers: self.chronological.observers.to_vec(),
         }
     }
 
@@ -411,6 +423,7 @@ impl TraceControls {
         self.changed_only = preferences.changed_only;
         self.changed_unknown = preferences.changed_unknown;
         self.set_hide_xcp(preferences.hide_xcp);
+        self.set_observers(trace_observers::Settings::restore(preferences.observers));
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -483,8 +496,9 @@ impl ModePreferences {
             follow,
             groups: FilterGroups::default(),
             xcp,
-            // One choice for both modes; the view restores it.
+            // One choice for both modes; the view restores them.
             hide_xcp: false,
+            observers: Default::default(),
         };
     }
 }
@@ -553,6 +567,8 @@ pub(crate) struct ModeControls {
     pub(crate) xcp: XcpNames,
     /// Leave out the frames on these XCP routes. Same in both modes.
     pub(crate) hide_xcp: bool,
+    /// Observers that name and explain frames. Same in both modes.
+    pub(crate) observers: trace_observers::Settings,
 }
 
 const SEQUENCE_FILTER_ERROR: &str =
@@ -592,6 +608,7 @@ impl Default for ModeControls {
             groups: FilterGroups::starter(),
             xcp: XcpNames::default(),
             hide_xcp: false,
+            observers: Default::default(),
         }
     }
 }
@@ -878,6 +895,7 @@ impl ModeControls {
         Ok(TraceFilters {
             xcp: self.xcp.clone(),
             hide_xcp: self.hide_xcp,
+            observers: self.observers.clone(),
             groups: self.groups.compile(dbc),
             signal: trace_signal_filter::parse(&self.signal, dbc).ok().flatten(),
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
@@ -922,6 +940,7 @@ pub(crate) struct TraceFilters {
     groups: Result<Compiled, String>,
     /// Names the Name filter and sort compare besides the DBC messages.
     pub(crate) xcp: XcpNames,
+    pub(crate) observers: trace_observers::Settings,
     hide_xcp: bool,
 }
 

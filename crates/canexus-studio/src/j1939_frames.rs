@@ -10,19 +10,20 @@
 use canexus_core::{
     can::{CanFormat, CanFrame},
     event::{ChannelId, Observed},
+    observer::{Info, Meaning, Name as FrameName, Observer, Role, Status},
     protocol_plugin::j1939::{
         control::{interpret, Answer, Control, FaultList},
-        Dm1, Dtc, Error, Header, Name, Pgn,
+        Dm1, Dtc, Error, Header, Name, Pgn, J1939,
     },
+    protocol_plugin::ProtocolPlugin,
 };
 use canexus_studio::design_system::components as ds;
 use eframe::egui;
 
 use crate::{
     dbc_library::DbcSlot,
-    j1939_transport::{is_j1939_channel, lines, Transfer},
-    trace_format::{FrameName, ViewContext},
-    trace_style::RowKind,
+    j1939_transport::{is_j1939_channel, lines, shown_transfer, Transfer, TransferLog},
+    trace_format::ViewContext,
 };
 
 /// Faults named in one line; the Inspector lists all.
@@ -65,63 +66,104 @@ fn header(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<Header> {
     is_j1939_channel(slots, event.channel).then_some(header)
 }
 
-/// Name of a control or diagnostic message, or of the one that `transfer`
+/// Recognizes the messages that J1939 defines itself, on the channels with a
+/// J1939 DBC, and the frames of multi-frame messages.
+pub(crate) struct J1939Observer<'a> {
+    pub(crate) dbc: &'a [DbcSlot],
+    pub(crate) transfers: Option<&'a TransferLog>,
+}
+
+impl<'a> Observer<'a> for J1939Observer<'_> {
+    fn info(&self) -> Info<'a> {
+        Info {
+            id: J1939::MANIFEST.id,
+            title: "J1939",
+            description: "Requests, acknowledgements, faults, address claims and transport frames \
+                          on channels with a J1939 DBC.",
+        }
+    }
+
+    fn observe(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
+        let transfer = self.transfers.and_then(|log| log.get(event));
+        meaning(self.dbc, transfer.as_deref(), event)
+    }
+
+    fn detail(&self, event: &Observed<CanFrame>, defined: bool) -> Option<String> {
+        let Some(transfer) = shown_transfer(self.dbc, self.transfers, event) else {
+            return (!defined).then(|| text(self.dbc, event)).flatten();
+        };
+        let note = transfer.note(self.dbc, event);
+        Some(match transfer.completed_by(event) {
+            Some(payload) => transferred_text(self.dbc, &transfer, payload)
+                .unwrap_or_else(|| format!("{note}: {}", crate::trace_profile::fallback(payload))),
+            None => note,
+        })
+    }
+}
+
+/// Meaning of a control or diagnostic message, or of the one that `transfer`
 /// completes with this frame.
-pub(crate) fn name(
+fn meaning(
     slots: &[DbcSlot],
     transfer: Option<&Transfer>,
     event: &Observed<CanFrame>,
-) -> Option<FrameName<'static>> {
+) -> Option<Meaning<'static>> {
     // Application messages leave here before the DBCs are looked through.
     let own = Header::decode(event.value.id())?;
     own.pgn.standard_name()?;
     let header = header(slots, event)?;
     let completed = transfer.and_then(|transfer| {
         let payload = transfer.completed_by(event)?;
-        group_name(transfer.pgn(), transfer.sender(), payload, true)
+        group_meaning(transfer.pgn(), transfer.sender(), payload, true)
     });
-    completed.or_else(|| group_name(header.pgn, header.source, event.value.data(), false))
+    completed.or_else(|| group_meaning(header.pgn, header.source, event.value.data(), false))
 }
 
-fn group_name(
+fn group_meaning(
     pgn: Pgn,
     source: u8,
     payload: &[u8],
     reassembled: bool,
-) -> Option<FrameName<'static>> {
+) -> Option<Meaning<'static>> {
     let group = pgn.standard_name()?;
-    let (name, kind) = match interpret(pgn, source, payload, reassembled) {
-        Some(Ok(control)) => name_and_kind(&control, group),
+    let (name, role, status) = match interpret(pgn, source, payload, reassembled) {
+        Some(Ok(control)) => describe_control(&control, group),
         // An undecodable frame still belongs to its group.
-        Some(Err(_)) | None => (group, RowKind::Message),
+        Some(Err(_)) | None => (group, Role::Message, Status::Neutral),
     };
-    Some(FrameName::protocol(name, kind))
+    Some(Meaning {
+        name: FrameName::new(name),
+        role,
+        status,
+    })
 }
 
-fn name_and_kind(control: &Control<'_>, group: &'static str) -> (&'static str, RowKind) {
+fn describe_control(control: &Control<'_>, group: &'static str) -> (&'static str, Role, Status) {
     match control {
-        Control::Request(_) | Control::ClearFault { .. } => (group, RowKind::DiagnosticRequest),
+        Control::Request(_) | Control::ClearFault { .. } => (group, Role::Request, Status::Neutral),
         Control::Acknowledgement { answer, .. } => match answer {
-            Answer::Positive => (group, RowKind::DiagnosticResponse),
-            Answer::Negative => ("Negative acknowledgement", RowKind::DiagnosticNegative),
-            Answer::AccessDenied => ("Access denied", RowKind::DiagnosticNegative),
-            Answer::CannotRespond => ("Cannot respond", RowKind::DiagnosticNegative),
+            Answer::Positive => (group, Role::Response, Status::Good),
+            Answer::Negative => ("Negative acknowledgement", Role::Response, Status::Bad),
+            Answer::AccessDenied => ("Access denied", Role::Response, Status::Bad),
+            Answer::CannotRespond => ("Cannot respond", Role::Response, Status::Bad),
         },
         Control::ClearFaultAnswer { reason: None, .. } => {
-            ("DM22 accepted", RowKind::DiagnosticResponse)
+            ("DM22 accepted", Role::Response, Status::Good)
         }
-        Control::ClearFaultAnswer { .. } => ("DM22 refused", RowKind::DiagnosticNegative),
-        Control::CannotClaim(_) => ("Cannot claim address", RowKind::Message),
-        Control::Announcement { directed: true, .. } => ("TP.CM RTS", RowKind::Transport),
-        Control::Announcement { .. } => ("TP.CM BAM", RowKind::Transport),
-        Control::ClearToSend { .. } => ("TP.CM CTS", RowKind::Transport),
-        Control::EndOfMessage { .. } => ("TP.CM EndOfMsgAck", RowKind::Transport),
-        Control::Abort { .. } => ("TP.CM Abort", RowKind::Transport),
-        Control::Data(_) => (group, RowKind::Transport),
+        Control::ClearFaultAnswer { .. } => ("DM22 refused", Role::Response, Status::Bad),
+        Control::CannotClaim(_) => ("Cannot claim address", Role::Message, Status::Neutral),
+        Control::Announcement { directed: true, .. } => {
+            ("TP.CM RTS", Role::Transport, Status::Neutral)
+        }
+        Control::Announcement { .. } => ("TP.CM BAM", Role::Transport, Status::Neutral),
+        Control::ClearToSend { .. } => ("TP.CM CTS", Role::Transport, Status::Neutral),
+        Control::EndOfMessage { .. } => ("TP.CM EndOfMsgAck", Role::Transport, Status::Neutral),
+        Control::Abort { .. } => ("TP.CM Abort", Role::Transport, Status::Neutral),
+        Control::Data(_) => (group, Role::Transport, Status::Neutral),
         Control::AddressClaimed(_)
         | Control::CommandedAddress { .. }
         | Control::ActiveFaults(_)
-        | Control::PreviousFaults(_) => (group, RowKind::Message),
+        | Control::PreviousFaults(_) => (group, Role::Message, Status::Neutral),
     }
 }
 
@@ -143,7 +185,7 @@ pub(crate) fn group_text(slots: &[DbcSlot], channel: ChannelId, pgn: Pgn, sender
 }
 
 /// One line on a control or diagnostic message of its own frame.
-pub(crate) fn text(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
+fn text(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<String> {
     Header::decode(event.value.id())?.pgn.standard_name()?;
     let header = header(slots, event)?;
     let destination = header.destination.unwrap_or(GLOBAL);
@@ -152,11 +194,7 @@ pub(crate) fn text(slots: &[DbcSlot], event: &Observed<CanFrame>) -> Option<Stri
 }
 
 /// One line on the control or diagnostic message that `transfer` carried.
-pub(crate) fn transferred_text(
-    slots: &[DbcSlot],
-    transfer: &Transfer,
-    payload: &[u8],
-) -> Option<String> {
+fn transferred_text(slots: &[DbcSlot], transfer: &Transfer, payload: &[u8]) -> Option<String> {
     interpret(transfer.pgn(), transfer.sender(), payload, true).map(|control| {
         let route = (transfer.sender(), transfer.destination());
         describe(slots, transfer.channel(), route, &control)

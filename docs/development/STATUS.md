@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 / DEV-026 — One observer contract for all protocols in the Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: plugins can color a frame in the Trace, UDS and J1939 use the same interface, observers can be switched off in a side view); branch `claude/charming-dijkstra-xjhjuw`; base `bcf34f0b`. Owned scope: `canexus-core/src/observer.rs`, `canexus-plugin-uds/src/observer.rs`, `trace_observers.rs`, names and row kinds in `trace_format.rs`, `trace_style.rs`, `trace_profile.rs`, `xcp_names.rs`, `j1939_frames.rs`, the Trace toolbar in `main.rs`. REQ-TRACE-074 partial, DEV-DEC-103.
+- Implemented: UDS, J1939 and XCP describe frames through `canexus_core::observer`; the Trace no longer knows their types. A status also applies to a frame that a DBC defines. Side view **Observers** per Trace with on/off and order, saved with the view ([rules](DEV-025-semantic-trace.md#observers-2026-12-27)).
+- Tests: `observer::tests` in Core and UDS, `trace_observers::tests`, `without_the_observer_only_the_dbc_describes_a_transfer`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3280 passed, 0 failed, 71 ignored (before merging `1388ac00`). Looked at under Xvfb with an ASC file of UDS frames (dark). `observe` of a UDS frame takes about 60 ns instead of 11 ns for the label alone, of another ID 7 ns instead of 6 ns (release build, one million calls, cloud VM); a query needs it only for a name filter or a sort by name.
+- Remaining: CI, external plugins as observers with an example, CANopen, native Windows check.
+
 ## DEV-012 — Generator rows for messages with more than 64 signals (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `53c6f023`. Owned scope: new rows in `generator_panel.rs`, the signal limit in `canexus-project/src/interactive_generator.rs`. REQ-TX-023.

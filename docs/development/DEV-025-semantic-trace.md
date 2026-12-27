@@ -293,3 +293,18 @@ Branch `claude/sleepy-ride-33z2h5`, DEV-026/DEV-025, REQ-TRACE-067 partial, REQ-
 Tests: `canexus-core/tests/plugin_trace_views.rs`, `trace_only_plugin_computes_columns_without_further_consent`, `plugin_columns_need_no_extra_consent_and_never_block_user_commands` (real native plugin in the Plugin Manager), `plugin_columns_request_displayed_frames_and_draw_their_values`, `trace_values::tests`, `sdk_trace_view_computes_columns_through_the_panel_session` (separately compiled C package).
 
 Not yet: sorting, filtering and grouping by computed values, hierarchies, settings editor, status/detail descriptors, Ethernet rows, frame access in the access audit, performance measurement, native Windows walkthrough.
+
+## Observers (2026-12-27)
+
+Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial ([DEV-DEC-103](DECISIONS.md)). Until now the Trace knew UDS, J1939 and XCP by their own types and in a fixed order.
+
+- **Contract** (`canexus_core::observer`): `observe` returns name, role and status of a frame, `detail` one line of text. Names are copied without heap allocation, because a sort by name asks for every frame of a recording. Text made by an observer is cut to 96 bytes.
+- **Built-in observers:** XCP (`xcp_names.rs`), UDS and ISO-TP (`canexus-plugin-uds/src/observer.rs`), J1939 (`j1939_frames.rs`). `trace_observers.rs` is the only place that lists them. Row colors and symbols depend on role and status only.
+- **Colors:** good is green with a check mark, caution is the warning color, bad is red with a tinted row. A request has the accent color; transport and data are muted. The tooltip of the symbol names the observer. New: the status also applies to a frame that a DBC defines.
+- **Side view:** the eye button in the Trace toolbar opens **Observers** in the place of the filters: left, right, above or below. Each observer can be switched off and moved. The button counts the ones that are off. The setting applies to both modes of the view, to its name filter, search, sort and export, and is saved with the view.
+- Off means: names, symbols, colors and texts of this observer disappear. No row does. DBC names and signals stay, also those of J1939 messages of several frames. The Inspector still shows the protocol details of the selected frame.
+- The **XCP** button is separate: it leaves out XCP frames (DEV-DEC-091).
+
+Tests: `observer::tests` (Core and UDS), `trace_observers::tests`, `without_the_observer_only_the_dbc_describes_a_transfer`. Looked at under Xvfb with an ASC file of UDS frames (dark, 1700 × 950): colors, tooltip, UDS off.
+
+Not yet: external plugins as observers with an example, CANopen, native Windows walkthrough.

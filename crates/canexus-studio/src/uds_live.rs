@@ -9,7 +9,11 @@ use crate::{
     },
 };
 use canexus_core::{can::CanId, event::ChannelId, uds::Request};
-use canexus_plugin_uds::{session::Progress, Exchange, Route};
+use canexus_plugin_uds::{
+    observer::{duration as time, summary},
+    session::Progress,
+    Exchange, Route,
+};
 use canexus_studio::design_system::components::{self as ds, ButtonKind, ChromeKind, StatusKind};
 use eframe::egui;
 use std::{
@@ -78,25 +82,6 @@ fn parse_id(text: &str) -> Option<CanId> {
     } else {
         CanId::standard(id as u16)
     }
-}
-
-fn time(ns: Option<u64>) -> String {
-    ns.map(|n| format!("{:.3} ms", n as f64 / 1e6))
-        .unwrap_or_else(|| "Unavailable".into())
-}
-
-pub(crate) fn summary(x: &Exchange) -> String {
-    let mut text = format!("ECU 0x{:X} · {}", x.route.response.raw(), x.result);
-    if let Some(value) = &x.value {
-        text.push_str(" · ");
-        text.push_str(value);
-    }
-    text.push_str(&format!(
-        " · {} · {} pending",
-        time(x.elapsed_ns),
-        x.pending
-    ));
-    text
 }
 
 pub(crate) fn inspect(ui: &mut egui::Ui, x: &Exchange) -> Option<u64> {

@@ -728,6 +728,7 @@ impl TraceTools {
                     }
                 }
             }
+            input.view.observers.hash(&mut hasher);
             // Plugin values arrive after their rows.
             input
                 .view

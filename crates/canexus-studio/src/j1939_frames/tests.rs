@@ -5,6 +5,7 @@ use crate::{
         TransferCollector,
     },
     trace_profile::transfer_interpretation,
+    trace_style::RowKind,
 };
 use canexus_core::can::{CanFrameFlags, CanId};
 
@@ -42,7 +43,7 @@ fn control_messages_are_named_and_explained() {
             0x18EA_00F9,
             &[0xEC, 0xFE, 0x00][..],
             "PGN request",
-            RowKind::DiagnosticRequest,
+            RowKind::Observed(Role::Request, Status::Neutral),
             "Vehicle identification (PGN 0xFEEC) requested from 0x00",
         ),
         // The DBC names the requested application message.
@@ -50,21 +51,21 @@ fn control_messages_are_named_and_explained() {
             0x18EA_FFF9,
             &[0xE3, 0xFE, 0x00],
             "PGN request",
-            RowKind::DiagnosticRequest,
+            RowKind::Observed(Role::Request, Status::Neutral),
             "EngineConfig (PGN 0xFEE3) requested from all",
         ),
         (
             0x18E8_FF00,
             &[0, 0xFF, 0xFF, 0xFF, 0xF9, 0xCC, 0xFE, 0x00],
             "Acknowledgement",
-            RowKind::DiagnosticResponse,
+            RowKind::Observed(Role::Response, Status::Good),
             "Accepted: DM3 clear previous faults (PGN 0xFECC), asked by 0xF9",
         ),
         (
             0x18E8_FF00,
             &[1, 0xFF, 0xFF, 0xFF, 0xFF, 0xF1, 0xFE, 0x00],
             "Negative acknowledgement",
-            RowKind::DiagnosticNegative,
+            RowKind::Observed(Role::Response, Status::Bad),
             "Refused or not supported: PGN 0xFEF1",
         ),
         (
@@ -99,7 +100,7 @@ fn control_messages_are_named_and_explained() {
             0x18C3_F900,
             &[19, 1, 0xFF, 0xFF, 0xFF, 0x64, 0x00, 0x04],
             "DM22 refused",
-            RowKind::DiagnosticNegative,
+            RowKind::Observed(Role::Response, Status::Bad),
             "Clearing refused with reason 1: active fault SPN 100 FMI 4",
         ),
         // A wrong payload keeps the name and is not guessed.
@@ -177,7 +178,7 @@ fn a_fault_list_of_several_frames_is_shown_on_its_last_frame() {
     let some = |name: &str, text: &str| {
         (
             Some(name.to_owned()),
-            RowKind::Transport,
+            RowKind::Observed(Role::Transport, Status::Neutral),
             Some(text.to_owned()),
         )
     };
@@ -211,6 +212,38 @@ fn a_fault_list_of_several_frames_is_shown_on_its_last_frame() {
         "5 active faults, Malfunction (MIL) on: SPN 1 FMI 2 (1\u{d7}), SPN 2 FMI 2 (1\u{d7}), \
          SPN 3 FMI 2 (1\u{d7}), SPN 4 FMI 2 (1\u{d7}) \u{2026} +1 more"
     );
+}
+
+#[test]
+fn without_the_observer_only_the_dbc_describes_a_transfer() {
+    use crate::trace_observers::Settings;
+    let events = [
+        frame(1, 0, 0x1CEC_FF21, &[32, 9, 0, 2, 255, 0xE3, 0xFE, 0]),
+        frame(2, 50, 0x1CEB_FF21, &[1, 7, 0, 0, 0, 0, 0, 0]),
+        frame(3, 100, 0x1CEB_FF21, &[2, 0, 4, 255, 255, 255, 255, 255]),
+    ];
+    let dbc = [config_dbc(1)];
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let mut observers = Settings::default();
+    observers.set_enabled("org.canexus.j1939", false);
+    let view = ViewContext {
+        dbc: &dbc,
+        transfers: Some(collector.log()),
+        observers: &observers,
+        ..ViewContext::default()
+    };
+    assert_eq!(view.row_kind(&events[0]), RowKind::Raw);
+    assert_eq!(transfer_interpretation(&view, &events[0]), None);
+    let last = &events[2];
+    assert_eq!(view.frame_name(last).unwrap().to_string(), "EngineConfig");
+    let with = ViewContext {
+        observers: &[],
+        ..view
+    };
+    let signals = transfer_interpretation(&view, last);
+    assert!(signals.as_deref().unwrap().contains("First"));
+    assert_eq!(signals, transfer_interpretation(&with, last));
 }
 
 #[test]

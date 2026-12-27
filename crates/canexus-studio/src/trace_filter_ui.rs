@@ -310,6 +310,27 @@ impl Edge {
         }
     }
 
+    /// Buttons that move the editor called `subject` to another edge.
+    pub(crate) fn placement_buttons(&mut self, ui: &mut egui::Ui, subject: &str) {
+        // Keep the four placements together when the row wraps.
+        const PLACEMENTS_WIDTH: f32 = 128.0;
+        if ui.available_size_before_wrap().x < PLACEMENTS_WIDTH {
+            ui.end_row();
+        }
+        for (position, icon, place) in [
+            (Self::Left, ToolbarIcon::DockLeft, "left"),
+            (Self::Right, ToolbarIcon::DockRight, "right"),
+            (Self::Top, ToolbarIcon::DockTop, "above trace"),
+            (Self::Bottom, ToolbarIcon::DockBottom, "below trace"),
+        ] {
+            let name = format!("Dock {subject} {place}");
+            if toolbar_icon(ui, icon, &name, &name, Some(position == *self), true).clicked() {
+                *self = position;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     pub(crate) fn show(self, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
         let edge = self.effective(ui.available_width());
         let id = ("trace-editor", edge);
@@ -365,26 +386,7 @@ impl FilterUiState {
                 self.report(result);
             }
             column_filters(ui, self);
-            // Keep the four placements together when the row wraps.
-            const PLACEMENTS_WIDTH: f32 = 128.0;
-            if ui.available_size_before_wrap().x < PLACEMENTS_WIDTH {
-                ui.end_row();
-            }
-            for (position, icon, name) in [
-                (Edge::Left, ToolbarIcon::DockLeft, "Dock filters left"),
-                (Edge::Right, ToolbarIcon::DockRight, "Dock filters right"),
-                (Edge::Top, ToolbarIcon::DockTop, "Dock filters above trace"),
-                (
-                    Edge::Bottom,
-                    ToolbarIcon::DockBottom,
-                    "Dock filters below trace",
-                ),
-            ] {
-                if toolbar_icon(ui, icon, name, name, Some(position == *edge), true).clicked() {
-                    *edge = position;
-                    ui.ctx().request_repaint();
-                }
-            }
+            edge.placement_buttons(ui, "filters");
         });
     }
 

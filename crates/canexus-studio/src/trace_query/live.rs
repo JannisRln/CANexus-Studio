@@ -169,6 +169,7 @@ fn append_fixed<'a, K: SortKey<'a>>(
             origins: Some(&request.origins),
             dbc: &request.dbc,
             xcp: &request.spec.filters.xcp,
+            observers: &request.spec.filters.observers,
             transfers: Some(&request.source.transfers),
             ..ViewContext::default()
         },
@@ -232,6 +233,7 @@ fn append_chronological(
         origins: Some(&request.origins),
         dbc: &request.dbc,
         xcp: &spec.filters.xcp,
+        observers: &spec.filters.observers,
         transfers: Some(&request.source.transfers),
         ..ViewContext::default()
     };

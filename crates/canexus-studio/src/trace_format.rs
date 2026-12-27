@@ -9,92 +9,16 @@
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{EventDirection, Observed},
+    observer::{Meaning, Name},
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog, trace_style::RowKind};
-
-/// Negative response code of an ECU that needs more time for its answer.
-const RESPONSE_PENDING: u8 = 0x78;
-
-/// Shared display and sort key. Keep DBC names and ECU names in the
-/// same alphabetical order, without allocating strings during queries.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct FrameName<'a> {
-    name: &'a str,
-    packet: &'static str,
-    diagnostic: Option<crate::uds_names::Label>,
-    kind: RowKind,
-}
-
-impl<'a> FrameName<'a> {
-    pub(crate) fn xcp(name: &'a str, packet: &'static str, kind: RowKind) -> Self {
-        Self {
-            name,
-            packet,
-            diagnostic: None,
-            kind,
-        }
-    }
-
-    /// Message that a protocol defines itself.
-    pub(crate) fn protocol(name: &'static str, kind: RowKind) -> Self {
-        Self::xcp(name, "", kind)
-    }
-
-    /// What the named frame is.
-    pub(crate) const fn kind(&self) -> RowKind {
-        self.kind
-    }
-
-    fn message(name: &'a str) -> Self {
-        Self {
-            name,
-            packet: "",
-            diagnostic: None,
-            kind: RowKind::Message,
-        }
-    }
-
-    fn diagnostic(label: crate::uds_names::Label) -> Self {
-        use crate::uds_names::Label;
-        let (name, kind) = match label {
-            Label::Flow(_) | Label::Consecutive(_) => ("ISO-TP", RowKind::Transport),
-            Label::Service { response, .. } => (
-                "UDS",
-                if response {
-                    RowKind::DiagnosticResponse
-                } else {
-                    RowKind::DiagnosticRequest
-                },
-            ),
-            Label::Negative(_, RESPONSE_PENDING) => ("UDS", RowKind::DiagnosticPending),
-            Label::Negative(..) => ("UDS", RowKind::DiagnosticNegative),
-        };
-        Self {
-            name,
-            packet: "",
-            diagnostic: Some(label),
-            kind,
-        }
-    }
-}
-
-impl std::fmt::Display for FrameName<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(label) = self.diagnostic {
-            return label.fmt(f);
-        }
-        f.write_str(self.name)?;
-        if !self.packet.is_empty() {
-            write!(f, " {}", self.packet)?;
-        }
-        Ok(())
-    }
-}
+use crate::{
+    dbc_library::DbcSlot, j1939_transport::TransferLog, trace_observers, trace_style::RowKind,
+};
 
 /// Most clock domains whose measurement start a view tracks.
 const MAX_ORIGINS: usize = 8;
@@ -454,6 +378,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) plugin: Option<crate::trace_values::PluginCells<'a>>,
     /// XCP routes of the project's ECUs, for names without a DBC message.
     pub(crate) xcp: &'a [crate::xcp_names::Route],
+    /// Observers this view uses, by priority; empty means all.
+    pub(crate) observers: &'a [trace_observers::Setting],
 }
 
 impl Default for ViewContext<'_> {
@@ -475,6 +401,7 @@ impl Default for ViewContext<'_> {
             reference: None,
             plugin: None,
             xcp: &[],
+            observers: &[],
         }
     }
 }
@@ -643,34 +570,33 @@ impl<'a> ViewContext<'a> {
         dbc_message_name(self.dbc, self.transfers, event)
     }
 
-    /// Prefer explicit DBC and XCP mappings before conventional
-    /// diagnostic CAN identifiers and the messages that J1939 defines.
-    pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<FrameName<'a>> {
+    /// Name of a frame: its message in a DBC, otherwise what the first
+    /// observer calls it.
+    pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<Name<'a>> {
         dbc_message_name(self.dbc, self.transfers, event)
-            .map(FrameName::message)
-            .or_else(|| crate::xcp_names::name(self.xcp, event))
-            .or_else(|| {
-                use canexus_core::plugin_host::trace_view::Field;
-                use canexus_plugin_uds::capture::TraceValue;
-                let label = match self.transfers {
-                    Some(log) => match log.uds.field(Field::Name, event)? {
-                        TraceValue::Name(label) => label,
-                        _ => return None,
-                    },
-                    None => crate::uds_names::name(&event.value)?,
-                };
-                Some(FrameName::diagnostic(label))
-            })
-            .or_else(|| {
-                let transfer = self.transfers.and_then(|log| log.get(event));
-                crate::j1939_frames::name(self.dbc, transfer.as_deref(), event)
-            })
+            .map(Name::new)
+            .or_else(|| self.meaning(event).map(|meaning| meaning.name))
     }
 
-    /// What the frame is, from the same interpretation as its name.
+    /// What the first observer of this view that recognizes `event` says.
+    fn meaning(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
+        trace_observers::find(self, |observer| observer.observe(event))
+    }
+
+    /// What the frame is. A DBC gives it a name, but only an observer knows
+    /// whether it is a request or how the answer turned out.
     pub(crate) fn row_kind(&self, event: &Observed<CanFrame>) -> RowKind {
-        self.frame_name(event)
-            .map_or(RowKind::Raw, |name| name.kind())
+        RowKind::of(
+            self.message_name(event).is_some(),
+            self.meaning(event).as_ref(),
+        )
+    }
+
+    /// Title of the observer that recognizes the frame.
+    pub(crate) fn row_source(&self, event: &Observed<CanFrame>) -> Option<&'a str> {
+        trace_observers::find(self, |observer| {
+            observer.observe(event).map(|_| observer.info().title)
+        })
     }
 }
 

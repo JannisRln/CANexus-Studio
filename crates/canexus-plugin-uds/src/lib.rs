@@ -1,6 +1,7 @@
 //! Built-in UDS provider. The host owns devices, capture lifetime and TX grants.
 pub mod capture;
 pub mod names;
+pub mod observer;
 pub mod session;
 pub mod sim;
 mod transaction;

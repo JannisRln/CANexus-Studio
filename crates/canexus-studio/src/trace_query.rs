@@ -38,6 +38,7 @@ use std::{
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed},
+    observer::Name,
     recording::reader::CancelToken,
     time::EventTimestamp,
     trace_query::{HistoryProbe, ProbeError, RetainedView},
@@ -50,7 +51,7 @@ use crate::{
     dbc_library::DbcSlot,
     j1939_transport::TransferLog,
     trace_controls::{numeric_sort_key, Column, TraceFilters},
-    trace_format::{FrameName, TimeOrigins, ViewContext},
+    trace_format::{TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
     trace_signal_filter::undecodable_note,
 };
@@ -294,7 +295,7 @@ impl SortKey<'_> for DataKey {
 
 /// Frame name, borrowed from the slots and routes the query owns.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct NameKey<'a>(Option<FrameName<'a>>);
+struct NameKey<'a>(Option<Name<'a>>);
 
 impl<'a> SortKey<'a> for NameKey<'a> {
     fn of(row: &TraceRow<'_>, _: &QuerySpec, ctx: &ViewContext<'a>) -> Self {
@@ -592,6 +593,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         origins: Some(origins),
         dbc,
         xcp: &spec.filters.xcp,
+        observers: &spec.filters.observers,
         transfers: Some(&source.transfers),
         ..ViewContext::default()
     };
