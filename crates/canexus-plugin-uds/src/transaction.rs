@@ -25,6 +25,42 @@ impl Route {
             response: CanId::standard(0x7e8 + index)?,
         })
     }
+
+    /// The functional route to every ECU of a channel (ISO 15765-4): `7DF`
+    /// or, with 29-bit identifiers, `18DB33F1`. Both identifiers are equal.
+    #[must_use]
+    pub fn all_ecus(channel: ChannelId, extended: bool) -> Option<Self> {
+        let id = if extended {
+            CanId::extended(0x18db_33f1)?
+        } else {
+            CanId::standard(0x7df)?
+        };
+        Some(Self {
+            channel,
+            request: id,
+            response: id,
+        })
+    }
+
+    /// Whether this is a route from [`Self::all_ecus`].
+    #[must_use]
+    pub fn is_functional(self) -> bool {
+        Self::all_ecus(self.channel, self.request.is_extended()) == Some(self)
+    }
+
+    /// The route of the ECU that answers functional requests on `response`.
+    pub(crate) fn answering(channel: ChannelId, response: CanId) -> Option<Self> {
+        let raw = response.raw();
+        if !response.is_extended() {
+            return Self::conventional(channel, u16::try_from(raw.checked_sub(0x7e8)?).ok()?);
+        }
+        (raw & 0x1fff_ff00 == 0x18da_f100).then_some(())?;
+        Some(Self {
+            channel,
+            request: CanId::extended(0x18da_00f1 | (raw & 0xff) << 8)?,
+            response,
+        })
+    }
 }
 
 /// Short, project-supplied descriptions. No executable expressions.

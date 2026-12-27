@@ -151,6 +151,14 @@ Rules:
   The ECU has to answer with CAN FD as well; an answer in the other format ends
   the request with that reason. A channel opened for Classic CAN refuses it
   before anything is sent.
+- **All ECUs** sends one request that every ECU of the channel receives: on 7DF,
+  or on 18DB33F1 if the entered request ID has 29 bits (`conversation.rs`). It
+  has to fit one frame. Each ECU on 7E8 to 7EF (18DAF1xx) whose answer starts
+  within the reply timeout gets its own flow control, deadlines and history
+  entry. An ECU that a request does not concern stays silent, so a missing entry
+  is not an error. Another request on the same ID ends those still running;
+  complete answers are kept. The consent for state-changing requests applies as
+  for a single ECU.
 - A read of several DIDs can be separated only if the length of each is known.
   The lengths are learned from reads of a single DID; before that the raw
   response is shown with this explanation.
@@ -159,8 +167,9 @@ Rules:
 The virtual bus has a simulated ECU on CAN 1 (7E0/7E8) with the data of the demo
 ECU. It returns to the default session 5 s after the last request.
 
-Limits: normal addressing with padded frames only; no functional requests (7DF),
-no SecurityAccess form, no flashing. The simulated ECU answers in the format of
+Limits: normal addressing with padded frames only; no SecurityAccess form, no
+flashing. **Keep session active** covers one ECU, not all. The Trace names the
+frames of a request to all ECUs, but does not join them to one transaction. The simulated ECU answers in the format of
 the request. It cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
 would answer as well. Tests use the virtual bus and the mock adapter; no real ECU
 or driver is qualified. Test on an authorized bench before physical use.
