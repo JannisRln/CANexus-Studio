@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use canexus_core::{
-    can::{CanFrame, CanFrameFlags},
+    can::{CanFormat, CanFrame, CanFrameFlags},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     uds::{
@@ -12,8 +12,11 @@ use canexus_core::{
     },
     SourceId,
 };
+use canexus_plugin_isotp::receive::RxError;
 use canexus_plugin_uds::{
-    session::{keep_alive_frame, unknown_did_length, ActiveRequest, Failure, Progress, Report},
+    session::{
+        keep_alive_frame, unknown_did_length, ActiveRequest, Failure, Format, Progress, Report,
+    },
     sim::{SimulatedEcu, SESSION_TIMEOUT},
     Route,
 };
@@ -60,6 +63,7 @@ fn config() -> ServerConfig {
 /// Bus with one capture sequence. Frames are captured in sending order.
 struct Bench {
     ecu: Option<SimulatedEcu>,
+    format: Format,
     now: Duration,
     sequence: u64,
 }
@@ -68,6 +72,7 @@ impl Bench {
     fn new(config: ServerConfig) -> Self {
         Self {
             ecu: SimulatedEcu::new(route(), VirtualServer::new(config)),
+            format: Format::Classic,
             now: ms(100),
             sequence: 0,
         }
@@ -95,7 +100,16 @@ impl Bench {
 
     fn begin(&self, request: Request, authorization: &Authorization) -> ActiveRequest {
         let lengths = vec![(0xf190, 17)];
-        ActiveRequest::begin(route(), request, authorization, ms(500), lengths, self.now).unwrap()
+        ActiveRequest::begin(
+            route(),
+            self.format,
+            request,
+            authorization,
+            ms(500),
+            lengths,
+            self.now,
+        )
+        .unwrap()
     }
 
     /// One pass per millisecond until the request ends.
@@ -238,6 +252,7 @@ fn an_unauthorized_request_never_proposes_a_frame() {
     };
     let refused = ActiveRequest::begin(
         route(),
+        Format::Classic,
         request,
         &Authorization::read_only(),
         ms(500),
@@ -314,7 +329,7 @@ fn another_tester_ends_the_request_but_its_keep_alive_does_not() {
     active.confirm(bench.now);
     let echo = bench.event(EventDirection::Tx, frame);
     active.observe(&echo, bench.now);
-    let alive = keep_alive_frame(route()).unwrap();
+    let alive = keep_alive_frame(route(), Format::Classic).unwrap();
     let alive = bench.event(EventDirection::Rx, alive);
     active.observe(&alive, bench.now);
     assert!(active.report().is_none());
@@ -365,11 +380,96 @@ fn the_simulated_session_ends_without_keep_alive() {
     assert!(bench.run(session, &all()).result.is_ok());
     let ecu = bench.ecu.as_mut().unwrap();
     bench.now += SESSION_TIMEOUT - ms(100);
-    ecu.on_frame(&keep_alive_frame(route()).unwrap(), bench.now);
+    ecu.on_frame(
+        &keep_alive_frame(route(), Format::Classic).unwrap(),
+        bench.now,
+    );
     bench.now += SESSION_TIMEOUT - ms(100);
     assert!(ecu.poll(bench.now).is_none());
     assert_eq!(ecu.server().session(), SessionType::Extended);
     bench.now += ms(100);
     assert!(ecu.poll(bench.now).is_none());
     assert_eq!(ecu.server().session(), SessionType::Default);
+}
+
+const FD: Format = Format::Fd {
+    bit_rate_switch: true,
+};
+
+#[test]
+fn can_fd_carries_long_requests_and_answers_in_64_byte_frames() {
+    let mut bench = Bench::new(config());
+    bench.format = FD;
+    let vin = bench.run(read(&[0xf190]), &Authorization::read_only());
+    assert_eq!(&vin.response_bytes[3..], b"WCNX0DEMO00000001");
+    // 20 bytes and the 2-byte header fit one frame of 24 bytes.
+    let lengths = |report: &Report| -> Vec<_> {
+        let frames = report.frames.iter();
+        frames.map(|f| f.frame.data().len()).collect()
+    };
+    assert_eq!(lengths(&vin), [8, 24]);
+    assert!(vin.frames.iter().all(|f| {
+        let flags = f.frame.flags();
+        flags.format == CanFormat::Fd && flags.bit_rate_switch
+    }));
+
+    let session = Request::SessionControl {
+        session: SessionType::Extended,
+        suppress_positive_response: false,
+    };
+    assert!(bench.run(session, &all()).result.is_ok());
+    let data: Vec<u8> = (0..4000_u32).map(|i| i as u8).collect();
+    let write = Request::WriteDataByIdentifier {
+        did: 0x0200,
+        data: data.clone(),
+    };
+    let report = bench.run(write, &all());
+    assert!(report.result.is_ok(), "{:?}", report.result);
+    // 4003 bytes: 62 in the first frame, 63 in each of 63 further ones.
+    assert_eq!(report.frames.len(), 1 + 1 + 63 + 1);
+    let server = bench.ecu.as_ref().unwrap().server();
+    assert_eq!(server.did_data(0x0200), Some(&data[..]));
+    let long = bench.run(read(&[0x0200]), &Authorization::read_only());
+    assert_eq!(&long.response_bytes[3..], &data[..]);
+
+    // The ECU follows the format of each request.
+    bench.format = Format::Classic;
+    let classic = bench.run(read(&[0xf190]), &Authorization::read_only());
+    assert_eq!(lengths(&classic), [8; 5]);
+}
+
+#[test]
+fn an_error_state_indicator_in_the_echo_is_not_another_sender() {
+    let mut bench = Bench::new(config());
+    bench.format = FD;
+    let mut active = bench.begin(read(&[0xf190]), &Authorization::read_only());
+    let frame = active.poll(bench.now).unwrap();
+    active.confirm(bench.now);
+    let flags = CanFrameFlags {
+        error_state_indicator: true,
+        ..frame.flags()
+    };
+    let echo = CanFrame::new(frame.id(), flags, frame.dlc(), frame.data()).unwrap();
+    let echo = bench.event(EventDirection::Tx, echo);
+    active.observe(&echo, bench.now);
+    assert!(active.report().is_none());
+}
+
+#[test]
+fn an_answer_in_the_other_can_format_is_named_and_not_decoded() {
+    let mut bench = Bench::new(config());
+    bench.format = FD;
+    let mut active = bench.begin(read(&[0x0100]), &Authorization::read_only());
+    let frame = active.poll(bench.now).unwrap();
+    active.confirm(bench.now);
+    let echo = bench.event(EventDirection::Tx, frame);
+    active.observe(&echo, bench.now);
+    let data = [6, 0x62, 1, 0, 1, 2, 3, 0];
+    let answer = CanFrame::new(route().response, CanFrameFlags::CLASSIC, 8, &data).unwrap();
+    let answer = bench.event(EventDirection::Rx, answer);
+    active.observe(&answer, bench.now);
+    assert_eq!(
+        active.into_report().unwrap().result,
+        Err(Failure::Response(RxError::FormatMismatch))
+    );
 }

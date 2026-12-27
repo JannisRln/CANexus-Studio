@@ -11,7 +11,7 @@ use crate::{
 use canexus_core::{can::CanId, event::ChannelId, uds::Request};
 use canexus_plugin_uds::{
     observer::{duration as time, summary},
-    session::Progress,
+    session::{Format, Progress},
     Exchange, Route,
 };
 use canexus_studio::design_system::components::{self as ds, ButtonKind, ChromeKind, StatusKind};
@@ -42,6 +42,8 @@ pub(crate) struct Bus {
     request: String,
     response: String,
     timeout_ms: u32,
+    fd: bool,
+    bit_rate_switch: bool,
     /// Allowed for one measurement only.
     access: Access,
     waiting: Option<Waiting>,
@@ -58,6 +60,8 @@ impl Default for Bus {
             request: "7E0".into(),
             response: "7E8".into(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            fd: false,
+            bit_rate_switch: true,
             access: Access::default(),
             waiting: None,
             notice: String::new(),
@@ -132,6 +136,16 @@ impl Bus {
         (route.request != route.response).then_some(route)
     }
 
+    fn format(&self) -> Format {
+        if self.fd {
+            Format::Fd {
+                bit_rate_switch: self.bit_rate_switch,
+            }
+        } else {
+            Format::Classic
+        }
+    }
+
     /// Takes over a new measurement and the result of a finished request.
     /// Returns the history entry of that result.
     pub(crate) fn sync(
@@ -191,6 +205,9 @@ impl Bus {
         if let Some(reason) = tx.target().channel_problem(channel) {
             return Some(reason);
         }
+        if let Some(reason) = tx.target().fd_problem(channel).filter(|_| self.fd) {
+            return Some(reason);
+        }
         if self.route().is_none() {
             return Some("Enter two different CAN IDs".into());
         }
@@ -220,6 +237,7 @@ impl Bus {
         tx.send(TxCommand::Uds(Box::new(BusRequest {
             ticket,
             route,
+            format: self.format(),
             request: request.clone(),
             authorization: self.access.authorization(),
             timeout: Duration::from_millis(u64::from(self.timeout_ms)),
@@ -280,6 +298,13 @@ impl Bus {
                     .suffix(" ms"),
             )
             .on_hover_text("Longest wait for the first frame of the answer");
+            ds::checkbox(ui, &mut self.fd, "CAN FD").on_hover_text(
+                "Send requests as CAN FD frames of up to 64 bytes. The ECU has to answer with CAN FD as well.",
+            );
+            if self.fd {
+                ds::checkbox(ui, &mut self.bit_rate_switch, "Bit rate switch")
+                    .on_hover_text("Send the data at the data bit rate of the channel");
+            }
             if !self.known(snapshot)
                 && ds::button(ui, ButtonKind::Quiet, "Decode in Trace", route.is_some())
                     .on_hover_text("Name the frames of this pair in the Trace without sending")
@@ -304,7 +329,8 @@ impl Bus {
             ds::checkbox(ui, &mut self.access.raw, "Allow unmodelled raw services").on_hover_text(
                 "Services without a form can change the ECU as well. Valid until this measurement ends.",
             );
-            let mut keep = route.is_some() && status.keep_alive == route;
+            let kept = route.map(|route| (route, self.format()));
+            let mut keep = kept.is_some() && status.keep_alive == kept;
             if ui
                 .add_enabled_ui(route.is_some(), |ui| {
                     ds::checkbox(ui, &mut keep, "Keep session active")
@@ -314,7 +340,7 @@ impl Bus {
                     "Sends Tester Present every 2 s while the ECU is in another session than Default",
                 )
                 .changed()
-                && tx.send(TxCommand::UdsKeepAlive(route.filter(|_| keep))).is_err()
+                && tx.send(TxCommand::UdsKeepAlive(kept.filter(|_| keep))).is_err()
             {
                 self.notice = "The measurement did not take the command".into();
             }
@@ -555,6 +581,15 @@ mod tests {
             let entry = run(&mut bus, request);
             assert!(matches!(entry.outcome, Outcome::Positive(_)), "{entry:?}");
         }
+
+        bus.fd = true;
+        let vin = run(
+            &mut bus,
+            Request::ReadDataByIdentifier { dids: vec![0xf190] },
+        );
+        assert_eq!(&vin.response_bytes[3..], b"WCNX0DEMO00000001");
+        assert_eq!(vin.frames.len(), 2, "one CAN FD frame holds the answer");
+        wait("the decoded CAN FD exchange", &mut || seen() == 4);
 
         // The measurement ends: nothing can be sent, and the next one starts
         // without the permission.

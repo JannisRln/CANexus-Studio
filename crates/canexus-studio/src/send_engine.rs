@@ -22,6 +22,8 @@ use std::{
     time::Duration,
 };
 
+use canexus_plugin_uds::session::Format as UdsFormat;
+
 use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
 
 pub(crate) mod canopen;
@@ -64,6 +66,8 @@ pub struct PhysicalChannel {
     /// Whether the channel was opened receive+transmit capable. A
     /// listen-only channel can never be armed or addressed by a row.
     pub transmit: bool,
+    /// Whether the channel was opened for CAN FD.
+    pub fd: bool,
 }
 
 /// Where the transmit engine sends: the virtual demo channels or the real
@@ -157,6 +161,23 @@ impl TxTarget {
                 )),
                 Some(_) => None,
             },
+        }
+    }
+
+    /// Why `channel` cannot send CAN FD frames, or `None` if it can.
+    #[must_use]
+    pub fn fd_problem(&self, channel: u32) -> Option<String> {
+        match self {
+            Self::Virtual => None,
+            Self::Physical { channels } => channels
+                .iter()
+                .any(|c| c.channel == channel && !c.fd)
+                .then(|| {
+                    format!(
+                        "CAN {} runs as Classic CAN in this measurement; turn off CAN FD",
+                        channel + 1
+                    )
+                }),
         }
     }
 }
@@ -374,7 +395,7 @@ pub enum TxCommand {
     /// admission.
     Uds(Box<uds::Request>),
     /// Keeps the session of one ECU active, or ends that with `None`.
-    UdsKeepAlive(Option<canexus_plugin_uds::Route>),
+    UdsKeepAlive(Option<(canexus_plugin_uds::Route, UdsFormat)>),
     /// One explicit J1939 request of a widget. Requires worker admission.
     J1939(j1939::Request),
     /// Explicit physical Classic CAN link check. Requires worker admission.
@@ -868,9 +889,10 @@ impl TxEngine {
         self.collect_events();
     }
 
-    fn diagnostic_problem(&self, channel: ChannelId) -> Option<String> {
+    fn diagnostic_problem(&self, channel: ChannelId, fd: bool) -> Option<String> {
         if self.is_armed() {
-            self.target.channel_problem(channel.get())
+            let problem = self.target.channel_problem(channel.get());
+            problem.or_else(|| self.target.fd_problem(channel.get()).filter(|_| fd))
         } else {
             Some("Transmission is not active in this measurement".into())
         }
@@ -879,18 +901,23 @@ impl TxEngine {
     /// Called only by the capture worker after service authorization.
     pub(crate) fn begin_uds(&mut self, request: uds::Request, now: Duration) {
         self.now = self.now.max(now);
-        match self.diagnostic_problem(request.route.channel) {
+        match self.diagnostic_problem(request.route.channel, request.format.is_fd()) {
             Some(reason) => self.uds.refuse(request.ticket, &reason),
             None => self.uds.begin(request, self.now),
         }
     }
 
     /// Called only by the capture worker after service authorization.
-    pub(crate) fn keep_uds_session(&mut self, route: canexus_plugin_uds::Route, now: Duration) {
+    pub(crate) fn keep_uds_session(
+        &mut self,
+        route: canexus_plugin_uds::Route,
+        format: UdsFormat,
+        now: Duration,
+    ) {
         self.now = self.now.max(now);
-        let problem = self.diagnostic_problem(route.channel);
+        let problem = self.diagnostic_problem(route.channel, format.is_fd());
         self.uds
-            .keep_alive(Some(route), &mut self.scheduler, self.now);
+            .keep_alive(Some((route, format)), &mut self.scheduler, self.now);
         if let Some(reason) = problem {
             self.end_uds_keep_alive(&reason);
         }
@@ -919,7 +946,7 @@ impl TxEngine {
             .as_ref()
             .is_some_and(|runtime| runtime.address_in_use(request.channel, source));
         let problem = self
-            .diagnostic_problem(request.channel)
+            .diagnostic_problem(request.channel, false)
             .or_else(|| used.then(|| format!("Another node uses the own address 0x{source:02X}")));
         match problem {
             Some(reason) => self.j1939.refuse(request.ticket, &reason),
@@ -1955,11 +1982,13 @@ mod tests {
                     channel: 2,
                     label: "test".into(),
                     transmit: true,
+                    fd: false,
                 },
                 PhysicalChannel {
                     channel: 3,
                     label: "listen".into(),
                     transmit: false,
+                    fd: false,
                 },
             ],
         })
@@ -2095,6 +2124,7 @@ mod tests {
                 channel: 0,
                 label: "fixture".into(),
                 transmit: true,
+                fd: false,
             }],
         });
         physical.apply(TxCommand::Arm(true), at(0));
@@ -2119,6 +2149,7 @@ mod tests {
                 channels: vec![PhysicalChannel {
                     channel,
                     label: "fixture".into(),
+                    fd: false,
                     transmit: channel != 0,
                 }],
             });

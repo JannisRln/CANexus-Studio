@@ -44,12 +44,50 @@ const ECHO_LIMIT: usize = 64;
 /// Suppressed TesterPresent. Any tester may send it at any time.
 const KEEP_ALIVE: [u8; 3] = [0x02, 0x3e, 0x80];
 
-fn link(route: Route) -> Option<TxLink> {
+/// CAN format of a request, its flow control and its response.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Format {
+    /// Classic CAN with 8 bytes per frame.
+    #[default]
+    Classic,
+    /// CAN FD with up to 64 bytes per frame. Short frames have 8 bytes.
+    Fd {
+        /// Send the data phase at the data bit rate.
+        bit_rate_switch: bool,
+    },
+}
+
+impl Format {
+    /// Whether the channel has to support CAN FD.
+    #[must_use]
+    pub const fn is_fd(self) -> bool {
+        matches!(self, Self::Fd { .. })
+    }
+
+    fn flags(self) -> CanFrameFlags {
+        match self {
+            Self::Classic => CanFrameFlags::CLASSIC,
+            Self::Fd { bit_rate_switch } => CanFrameFlags {
+                bit_rate_switch,
+                ..CanFrameFlags::FD
+            },
+        }
+    }
+
+    const fn max_dlc(self) -> u8 {
+        match self {
+            Self::Classic => 8,
+            Self::Fd { .. } => 15,
+        }
+    }
+}
+
+fn link(route: Route, format: Format) -> Option<TxLink> {
     TxLink::new(
         route.request,
         Addressing::Normal,
-        CanFrameFlags::CLASSIC,
-        8,
+        format.flags(),
+        format.max_dlc(),
         PADDING,
     )
     .ok()
@@ -57,10 +95,20 @@ fn link(route: Route) -> Option<TxLink> {
 
 /// The TesterPresent frame that keeps a session active and has no answer.
 #[must_use]
-pub fn keep_alive_frame(route: Route) -> Option<CanFrame> {
+pub fn keep_alive_frame(route: Route, format: Format) -> Option<CanFrame> {
     let mut data = [0xcc; 8];
     data[..3].copy_from_slice(&KEEP_ALIVE);
-    CanFrame::new(route.request, CanFrameFlags::CLASSIC, 8, &data).ok()
+    CanFrame::new(route.request, format.flags(), 8, &data).ok()
+}
+
+/// Whether `seen` is the echo of `own`. The controller sets the error state
+/// indicator of an FD frame, not the sender.
+fn is_echo(own: &CanFrame, seen: &CanFrame) -> bool {
+    let sent = |frame: &CanFrame| CanFrameFlags {
+        error_state_indicator: false,
+        ..frame.flags()
+    };
+    own.id() == seen.id() && sent(own) == sent(seen) && own.data() == seen.data()
 }
 
 /// Why a request ended without a usable response.
@@ -188,6 +236,7 @@ impl ActiveRequest {
     /// The request is not authorized, cannot be encoded or has no valid route.
     pub fn begin(
         route: Route,
+        format: Format,
         request: Request,
         authorization: &Authorization,
         timeout: Duration,
@@ -210,7 +259,7 @@ impl ActiveRequest {
             .begin(authorization, request.clone(), now)
             .map_err(Failure::Uds)?
             .bytes;
-        let link = link(route)
+        let link = link(route, format)
             .filter(|_| route.request != route.response)
             .ok_or(Failure::Request(TxError::InvalidConfig))?;
         let sender = SendTransfer::new(
@@ -428,7 +477,11 @@ impl ActiveRequest {
         let id = event.value.id();
         if id == self.route.request {
             if event.direction == EventDirection::Tx {
-                if let Some(at) = self.echoes.iter().position(|own| *own == event.value) {
+                if let Some(at) = self
+                    .echoes
+                    .iter()
+                    .position(|own| is_echo(own, &event.value))
+                {
                     self.echoes.drain(..=at);
                     self.start.get_or_insert(event.timestamp);
                     if self.first.is_none() {
