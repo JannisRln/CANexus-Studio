@@ -4,6 +4,7 @@
 //! capture worker. The worker sends on its own thread: drawing, hiding or
 //! stalling this view neither sends a frame nor stops one.
 
+mod files;
 mod sequences;
 pub(crate) mod triggers;
 
@@ -35,7 +36,7 @@ use canexus_project::{
 use canexus_studio::{
     design_system::{
         self,
-        components::{self as ds, StatusKind},
+        components::{self as ds, ButtonKind, StatusKind},
     },
     interactive_generator_host::{self as host, MeasurementIdentities},
     interactive_generator_ui::{
@@ -51,6 +52,7 @@ use crate::{
     send_engine::{RowId, TxCommand},
     send_model::default_physical,
 };
+use files::{Chosen, FileResult, FilesUi};
 use sequences::{SequenceRuns, SequencesUi};
 use triggers::{Source, TriggerRows};
 
@@ -336,6 +338,9 @@ pub(crate) struct GeneratorWidget {
     sequences: SequencesUi,
     /// Last problem; stays visible until another action succeeds.
     message: Option<String>,
+    files: FilesUi,
+    /// Result of the last import or export.
+    file_result: Option<FileResult>,
 }
 
 impl GeneratorWidget {
@@ -371,7 +376,24 @@ impl GeneratorWidget {
         let sending = ids.as_ref().zip(snapshot.as_ref());
         let sending = sending.map_or(0, |(ids, snapshot)| ids.active_jobs(snapshot, widget));
         let running = (sending, runs.active(widget, &published));
-        self.sequences.tabs(ui, &self.config, running);
+        let content = !self.config.messages.is_empty() || !self.config.sequences.is_empty();
+        let chosen = self.sequences.tabs(ui, &self.config, running, |ui| {
+            self.files.show(ui, project.directory, content)
+        });
+        if let Some(chosen) = chosen {
+            self.message = self.use_file(chosen, project).err();
+        }
+        if let Some(result) = &self.file_result {
+            let dismissed = ui
+                .horizontal_wrapped(|ui| {
+                    ds::status(ui, result.kind, &result.text);
+                    ds::button(ui, ButtonKind::Quiet, "Dismiss", true).clicked()
+                })
+                .inner;
+            if dismissed {
+                self.file_result = None;
+            }
+        }
         let mut actions = Vec::new();
         let mut sequence_actions = Vec::new();
         if self.sequences.is_open() {
@@ -463,6 +485,19 @@ impl GeneratorWidget {
             |row| project.resolve(row),
             |request| send(tx, request),
         );
+    }
+
+    fn use_file(&mut self, chosen: Chosen, project: &Project<'_>) -> Result<(), String> {
+        self.file_result = None;
+        self.file_result = Some(match chosen {
+            Chosen::Export(path) => files::export(&path, &self.config)?,
+            Chosen::Import(path) => {
+                let (config, result) = files::import(&path, &self.config, &project.channels)?;
+                self.config = config;
+                result
+            }
+        });
+        Ok(())
     }
 
     fn table(

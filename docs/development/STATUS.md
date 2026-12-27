@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-012 — Import and export in the Interactive Generator (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b256975a`. Owned scope: `canexus-project/src/generator_import.rs`, `canexus-studio/src/generator_panel/files.rs`. REQ-TX-002, REQ-TX-021.
+- Implemented: a generator exports its frames, groups and sequences to a file and imports such files and send lists of the Transmit widget ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). The unused conversion of a generator into a send list is removed.
+- Tests: every step kind of a send list, sequences that do not fit, unusable files, new identities with **Use** off, deleted rows, files written by the Transmit widget, foreign files that stay untouched.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3324 passed, 0 failed, 71 ignored. Looked at under Xvfb with a scripted file dialog: export, import of that file and of a send list, a sequence that was left out, a refused foreign file.
+- Remaining: CI, native file dialogs on Windows.
+
 ## DEV-012 / DEV-041 — Triggers start and stop generator rows (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b8a4a68a`. Owned scope: `canexus-studio/src/generator_panel/triggers.rs`, `trigger_actions.rs`, the row choice in `trigger_panel.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b8a4a68a`; PR #598, merged as `b256975a` with 11 of 11 checks passed on `c7d1f9ed`. Owned scope: `canexus-studio/src/generator_panel/triggers.rs`, `trigger_actions.rs`, the row choice in `trigger_panel.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
 - Implemented: Start TX and Stop TX of a trigger work with the rows of all generators of the project, also of pages that are not shown ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Triggers start nothing after **Stop all** until they are resumed (DEV-DEC-106); before, the next match undid it, also for Transmit rows.
 - Tests: start, stop and every refusal through the dispatch of the capture worker, edits that are not published yet, values edited during a triggered run, row numbers, generators on other pages, Stop all and resume in a virtual capture.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3317 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a trigger on another page starts a generator row, the row shows it, Stop all holds, resume starts it again.
-- Remaining: CI, native Windows check, hardware.
+- Remaining: native Windows check, hardware.
 
 ## DEV-012 — Sequences in the Interactive Generator (2026-12-27)
 

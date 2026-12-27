@@ -248,27 +248,6 @@ fn external_edits_merge_or_conflict_without_clobbering() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
-#[test]
-fn legacy_send_list_requires_explicit_channel_mapping() {
-    let mut config = config();
-    config.groups.clear();
-    let message = &mut config.messages[0];
-    message.group = None;
-    message.dbc = None;
-    message.waveform = None;
-    message.mode = SendMode::Cyclic;
-    let exported = config
-        .export_send_list(&BTreeMap::from([("can1".into(), 0)]))
-        .unwrap();
-    assert!(GeneratorConfig::import_send_list(&exported, &BTreeMap::new()).is_err());
-    let mut imported =
-        GeneratorConfig::import_send_list(&exported, &BTreeMap::from([(0, "can1".into())]))
-            .unwrap();
-    assert_ne!(imported.messages[0].id, config.messages[0].id);
-    imported.messages[0].id = config.messages[0].id.clone();
-    assert_eq!(imported, config);
-}
-
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(root)
@@ -360,12 +339,6 @@ fn a_j1939_request_is_saved_without_its_derived_payload() {
     assert_eq!((request.source, request.destination), (0xF9, 0x00));
     // A frame without a request has no trace of the field.
     assert!(!self::config().encode().unwrap().contains("requested_pgn"));
-    // The old send list has no place for it.
-    let mut plain = config;
-    plain.groups.clear();
-    plain.messages[0].group = None;
-    let channels = BTreeMap::from([("can1".into(), 0)]);
-    assert!(plain.export_send_list(&channels).is_err());
 }
 
 #[test]

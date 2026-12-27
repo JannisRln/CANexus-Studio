@@ -15,6 +15,7 @@ pub mod discovery;
 mod elf_artifact;
 mod elf_watch;
 mod expression;
+pub mod generator_import;
 pub mod generator_sequence;
 mod input;
 pub mod interactive_generator;

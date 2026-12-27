@@ -21,7 +21,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_BYTES: usize = 16_384;
 pub const MAX_MESSAGES: usize = 64;
 pub const MAX_GROUPS: usize = 64;
-const FORMAT: &str = "canexus-interactive-generator";
+pub(crate) const FORMAT: &str = "canexus-interactive-generator";
 pub(crate) const MAX_TIME_MS: u64 = 3_600_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,7 +177,7 @@ fn portable_path(path: &str) -> bool {
         })
 }
 
-fn dlc(len: usize, fd: bool) -> Option<u8> {
+pub(crate) fn dlc(len: usize, fd: bool) -> Option<u8> {
     if len <= 8 {
         return Some(len as u8);
     }
@@ -346,124 +346,6 @@ impl GeneratorConfig {
             .map(|message| message.id.clone())
             .collect()
     }
-
-    /// Import compatible v1 Send panel rows. Numeric legacy channels require
-    /// explicit caller mappings. Sequences and remote frames are refused.
-    /// The legacy format stores DBC rows as literal payloads, not bindings.
-    pub fn import_send_list(text: &str, channels: &BTreeMap<u32, String>) -> Result<Self, String> {
-        if text.len() > 4 * 1024 * 1024 {
-            return Err("send list exceeds byte limit".into());
-        }
-        let list: LegacyList = toml::from_str(text).map_err(|error| error.to_string())?;
-        if list.format != "canexus-send-list" || list.version != 1 || !list.sequence.is_empty() {
-            return Err("unsupported send list version or sequences".into());
-        }
-        if list.row.len() > MAX_MESSAGES {
-            return Err("too many send list rows".into());
-        }
-        let mut config = Self::default();
-        for row in list.row {
-            let channel = channels
-                .get(&row.channel)
-                .ok_or("unmapped legacy channel")?;
-            let payload = row
-                .data
-                .split_whitespace()
-                .map(|byte| {
-                    if byte.len() != 2 {
-                        return Err("invalid hex byte");
-                    }
-                    u8::from_str_radix(byte, 16).map_err(|_| "invalid hex byte")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !matches!(row.mode, SendMode::OneShot | SendMode::Cyclic)
-                || row.remote
-                || row
-                    .dlc
-                    .is_some_and(|value| dlc(payload.len(), row.fd) != Some(value))
-            {
-                return Err("unsupported send mode, remote frame or inconsistent DLC".into());
-            }
-            let can_id = u32::from_str_radix(&row.id, 16).map_err(|_| "invalid CAN ID")?;
-            let message = MessageConfig {
-                id: new_workspace_id()?,
-                name: row.name,
-                group: None,
-                enabled: row.enabled,
-                channel: channel.clone(),
-                can_id,
-                extended: row.ext,
-                fd: row.fd,
-                brs: row.brs,
-                payload,
-                mode: row.mode,
-                period_ms: row.period_ms,
-                delay_ms: row.delay_ms,
-                repetitions: row.repetitions,
-                dbc: None,
-                waveform: None,
-                requested_pgn: None,
-            };
-            config.messages.push(message);
-        }
-        config.encode()?;
-        Ok(config)
-    }
-
-    /// Export only losslessly representable legacy rows. A caller must supply
-    /// the explicit mapping from logical channels to legacy numeric indices.
-    pub fn export_send_list(&self, channels: &BTreeMap<String, u32>) -> Result<String, String> {
-        self.validate()?;
-        if !self.groups.is_empty() || !self.sequences.is_empty() {
-            return Err(
-                "legacy send lists do not support groups or sequences of a generator".into(),
-            );
-        }
-        let mut names = BTreeSet::new();
-        let mut rows = Vec::new();
-        for message in &self.messages {
-            if message.dbc.is_some()
-                || message.requested_pgn.is_some()
-                || message.waveform.is_some()
-                || !matches!(message.mode, SendMode::OneShot | SendMode::Cyclic)
-                || message.name.chars().count() > 64
-                || !names.insert(&message.name)
-            {
-                return Err("message cannot be represented in a legacy send list".into());
-            }
-            let channel = channels
-                .get(&message.channel)
-                .ok_or("unmapped logical channel")?;
-            rows.push(LegacyRow {
-                name: message.name.clone(),
-                enabled: message.enabled,
-                channel: *channel,
-                id: format!("{:X}", message.can_id),
-                ext: message.extended,
-                fd: message.fd,
-                brs: message.brs,
-                remote: false,
-                dlc: dlc(message.payload.len(), message.fd),
-                data: message
-                    .payload
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                mode: message.mode,
-                period_ms: message.period_ms,
-                delay_ms: message.delay_ms,
-                repetitions: message.repetitions,
-            });
-        }
-        toml::to_string(&LegacyList {
-            format: "canexus-send-list".into(),
-            version: 1,
-            row: rows,
-            sequence: Vec::new(),
-        })
-        .map_err(|error| error.to_string())
-    }
 }
 
 /// Preserve comments and unrelated fields inside a recognized provider payload.
@@ -617,34 +499,4 @@ impl Waveform {
             }
         }
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyList {
-    format: String,
-    version: u32,
-    #[serde(default)]
-    row: Vec<LegacyRow>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sequence: Vec<toml::Value>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyRow {
-    name: String,
-    enabled: bool,
-    channel: u32,
-    id: String,
-    ext: bool,
-    fd: bool,
-    brs: bool,
-    remote: bool,
-    dlc: Option<u8>,
-    data: String,
-    mode: SendMode,
-    period_ms: u64,
-    delay_ms: u64,
-    repetitions: u32,
 }

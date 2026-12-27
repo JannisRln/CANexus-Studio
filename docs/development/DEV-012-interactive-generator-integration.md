@@ -6,7 +6,7 @@ Status: accepted integration contract; implementation is partial and not integra
 
 Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/JannisRln/canexus-studio/pull/513) on current `main` ([DEV-DEC-082](DECISIONS.md)). It replaces the desktop part of that draft and the acknowledgement gate described in Package H.
 
-- **Widget.** `builtin.interactive_generator` is a catalog widget with several independent instances per project. `builtin.send` stays the **Transmit** widget until the generator covers send lists too. There is no alias between them.
+- **Widget.** `builtin.interactive_generator` is a catalog widget with several independent instances per project. `builtin.send` stays the **Transmit** widget until it is removed as a separate step. There is no alias between them.
 - **Nothing is sent by default.** Frames that are added, duplicated or pasted have **Use** off. Sending needs **Use** and **Start**; opening a project or starting a measurement sends nothing. Clearing **Use** stops a running frame and never starts one.
 - **Sending does not depend on the GUI.** Jobs run in the capture worker. The desktop hands over commands; a command is finished when the worker has processed its serial, however late the desktop looks. There is no GUI timeout and no automatic Stop all for a late look. The worker keeps the last 64 refusals, and a row shows why its command had no effect.
 - **Running frames.** A changed payload or signal value reaches the running job without a restart. If the change is refused, the old value keeps running, and the row says so. Payload text applies on Enter or when the field loses focus, so half-typed values are not sent.
@@ -25,11 +25,16 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
   - The measurement gets a changed row at the end of the frame in which it was edited. Until then a trigger start is refused, never sent with the old values.
   - Triggers themselves are not saved with the project, and cannot start a sequence of a generator yet.
   - After **Stop all**, triggers start nothing until **Resume Start TX** or the next measurement ([DEV-DEC-106](DECISIONS.md)).
+- **Files.** **Export…** saves all frames, groups and sequences of a generator, as they are saved with the project. **Import…** adds those of such a file, or of a send list of the Transmit widget, to the generator. Both work during a measurement; neither starts anything.
+  - Imported rows have **Use** off. Existing rows and sequences stay, and imported sequences send the imported rows.
+  - A send list names channels by number; they become the project channels in that order. It holds DBC messages as plain frames. A frame inside a sequence becomes a row.
+  - A send list with a row that cannot be read is refused as a whole. A sequence that waits for a signal value, data bytes, a sent frame or any channel is left out, and the widget says so.
+  - Export replaces an existing file only if it is a generator file.
 - **Start values.** A new row takes the start values of the DBC (`GenSigStartValue`). A signal another multiplexor value selects gets its start value at that moment, unless it has a changed value. The attribute is a raw value and is converted; its default in the DBC counts too. A value the signal cannot store is ignored. Without a start value a signal starts at physical zero or the nearest declared limit. The Transmit widget does the same, with raw zero as its fallback. Existing rows keep their values.
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: send-list files in the generator, sequences started by triggers, waiting for a signal value and J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+Open: sequences started by triggers, waiting for a signal value and J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 
 ## Package H checkpoint (2026-12-12)
 
