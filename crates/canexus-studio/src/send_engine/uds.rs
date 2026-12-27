@@ -12,7 +12,7 @@ use canexus_core::{
     uds::{self, Authorization, KeepAlive, KeepAliveAction, SessionType},
 };
 use canexus_plugin_uds::{
-    session::{keep_alive_frame, ActiveRequest, Failure, Progress, Report},
+    session::{keep_alive_frame, ActiveRequest, Failure, Format, Progress, Report},
     Route,
 };
 use std::{sync::Arc, time::Duration};
@@ -31,6 +31,7 @@ pub(crate) struct Request {
     /// Identity chosen by the panel to find its result.
     pub ticket: u64,
     pub route: Route,
+    pub format: Format,
     pub request: uds::Request,
     /// Classes the user allowed for this measurement.
     pub authorization: Authorization,
@@ -57,7 +58,7 @@ pub(crate) struct Status {
     /// Last session each ECU confirmed in this measurement.
     pub sessions: Vec<(Route, SessionType)>,
     /// ECU whose session is kept active.
-    pub keep_alive: Option<Route>,
+    pub keep_alive: Option<(Route, Format)>,
     /// Why keeping the session active ended without the user.
     pub keep_alive_ended: Option<String>,
 }
@@ -83,6 +84,7 @@ struct Active {
 
 struct Kept {
     route: Route,
+    format: Format,
     planner: KeepAlive,
     job: Option<JobId>,
 }
@@ -139,6 +141,7 @@ impl Controller {
             .collect();
         match ActiveRequest::begin(
             request.route,
+            request.format,
             request.request,
             &request.authorization,
             request.timeout,
@@ -165,20 +168,21 @@ impl Controller {
     /// ECU is known to be in a session other than the default one.
     pub(super) fn keep_alive(
         &mut self,
-        route: Option<Route>,
+        target: Option<(Route, Format)>,
         scheduler: &mut TxScheduler,
         now: Duration,
     ) {
         self.drop_kept(scheduler);
-        self.status.keep_alive = route;
+        self.status.keep_alive = target;
         self.status.keep_alive_ended = None;
-        self.kept = route.map(|route| {
+        self.kept = target.map(|(route, format)| {
             let mut planner = KeepAlive::new(KEEP_ALIVE_INTERVAL);
             if let Some(session) = self.status.session(route) {
                 planner.session_changed(session, now);
             }
             Kept {
                 route,
+                format,
                 planner,
                 job: None,
             }
@@ -227,7 +231,7 @@ impl Controller {
             return;
         }
         kept.planner.note_activity(now);
-        let sent = keep_alive_frame(kept.route)
+        let sent = keep_alive_frame(kept.route, kept.format)
             .ok_or_else(|| "Invalid CAN identifier".to_owned())
             .and_then(|frame| start(scheduler, kept.route, frame, physical, now));
         match sent {
@@ -383,6 +387,7 @@ mod tests {
         engine: TxEngine,
         ecu: SimulatedEcu,
         sequence: u64,
+        format: Format,
         /// Frames of the engine with their time.
         sent: Vec<(u64, Vec<u8>)>,
         now: u64,
@@ -394,6 +399,7 @@ mod tests {
                 engine: TxEngine::new(),
                 ecu: crate::diagnostics::virtual_bus_ecu().unwrap(),
                 sequence: 0,
+                format: Format::Classic,
                 sent: Vec::new(),
                 now: 0,
             }
@@ -448,6 +454,7 @@ mod tests {
                 Request {
                     ticket,
                     route: route(),
+                    format: self.format,
                     request,
                     authorization,
                     timeout: ms(100),
@@ -522,6 +529,7 @@ mod tests {
             TxCommand::Uds(Box::new(Request {
                 ticket: 2,
                 route: route(),
+                format: Format::Classic,
                 request: read(&[0xf190]),
                 authorization: Authorization::read_only(),
                 timeout: ms(100),
@@ -541,10 +549,49 @@ mod tests {
     }
 
     #[test]
+    fn can_fd_needs_a_channel_opened_for_it() {
+        use crate::send_engine::{PhysicalChannel, TxTarget};
+        let format = Format::Fd {
+            bit_rate_switch: true,
+        };
+        for fd in [false, true] {
+            let mut bench = Bench::new();
+            bench.format = format;
+            bench.engine = TxEngine::with_target(&TxTarget::Physical {
+                channels: vec![PhysicalChannel {
+                    channel: route().channel.get(),
+                    label: "test".into(),
+                    transmit: true,
+                    fd,
+                }],
+            });
+            bench.engine.apply(TxCommand::Arm(true), Duration::ZERO);
+            bench
+                .engine
+                .keep_uds_session(route(), format, Duration::ZERO);
+            bench.begin(1, read(&[0xf190]), Authorization::read_only());
+            bench.run(50);
+            let status = bench.engine.uds_status();
+            assert_eq!(status.keep_alive.is_some(), fd);
+            if fd {
+                assert!(bench.report().result.is_ok());
+            } else {
+                let Phase::Refused(reason) = &status.phase else {
+                    panic!("{:?}", status.phase);
+                };
+                assert!(reason.contains("Classic CAN"));
+                assert!(bench.sent.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn stop_all_and_disarm_end_the_request_and_the_kept_session() {
         for command in [TxCommand::StopAll, TxCommand::Arm(false)] {
             let mut bench = Bench::armed();
-            bench.engine.keep_uds_session(route(), Duration::ZERO);
+            bench
+                .engine
+                .keep_uds_session(route(), Format::Classic, Duration::ZERO);
             bench.begin(1, read(&[0xf190]), Authorization::read_only());
             // The frame is taken from the scheduler but not handed over yet.
             let emission = bench.engine.step(ms(1), 16).remove(0);
@@ -563,7 +610,9 @@ mod tests {
     fn the_session_is_kept_only_while_it_is_not_the_default_session() {
         let write = Authorization::read_only().with_state_changing();
         let mut bench = Bench::armed();
-        bench.engine.keep_uds_session(route(), Duration::ZERO);
+        bench
+            .engine
+            .keep_uds_session(route(), Format::Classic, Duration::ZERO);
         bench.run(5000);
         assert!(bench.keep_alives().is_empty());
         bench.begin(1, session(SessionType::Extended), write.clone());

@@ -2790,13 +2790,14 @@ pub(crate) mod tests {
     fn uds_grants_end_with_the_request_and_revocation_withdraws_work() {
         use crate::send_engine::uds::{Phase, Request};
         use canexus_core::uds::{self, Authorization};
-        use canexus_plugin_uds::Route;
+        use canexus_plugin_uds::{session::Format, Route};
         let mut rig = physical_rig(&[OpenMode::Transmit]);
         rig.engine = TxEngine::with_target(&physical_request(&[OpenMode::Transmit]).target());
         let route = Route::conventional(ChannelId::new(0), 0).unwrap();
         let request = |ticket| Request {
             ticket,
             route,
+            format: Format::Classic,
             request: uds::Request::ReadDataByIdentifier { dids: vec![0xf190] },
             authorization: Authorization::read_only(),
             timeout: Duration::from_millis(100),
@@ -2815,7 +2816,8 @@ pub(crate) mod tests {
 
         // The request ends, the kept session still needs the shared grant.
         rig.gate.begin_uds_session(&mut rig.service, 0).unwrap();
-        rig.engine.keep_uds_session(route, Duration::ZERO);
+        rig.engine
+            .keep_uds_session(route, Format::Classic, Duration::ZERO);
         rig.gate.begin_uds(&mut rig.service, 0).unwrap();
         assert!(rig.gate.begin_uds(&mut rig.service, 0).is_err());
         rig.engine.begin_uds(request(1), Duration::ZERO);
@@ -2838,7 +2840,8 @@ pub(crate) mod tests {
 
         // Revocation ends a kept session as well, with a visible reason.
         rig.gate.begin_uds_session(&mut rig.service, 0).unwrap();
-        rig.engine.keep_uds_session(route, Duration::ZERO);
+        rig.engine
+            .keep_uds_session(route, Format::Classic, Duration::ZERO);
         rig.service
             .revoke(client, Scope::Session(rig.session), permission);
         rig.gate.reconcile_uds(&mut rig.service, &mut rig.engine);

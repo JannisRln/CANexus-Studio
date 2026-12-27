@@ -782,6 +782,7 @@ mod tests {
                     channel: CHANNEL.get(),
                     label: "fixture".into(),
                     transmit: true,
+                    fd: false,
                 }],
             });
             let bridge = TxBridge::with_channels(vec![BridgeChannel {
