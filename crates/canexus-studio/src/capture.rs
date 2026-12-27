@@ -2372,13 +2372,13 @@ impl CaptureRuntime {
                 }
                 self.gate.reconcile_j1939(&mut service, engine);
             }
-            TxCommand::UdsKeepAlive(Some(route)) => {
+            TxCommand::UdsKeepAlive(Some((route, format))) => {
                 let mut service = self.service.lock();
                 match self
                     .gate
                     .begin_uds_session(&mut service, route.channel.get())
                 {
-                    Ok(()) => engine.keep_uds_session(route, now),
+                    Ok(()) => engine.keep_uds_session(route, format, now),
                     Err(reason) => engine.end_uds_keep_alive(&reason),
                 }
                 self.gate.reconcile_uds(&mut service, engine);
@@ -6564,6 +6564,7 @@ mod tests {
             tx.send(TxCommand::Uds(Box::new(Request {
                 ticket,
                 route,
+                format: canexus_plugin_uds::session::Format::Classic,
                 request: uds::Request::ReadDtcInformation(ReadDtc::NumberByStatusMask {
                     mask: 0xff,
                 }),

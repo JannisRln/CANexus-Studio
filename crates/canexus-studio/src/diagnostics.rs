@@ -778,6 +778,10 @@ fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
         Failure::Request(TxError::FlowTimeout) => {
             "The ECU did not accept the long request (no flow control)".into()
         }
+        Failure::Request(TxError::FlowFormatChanged)
+        | Failure::Response(RxError::FormatMismatch) => {
+            "The ECU answers in the other CAN format; change CAN FD".into()
+        }
         Failure::Request(error) => format!("Sending the request failed: {error:?}"),
         Failure::Response(RxError::ConsecutiveTimeout) => {
             "The response stopped before its end".into()
@@ -1229,6 +1233,19 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_in_the_other_can_format_names_the_switch() {
+        for failure in [
+            Failure::Request(TxError::FlowFormatChanged),
+            Failure::Response(RxError::FormatMismatch),
+        ] {
+            let Outcome::Failed(text) = describe_failure(&failure, &[]) else {
+                panic!("{failure:?}");
+            };
+            assert!(text.contains("CAN FD"), "{text}");
+        }
+    }
 
     fn read_form(did: &str) -> FormState {
         FormState {

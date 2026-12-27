@@ -146,6 +146,11 @@ Rules:
   (50 ms to 10 s, 1 s by default). NRC 0x78 extends it by P2* (5 s).
 - **Keep session active** is off by default. It sends `3E 80` every 2 s, only
   while the last confirmed session is not the default one.
+- **CAN FD** is off by default. It sends requests, flow control and Tester
+  Present as CAN FD frames of 8 to 64 bytes, with or without **Bit rate switch**.
+  The ECU has to answer with CAN FD as well; an answer in the other format ends
+  the request with that reason. A channel opened for Classic CAN refuses it
+  before anything is sent.
 - A read of several DIDs can be separated only if the length of each is known.
   The lengths are learned from reads of a single DID; before that the raw
   response is shown with this explanation.
@@ -154,8 +159,8 @@ Rules:
 The virtual bus has a simulated ECU on CAN 1 (7E0/7E8) with the data of the demo
 ECU. It returns to the default session 5 s after the last request.
 
-Limits: normal addressing and Classic CAN with padded frames only; no functional
-requests (7DF), no CAN FD, no SecurityAccess form, no flashing. The simulated ECU
-cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
+Limits: normal addressing with padded frames only; no functional requests (7DF),
+no SecurityAccess form, no flashing. The simulated ECU answers in the format of
+the request. It cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
 would answer as well. Tests use the virtual bus and the mock adapter; no real ECU
 or driver is qualified. Test on an authorized bench before physical use.
