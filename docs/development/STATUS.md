@@ -23,6 +23,17 @@
 - Tests: `a_message_with_hundreds_of_selected_signals_can_be_added`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3269 passed, 0 failed, 71 ignored (benchmarks not run). Not looked at on screen.
 
+## DEV-025 — Payload bytes of a clicked signal in Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request on 2026-12-27: a click on a field of a decoded message highlights its bytes in the raw data); branch `claude/magical-maxwell-vatim1`; base `71dfb934`. Owned scope: the signal selection and signal lines in `trace_signals.rs`, `data_text` in `trace_style.rs`, the Data cell and the Inspector payload in `main.rs`. REQ-CAN-008, REQ-TRACE-014/056. Merged with #586, which changed the same signal lines.
+- Implemented: a click on any cell of an expanded signal fills its bytes in the Data column and in the Inspector ([rules and limits](DEV-025-semantic-trace.md#payload-bytes-of-a-clicked-signal-2026-12-27)).
+- Changed: in Fixed the clicked signal stays selected in newer frames of the message, also in the Inspector.
+- Limits: not for J1939 multi-frame messages, the Interpretation column and the signal list of the Inspector.
+- Tests: `a_clicked_signal_marks_its_payload_bytes` (clicks on name, Raw and Bits, Intel and Motorola, both modes, Ctrl+click), `marked_bytes_follow_the_message_the_multiplexor_and_the_length`, `the_bytes_of_the_selected_signal_are_filled_without_a_gap` (both themes, contrast, decimal).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests (lib, bins, tests, examples) 3272 passed, 0 failed, 71 ignored after merging `main` (`bcf34f0`); benchmarks not run. The app was looked at before that merge.
+- Looked at under Xvfb with the demo vehicle: Fixed while measuring (dark), Chronological after Stop (light), one and two bytes, CAN FD, Inspector.
+- Remaining: CI, native Windows check.
+
 ## DEV-012 — Generator: start values of large messages, delay and count (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `088a3bc4`, PR #589, merged as `53c6f023` with 6 of 6 checks passed on `17c94985`. Owned scope: `generator_panel.rs`, table columns in `interactive_generator_ui.rs`. REQ-TX-021, REQ-TX-023.

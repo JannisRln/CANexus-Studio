@@ -795,6 +795,7 @@ fn dragged_signals_carry_the_observed_identifier_and_the_definition() {
     let table = SignalTable {
         width: 600.0,
         compare: false,
+        fixed: false,
         widgets: &[],
         transfers: None,
     };
@@ -854,6 +855,7 @@ fn reassembled_signals_are_dragged_with_the_identifier_of_their_message() {
     let table = SignalTable {
         width: 600.0,
         compare: true,
+        fixed: false,
         widgets: &[],
         transfers: log,
     };
@@ -869,4 +871,128 @@ fn reassembled_signals_are_dragged_with_the_identifier_of_their_message() {
     let id = CanId::extended(0x18FE_E300).unwrap();
     let target = Target::from_dbc(&set[0], id, Some("First"), Some(0)).unwrap();
     assert_eq!(*targets, [target]);
+}
+
+/// Presses and releases the mouse on the cell with the text `name`.
+fn click_cell(
+    context: &egui::Context,
+    name: &str,
+    modifiers: egui::Modifiers,
+    mut draw: impl FnMut(&mut egui::Ui),
+) {
+    let mut frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = context.run_ui(input, &mut draw);
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let position = frame(vec![egui::Event::ModifiersChanged(modifiers)])
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name} is not drawn"));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: position,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    frame(vec![egui::Event::PointerMoved(position)]);
+    frame(vec![button(true)]);
+    frame(vec![button(false)]);
+}
+
+#[test]
+fn a_clicked_signal_marks_its_payload_bytes() {
+    let set = slots(ChannelScope::All, true);
+    let first = event(256, 0, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut newer = first;
+    newer.id.sequence += 1;
+    for fixed in [false, true] {
+        let context = egui::Context::default();
+        let row = TraceRow::new(&first);
+        let mut expansion = Expansion::default();
+        expansion.toggle((first.id.source, row.first_sequence));
+        let lines = [0, 1, 2, 3].map(|index| Line::Child { item: 0, index });
+        let table = SignalTable {
+            width: 600.0,
+            compare: false,
+            fixed,
+            widgets: &[],
+            transfers: None,
+        };
+        assert_eq!(expansion.selected_bytes(&first, &set, fixed), 0);
+        // Intel, one byte, and Motorola with the start bit in byte 3.
+        for (name, bytes) in [("Temp", 0b11), ("Mode", 0b100), ("Be", 0b1_1000)] {
+            click_cell(&context, name, egui::Modifiers::NONE, |ui| {
+                draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+            });
+            assert_eq!(expansion.selected_bytes(&first, &set, fixed), bytes);
+        }
+        // Every cell of the line selects its signal, here Raw and Bits.
+        for (cell, bytes) in [("0x03", 0b100), ("0|16", 0b11), ("31|16", 0b1_1000)] {
+            click_cell(&context, cell, egui::Modifiers::NONE, |ui| {
+                draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+            });
+            assert_eq!(expansion.selected_bytes(&first, &set, fixed), bytes);
+        }
+        // A Fixed row shows newer frames of the message, other rows do not.
+        let expected = if fixed { 0b1_1000 } else { 0 };
+        assert_eq!(expansion.selected_bytes(&newer, &set, fixed), expected);
+        assert_eq!(
+            expansion.selected_bytes(&event(512, 0, &[0; 4]), &set, fixed),
+            0
+        );
+        // Ctrl+click on the selected signal removes the mark again.
+        click_cell(&context, "Be", egui::Modifiers::COMMAND, |ui| {
+            draw_children(ui, &lines, &row, &set, &mut expansion, &table);
+        });
+        assert_eq!(expansion.selected_bytes(&first, &set, fixed), 0);
+    }
+}
+
+#[test]
+fn marked_bytes_follow_the_message_the_multiplexor_and_the_length() {
+    let set = slots(ChannelScope::All, true);
+    let focused = |event: &Observed<CanFrame>, name: &str| Expansion {
+        focused_signal: SignalFocus::new(event, &set, name),
+        ..Expansion::default()
+    };
+
+    // The Inspector asks for the exact frame, so the selection moves with it.
+    let first = event(256, 0, &[0; 8]);
+    let mut newer = first;
+    newer.id.sequence += 1;
+    let mut expansion = focused(&first, "Temp");
+    expansion.follow_signal_focus(&event(512, 0, &[0; 4]));
+    assert_eq!(expansion.selected_bytes(&first, &set, false), 0b11);
+    expansion.follow_signal_focus(&newer);
+    assert_eq!(expansion.selected_bytes(&newer, &set, false), 0b11);
+    assert_eq!(expansion.selected_bytes(&first, &set, false), 0);
+
+    // Another multiplexor value puts another signal into the byte.
+    let selected = event(512, 0, &[0, 7, 0, 0]);
+    let mut other = event(512, 0, &[1, 7, 0, 0]);
+    other.id.sequence += 1;
+    let expansion = focused(&selected, "A");
+    assert_eq!(expansion.selected_bytes(&selected, &set, true), 0b10);
+    assert_eq!(expansion.selected_bytes(&other, &set, true), 0);
+
+    // A short payload marks only the bytes it has.
+    let short = event(256, 0, &[0; 4]);
+    let expansion = focused(&short, "Be");
+    assert_eq!(expansion.selected_bytes(&short, &set, false), 0b1000);
+    assert_eq!(expansion.selected_bytes(&short, &[], false), 0);
+
+    assert_eq!(byte_list(0b1000), "3");
+    assert_eq!(byte_list(0b1_1000), "3–4");
+    assert_eq!(byte_list(1 << 63), "63");
+    assert_eq!(byte_list(0), "None in this frame");
 }
