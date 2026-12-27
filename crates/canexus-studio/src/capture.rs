@@ -9,7 +9,7 @@ use crate::{
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     script_tx::ScriptTxQueue,
     send_engine::{
-        FrameDefinition, JobRegistry, JobTable, RowDefinition, RowId, TxCommand, TxEngine,
+        GeneratorDefinition, JobRegistry, JobTable, RowDefinition, RowId, TxCommand, TxEngine,
         TxStatus, TxTarget,
     },
     service_link::{
@@ -482,9 +482,9 @@ impl TxLink {
         self.jobs.rows.replace(rows, generation)
     }
 
-    /// Generator rows that triggers may start.
-    pub(crate) fn generator_rows(&self) -> &JobTable<FrameDefinition> {
-        &self.jobs.frames
+    /// Generator rows and sequences that triggers may start.
+    pub(crate) fn generator_jobs(&self) -> &JobTable<GeneratorDefinition> {
+        &self.jobs.generators
     }
 
     /// Marks an edit and publishes `rows` in one step (tests and callers

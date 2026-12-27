@@ -22,7 +22,7 @@
 //!   approved launch); a refusal is reported back and counted.
 //!
 //! A [`TxJobRef`] below [`FIRST_GENERATOR_ROW`] is the Send panel's row id;
-//! from there on it names a row of an Interactive Generator. The panels assign
+//! from there on it names a row or sequence of an Interactive Generator. The panels assign
 //! the references.
 
 use std::{
@@ -31,12 +31,16 @@ use std::{
     time::Duration,
 };
 
-use canexus_core::{transmit::interactive::StartMessage, trigger::TxJobRef};
+use canexus_core::{
+    transmit::{interactive::StartMessage, sequence::SequenceDefinition},
+    trigger::TxJobRef,
+};
 use canexus_studio::interactive_generator_host::describe;
 
 use crate::{
     send_engine::{
-        job_channel, JobRegistry, JobTable, RowId, RowJob, TxCommand, TxEngine, FIRST_GENERATOR_ROW,
+        job_channel, sequence_channels, GeneratorDefinition, GeneratorJob, JobRegistry, JobTable,
+        RowId, RowJob, TxCommand, TxEngine, FIRST_GENERATOR_ROW, FIRST_GENERATOR_SEQUENCE,
     },
     trigger_host::{
         Effect, EffectKind, LoggingKind, LoggingRequest, ScriptRequest, TriggerHost, TxOutcome,
@@ -148,6 +152,8 @@ enum Job {
     Row(RowJob),
     /// A row of an Interactive Generator.
     Frame(Box<StartMessage>),
+    /// A sequence of an Interactive Generator.
+    Sequence(Box<SequenceDefinition>),
 }
 
 /// Reads a definition only if the table is not stale before the read and
@@ -176,10 +182,14 @@ fn fresh_definition<D: Clone>(
 #[allow(clippy::type_complexity)] // Named by the one caller.
 fn fresh_job(registry: &JobRegistry, row: RowId) -> Option<Option<(String, Result<Job, String>)>> {
     if row >= FIRST_GENERATOR_ROW {
-        let definition = fresh_definition(&registry.frames, row, || {})?;
-        return Some(definition.map(|frame| {
-            let label = format!("Generator row \"{}\"", frame.name);
-            (label, frame.start.map(Job::Frame))
+        let definition = fresh_definition(&registry.generators, row, || {})?;
+        return Some(definition.map(|definition| {
+            let label = generator_label(&definition);
+            let job = match definition.job {
+                GeneratorJob::Row { start, .. } => start.map(Job::Frame),
+                GeneratorJob::Sequence(start) => start.map(Job::Sequence),
+            };
+            (label, job)
         }));
     }
     let definition = fresh_definition(&registry.rows, row, || {})?;
@@ -189,9 +199,25 @@ fn fresh_job(registry: &JobRegistry, row: RowId) -> Option<Option<(String, Resul
     }))
 }
 
+fn generator_label(definition: &GeneratorDefinition) -> String {
+    let kind = match definition.job {
+        GeneratorJob::Row { .. } => "row",
+        GeneratorJob::Sequence(_) => "sequence",
+    };
+    format!("Generator {kind} \"{}\"", definition.name)
+}
+
+/// Number of a generator sequence, as its runs carry it.
+fn sequence_number(row: RowId) -> Option<u32> {
+    let number = row.checked_sub(FIRST_GENERATOR_SEQUENCE)?;
+    u32::try_from(number).ok()
+}
+
 /// Label of a row without a definition.
 fn unnamed(row: RowId) -> String {
-    if row >= FIRST_GENERATOR_ROW {
+    if row >= FIRST_GENERATOR_SEQUENCE {
+        "Generator sequence".to_owned()
+    } else if row >= FIRST_GENERATOR_ROW {
         "Generator row".to_owned()
     } else {
         format!("Send row #{row}")
@@ -215,7 +241,7 @@ fn start_tx(
         return;
     };
     let Some((label, job)) = fetched else {
-        let outcome = TxOutcome::RefusedMissingRow("the row no longer exists".to_owned());
+        let outcome = TxOutcome::RefusedMissingRow("it no longer exists".to_owned());
         host.report_tx(effect.origin, &unnamed(row), &outcome);
         return;
     };
@@ -239,7 +265,7 @@ fn start_tx(
     let job = match job {
         Ok(job) => job,
         Err(reason) => {
-            let outcome = TxOutcome::RefusedMissingRow(format!("the row is invalid ({reason})"));
+            let outcome = TxOutcome::RefusedMissingRow(format!("it cannot start ({reason})"));
             host.report_tx(effect.origin, &label, &outcome);
             return;
         }
@@ -250,11 +276,15 @@ fn start_tx(
         return;
     }
     // Dispatch-time check of the service approval for the row's endpoint.
-    let channel = match &job {
-        Job::Row(job) => Ok(job_channel(job)),
-        Job::Frame(start) => start.plan.channel().map_err(|error| describe(&error)),
+    let channels = match &job {
+        Job::Row(job) => Ok(vec![job_channel(job).get()]),
+        Job::Frame(start) => match start.plan.channel() {
+            Ok(channel) => Ok(vec![channel.get()]),
+            Err(error) => Err(describe(&error)),
+        },
+        Job::Sequence(definition) => Ok(sequence_channels(definition)),
     };
-    if let Err(reason) = channel.and_then(|channel| gate.allow(&[channel.get()])) {
+    if let Err(reason) = channels.and_then(|channels| gate.allow(&channels)) {
         host.report_tx(effect.origin, &label, &TxOutcome::Rejected(reason));
         return;
     }
@@ -270,6 +300,9 @@ fn start_tx(
             }
         }
         Job::Frame(start) => engine.start_frame(*start, now),
+        Job::Sequence(definition) => sequence_number(row)
+            .ok_or_else(|| "not a sequence".to_owned())
+            .and_then(|number| engine.start_sequence(number, definition, now)),
     };
     let outcome = started.map_or_else(TxOutcome::Rejected, |()| TxOutcome::Started);
     host.report_tx(effect.origin, &label, &outcome);
@@ -287,12 +320,16 @@ fn stop_tx(
     // Stopping is never gated and also withdraws a finished job's requests.
     // The latest known name and identity do, even if an edit is pending.
     let (label, running) = if row >= FIRST_GENERATOR_ROW {
-        let frame = registry.frames.get(row);
-        let key = frame.as_ref().and_then(|frame| frame.key);
-        (
-            frame.map(|frame| format!("Generator row \"{}\"", frame.name)),
-            key.is_some_and(|key| engine.stop_frame(key)),
-        )
+        let definition = registry.generators.get(row);
+        let running = match (&definition, sequence_number(row)) {
+            (_, Some(number)) => engine.stop_sequence(number, now),
+            (Some(definition), None) => match definition.job {
+                GeneratorJob::Row { key: Some(key), .. } => engine.stop_frame(key),
+                _ => false,
+            },
+            (None, None) => false,
+        };
+        (definition.as_ref().map(generator_label), running)
     } else {
         let running = engine.is_running(row);
         engine.apply(TxCommand::Stop(row), now);

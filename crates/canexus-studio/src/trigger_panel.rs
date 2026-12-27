@@ -1108,11 +1108,11 @@ fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(R
                         ui.selectable_value(&mut action.start, false, "Stop TX");
                     });
                 let selected = match action.row {
-                    None => "Choose row".to_owned(),
+                    None => "Choose frame or sequence".to_owned(),
                     Some(id) => rows
                         .iter()
                         .find(|(row, _)| *row == id)
-                        .map_or_else(|| "Deleted row".to_owned(), row_text),
+                        .map_or_else(|| "Deleted".to_owned(), row_text),
                 };
                 egui::ComboBox::from_id_salt("tx-row")
                     .selected_text(selected)

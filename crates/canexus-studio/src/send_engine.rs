@@ -26,7 +26,9 @@ use canexus_plugin_uds::session::Format as UdsFormat;
 
 use canexus_studio::interactive_generator_host::describe;
 
-use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_SEQUENCE};
+use crate::sequence_host::{
+    trigger_run, SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_RUN,
+};
 
 pub(crate) mod canopen;
 pub(crate) mod j1939;
@@ -356,39 +358,54 @@ impl<D: Clone> JobTable<D> {
     }
 }
 
-/// First number of the generator rows; Send rows count up from 1. Both fit
-/// into the 32 bits of a trigger's job reference.
+/// First number of the generator rows; Send rows count up from 1. All numbers
+/// fit into the 32 bits of a trigger's job reference.
 pub const FIRST_GENERATOR_ROW: RowId = 1 << 31;
+/// First number of the generator sequences; the rows end before it.
+pub const FIRST_GENERATOR_SEQUENCE: RowId = 3 << 30;
 
-/// What the worker knows about one row of an Interactive Generator that a
-/// trigger uses.
+/// What the worker knows about one row or sequence of an Interactive Generator
+/// that a trigger uses.
 #[derive(Clone, Debug)]
-pub struct FrameDefinition {
+pub struct GeneratorDefinition {
     /// Widget and row name shown in notifications.
     pub name: String,
-    /// Identity in this measurement, needed to stop it.
-    pub key: Option<MessageKey>,
-    /// What a start sends now, or why the row cannot start.
-    pub start: Result<Box<StartMessage>, String>,
+    /// What a trigger starts and stops.
+    pub job: GeneratorJob,
 }
 
-/// Rows a trigger can start or stop.
+/// A start holds what is sent now, or why it cannot start.
+#[derive(Clone, Debug)]
+pub enum GeneratorJob {
+    /// A row.
+    Row {
+        /// Identity in this measurement, needed to stop it.
+        key: Option<MessageKey>,
+        /// Start of the row.
+        start: Result<Box<StartMessage>, String>,
+    },
+    /// A sequence.
+    Sequence(Result<Box<SequenceDefinition>, String>),
+}
+
+/// Jobs a trigger can start or stop.
 #[derive(Debug)]
 pub struct TriggerJobs {
     /// Rows of the Transmit widget.
     pub rows: JobTable,
-    /// Rows of the Interactive Generators, from [`FIRST_GENERATOR_ROW`] on.
-    pub frames: JobTable<FrameDefinition>,
+    /// Rows and sequences of the Interactive Generators, from
+    /// [`FIRST_GENERATOR_ROW`] on.
+    pub generators: JobTable<GeneratorDefinition>,
 }
 
 impl Default for TriggerJobs {
     fn default() -> Self {
-        let frames = JobTable::default();
+        let generators = JobTable::default();
         // Until the first publish a row is unknown, not deleted.
-        frames.mark_edited();
+        generators.mark_edited();
         Self {
             rows: JobTable::default(),
-            frames,
+            generators,
         }
     }
 }
@@ -613,7 +630,7 @@ pub struct TxStatus {
 impl TxStatus {
     /// Number of running rows and sequences, as listed in the Transmit widget.
     pub(crate) fn transmit_jobs(&self) -> usize {
-        let sequences = self.sequences.range(..FIRST_GENERATOR_SEQUENCE);
+        let sequences = self.sequences.range(..FIRST_GENERATOR_RUN);
         self.active.len()
             + sequences
                 .filter(|(_, sequence)| !sequence.state.is_final())
@@ -855,6 +872,33 @@ impl TxEngine {
     pub fn refuse_sequence(&mut self, id: SeqId, reason: &str) {
         self.dirty = true;
         self.sequences.refuse_start(id, reason, self.now);
+    }
+
+    /// Starts a generator sequence for a trigger, or says why not.
+    pub fn start_sequence(
+        &mut self,
+        number: u32,
+        def: Box<SequenceDefinition>,
+        now: Duration,
+    ) -> Result<(), String> {
+        if self.sequences.run_of(number).is_some() {
+            return Err("already running".to_owned());
+        }
+        let id = trigger_run(number);
+        self.apply(TxCommand::SeqStart { id, def }, now);
+        self.sequences
+            .refusal(id)
+            .map_or(Ok(()), |reason| Err(reason.to_owned()))
+    }
+
+    /// Stops the active run of a generator sequence, whoever started it.
+    /// Returns whether there was one.
+    pub fn stop_sequence(&mut self, number: u32, now: Duration) -> bool {
+        let run = self.sequences.run_of(number);
+        if let Some(id) = run {
+            self.apply(TxCommand::SeqStop(id), now);
+        }
+        run.is_some()
     }
 
     /// Shows a command-level message next to the arm control.
@@ -1965,16 +2009,22 @@ pub fn start_channels(command: &TxCommand) -> Vec<u32> {
     let mut channels = Vec::new();
     match command {
         TxCommand::Start { job, .. } => channels.push(job_channel(job).get()),
-        TxCommand::SeqStart { def, .. } => {
-            for step in def.steps() {
-                if let SequenceStep::Send { channel, .. } = step {
-                    if !channels.contains(&channel.get()) {
-                        channels.push(channel.get());
-                    }
-                }
+        TxCommand::SeqStart { def, .. } => return sequence_channels(def),
+        _ => {}
+    }
+    channels
+}
+
+/// Desktop channels a sequence transmits on, without duplicates.
+#[must_use]
+pub fn sequence_channels(def: &SequenceDefinition) -> Vec<u32> {
+    let mut channels = Vec::new();
+    for step in def.steps() {
+        if let SequenceStep::Send { channel, .. } = step {
+            if !channels.contains(&channel.get()) {
+                channels.push(channel.get());
             }
         }
-        _ => {}
     }
     channels
 }

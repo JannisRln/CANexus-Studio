@@ -17,7 +17,7 @@ use crate::{
     dbc_library::DbcLibrary,
     send_engine::{TxCommand, TxStatus, VIRTUAL_CHANNELS},
     send_model::{FrameFormat, SendRow},
-    sequence_host::{SeqId, SeqLogEntry, SeqState, SeqStatus, FIRST_GENERATOR_SEQUENCE},
+    sequence_host::{SeqId, SeqLogEntry, SeqState, SeqStatus, FIRST_GENERATOR_RUN},
     sequence_model::{
         wait_leaf, FrameSource, SequenceDraft, StepDraft, StepKind, TimeoutDraft, Validation,
         MAX_DURATION_MS, MAX_SEQUENCES, MAX_STEPS,
@@ -75,7 +75,7 @@ impl SequencePanel {
 
     /// Adopts the sequence part of a published transmit status.
     pub fn set_status(&mut self, status: &TxStatus) {
-        let own = |id: &SeqId| *id < FIRST_GENERATOR_SEQUENCE;
+        let own = |id: &SeqId| *id < FIRST_GENERATOR_RUN;
         self.status.clone_from(&status.sequences);
         self.status.retain(|id, _| own(id));
         self.log.clone_from(&status.sequence_log);
@@ -880,7 +880,7 @@ mod tests {
                 retries: 1,
                 sent: 4,
                 failure: Some("step 2: wait timed out".into()),
-                message: None,
+                ..SeqStatus::default()
             },
         );
         let context = egui::Context::default();
