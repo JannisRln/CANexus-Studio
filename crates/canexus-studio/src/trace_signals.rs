@@ -1328,8 +1328,14 @@ pub(crate) fn draw_children(
         .ctx()
         .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
         .unwrap_or_default();
-    let revision = source_revision(event, slots);
-    let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
+    let source = bindable_message(slots, transfers, event);
+    let revision = source_revision(event, source.map(|(slot, ..)| slot));
+    // Widgets bind this identifier.
+    let source_id = source.map_or(event.value.id(), |(.., id)| id);
+    let target = |index: usize| {
+        let (slot, message, _) = source?;
+        definition_target(slot, message, event, entries.get(index)?.name.as_str())
+    };
     result.layout_changed = expansion.record_count(&key, text.len());
     let focused = expansion
         .selected_signal(event, slots, fixed)
@@ -1355,78 +1361,46 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
-                // The name or another cell of the line that was clicked.
-                let mut used = None;
-                if is_transferred {
-                    // A filter tests single frames, so the signal cannot be
-                    // selected or dragged; widgets take it from the menu.
-                    let name = entry.name.as_str();
-                    let response = ui
-                        .add_sized(
-                            [columns[0].1, height],
-                            egui::Button::selectable(false, egui::RichText::new(name).monospace())
-                                .right_text("")
-                                .truncate()
-                                .frame_when_inactive(false),
-                        )
-                        .on_hover_text("Right-click to add the signal to Graphics or Numeric")
-                        .accessible_name(line);
-                    let menu = |ui: &mut egui::Ui| {
-                        let (slot, message, id) = bindable_message(slots, transfers, event)?;
-                        widget_menu(ui, widgets, id, |ui, label| {
-                            ui.button(label).clicked().then(|| {
-                                definition_target(slot, message, event, name)
-                                    .into_iter()
-                                    .collect()
-                            })
-                        })
-                    };
-                    response.context_menu(|ui| {
-                        if let Some(request) = menu(ui) {
-                            result.add = Some(request);
-                        }
-                    });
+                // The drag selection belongs to one frame; the clicked signal
+                // of a Fixed row stays selected in newer frames.
+                let selected = if selection.revision == revision {
+                    selection.contains(index)
                 } else {
-                    // The drag selection belongs to one frame; the clicked
-                    // signal of a Fixed row stays selected in newer frames.
-                    let selected = if selection.revision == revision {
-                        selection.contains(index)
-                    } else {
-                        focused == Some(entry.name.as_str())
-                    };
-                    let response = ui
-                        .add_sized(
-                            [columns[0].1, height],
-                            egui::Button::selectable(
-                                selected,
-                                egui::RichText::new(&entry.name).monospace(),
-                            )
-                            // An empty trailing part pushes the name to the left.
-                            .right_text("")
-                            .truncate()
-                            .frame_when_inactive(selected)
-                            .sense(egui::Sense::click_and_drag()),
+                    focused == Some(entry.name.as_str())
+                };
+                let response = ui
+                    .add_sized(
+                        [columns[0].1, height],
+                        egui::Button::selectable(
+                            selected,
+                            egui::RichText::new(&entry.name).monospace(),
                         )
-                        .on_hover_text(SIGNAL_HINT)
-                        .accessible_name(line);
-                    used =
-                        (response.clicked() || response.drag_started()).then(|| response.clone());
-                    response.context_menu(|ui| {
-                        // A click inside the multi-selection adds all of it.
-                        let request = widget_menu(ui, widgets, event.value.id(), |ui, label| {
-                            ui.button(label).clicked().then(|| {
-                                if selection.revision == revision && selection.contains(index) {
-                                    selection.targets(target)
-                                } else {
-                                    target(index).into_iter().collect()
-                                }
-                            })
-                        });
-                        if request.is_some() {
-                            result.add = request;
-                        }
+                        // An empty trailing part pushes the name to the left.
+                        .right_text("")
+                        .truncate()
+                        .frame_when_inactive(selected)
+                        .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text(SIGNAL_HINT)
+                    .accessible_name(line);
+                // The name or another cell of the line that was clicked.
+                let mut used =
+                    (response.clicked() || response.drag_started()).then(|| response.clone());
+                response.context_menu(|ui| {
+                    // A click inside the multi-selection adds all of it.
+                    let request = widget_menu(ui, widgets, source_id, |ui, label| {
+                        ui.button(label).clicked().then(|| {
+                            if selection.revision == revision && selection.contains(index) {
+                                selection.targets(target)
+                            } else {
+                                target(index).into_iter().collect()
+                            }
+                        })
                     });
-                }
+                    if request.is_some() {
+                        result.add = request;
+                    }
+                });
                 let mut cells: Vec<(String, String, CellStyle)> = Vec::with_capacity(5);
                 if compare {
                     let texts = comparison_cells(entry, previous_entries);
@@ -1455,22 +1429,22 @@ pub(crate) fn draw_children(
                 cells.push((bits.0, bits.1, CellStyle::Quiet));
                 for (&(_, width), (text, hover, style)) in columns[1..].iter().zip(&cells) {
                     let cell = signal_cell(ui, width, height, text, hover, *style);
-                    if cell.clicked() && !is_transferred {
+                    if cell.clicked() {
                         used = Some(cell);
                     }
                 }
                 if let Some(response) = used {
                     selection.reset_if_changed(revision);
-                    selection.frame = Some(event.value.id());
+                    selection.frame = Some(source_id);
                     selection.respond(ui, &response, index, target);
                     if response.clicked() {
-                        if !selection.contains(index) {
-                            // Ctrl+click removed it from the selection.
-                            expansion.clear_signal_focus();
-                        } else if let Some(focus) = SignalFocus::new(event, slots, &entry.name) {
-                            expansion.focused_signal = Some(focus);
-                            result.signal_selected = true;
-                        }
+                        // Ctrl+click can remove it from the selection. The
+                        // bytes of a multi-frame message are not in this frame.
+                        let focus = (selection.contains(index) && !is_transferred)
+                            .then(|| SignalFocus::new(event, slots, &entry.name))
+                            .flatten();
+                        result.signal_selected = focus.is_some();
+                        expansion.focused_signal = focus;
                     }
                 }
             } else {
@@ -1489,7 +1463,7 @@ pub(crate) fn draw_children(
     result
 }
 
-fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
+fn source_revision(event: &Observed<CanFrame>, slot: Option<&DbcSlot>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     event.id.source.get().hash(&mut hasher);
@@ -1497,9 +1471,7 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
     event.channel.get().hash(&mut hasher);
     event.value.id().raw().hash(&mut hasher);
     event.value.id().is_extended().hash(&mut hasher);
-    find_message(slots, event.channel, event.value.id())
-        .map(|(slot, _)| InterpretationRevision::of(slot))
-        .hash(&mut hasher);
+    slot.map(InterpretationRevision::of).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1575,7 +1547,8 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                 .ctx()
                 .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
                 .unwrap_or_default();
-            selection.reset_if_changed(source_revision(event, slots));
+            let slot = find_message(slots, event.channel, event.value.id()).map(|(slot, _)| slot);
+            selection.reset_if_changed(source_revision(event, slot));
             selection.frame = Some(event.value.id());
             for (index, entry) in entries.iter().enumerate() {
                 let text = match &entry.outcome {

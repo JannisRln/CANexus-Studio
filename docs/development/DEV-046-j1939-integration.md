@@ -73,7 +73,7 @@ The Inspector also shows the destination, the whole payload and every source fra
 
 Lost frames, an unreadable record or a jump in a replay end a transfer; frames before and after are never joined. An abort that fits transfers in both directions is assigned to neither.
 
-Signals can be added to Graphics and Numeric from the menu of the last frame or of the signal, not by dragging ([below](#signals-of-multi-frame-messages-in-graphics-and-numeric-2026-12-27)). The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
+Signals of the last frame can be dragged and added to Graphics and Numeric like those of a single frame ([below](#signals-of-multi-frame-messages-in-graphics-and-numeric-2026-12-27)). The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
 
 ## Signals of multi-frame messages in Graphics and Numeric (2026-12-27)
 
@@ -90,9 +90,26 @@ A selected signal of a message that needs several frames gets a value when the t
 
 Limits:
 
-- A filter still tests single frames, so these signals cannot be dragged into a filter. This is why they cannot be selected or dragged in the Trace at all.
 - A signal added while a transfer is running gets its first value from the next one.
 - At most 256 pairs of source and channel are joined at once.
+
+## Filters for multi-frame messages in Trace (2026-12-27)
+
+Filters take the last frame of a complete transfer for the message, as the name does.
+
+| Filter | Result |
+|---|---|
+| Signal filter, such as `EngineConfig.Torque > 200` | Last frames with a matching value |
+| Pass or Stop rule for a message or one of its signals | Last frames of every sender |
+| **Filter by signal value** (semantic profiles) | Offered on the last frame too |
+| Rule or column filter for a CAN ID | Unchanged: the identifier on the bus, so `0x1CEBFF00` finds the packets |
+
+Limits:
+
+- A Stop rule for the message hides its last frame only. To hide the other transport frames, filter their CAN IDs.
+- Incomplete transfers have no signals and match no rule for the message.
+- The summary choice and pins of the semantic profiles still take single frames only.
+- A frame whose transfer is no longer linked (262,144 frames are) is filtered by its CAN ID only.
 
 ## Control and diagnostic messages in Trace (2026-12-26)
 
@@ -119,7 +136,7 @@ Limits:
 - Codes for the reason of an abort or a DM22 refusal are shown as numbers.
 - The layouts follow public descriptions of J1939-21, -73 and -81, not the current SAE text. They were not checked against a real ECU.
 
-Package C is implemented except for signals of multi-frame messages in filters. Its qualification (native Windows, real J1939 DBC and recording) is open.
+Package C is implemented. Its qualification (native Windows, real J1939 DBC and recording) is open.
 
 ## Requests from the Interactive Generator (2026-12-26)
 

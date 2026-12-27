@@ -75,6 +75,10 @@ pub struct Draft {
     pub dlc: u8,
     pub payload: String,
     pub cycle_ms: u64,
+    /// Wait between Start and the first frame; cyclic frames only.
+    pub delay_ms: u64,
+    /// Number of frames of a cyclic run; zero sends until stopped.
+    pub repetitions: u32,
     pub mode: Mode,
     /// Host-resolved portable resource/message key, never a hardware path.
     pub dbc: Option<DbcKey>,
@@ -96,6 +100,8 @@ impl Default for Draft {
             dlc: 2,
             payload: "00 00".into(),
             cycle_ms: 100,
+            delay_ms: 0,
+            repetitions: 0,
             mode: Mode::OneShot,
             dbc: None,
             request: None,
@@ -154,6 +160,9 @@ impl Draft {
         }
         if !(1..=3_600_000).contains(&self.cycle_ms) {
             return Err("Cycle must be 1–3600000 ms");
+        }
+        if self.delay_ms > 3_600_000 {
+            return Err("Delay must be 0–3600000 ms");
         }
         Ok(())
     }
@@ -383,6 +392,7 @@ fn address_text(address: u8) -> String {
     format!("0x{address:02X}")
 }
 
+const CYCLIC_ONLY: &str = "Only for a stopped frame in Cyclic mode";
 const NUMBER_HINT: &str = "Decimal, or hexadecimal with 0x";
 
 fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
@@ -465,6 +475,8 @@ const FLAGS: f32 = 148.0;
 const DLC: f32 = 46.0;
 const PAYLOAD: f32 = 216.0;
 const CYCLE: f32 = 88.0;
+const DELAY: f32 = 88.0;
+const COUNT: f32 = 88.0;
 const MODE: f32 = 126.0;
 const COLUMN_WIDTH: f32 = SELECT
     + EXPAND
@@ -479,6 +491,8 @@ const COLUMN_WIDTH: f32 = SELECT
     + DLC
     + PAYLOAD
     + CYCLE
+    + DELAY
+    + COUNT
     + MODE;
 
 fn cell<R>(
@@ -1027,7 +1041,7 @@ impl GeneratorUi {
         egui::ScrollArea::horizontal()
             .id_salt("columns")
             .show(ui, |ui| {
-                ui.set_min_width(COLUMN_WIDTH + 14.0 * cell_gap());
+                ui.set_min_width(COLUMN_WIDTH + 16.0 * cell_gap());
                 ui.spacing_mut().item_spacing.x = cell_gap();
                 ui.horizontal(|ui| {
                     cell(ui, "select", SELECT, |ui| {
@@ -1053,6 +1067,12 @@ impl GeneratorUi {
                         components::table_header(ui, "Payload (hex)")
                     });
                     self.header(ui, Sort::Cycle, "Cycle ms", CYCLE);
+                    cell(ui, "delay", DELAY, |ui| {
+                        components::table_header(ui, "Delay ms")
+                    });
+                    cell(ui, "count", COUNT, |ui| {
+                        components::table_header(ui, "Count")
+                    });
                     cell(ui, "mode", MODE, |ui| components::table_header(ui, "Mode"));
                 });
                 // Prefix index: one entry per message, not one per signal.
@@ -1523,6 +1543,30 @@ impl GeneratorUi {
                             .range(1..=3_600_000)
                             .clamp_existing_to_range(false),
                     );
+                });
+                let cyclic = draft.mode == Mode::Cyclic;
+                cell(ui, "delay", DELAY, |ui| {
+                    ui.add_enabled(
+                        idle && cyclic,
+                        egui::DragValue::new(&mut draft.delay_ms)
+                            .range(0..=3_600_000)
+                            .clamp_existing_to_range(false),
+                    )
+                    .on_hover_text("Wait between Start and the first cyclic frame")
+                    .on_disabled_hover_text(CYCLIC_ONLY);
+                });
+                cell(ui, "count", COUNT, |ui| {
+                    ui.add_enabled(
+                        idle && cyclic,
+                        egui::DragValue::new(&mut draft.repetitions).custom_formatter(
+                            |value, _| match value {
+                                0.0 => "unlimited".into(),
+                                value => value.to_string(),
+                            },
+                        ),
+                    )
+                    .on_hover_text("Number of cyclic frames; 0 sends until stopped")
+                    .on_disabled_hover_text(CYCLIC_ONLY);
                 });
                 cell(ui, "mode", MODE, |ui| {
                     ui.add_enabled_ui(idle && draft.mode != Mode::Waveform, |ui| {

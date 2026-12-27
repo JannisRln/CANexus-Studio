@@ -572,6 +572,12 @@ impl TxLink {
         (status.armed && !status.disposed, status.xcp.clone())
     }
 
+    /// Number of running rows and sequences of the Transmit widget.
+    pub(crate) fn transmit_jobs(&self) -> usize {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        status.transmit_jobs()
+    }
+
     /// Readiness and Interactive Generator state, without cloning Send rows.
     pub(crate) fn interactive_status(
         &self,
@@ -4767,6 +4773,10 @@ mod tests {
         ids.reconcile(&snapshot);
         assert_eq!(ids.notice("widget", "row"), None);
         harness.wait_for("more frames", |h| h.tx.status().totals != before);
+        let snapshot = tx.interactive_status().1.unwrap();
+        assert_eq!(ids.active_jobs(&snapshot, "widget"), 1);
+        assert_eq!(ids.active_jobs(&snapshot, "other"), 0);
+        assert_eq!(tx.transmit_jobs(), 0, "not a row of the Transmit widget");
 
         config.messages[0].payload = vec![9, 9, 9];
         ids.update_running(&snapshot, "widget", &config, |_| None, send)
@@ -4787,6 +4797,8 @@ mod tests {
                     status.state == canexus_core::transmit::interactive::MessageState::Stopped
                 })
         });
+        let snapshot = tx.interactive_status().1.unwrap();
+        assert_eq!(ids.active_jobs(&snapshot, "widget"), 0);
         assert!(tx.status().armed, "only the widget's frames are stopped");
         harness.finish();
     }

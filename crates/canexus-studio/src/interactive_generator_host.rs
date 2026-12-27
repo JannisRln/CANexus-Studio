@@ -349,6 +349,19 @@ impl MeasurementIdentities {
         })
     }
 
+    /// Number of jobs of a widget that send or wait for their last report.
+    #[must_use]
+    pub fn active_jobs(&self, snapshot: &InteractiveSnapshot, widget: &str) -> usize {
+        let Some(ids) = self.widgets.get(widget) else {
+            return 0;
+        };
+        ids.messages
+            .keys()
+            .filter_map(|row| self.status(snapshot, widget, row))
+            .filter(|status| is_active(status.state))
+            .count()
+    }
+
     /// Rows that still run although the definition no longer permits it:
     /// deleted, or no longer enabled.
     #[must_use]
@@ -492,6 +505,10 @@ impl MeasurementIdentities {
     }
 }
 
+const fn is_active(state: MessageState) -> bool {
+    matches!(state, MessageState::Running | MessageState::AwaitingReports)
+}
+
 /// Refusals that only say the job was already over.
 fn job_ended(error: &InteractiveError) -> bool {
     matches!(
@@ -552,10 +569,7 @@ pub fn project_status(runtime: Option<&MessageStatus>, pending: bool) -> Status 
     };
     let counters = &runtime.counters;
     Status {
-        active: matches!(
-            runtime.state,
-            MessageState::Running | MessageState::AwaitingReports
-        ),
+        active: is_active(runtime.state),
         pending,
         requested: counters.requested,
         host_accepted: counters.host_accepted,
@@ -676,6 +690,8 @@ pub fn project_message(
             dlc,
             payload,
             cycle_ms: row.period_ms,
+            delay_ms: row.delay_ms,
+            repetitions: row.repetitions,
             mode: match row.mode {
                 SendMode::OneShot => Mode::OneShot,
                 SendMode::Cyclic => Mode::Cyclic,

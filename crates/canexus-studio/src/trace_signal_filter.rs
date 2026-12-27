@@ -23,7 +23,8 @@ use canexus_core::{
 };
 
 use crate::{
-    dbc_library::{set_key, shadowed_by, ChannelScope, DbcSlot},
+    dbc_library::{set_key, shadowed_by, ChannelScope, DbcMessageRef, DbcSlot},
+    j1939_transport::Transfer,
     trace_signals::find_message,
 };
 
@@ -572,35 +573,57 @@ impl SignalFilter {
     }
 
     /// Whether `event` carries the signal with a value satisfying the filter.
-    /// Frames of other messages, frames where a multiplexed signal is not
-    /// active, and frames that fail to decode do not match; the last are
-    /// counted.
-    pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+    /// The last frame of a J1939 multi-frame message, whose finished
+    /// `transfer` is passed, carries the signals of that message. Frames of
+    /// other messages, frames where a multiplexed signal is not active, and
+    /// frames that fail to decode do not match; the last are counted.
+    pub(crate) fn matches(
+        &self,
+        slots: &[DbcSlot],
+        transfer: Option<&Transfer>,
+        event: &Observed<CanFrame>,
+    ) -> bool {
         let this = &self.resolved;
-        let found = match this.source_generation {
-            Some(generation) => slots
-                .iter()
-                .find(|slot| {
+        let slot = match this.source_generation {
+            Some(generation) => {
+                let slot = slots.iter().find(|slot| {
                     slot.entry.generation == generation
                         && slot.enabled
                         && slot.scope.applies_to(event.channel)
-                })
-                .and_then(|slot| slot.entry.frame_message(event.value.id())),
-            None => find_message(slots, event.channel, event.value.id()).map(|(_, found)| found),
-        };
-        let Some(found) = found else {
-            return false;
-        };
-        if found.message.name != this.message || this.exact_id.is_some_and(|id| id != found.can_id)
-        {
-            return false;
-        }
-        let outcomes = match found.message.decode_signals(&event.value) {
-            Ok(outcomes) => outcomes,
-            Err(_) => {
-                self.undecodable.fetch_add(1, Ordering::Relaxed);
-                return false;
+                });
+                if slot.is_none() {
+                    return false;
+                }
+                slot
             }
+            None => None,
+        };
+        let is_this = |found: &&DbcMessageRef| {
+            found.message.name == this.message && this.exact_id.is_none_or(|id| id == found.can_id)
+        };
+        let transferred = transfer.and_then(|transfer| {
+            let found = match slot {
+                Some(slot) => transfer.message_in(&slot.entry),
+                None => transfer.message(slots).map(|(_, found)| found),
+            };
+            Some((found.filter(is_this)?, transfer.completed_by(event)?))
+        });
+        let decoded = if let Some((found, payload)) = transferred {
+            Ok(found.message.decode_payload_signals(payload))
+        } else {
+            let id = event.value.id();
+            let found = match slot {
+                Some(slot) => slot.entry.frame_message(id),
+                None => find_message(slots, event.channel, id).map(|(_, found)| found),
+            };
+            let Some(found) = found.filter(is_this) else {
+                return false;
+            };
+            found.message.decode_signals(&event.value)
+        };
+        let Ok(outcomes) = decoded else {
+            self.undecodable.fetch_add(1, Ordering::Relaxed);
+            return false;
         };
         let Some(outcome) = outcomes
             .into_iter()
