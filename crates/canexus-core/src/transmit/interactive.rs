@@ -254,6 +254,8 @@ pub struct MessageStatus {
     pub source_address: Option<u8>,
     /// The run was stopped because another node uses `source_address`.
     pub address_conflict: bool,
+    /// A trigger started the current run, not a command of the host.
+    pub by_trigger: bool,
     pub state: MessageState,
     pub counters: MessageCounters,
     /// The next scheduler deadline; idle change jobs have none.
@@ -269,6 +271,7 @@ impl Default for MessageStatus {
             enabled: true,
             source_address: None,
             address_conflict: false,
+            by_trigger: false,
             state: MessageState::Idle,
             counters: MessageCounters::default(),
             next_due: None,
@@ -451,6 +454,30 @@ impl InteractiveRuntime {
         let result = self.apply_inner(scheduler, request, auth, now);
         self.record(serial, result.clone());
         result
+    }
+
+    /// Starts one message for a trigger, under the same checks as
+    /// [`Self::apply`]. The command results of the host stay untouched: its
+    /// serials do not count this start.
+    pub fn start_by_trigger(
+        &mut self,
+        scheduler: &mut TxScheduler,
+        start: StartMessage,
+        auth: &TxAuthorization,
+        now: Duration,
+    ) -> Result<(), InteractiveError> {
+        self.check_generation(self.generation)?;
+        let key = start.key;
+        self.start_group(scheduler, vec![start], auth, now)?;
+        if let Some(status) = self.messages.get_mut(&key) {
+            status.by_trigger = true;
+        }
+        Ok(())
+    }
+
+    /// Stops one message for a trigger; `false` if it was not running.
+    pub fn stop_by_trigger(&mut self, scheduler: &mut TxScheduler, key: MessageKey) -> bool {
+        self.stop_matching(scheduler, |candidate, _| candidate == key) > 0
     }
 
     fn apply_inner(

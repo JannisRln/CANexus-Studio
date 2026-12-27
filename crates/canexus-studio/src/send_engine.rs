@@ -24,6 +24,8 @@ use std::{
 
 use canexus_plugin_uds::session::Format as UdsFormat;
 
+use canexus_studio::interactive_generator_host::describe;
+
 use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_SEQUENCE};
 
 pub(crate) mod canopen;
@@ -42,6 +44,7 @@ use canexus_core::{
         generator::{CompiledGenerator, GeneratorRun, SignalAction, SignalStatus},
         interactive::{
             InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot,
+            MessageKey, StartMessage,
         },
         sequence::{SequenceDefinition, SequenceStep},
         DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
@@ -275,14 +278,24 @@ pub struct RowDefinition {
 /// published ([`Self::replace`]). While `published < edit` the registry is
 /// [stale](Self::is_stale) and the worker refuses trigger starts instead of
 /// sending an old definition.
-#[derive(Debug, Default)]
-pub struct JobTable {
-    rows: std::sync::Mutex<BTreeMap<RowId, RowDefinition>>,
+#[derive(Debug)]
+pub struct JobTable<D = RowDefinition> {
+    rows: std::sync::Mutex<BTreeMap<RowId, D>>,
     edit_generation: std::sync::atomic::AtomicU64,
     published_generation: std::sync::atomic::AtomicU64,
 }
 
-impl JobTable {
+impl<D> Default for JobTable<D> {
+    fn default() -> Self {
+        Self {
+            rows: std::sync::Mutex::default(),
+            edit_generation: std::sync::atomic::AtomicU64::new(0),
+            published_generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl<D: Clone> JobTable<D> {
     /// Records that a row changed; returns the new edit generation.
     pub fn mark_edited(&self) -> u64 {
         self.edit_generation
@@ -304,7 +317,7 @@ impl JobTable {
     /// without blocking. Returns `false` (nothing changed) if the worker is
     /// reading right now; the caller retries on the next frame. The previous
     /// map is dropped after the lock is released.
-    pub fn replace(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+    pub fn replace(&self, rows: BTreeMap<RowId, D>, generation: u64) -> bool {
         let old = match self.rows.try_lock() {
             Ok(mut guard) => std::mem::replace(&mut *guard, rows),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {
@@ -318,8 +331,7 @@ impl JobTable {
         true
     }
 
-    /// The current edit generation, for tests.
-    #[cfg(test)]
+    /// The current edit generation.
     pub(crate) fn edit_generation(&self) -> u64 {
         self.edit_generation
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -327,7 +339,7 @@ impl JobTable {
 
     /// Holds the row lock like a reading worker, for tests.
     #[cfg(test)]
-    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RowId, RowDefinition>> {
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RowId, D>> {
         self.rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -335,7 +347,7 @@ impl JobTable {
 
     /// The definition of one row (worker side; clones a single entry).
     #[must_use]
-    pub fn get(&self, row: RowId) -> Option<RowDefinition> {
+    pub fn get(&self, row: RowId) -> Option<D> {
         self.rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -344,8 +356,45 @@ impl JobTable {
     }
 }
 
-/// Shared handle to the [`JobTable`].
-pub type JobRegistry = std::sync::Arc<JobTable>;
+/// First number of the generator rows; Send rows count up from 1. Both fit
+/// into the 32 bits of a trigger's job reference.
+pub const FIRST_GENERATOR_ROW: RowId = 1 << 31;
+
+/// What the worker knows about one row of an Interactive Generator that a
+/// trigger uses.
+#[derive(Clone, Debug)]
+pub struct FrameDefinition {
+    /// Widget and row name shown in notifications.
+    pub name: String,
+    /// Identity in this measurement, needed to stop it.
+    pub key: Option<MessageKey>,
+    /// What a start sends now, or why the row cannot start.
+    pub start: Result<Box<StartMessage>, String>,
+}
+
+/// Rows a trigger can start or stop.
+#[derive(Debug)]
+pub struct TriggerJobs {
+    /// Rows of the Transmit widget.
+    pub rows: JobTable,
+    /// Rows of the Interactive Generators, from [`FIRST_GENERATOR_ROW`] on.
+    pub frames: JobTable<FrameDefinition>,
+}
+
+impl Default for TriggerJobs {
+    fn default() -> Self {
+        let frames = JobTable::default();
+        // Until the first publish a row is unknown, not deleted.
+        frames.mark_edited();
+        Self {
+            rows: JobTable::default(),
+            frames,
+        }
+    }
+}
+
+/// Shared handle to the [`TriggerJobs`].
+pub type JobRegistry = std::sync::Arc<TriggerJobs>;
 
 /// A request from the UI thread to the transmit engine.
 #[derive(Clone, Debug)]
@@ -591,6 +640,8 @@ pub struct TxEngine {
     outbox: VecDeque<TxRequest>,
     poll_batch: Vec<TxRequest>,
     interactive: Option<InteractiveRuntime>,
+    /// A Stop all ran since [`TxEngine::take_stop_all`].
+    stop_all_seen: bool,
     running: HashMap<RowId, Running>,
     job_rows: BTreeMap<JobId, RowId>,
     rows: BTreeMap<RowId, RowStatus>,
@@ -673,6 +724,7 @@ impl TxEngine {
             outbox: VecDeque::with_capacity(config.max_pending),
             poll_batch: Vec::with_capacity(config.max_batch),
             interactive: None,
+            stop_all_seen: false,
             running: HashMap::new(),
             job_rows: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -747,6 +799,39 @@ impl TxEngine {
             let _ = runtime.apply(&mut self.scheduler, request, &auth, now);
         }
         self.purge_cancelled();
+    }
+
+    /// Whether a Stop all ran since the last call.
+    pub fn take_stop_all(&mut self) -> bool {
+        std::mem::take(&mut self.stop_all_seen)
+    }
+
+    /// Starts a generator row for a trigger. The caller has checked readiness
+    /// and the approval of the row's channel.
+    pub fn start_frame(&mut self, start: StartMessage, now: Duration) -> Result<(), String> {
+        self.dirty = true;
+        let channel = start.plan.channel();
+        let runtime = self.interactive.as_mut().ok_or(InteractiveError::Closed);
+        let result = channel.and_then(|channel| {
+            let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
+            runtime?.start_by_trigger(&mut self.scheduler, start, &auth, now)
+        });
+        self.purge_cancelled();
+        result.map_err(|error| match error {
+            InteractiveError::Busy(_) => "already running".to_owned(),
+            error => describe(&error),
+        })
+    }
+
+    /// Stops a generator row for a trigger; `false` if it was not running.
+    pub fn stop_frame(&mut self, key: MessageKey) -> bool {
+        self.dirty = true;
+        let stopped = self
+            .interactive
+            .as_mut()
+            .is_some_and(|runtime| runtime.stop_by_trigger(&mut self.scheduler, key));
+        self.purge_cancelled();
+        stopped
     }
 
     /// Refuses an arm request that the adapter denied (for example a
@@ -1059,7 +1144,10 @@ impl TxEngine {
                 self.armed = false;
                 self.stop_every_job();
             }
-            TxCommand::StopAll => self.stop_every_job(),
+            TxCommand::StopAll => {
+                self.stop_all_seen = true;
+                self.stop_every_job();
+            }
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::PauseGenerator(row, id) => self.set_generator_paused(row, id, true),
             TxCommand::ResumeGenerator(row, id) => self.set_generator_paused(row, id, false),
@@ -1892,7 +1980,7 @@ pub fn start_channels(command: &TxCommand) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dbc_library::{import_text, DbcLibrary, DEMO_DBC};
     use canexus_core::can::CanFrameFlags;
@@ -2692,7 +2780,7 @@ mod tests {
     }
 
     /// Generation of a virtual measurement, which only the service can create.
-    pub(in crate::send_engine) fn generation() -> Generation {
+    pub(crate) fn generation() -> Generation {
         use std::time::{Duration, Instant};
 
         use canexus_core::{

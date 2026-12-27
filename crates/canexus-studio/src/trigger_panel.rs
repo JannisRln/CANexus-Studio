@@ -17,7 +17,10 @@
 //! last status stays visible until the next session starts.
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -34,7 +37,7 @@ use crate::{
     capture::{TriggerLink, TriggerSendError},
     dbc_library::DbcLibrary,
     diagnostics::hex,
-    send_engine::RowId,
+    send_engine::{RowId, FIRST_GENERATOR_ROW},
     trigger_host::{
         LoggingOutcome, LoggingRequest, ScriptOutcome, ScriptRequest, TriggerCommand,
         TriggerRowStatus, TriggerStatus, MAX_BOOKMARKS, MAX_DEFINITIONS, MAX_NOTIFICATIONS,
@@ -130,6 +133,32 @@ impl TriggerPanel {
             replay_enabled: false,
             replay_source: false,
         }
+    }
+
+    /// Rows that Start TX and Stop TX actions name, including a definition the
+    /// engine still uses until it confirms an edit.
+    #[must_use]
+    pub fn tx_rows(&self) -> BTreeSet<RowId> {
+        self.defs
+            .iter()
+            .flat_map(|def| {
+                let previous = def.pending.as_ref().map(|(_, draft)| draft);
+                std::iter::once(&def.draft).chain(previous)
+            })
+            .flat_map(|draft| &draft.tx_actions)
+            .filter_map(|action| action.row)
+            .collect()
+    }
+
+    fn starts_tx(&self) -> bool {
+        let mut actions = self.defs.iter().flat_map(|def| &def.draft.tx_actions);
+        actions.any(|action| action.start)
+    }
+
+    /// Whether the form is open and offers rows.
+    #[must_use]
+    pub const fn is_editing(&self) -> bool {
+        self.editor.is_some()
     }
 
     /// Tells the panel whether the link it gets is an offline replay's.
@@ -549,6 +578,19 @@ impl TriggerPanel {
                  definitions. Restart capture.",
             );
         }
+        if live && self.status.tx_paused && self.starts_tx() {
+            ui.horizontal_wrapped(|ui| {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Stop all was used: triggers start no transmission",
+                );
+                if components::button(ui, ButtonKind::Secondary, "Resume Start TX", true).clicked()
+                {
+                    self.enqueue(TriggerCommand::ResumeTx);
+                }
+            });
+        }
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
             components::status(ui, StatusKind::Warning, message);
         }
@@ -562,7 +604,8 @@ impl TriggerPanel {
         );
         ui.label(
             "Start TX requires measurement TX readiness; a trigger never enables it. \
-             Stop TX is always allowed. Start logging and Run script apply on the next UI \
+             Stop TX is always allowed. After Stop all, triggers start nothing until you \
+             choose Resume Start TX or start the next measurement. Start logging and Run script apply on the next UI \
              frame; logging does not record earlier frames, and a script starts only if it \
              is enabled and its launch is approved in the Script Manager.",
         );
@@ -1005,7 +1048,6 @@ impl TriggerPanel {
     }
 }
 
-/// Editor rows for Start/Stop TX actions on Send rows.
 /// The "Run script" action: a project script chosen from `canexus.toml`.
 fn script_action_ui(ui: &mut egui::Ui, run_script: &mut Option<String>, scripts: &[String]) {
     ui.horizontal_wrapped(|ui| {
@@ -1044,6 +1086,16 @@ fn script_action_ui(ui: &mut egui::Ui, run_script: &mut Option<String>, scripts:
     });
 }
 
+/// Send rows show their number; generator rows name their widget instead.
+fn row_text((row, name): &(RowId, String)) -> String {
+    if *row >= FIRST_GENERATOR_ROW {
+        name.clone()
+    } else {
+        format!("Transmit: {name} (#{row})")
+    }
+}
+
+/// Editor rows for Start TX and Stop TX actions.
 fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(RowId, String)]) {
     let mut remove = None;
     for (index, action) in actions.iter_mut().enumerate() {
@@ -1056,21 +1108,17 @@ fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(R
                         ui.selectable_value(&mut action.start, false, "Stop TX");
                     });
                 let selected = match action.row {
-                    None => "Choose Send row".to_owned(),
-                    Some(id) => rows.iter().find(|(row, _)| *row == id).map_or_else(
-                        || format!("row #{id} (deleted)"),
-                        |(row, name)| format!("{name} (#{row})"),
-                    ),
+                    None => "Choose row".to_owned(),
+                    Some(id) => rows
+                        .iter()
+                        .find(|(row, _)| *row == id)
+                        .map_or_else(|| "Deleted row".to_owned(), row_text),
                 };
                 egui::ComboBox::from_id_salt("tx-row")
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
-                        for (row, name) in rows {
-                            ui.selectable_value(
-                                &mut action.row,
-                                Some(*row),
-                                format!("{name} (#{row})"),
-                            );
+                        for row in rows {
+                            ui.selectable_value(&mut action.row, Some(row.0), row_text(row));
                         }
                     });
                 if action.start {

@@ -548,17 +548,18 @@ impl RearmKind {
 /// Most TX actions (Start/Stop of a Send row) one trigger may carry.
 pub const MAX_TX_ACTIONS: usize = 4;
 
-/// A StartTx or StopTx action on a Send panel row.
+/// A StartTx or StopTx action on a row of the Send panel or of an Interactive
+/// Generator.
 ///
-/// The row is referenced by its Send panel row id, which is the
-/// [`TxJobRef`] the engine carries (the Send panel is the host that assigns
-/// references). Starting is refused at run time unless transmission is armed
+/// The row is referenced by the number its host assigned, which is the
+/// [`TxJobRef`] the engine carries (see
+/// [`crate::send_engine::FIRST_GENERATOR_ROW`]). Starting is refused at run time unless transmission is armed
 /// in the session (DEV-DEC-016); stopping is never gated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxActionDraft {
     /// Start (`true`) or stop (`false`) the row's job.
     pub start: bool,
-    /// Send panel row; must be chosen before the trigger can be applied.
+    /// Row to start or stop; must be chosen before the trigger can be applied.
     pub row: Option<RowId>,
 }
 
@@ -759,8 +760,8 @@ impl TriggerDraft {
             return Err(format!("At most {MAX_TX_ACTIONS} TX actions per trigger"));
         }
         for action in &self.tx_actions {
-            let row = action.row.ok_or("Choose a Send row for each TX action")?;
-            let job = job_ref_of(row).ok_or("The Send row reference is out of range")?;
+            let row = action.row.ok_or("Choose a row for each TX action")?;
+            let job = job_ref_of(row).ok_or("The row reference is out of range")?;
             builder = builder.action(if action.start {
                 TriggerAction::start_tx(job)
             } else {

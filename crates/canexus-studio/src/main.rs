@@ -1016,6 +1016,8 @@ struct Panels<'a> {
     timing_choice: &'a mut msg_timing::TimeoutChoice,
     write_console: &'a mut write_console::Host,
     generators: &'a mut generator_panel::GeneratorHost,
+    /// Generator rows a trigger may start, while its form is open.
+    generator_rows: &'a [(send_engine::RowId, String)],
     service: Option<service_link::ServiceLink>,
 }
 
@@ -1195,13 +1197,14 @@ impl DockContent<Panel> for Panels<'_> {
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
             Panel::Trigger => {
-                let send_rows = self.send.row_names();
+                let mut rows = self.generator_rows.to_vec();
+                rows.extend(self.send.row_names());
                 if let Some(sequence) = self.trigger.show(
                     ui,
                     self.trigger_link.as_ref(),
                     self.trigger_last.as_ref(),
                     self.signals.dbc_library(),
-                    &send_rows,
+                    &rows,
                 ) {
                     *self.trigger_jump = Some(sequence);
                 }
@@ -1288,16 +1291,10 @@ impl DockContent<Panel> for Panels<'_> {
                             generator.show(
                                 ui,
                                 widget,
-                                &generator_panel::Project {
-                                    directory: project.instance.context().project_dir(),
-                                    channels: project
-                                        .definition
-                                        .channels
-                                        .keys()
-                                        .map(String::as_str)
-                                        .collect(),
-                                    dbcs: self.signals.dbc_library().slots(),
-                                },
+                                &generator_panel::Project::new(
+                                    project,
+                                    self.signals.dbc_library().slots(),
+                                ),
                                 self.generators,
                                 self.tx.as_ref(),
                             );
@@ -10057,6 +10054,10 @@ impl eframe::App for App {
         self.generators.stop_removed(live_tx.as_ref(), |widget| {
             pages.is_some_and(|pages| pages.contains_widget(widget))
         });
+        let generator_rows = match pages.filter(|_| self.trigger.is_editing()) {
+            Some(pages) => self.generators.trigger_rows(&pages.generators()),
+            None => Vec::new(),
+        };
         // A minimized widget that still sends says so (REQ-UX-028).
         let mut sending = generator_panel::ActiveJobs::new();
         if let (Some(tx), Some(pages)) = (&live_tx, pages) {
@@ -10681,6 +10682,7 @@ impl eframe::App for App {
                     timing_choice: &mut self.timing_choice,
                     write_console: &mut self.write_console,
                     generators: &mut self.generators,
+                    generator_rows: &generator_rows,
                     service: service_link.clone(),
                 }
             };
@@ -10926,6 +10928,16 @@ impl eframe::App for App {
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
+        if let (Some(tx), Some(pages), Some(project)) =
+            (&tx_after, &self.project_pages, self.project.open_project())
+        {
+            self.generators.publish_trigger_rows(
+                &self.trigger.tx_rows(),
+                &pages.generators(),
+                &generator_panel::Project::new(project, self.signals.dbc_library().slots()),
+                tx,
+            );
+        }
         let dock_changed = if let Some(layout) = next_layout {
             self.layout = layout;
             true
