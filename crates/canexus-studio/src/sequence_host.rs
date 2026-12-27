@@ -297,6 +297,30 @@ impl SequenceHost {
         }
     }
 
+    /// Stops the sequences that use a J1939 source address another node has.
+    /// Returns whether there was one.
+    pub fn stop_conflicts(
+        &mut self,
+        in_use: impl Fn(ChannelId, u8) -> bool,
+        now: Duration,
+        scheduler: &mut TxScheduler,
+    ) -> bool {
+        let conflicts: Vec<_> = self
+            .runners
+            .iter()
+            .filter_map(|(id, runner)| Some((*id, address_conflict(runner.definition(), &in_use)?)))
+            .collect();
+        for (id, reason) in &conflicts {
+            self.stop(*id, now, scheduler);
+            if let Some(status) = self.status.get_mut(id) {
+                status.state = SeqState::Failed;
+                status.failure = Some(format!("stopped: {reason}"));
+            }
+            self.push_log(now, *id, format!("stopped: {reason}"));
+        }
+        !conflicts.is_empty()
+    }
+
     /// Cancels every running sequence immediately (Stop all, disarm, dispose).
     pub fn stop_all(&mut self, now: Duration, scheduler: &mut TxScheduler) {
         for id in self.runners.keys().copied().collect::<Vec<_>>() {
@@ -455,6 +479,19 @@ impl SequenceHost {
         }
         self.dirty = true;
     }
+}
+
+/// Why a sequence must not send: another node has one of its J1939 source
+/// addresses.
+pub fn address_conflict(
+    definition: &SequenceDefinition,
+    in_use: impl Fn(ChannelId, u8) -> bool,
+) -> Option<String> {
+    let mut addresses = definition.source_addresses().iter();
+    let (_, address) = addresses.find(|(channel, address)| in_use(*channel, *address))?;
+    Some(format!(
+        "another ECU uses source address 0x{address:02X}; choose a free one"
+    ))
 }
 
 fn one_based(step: usize) -> usize {

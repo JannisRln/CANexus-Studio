@@ -11,6 +11,7 @@ use canexus_core::{
     can::{CanFrame, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection},
+    protocol_plugin::j1939::request::RequestEffect,
     transmit::sequence::{
         SequenceDefinition, SequenceError, SequenceLimits, SequenceStep, SequenceTimeout,
     },
@@ -24,6 +25,7 @@ use crate::{
     interactive_generator::{
         portable_path, valid_id, valid_name, GeneratorConfig, MessageConfig, SendMode, MAX_TIME_MS,
     },
+    interactive_generator_binding::request_source,
     valid_channel_name,
 };
 
@@ -305,15 +307,31 @@ impl SequenceConfig {
         mut source: impl FnMut(&SignalReference) -> Result<SignalSource, String>,
     ) -> Result<SequenceDefinition, SequenceProblem> {
         let count = self.steps.len();
+        let repeats = self
+            .steps
+            .iter()
+            .any(|step| step.clone().jump_target().is_some());
         let mut steps = Vec::with_capacity(count);
         for (index, step) in self.steps.iter().enumerate() {
-            let step = core_step(step, count, config, channels, &mut frame, &mut source);
+            let shape = (count, repeats);
+            let step = core_step(step, shape, config, channels, &mut frame, &mut source);
             steps.push(step.map_err(|text| SequenceProblem {
                 step: Some(index + 1),
                 text,
             })?);
         }
-        SequenceDefinition::new(steps, &SequenceLimits::default()).map_err(|error| describe(&error))
+        let definition = SequenceDefinition::new(steps, &SequenceLimits::default())
+            .map_err(|error| describe(&error))?;
+        let sent = self.messages();
+        let mut addresses: Vec<_> = config
+            .messages
+            .iter()
+            .filter(|row| sent.contains(row.id.as_str()))
+            .filter_map(|row| Some((*channels.get(&row.channel)?, request_source(row)?)))
+            .collect();
+        addresses.sort_unstable_by_key(|(channel, address)| (channel.get(), *address));
+        addresses.dedup();
+        Ok(definition.with_source_addresses(addresses))
     }
 }
 
@@ -327,7 +345,7 @@ pub(crate) fn typed_id(can_id: u32, extended: bool) -> Option<CanId> {
 
 fn core_step(
     step: &StepConfig,
-    count: usize,
+    (count, repeats): (usize, bool),
     config: &GeneratorConfig,
     channels: &BTreeMap<String, ChannelId>,
     frame: &mut impl FnMut(&MessageConfig) -> Result<CanFrame, String>,
@@ -359,10 +377,17 @@ fn core_step(
             if !row.enabled {
                 return Err(format!("tick Use at {name}"));
             }
-            if row.requested_pgn.is_some() {
-                // The row runtime checks that no ECU has the source address.
-                // The sequence engine does not.
-                return Err(format!("{name}: a sequence cannot send J1939 requests yet"));
+            // Only groups known to be plain information may be requested
+            // repeatedly.
+            if repeats
+                && row
+                    .j1939_request()
+                    .is_some_and(|request| request.pgn.request_effect() != RequestEffect::ReadOnly)
+            {
+                return Err(format!(
+                    "{name} requests a group that is not known to be read-only; \
+                     a sequence with jumps cannot send it"
+                ));
             }
             if row.mode == SendMode::Waveform {
                 return Err(format!("{name}: a sequence cannot send waveforms"));

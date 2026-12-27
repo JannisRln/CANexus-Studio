@@ -27,7 +27,7 @@ use canexus_plugin_uds::session::Format as UdsFormat;
 use canexus_studio::interactive_generator_host::describe;
 
 use crate::sequence_host::{
-    trigger_run, SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_RUN,
+    address_conflict, trigger_run, SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_RUN,
 };
 
 pub(crate) mod canopen;
@@ -1148,6 +1148,12 @@ impl TxEngine {
                 stopped |=
                     runtime.observe_received(&mut self.scheduler, frame.channel, frame.value.id());
             }
+            // Before the sequences see the frames, which may continue them.
+            stopped |= self.sequences.stop_conflicts(
+                |channel, address| runtime.address_in_use(channel, address),
+                self.now,
+                &mut self.scheduler,
+            );
             if stopped {
                 self.dirty = true;
                 self.purge_cancelled();
@@ -1215,6 +1221,14 @@ impl TxEngine {
                 } else {
                     None
                 };
+                let problem = problem.or_else(|| {
+                    // Without a measurement nobody knows the other nodes.
+                    address_conflict(&def, |channel, address| {
+                        self.interactive
+                            .as_ref()
+                            .is_none_or(|runtime| runtime.address_in_use(channel, address))
+                    })
+                });
                 match problem {
                     Some(reason) if armed => self.sequences.refuse_start(id, &reason, self.now),
                     _ => self
@@ -2885,6 +2899,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_received_frame_with_the_same_j1939_address_withdraws_the_request() {
+        use crate::sequence_host::SeqState;
         use canexus_core::{
             event::RawEventId,
             time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
@@ -2892,6 +2907,8 @@ pub(crate) mod tests {
                 GeneratorId, InteractiveAction, MessageId, MessageKey, MessagePlan, MessageState,
                 StartMessage,
             },
+            transmit::sequence::{SequenceLimits, SequenceTimeout},
+            trigger::{Condition, FrameCondition},
             SourceId,
         };
         let observed = |sequence, direction, source: u32| Observed {
@@ -2957,5 +2974,43 @@ pub(crate) mod tests {
         assert_eq!(state(&engine), MessageState::Stopped);
         assert!(engine.take_dirty(), "the view learns of the stop");
         assert!(engine.step(at(50), 8).is_empty());
+
+        // The same for sequences, also when the frame would continue them.
+        let sequence = |channel, source| {
+            let wait = SequenceStep::WaitFor {
+                condition: Condition::frame(FrameCondition::any()),
+                timeout: at(500),
+                on_timeout: SequenceTimeout::Fail,
+            };
+            let send = SequenceStep::Send {
+                channel: ChannelId::new(channel),
+                frame: own.value,
+            };
+            let steps = vec![send.clone(), wait, send];
+            let def = SequenceDefinition::new(steps, &SequenceLimits::default()).unwrap();
+            Box::new(def.with_source_addresses(vec![(ChannelId::new(channel), source)]))
+        };
+        let start = |engine: &mut TxEngine, id, channel, source, now| {
+            let def = sequence(channel, source);
+            engine.apply(TxCommand::SeqStart { id, def }, at(now));
+            engine.step(at(now), 8).len()
+        };
+        let status = |engine: &TxEngine, id| engine.snapshot().sequences[&id].clone();
+        assert_eq!(start(&mut engine, 1, 0, 0xF9, 60), 0);
+        assert_eq!(status(&engine, 1).state, SeqState::Refused);
+        assert!(status(&engine, 1).message.unwrap().contains("0xF9"));
+        assert_eq!(start(&mut engine, 2, 0, 0xFA, 61), 1);
+        assert_eq!(start(&mut engine, 3, 1, 0xFA, 61), 1);
+        // The number is also the time in microseconds: after the wait began.
+        engine.feed_frames(&[observed(62_000, EventDirection::Rx, 0xFA)], at(62));
+        assert_eq!(status(&engine, 2).state, SeqState::Failed);
+        assert!(status(&engine, 2).failure.unwrap().contains("0xFA"));
+        assert_eq!(status(&engine, 2).sent, 1);
+        assert_eq!(status(&engine, 3).sent, 2, "the other channel goes on");
+        assert_eq!(engine.step(at(63), 8).len(), 1);
+
+        let mut unbound = armed();
+        assert_eq!(start(&mut unbound, 1, 0, 0xF9, 1), 0);
+        assert_eq!(status(&unbound, 1).state, SeqState::Refused);
     }
 }

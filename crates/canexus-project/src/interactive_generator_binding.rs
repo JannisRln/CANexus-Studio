@@ -131,10 +131,7 @@ impl GeneratorBinding<'_> {
                 group,
                 enabled: true,
                 plan: compile(row, channel, &mut resolve)?,
-                source_address: row
-                    .j1939_request()
-                    .map(|request| request.source)
-                    .filter(|&source| source != NULL_ADDRESS),
+                source_address: request_source(row),
             });
         }
         Ok(self.request(serial, InteractiveAction::StartGroup(starts)))
@@ -278,6 +275,13 @@ impl LiveValue {
             signals: (row.mode == SendMode::Cyclic).then_some(signals),
         })
     }
+}
+
+/// Source address that no other node may use while `row` sends its request.
+pub(crate) fn request_source(row: &MessageConfig) -> Option<u8> {
+    row.j1939_request()
+        .map(|request| request.source)
+        .filter(|&source| source != NULL_ADDRESS)
 }
 
 /// The frame of a J1939 request. Requests that clear faults are refused here:
