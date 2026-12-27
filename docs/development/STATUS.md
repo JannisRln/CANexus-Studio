@@ -5,7 +5,7 @@
 - In Progress; owner/session: Claude Code session (owner requests: plugins can color a frame in the Trace, UDS and J1939 use the same interface, observers can be switched off in a side view, an observer can set name and symbol, the DBC uses the interface too); branch `claude/charming-dijkstra-xjhjuw`; PR #594. Owned scope: `canexus-core/src/observer.rs`, `canexus-plugin-uds/src/observer.rs`, `trace_observers.rs`, `dbc_observer.rs`, names and row kinds in `trace_format.rs`, `trace_style.rs`, `trace_profile.rs`, `xcp_names.rs`, `j1939_frames.rs`, the Trace toolbar in `main.rs`. REQ-TRACE-074 partial, DEV-DEC-103.
 - Implemented: the DBC, UDS, J1939 and XCP describe frames through `canexus_core::observer`: name, role, status, symbol and text. The topmost observer names a frame, the topmost protocol gives color and symbol. Side view **Observers** per Trace with on/off and order, saved with the view ([rules](DEV-025-semantic-trace.md#observers-2026-12-27)).
 - Tests: `observer::tests` in Core and UDS, `trace_observers::tests`, `an_observer_chooses_the_symbol_and_the_status_stays_visible`, `without_the_observer_only_the_dbc_describes_a_transfer`.
-- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3287 passed, 0 failed, 71 ignored (before merging `336e3775`). Looked at under Xvfb with an ASC file of UDS frames and a DBC (dark): UDS below and above the DBC, UDS off. Measured before the DBC became an observer: `observe` of a UDS frame takes about 60 ns instead of 11 ns for the label alone, of another ID 7 ns instead of 6 ns (release build, one million calls, cloud VM); a query needs it only for a name filter or a sort by name.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3287 passed, 0 failed, 71 ignored (before merging `336e3774`). Looked at under Xvfb with an ASC file of UDS frames and a DBC (dark): UDS below and above the DBC, UDS off. Measured before the DBC became an observer: `observe` of a UDS frame takes about 60 ns instead of 11 ns for the label alone, of another ID 7 ns instead of 6 ns (release build, one million calls, cloud VM); a query needs it only for a name filter or a sort by name.
 - Remaining: external plugins as observers with an example, CANopen, native Windows check.
 
 ## DEV-039 — UDS requests with CAN FD (2026-12-27)
@@ -22,6 +22,17 @@
 - Implemented: a DBC message with more than 64 selected signals, common with CAN FD, can be added. The limit is now 512, as in the DBC import, and raw zeros are not saved ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
 - Tests: `a_message_with_hundreds_of_selected_signals_can_be_added`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3269 passed, 0 failed, 71 ignored (benchmarks not run). Not looked at on screen.
+
+## DEV-025 — Payload bytes of a clicked signal in Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request on 2026-12-27: a click on a field of a decoded message highlights its bytes in the raw data); branch `claude/magical-maxwell-vatim1`; base `71dfb934`. Owned scope: the signal selection and signal lines in `trace_signals.rs`, `data_text` in `trace_style.rs`, the Data cell and the Inspector payload in `main.rs`. REQ-CAN-008, REQ-TRACE-014/056. Merged with #586, which changed the same signal lines.
+- Implemented: a click on any cell of an expanded signal fills its bytes in the Data column and in the Inspector ([rules and limits](DEV-025-semantic-trace.md#payload-bytes-of-a-clicked-signal-2026-12-27)).
+- Changed: in Fixed the clicked signal stays selected in newer frames of the message, also in the Inspector.
+- Limits: not for J1939 multi-frame messages, the Interpretation column and the signal list of the Inspector.
+- Tests: `a_clicked_signal_marks_its_payload_bytes` (clicks on name, Raw and Bits, Intel and Motorola, both modes, Ctrl+click), `marked_bytes_follow_the_message_the_multiplexor_and_the_length`, `the_bytes_of_the_selected_signal_are_filled_without_a_gap` (both themes, contrast, decimal).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests (lib, bins, tests, examples) 3272 passed, 0 failed, 71 ignored after merging `main` (`bcf34f0`); benchmarks not run. The app was looked at before that merge.
+- Looked at under Xvfb with the demo vehicle: Fixed while measuring (dark), Chronological after Stop (light), one and two bytes, CAN FD, Inspector.
+- Remaining: CI, native Windows check.
 
 ## DEV-012 — Generator: start values of large messages, delay and count (2026-12-27)
 

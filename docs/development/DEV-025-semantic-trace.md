@@ -279,6 +279,15 @@ Remaining: bounded Chronological predecessors across history and plain page boun
 
 Not yet: dragging a whole message or a pinned signal row onto Graphics/Numeric; native drag walkthrough.
 
+## Payload bytes of a clicked signal (2026-12-27)
+
+- A click on any cell of an expanded signal line selects the signal and fills its bytes in the Data column of the message row. The Inspector fills the same bytes under Payload and lists them as **Payload bytes**, counted from 0 as in the DBC. Until now only the signal name could be clicked.
+- Whole bytes are filled, also for a signal of a few bits; the Bits column gives the exact position. Intel and Motorola signals over several bytes are filled without a gap.
+- In Fixed the selected signal stays selected in newer frames of the message. In Chronological it belongs to the exact frame. Nothing is filled while the multiplexor of the shown frame selects other signals; a short payload fills only the bytes it has.
+- A click on a message row or Ctrl+click on the selected signal removes the fill.
+
+Not yet: signals of J1939 multi-frame messages, whose bytes are spread over several frames; single signals in the Interpretation column; the signal list of the Inspector.
+
 ## Columns computed by plugins (2026-12-22)
 
 Branch `claude/sleepy-ride-33z2h5`, DEV-026/DEV-025, REQ-TRACE-067 partial, REQ-PLG-004/012. Experimental, no SDK freeze. Until now a plugin view could only choose and rename host fields.

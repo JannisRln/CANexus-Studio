@@ -720,6 +720,7 @@ impl Trace {
                     .find(|event| same_identity(event, &selected))
                 {
                     self.selected = Some(*latest);
+                    self.expansion.follow_signal_focus(latest);
                 }
             }
             TraceMode::Chronological => self.selected_in = TraceMode::Chronological,
@@ -1719,6 +1720,12 @@ impl Panels<'_> {
             if let Some(event) = selected.as_ref() {
                 trace.expansion.show_signal_focus(ui, event, view.dbc);
             }
+            let view = ViewContext {
+                signal_bytes: selected.as_ref().map_or(0, |event| {
+                    trace.expansion.selected_bytes(event, view.dbc, false)
+                }),
+                ..view
+            };
             let provenance = selected
                 .as_ref()
                 .and_then(|event| snapshot.original_provenance.get(&(event.id, event.channel)));
@@ -3237,6 +3244,7 @@ impl Panels<'_> {
                 plugin: plugin_cells,
                 xcp: &xcp,
                 observers: &observers,
+                signal_bytes: 0,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -3359,6 +3367,7 @@ impl Panels<'_> {
                 width: trace_style::LEAD_WIDTH
                     + row_columns.iter().map(|(_, _, width)| width).sum::<f32>(),
                 compare: compare_signals,
+                fixed: mode == TraceMode::Fixed,
                 widgets: &measurement_widgets,
                 transfers: view.transfers,
             };
@@ -3643,7 +3652,13 @@ impl Panels<'_> {
                                             std::time::Duration::from_secs_f64(due),
                                         );
                                     }
-                                    trace_style::data_text(&cell, changes, &theme)
+                                    let signal = trace.expansion.selected_bytes(
+                                        event,
+                                        dbc,
+                                        mode == TraceMode::Fixed,
+                                    );
+                                    let plain = cell_color(&theme, column, kind, color.is_some());
+                                    trace_style::data_text(&cell, changes, signal, plain, &theme)
                                 } else {
                                     None
                                 };
@@ -5201,8 +5216,16 @@ fn inspector(
         ui.end_row();
     });
     ui.strong("Payload");
-    for line in event.value.data().chunks(8) {
-        ui.monospace(view.data_cell(line));
+    let theme = design_system::theme_for(ui.visuals());
+    for (index, line) in event.value.data().chunks(8).enumerate() {
+        let text = view.data_cell(line);
+        let signal = view.signal_bytes >> (index * 8) & 0xFF;
+        let plain = ui.visuals().text_color();
+        let none = trace_style::ByteChanges::default();
+        match trace_style::data_text(&text, none, signal, plain, &theme) {
+            Some(job) => ui.label(job),
+            None => ui.monospace(text),
+        };
     }
     j1939_frames::inspector_section(ui, event, view);
     *jump = j1939_transport::inspector_section(ui, event, view);

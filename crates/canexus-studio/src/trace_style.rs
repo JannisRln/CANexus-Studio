@@ -621,25 +621,46 @@ pub(crate) fn previous_changes(row: &TraceRow<'_>) -> ByteChanges {
 }
 
 /// The Data cell with changed bytes in the accent color and unchanged ones
-/// muted; `None` if nothing was compared. `text` is one word per byte.
+/// muted, or all in `plain` if nothing was compared. The bytes in `signal`
+/// belong to the selected signal and are filled. `None` if there is nothing to
+/// tell apart. `text` is one word per byte.
 pub(crate) fn data_text(
     text: &str,
     changes: ByteChanges,
+    signal: u64,
+    plain: Color32,
     theme: &ThemeTokens,
 ) -> Option<egui::text::LayoutJob> {
-    if !changes.compared {
+    if !changes.compared && signal == 0 {
         return None;
     }
+    let in_signal = |index: usize| index < 64 && signal & (1 << index) != 0;
     let font = design_system::TypographyRole::MonoMd.font();
     let mut job = egui::text::LayoutJob::default();
     for (index, word) in text.split_inclusive(' ').enumerate() {
         let changed = index < 64 && changes.changed & (1 << index) != 0;
-        let color = if changed {
+        let color = if !changes.compared {
+            plain
+        } else if changed {
             theme.primary
         } else {
             theme.on_surface_variant
         };
-        job.append(word, 0.0, egui::TextFormat::simple(font.clone(), color));
+        let format = egui::TextFormat::simple(font.clone(), color);
+        if !in_signal(index) {
+            job.append(word, 0.0, format);
+            continue;
+        }
+        let filled = egui::TextFormat {
+            color: theme.on_primary,
+            background: theme.primary,
+            ..format.clone()
+        };
+        // The fill joins the bytes of the signal and ends with the last one.
+        let byte = word.trim_end();
+        job.append(byte, 0.0, filled.clone());
+        let gap = if in_signal(index + 1) { filled } else { format };
+        job.append(&word[byte.len()..], 0.0, gap);
     }
     Some(job)
 }
@@ -859,7 +880,8 @@ mod tests {
             changed: 0b10,
             compared: true,
         };
-        let job = data_text("01 FF 03", changes, &theme).unwrap();
+        let plain = theme.on_surface;
+        let job = data_text("01 FF 03", changes, 0, plain, &theme).unwrap();
         assert_eq!(job.text, "01 FF 03");
         let colors: Vec<_> = job
             .sections
@@ -874,6 +896,39 @@ mod tests {
                 theme.on_surface_variant
             ]
         );
-        assert_eq!(data_text("01", ByteChanges::default(), &theme), None);
+        let none = ByteChanges::default();
+        assert_eq!(data_text("01", none, 0, plain, &theme), None);
+    }
+
+    #[test]
+    fn the_bytes_of_the_selected_signal_are_filled_without_a_gap() {
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let theme = design_system::theme_for(&visuals);
+            let plain = theme.on_surface;
+            let filled = |job: &egui::text::LayoutJob| -> String {
+                job.sections
+                    .iter()
+                    .filter(|section| section.format.background == theme.primary)
+                    .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+                    .collect()
+            };
+            // Also without a previous frame to compare with, and in decimal.
+            let none = ByteChanges::default();
+            let job = data_text("1 255 3 40", none, 0b0110, plain, &theme).unwrap();
+            assert_eq!(job.text, "1 255 3 40");
+            assert_eq!(filled(&job), "255 3");
+            assert_eq!(job.sections[0].format.color, plain);
+
+            let changes = ByteChanges {
+                changed: 0b1001,
+                compared: true,
+            };
+            let job = data_text("01 FF 03 04", changes, 0b1000, plain, &theme).unwrap();
+            assert_eq!(job.text, "01 FF 03 04");
+            assert_eq!(filled(&job), "04");
+            assert_eq!(job.sections[0].format.color, theme.primary);
+            assert!(contrast(theme.on_primary, theme.primary) >= 4.5);
+            assert!(contrast(theme.primary, selected_fill(&theme)) >= 3.0);
+        }
     }
 }
