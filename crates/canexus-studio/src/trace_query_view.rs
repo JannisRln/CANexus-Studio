@@ -231,6 +231,8 @@ struct SpecKey {
 struct Running {
     generation: u64,
     key: SpecKey,
+    /// Revision of the names that observers find later, at the start.
+    names: u64,
     cancel: CancelToken,
     progress: Arc<Progress>,
     receiver: mpsc::Receiver<(u64, Result<QueryResult, QueryError>)>,
@@ -241,6 +243,7 @@ struct Running {
 struct Shown {
     generation: u64,
     key: SpecKey,
+    names: u64,
     result: Arc<QueryResult>,
     gaps: Arc<[SpillGap]>,
     finished: Instant,
@@ -284,6 +287,16 @@ pub(crate) struct ViewQuery {
     max_results: usize,
     /// Last page shown with a finished result, for a freeze taken mid-search.
     last_complete: Option<LastPage>,
+}
+
+/// Whether a filter or the sort depends on the names of frames. The signal
+/// filter is bound to the DBC set too, so changing the library re-runs the
+/// query.
+fn name_used(controls: &ModeControls) -> bool {
+    !controls.name.trim().is_empty()
+        || controls.sort == Column::Name
+        || !controls.signal.trim().is_empty()
+        || controls.groups.active()
 }
 
 impl Default for ViewQuery {
@@ -398,12 +411,7 @@ impl ViewQuery {
 
     fn spec_key(&self, input: &SyncInput<'_>) -> SpecKey {
         let controls = ModePreferences::from(input.controls);
-        // The signal filter is bound to the DBC set too, so changing the
-        // library re-runs the query.
-        let name_used = !controls.name.trim().is_empty()
-            || controls.sort == Column::Name
-            || !controls.signal.trim().is_empty()
-            || input.controls.groups.active();
+        let name_used = name_used(input.controls);
         let hide_xcp = input.controls.leaves_out_xcp();
         SpecKey {
             mode: input.mode,
@@ -486,11 +494,24 @@ impl ViewQuery {
             .as_ref()
             .is_some_and(|(failed, was_live, _)| *failed == key && *was_live == live);
         let newer = self.newer_events(snapshot, current);
+        // The answers of plugins arrive after their frames, so names must be
+        // read again. That needs a full query.
+        // The same applies when a channel turns out to carry CANopen.
+        let transfers = &snapshot.transfers;
+        let renamed = name_used(input.controls)
+            && current
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.names != transfers.names_revision());
+        let names_change =
+            renamed || (name_used(input.controls) && transfers.external.iter().next().is_some());
         // Time filters can become meaningful for old frames when a new clock
         // origin is published. Until origin revisions are part of the key,
         // chronological time filtering uses the full-query path.
         let append = if live
             && current
+            && !names_change
             && !same_running
             && self.page_job.is_none()
             && (input.mode == TraceMode::Fixed
@@ -509,10 +530,9 @@ impl ViewQuery {
         } else {
             None
         };
-        let auto_delay = if live
+        let follows = input.mode == TraceMode::Fixed || input.follow_tail;
+        let auto_delay = if ((live && follows && newer > 0) || (renamed && (follows || !live)))
             && !input.frozen
-            && (input.mode == TraceMode::Fixed || input.follow_tail)
-            && newer > 0
             && !same_running
             && !failed_here
             && self.page_job.is_none()
@@ -605,6 +625,7 @@ impl ViewQuery {
         }
         self.generation += 1;
         let generation = self.generation;
+        let names = snapshot.transfers.names_revision();
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let request = QueryRequest {
@@ -640,6 +661,7 @@ impl ViewQuery {
                 self.running = Some(Running {
                     generation,
                     key,
+                    names,
                     cancel,
                     progress,
                     receiver,
@@ -682,6 +704,7 @@ impl ViewQuery {
                         let shown = Shown {
                             generation,
                             key: running.key,
+                            names: running.names,
                             result: Arc::new(result),
                             gaps,
                             finished: Instant::now(),
@@ -1086,6 +1109,87 @@ mod tests {
         assert_eq!(view.generation(), 2);
     }
 
+    /// Frames before the evidence of CANopen get their names later.
+    #[test]
+    fn a_recognized_canopen_channel_updates_a_finished_name_filter() {
+        use crate::xcp_names::tests::frame;
+        use canexus_plugin_canopen::observer::Recognizer;
+        let snapshot = archive_snapshot(100);
+        let settled = |controls: &ModeControls, view: &mut ViewQuery| {
+            settle(
+                view,
+                &snapshot,
+                0,
+                &input(controls, TraceMode::Chronological),
+            );
+            view.generation()
+        };
+        let mut named = ModeControls::default();
+        named.name = "heartbeat".into();
+        let mut unnamed = ModeControls::default();
+        unnamed.id = "1".into();
+        let (mut by_name, mut plain) = (ViewQuery::default(), ViewQuery::default());
+        let before = (settled(&named, &mut by_name), settled(&unnamed, &mut plain));
+        assert_eq!(settled(&named, &mut by_name), before.0);
+        let heartbeats = [frame(0x705, &[5], 1), frame(0x705, &[5], 2)];
+        Recognizer::default().observe(&snapshot.transfers.canopen, &heartbeats);
+        // Automatic queries keep a distance to the one before.
+        thread::sleep(AUTO_REFRESH);
+        let after = settled(&named, &mut by_name);
+        assert!(after > before.0);
+        assert_eq!(settled(&named, &mut by_name), after);
+        assert_eq!(settled(&unnamed, &mut plain), before.1);
+    }
+
+    #[test]
+    fn answers_of_a_plugin_update_a_finished_name_filter() {
+        use crate::external_observers::{tests, Feeder};
+        let mut controls = ModeControls::default();
+        controls.name = "unlocked".into();
+        let snapshot = archive_snapshot(100);
+        let external = &snapshot.transfers.external;
+        let archive = snapshot.archive.as_ref().unwrap();
+        let events: Vec<_> = archive
+            .history()
+            .retained_batches()
+            .iter()
+            .flat_map(|batch| batch.events().to_vec())
+            .collect();
+        let mut view = ViewQuery::default();
+        let matches = |view: &mut ViewQuery| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let mut shown = snapshot.clone();
+                view.sync(
+                    &input(&controls, TraceMode::Chronological),
+                    &mut shown,
+                    0,
+                    None,
+                );
+                if view.running.is_none() {
+                    if let Some(shown) = view.shown.as_ref() {
+                        if shown.names == snapshot.transfers.names_revision() {
+                            return shown.result.total_matches;
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "no result");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(matches(&mut view), 0);
+        external.push(&events);
+        tests::run(&mut Feeder::default(), external, |event| {
+            (event.id.sequence < 7)
+                .then(|| tests::answer("Unlocked", canexus_core::observer::Status::Good))
+                .flatten()
+        });
+        assert_eq!(matches(&mut view), 7);
+        let generation = view.generation();
+        assert_eq!(matches(&mut view), 7);
+        assert_eq!(view.generation(), generation, "nothing changed since");
+    }
+
     #[test]
     fn a_result_of_an_older_generation_is_discarded() {
         let mut view = ViewQuery::default();
@@ -1100,6 +1204,7 @@ mod tests {
         view.running = Some(Running {
             generation: 2,
             key,
+            names: 0,
             cancel: CancelToken::new(),
             progress: Arc::default(),
             receiver,

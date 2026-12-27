@@ -17,7 +17,7 @@ pub use rows::{
 
 use super::{
     panel::{self, live_manifest},
-    CommandBinding, Error as HostError, Handle, Host, ServiceAccess, Version,
+    trace_observer, CommandBinding, Error as HostError, Handle, Host, ServiceAccess, Version,
 };
 use crate::{app_service::ProjectHandle, plugin_package::valid_id};
 use serde::{Deserialize, Serialize};
@@ -310,6 +310,8 @@ fn validate_view(view: &View, actions: &[super::Action<'_>]) -> Result<(), Error
             || !valid_text(&item.label)
             || item.action == DESCRIBE_ACTION
             || item.action == ROWS_ACTION
+            || item.action == trace_observer::DESCRIBE_ACTION
+            || item.action == trace_observer::OBSERVE_ACTION
             || item.action == panel::DESCRIBE_ACTION
             || item.request.len() > MAX_ACTION_BYTES
             || item.request.len() > declared.max_request_bytes

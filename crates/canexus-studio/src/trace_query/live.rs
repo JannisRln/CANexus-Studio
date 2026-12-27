@@ -171,6 +171,7 @@ fn append_fixed<'a, K: SortKey<'a>>(
             xcp: &request.spec.filters.xcp,
             observers: &request.spec.filters.observers,
             transfers: Some(&request.source.transfers),
+            latest: true,
             ..ViewContext::default()
         },
         cancel: &request.cancel,

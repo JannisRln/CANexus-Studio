@@ -105,7 +105,8 @@ pub enum DecodeError {
     InvalidCommand(u8),
 }
 
-fn endpoint(frame: &CanFrame) -> Option<(NodeId, Side)> {
+/// Node and wire direction of a frame on a default SDO connection.
+pub(crate) fn endpoint(frame: &CanFrame) -> Option<(NodeId, Side)> {
     if frame.id().is_extended()
         || frame.flags().format != CanFormat::Classic
         || frame.flags().remote

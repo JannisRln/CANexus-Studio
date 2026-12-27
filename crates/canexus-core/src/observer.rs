@@ -13,13 +13,16 @@ use std::{
     fmt::{self, Write as _},
 };
 
+use serde::Deserialize;
+
 use crate::{can::CanFrame, event::Observed};
 
 /// Longest [`Name::format`] result in bytes.
 pub const MAX_FORMATTED_NAME: usize = 96;
 
 /// What a frame does in its protocol.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     /// A message on its own.
     Message,
@@ -45,7 +48,8 @@ impl Role {
 }
 
 /// How it went, as far as this frame tells.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The frame reports no result.
     Neutral,
@@ -60,7 +64,8 @@ impl Status {
 }
 
 /// Symbol of a frame, drawn by the host in the color of the status.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
 pub enum Symbol {
     Envelope,
     ArrowRight,

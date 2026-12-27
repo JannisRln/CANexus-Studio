@@ -729,7 +729,12 @@ impl TraceTools {
                 }
             }
             input.view.observers.hash(&mut hasher);
-            // Plugin values arrive after their rows.
+            // Plugin answers and values arrive after their rows.
+            input
+                .view
+                .transfers
+                .map(|transfers| transfers.external.revision())
+                .hash(&mut hasher);
             input
                 .view
                 .plugin

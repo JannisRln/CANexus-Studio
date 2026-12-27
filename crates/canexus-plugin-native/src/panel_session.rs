@@ -12,6 +12,7 @@ use canexus_core::{
             self, Catalog, Panel, Placement, Reply, SavedPanel, Status, ViewToken, Workspace,
             MAX_STATE_BYTES, MAX_WORKSPACE_BYTES,
         },
+        trace_observer::{self, Observation},
         trace_view, Capabilities, Error as HostError, Host, Kind, Limits, Requirement,
         ServiceAccess, CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
     },
@@ -80,6 +81,7 @@ pub enum Error {
     Host(HostError),
     Panel(panel::Error),
     TraceView(trace_view::Error),
+    TraceObserver(trace_observer::Error),
     ShutdownFailed,
 }
 impl From<HostError> for Error {
@@ -97,6 +99,15 @@ impl From<trace_view::Error> for Error {
         Self::TraceView(error)
     }
 }
+impl From<trace_observer::Error> for Error {
+    fn from(error: trace_observer::Error) -> Self {
+        Self::TraceObserver(error)
+    }
+}
+
+/// Frames of one [`Operation::Observe`]. The worker splits them into calls of
+/// at most [`trace_observer::MAX_FRAMES`].
+pub const MAX_OBSERVED_FRAMES: usize = 1024;
 
 /// Prepared by the application owner on the controller, not the GUI thread.
 /// The optional store path is refreshed before every explicit control action.
@@ -149,6 +160,12 @@ pub enum Operation {
         view: String,
         rows: Vec<Observed<CanFrame>>,
     },
+    /// Ask the plugin's Trace observer what the next frames of the stream mean.
+    Observe {
+        /// The first frame does not follow the last one of the previous request.
+        restart: bool,
+        frames: Vec<Observed<CanFrame>>,
+    },
     Save,
     Shutdown,
 }
@@ -163,6 +180,9 @@ impl Operation {
             Self::TraceAction { view, action } => id(view) && id(action),
             Self::TraceRows { view, rows } => {
                 id(view) && !rows.is_empty() && rows.len() <= trace_view::MAX_ROWS
+            }
+            Self::Observe { frames, .. } => {
+                !frames.is_empty() && frames.len() <= MAX_OBSERVED_FRAMES
             }
             Self::State { bytes, .. } => bytes.len() <= MAX_STATE_BYTES,
             _ => true,
@@ -188,15 +208,19 @@ pub struct Snapshot {
     /// the plugin describes none; an invalid descriptor contributes nothing
     /// and does not affect its panels.
     pub trace_views: Result<Option<trace_view::Catalog>, trace_view::Error>,
+    /// Optional Trace observer (REQ-TRACE-074), under the same rules.
+    pub trace_observer: Result<Option<trace_observer::Descriptor>, trace_observer::Error>,
 }
 
 #[derive(Debug)]
 pub struct Update {
     pub result: Result<Option<Reply>, Error>,
-    /// Unchanged state is omitted, as in replies to `TraceRows`.
+    /// Unchanged state is omitted, as in replies to `TraceRows` and `Observe`.
     pub snapshot: Option<Snapshot>,
     /// Cells per requested frame, only for a successful `TraceRows`.
     pub trace_rows: Option<Vec<Vec<trace_view::Value>>>,
+    /// One entry per frame, only for a successful `Observe`.
+    pub observed: Option<Vec<Option<Observation>>>,
     pub closed: bool,
 }
 
@@ -278,6 +302,7 @@ impl Session {
                         result: Err(error),
                         snapshot: None,
                         trace_rows: None,
+                        observed: None,
                         closed: true,
                     });
                 }
@@ -330,6 +355,7 @@ impl Session {
                     result: Err(Error::Worker),
                     snapshot: None,
                     trace_rows: None,
+                    observed: None,
                     closed: true,
                 })
             }
@@ -346,8 +372,8 @@ impl Drop for Session {
 }
 
 /// Panel plugins without service access. `receive_capture` is accepted only
-/// for Trace View rows, which it grants without a further question: this
-/// session never opens a capture subscription.
+/// for Trace View rows and the Trace observer, which it grants without a
+/// further question: this session never opens a capture subscription.
 #[must_use]
 pub fn supported(kind: Kind, capabilities: Capabilities) -> bool {
     kind == Kind::Panel
@@ -357,9 +383,15 @@ pub fn supported(kind: Kind, capabilities: Capabilities) -> bool {
         } == Capabilities::default()
 }
 
+/// What the plugin contributes to the Trace, or why that is invalid.
+struct TraceParts {
+    views: Result<Option<trace_view::Catalog>, trace_view::Error>,
+    observer: Result<Option<trace_observer::Descriptor>, trace_observer::Error>,
+}
+
 fn snapshot(
     catalog: &Catalog,
-    traces: &Result<Option<trace_view::Catalog>, trace_view::Error>,
+    traces: &TraceParts,
     workspace: &Workspace,
 ) -> Result<Snapshot, Error> {
     let views = workspace
@@ -378,8 +410,29 @@ fn snapshot(
         panels: catalog.panels().to_vec(),
         views,
         saved: workspace.encode()?,
-        trace_views: traces.clone(),
+        trace_views: traces.views.clone(),
+        trace_observer: traces.observer.clone(),
     })
+}
+
+/// Passes consecutive frames to the observer. The first error ends it: the
+/// plugin has then missed frames, so the caller must restart the stream.
+fn observe(
+    observer: &trace_observer::Descriptor,
+    host: &mut Host<'_>,
+    service: &mut dyn ServiceAccess,
+    (mut restart, frames): (bool, &[Observed<CanFrame>]),
+    cancelled: &AtomicBool,
+) -> Result<Vec<Option<Observation>>, Error> {
+    let mut observed = Vec::with_capacity(frames.len());
+    for chunk in frames.chunks(trace_observer::MAX_FRAMES) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        observed.extend(observer.observe(host, service, restart, chunk)?);
+        restart = false;
+    }
+    Ok(observed)
 }
 
 fn bind_visible(
@@ -454,9 +507,10 @@ fn apply(
             workspace.show(&view)?;
             workspace.bind(host, service, &view, catalog)?;
         }
-        Operation::TraceRows { .. } | Operation::Save | Operation::Shutdown => {
-            return Err(Error::InvalidRequest)
-        }
+        Operation::TraceRows { .. }
+        | Operation::Observe { .. }
+        | Operation::Save
+        | Operation::Shutdown => return Err(Error::InvalidRequest),
     }
     Ok(None)
 }
@@ -564,13 +618,18 @@ where
             return Ok(false);
         }
         let catalog = Catalog::query(&mut host, service.as_mut(), instance)?;
-        let traces = trace_view::Catalog::query(&mut host, service.as_mut(), instance);
+        let traces = TraceParts {
+            views: trace_view::Catalog::query(&mut host, service.as_mut(), instance),
+            observer: trace_observer::Descriptor::query(&mut host, service.as_mut(), instance),
+        };
+        let views = traces.views.as_ref().ok().and_then(Option::as_ref);
         bind_visible(&host, service.as_ref(), &catalog, &mut workspace);
         if updates
             .send(Update {
                 result: Ok(None),
                 snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
                 trace_rows: None,
+                observed: None,
                 closed: false,
             })
             .is_err()
@@ -589,7 +648,7 @@ where
                 return Ok(false);
             }
             if let Operation::TraceRows { view, rows } = &operation {
-                let computed = match traces.as_ref().ok().and_then(Option::as_ref) {
+                let computed = match views {
                     None => Err(trace_view::Error::UnknownView.into()),
                     Some(traces) => traces
                         .rows(&mut host, service.as_mut(), view, rows)
@@ -604,6 +663,37 @@ where
                         result,
                         snapshot: None,
                         trace_rows,
+                        observed: None,
+                        closed: false,
+                    })
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if let Operation::Observe { restart, frames } = &operation {
+                let observer = traces.observer.as_ref().ok().and_then(Option::as_ref);
+                let answer = match observer {
+                    None => Err(Error::InvalidRequest),
+                    Some(observer) => observe(
+                        observer,
+                        &mut host,
+                        service.as_mut(),
+                        (*restart, frames),
+                        cancelled,
+                    ),
+                };
+                let (result, observed) = match answer {
+                    Ok(observed) => (Ok(None), Some(observed)),
+                    Err(error) => (Err(error), None),
+                };
+                if updates
+                    .send(Update {
+                        result,
+                        snapshot: None,
+                        trace_rows: None,
+                        observed,
                         closed: false,
                     })
                     .is_err()
@@ -626,7 +716,7 @@ where
                     operation,
                     &mut host,
                     service.as_mut(),
-                    (&catalog, traces.as_ref().ok().and_then(Option::as_ref)),
+                    (&catalog, views),
                     &mut workspace,
                 )
             };
@@ -635,6 +725,7 @@ where
                     result,
                     snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
                     trace_rows: None,
+                    observed: None,
                     closed: false,
                 })
                 .is_err()
@@ -655,6 +746,7 @@ where
             result: Ok(None),
             snapshot: None,
             trace_rows: None,
+            observed: None,
             closed: true,
         });
     }
