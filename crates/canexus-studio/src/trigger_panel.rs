@@ -9,12 +9,15 @@
 //!
 //! # Lifecycle
 //!
-//! Definitions are session-only: they live in this panel, are not persisted
-//! and are not part of the saved workspace layout. Each capture session has a
+//! Definitions live in this panel. With an open project they are saved as its
+//! files (see [`project`]); otherwise they end with the application, and they
+//! are not part of the saved workspace layout. Each capture session has a
 //! fresh engine. When a new session starts the panel re-sends every
 //! definition, so engine state (counters, snapshots, bookmarks, history)
 //! starts from zero while definitions are kept. After a capture stops, the
 //! last status stays visible until the next session starts.
+
+pub(crate) mod project;
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
@@ -51,6 +54,8 @@ use crate::{
     },
 };
 
+use project::{Files, Origin};
+
 /// Maximum DBC messages offered in the picker at once.
 const PICKER_LIMIT: usize = 200;
 /// Payload bytes drawn per frame line of a snapshot detail.
@@ -73,6 +78,13 @@ struct Definition {
     pending: Option<(TriggerId, TriggerDraft)>,
     /// Why the last edit was rejected by the engine.
     error: Option<String>,
+    /// Why it is not in the engine: something it uses is missing.
+    problem: Option<String>,
+    /// Name of its project file without the extension.
+    file: Option<String>,
+    origin: Origin,
+    /// The saved definition as last resolved against the project.
+    resolved: Option<TriggerDraft>,
 }
 
 /// The open editor form.
@@ -97,6 +109,7 @@ pub struct TriggerPanel {
     message: Option<String>,
     /// A command was lost; the engine no longer matches the definitions.
     out_of_sync: bool,
+    files: Files,
     /// Script references carried by InvokeScript actions.
     scripts: ScriptRegistry,
     /// Script expressions of the open project, offered by the editor.
@@ -128,6 +141,7 @@ impl TriggerPanel {
             selected_snapshot: None,
             message: None,
             out_of_sync: false,
+            files: Files::default(),
             scripts: ScriptRegistry::default(),
             project_scripts: Vec::new(),
             replay_enabled: false,
@@ -224,7 +238,7 @@ impl TriggerPanel {
     fn budget(&self, exclude: Option<u64>) -> (usize, usize) {
         self.defs
             .iter()
-            .filter(|def| Some(def.key) != exclude)
+            .filter(|def| Some(def.key) != exclude && def.problem.is_none())
             .filter_map(|def| def.draft.build_with(def.engine_id, &self.scripts).ok())
             .fold((0, 0), |(slots, frames), config| {
                 (slots + 1, frames + buffer_bound(&config))
@@ -270,6 +284,10 @@ impl TriggerPanel {
             enabled: true,
             pending: None,
             error: None,
+            problem: None,
+            file: None,
+            origin: Origin::Edited,
+            resolved: None,
         });
         self.enqueue(TriggerCommand::Add {
             config,
@@ -299,6 +317,12 @@ impl TriggerPanel {
         let old_draft = std::mem::replace(&mut self.defs[index].draft, draft);
         self.defs[index].engine_id = new_id;
         self.defs[index].error = None;
+        self.defs[index].origin = Origin::Edited;
+        if self.defs[index].problem.take().is_some() {
+            // The engine did not have the previous version.
+            self.enqueue(TriggerCommand::Add { config, enabled });
+            return Ok(());
+        }
         if self.session.is_some() {
             self.defs[index].pending = Some((old_id, old_draft));
         }
@@ -315,17 +339,41 @@ impl TriggerPanel {
     /// Deletes a definition.
     pub fn remove_definition(&mut self, key: u64) {
         if let Some(index) = self.defs.iter().position(|def| def.key == key) {
-            let def = self.defs.remove(index);
+            if let Some(file) = self.defs[index].file.clone() {
+                self.delete_file(file);
+            }
+            self.drop_definition(index);
+        }
+    }
+
+    /// Removes a definition and its open form, not its file.
+    fn drop_definition(&mut self, index: usize) {
+        let def = self.defs.remove(index);
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.target == Some(def.key))
+        {
+            self.editor = None;
+        }
+        if def.problem.is_none() {
             self.enqueue(TriggerCommand::Remove(def.engine_id));
         }
     }
 
     /// Enables or disables a definition.
     pub fn set_enabled(&mut self, key: u64, enabled: bool) {
+        self.switch(key, enabled);
+        self.save_enabled(key);
+    }
+
+    fn switch(&mut self, key: u64, enabled: bool) {
         if let Some(def) = self.defs.iter_mut().find(|def| def.key == key) {
             def.enabled = enabled;
             let id = def.engine_id;
-            self.enqueue(TriggerCommand::SetEnabled(id, enabled));
+            if def.problem.is_none() {
+                self.enqueue(TriggerCommand::SetEnabled(id, enabled));
+            }
         }
     }
 
@@ -364,6 +412,7 @@ impl TriggerPanel {
             let commands: Vec<TriggerCommand> = self
                 .defs
                 .iter()
+                .filter(|def| def.problem.is_none())
                 .filter_map(|def| {
                     def.draft
                         .build_with(def.engine_id, &self.scripts)
@@ -478,8 +527,8 @@ impl TriggerPanel {
                             "No triggers yet",
                             "A trigger watches the measurement for a condition, such as a CAN ID \
                              or a signal value, and then acts: bookmark, notify, keep the frames \
-                             around it, send, record or run a script. Triggers are not saved \
-                             with the project.",
+                             around it, send, record or run a script. Triggers are saved with \
+                             the project.",
                         );
                     }
                 } else {
@@ -591,6 +640,10 @@ impl TriggerPanel {
                 }
             });
         }
+        if let Some(error) = &self.files.error {
+            let text = format!("Changes are not part of the project yet: {error}");
+            components::status(ui, StatusKind::Warning, &text);
+        }
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
             components::status(ui, StatusKind::Warning, message);
         }
@@ -599,8 +652,9 @@ impl TriggerPanel {
     /// Engine budget and the rules of the actions, on demand.
     fn rules_ui(&self, ui: &mut egui::Ui) {
         ui.label(
-            "Triggers apply per capture session and are not saved. Starting capture again \
-             keeps the definitions and resets counters, bookmarks and snapshots.",
+            "Triggers are saved with the project, one file each. Those that are on work \
+             from the next measurement start, also if they send or record. Starting \
+             a measurement again resets counters, bookmarks and snapshots.",
         );
         ui.label(
             "Start TX requires measurement TX readiness; a trigger never enables it. \
@@ -646,7 +700,10 @@ impl TriggerPanel {
                     if components::checkbox(ui, &mut enabled, "Enabled").changed() {
                         act = Some(Act::Enable(def.key, enabled));
                     }
-                    ui.strong(&def.draft.name);
+                    let name = ui.strong(&def.draft.name);
+                    if let (Some(file), Origin::Saved(_)) = (&def.file, &def.origin) {
+                        name.on_hover_text(format!("Project file {file}.toml"));
+                    }
                     if components::button(ui, ButtonKind::Secondary, "Edit", true).clicked() {
                         act = Some(Act::Edit(def.key));
                     }
@@ -673,7 +730,24 @@ impl TriggerPanel {
                     Some(row) if row.enabled && !row.disarmed => StatusKind::Success,
                     _ => StatusKind::Neutral,
                 };
-                components::status(ui, kind, &row_status_text(row));
+                match &def.problem {
+                    Some(problem) => {
+                        let text = format!("Off until this is fixed: {problem}");
+                        components::status(ui, StatusKind::Warning, &text);
+                    }
+                    None => {
+                        components::status(ui, kind, &row_status_text(row));
+                    }
+                }
+                if let Origin::Session(reason) = &def.origin {
+                    let kept = if def.file.is_some() {
+                        ". The project keeps the last version that could be saved"
+                    } else {
+                        ""
+                    };
+                    let text = format!("Not saved with the project: {reason}{kept}");
+                    components::status(ui, StatusKind::Warning, &text);
+                }
                 if let Some(error) = &def.error {
                     components::status(ui, StatusKind::Error, error);
                 }
@@ -684,9 +758,6 @@ impl TriggerPanel {
             Some(Act::Enable(key, enabled)) => self.set_enabled(key, enabled),
             Some(Act::Rearm(key)) => self.rearm(key),
             Some(Act::Delete(key)) => {
-                if self.editor.as_ref().is_some_and(|e| e.target == Some(key)) {
-                    self.editor = None;
-                }
                 self.remove_definition(key);
             }
             Some(Act::Edit(key)) => {

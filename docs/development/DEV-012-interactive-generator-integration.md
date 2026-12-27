@@ -26,7 +26,7 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Triggers.** **Start TX** and **Stop TX** of a trigger offer the rows and sequences of all generators in the project, also on pages that are not shown. The start runs in the capture worker through the same service as the **Start** button, with the same checks: **Use**, DBC, channel approval, free J1939 source address. The row then shows and stops it like a start of its own.
   - The measurement gets a changed row at the end of the frame in which it was edited. Until then a trigger start is refused, never sent with the old values.
   - A sequence starts with the frames its rows have at that moment, as from its **Start** button. A trigger and the widget control the same sequence: it runs once at a time, and both stop it whoever started it. While it runs, a further start is refused.
-  - Triggers themselves are not saved with the project.
+  - Triggers are saved with the project and find their rows and sequences again ([rules](DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27)).
   - After **Stop all**, triggers start nothing until **Resume Start TX** or the next measurement ([DEV-DEC-106](DECISIONS.md)).
 - **Files.** **Export…** saves all frames, groups and sequences of a generator, as they are saved with the project. **Import…** adds those of such a file, or of a send list of the Transmit widget, to the generator. Both work during a measurement; neither starts anything.
   - Imported rows have **Use** off. Existing rows and sequences stay, and imported sequences send the imported rows.
@@ -37,7 +37,7 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: triggers saved with the project, J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+Open: J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 
 ## Package H checkpoint (2026-12-12)
 

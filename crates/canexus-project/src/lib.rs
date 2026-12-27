@@ -26,6 +26,7 @@ mod parse;
 mod plugin_requirements;
 mod project_folders;
 mod revision;
+pub mod trigger_definition;
 mod workspace;
 mod workspace_commands;
 mod workspace_save;

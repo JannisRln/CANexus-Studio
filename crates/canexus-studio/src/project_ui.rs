@@ -673,6 +673,28 @@ impl ProjectUi {
         self.stage_object(id, table)
     }
 
+    /// Triggers by the name of their file, unsaved edits included.
+    pub(crate) fn triggers(&self) -> impl Iterator<Item = (&str, &str)> {
+        let files = self.symbol_catalog().map(SymbolCatalog::files);
+        files
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| id.0 == ObjectKind::Triggers)
+            .map(|(id, file)| (id.1.as_str(), file.text.as_str()))
+    }
+
+    /// Stage a new or changed trigger, or its deletion with `None`.
+    pub(crate) fn stage_trigger(
+        &mut self,
+        id: &str,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("finish the pending project operation first".into());
+        }
+        self.stage_object(ObjectId(ObjectKind::Triggers, id.to_owned()), table)
+    }
+
     /// Stage one shared object or, with `None`, its deletion. The saved
     /// content discards its draft.
     fn stage_object(&mut self, id: ObjectId, table: Option<toml::Table>) -> Result<(), String> {
@@ -1021,14 +1043,17 @@ impl ProjectUi {
             || self.scripts.borrow().pending_reference_edit()
     }
 
-    /// Whether an unsaved change could affect a running measurement. Limits
-    /// and parameter sets apply as soon as they are entered and are only
+    /// Whether an unsaved change could affect a running measurement. Limits,
+    /// parameter sets and triggers apply as soon as they are entered and are only
     /// written to their files, so they can be saved at any time.
     pub(crate) fn save_needs_stop(&self) -> bool {
         let objects = self.symbol_draft.as_ref().is_some_and(|(edit, _)| {
-            edit.drafts()
-                .keys()
-                .any(|id| !matches!(id.0, ObjectKind::Calibration | ObjectKind::Metadata))
+            edit.drafts().keys().any(|id| {
+                !matches!(
+                    id.0,
+                    ObjectKind::Calibration | ObjectKind::Metadata | ObjectKind::Triggers
+                )
+            })
         });
         self.save_recovery_required
             || objects

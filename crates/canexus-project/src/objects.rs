@@ -5,8 +5,10 @@ use crate::{
     page_storage::{
         directory, invalid, merge_value, parse_edit, patch_table, publish_text, writer_lock,
     },
-    read_project_text, valid_page_name, LoadError, ProjectDefinition, ProjectFileAction,
-    ProjectFileOutcome, ProjectInstance, WorkspaceSaveError, MAX_PROJECT_FILE_BYTES,
+    read_project_text,
+    trigger_definition::{TriggerDefinition, MAX_TRIGGERS},
+    valid_page_name, LoadError, ProjectDefinition, ProjectFileAction, ProjectFileOutcome,
+    ProjectInstance, WorkspaceSaveError, MAX_PROJECT_FILE_BYTES,
 };
 use crate::{ResourceKind, MAX_RESOURCES_PER_KIND};
 use std::{
@@ -108,6 +110,7 @@ impl Catalog {
         let mut resources = definition.resources.clone();
         let instance = ProjectInstance::new(project)?;
         let mut owners = BTreeSet::new();
+        let mut triggers = 0;
         let mut bytes = 0;
         for (id, file) in &self.0 {
             let path = Path::new(&file.root).join(format!("{}.toml", id.1));
@@ -128,6 +131,14 @@ impl Catalog {
             }
             if shared.is_some() && !matches!(id.0, Kind::Calibration | Kind::Measurements) {
                 return Err(bad("unsupported personal object kind"));
+            }
+            if id.0 == Kind::Triggers {
+                triggers += 1;
+                if triggers > MAX_TRIGGERS {
+                    return Err(bad("too many triggers"));
+                }
+                TriggerDefinition::decode(&id.1, &file.text).map_err(|e| invalid(&path, e))?;
+                continue;
             }
             if id.0 == Kind::Ecus {
                 for kind in [ResourceKind::Elf, ResourceKind::A2l] {

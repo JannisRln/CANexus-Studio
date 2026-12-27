@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-041 / DEV-012 — Triggers saved with the project (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`. Owned scope: `canexus-project/src/trigger_definition.rs`, `canexus-studio/src/trigger_panel/project.rs`, their use in `trigger_panel.rs` and `project_ui.rs`. REQ-TX-012, REQ-GIT-004.
+- Implemented: triggers are saved as one project file each and come back with the project ([format and rules](DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27), [DEV-DEC-107](DECISIONS.md)). Before, they were lost when the application was closed.
+- Tests: saved form and refusals; every condition and action saved and opened again; switch, rename, delete; busy project, discard, reload; missing channel or DBC; what cannot be saved.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger that starts a generator row is created and saved while measuring, is back after a restart, sends nothing before **Start** and fires after it.
+- Remaining: CI, native Windows check, hardware. The form shows channels by number, not by their project name.
+
 ## DEV-012 / DEV-041 — Triggers start and stop generator sequences (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c84cc689`. Owned scope: `canexus-studio/src/generator_panel/{triggers,sequences}.rs`, `trigger_actions.rs`, run IDs in `sequence_host.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c84cc689`; PR #601, merged as `40f41c9d` with 6 of 6 checks passed on `7b60364f`. Owned scope: `canexus-studio/src/generator_panel/{triggers,sequences}.rs`, `trigger_actions.rs`, run IDs in `sequence_host.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
 - Implemented: Start TX and Stop TX of a trigger work with the sequences of all generators of the project, also of pages that are not shown ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Before, only their rows could be chosen.
 - Tests: start, stop and every refusal through the dispatch of the capture worker, an edited frame, a run started on one side and stopped on the other, runs withdrawn when the widget is removed.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3354 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger on another page starts a sequence once, the generator shows it running, stops it and starts it again by hand.
-- Remaining: CI, native Windows check, hardware.
+- Remaining: native Windows check, hardware.
 
 ## DEV-012 / DEV-041 — Generator sequences wait for a signal value (2026-12-27)
 

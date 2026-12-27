@@ -10555,6 +10555,25 @@ impl eframe::App for App {
         } else if let Some(link) = &trigger_link {
             self.trigger_last = Some(link.clone());
         }
+        let changes = self
+            .project
+            .open_project()
+            .map(|project| {
+                let mut names = trigger_panel::project::Names {
+                    project: generator_panel::Project::new(
+                        project,
+                        self.signals.dbc_library().slots(),
+                    ),
+                    generators: &mut self.generators,
+                };
+                self.trigger
+                    .follow_project(self.project.triggers(), &mut names)
+            })
+            .unwrap_or_default();
+        for (id, table) in changes {
+            let result = self.project.stage_trigger(&id, table);
+            self.trigger.change_accepted(&id, result);
+        }
         // Trigger actions reach the worker and the recorder even while the
         // Send and Trigger tabs are hidden.
         self.send.publish_jobs(tx.as_ref());

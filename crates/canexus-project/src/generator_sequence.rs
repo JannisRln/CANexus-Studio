@@ -103,7 +103,7 @@ impl SignalReference {
         typed_id(self.can_id, self.extended)
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         valid_channel_name(&self.channel)
             && portable_path(&self.path)
             && valid_name(&self.message)
@@ -317,7 +317,7 @@ impl SequenceConfig {
     }
 }
 
-fn typed_id(can_id: u32, extended: bool) -> Option<CanId> {
+pub(crate) fn typed_id(can_id: u32, extended: bool) -> Option<CanId> {
     if extended {
         CanId::extended(can_id)
     } else {

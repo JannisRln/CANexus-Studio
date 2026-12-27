@@ -19,6 +19,7 @@ use canexus_core::{
         TriggerConfig, TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
     },
 };
+use canexus_project::trigger_definition;
 
 use crate::{
     diagnostics::parse_hex_bytes, send_engine::RowId, trigger_actions::job_ref_of,
@@ -67,21 +68,21 @@ impl ScriptRegistry {
 }
 
 /// Largest number of conditions combined by one AND/OR (one level only).
-pub const MAX_GROUP_LEAVES: usize = 4;
+pub const MAX_GROUP_LEAVES: usize = trigger_definition::MAX_CONDITIONS;
 /// Smallest number of conditions of an AND/OR.
 pub const MIN_GROUP_LEAVES: usize = 2;
 /// Upper bound of pre- and post-trigger frame counts offered by the form.
 ///
 /// Bounds the retained snapshot memory: the desktop keeps a few snapshots and
 /// each holds at most `pre + post` frames.
-pub const MAX_CAPTURE_FRAMES: usize = 1_000;
+pub const MAX_CAPTURE_FRAMES: usize = trigger_definition::MAX_CAPTURE_FRAMES;
 /// Longest time, window and holdoff the form accepts (one hour).
-pub const MAX_WINDOW_MS: u64 = 3_600_000;
+pub const MAX_WINDOW_MS: u64 = trigger_definition::MAX_WINDOW_MS;
 /// Longest "after start" delay (one day).
-pub const MAX_AFTER_START_MS: u64 = 86_400_000;
+pub const MAX_AFTER_START_MS: u64 = trigger_definition::MAX_AFTER_START_MS;
 /// Longest bookmark label and notification text, in characters. Four bytes
 /// per character stay within the engine's 256 byte text bound.
-pub const MAX_TEXT_CHARS: usize = 64;
+pub const MAX_TEXT_CHARS: usize = trigger_definition::MAX_TEXT_CHARS;
 /// Concurrently collecting snapshots per trigger.
 pub const SNAPSHOT_PENDING: usize = 2;
 
@@ -172,14 +173,10 @@ impl Default for FrameDraft {
 }
 
 impl FrameDraft {
-    fn condition(&self) -> Result<FrameCondition, String> {
-        let mut frame = FrameCondition::any();
-        if let Some(channel) = self.channel {
-            frame = frame.on_channel(ChannelId::new(channel));
-        }
-        if let Some(id) = parse_can_id(&self.id_text, self.extended)? {
-            frame = frame.with_id(IdMatch::exact(id));
-        }
+    /// The CAN ID, the data bytes and their mask.
+    #[allow(clippy::type_complexity)] // Named by the callers.
+    pub(crate) fn values(&self) -> Result<(Option<CanId>, Vec<u8>, Vec<u8>), String> {
+        let id = parse_can_id(&self.id_text, self.extended)?;
         let data = parse_hex_bytes(&self.data_text).map_err(|error| error.to_string())?;
         if !data.is_empty() {
             if data.len() > MAX_DATA_MATCH_BYTES {
@@ -196,9 +193,25 @@ impl FrameDraft {
                 }
                 mask
             };
-            frame = frame.with_data(DataMatch::new(&data, &mask).map_err(|e| format!("{e:?}"))?);
-        } else if !self.mask_text.trim().is_empty() {
+            return Ok((id, data, mask));
+        }
+        if !self.mask_text.trim().is_empty() {
             return Err("A mask needs data bytes to apply to".to_owned());
+        }
+        Ok((id, data, Vec::new()))
+    }
+
+    fn condition(&self) -> Result<FrameCondition, String> {
+        let (id, data, mask) = self.values()?;
+        let mut frame = FrameCondition::any();
+        if let Some(channel) = self.channel {
+            frame = frame.on_channel(ChannelId::new(channel));
+        }
+        if let Some(id) = id {
+            frame = frame.with_id(IdMatch::exact(id));
+        }
+        if !data.is_empty() {
+            frame = frame.with_data(DataMatch::new(&data, &mask).map_err(|e| format!("{e:?}"))?);
         }
         if let Some(direction) = self.direction.direction() {
             frame = frame.with_direction(direction);
@@ -310,6 +323,11 @@ impl Default for SignalDraft {
 }
 
 impl SignalDraft {
+    /// Threshold or comparison value.
+    pub(crate) fn value(&self) -> Result<f64, String> {
+        parse_finite(&self.value_text)
+    }
+
     fn condition(&self) -> Result<Condition, String> {
         let source = self
             .source
@@ -318,7 +336,7 @@ impl SignalDraft {
         if self.signal.is_empty() {
             return Err("Choose a signal".to_owned());
         }
-        let value = parse_finite(&self.value_text)?;
+        let value = self.value()?;
         let test = match self.test {
             SignalTestKind::Compare => SignalTest::Compare(self.op, value),
             SignalTestKind::Rising => SignalTest::Rising(value),
@@ -546,7 +564,7 @@ impl RearmKind {
 }
 
 /// Most TX actions (Start/Stop of a Send row) one trigger may carry.
-pub const MAX_TX_ACTIONS: usize = 4;
+pub const MAX_TX_ACTIONS: usize = trigger_definition::MAX_TX_ACTIONS;
 
 /// A StartTx or StopTx action on a row of the Send panel or of an Interactive
 /// Generator.
@@ -698,6 +716,10 @@ impl TriggerDraft {
                 expected.end()
             ));
         }
+        if self.name.trim().is_empty() {
+            return Err("Enter a name".to_owned());
+        }
+        bounded_text(&self.name, "")?;
         let conditions = self
             .leaves
             .iter()
@@ -789,7 +811,7 @@ impl TriggerDraft {
 }
 
 /// Trims text, falls back to `fallback` when blank and enforces the bound.
-fn bounded_text(text: &str, fallback: &str) -> Result<String, String> {
+pub(crate) fn bounded_text(text: &str, fallback: &str) -> Result<String, String> {
     let text = text.trim();
     let text = if text.is_empty() {
         fallback.trim()

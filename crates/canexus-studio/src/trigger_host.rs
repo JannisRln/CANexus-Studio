@@ -56,7 +56,7 @@ pub const MAX_NOTIFICATIONS: usize = 64;
 /// Retained completed snapshots; the oldest are dropped first.
 pub const MAX_SNAPSHOTS: usize = 16;
 /// Trigger definitions the panel keeps live at once.
-pub const MAX_DEFINITIONS: usize = 32;
+pub const MAX_DEFINITIONS: usize = canexus_project::trigger_definition::MAX_TRIGGERS;
 /// Rows tracked by the host: live triggers plus rejected ones awaiting removal.
 const MAX_ROWS: usize = 128;
 /// Action effects waiting for the worker; further ones are dropped and counted.
