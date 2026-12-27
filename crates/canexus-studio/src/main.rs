@@ -7003,6 +7003,13 @@ impl App {
             self.ecu_setup.select(ecu);
             self.set_setup_section(Some(SetupSection::Ecus));
         }
+        let diagnostics = self
+            .project_pages
+            .as_mut()
+            .and_then(project_pages::ProjectPages::take_j1939_diagnostics);
+        if let Some((source, open)) = diagnostics {
+            self.apply_page_action(project_pages::PageAction::J1939Diagnostics(source, open));
+        }
     }
 
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
@@ -7620,6 +7627,9 @@ impl App {
                     pages.duplicate_widget(&widget)
                 }
                 project_pages::PageAction::RestoreWidget(widget) => pages.restore_widget(&widget),
+                project_pages::PageAction::J1939Diagnostics(source, open) => {
+                    pages.open_j1939_diagnostics(&source, &open)
+                }
                 project_pages::PageAction::Dialog(_) => {
                     Err("Widget dialogs do not change the workspace".into())
                 }

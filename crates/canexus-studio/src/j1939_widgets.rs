@@ -20,7 +20,7 @@ use canexus_core::{
 };
 use canexus_studio::design_system::{
     self,
-    components::{self as ds, ChromeKind, StatusKind},
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ use crate::{
     generator_panel::TOOL_ADDRESS,
     j1939_frames::{ecu_text, lamp_fields, name_fields, LAMPS},
     msg_timing::channel_text,
+    toolbar_icons::ToolbarIcon,
     trace_format::{format_seconds, ViewContext},
 };
 
@@ -56,6 +57,38 @@ pub(crate) fn virtual_ecu() -> SimulatedEcu {
 pub(crate) struct J1939Widget {
     pub(crate) view: J1939View,
     requests: Requests,
+    /// Set for one frame by "Open Diagnostics".
+    open: Option<OpenDiagnostics>,
+}
+
+/// ECU whose faults the user wants to see.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenDiagnostics(Target);
+
+impl OpenDiagnostics {
+    pub(crate) fn is_shown_by(&self, view: &J1939View) -> bool {
+        view.channel == self.0.channel && view.ecu == Some(self.0.ecu)
+    }
+
+    /// Changes only what is shown; the own address stays.
+    pub(crate) fn apply(&self, view: &mut J1939View) {
+        view.channel = self.0.channel;
+        view.ecu = Some(self.0.ecu);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(channel: u32, ecu: u8, own: u8) -> Self {
+        Self(Target { channel, own, ecu })
+    }
+
+    pub(crate) fn new_view(&self) -> J1939View {
+        J1939View {
+            channel: self.0.channel,
+            ecu: Some(self.0.ecu),
+            own_address: self.0.own,
+            ..J1939View::default()
+        }
+    }
 }
 
 impl From<J1939View> for J1939Widget {
@@ -63,11 +96,32 @@ impl From<J1939View> for J1939Widget {
         Self {
             view,
             requests: Requests::default(),
+            open: None,
         }
     }
 }
 
 impl J1939Widget {
+    pub(crate) fn take_open_diagnostics(&mut self) -> Option<OpenDiagnostics> {
+        self.open.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_result(&mut self, text: &str) {
+        self.requests.notice = Some((StatusKind::Success, text.to_owned()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_result(&self) -> Option<String> {
+        self.requests.notice.as_ref().map(|(_, text)| text.clone())
+    }
+
+    /// Continues with the answers and requests of `old`, the same widget
+    /// before its page was rebuilt.
+    pub(crate) fn resume(&mut self, old: Self) {
+        self.requests = old.requests;
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -80,6 +134,7 @@ impl J1939Widget {
             snapshot,
             tx,
             requests: &mut self.requests,
+            open: &mut self.open,
         };
         design_system::native_scope(ui, |ui| {
             if kind == NETWORK_KIND {
@@ -97,6 +152,7 @@ struct Host<'a> {
     snapshot: &'a Snapshot,
     tx: Option<&'a TxLink>,
     requests: &'a mut Requests,
+    open: &'a mut Option<OpenDiagnostics>,
 }
 
 impl Host<'_> {
@@ -116,14 +172,14 @@ impl Host<'_> {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct J1939View {
     /// Zero-based channel number, as in the Trace.
-    channel: u32,
-    ecu: Option<u8>,
+    pub(crate) channel: u32,
+    pub(crate) ecu: Option<u8>,
     /// Diagnostics shows the previously active faults (DM2).
     previous: bool,
     search: String,
     conflicts: bool,
     /// Source address of the requests.
-    own_address: u8,
+    pub(crate) own_address: u8,
 }
 
 impl Default for J1939View {
@@ -316,6 +372,18 @@ impl J1939View {
                     row.details(ui, &time);
                     ui.separator();
                     let target = self.target(row.address);
+                    if ds::icon_button(
+                        ui,
+                        ButtonKind::Secondary,
+                        ToolbarIcon::Pulse,
+                        "Open Diagnostics",
+                        true,
+                    )
+                    .on_hover_text("Show the faults of this ECU on this page. Sends nothing.")
+                    .clicked()
+                    {
+                        *host.open = Some(OpenDiagnostics(target));
+                    }
                     host.requests.ecu(ui, snapshot, host.tx, target);
                 }
             });
