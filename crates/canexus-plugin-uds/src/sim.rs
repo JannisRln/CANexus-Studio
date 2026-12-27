@@ -6,7 +6,7 @@
 
 use crate::Route;
 use canexus_core::{
-    can::{CanFrame, CanFrameFlags},
+    can::{CanFormat, CanFrame, CanFrameFlags},
     uds::{SessionType, VirtualServer, DEFAULT_MAX_PAYLOAD},
 };
 use canexus_plugin_isotp::{
@@ -29,12 +29,26 @@ const REPLY_LIMIT: usize = 16;
 /// See the module documentation.
 pub struct SimulatedEcu {
     route: Route,
+    flags: CanFrameFlags,
     link: TxLink,
     server: VirtualServer,
     rx: ReceiveTransfer<Vec<u8>>,
     tx: Option<SendTransfer<Vec<u8>>>,
     replies: VecDeque<(Duration, Vec<u8>)>,
     last_request: Duration,
+}
+
+/// Answers have the format of the request.
+fn link(route: Route, flags: CanFrameFlags) -> Option<TxLink> {
+    let max_dlc = if flags.format == CanFormat::Fd { 15 } else { 8 };
+    TxLink::new(
+        route.response,
+        Addressing::Normal,
+        flags,
+        max_dlc,
+        Padding::Eight(0xaa),
+    )
+    .ok()
 }
 
 fn receiver(route: Route, link: TxLink, now: Duration) -> Option<ReceiveTransfer<Vec<u8>>> {
@@ -62,16 +76,11 @@ impl SimulatedEcu {
         if route.request == route.response {
             return None;
         }
-        let link = TxLink::new(
-            route.response,
-            Addressing::Normal,
-            CanFrameFlags::CLASSIC,
-            8,
-            Padding::Eight(0xaa),
-        )
-        .ok()?;
+        let flags = CanFrameFlags::CLASSIC;
+        let link = link(route, flags)?;
         Some(Self {
             route,
+            flags,
             link,
             server,
             rx: receiver(route, link, Duration::ZERO)?,
@@ -104,6 +113,18 @@ impl SimulatedEcu {
                 Ok(false) => {}
                 Err(_) => self.tx = None,
             }
+        }
+        let flags = CanFrameFlags {
+            error_state_indicator: false,
+            ..frame.flags()
+        };
+        if flags != self.flags {
+            let Some(link) = link(self.route, flags) else {
+                return;
+            };
+            self.flags = flags;
+            self.link = link;
+            self.reset_receiver(now);
         }
         let request = match self.rx.on_frame(frame, now) {
             Ok(RxEvent::Complete(data)) => data.to_vec(),

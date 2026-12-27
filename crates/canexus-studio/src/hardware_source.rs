@@ -336,6 +336,7 @@ impl HardwareRequest {
                     channel: c.desktop_channel,
                     label: c.device_label(),
                     transmit: c.transmit(),
+                    fd: c.timing.data_bitrate != 0,
                 })
                 .collect(),
         }
@@ -1891,6 +1892,7 @@ mod tests {
                 channel: HARDWARE_CHANNEL,
                 label: "test".into(),
                 transmit: true,
+                fd: false,
             }],
         }
     }
@@ -2599,16 +2601,19 @@ data_bitrate = 2000000
                     channel: 0,
                     label: "a".into(),
                     transmit: true,
+                    fd: false,
                 },
                 PhysicalChannel {
                     channel: 1,
                     label: "b".into(),
                     transmit: false,
+                    fd: false,
                 },
                 PhysicalChannel {
                     channel: 2,
                     label: "c".into(),
                     transmit: true,
+                    fd: false,
                 },
             ],
         }
@@ -2697,6 +2702,7 @@ data_bitrate = 2000000
                 channel: 5,
                 label: "e".into(),
                 transmit: true,
+                fd: false,
             }],
         };
         let mut engine = TxEngine::with_target(&wide);
@@ -2745,6 +2751,7 @@ data_bitrate = 2000000
                 channel: 0,
                 label: "x".into(),
                 transmit: false,
+                fd: false,
             }],
         });
         bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
