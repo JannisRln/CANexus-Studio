@@ -58,6 +58,6 @@ pub use index::{
 pub use matcher::{Mode as SearchMode, Options as SearchFields};
 pub use search::{
     Access, CacheStatistics, CandidateSource, ScoreInput, SearchEngine, SearchOptions, SearchPage,
-    SearchQuery, SearchResult, SearchStats, TreePage, TreeRequest, TreeRow,
+    SearchQuery, SearchResult, SearchStats, TreePage, TreeRequest, TreeRow, LOCATE_WINDOW,
 };
 pub use sync::{CancellationToken, IndexGeneration, SignalId};

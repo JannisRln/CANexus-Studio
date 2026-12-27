@@ -70,7 +70,6 @@ pub(crate) use variable_search::{
     searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,
 };
 
-const PAGE_SIZE: usize = 64;
 const MAX_SELECTIONS: usize = 32;
 const MAX_CONFIG_BYTES: usize = 12_000;
 const MAX_SEARCH_BYTES: usize = 512;
@@ -283,6 +282,8 @@ fn artifact_index(project: &LoadedProject, expression: &str) -> Option<usize> {
 
 struct WorkerPermit;
 
+const WORKERS_BUSY: &str = "ELF workers busy. Retry when an inspection finishes.";
+
 impl Drop for Job {
     fn drop(&mut self) {
         self.progress.cancel.cancel();
@@ -295,7 +296,7 @@ impl WorkerPermit {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_WORKERS).then_some(current + 1)
             })
-            .map_err(|_| "ELF workers busy. Retry when an inspection finishes.".to_owned())?;
+            .map_err(|_| WORKERS_BUSY.to_owned())?;
         Ok(Self)
     }
 }
@@ -308,6 +309,7 @@ impl Drop for WorkerPermit {
 
 #[derive(Debug)]
 struct Job {
+    since: Instant,
     progress: Arc<symbol_index::Progress>,
     artifact: String,
     receiver: mpsc::Receiver<Result<Page, String>>,
@@ -319,8 +321,8 @@ impl Job {
         request: Request,
         ctx: egui::Context,
         cache: Option<Arc<Index>>,
+        permit: WorkerPermit,
     ) -> Result<Self, String> {
-        let permit = WorkerPermit::acquire()?;
         let artifact = request.artifact.clone();
         let progress = Arc::new(symbol_index::Progress::default());
         let worker = progress.clone();
@@ -339,6 +341,7 @@ impl Job {
             })
             .map_err(|error| format!("Cannot start ELF worker: {error}"))?;
         Ok(Self {
+            since: Instant::now(),
             artifact,
             receiver,
             progress,
@@ -1484,7 +1487,7 @@ impl XcpView {
             if revision.is_some()
                 && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
             {
-                self.start(&mut state, project, ui.ctx(), 0);
+                self.start(&mut state, project, ui.ctx(), explorer::Go::Stay);
             }
         }
         state.check.dynamic.refresh(project, self);
@@ -1628,8 +1631,8 @@ impl XcpView {
             return;
         }
         match result {
-            Ok(page) if page.index.current() => {
-                state.explorer.accept(&page);
+            Ok(mut page) if page.index.current() => {
+                state.explorer.accept(&mut page);
                 state.checked = page
                     .request
                     .selected
@@ -1656,7 +1659,13 @@ impl XcpView {
         }
     }
 
-    fn start(&self, state: &mut Runtime, project: &ProjectUi, ctx: &egui::Context, offset: usize) {
+    fn start(
+        &self,
+        state: &mut Runtime,
+        project: &ProjectUi,
+        ctx: &egui::Context,
+        go: explorer::Go,
+    ) {
         if state.job.is_some() {
             return;
         }
@@ -1680,11 +1689,24 @@ impl XcpView {
         let Some((project, artifact)) = project.open_project().zip(self.artifact.clone()) else {
             return;
         };
+        // Before the list decides where it goes: a refused request is repeated.
+        let permit = match WorkerPermit::acquire() {
+            Ok(permit) => permit,
+            Err(message) => {
+                state.message = Some(message);
+                return;
+            }
+        };
+        let (offset, around) = state
+            .explorer
+            .request(state.page.as_ref(), &state.search, go);
         let request = Request {
             artifact,
             filter: state.search.clone(),
             view: state.explorer.view.clone(),
             offset,
+            limit: symbol_index::WINDOW,
+            around,
             selected: self.selected.clone(),
         };
         let cache = state
@@ -1716,7 +1738,7 @@ impl XcpView {
         });
         state.last_index_use = Some(Instant::now());
         ctx.request_repaint_after(INDEX_IDLE);
-        match Job::start(project, request, ctx.clone(), cache) {
+        match Job::start(project, request, ctx.clone(), cache, permit) {
             Ok(job) => {
                 if state.elf_generation != generation || state.elf_revision != Some(revision) {
                     state.page = None;
@@ -2121,7 +2143,7 @@ impl XcpView {
             && current
             && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
         {
-            self.start(state, project, ui.ctx(), 0);
+            self.start(state, project, ui.ctx(), explorer::Go::Stay);
         }
         // The DAQ Configuration tool widget relies on a linked Symbol Explorer
         // widget instead of embedding a second browser.
@@ -2405,7 +2427,9 @@ impl XcpView {
                             _ => {}
                         }
                         match selected_action {
-                            Some(Edit::Validate) => self.start(state, project, ui.ctx(), 0),
+                            Some(Edit::Validate) => {
+                                self.start(state, project, ui.ctx(), explorer::Go::Stay)
+                            }
                             Some(Edit::Move(from, to)) => {
                                 self.selected.swap(from, to);
                                 state.focus = Some(to);
@@ -2808,6 +2832,8 @@ mod tests {
             filter: "speed".into(),
             view: Default::default(),
             offset: 0,
+            limit: symbol_index::WINDOW,
+            around: None,
             selected: vec![],
         };
         let page = inspect(ui.open_project().unwrap(), request.clone()).unwrap();
@@ -2909,7 +2935,12 @@ mod tests {
             ..Default::default()
         });
         // Use the real resource worker and poll, exactly as the widget does.
-        view.start(&mut view.runtime.borrow_mut(), &project, &ctx, 0);
+        view.start(
+            &mut view.runtime.borrow_mut(),
+            &project,
+            &ctx,
+            explorer::Go::Stay,
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while view.runtime.borrow().job.is_some() {
             view.poll(&mut view.runtime.borrow_mut(), &project);
@@ -3115,6 +3146,8 @@ mod tests {
                     ..Default::default()
                 },
                 offset: 0,
+                limit: symbol_index::WINDOW,
+                around: None,
                 selected: Vec::new(),
             };
             inspect(&project, request).unwrap()
@@ -3229,6 +3262,8 @@ mod tests {
                     ..Default::default()
                 },
                 offset: 0,
+                limit: symbol_index::WINDOW,
+                around: None,
                 selected: Vec::new(),
             };
             inspect(&project, request).unwrap()
@@ -3319,6 +3354,8 @@ mod tests {
                     ..Default::default()
                 },
                 offset: 0,
+                limit: symbol_index::WINDOW,
+                around: None,
                 selected: Vec::new(),
             };
             inspect(&project, request).unwrap()
@@ -3433,6 +3470,8 @@ mod tests {
             filter: "speed".into(),
             view: Default::default(),
             offset: 0,
+            limit: symbol_index::WINDOW,
+            around: None,
             selected: vec![selection.clone()],
         };
         let page = inspect(&project, request.clone()).unwrap();
@@ -3489,6 +3528,8 @@ mod tests {
             filter: String::new(),
             view: Default::default(),
             offset: 0,
+            limit: symbol_index::WINDOW,
+            around: None,
             selected: vec![selection.clone()],
         };
         let page = inspect(&project, request.clone()).unwrap();
@@ -3516,7 +3557,6 @@ mod tests {
             symbol_index::inspect(None, search, Some(page.index.clone()), &Default::default())
                 .unwrap();
         assert!(reused.index.complete);
-        assert_eq!(reused.filtered_tree, page.filtered_tree);
         assert_eq!(reused.total, page.total);
         assert!(reused
             .candidates
@@ -3528,8 +3568,6 @@ mod tests {
         cancelled.cancel.cancel();
         assert!(symbol_index::inspect(Some(&project), request.clone(), None, &cancelled).is_err());
         assert_eq!(page.total, 3);
-        assert_eq!(page.filtered_tree.len(), 5);
-        assert!(page.filtered_tree.windows(2).all(|ids| ids[0] < ids[1]));
         assert!(page.candidates.iter().any(|c| c.name == "motor.speed"));
         assert!(page
             .candidates

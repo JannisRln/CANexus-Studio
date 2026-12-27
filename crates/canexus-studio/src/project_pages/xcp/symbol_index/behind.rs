@@ -464,6 +464,8 @@ mod tests {
                 filter: self.filter.into(),
                 view: self.view.clone(),
                 offset: 0,
+                limit: crate::project_pages::xcp::symbol_index::WINDOW,
+                around: None,
                 selected: Vec::new(),
             };
             let page = inspect(

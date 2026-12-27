@@ -568,7 +568,7 @@ fn tree_pages_equal_reference_projection() {
             }
         }
     }
-    // Reveal moves the page to the one containing the row.
+    // Reveal moves the page so that the row is in its middle.
     let fields = SearchFields::default();
     let request = SearchQuery::new("", &fields);
     let expanded: BTreeSet<u64> = [fleet].into();
@@ -583,8 +583,81 @@ fn tree_pages_equal_reference_projection() {
     let page = engine
         .tree_page(&request, &tree, &SearchOptions::default())
         .unwrap();
-    assert!(page.rows.iter().any(|r| r.id.ordinal == target));
-    assert_eq!(page.offset % 50, 0);
+    assert_eq!(page.rows.len(), 50);
+    assert_eq!(page.rows[25].id.ordinal, target);
+    // The offset is the one that shows the same rows without a reveal.
+    let same = TreeRequest {
+        offset: page.offset,
+        reveal: None,
+        ..tree
+    };
+    let same = engine
+        .tree_page(&request, &same, &SearchOptions::default())
+        .unwrap();
+    assert_eq!((same.rows, same.total), (page.rows, page.total));
+    // A row near the start does not leave a gap, a hidden one is ignored.
+    let first = TreeRequest {
+        offset: 7,
+        reveal: index.roots().next().map(|id| id.ordinal),
+        ..tree
+    };
+    let page = engine
+        .tree_page(&request, &first, &SearchOptions::default())
+        .unwrap();
+    assert_eq!((page.offset, page.rows.len()), (0, 50));
+    let hidden = TreeRequest {
+        expanded: &BTreeSet::new(),
+        offset: 1,
+        ..tree
+    };
+    let page = engine
+        .tree_page(&request, &hidden, &SearchOptions::default())
+        .unwrap();
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.rows.len() as u64, page.total - 1);
+}
+
+#[test]
+fn a_ranked_page_is_found_around_one_of_its_results() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let request = SearchQuery::new("speed", &fields);
+    let all = engine
+        .search(
+            &request,
+            &SearchOptions {
+                limit: 1000,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(all.results.len() > 100);
+    for at in [0usize, 3, 60, all.results.len() - 1] {
+        // Twice, so that the second page comes from the cache.
+        for _ in 0..2 {
+            let options = SearchOptions {
+                limit: 20,
+                around: Some(all.results[at].id.ordinal),
+                ..SearchOptions::default()
+            };
+            let page = engine.search(&request, &options).unwrap();
+            assert_eq!(page.offset, at.saturating_sub(10));
+            assert_eq!(page.total, all.total);
+            let end = (page.offset + 20).min(all.results.len());
+            assert_eq!(page.results, all.results[page.offset..end]);
+        }
+    }
+    // A signal that is no result leaves the page where it was asked for.
+    let options = SearchOptions {
+        offset: 5,
+        limit: 20,
+        around: Some(index.find_path("fleet")[0].ordinal),
+        ..SearchOptions::default()
+    };
+    let page = engine.search(&request, &options).unwrap();
+    assert_eq!(page.offset, 5);
+    assert_eq!(page.results, all.results[5..25]);
 }
 
 #[test]

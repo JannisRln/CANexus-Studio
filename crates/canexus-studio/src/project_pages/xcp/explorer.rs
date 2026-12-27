@@ -3,15 +3,20 @@ use super::{
     components, design_system, egui,
     resolution::{Binding, Evidence},
     signal_list::{self, Measured},
-    symbol_index::{is_behind, Access, Candidate, Page, Row, Values, View},
-    Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
+    symbol_index::{is_behind, Access, Candidate, Page, Row, Values, View, MAX_ENTRIES},
+    Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS,
+    WORKERS_BUSY,
 };
 use canexus_core::xcp::metadata::Opaque;
+use std::time::{Duration, Instant};
 
 use crate::{
     signals::DisplayKind,
     toolbar_icons::{icon_button, ToolbarIcon},
 };
+
+mod scroll;
+pub(super) use scroll::Go;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -57,17 +62,21 @@ pub(super) struct Explorer {
     pub view: View,
     target: Option<Target>,
     preview: Option<usize>,
+    /// Row whose details are shown.
     focus: Option<usize>,
+    /// The user chose that row; otherwise it is the first result.
+    picked: bool,
     /// Chosen elements of the focused array, one entry per dimension.
     elements: Vec<String>,
     /// Row the elements belong to, and whether it is a wildcard definition.
     elements_of: Option<(usize, bool)>,
     /// Values below the focused row for the current elements.
     values: Option<Result<Values, String>>,
-    scroll_target: Option<usize>,
+    /// Place of the list among all entries.
+    position: scroll::Position,
     notice: Option<String>,
-    browse_offset: usize,
-    pending: Option<f64>,
+    /// Time of the next request, delayed while typing.
+    pending: Option<(f64, Go)>,
     show_all: bool,
     /// Shows the measured signals instead of the variable browser.
     pub(super) measured: bool,
@@ -209,10 +218,9 @@ impl Explorer {
         self.view.expanded.retain(|&id| !is_behind(id));
         self.view.casts.retain(|&id, _| !is_behind(id));
         self.focus = self.focus.filter(|&id| !is_behind(id));
+        self.position.release_behind(page);
         self.clear_target();
         self.forget_values();
-        self.view.reveal = None;
-        self.scroll_target = None;
         self.pending = None;
     }
     /// Keeps typed array elements while the same row stays focused.
@@ -224,6 +232,11 @@ impl Explorer {
             self.forget_values();
         }
         self.values = None;
+    }
+    /// The user chooses a row.
+    fn pick(&mut self, id: usize) {
+        self.focus = Some(id);
+        self.picked = true;
     }
     fn forget_values(&mut self) {
         self.elements.clear();
@@ -264,31 +277,14 @@ impl Explorer {
         self.view.casts.clear();
         self.view.favorites.clear();
         self.view.only_favorites = false;
-        self.view.reveal = None;
         self.clear_target();
         self.focus = None;
+        self.picked = false;
         self.forget_values();
-        self.scroll_target = None;
-        self.browse_offset = 0;
+        self.position = scroll::Position::default();
         self.pending = None;
     }
 
-    pub fn accept(&mut self, page: &Page) {
-        self.scroll_target = page.request.view.reveal;
-        if !page.candidates.iter().any(|c| Some(c.id) == self.focus)
-            && !self
-                .focus
-                .is_some_and(|id| page.filtered_tree.binary_search(&id).is_ok())
-        {
-            self.focus = page.candidates.first().map(|c| c.id);
-        }
-        self.forget_stale_values(page);
-        self.view.ecu.clone_from(&page.request.view.ecu);
-        if page.request.filter.is_empty() && self.view.suggest.is_none() {
-            self.browse_offset = page.request.offset
-        }
-        self.preview = None;
-    }
     fn clear_target(&mut self) {
         self.target = None;
         self.view.suggest = None;
@@ -390,7 +386,6 @@ impl Explorer {
                                 self.target = Some(target.clone());
                                 self.view.suggest = Some(target.evidence());
                                 self.view.tree = Some(false);
-                                self.view.reveal = None;
                                 self.preview = None;
                                 self.notice = None;
                                 changed = true;
@@ -438,7 +433,16 @@ impl Explorer {
     }
 }
 
-fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::text::LayoutJob {
+/// Text of a result row with its matches marked. A tree shows the last part
+/// of a name below its parent, a list the whole name. The start of a name that
+/// is wider than `width` is left out, because the last part tells more.
+fn highlighted(
+    ui: &egui::Ui,
+    row: &Candidate,
+    leaf: &str,
+    tree: bool,
+    width: f32,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let palette = design_system::theme_for(ui.visuals());
     let plain = egui::TextFormat {
@@ -452,39 +456,45 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
         underline: egui::Stroke::new(1.0, palette.primary),
         ..plain.clone()
     };
-    // Display the leaf first without changing the byte coordinates of matches.
-    let append = |job: &mut egui::text::LayoutJob, from: usize, to: usize| {
-        let mut start = from;
-        for span in &row.hit.spans {
-            let left = span.start.max(from);
-            let right = span.end.min(to);
-            if left >= right {
-                continue;
-            }
-            job.append(&row.name[start..left], 0., plain.clone());
-            job.append(&row.name[left..right], 0., matched.clone());
-            start = right;
-        }
-        job.append(&row.name[start..to], 0., plain.clone());
-    };
-    if let Some(prefix) = row
+    let leaf = row
         .name
         .strip_suffix(leaf)
         .filter(|s| s.ends_with('.') || s.ends_with("::") || s.ends_with("->"))
-    {
-        append(&mut job, prefix.len(), row.name.len());
-        if !tree {
-            job.append(" · ", 0., plain.clone());
-            append(
-                &mut job,
-                0,
-                prefix.trim_end_matches(['.', ':', '-', '>']).len(),
-            );
-        }
+        .map_or(0, str::len);
+    let mut start = if tree {
+        leaf
     } else {
-        append(&mut job, 0, row.name.len());
+        let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&plain.font_id, 'x'));
+        hidden_start(&row.name, leaf, (width / glyph) as usize)
+    };
+    if start > 0 && !tree {
+        job.append("…", 0., plain.clone());
     }
+    for span in &row.hit.spans {
+        let left = span.start.max(start);
+        if left >= span.end {
+            continue;
+        }
+        job.append(&row.name[start..left], 0., plain.clone());
+        job.append(&row.name[left..span.end], 0., matched.clone());
+        start = span.end;
+    }
+    job.append(&row.name[start..], 0., plain);
     job
+}
+
+/// Bytes left out at the start of `name` to show it with `room` characters.
+/// The last part, which starts at `leaf`, is never cut there.
+fn hidden_start(name: &str, leaf: usize, room: usize) -> usize {
+    let length = name.chars().count();
+    if length <= room {
+        return 0;
+    }
+    // One character is the ellipsis.
+    let hidden = length - room.saturating_sub(1).min(length);
+    name.char_indices()
+        .nth(hidden)
+        .map_or(leaf, |(at, _)| at.min(leaf))
 }
 
 fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
@@ -651,7 +661,7 @@ impl XcpView {
             && state.message.is_none()
             && state.explorer.pending.is_none()
         {
-            go = Some(0);
+            go = Some(Go::Stay);
         }
         let ecu = self
             .effective_context()
@@ -668,7 +678,7 @@ impl XcpView {
             if known {
                 explorer.view.ecu.clone_from(&ecu);
                 explorer.clear_target();
-                go = Some(0);
+                go = Some(Go::Top);
             }
         }
         let measuring = Measuring::new(project, ecu.as_deref());
@@ -716,7 +726,7 @@ impl XcpView {
             });
         });
         if reload {
-            go = Some(0);
+            go = Some(Go::Stay);
         }
         if let Some(message) = &explorer.notice {
             let mut close = false;
@@ -738,10 +748,10 @@ impl XcpView {
                     explorer.notice = Some(problem);
                 }
             }
-            if let Some(offset) = go {
+            if let Some(go) = go {
                 explorer.pending = None;
                 state.job = None;
-                self.start(state, project, ui.ctx(), offset);
+                self.start(state, project, ui.ctx(), go);
             }
             return;
         }
@@ -752,21 +762,20 @@ impl XcpView {
                 && components::button(ui, components::ButtonKind::Primary, "Load symbols", true)
                     .clicked()
             {
-                go = Some(0);
+                go = Some(Go::Stay);
             }
         }
+        // A search over loaded symbols is shown below the list, where it moves
+        // nothing.
         if let Some(scanned) = state
             .job
             .as_ref()
+            .filter(|_| state.page.is_none())
             .map(|j| j.progress.scanned.load(Ordering::Relaxed))
         {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
-                ui.label(if state.page.is_some() {
-                    "Searching symbols".to_owned()
-                } else {
-                    format!("Reading firmware symbols · {scanned} entries")
-                });
+                ui.label(format!("Reading firmware symbols · {scanned} entries"));
                 if ui
                     .add(icon_button(ToolbarIcon::Close, "Cancel indexing"))
                     .clicked()
@@ -785,31 +794,21 @@ impl XcpView {
         if let Some(page) = &state.page {
             if explorer.reference_check(ui, page, &self.selected) {
                 state.search.clear();
-                go = Some(0)
+                go = Some(Go::Top)
             }
         }
-        let was_empty = state.search.is_empty();
         let changed =
             design_system::symbol_search::bar(ui, &mut state.search, &mut explorer.view.options);
         if changed {
-            if was_empty != state.search.is_empty() {
-                explorer.view.tree = None;
-                explorer.view.collapsed.clear()
-            }
-            explorer.view.reveal = None;
             explorer.preview = None;
             state.job = None;
             explorer.notice = None;
             go = None;
-            explorer.pending = Some(now + 0.045);
+            explorer.pending = Some((now + 0.045, Go::Keep));
         }
-        if let Some(at) = explorer.pending {
+        if let Some((at, wanted)) = explorer.pending {
             if now >= at {
-                go = Some(if state.search.is_empty() {
-                    explorer.browse_offset
-                } else {
-                    0
-                });
+                go = go.or(Some(wanted));
             } else {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs_f64(at - now));
@@ -819,9 +818,7 @@ impl XcpView {
             let tree = explorer.view.tree(&state.search);
             for (on, label) in [(true, "Tree"), (false, "List")] {
                 if ui.selectable_label(tree == on, label).clicked() && tree != on {
-                    explorer.view.tree = Some(on);
-                    explorer.view.reveal = None;
-                    go = Some(0)
+                    go = Some(explorer.switch(state.page.as_ref(), &state.search, on));
                 }
             }
             egui::ComboBox::from_id_salt("symbol-access")
@@ -838,7 +835,7 @@ impl XcpView {
                             .selectable_value(&mut explorer.view.access, value, access_label(value))
                             .changed()
                         {
-                            go = Some(0)
+                            go = Some(Go::Keep)
                         }
                     }
                 })
@@ -848,15 +845,14 @@ impl XcpView {
                 .checkbox(&mut explorer.view.only_favorites, "Favorites")
                 .changed()
             {
-                go = Some(0)
+                go = Some(Go::Keep)
             }
             if ui
                 .checkbox(&mut explorer.view.locals, "Function locals")
                 .on_hover_text("Also list function variables on the stack or in registers. They have no fixed address and cannot be measured. Static function variables are always listed.")
                 .changed()
             {
-                explorer.view.reveal = None;
-                go = Some(0)
+                go = Some(Go::Keep)
             }
             if let Some(page) = state.page.as_ref().filter(|_| ecu.is_none()) {
                 for ecu in &page.index.owners.ecus {
@@ -869,7 +865,7 @@ impl XcpView {
                     {
                         explorer.view.ecu = Some(ecu.clone());
                         explorer.clear_target();
-                        go = Some(0);
+                        go = Some(Go::Top);
                     }
                 }
             }
@@ -880,6 +876,12 @@ impl XcpView {
                 && explorer.pending.is_none()
                 && page.request.filter == state.search
                 && page.request.view == explorer.view;
+            // The previous results stay until the next ones are there. They
+            // must belong to the same ECU and repair, though.
+            let shown = applied
+                || (state.message.is_none()
+                    && page.request.view.ecu == explorer.view.ecu
+                    && page.request.view.suggest == explorer.view.suggest);
             let index = &page.index;
             // Only problems that change what the search can prove stay
             // visible; index facts are in the options menu.
@@ -900,45 +902,31 @@ impl XcpView {
                         explorer.refresh(None);
                         explorer.notice =
                             Some("Draft updated. Use Save Project to publish.".into());
-                        go = Some(0);
+                        go = Some(Go::Stay);
                     }
                     Ok(false) => {}
                     Err(e) => {
                         components::status(ui, StatusKind::Warning, &e);
                     }
                 }
-            } else if applied {
-                let offset = page.request.offset;
+            } else if shown {
                 drag_note(ui);
-                if page.hidden_locals > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(if page.hidden_locals == 1 {
-                            "1 match is a hidden function local.".to_owned()
-                        } else {
-                            format!("{} matches are hidden function locals.", page.hidden_locals)
-                        });
-                        if ui.button("Show function locals").clicked() {
-                            explorer.view.locals = true;
-                            go = Some(0);
-                        }
-                    });
-                } else if page.total == 0 {
-                    ui.label(if index.complete {
-                        "No matches. Check the search mode and filters."
-                    } else {
-                        "No matches in the discoverable hierarchy. Check the qualified path and array indices."
-                    });
-                }
                 let mut actions = Actions::default();
-                explorer.panels(ui, page, &measuring, &mut actions);
-                if actions.refresh {
-                    go = Some(offset);
+                let running = state.job.as_ref().map(|job| job.since);
+                explorer.panels(ui, page, &measuring, running, &mut actions);
+                if actions.refresh || (actions.load && applied) {
+                    go = go.or(Some(Go::Stay));
                 }
-                if let Some(to) = actions.page {
-                    go = Some(to);
+                if actions.locals {
+                    explorer.view.locals = true;
+                    go = Some(Go::Top);
+                }
+                if actions.cancel {
+                    state.job = None;
+                    state.message = Some("Reading symbols was cancelled.".into());
                 }
                 if let Some((id, panel)) = actions.add {
-                    explorer.focus = Some(id);
+                    explorer.pick(id);
                     match self.focused_bindings(page, explorer, &measuring, project) {
                         // The rate in the list shows the result.
                         Ok(bindings) => {
@@ -957,7 +945,7 @@ impl XcpView {
                     }
                 }
                 if let Some(id) = actions.drag {
-                    explorer.focus = Some(id);
+                    explorer.pick(id);
                     match self.focused_bindings(page, explorer, &measuring, project) {
                         Ok(bindings) => {
                             explorer.notice = None;
@@ -975,33 +963,32 @@ impl XcpView {
                     explorer.view.tree = Some(false);
                     explorer.view.only_favorites = false;
                     explorer.focus = None;
-                    go = Some(0);
+                    go = Some(Go::Top);
                 }
                 if let Some(id) = actions.reveal {
                     // The tree finds the pointer; opened ones stay open.
-                    let id = index
-                        .ancestors(id)
-                        .into_iter()
-                        .find(|&above| is_behind(id) && !is_behind(above))
-                        .unwrap_or(id);
+                    let id = index.indexed(id);
                     state.search.clear();
                     explorer.view.tree = Some(true);
                     explorer.view.only_favorites = false;
                     explorer.view.access = Access::All;
                     explorer.view.locals |= index.is_local(id);
                     explorer.view.expanded.extend(index.ancestors(id));
-                    explorer.view.reveal = Some(id);
-                    explorer.focus = None;
-                    go = Some(0)
-                } else if go.is_some() {
-                    explorer.view.reveal = None;
+                    explorer.pick(id);
+                    go = Some(Go::Row(id, None));
                 }
             }
         }
-        if let Some(offset) = go {
+        if let Some(go) = go {
             explorer.pending = None;
             state.job = None;
-            self.start(state, project, ui.ctx(), offset);
+            self.start(state, project, ui.ctx(), go);
+            // Cancelled searches still end; the list waits for them.
+            if state.page.is_some() && state.message.as_deref() == Some(WORKERS_BUSY) {
+                state.message = None;
+                state.explorer.pending = Some((now + 0.03, go));
+                ui.ctx().request_repaint();
+            }
         }
     }
 }
@@ -1017,8 +1004,12 @@ struct Actions {
     reveal: Option<usize>,
     choose: Option<String>,
     refresh: bool,
-    /// Offset of another result page.
-    page: Option<usize>,
+    /// The list needs entries that are not loaded.
+    load: bool,
+    /// List function locals too.
+    locals: bool,
+    /// Stop the running search.
+    cancel: bool,
 }
 
 /// What is measured on the ECU, for the rows of the browser.
@@ -1200,10 +1191,10 @@ impl Explorer {
         ui: &mut egui::Ui,
         page: &Page,
         measuring: &Measuring,
+        running: Option<Instant>,
         actions: &mut Actions,
     ) {
-        let tree = self.view.tree(&page.request.filter);
-        let side_tree = !tree && !page.filtered_tree.is_empty() && ui.available_width() >= 940.;
+        let tree = page.request.view.tree(&page.request.filter);
         let narrow = ui.available_width() < 620.;
         // The list takes the height the widget has left.
         let (top, visible) = self.viewport;
@@ -1233,29 +1224,9 @@ impl Explorer {
                         });
                     }
                 });
-                egui::ScrollArea::vertical()
-                    .id_salt(("symbol-results", tree, page.request.offset))
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for (line, c) in page.candidates.iter().enumerate() {
-                            if line % 2 == 0 {
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_size(
-                                        ui.cursor().min,
-                                        egui::vec2(ui.available_width(), row),
-                                    ),
-                                    0.0,
-                                    ui.visuals().faint_bg_color,
-                                );
-                            }
-                            ui.push_id(c.id, |ui| {
-                                this.result_row(ui, page, c, tree, measuring, actions);
-                            });
-                        }
-                    });
+                this.results(ui, page, tree, height, measuring, actions);
             });
-            this.footer(ui, page, actions);
+            this.footer(ui, page, running, actions);
         };
         if narrow {
             list(self, ui, actions);
@@ -1275,78 +1246,42 @@ impl Explorer {
             }
             return;
         }
-        let count = if side_tree { 3 } else { 2 };
-        ui.columns(count, |columns| {
+        ui.columns(2, |columns| {
             list(self, &mut columns[0], actions);
-            if side_tree {
-                pane(&mut columns[1], "Filtered tree", |ui| {
-                    ui.small(format!(
-                        "{} nodes on this page including parents",
-                        page.filtered_tree.len()
-                    ));
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt("symbol-outline")
-                        .max_height(height)
-                        .show_rows(
-                            ui,
-                            ui.spacing().interact_size.y,
-                            page.filtered_tree.len(),
-                            |ui, range| {
-                                for &id in &page.filtered_tree[range] {
-                                    let row = &page.rows[id];
-                                    ui.horizontal(|ui| {
-                                        self.expander(ui, page, id, row.depth, actions);
-                                        let label =
-                                            if row.depth == 0 { &row.name } else { &row.leaf };
-                                        if ui
-                                            .add(
-                                                egui::Button::selectable(
-                                                    self.focus == Some(id),
-                                                    egui::RichText::new(label).monospace(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&row.name)
-                                            .clicked()
-                                        {
-                                            self.focus = Some(id);
-                                        }
-                                    });
-                                }
-                            },
-                        );
-                });
-            }
-            self.inspector(&mut columns[count - 1], page, measuring, actions);
+            self.inspector(&mut columns[1], page, measuring, actions);
         });
     }
 
-    /// Result pages, only if there are several, and the reference check.
-    fn footer(&mut self, ui: &mut egui::Ui, page: &Page, actions: &mut Actions) {
-        let offset = page.request.offset;
+    /// Number of entries, a running search and the reference check.
+    fn footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        running: Option<Instant>,
+        actions: &mut Actions,
+    ) {
+        /// Shorter searches are not shown.
+        const PATIENCE: Duration = Duration::from_millis(300);
         ui.horizontal_wrapped(|ui| {
-            if page.total > PAGE_SIZE {
-                if ui
-                    .add_enabled(offset > 0, icon_button(ToolbarIcon::Older, "Previous"))
-                    .clicked()
-                {
-                    actions.page = Some(offset.saturating_sub(PAGE_SIZE));
-                }
-                ui.label(format!(
-                    "{}–{} of {}",
-                    (offset + 1).min(page.total),
-                    offset + page.candidates.iter().filter(|c| !is_behind(c.id)).count(),
-                    page.total
+            ui.label(if page.total == 1 {
+                "1 entry".to_owned()
+            } else {
+                format!("{} entries", page.total)
+            });
+            if page.total > MAX_ENTRIES {
+                ui.small(format!(
+                    "The list ends after {MAX_ENTRIES}. Refine the search to see the rest."
                 ));
-                if ui
-                    .add_enabled(
-                        offset + PAGE_SIZE < page.total,
-                        icon_button(ToolbarIcon::Newer, "Next"),
-                    )
-                    .clicked()
-                {
-                    actions.page = Some(offset + PAGE_SIZE);
+            }
+            if let Some(since) = running {
+                if let Some(rest) = PATIENCE.checked_sub(since.elapsed()) {
+                    ui.ctx().request_repaint_after(rest);
+                } else {
+                    ui.spinner();
+                    ui.label("Searching symbols");
+                    actions.cancel = ui
+                        .add(icon_button(ToolbarIcon::Close, "Cancel search"))
+                        .clicked();
                 }
             }
             if page.cut {
@@ -1431,13 +1366,15 @@ impl Explorer {
                 if tree {
                     self.expander(ui, page, id, row.depth, actions);
                 } else if row.opens_by_hand() {
-                    self.expander(ui, page, id, row.level, actions);
+                    self.expander(ui, page, id, 0, actions);
                 }
+                let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+                let child = tree && (row.depth > 0 || row.level > 0);
                 let response = ui
                     .add(
                         egui::Button::selectable(
                             self.focus == Some(id),
-                            highlighted(ui, c, &row.leaf, row.level > 0 || tree && row.depth > 0),
+                            highlighted(ui, c, &row.leaf, child, room),
                         )
                         .truncate()
                         .sense(egui::Sense::click_and_drag()),
@@ -1453,16 +1390,18 @@ impl Explorer {
                             signal.places_label()
                         ))
                     ));
+                if !child {
+                    // The visible name can be shortened.
+                    response.clone().accessible_name(&row.name);
+                }
                 if response.clicked() || response.secondary_clicked() {
-                    self.focus = Some(id);
+                    self.pick(id);
+                }
+                if response.gained_focus() {
+                    response.scroll_to_me(None);
                 }
                 if response.drag_started() && self.target.is_none() && !description {
                     actions.drag = Some(id);
-                }
-                if self.scroll_target == Some(id) {
-                    response.scroll_to_me(None);
-                    self.scroll_target = None;
-                    self.focus = Some(id);
                 }
                 response.context_menu(|ui| {
                     if self.target.is_none() && !description {
@@ -1858,5 +1797,22 @@ mod rail_tests {
         assert!(!rail.click_outside(), "already collapsed");
         rail.set_pinned(true);
         assert!(!rail.collapsed(), "pin restores the explorer");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::hidden_start;
+
+    #[test]
+    fn a_long_name_loses_its_start_but_not_its_last_part() {
+        let name = "engine.controller.speed";
+        let shown = |room| &name[hidden_start(name, 18, room)..];
+        assert_eq!(shown(23), name);
+        assert_eq!(shown(22), "gine.controller.speed");
+        assert_eq!(shown(10), "ler.speed");
+        assert_eq!(shown(3), "speed");
+        assert_eq!(shown(0), "speed");
+        assert_eq!(hidden_start("größe.höhe", 8, 6), "größe".len());
     }
 }

@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `bb4aa961`; no PR yet. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-108.
+- Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
+- Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
+- Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3400 passed, 0 failed, 73 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard.
+- Remaining: CI, native Windows check, very large owner firmware.
+
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR opened with this change. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.

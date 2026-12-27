@@ -80,6 +80,7 @@ It prints highlighted results with type and address, parse/build/search timings,
 ## Studio integration
 
 - `Index` holds a `SearchEngine`, the shared `Arc<PreparedElfCatalog>` from the project ELF cache, A2L annotations and the owner/identity state. Scalar facts (`facts_for`) are computed on demand from the catalog with the former rule, so no rows are materialized.
+- `TreeRequest::reveal` and `SearchOptions::around` return the page around one row; for ranked results this covers the best 200,000. The Explorer uses them to keep its place.
 - Tree mode uses `tree_page`; list mode uses ranked search, with the Explorer's evidence score as secondary score. Descriptive A2L-only entries, owner filtering, ambiguity counts, build-identity warnings and all verified-operation gates are unchanged.
 - The former 32 MiB presentation cache, streaming fallback and `inspect_with_budget` were removed: the compact index replaces them. Background jobs cancel the engine token when dropped.
 
