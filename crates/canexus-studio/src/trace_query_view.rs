@@ -231,8 +231,8 @@ struct SpecKey {
 struct Running {
     generation: u64,
     key: SpecKey,
-    /// Revision of the answers of plugin observers at the start.
-    external: u64,
+    /// Revision of the names that observers find later, at the start.
+    names: u64,
     cancel: CancelToken,
     progress: Arc<Progress>,
     receiver: mpsc::Receiver<(u64, Result<QueryResult, QueryError>)>,
@@ -243,7 +243,7 @@ struct Running {
 struct Shown {
     generation: u64,
     key: SpecKey,
-    external: u64,
+    names: u64,
     result: Arc<QueryResult>,
     gaps: Arc<[SpillGap]>,
     finished: Instant,
@@ -496,14 +496,16 @@ impl ViewQuery {
         let newer = self.newer_events(snapshot, current);
         // The answers of plugins arrive after their frames, so names must be
         // read again. That needs a full query.
-        let external = &snapshot.transfers.external;
-        let names_change = name_used(input.controls) && external.iter().next().is_some();
-        let renamed = names_change
+        // The same applies when a channel turns out to carry CANopen.
+        let transfers = &snapshot.transfers;
+        let renamed = name_used(input.controls)
             && current
             && self
                 .shown
                 .as_ref()
-                .is_some_and(|shown| shown.external != external.revision());
+                .is_some_and(|shown| shown.names != transfers.names_revision());
+        let names_change =
+            renamed || (name_used(input.controls) && transfers.external.iter().next().is_some());
         // Time filters can become meaningful for old frames when a new clock
         // origin is published. Until origin revisions are part of the key,
         // chronological time filtering uses the full-query path.
@@ -623,7 +625,7 @@ impl ViewQuery {
         }
         self.generation += 1;
         let generation = self.generation;
-        let external = snapshot.transfers.external.revision();
+        let names = snapshot.transfers.names_revision();
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let request = QueryRequest {
@@ -659,7 +661,7 @@ impl ViewQuery {
                 self.running = Some(Running {
                     generation,
                     key,
-                    external,
+                    names,
                     cancel,
                     progress,
                     receiver,
@@ -702,7 +704,7 @@ impl ViewQuery {
                         let shown = Shown {
                             generation,
                             key: running.key,
-                            external: running.external,
+                            names: running.names,
                             result: Arc::new(result),
                             gaps,
                             finished: Instant::now(),
@@ -1107,6 +1109,38 @@ mod tests {
         assert_eq!(view.generation(), 2);
     }
 
+    /// Frames before the evidence of CANopen get their names later.
+    #[test]
+    fn a_recognized_canopen_channel_updates_a_finished_name_filter() {
+        use crate::xcp_names::tests::frame;
+        use canexus_plugin_canopen::observer::Recognizer;
+        let snapshot = archive_snapshot(100);
+        let settled = |controls: &ModeControls, view: &mut ViewQuery| {
+            settle(
+                view,
+                &snapshot,
+                0,
+                &input(controls, TraceMode::Chronological),
+            );
+            view.generation()
+        };
+        let mut named = ModeControls::default();
+        named.name = "heartbeat".into();
+        let mut unnamed = ModeControls::default();
+        unnamed.id = "1".into();
+        let (mut by_name, mut plain) = (ViewQuery::default(), ViewQuery::default());
+        let before = (settled(&named, &mut by_name), settled(&unnamed, &mut plain));
+        assert_eq!(settled(&named, &mut by_name), before.0);
+        let heartbeats = [frame(0x705, &[5], 1), frame(0x705, &[5], 2)];
+        Recognizer::default().observe(&snapshot.transfers.canopen, &heartbeats);
+        // Automatic queries keep a distance to the one before.
+        thread::sleep(AUTO_REFRESH);
+        let after = settled(&named, &mut by_name);
+        assert!(after > before.0);
+        assert_eq!(settled(&named, &mut by_name), after);
+        assert_eq!(settled(&unnamed, &mut plain), before.1);
+    }
+
     #[test]
     fn answers_of_a_plugin_update_a_finished_name_filter() {
         use crate::external_observers::{tests, Feeder};
@@ -1134,7 +1168,7 @@ mod tests {
                 );
                 if view.running.is_none() {
                     if let Some(shown) = view.shown.as_ref() {
-                        if shown.external == external.revision() {
+                        if shown.names == snapshot.transfers.names_revision() {
                             return shown.result.total_matches;
                         }
                     }
@@ -1170,7 +1204,7 @@ mod tests {
         view.running = Some(Running {
             generation: 2,
             key,
-            external: 0,
+            names: 0,
             cancel: CancelToken::new(),
             progress: Arc::default(),
             receiver,

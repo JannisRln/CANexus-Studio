@@ -14,6 +14,7 @@ use canexus_core::{
     event::Observed,
     observer::{Info, Meaning, Name, Observer, Symbol},
 };
+use canexus_plugin_canopen::observer::CanopenObserver;
 use canexus_plugin_uds::observer::UdsObserver;
 use canexus_studio::{
     design_system::components as ds,
@@ -74,6 +75,7 @@ fn visit_all<'a, R>(
     };
     let xcp = XcpObserver(view.xcp);
     let uds = UdsObserver(view.transfers.map(|log| &log.uds));
+    let canopen = CanopenObserver(view.transfers.map(|log| &log.canopen));
     let j1939 = J1939Observer {
         dbc: view.dbc,
         transfers: view.transfers,
@@ -81,7 +83,7 @@ fn visit_all<'a, R>(
     // Definitions of the project before protocols; of those, configured routes
     // before plugins the user activated, then conventional IDs, and those
     // before a whole channel.
-    let known: [&dyn Observer<'a>; 4] = [&dbc, &xcp, &uds, &j1939];
+    let known: [&dyn Observer<'a>; 5] = [&dbc, &xcp, &uds, &canopen, &j1939];
     let (first, last) = known.split_at(2);
     let externals = || {
         view.transfers
@@ -559,6 +561,38 @@ mod tests {
     }
 
     #[test]
+    fn canopen_answers_are_colored_once_the_channel_shows_canopen() {
+        let look = |events: &[Observed<CanFrame>]| {
+            let mut collector = crate::j1939_transport::TransferCollector::default();
+            collector.observe(events);
+            let view = ViewContext {
+                transfers: Some(collector.log()),
+                ..ViewContext::default()
+            };
+            let kinds: Vec<_> = events.iter().map(|event| view.row_kind(event)).collect();
+            kinds
+        };
+        let request = [0x40, 0x18, 0x10, 1, 0, 0, 0, 0];
+        let answer = frame(0x585, &[0x43, 0x18, 0x10, 1, 1, 0, 0, 0], 2);
+        let abort = frame(0x585, &[0x80, 0x18, 0x10, 1, 0, 0, 2, 6], 4);
+        assert_eq!(look(&[answer, abort]), [RowKind::Raw, RowKind::Raw]);
+        assert_eq!(
+            look(&[
+                frame(0x605, &request, 1),
+                answer,
+                frame(0x605, &request, 3),
+                abort
+            ]),
+            [
+                RowKind::Observed(Role::Request, Status::Neutral),
+                RowKind::Observed(Role::Response, Status::Good),
+                RowKind::Observed(Role::Request, Status::Neutral),
+                RowKind::Observed(Role::Response, Status::Bad),
+            ]
+        );
+    }
+
+    #[test]
     fn every_observer_can_be_switched_and_moved() {
         let transfers = TransferLog::default();
         let ids: Vec<_> = list(&[], &transfers)
@@ -567,7 +601,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [crate::dbc_observer::ID, XCP, UDS, "org.canexus.j1939"]
+            [
+                crate::dbc_observer::ID,
+                XCP,
+                UDS,
+                "org.canexus.canopen",
+                "org.canexus.j1939"
+            ]
         );
         for (index, id) in ids.iter().enumerate() {
             assert!(!ids[..index].contains(id));

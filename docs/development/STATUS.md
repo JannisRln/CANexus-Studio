@@ -1,15 +1,24 @@
 # Implementation status
 
+## DEV-025 — CANopen as an observer in the Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: every protocol uses the observer interface of the Trace); branch `claude/charming-dijkstra-xjhjuw`; PR #596. Owned scope: `canexus-plugin-canopen/src/observer.rs`, its registration in `trace_observers.rs`, the recognition in `j1939_transport.rs`, updates of name filters in `trace_query_view.rs`. REQ-TRACE-074 partial.
+- Implemented: NMT, SYNC, TIME, EMCY, PDO, SDO and heartbeat have names; a positive SDO response is green, an SDO abort and an EMCY are red ([rules and limits](DEV-025-semantic-trace.md#canopen-as-an-observer-2026-12-27), [DEV-DEC-105](DECISIONS.md)). Only channels that showed CANopen are named.
+- Tests: `observer::tests` in `canexus-plugin-canopen`, `canopen_answers_are_colored_once_the_channel_shows_canopen`, `a_recognized_canopen_channel_updates_a_finished_name_filter`.
+- Local evidence (Linux, 1.100.0): fmt check, project state, the tests of the observer in `canexus-plugin-canopen` and the `trace_query_view` tests passed; workspace Clippy and all workspace tests are still running.
+- Looked at under Xvfb with an ASC file (dark): the messages above, a block transfer and UDS on the same channel, in the views Combined and Semantic.
+- Remaining: live measurement on a real CANopen bus, native Windows check.
+
 ## DEV-025 / DEV-026 — Plugins as observers in the Trace (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: external plugins use the same interface as UDS and J1939, for example to show a positive answer in green); branch `claude/charming-dijkstra-xjhjuw`; base `3e136fad`. Owned scope: `plugin_host/trace_observer.rs`, `panel_session.rs`, `external_observers.rs`, `trace_observers.rs`, `plugin_ui.rs`, updates of name filters in `trace_query_view.rs`, `sdk/native`. REQ-TRACE-074 partial.
+- In Progress; owner/session: Claude Code session (owner request: external plugins use the same interface as UDS and J1939, for example to show a positive answer in green); branch `claude/charming-dijkstra-xjhjuw`; base `3e136fa7`, PR #596. Owned scope: `plugin_host/trace_observer.rs`, `panel_session.rs`, `external_observers.rs`, `trace_observers.rs`, `plugin_ui.rs`, updates of name filters in `trace_query_view.rs`, `sdk/native`. REQ-TRACE-074 partial.
 - Implemented: an activated panel plugin describes frames through the observer contract and is listed in the side view **Observers** ([rules and limits](DEV-025-semantic-trace.md#plugins-as-observers-2026-12-27), [DEV-DEC-104](DECISIONS.md)). The SDK has a header, the C example `trace-observer` and Rust helpers.
 - Safety: the plugin needs `receive_capture`, only reads frames and gets no access to TX. It works in the background with bounded queues; frames it did not read in time are counted and shown.
 - Tests: `plugin_trace_observers` in Core, `sdk_trace_observer_matches_answers_through_the_panel_session` with the built example, `external_observers::tests`, `a_plugin_observer_reads_the_stream_and_never_blocks_user_commands`, `answers_of_a_plugin_update_a_finished_name_filter`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build and project state passed; workspace tests with all targets 3311 passed, 0 failed, 72 ignored (last benchmarks of `canexus-signal-engine` not awaited); `sdk_preview` with the built C examples, the Python tests of the SDK and the Rust helper crate passed.
 - Looked at under Xvfb with the built example and an ASC file (dark): activated after the replay had finished, matching answers green, refused ones red, answers without a command yellow; switched off, only its own frames changed.
 - Measured (release build, cloud VM): copying a frame for plugins costs the capture worker 6 to 11 ns in batches of 16 or 256 frames and about 21 ns for a single frame. The queue holds 16,384 frames, 2.25 MiB.
-- Remaining: CANopen as an observer, live measurement on screen, native Windows check.
+- Remaining: live measurement on screen, native Windows check. CANopen: see the entry above.
 
 ## DEV-012 — Generator rows are locked when their DBC message changes (2026-12-27)
 
@@ -25,7 +34,7 @@
 - Implemented: the DBC, UDS, J1939 and XCP describe frames through `canexus_core::observer`: name, role, status, symbol and text. The topmost observer names a frame, the topmost protocol gives color and symbol. Side view **Observers** per Trace with on/off and order, saved with the view ([rules](DEV-025-semantic-trace.md#observers-2026-12-27)).
 - Tests: `observer::tests` in Core and UDS, `trace_observers::tests`, `an_observer_chooses_the_symbol_and_the_status_stays_visible`, `without_the_observer_only_the_dbc_describes_a_transfer`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3287 passed, 0 failed, 71 ignored (before merging `336e3774`). Looked at under Xvfb with an ASC file of UDS frames and a DBC (dark): UDS below and above the DBC, UDS off. Measured before the DBC became an observer: `observe` of a UDS frame takes about 60 ns instead of 11 ns for the label alone, of another ID 7 ns instead of 6 ns (release build, one million calls, cloud VM); a query needs it only for a name filter or a sort by name.
-- Remaining: CANopen, native Windows check. External plugins: see the entry above.
+- Remaining: native Windows check. External plugins and CANopen: see the entries above.
 
 ## DEV-039 — UDS requests to all ECUs (2026-12-27)
 

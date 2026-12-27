@@ -7,5 +7,6 @@ pub(crate) use canexus_core::{can, event, project_path, time, transmit, SourceId
 
 pub mod canopen;
 pub mod monitor;
+pub mod observer;
 pub mod plugin;
 pub mod runtime;
