@@ -17,6 +17,7 @@ mod demo_project;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
+mod external_observers;
 mod extra_trace;
 mod file_picker;
 mod generator_panel;
@@ -2328,7 +2329,7 @@ impl Panels<'_> {
                 *panel == Panel::ComparisonTrace,
             );
             Self::xcp_toggle(ui, trace, panel);
-            Self::observers_toggle(ui, trace, panel);
+            Self::observers_toggle(ui, trace, panel, &snapshot.transfers);
             trace.tools.find_button(ui, *panel);
             ui.separator();
             // Where the view stands: live end, pause and pages.
@@ -2422,8 +2423,13 @@ impl Panels<'_> {
     }
 
     /// Shows or hides the editor of the observers that explain the frames.
-    fn observers_toggle(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
-        let off = trace.controls.get(trace.mode).observers.disabled();
+    fn observers_toggle(
+        ui: &mut egui::Ui,
+        trace: &mut Trace,
+        panel: &Panel,
+        transfers: &j1939_transport::TransferLog,
+    ) {
+        let off = trace.controls.get(trace.mode).observers.disabled(transfers);
         let name = match off {
             0 => "Observers".to_owned(),
             off => format!("Observers ({off} off)"),
@@ -2688,7 +2694,13 @@ impl Panels<'_> {
                     .id_salt("trace-tools")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        Self::trace_settings(ui, mode, trace, panel, preset_ui);
+                        Self::trace_settings(
+                            ui,
+                            (mode, &snapshot.transfers),
+                            trace,
+                            panel,
+                            preset_ui,
+                        );
                     });
             });
         }
@@ -2710,7 +2722,7 @@ impl Panels<'_> {
 
     fn trace_settings(
         ui: &mut egui::Ui,
-        mode: TraceMode,
+        (mode, transfers): (TraceMode, &j1939_transport::TransferLog),
         trace: &mut Trace,
         panel: &Panel,
         preset_ui: PresetUi<'_>,
@@ -2740,7 +2752,7 @@ impl Panels<'_> {
         }
         if trace.observers_open {
             let mut observers = trace.controls.get(mode).observers.clone();
-            if trace_observers::show(ui, &mut observers) {
+            if trace_observers::show(ui, &mut observers, transfers) {
                 trace.controls.set_observers(observers);
                 ui.ctx().request_repaint();
             }
@@ -3241,6 +3253,7 @@ impl Panels<'_> {
                 plugin: plugin_cells,
                 xcp: &xcp,
                 observers: &observers,
+                latest: mode == TraceMode::Fixed,
                 signal_bytes: 0,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
@@ -10211,6 +10224,9 @@ impl eframe::App for App {
                 Err(error) => self.error = Some(error),
             }
         }
+        if self.plugins.observe(&snapshot.transfers.external) {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
         let raw_snapshot = snapshot.clone();
         self.spill_pager.sync(
             &mut snapshot,
@@ -15786,8 +15802,10 @@ mod tests {
         let after = wait_for_rows(&app, |s| s.oldest.is_some_and(|oldest| oldest >= boundary));
         assert!(after.retained < before.retained);
         assert_eq!(after.evicted, 0, "a discard is not an eviction");
-        assert!(after.accepted > before.accepted, "capture continues");
         assert_eq!(after.epoch, before.epoch);
+        // Capture continues. A frame counts as accepted before the history has
+        // it, so the first frame after the discard may be counted in `before`.
+        wait_for_rows(&app, |s| s.accepted > before.accepted);
 
         stop_and_join(&mut app);
         assert!(app.command_availability(id).is_some(), "still stopping");

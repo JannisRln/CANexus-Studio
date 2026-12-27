@@ -308,7 +308,7 @@ Not yet: sorting, filtering and grouping by computed values, hierarchies, settin
 Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial ([DEV-DEC-103](DECISIONS.md)). Until now the Trace knew the DBC, UDS, J1939 and XCP by their own types and in a fixed order.
 
 - **Contract** (`canexus_core::observer`): `observe` returns name, role, status and optionally a symbol of a frame, `detail` one line of text. Names are copied without heap allocation, because a sort by name asks for every frame of a recording. Text made by an observer is cut to 96 bytes.
-- **Built-in observers:** DBC (`dbc_observer.rs`), XCP (`xcp_names.rs`), UDS and ISO-TP (`canexus-plugin-uds/src/observer.rs`), J1939 (`j1939_frames.rs`). `trace_observers.rs` is the only place that lists them and combines their answers.
+- **Built-in observers:** DBC (`dbc_observer.rs`), XCP (`xcp_names.rs`), UDS and ISO-TP (`canexus-plugin-uds/src/observer.rs`), J1939 (`j1939_frames.rs`), CANopen (`canexus-plugin-canopen/src/observer.rs`, see below). `trace_observers.rs` is the only place that lists them and combines their answers.
 - **Combination:** the topmost observer that knows a frame gives the name, and the topmost that has a text gives the Interpretation. The DBC only names; role, status and symbol come from the topmost protocol. A second protocol is not asked.
 - **Colors:** good is green with a check mark, caution is the warning color, bad is red with a tinted row. A request has the accent color; transport and data are muted. The tooltip of the symbol names the observer. New: the status also applies to a frame that a DBC names.
 - **Symbols:** without a choice of the observer the Trace takes the symbol by role and status. An observer can choose one of 15 (`Symbol`); a status that is not neutral is then drawn as a small mark beside it. UDS uses this for SecurityAccess (key), TesterPresent (pulse) and ECUReset (power).
@@ -318,4 +318,31 @@ Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial
 
 Tests: `observer::tests` (Core and UDS), `trace_observers::tests`, `an_observer_chooses_the_symbol_and_the_status_stays_visible`, `without_the_observer_only_the_dbc_describes_a_transfer`. Looked at under Xvfb with an ASC file of UDS frames (dark, 1700 × 950): colors, symbols, tooltip, order, UDS off.
 
-Not yet: external plugins as observers with an example, CANopen, native Windows walkthrough.
+Not yet: native Windows walkthrough. Plugins and CANopen as observers followed on the same day, see below.
+
+## CANopen as an observer (2026-12-27)
+
+Branch `claude/charming-dijkstra-xjhjuw`, DEV-025, REQ-TRACE-074 partial. A positive SDO response is green, an SDO abort and an EMCY are red.
+
+- **When:** CANopen uses ordinary 11-bit IDs, so an ID alone proves nothing. A channel counts as CANopen after two equal heartbeats of a node in a row, a boot-up followed by a heartbeat, or an SDO request with an answer to the same object. Then its earlier frames get names too, and a finished name filter or sort by name runs again. No setting is needed; the side view switches the observer off.
+- **Frames** on the usual IDs of CiA 301: NMT commands, SYNC, TIME, EMCY, PDO 1–4, SDO, heartbeat and boot-up. The Interpretation shows the abort code, the EMCY class with the error register, or the data of an expedited transfer.
+- **Block transfers:** their data frames start with a counter that looks like a command. The capture worker therefore notes where each block transfer starts and ends; frames in between are named as such and are never green. At most 1024 per node are kept. Older SDO frames of that node are then all shown as block transfer, except aborts.
+- UDS and plugins come first in the default order, a DBC still gives the name.
+
+Limits: a block transfer that already runs when the capture starts or that continues after a capture gap is not recognized. PDOs and SDOs on configured IDs, node guarding and PDO contents need the EDS and are not named. The SDO response is not checked against its request; the CANopen Network Explorer does that.
+
+Tests: `observer::tests` in `canexus-plugin-canopen`, `canopen_answers_are_colored_once_the_channel_shows_canopen`, `a_recognized_canopen_channel_updates_a_finished_name_filter`.
+
+## Plugins as observers (2026-12-27)
+
+Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial ([DEV-DEC-104](DECISIONS.md)). A native plugin can name and judge frames like a built-in protocol, for example show an answer in green only if it belongs to the last request. Experimental, not a frozen SDK.
+
+- **Contract** (`canexus_core::plugin_host::trace_observer`): `trace_observer.describe` returns title and description, `trace_observer.observe` takes up to 64 frames and returns name, role, status, optional symbol and text per known frame. Every reply is checked and rejected as a whole. See the [native SDK README](../../sdk/native/README.md#trace-observer).
+- **Way of a frame** (`external_observers.rs`): the capture or replay worker copies it into a ring of 16384 frames, next to the J1939 transfers. The desktop passes up to 1024 frames at a time to the plugin's own worker; displayed plugin columns and clicks of the user go first. Gaps, seeks and loops of a replay reach the plugin as a restart.
+- **Answers** are kept per exact frame, at most 131072 per plugin and 16 MiB of text; the oldest go first. Views, name filter, search, sort and export read them like those of a built-in observer. A name filter or a sort by name runs again when answers arrive, at most once per second.
+- **Side view:** an active plugin appears under its title and can be switched off and moved. A warning says when it is not active, has stopped after three errors in a row, or missed frames.
+- **Fixed mode:** a row keeps the answer to the previous frame of its message until the plugin has judged the new one.
+
+Limits: a plugin activated later starts with the last 16384 frames; play a longer recording again to color it completely. Plugins end with the measurement, so its very last frames can stay without an answer. A minimized window that does not draw passes no frames. A plugin judges a frame once, so it cannot change an earlier one.
+
+SDK: `canexus_trace_observer.h`, C example `trace-observer` and `trace_observe` in the Rust helper crate.

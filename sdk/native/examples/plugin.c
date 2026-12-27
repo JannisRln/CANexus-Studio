@@ -11,6 +11,9 @@ typedef struct {
     uint64_t measurement_lease;
     uint64_t measurement_sequence;
     bool measurement_active;
+    /* Last command of the Trace observer example without an answer. */
+    uint8_t command;
+    bool waiting;
 } state;
 static state instances[16];
 static cx_instance next_id = 1;
@@ -73,6 +76,9 @@ static int action_is(const uint8_t *p, uint32_t n, const char *name) {
 #ifdef CX_EXAMPLE_TRACE
 #include "trace_view_fixture.h"
 #endif
+#ifdef CX_EXAMPLE_OBSERVER
+#include "trace_observer_fixture.h"
+#endif
 
 #ifndef CX_OMIT_INVOKE
 cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
@@ -91,6 +97,12 @@ cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
                            reply, capacity, written);
     if (action_is(action, action_len, "trace_view.rows"))
         return trace_rows(request, request_len, reply, capacity, written);
+#elif defined(CX_EXAMPLE_OBSERVER)
+    if (action_is(action, action_len, "trace_observer.describe") && !request_len)
+        return write_reply((const uint8_t *)trace_observer, sizeof trace_observer - 1,
+                           reply, capacity, written);
+    if (action_is(action, action_len, "trace_observer.observe"))
+        return trace_observe(s, request, request_len, reply, capacity, written);
 #elif CX_EXAMPLE_KIND == 1
     if (action_is(action, action_len, "sample.read") && !request_len) {
         uint8_t bytes[9];

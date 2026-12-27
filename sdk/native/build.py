@@ -22,6 +22,9 @@ EXAMPLES = {
     "trace-view": ("panel", True, [
         ("trace_view.describe", "Describe Trace Views", 0, 4096),
         ("trace_view.rows", "Compute Trace columns", 8192, 65536)], 2),
+    "trace-observer": ("panel", True, [
+        ("trace_observer.describe", "Describe Trace observer", 0, 4096),
+        ("trace_observer.observe", "Explain Trace frames", 8192, 65536)], 2),
     "format": ("format", False, [
         ("format.encode", "Encode bytes", 4096, 4096),
         ("format.decode", "Decode bytes", 4096, 4096)], 1),
@@ -85,6 +88,8 @@ def build(example, destination):
             defines += "#define CX_EXAMPLE_MEASUREMENT 1\n"
         if example == "trace-view":
             defines += "#define CX_EXAMPLE_TRACE 1\n"
+        if example == "trace-observer":
+            defines += "#define CX_EXAMPLE_OBSERVER 1\n"
         if example == "fault-symbol":
             defines += "#define CX_OMIT_INVOKE 1\n"
         (work / "descriptor.h").write_text(

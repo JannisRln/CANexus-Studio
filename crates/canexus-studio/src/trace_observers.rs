@@ -14,6 +14,7 @@ use canexus_core::{
     event::Observed,
     observer::{Info, Meaning, Name, Observer, Symbol},
 };
+use canexus_plugin_canopen::observer::CanopenObserver;
 use canexus_plugin_uds::observer::UdsObserver;
 use canexus_studio::{
     design_system::components as ds,
@@ -22,14 +23,21 @@ use canexus_studio::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::j1939_transport::TransferLog;
 use crate::{
-    dbc_observer::DbcObserver, j1939_frames::J1939Observer, trace_format::ViewContext,
-    trace_profile::bounded, trace_style::RowKind, xcp_names::XcpObserver,
+    dbc_observer::DbcObserver,
+    external_observers::{External, ExternalObserver},
+    j1939_frames::J1939Observer,
+    trace_format::ViewContext,
+    trace_profile::bounded,
+    trace_style::RowKind,
+    xcp_names::XcpObserver,
 };
 
 /// Most saved settings per view; bounds the saved layout.
 const MAX_SETTINGS: usize = 64;
-const MAX_ID: usize = 128;
+/// A plugin ID with the prefix of its observer.
+const MAX_ID: usize = 160;
 
 /// Setting of one observer. Its position is its priority.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -67,29 +75,51 @@ fn visit_all<'a, R>(
     };
     let xcp = XcpObserver(view.xcp);
     let uds = UdsObserver(view.transfers.map(|log| &log.uds));
+    let canopen = CanopenObserver(view.transfers.map(|log| &log.canopen));
     let j1939 = J1939Observer {
         dbc: view.dbc,
         transfers: view.transfers,
     };
     // Definitions of the project before protocols; of those, configured routes
-    // before conventional IDs, and those before a whole channel.
-    let known: [&dyn Observer<'a>; 4] = [&dbc, &xcp, &uds, &j1939];
+    // before plugins the user activated, then conventional IDs, and those
+    // before a whole channel.
+    let known: [&dyn Observer<'a>; 5] = [&dbc, &xcp, &uds, &canopen, &j1939];
+    let (first, last) = known.split_at(2);
+    let externals = || {
+        view.transfers
+            .into_iter()
+            .flat_map(|log| log.external.iter())
+            .map(|external| ExternalObserver {
+                external,
+                latest: view.latest,
+            })
+    };
     let settings = view.observers;
     for setting in settings {
-        let observer = known.iter().find(|known| known.info().id == setting.id);
-        if let Some(found) = observer.and_then(|observer| visit(*observer, setting.enabled)) {
-            return Some(found);
+        let found = if let Some(observer) = known.iter().find(|one| one.info().id == setting.id) {
+            visit(*observer, setting.enabled)
+        } else {
+            externals()
+                .find(|one| one.external.id() == setting.id)
+                .and_then(|observer| visit(&observer, setting.enabled))
+        };
+        if found.is_some() {
+            return found;
         }
     }
-    for observer in known {
+    let mut unset = |observer: &dyn Observer<'a>| {
         let id = observer.info().id;
-        if !settings.iter().any(|setting| setting.id == id) {
-            if let Some(found) = visit(observer, true) {
-                return Some(found);
-            }
+        if settings.iter().any(|setting| setting.id == id) {
+            None
+        } else {
+            visit(observer, true)
         }
-    }
-    None
+    };
+    first
+        .iter()
+        .find_map(|observer| unset(*observer))
+        .or_else(|| externals().find_map(|observer| unset(&observer)))
+        .or_else(|| last.iter().find_map(|observer| unset(*observer)))
 }
 
 /// Calls `visit` for the observers that describe `event`, by priority: those
@@ -158,9 +188,10 @@ pub(crate) fn look<'a>(view: &ViewContext<'a>, event: &Observed<CanFrame>) -> Lo
 }
 
 /// Every observer by priority and whether these settings use it.
-fn list(settings: &[Setting]) -> Vec<(Info<'_>, bool)> {
+fn list<'a>(settings: &'a [Setting], transfers: &'a TransferLog) -> Vec<(Info<'a>, bool)> {
     let view = ViewContext {
         observers: settings,
+        transfers: Some(transfers),
         ..ViewContext::default()
     };
     let mut found = Vec::new();
@@ -189,12 +220,15 @@ impl Settings {
     }
 
     /// Number of available observers this view does not use.
-    pub(crate) fn disabled(&self) -> usize {
-        list(self).iter().filter(|(_, enabled)| !enabled).count()
+    pub(crate) fn disabled(&self, transfers: &TransferLog) -> usize {
+        list(self, transfers)
+            .iter()
+            .filter(|(_, enabled)| !enabled)
+            .count()
     }
 
-    fn apply(&mut self, shown: &[(Info<'_>, bool)]) {
-        let default = list(&[]);
+    fn apply(&mut self, shown: &[(Info<'_>, bool)], transfers: &TransferLog) {
+        let default = list(&[], transfers);
         let unavailable: Vec<Setting> = self
             .iter()
             .filter(|setting| !shown.iter().any(|(info, _)| info.id == setting.id))
@@ -218,21 +252,26 @@ impl Settings {
     /// Switches the observer with this ID on or off.
     #[cfg(test)]
     pub(crate) fn set_enabled(&mut self, id: &str, enabled: bool) {
+        self.set_enabled_in(id, enabled, &TransferLog::default());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_enabled_in(&mut self, id: &str, enabled: bool, transfers: &TransferLog) {
         let current = self.clone();
-        let mut shown = list(&current);
+        let mut shown = list(&current, transfers);
         for (info, used) in &mut shown {
             if info.id == id {
                 *used = enabled;
             }
         }
-        self.apply(&shown);
+        self.apply(&shown, transfers);
     }
 }
 
 /// Editor of the settings; returns whether they changed.
-pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings, transfers: &TransferLog) -> bool {
     let current = settings.clone();
-    let mut shown = list(&current);
+    let mut shown = list(&current, transfers);
     let mut moved = None;
     let mut changed = false;
     let last = shown.len().saturating_sub(1);
@@ -263,6 +302,10 @@ pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
                     .changed();
             });
             ui.label(egui::RichText::new(info.description).small().weak());
+            let external = transfers.external.iter().find(|one| one.id() == info.id);
+            if let Some(note) = external.and_then(External::note) {
+                ds::status(ui, ds::StatusKind::Warning, &note);
+            }
         });
         ui.add_space(4.0);
     }
@@ -271,7 +314,7 @@ pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         changed = true;
     }
     if changed {
-        settings.apply(&shown);
+        settings.apply(&shown, transfers);
     }
     ds::note(
         ui,
@@ -304,7 +347,7 @@ mod tests {
             RowKind::Observed(Role::Response, Status::Good)
         );
         let settings = off(UDS);
-        assert_eq!(settings.disabled(), 1);
+        assert_eq!(settings.disabled(&TransferLog::default()), 1);
         let view = ViewContext {
             observers: &settings,
             ..view
@@ -334,9 +377,10 @@ mod tests {
         };
         assert_eq!(name(&settings), "demo_ecu DAQ");
         let current = settings.clone();
-        let mut shown = list(&current);
+        let transfers = TransferLog::default();
+        let mut shown = list(&current, &transfers);
         shown.swap(1, 2);
-        settings.apply(&shown);
+        settings.apply(&shown, &TransferLog::default());
         assert!(name(&settings).starts_with("UDS "));
         settings.set_enabled(UDS, false);
         assert_eq!(name(&settings), "demo_ecu DAQ");
@@ -395,9 +439,10 @@ mod tests {
         // Above the DBC, a protocol also gives the name.
         let mut settings = Settings::default();
         let current = Settings::default();
-        let mut listed = list(&current);
+        let transfers = TransferLog::default();
+        let mut listed = list(&current, &transfers);
         listed.swap(0, 2);
-        settings.apply(&listed);
+        settings.apply(&listed, &TransferLog::default());
         let moved = ViewContext {
             observers: &settings,
             ..view
@@ -471,7 +516,7 @@ mod tests {
         for before in [Settings::default(), off(UDS)] {
             let mut settings = before.clone();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert!(!show(ui, &mut settings));
+                assert!(!show(ui, &mut settings, &TransferLog::default()));
             });
             output.textures_delta.clear();
             assert_eq!(settings, before);
@@ -503,7 +548,11 @@ mod tests {
             },
         ]);
         assert_eq!(restored.len(), 2);
-        assert_eq!(restored.disabled(), 1, "only available ones count");
+        assert_eq!(
+            restored.disabled(&TransferLog::default()),
+            1,
+            "only available ones count"
+        );
         restored.set_enabled(XCP, true);
         assert!(restored.contains(&foreign));
         let text = serde_json::to_string(&restored[..]).unwrap();
@@ -512,15 +561,57 @@ mod tests {
     }
 
     #[test]
+    fn canopen_answers_are_colored_once_the_channel_shows_canopen() {
+        let look = |events: &[Observed<CanFrame>]| {
+            let mut collector = crate::j1939_transport::TransferCollector::default();
+            collector.observe(events);
+            let view = ViewContext {
+                transfers: Some(collector.log()),
+                ..ViewContext::default()
+            };
+            let kinds: Vec<_> = events.iter().map(|event| view.row_kind(event)).collect();
+            kinds
+        };
+        let request = [0x40, 0x18, 0x10, 1, 0, 0, 0, 0];
+        let answer = frame(0x585, &[0x43, 0x18, 0x10, 1, 1, 0, 0, 0], 2);
+        let abort = frame(0x585, &[0x80, 0x18, 0x10, 1, 0, 0, 2, 6], 4);
+        assert_eq!(look(&[answer, abort]), [RowKind::Raw, RowKind::Raw]);
+        assert_eq!(
+            look(&[
+                frame(0x605, &request, 1),
+                answer,
+                frame(0x605, &request, 3),
+                abort
+            ]),
+            [
+                RowKind::Observed(Role::Request, Status::Neutral),
+                RowKind::Observed(Role::Response, Status::Good),
+                RowKind::Observed(Role::Request, Status::Neutral),
+                RowKind::Observed(Role::Response, Status::Bad),
+            ]
+        );
+    }
+
+    #[test]
     fn every_observer_can_be_switched_and_moved() {
-        let ids: Vec<_> = list(&[]).iter().map(|(info, _)| info.id).collect();
+        let transfers = TransferLog::default();
+        let ids: Vec<_> = list(&[], &transfers)
+            .iter()
+            .map(|(info, _)| info.id)
+            .collect();
         assert_eq!(
             ids,
-            [crate::dbc_observer::ID, XCP, UDS, "org.canexus.j1939"]
+            [
+                crate::dbc_observer::ID,
+                XCP,
+                UDS,
+                "org.canexus.canopen",
+                "org.canexus.j1939"
+            ]
         );
         for (index, id) in ids.iter().enumerate() {
             assert!(!ids[..index].contains(id));
-            assert_eq!(off(id).disabled(), 1);
+            assert_eq!(off(id).disabled(&TransferLog::default()), 1);
         }
     }
 }

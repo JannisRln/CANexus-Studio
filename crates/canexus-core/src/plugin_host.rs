@@ -6,6 +6,7 @@
 pub mod capture;
 pub mod catalog;
 pub mod panel;
+pub mod trace_observer;
 pub mod trace_view;
 pub mod wire;
 

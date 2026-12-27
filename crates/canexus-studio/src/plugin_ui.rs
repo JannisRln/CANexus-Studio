@@ -33,6 +33,7 @@ use std::{
 };
 
 use crate::{
+    external_observers::{Externals, Feeder},
     service_link::{LiveService, ServiceLink},
     trace_values::SharedValues,
 };
@@ -378,7 +379,7 @@ fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
                         "Unapproved"
                     },
                     if eligible && reads_frames {
-                        "Panel or Trace View, reads displayed Trace frames"
+                        "Panel, Trace View or observer, reads Trace frames"
                     } else if eligible {
                         "Command-only panel"
                     } else {
@@ -547,6 +548,9 @@ struct ActivePanel {
     queued: Option<(Operation, Option<(String, String)>)>,
     rows_at: Option<Instant>,
     rows_view: Option<String>,
+    /// Passes the frames of the stream to the plugin's Trace observer. Like a
+    /// row request, this is no user operation.
+    feeder: Feeder,
 }
 
 impl ActivePanel {
@@ -566,13 +570,46 @@ impl ActivePanel {
             queued: None,
             rows_at: None,
             rows_view: None,
+            feeder: Feeder::default(),
         }
     }
 
     /// Whether a user operation is outstanding.
     fn busy(&self) -> bool {
         self.queued.is_some()
-            || (self.computing.is_none() && self.session.as_ref().is_some_and(Session::busy))
+            || (!self.in_background() && self.session.as_ref().is_some_and(Session::busy))
+    }
+
+    fn observer_problem(&self) -> Option<String> {
+        let observer = &self.snapshot.as_ref()?.trace_observer;
+        let error = observer.as_ref().err()?;
+        Some(format!("Trace observer not available: {error:?}"))
+    }
+
+    /// Whether the session works on something the user did not ask for.
+    fn in_background(&self) -> bool {
+        self.computing.is_some() || self.feeder.waiting()
+    }
+
+    /// Passes the next frames to the plugin's observer. Returns whether its
+    /// answer is outstanding.
+    fn observe(&mut self, log: &Externals) -> bool {
+        let Some(session) = self.session.as_mut().filter(|session| !session.busy()) else {
+            return self.feeder.waiting();
+        };
+        let Some(descriptor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.trace_observer.as_ref().ok()?.as_ref())
+        else {
+            return false;
+        };
+        if let Some(operation) = self.feeder.request(log, descriptor.info()) {
+            if session.submit(operation).is_err() {
+                self.feeder.cancel();
+            }
+        }
+        self.feeder.waiting()
     }
 
     /// Ask for the values of the frames the Traces show, one view at a time
@@ -646,6 +683,16 @@ impl ActivePanel {
                 }
                 return true;
             }
+            if self.feeder.waiting() && !update.closed {
+                self.feeder.finish(match update.result {
+                    Ok(_) => update.observed.ok_or_else(|| "No answer".to_owned()),
+                    Err(error) => Err(format!("{error:?}")),
+                });
+                if let Some((operation, reply)) = self.queued.take() {
+                    self.submit(operation, reply);
+                }
+                return true;
+            }
             // The command may have changed how the plugin computes values.
             values.borrow_mut().invalidate(id);
             if let Some(snapshot) = update.snapshot {
@@ -689,7 +736,7 @@ impl ActivePanel {
                     }
                     self.message = None;
                 }
-                Ok(None) => self.message = None,
+                Ok(None) => self.message = self.observer_problem(),
                 Err(error) => {
                     let message = format!("{error:?}");
                     if let Some(id) = origin.filter(|_| !update.closed) {
@@ -718,7 +765,7 @@ impl ActivePanel {
         }
         .filter(|view| view.starts_with("dock-"))
         .map(str::to_owned);
-        if self.computing.is_some() && self.queued.is_none() {
+        if self.in_background() && self.queued.is_none() {
             self.queued = Some((operation, reply));
             return;
         }
@@ -1316,6 +1363,16 @@ impl PluginUi {
         outstanding
     }
 
+    /// Lets the active plugins with a Trace observer read the frames of `log`.
+    /// Returns whether the caller should look again soon.
+    pub(crate) fn observe(&mut self, log: &Externals) -> bool {
+        let mut outstanding = false;
+        for panel in self.active.values_mut() {
+            outstanding |= panel.observe(log);
+        }
+        outstanding
+    }
+
     /// Explicit user request for a checked Trace View context action. The
     /// reply is reported through [`Self::trace_action_reply`].
     pub(crate) fn invoke_trace_action(&mut self, plugin: &str, view: &str, action: &str) -> bool {
@@ -1596,7 +1653,7 @@ impl PluginUi {
         if let Some(message) = &self.message {
             ds::status(ui, StatusKind::Error, message);
         }
-        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No transmit permission or capture subscription is available here. A plugin that declares receive_capture can read the frames shown in Traces that use its view.");
+        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No transmit permission or capture subscription is available here. A plugin that declares receive_capture can read the frames shown in Traces that use its view and, as a Trace observer, all frames of the measurement or replay.");
         ds::search_field(
             ui,
             "plugin-search",
@@ -2443,32 +2500,29 @@ mod tests {
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
     }
 
-    #[test]
-    fn plugin_columns_need_no_extra_consent_and_never_block_user_commands() {
-        use canexus_core::{
-            can::{CanFrameFlags, CanId},
-            event::{ChannelId, EventDirection, RawEventId},
-            plugin_host::CONTRACT_VERSION,
-            time::{
-                ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality,
-                TimestampResolution,
-            },
-            SourceId,
-        };
-        use std::{fs, process::Command};
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        event::{ChannelId, EventDirection, RawEventId},
+        plugin_host::CONTRACT_VERSION,
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+        SourceId,
+    };
 
-        fn until(manager: &mut PluginUi, ctx: &egui::Context, done: impl Fn(&PluginUi) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                manager.poll(ctx);
-                if done(manager) {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "no response");
-                thread::sleep(Duration::from_millis(2));
+    fn until(manager: &mut PluginUi, ctx: &egui::Context, done: impl Fn(&PluginUi) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            manager.poll(ctx);
+            if done(manager) {
+                return;
             }
+            assert!(Instant::now() < deadline, "no response");
+            thread::sleep(Duration::from_millis(2));
         }
-        let frame = |sequence| Observed {
+    }
+    fn frame(id: u16, sequence: u64) -> Observed<CanFrame> {
+        Observed {
             id: RawEventId {
                 source: SourceId::new(1),
                 sequence,
@@ -2483,13 +2537,21 @@ mod tests {
             ),
             direction: EventDirection::Rx,
             value: CanFrame::new(
-                CanId::standard(0x100).unwrap(),
+                CanId::standard(id).unwrap(),
                 CanFrameFlags::CLASSIC,
                 2,
                 &[3, 4],
             )
             .unwrap(),
-        };
+        }
+    }
+
+    /// Compiles the native fixture, installs and activates it.
+    fn activated(
+        fixture: &str,
+        actions: serde_json::Value,
+    ) -> (tempfile::TempDir, PluginUi, egui::Context) {
+        use std::{fs, process::Command};
 
         let base = tempfile::tempdir().unwrap();
         let [checkout, package, stage, build] =
@@ -2514,7 +2576,8 @@ mod tests {
             .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
             .arg(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../canexus-plugin-native/tests/fixtures/trace_rows.rs"),
+                    .join("../canexus-plugin-native/tests/fixtures")
+                    .join(fixture),
             )
             .arg("-o")
             .arg(&library)
@@ -2538,11 +2601,7 @@ mod tests {
                 "read_capture_health": false,
                 "receive_capture": true
             },
-            "actions": [
-                {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
-                {"id": "trace_view.rows", "title": "Trace values", "max_request_bytes": 8192, "max_reply_bytes": 65536},
-                {"id": "about", "title": "About", "max_request_bytes": 0, "max_reply_bytes": 16}
-            ],
+            "actions": actions,
             "artifacts": [{
                 "target": match target {
                     Target::LinuxX86_64 => "linux-x86_64",
@@ -2577,24 +2636,40 @@ mod tests {
         manager.start_scan();
         until(&mut manager, &ctx, |manager| manager.job.is_none());
         assert!(manager.rows[0].activatable, "{}", manager.rows[0].status);
-        let request = |sequences: &[u64]| {
-            vec![RowRequest {
-                plugin: "example.echo".into(),
-                view: "values".into(),
-                rows: sequences.iter().map(|&sequence| frame(sequence)).collect(),
-            }]
-        };
         manager.consent = true;
         manager.activate(pin);
         until(&mut manager, &ctx, |manager| {
             !manager.active["example.echo"].busy()
         });
+        (base, manager, ctx)
+    }
+
+    #[test]
+    fn plugin_columns_need_no_extra_consent_and_never_block_user_commands() {
+        let (_base, mut manager, ctx) = activated(
+            "trace_rows.rs",
+            serde_json::json!([
+                {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "trace_view.rows", "title": "Trace values", "max_request_bytes": 8192, "max_reply_bytes": 65536},
+                {"id": "about", "title": "About", "max_request_bytes": 0, "max_reply_bytes": 16}
+            ]),
+        );
+        let request = |sequences: &[u64]| {
+            vec![RowRequest {
+                plugin: "example.echo".into(),
+                view: "values".into(),
+                rows: sequences
+                    .iter()
+                    .map(|&sequence| frame(0x100, sequence))
+                    .collect(),
+            }]
+        };
         let view = manager.trace_catalogs()[0].views()[0].clone();
         let values = manager.trace_values();
         assert!(values
             .borrow()
             .cells("example.echo", &view)
-            .wanted(&frame(1)));
+            .wanted(&frame(0x100, 1)));
         assert!(values.borrow().problem("example.echo").is_none());
         assert!(manager.request_rows(&request(&[1, 2])));
         // Computing is no user operation; a click meanwhile is kept.
@@ -2615,7 +2690,10 @@ mod tests {
             let values = manager.trace_values();
             let values = values.borrow();
             let cells = values.cells("example.echo", &view);
-            (cells.text(0, &frame(1)), cells.text(1, &frame(1)))
+            (
+                cells.text(0, &frame(0x100, 1)),
+                cells.text(1, &frame(0x100, 1)),
+            )
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         while shown(&manager).0 != "7" {
@@ -2636,6 +2714,91 @@ mod tests {
             .trace_values()
             .borrow()
             .cells("example.echo", &view)
-            .wanted(&frame(9)));
+            .wanted(&frame(0x100, 9)));
+    }
+
+    #[test]
+    fn a_plugin_observer_reads_the_stream_and_never_blocks_user_commands() {
+        use crate::{
+            j1939_transport::TransferCollector, trace_format::ViewContext, trace_style::RowKind,
+        };
+        use canexus_core::observer::{Role, Status};
+
+        let (_base, mut manager, ctx) = activated(
+            "trace_observer.rs",
+            serde_json::json!([
+                {"id": "trace_observer.describe", "title": "Trace observer", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "trace_observer.observe", "title": "Trace frames", "max_request_bytes": 8192, "max_reply_bytes": 65536},
+                {"id": "about", "title": "About", "max_request_bytes": 0, "max_reply_bytes": 16}
+            ]),
+        );
+        assert!(manager.trace_catalogs().is_empty());
+        let mut stream = TransferCollector::default();
+        let transfers = stream.log().clone();
+        let settle = |manager: &mut PluginUi| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while manager.observe(&transfers.external) {
+                assert!(!manager.active["example.echo"].busy());
+                manager.poll(&ctx);
+                assert!(Instant::now() < deadline, "no answer");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let kind = |event: &Observed<CanFrame>| {
+            ViewContext {
+                transfers: Some(&transfers),
+                ..ViewContext::default()
+            }
+            .row_kind(event)
+        };
+        let echo = |status| RowKind::Observed(Role::Response, status);
+
+        // The question and its answer are further apart than one native call.
+        let mut events = vec![frame(0x100, 0)];
+        events.extend((1..200).map(|at| frame(0x200, at)));
+        events.extend([frame(0x101, 200), frame(0x101, 201)]);
+        stream.observe(&events);
+        settle(&mut manager);
+        assert_eq!(kind(&events[0]), echo(Status::Neutral));
+        assert_eq!(kind(&events[1]), RowKind::Raw);
+        assert_eq!(kind(&events[200]), echo(Status::Good));
+        assert_eq!(kind(&events[201]), echo(Status::Bad));
+
+        // A gap between question and answer, then a click during the work.
+        let [question, answer] = [frame(0x100, 300), frame(0x101, 310)];
+        stream.observe(&[question]);
+        stream.note_gap();
+        stream.observe(&[answer]);
+        assert!(manager.observe(&transfers.external));
+        manager.active.get_mut("example.echo").unwrap().submit(
+            Operation::Create {
+                view: "missing".into(),
+                panel: "missing".into(),
+            },
+            None,
+        );
+        assert!(manager.active["example.echo"].busy());
+        until(&mut manager, &ctx, |manager| {
+            !manager.active["example.echo"].busy()
+        });
+        assert!(manager.active["example.echo"].message.is_some());
+        settle(&mut manager);
+        assert_eq!(kind(&question), echo(Status::Neutral));
+        assert_eq!(kind(&answer), echo(Status::Bad));
+
+        // Repeated errors stop the observer, not the plugin.
+        for at in 400..410 {
+            stream.observe(&[frame(0x666, at)]);
+            settle(&mut manager);
+        }
+        let note = |manager: &PluginUi| {
+            assert_eq!(manager.active.len(), 1);
+            let external = transfers.external.iter().next().unwrap();
+            external.note().unwrap()
+        };
+        assert!(note(&manager).contains("Stopped after repeated errors"));
+        assert!(note(&manager).contains("3 frames"));
+        manager.active.clear();
+        assert_eq!(kind(&events[200]), echo(Status::Good), "answers stay");
     }
 }

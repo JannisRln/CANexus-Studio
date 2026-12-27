@@ -24,6 +24,7 @@ use canexus_core::{
     },
     SourceId,
 };
+use canexus_plugin_canopen::observer::{Networks, Recognizer};
 use eframe::egui;
 
 use crate::{
@@ -241,9 +242,20 @@ pub(crate) struct TransferLog {
     j1939: Arc<Mutex<Links>>,
     nodes: Nodes,
     pub(crate) uds: crate::uds_capture::Completions,
+    /// The channels that carry CANopen.
+    pub(crate) canopen: Networks,
+    /// What the observers of plugins say about the frames.
+    pub(crate) external: crate::external_observers::Externals,
 }
 
 impl TransferLog {
+    /// Changes when frames that are already stored may get other names.
+    pub(crate) fn names_revision(&self) -> u64 {
+        self.external
+            .revision()
+            .wrapping_add(self.canopen.revision())
+    }
+
     fn links(&self) -> MutexGuard<'_, Links> {
         self.j1939.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -360,6 +372,7 @@ fn log_interrupted(route: &Route, log: &TransferLog) {
 #[derive(Default)]
 pub(crate) struct TransferCollector {
     log: TransferLog,
+    canopen: Recognizer,
     /// A route had an unfinished transfer after the last call.
     pending: bool,
     loss: u64,
@@ -373,6 +386,8 @@ impl TransferCollector {
     /// Consumes ordered frames. Call it before views can see them, because a
     /// running filter evaluates each frame only once.
     pub(crate) fn observe(&mut self, events: &[Observed<CanFrame>]) {
+        self.log.external.push(events);
+        self.canopen.observe(&self.log.canopen, events);
         // 11-bit identifiers alone take the lock only while a transfer waits.
         if !self.pending && !events.iter().any(|event| event.value.id().is_extended()) {
             return;
@@ -418,6 +433,8 @@ impl TransferCollector {
 
     /// Frames are missing at this position.
     pub(crate) fn note_gap(&mut self) {
+        self.log.external.interrupt();
+        self.canopen.interrupt(&self.log.canopen);
         for route in self.log.nodes.lock().iter_mut() {
             if route.note_loss() {
                 log_interrupted(route, &self.log);
@@ -427,6 +444,8 @@ impl TransferCollector {
 
     /// Forgets transfers in progress and all nodes after a position jump.
     pub(crate) fn restart(&mut self) {
+        self.log.external.interrupt();
+        self.canopen.interrupt(&self.log.canopen);
         self.log.nodes.lock().clear();
     }
 }

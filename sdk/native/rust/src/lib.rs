@@ -216,6 +216,28 @@ pub fn trace_rows(request: &[u8]) -> Result<(&str, CaptureChunk<'_>), Error> {
     Ok((view, chunk))
 }
 
+/// Frames of one `trace_observer.observe` request.
+pub const MAX_OBSERVED_FRAMES: u32 = 64;
+
+/// Split a `trace_observer.observe` request into its CAN frames and whether
+/// they restart the stream. After a restart, forget everything remembered from
+/// earlier frames.
+pub fn trace_observe(request: &[u8]) -> Result<(bool, CaptureChunk<'_>), Error> {
+    let (flags, chunk) = request
+        .split_first_chunk::<4>()
+        .ok_or(Error::InvalidArgument)?;
+    let restart = match u32::from_le_bytes(*flags) {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let chunk = CaptureChunk::parse(chunk)?;
+    if chunk.transport != Transport::Can || chunk.count > MAX_OBSERVED_FRAMES {
+        return Err(Error::InvalidArgument);
+    }
+    Ok((restart, chunk))
+}
+
 /// Typed view of a single event and its immutable payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Event<'a> {
@@ -317,6 +339,26 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(trace_rows(&bytes[..len]).is_err());
         }
+    }
+
+    #[test]
+    fn opens_trace_observer_requests() {
+        let request = |flags: u32, transport| {
+            let mut bytes = flags.to_le_bytes().to_vec();
+            bytes.extend(chunk(transport, &[42]));
+            bytes
+        };
+        for (flags, restart) in [(0, false), (1, true)] {
+            let bytes = request(flags, 1);
+            let (found, frames) = trace_observe(&bytes).unwrap();
+            assert_eq!(found, restart);
+            assert_eq!(frames.events().next().unwrap().payload(), &[42]);
+            for len in 0..bytes.len() {
+                assert!(trace_observe(&bytes[..len]).is_err());
+            }
+        }
+        assert!(trace_observe(&request(2, 1)).is_err());
+        assert!(trace_observe(&request(0, 2)).is_err());
     }
 
     #[test]
