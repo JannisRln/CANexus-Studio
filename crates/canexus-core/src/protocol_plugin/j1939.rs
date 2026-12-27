@@ -10,6 +10,7 @@ pub mod exchange;
 pub mod live;
 pub mod network;
 pub mod request;
+pub mod route;
 pub mod sim;
 
 use self::{
@@ -34,8 +35,8 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_millis(1250);
 /// Most source frames recorded for one transfer. A complete transfer has at
 /// most 255 data frames, but CTS holds and rewinds have no protocol limit.
 pub const MAX_TRANSFER_FRAMES: usize = 1024;
-const TP_CM: u32 = 0xec00;
-const TP_DT: u32 = 0xeb00;
+pub(crate) const TP_CM: u32 = 0xec00;
+pub(crate) const TP_DT: u32 = 0xeb00;
 const ADDRESS_CLAIM: u32 = 0xee00;
 const REQUEST: u32 = 0xea00;
 const DM1: u32 = 0xfeca;

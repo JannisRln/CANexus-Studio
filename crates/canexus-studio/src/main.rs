@@ -3792,7 +3792,7 @@ for candidate in rows.iter().filter(|candidate| {
                                     ui.close();
                                 }
                                 if let Some(request) = trace_signals::add_message_menu(
-                                    ui, &measurement_widgets, event, dbc,
+                                    ui, &measurement_widgets, event, dbc, view.transfers,
                                 ) {
                                     trace.add_to_widget = Some(request);
                                     ui.close();

@@ -332,6 +332,18 @@ pub enum SampleProvenance {
         /// Original receive/transmit direction.
         direction: EventDirection,
     },
+    /// DBC decoding from a message of several CAN frames (J1939-21).
+    J1939Transfer {
+        /// Source-local sequence identity of the last frame.
+        event_id: RawEventId,
+        /// Original logical channel.
+        channel: ChannelId,
+        /// Identifier that names the message with its sender and destination.
+        /// No frame carried it.
+        message: CanId,
+        /// Direction of the last frame.
+        direction: EventDirection,
+    },
     /// XCP DAQ data from a validated received DTO.
     XcpDaq {
         /// Original captured event.
@@ -372,6 +384,7 @@ impl SampleProvenance {
     pub fn can_event_id(self) -> Option<RawEventId> {
         match self {
             Self::CanFrame { event_id, .. }
+            | Self::J1939Transfer { event_id, .. }
             | Self::XcpDaq { event_id, .. }
             | Self::XcpPoll { event_id, .. } => Some(event_id),
             Self::External { .. } => None,
@@ -408,6 +421,26 @@ impl MeasurementObservation {
             reading,
         }
     }
+
+    /// A reading of the J1939 message `message` that `last` completed.
+    #[must_use]
+    pub fn from_transfer(
+        last: &Observed<CanFrame>,
+        message: CanId,
+        reading: MeasurementReading,
+    ) -> Self {
+        Self {
+            timestamp: last.timestamp,
+            uncertainty_ns: None,
+            provenance: SampleProvenance::J1939Transfer {
+                event_id: last.id,
+                channel: last.channel,
+                message,
+                direction: last.direction,
+            },
+            reading,
+        }
+    }
 }
 
 /// A borrowed, qualified observation; no per-sample key allocation.
@@ -437,6 +470,12 @@ impl<'a> MeasurementSample<'a> {
             (
                 MeasurementObjectKey::Dbc(object),
                 SampleProvenance::CanFrame {
+                    event_id,
+                    channel,
+                    message,
+                    ..
+                }
+                | SampleProvenance::J1939Transfer {
                     event_id,
                     channel,
                     message,

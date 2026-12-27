@@ -884,14 +884,35 @@ fn widget_menu(
     request
 }
 
+/// The message whose signals `event` shows, and the identifier that a widget
+/// binds: for a complete multi-frame message not that of the last frame.
+pub(crate) fn bindable_message<'a>(
+    slots: &'a [DbcSlot],
+    transfers: Option<&TransferLog>,
+    event: &Observed<CanFrame>,
+) -> Option<(&'a DbcSlot, &'a DbcMessageRef, CanId)> {
+    let transfer = crate::j1939_transport::shown_transfer(slots, transfers, event)
+        .filter(|transfer| transfer.completed_by(event).is_some());
+    if let Some(transfer) = transfer {
+        if let Some((slot, message)) = transfer.message(slots) {
+            return Some((slot, message, transfer.can_id(message)?));
+        }
+    }
+    let id = event.value.id();
+    let (slot, message) = find_message(slots, event.channel, id)?;
+    Some((slot, message, id))
+}
+
 /// Menu of a frame row: choose a widget, then one signal or all of them.
 pub(crate) fn add_message_menu(
     ui: &mut egui::Ui,
     widgets: &MeasurementWidgets,
     event: &Observed<CanFrame>,
     slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
 ) -> Option<AddRequest> {
-    let (_, found) = find_message(slots, event.channel, event.value.id())?;
+    let (slot, found, id) = bindable_message(slots, transfers, event)?;
+    let target = |name: &str| definition_target(slot, found, event, name);
     let names: Vec<&str> = found
         .message
         .signals
@@ -901,7 +922,7 @@ pub(crate) fn add_message_menu(
     if names.is_empty() {
         return None;
     }
-    widget_menu(ui, widgets, event.value.id(), |ui, label| {
+    widget_menu(ui, widgets, id, |ui, label| {
         let mut chosen = None;
         ui.menu_button(label, |ui| {
             egui::ScrollArea::vertical()
@@ -909,19 +930,14 @@ pub(crate) fn add_message_menu(
                 .show(ui, |ui| {
                     for name in &names {
                         if ui.button(*name).clicked() {
-                            chosen = Some(signal_target(event, slots, name).into_iter().collect());
+                            chosen = Some(target(name).into_iter().collect());
                         }
                     }
                 });
             if names.len() > 1 {
                 ui.separator();
                 if ui.button(format!("All {} signals", names.len())).clicked() {
-                    chosen = Some(
-                        names
-                            .iter()
-                            .filter_map(|name| signal_target(event, slots, name))
-                            .collect(),
-                    );
+                    chosen = Some(names.iter().filter_map(|name| target(name)).collect());
                 }
             }
         });
@@ -1237,10 +1253,34 @@ pub(crate) fn draw_children(
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
                 if is_transferred {
-                    // The signal belongs to no single CAN identifier, so it
-                    // cannot be added to a filter or widget.
+                    // A filter tests single frames, so the signal cannot be
+                    // selected or dragged; widgets take it from the menu.
                     let name = entry.name.as_str();
-                    signal_cell(ui, columns[0].1, height, name, line, CellStyle::Value);
+                    let response = ui
+                        .add_sized(
+                            [columns[0].1, height],
+                            egui::Button::selectable(false, egui::RichText::new(name).monospace())
+                                .right_text("")
+                                .truncate()
+                                .frame_when_inactive(false),
+                        )
+                        .on_hover_text("Right-click to add the signal to Graphics or Numeric")
+                        .accessible_name(line);
+                    let menu = |ui: &mut egui::Ui| {
+                        let (slot, message, id) = bindable_message(slots, transfers, event)?;
+                        widget_menu(ui, widgets, id, |ui, label| {
+                            ui.button(label).clicked().then(|| {
+                                definition_target(slot, message, event, name)
+                                    .into_iter()
+                                    .collect()
+                            })
+                        })
+                    };
+                    response.context_menu(|ui| {
+                        if let Some(request) = menu(ui) {
+                            result.add = Some(request);
+                        }
+                    });
                 } else {
                     let selected = selection.revision == revision && selection.contains(index);
                     let response = ui
@@ -1348,7 +1388,16 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
 /// from the frame's after a parameter-group match.
 fn signal_target(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Target> {
     let (slot, found) = find_message(slots, event.channel, event.value.id())?;
-    Target::from_dbc(slot, found.can_id, Some(name), Some(event.channel.get())).ok()
+    definition_target(slot, found, event, name)
+}
+
+fn definition_target(
+    slot: &DbcSlot,
+    message: &DbcMessageRef,
+    event: &Observed<CanFrame>,
+    name: &str,
+) -> Option<Target> {
+    Target::from_dbc(slot, message.can_id, Some(name), Some(event.channel.get())).ok()
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).

@@ -4,13 +4,15 @@ use crate::{
     offline_source::OfflinePlayer,
     trace_format::dbc_message_name,
 };
+use std::time::Duration;
+
 use canexus_core::{
     can::CanFrameFlags,
     dbc::DbcSourceId,
     event::EventDirection,
     recording::reader::{ReadError, ReadErrorKind, RecordedFrame},
     recording::replay::{FrameSource, ReplayState, Speed},
-    time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
 };
 
 /// Classic frame of source 1; one tick is a millisecond.
@@ -570,4 +572,64 @@ fn a_source_frame_can_be_opened_from_the_inspector() {
     }
     assert!(!opened.is_empty());
     assert!(opened.iter().all(|sequence| (1..=3).contains(sequence)));
+}
+
+/// Graphics and Numeric bind the message of the transfer, not its last frame.
+#[test]
+fn a_finished_message_has_an_identifier_to_bind() {
+    let set = [config_dbc(1)];
+    let events = broadcast(0, 0);
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let log = Some(collector.log());
+    let bound = |event| {
+        crate::trace_signals::bindable_message(&set, log, event).map(|(_, message, id)| {
+            assert_eq!(message.message.name, "EngineConfig");
+            id.raw()
+        })
+    };
+    // Sender 0x21 of the transfer, although the DBC names 0x00.
+    assert_eq!(bound(&events[2]), Some(0x18FE_E321));
+    assert_eq!(bound(&events[0]), None);
+    assert_eq!(bound(&events[1]), None);
+    // A single frame keeps its own identifier.
+    let single = frame(9, 500, 0x0CFE_E333, &[0; 8]);
+    assert_eq!(bound(&single), Some(0x0CFE_E333));
+}
+
+/// Signals of a multi-frame message reach the store of Graphics and Numeric.
+#[test]
+fn a_replay_decodes_the_signals_of_finished_messages_only() {
+    use crate::signal_store::{FeedOrigin, SeriesMeta, SignalHub};
+
+    let set = [config_dbc(1)];
+    let (a, b) = (broadcast(0, 0), broadcast(3, 1000));
+    let mut frames = a.map(Some).to_vec();
+    // The record between the frames of the second message is unreadable.
+    frames.extend([Some(b[0]), Some(b[1]), None, Some(b[2])]);
+    let mut player = replay(frames, 3);
+    let hub = SignalHub::with_capacity(64).unwrap();
+    hub.set_active_origin(FeedOrigin::Replay);
+    let message = &set[0].entry.messages[0].message;
+    // As bound from the Trace: with the sender of the transfer.
+    let id = CanId::extended(0x18FE_E321).unwrap();
+    hub.with_state(|state| {
+        state.set_dbc(Arc::new(set.to_vec()));
+        for signal in &message.signals {
+            let meta = SeriesMeta::new(set[0].entry.id.get(), id, message, signal);
+            state.select(meta).unwrap();
+        }
+    });
+    let feed = hub.feed(FeedOrigin::Replay);
+    player.set_signal_feed(Some(feed.clone())).unwrap();
+    play(&mut player, |player| {
+        player.status(Duration::ZERO).state == ReplayState::Finished
+    });
+    assert!(feed.drain(Duration::from_secs(10)));
+    let values: Vec<_> = hub.with_state(|state| {
+        let samples = state.series().iter().flat_map(|series| series.samples());
+        samples.map(|sample| (sample.t, sample.value())).collect()
+    });
+    // First byte and ninth byte, times two, at the time of the last frame.
+    assert_eq!(values, [(0.1, 0.0), (0.1, 16.0)]);
 }

@@ -73,7 +73,26 @@ The Inspector also shows the destination, the whole payload and every source fra
 
 Lost frames, an unreadable record or a jump in a replay end a transfer; frames before and after are never joined. An abort that fits transfers in both directions is assigned to neither.
 
-Reassembled signals are text only: they cannot be dragged or added to Graphics and Numeric, because these use one CAN identifier. The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
+Signals can be added to Graphics and Numeric from the menu of the last frame or of the signal, not by dragging ([below](#signals-of-multi-frame-messages-in-graphics-and-numeric-2026-12-27)). The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
+
+## Signals of multi-frame messages in Graphics and Numeric (2026-12-27)
+
+A selected signal of a message that needs several frames gets a value when the transfer is complete, live and in replay ([DEV-DEC-099](DECISIONS.md)). Add it from the Signal Explorer, or in Trace with **Add to Graphics/Numeric** on the last frame or on one of its signals.
+
+| Point | Rule |
+|---|---|
+| Time of the value | Last frame of the transfer |
+| Sender | As for single frames: the one of the selected identifier. Added from the Trace, it is the sender of the shown message |
+| Destination | Compared only for groups that have one (PDU1); a broadcast counts as 0xFF |
+| Priority | Ignored, because a transfer does not have one |
+| Several DBCs | The enabled one of the highest priority decides |
+| Incomplete transfer, lost frames, unreadable record, jump in a replay | No value; frames before and after are never joined |
+
+Limits:
+
+- A filter still tests single frames, so these signals cannot be dragged into a filter. This is why they cannot be selected or dragged in the Trace at all.
+- A signal added while a transfer is running gets its first value from the next one.
+- At most 256 pairs of source and channel are joined at once.
 
 ## Control and diagnostic messages in Trace (2026-12-26)
 
@@ -100,7 +119,7 @@ Limits:
 - Codes for the reason of an abort or a DM22 refusal are shown as numbers.
 - The layouts follow public descriptions of J1939-21, -73 and -81, not the current SAE text. They were not checked against a real ECU.
 
-Package C is implemented except for signals of multi-frame messages in Graphics, Numeric and filters. Its qualification (native Windows, real J1939 DBC and recording) is open.
+Package C is implemented except for signals of multi-frame messages in filters. Its qualification (native Windows, real J1939 DBC and recording) is open.
 
 ## Requests from the Interactive Generator (2026-12-26)
 
