@@ -364,12 +364,16 @@ fn signal_selection_rejects_scope_reload_and_provider_changes() {
     let mut dbc = slots(ChannelScope::All, true);
     let frame = event(256, 0, &[0; 8]);
     let focus = SignalFocus::new(&frame, &dbc, "Temp").unwrap();
-    let revision = source_revision(&frame, &dbc);
+    let revision_of = |dbc: &[DbcSlot]| {
+        let found = find_message(dbc, frame.channel, frame.value.id());
+        source_revision(&frame, found.map(|(slot, _)| slot))
+    };
+    let revision = revision_of(&dbc);
 
     // Scope changes do not replace the imported entry or its generation.
     dbc[0].scope = ChannelScope::Channel(0);
     assert!(focus.resolve(&frame, &dbc).is_none());
-    assert_ne!(source_revision(&frame, &dbc), revision);
+    assert_ne!(revision_of(&dbc), revision);
 
     dbc[0].scope = ChannelScope::All;
     assert!(focus.resolve(&frame, &dbc).is_some());
@@ -380,7 +384,7 @@ fn signal_selection_rejects_scope_reload_and_provider_changes() {
     // Re-importing the same resource creates a different interpretation.
     let replacement = slots(ChannelScope::All, true);
     assert!(focus.resolve(&frame, &replacement).is_none());
-    assert_ne!(source_revision(&frame, &replacement), revision);
+    assert_ne!(revision_of(&replacement), revision);
 
     // A higher-priority provider cannot silently replace the selected one.
     dbc.insert(0, replacement[0].clone());
@@ -829,7 +833,7 @@ fn an_ambiguous_parameter_group_falls_through_to_the_next_dbc() {
 }
 
 #[test]
-fn reassembled_signals_are_listed_but_cannot_be_dragged() {
+fn reassembled_signals_are_dragged_with_the_identifier_of_their_message() {
     use crate::j1939_transport::{
         tests::{broadcast, config_dbc},
         TransferCollector,
@@ -856,5 +860,13 @@ fn reassembled_signals_are_listed_but_cannot_be_dragged() {
     let payload = drag_payload(|ui| {
         draw_children(ui, &lines, &row, &set, &mut expansion, &table);
     });
-    assert!(payload.is_none());
+    let Some(crate::trace_filter_ui::DragPayload::Signals { frame, targets }) = payload.as_deref()
+    else {
+        panic!("no signal is dragged");
+    };
+    // The sender of the transfer and the DBC definition, not the TP.DT frame.
+    assert_eq!(*frame, CanId::extended(0x18FE_E321).unwrap());
+    let id = CanId::extended(0x18FE_E300).unwrap();
+    let target = Target::from_dbc(&set[0], id, Some("First"), Some(0)).unwrap();
+    assert_eq!(*targets, [target]);
 }

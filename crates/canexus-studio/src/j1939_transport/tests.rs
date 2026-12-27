@@ -633,3 +633,84 @@ fn a_replay_decodes_the_signals_of_finished_messages_only() {
     // First byte and ninth byte, times two, at the time of the last frame.
     assert_eq!(values, [(0.1, 0.0), (0.1, 16.0)]);
 }
+
+/// Column filters, the signal filter and Pass/Stop groups take the last frame
+/// of a finished message for that message.
+#[test]
+fn filters_cover_finished_messages_by_their_last_frame() {
+    use crate::{
+        trace_controls::ModeControls,
+        trace_filter_groups::{resolve_text, FilterKind},
+        trace_projection::TraceMode,
+        trace_query::{
+            run,
+            tests::{archive_source, batch_of, request, spec},
+        },
+    };
+    use canexus_core::trace_history::{HistoryLimits, TraceHistory};
+
+    // The ninth byte is 8, so the signal is 16. The second broadcast of the
+    // message is never finished.
+    let mut events = broadcast(0, 0).to_vec();
+    events.push(frame(3, 110, 0x18FE_F121, &[0; 8]));
+    events.extend(&broadcast(4, 2000)[..2]);
+    // A single frame of the same group has no ninth byte.
+    events.push(frame(6, 2100, 0x18FE_E333, &[0; 8]));
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let limits = HistoryLimits::new(1 << 20, 1 << 10, 16).unwrap();
+    let mut history = TraceHistory::new(SourceId::new(1), limits);
+    history.append(batch_of(&events)).unwrap();
+    let mut source = archive_source(history);
+    source.transfers = collector.log().clone();
+    let set = vec![config_dbc(1)];
+    let shown = |controls: &ModeControls| {
+        let mut spec = spec(TraceMode::Chronological, controls, 100);
+        spec.filters = controls.parse_filters_with(&set).unwrap();
+        let mut request = request(spec, source.clone());
+        request.dbc = set.clone();
+        let found = run(request).unwrap().entries;
+        found.iter().map(|entry| entry.seq).collect::<Vec<_>>()
+    };
+
+    let signal = |text: &str| {
+        shown(&ModeControls {
+            signal: text.into(),
+            ..ModeControls::default()
+        })
+    };
+    assert_eq!(signal("Ninth = 16"), [2]);
+    assert_eq!(signal("EngineConfig.Ninth > 16"), [0; 0]);
+    assert_eq!(signal("@j1.dbc::EngineConfig.Ninth < 17"), [2]);
+    assert_eq!(signal("First = 0"), [2, 6]);
+
+    let group = |kind, entry: &str, condition: &str| {
+        let mut controls = ModeControls::default();
+        let targets = resolve_text(entry, &set).unwrap();
+        controls.groups.add_to_kind(kind, &targets).unwrap();
+        controls.groups.groups[0].rules_mut(kind)[0].condition = condition.into();
+        shown(&controls)
+    };
+    assert_eq!(group(FilterKind::Pass, "EngineConfig", ""), [2, 6]);
+    assert_eq!(group(FilterKind::Stop, "EngineConfig", ""), [0, 1, 3, 4, 5]);
+    assert_eq!(group(FilterKind::Pass, "EngineConfig.Ninth", ""), [2]);
+    assert_eq!(
+        group(FilterKind::Pass, "EngineConfig.Ninth", "> 16"),
+        [0; 0]
+    );
+    // A rule for the identifier of the transport frames stays one.
+    assert_eq!(group(FilterKind::Pass, "0x1CEBFF21", ""), [1, 2, 5]);
+}
+
+/// The menu entry of a finished message gives a filter that finds it again.
+#[test]
+fn a_finished_message_is_filtered_by_its_value() {
+    let set = [config_dbc(1)];
+    let events = broadcast(0, 0);
+    let mut collector = TransferCollector::default();
+    collector.observe(&events);
+    let log = Some(collector.log());
+    let text = |event| crate::trace_profile::signal_filter_text(&set, log, event, "Ninth");
+    assert_eq!(text(&events[2]).as_deref(), Some("EngineConfig.Ninth = 16"));
+    assert_eq!(text(&events[1]), None);
+}

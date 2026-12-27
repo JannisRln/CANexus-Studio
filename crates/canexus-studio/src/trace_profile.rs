@@ -576,12 +576,14 @@ fn chosen_summary(slots: &[DbcSlot], event: &Observed<CanFrame>, choice: &Summar
 /// equality tolerance of the view's signal filter apply.
 pub(crate) fn signal_filter_text(
     slots: &[DbcSlot],
+    transfers: Option<&crate::j1939_transport::TransferLog>,
     event: &Observed<CanFrame>,
     signal: &str,
 ) -> Option<String> {
     let FrameSignals::Matched {
         message, entries, ..
-    } = decode_frame(slots, event, usize::MAX)
+    } = crate::j1939_transport::completed_signals(slots, transfers, event, usize::MAX)
+        .unwrap_or_else(|| decode_frame(slots, event, usize::MAX))
     else {
         return None;
     };
@@ -1455,15 +1457,15 @@ mod tests {
     fn filter_by_signal_uses_the_decoded_physical_value_and_resolves() {
         let slots = slots();
         let engine = frame(256, &[200, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
-        let text = signal_filter_text(&slots, &engine, "Speed").unwrap();
+        let text = signal_filter_text(&slots, None, &engine, "Speed").unwrap();
         assert_eq!(text, "Engine.Speed = 100");
         let filter = crate::trace_signal_filter::parse(&text, &slots)
             .unwrap()
             .unwrap();
-        assert!(filter.matches(&slots, &engine));
+        assert!(filter.matches(&slots, None, &engine));
         let slower = frame(256, &[100, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
-        assert!(!filter.matches(&slots, &slower));
-        assert_eq!(signal_filter_text(&slots, &engine, "Torque"), None);
-        assert_eq!(signal_filter_text(&[], &engine, "Speed"), None);
+        assert!(!filter.matches(&slots, None, &slower));
+        assert_eq!(signal_filter_text(&slots, None, &engine, "Torque"), None);
+        assert_eq!(signal_filter_text(&[], None, &engine, "Speed"), None);
     }
 }
