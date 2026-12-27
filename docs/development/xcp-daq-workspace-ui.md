@@ -190,7 +190,15 @@ pointers are read again at least every 100 ms:
 | Changed | Read every 100 ms at the new address, until DAQ is restarted |
 | Null, misaligned, outside the ranges or refused by the ECU | None, until the pointer is valid again |
 
-The ECU menu in the status bar names the signals of the last two rows and the
+To change a value, drag it to a [Calibration Table](#calibration-table) and
+write it there like any other parameter. Right before, the pointers are read
+again. If one changed since you requested the write, or is invalid, nothing is
+sent and the State column says so. The value must be in writable memory and not
+declared `const`. After the write, the pointers are checked once more: if one
+changed in this short time, the row says that the value may be in the previous
+object.
+
+The ECU menu in the status bar names the signals of the last two table rows and the
 reason. The other signals are not affected.
 
 An address in a pointer is one of the program, as in the ELF. The address ranges
@@ -201,7 +209,8 @@ Limits:
 - After a pointer changed, samples can come from the old object until the next
   check, normally up to 100 ms. Pointers that change all the time are better
   not measured this way.
-- Values behind pointers are only read, never written.
+- A pointer itself is not written, nor are enumerations and whole arrays behind
+  pointers.
 - A way has at most 8 pointers, an ECU at most 64 different ones.
 - C does not say how many elements a pointer to an array has. One is shown.
 - The search finds pointers, not the fields behind them. Open the pointer first.

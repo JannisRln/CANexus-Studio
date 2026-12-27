@@ -1808,8 +1808,8 @@ impl Explorer {
                     fact(
                         ui,
                         "Access",
-                        if row.level > 0 {
-                            "Read-only, checked while measuring"
+                        if row.level > 0 && !f.read_only {
+                            "Behind a pointer, checked while measuring"
                         } else if row.pointer.is_some() {
                             "Read-only pointer"
                         } else if f.read_only {

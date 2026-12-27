@@ -977,6 +977,7 @@ mod tests {
         if pointers {
             if layout == Layout::Pointers {
                 pointers_are_followed_and_watched(&link, &tap);
+                values_behind_pointers_are_written(&link, target, &plan);
             } else {
                 assert_eq!(status.pointers.len(), 1);
                 assert!(tap.daq_contexts().0.is_empty());
@@ -1196,6 +1197,54 @@ mod tests {
         };
         assert!(moved(&contexts[0]).is_empty());
         assert_eq!(moved(&contexts[1]), [4]);
+    }
+
+    /// Writes in the session of [`pointer_keys`] while DAQ runs.
+    fn values_behind_pointers_are_written(
+        link: &crate::capture::TxLink,
+        target: crate::send_engine::xcp::Probe,
+        plan: &crate::send_engine::xcp::DynamicPlan,
+    ) {
+        use crate::send_engine::{
+            xcp::{WriteRequest, WriteState},
+            TxCommand,
+        };
+        use canexus_core::xcp::scalar::RawValue;
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < end, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let write = |signal, value: f32, token| {
+            let request = WriteRequest {
+                plan: plan.id,
+                signal,
+                value: RawValue::Float32Bits(value.to_bits()),
+                token,
+            };
+            link.send(TxCommand::XcpWrite(target, request)).unwrap();
+            let state = || {
+                let (_, status) = link.probe_status();
+                assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
+                let (request, state) = *status.writes.get(&signal)?;
+                (request.token == token && state.finished()).then_some(state)
+            };
+            wait("write result", &|| state().is_some());
+            state().unwrap()
+        };
+        for (value, token) in [(42.5, 1), (-7.25, 2)] {
+            assert_eq!(write(3, value, token), WriteState::Verified);
+            // DAQ shows the written value.
+            wait("the written value", &|| {
+                link.probe_status().1.signals[2].1 == Some(f64::from(value))
+            });
+        }
+        // Nothing is sent to where a null pointer leads, nor into a pointer.
+        assert!(matches!(write(5, 1.0, 3), WriteState::NotSent(_)));
+        assert!(matches!(plan.write_type(6), Some(Err(_))));
+        assert!(matches!(write(6, 1.0, 4), WriteState::NotSent(_)));
     }
 
     /// `fault_list->next->value`, `active_gear->ratio`, `*knock_map` and

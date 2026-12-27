@@ -542,7 +542,7 @@ mod tests {
             assert!(is_behind(id));
             let row = &page.rows[id];
             assert_eq!((row.leaf.as_str(), row.level), ("value", 2));
-            assert!(row.facts.as_ref().unwrap().read_only);
+            assert!(!row.facts.as_ref().unwrap().read_only);
             assert!(row.address.is_empty());
             // The way back to the firmware's own rows.
             let ancestors = page.index.ancestors(id);

@@ -171,13 +171,14 @@ impl Pending {
         Ok(None)
     }
 
-    /// Takes the answer to a pointer read. A busy ECU is asked again.
+    /// Takes the answer to a pointer read. `false` if the ECU was busy and
+    /// must be asked again.
     pub(super) fn accept_pointer(
         &mut self,
         pointer: usize,
         frame: &Observed<CanFrame>,
         status: &mut Status,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let dynamic = self.dynamic.as_mut().ok_or("Missing ELF plan")?;
         let before = dynamic.addresses();
         let following = &mut dynamic.following;
@@ -192,7 +193,7 @@ impl Pending {
                 code: ERR_CMD_BUSY, ..
             } if following.busy < MAX_BUSY => {
                 following.busy += 1;
-                return Ok(());
+                return Ok(false);
             }
             Response::Rejected { code, .. } => Err(code),
             _ => return Err("Unexpected protocol response"),
@@ -204,7 +205,7 @@ impl Pending {
             .accept(pointer, answer)
             .map_err(|_| "Malformed XCP reply")?
         {
-            return Ok(());
+            return Ok(true);
         }
         for (id, before) in before {
             let now = dynamic.following.pointers.address(id);
@@ -239,7 +240,7 @@ impl Pending {
         if status.pointers != notes {
             status.pointers = notes;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

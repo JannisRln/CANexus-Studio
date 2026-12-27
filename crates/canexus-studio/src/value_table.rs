@@ -934,9 +934,10 @@ fn calibration_state(entry: &Entry, row: &NumericRow) -> Option<(StatusKind, Str
             WriteState::Queued | WriteState::Writing => StatusKind::Info,
             WriteState::Verified => StatusKind::Success,
             WriteState::Unread | WriteState::NotSent(_) => StatusKind::Warning,
-            WriteState::Differs(_) | WriteState::Rejected(_) | WriteState::Unknown => {
-                StatusKind::Error
-            }
+            WriteState::Differs(_)
+            | WriteState::Moved
+            | WriteState::Rejected(_)
+            | WriteState::Unknown => StatusKind::Error,
         };
         return Some((kind, calibration::state_text(value, state)));
     }

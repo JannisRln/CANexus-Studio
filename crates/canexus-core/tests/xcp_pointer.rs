@@ -4,14 +4,14 @@
 use canexus_core::xcp::{
     calibration::{
         CalibrationSession, Config, Error, MemoryMap, PointerFault, Pointers, PreparedDaq,
-        WriteBlock,
+        TxContext, WriteBlock,
     },
     daq::ListSpec,
     dwarf::{Catalog, Limits},
     dynamic_daq::Signal,
     identity::{DaqIdentity, IdentityEvidence},
     metadata::{Definitions, Step, SymbolKey, SymbolRef},
-    scalar::{ElementMap, RawValue},
+    scalar::{ElementMap, RawValue, ScalarType, Width},
     sim_ecu::{SimConfig, SimEcu, SimRegion},
     AddressGranularity, ByteOrder, Padding, Response, Session,
 };
@@ -199,6 +199,15 @@ impl Bench {
         match self.session.receive(&reply).unwrap() {
             Response::Read(data) => Ok(data.to_vec()),
             Response::Rejected { code, .. } => Err(code),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn send(&mut self, command: &[u8]) -> Response<'static> {
+        let reply = self.ecu.process(command, 0).unwrap();
+        match self.session.receive(&reply).unwrap() {
+            Response::WritePrepared => Response::WritePrepared,
+            Response::Written => Response::Written,
             other => panic!("{other:?}"),
         }
     }
@@ -400,8 +409,117 @@ fn only_reachable_signals_are_configured() {
     assert_eq!(reachable.len(), 1);
     assert_eq!((reachable[0].spec.list, reachable[0].spec.event), (0, 1));
     assert_eq!(reachable[0].signals, [2, 3]);
-    assert_eq!(plan.write_type(2), Some(Err(WriteBlock::BehindPointer)));
     assert_eq!(plan.indirect().collect::<Vec<_>>(), [1, 2]);
+}
+
+const TX: TxContext = TxContext {
+    endpoint: 1,
+    revision: 1,
+    armed: true,
+};
+
+#[test]
+fn a_value_is_written_at_the_address_its_pointers_have_now() {
+    let signals = [
+        key("fault_list", &[">", ".next", ">", ".code"]),
+        key("fault_list", &[">", ".next"]),
+        key("engine", &[".engine_speed_rpm"]),
+    ];
+    let plan = plan(&signals);
+    let word = Some(Ok(ScalarType::Unsigned(Width::Two)));
+    assert_eq!(plan.write_type(1), word);
+    // A pointer itself is never written.
+    assert_eq!(plan.write_type(2), Some(Err(WriteBlock::UnsupportedType)));
+    assert_eq!(plan.write_type(3), word);
+    assert_eq!((plan.way(1), plan.way(2)), (vec![0, 1], vec![0]));
+    assert!(plan.way(3).is_empty() && plan.way(9).is_empty());
+
+    let mut bench = Bench::demo();
+    let mut pointers = plan.pointers();
+    let value = RawValue::Unsigned(0xbeef);
+    let refused = plan.prepare_write(&mut bench.session, 1, value, &pointers, EPK, TX);
+    assert_eq!(refused, Err(Error::Pointer(PointerFault::Unread)));
+    for start in [FAULT_MEMORY, FAULT_MEMORY + 12] {
+        bench.put(FAULT_LIST, &start.to_le_bytes());
+        bench.read(&plan, &mut pointers);
+        let before = bench.ecu.read(0, RAM, RAM_LEN as usize).unwrap().to_vec();
+        let command = plan
+            .prepare_write(&mut bench.session, 1, value, &pointers, EPK, TX)
+            .unwrap();
+        let at = start + 12;
+        assert_eq!(command.as_bytes()[4..], at.to_le_bytes());
+        assert_eq!(bench.send(command.as_bytes()), Response::WritePrepared);
+        let command = plan.commit_write(&mut bench.session, EPK, TX).unwrap();
+        assert_eq!(bench.send(command.as_bytes()), Response::Written);
+        let command = plan.read_back(&mut bench.session, 1, &pointers).unwrap();
+        let bytes = bench.answer(command.as_bytes()).unwrap();
+        assert_eq!(plan.decode_read_back(1, &bytes), Ok(value));
+        // Exactly the two bytes of the value changed.
+        let mut expected = before;
+        let offset = (at - RAM) as usize;
+        expected[offset..offset + 2].copy_from_slice(&[0xef, 0xbe]);
+        assert_eq!(bench.ecu.read(0, RAM, RAM_LEN as usize).unwrap(), expected);
+    }
+    // Null, a pointer, another type and missing permission send nothing.
+    let session = &mut bench.session;
+    for (id, value) in [(2, RawValue::Unsigned(0)), (1, RawValue::Signed(1))] {
+        assert!(plan
+            .prepare_write(session, id, value, &pointers, EPK, TX)
+            .is_err());
+    }
+    let off = TxContext { armed: false, ..TX };
+    assert_eq!(
+        plan.prepare_write(session, 1, value, &pointers, EPK, off),
+        Err(Error::NotArmed)
+    );
+    pointers.accept(0, Ok(&[0; 4])).unwrap();
+    assert_eq!(
+        plan.prepare_write(session, 1, value, &pointers, EPK, TX),
+        Err(Error::Pointer(PointerFault::Null))
+    );
+    assert!(session.pending_command().is_none());
+}
+
+#[test]
+fn only_writable_memory_is_written_through_pointers() {
+    // Constant data of the ELF that the ECU setup also covers.
+    let signals = [key("active_gear", &[">", ".ratio"])];
+    let ranges = [
+        range(RAM.into(), RAM_LEN, 0, RAM),
+        range(0x8000_0000, 0x40, 0, 0x8000_0000),
+    ];
+    let plan = prepare(ELF, &ranges, EPK_CHECK, 8, &signals).unwrap();
+    let mut bench = Bench::demo();
+    let mut pointers = plan.pointers();
+    let value = RawValue::Float32Bits(1.5_f32.to_bits());
+    pointers
+        .accept(0, Ok(&0x8000_0010_u32.to_le_bytes()))
+        .unwrap();
+    assert_eq!(address(&pointers, 1), Ok(0x8000_0010), "it can be read");
+    assert_eq!(
+        plan.prepare_write(&mut bench.session, 1, value, &pointers, EPK, TX),
+        Err(Error::TargetReadOnly)
+    );
+    pointers.accept(0, Ok(&GEAR_TABLE.to_le_bytes())).unwrap();
+    plan.prepare_write(&mut bench.session, 1, value, &pointers, EPK, TX)
+        .unwrap();
+
+    // Without an identity check nothing is written.
+    let plan = prepare(ELF, &ranges, DaqIdentity::Unverified, 8, &signals).unwrap();
+    assert_eq!(plan.write_type(1), Some(Err(WriteBlock::IdentityUnchecked)));
+
+    // A pointer to const promises that nobody writes through it.
+    let mut f = Fixture::default();
+    let word = f.base("u32", 4, 7);
+    let fixed = f.add(Ty::Const(word));
+    let pointer = f.add(Ty::Pointer(fixed));
+    let unit = f.unit("a.c");
+    f.variable(unit, "limit", pointer, Some(RAM.into()));
+    let elf = f.elf();
+    let ram = range(RAM.into(), RAM_LEN, 0, RAM);
+    let signals = [key("limit", &[">"])];
+    let plan = prepare(&elf, &[ram], DaqIdentity::Unverified, 16, &signals).unwrap();
+    assert_eq!(plan.write_type(1), Some(Err(WriteBlock::ReadOnly)));
 }
 
 #[test]

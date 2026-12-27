@@ -246,8 +246,8 @@ fn facts_from<'c, 'e>(
         } else {
             String::from_utf8_lossy(ty.name.unwrap_or_default()).into_owned()
         },
-        // Pointers and what they lead to are only read.
-        read_only: resolved.read_only() || pointer || selection.key().follows_pointers(),
+        // A written pointer would move everything behind it.
+        read_only: resolved.read_only() || pointer,
         bytes: codec.kind().bytes(),
         representation: format!("{:?} / {:?}", codec.kind(), codec.order()),
     };

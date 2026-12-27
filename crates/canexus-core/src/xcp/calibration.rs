@@ -89,6 +89,10 @@ pub enum Error {
     AmbiguousMetadata,
     /// More than [`MAX_POINTERS`] pointers lead to the signals of one plan.
     TooManyPointers,
+    /// The pointers do not lead to a target now.
+    Pointer(PointerFault),
+    /// The pointers lead to memory that is not writable.
+    TargetReadOnly,
 }
 
 impl From<super::Error> for Error {
@@ -227,8 +231,6 @@ pub enum WriteBlock {
     TooLarge,
     /// The plan was prepared without an identity check of the ECU.
     IdentityUnchecked,
-    /// The address is only as current as the last read of the pointer.
-    BehindPointer,
 }
 
 impl std::fmt::Display for WriteBlock {
@@ -238,7 +240,6 @@ impl std::fmt::Display for WriteBlock {
             Self::NotMapped => "Outside the ECU's configured address ranges",
             Self::UnsupportedType => "Writing this type is not supported",
             Self::TooLarge => "Larger than one XCP write on Classic CAN (6 bytes)",
-            Self::BehindPointer => "Values behind a pointer are only read",
             Self::IdentityUnchecked => {
                 "The ECU setup has no firmware identity check, which writing requires"
             }
@@ -427,8 +428,8 @@ impl PreparedDaq {
     /// The type a target is written as, or why it cannot be written. This
     /// grants no permission: ECU protection and the live session decide.
     pub fn write_type(&self, id: u64) -> Option<Result<super::scalar::ScalarType, WriteBlock>> {
-        if self.indirect().any(|signal| signal == id) {
-            return Some(Err(WriteBlock::BehindPointer));
+        if let Some(behind) = self.indirect_write_type(id) {
+            return Some(behind);
         }
         Some(
             self.write_entry(id)?
@@ -441,23 +442,34 @@ impl PreparedDaq {
     /// Stages one exact raw value with SET_MTA. The data is sent only by
     /// [`Self::commit_write`] after the ECU acknowledged the address. Needs
     /// verified identity evidence of the exact session; a running DAQ list is
-    /// not touched. Nothing is rounded, clipped or retried.
+    /// not touched. Nothing is rounded, clipped or retried. A target behind
+    /// pointers is written at its address in `pointers`, which the caller
+    /// reads again right before.
     pub fn prepare_write(
         &self,
         session: &mut Session,
         id: u64,
         raw: RawValue,
+        pointers: &Pointers,
         identity: IdentityEvidence<'_>,
         context: TxContext,
     ) -> Result<Command, Error> {
         let access = self.write_access(identity, context)?;
-        let target = self
-            .write_entry(id)
-            .ok_or(Error::UnexpectedResponse)?
-            .as_ref()
-            .map_err(|_| Error::WriteDenied)?;
-        validate_raw(target, raw)?;
-        Ok(target.mapped.prepare_write(session, raw, access)?)
+        let mapped = if let Some(metadata) = self.indirect_metadata(id) {
+            self.check(pointers, identity)?;
+            let mapped = pointers.writable(id).ok_or(Error::UnexpectedResponse)??;
+            validate_raw(mapped.codec(), metadata, raw)?;
+            mapped
+        } else {
+            let target = self
+                .write_entry(id)
+                .ok_or(Error::UnexpectedResponse)?
+                .as_ref()
+                .map_err(|_| Error::WriteDenied)?;
+            validate_raw(target.mapped.codec(), &target.metadata, raw)?;
+            target.mapped
+        };
+        Ok(mapped.prepare_write(session, raw, access)?)
     }
 
     /// Sends the staged DOWNLOAD with current authorization, never a retry.
@@ -477,23 +489,31 @@ impl PreparedDaq {
     }
 
     /// Reads a writable target back, whether it is polled or in a DAQ list.
-    pub fn read_back(&self, session: &mut Session, id: u64) -> Result<Command, Error> {
-        let target = self
-            .write_entry(id)
-            .ok_or(Error::UnexpectedResponse)?
-            .as_ref()
-            .map_err(|_| Error::ReadDenied)?;
-        Ok(target.mapped.read(session)?)
+    /// `pointers` are those of the write.
+    pub fn read_back(
+        &self,
+        session: &mut Session,
+        id: u64,
+        pointers: &Pointers,
+    ) -> Result<Command, Error> {
+        Ok(self.written(id, pointers)?.read(session)?)
     }
 
     /// Decodes the bytes of a completed [`Self::read_back`].
     pub fn decode_read_back(&self, id: u64, bytes: &[u8]) -> Result<RawValue, Error> {
-        let target = self
-            .write_entry(id)
+        let codec = self.entry(id).ok_or(Error::UnexpectedResponse)?.codec;
+        Ok(codec.decode(bytes)?)
+    }
+
+    fn written(&self, id: u64, pointers: &Pointers) -> Result<MappedScalar, Error> {
+        if let Some(mapped) = pointers.writable(id) {
+            return mapped;
+        }
+        self.write_entry(id)
             .ok_or(Error::UnexpectedResponse)?
             .as_ref()
-            .map_err(|_| Error::ReadDenied)?;
-        Ok(target.mapped.codec().decode(bytes)?)
+            .map(|target| target.mapped)
+            .map_err(|_| Error::ReadDenied)
     }
 
     fn write_entry(&self, id: u64) -> Option<&Result<Target, WriteBlock>> {
@@ -913,7 +933,7 @@ impl<'a> CalibrationSession<'a> {
             }
             DaqIdentity::Unverified => PreparedIdentity::Unverified,
         };
-        let (fixed, chains) = if signals.is_empty() {
+        let (fixed, mut chains) = if signals.is_empty() {
             Default::default()
         } else {
             self.split(signals)?
@@ -926,10 +946,12 @@ impl<'a> CalibrationSession<'a> {
                 .collect()
         } else {
             let writable = identity::elf_writable_ranges(artifact).map_err(Error::Identity)?;
-            fixed
+            let writes = fixed
                 .iter()
                 .map(|signal| self.write_target(signal.symbol, &writable))
-                .collect()
+                .collect();
+            chains.writable = writable;
+            writes
         };
         Ok(PreparedDaq {
             endpoint: self.config.endpoint,
@@ -1171,7 +1193,7 @@ impl<'a> CalibrationSession<'a> {
         self.authorize(context)?;
         self.ensure_no_identity()?;
         let target = self.target(symbol, true)?;
-        validate_raw(&target, raw)?;
+        validate_raw(target.mapped.codec(), &target.metadata, raw)?;
         let access = self.write_access(context);
         Ok(target
             .mapped
@@ -1192,7 +1214,7 @@ impl<'a> CalibrationSession<'a> {
         let raw_number = target.metadata.raw(physical)?;
         let codec = target.mapped.codec();
         let raw = codec.from_exact_number(raw_number)?;
-        validate_raw(&target, raw)?;
+        validate_raw(target.mapped.codec(), &target.metadata, raw)?;
         if target.metadata.physical(codec.exact_number(raw)?)? != physical {
             return Err(CodecError::Inexact.into());
         }
@@ -1341,18 +1363,17 @@ impl<'a> CalibrationSession<'a> {
     }
 }
 
-fn validate_raw(target: &Target, raw: RawValue) -> Result<(), Error> {
-    let codec = target.mapped.codec();
+fn validate_raw(codec: Codec, metadata: &Metadata, raw: RawValue) -> Result<(), Error> {
     codec.encode(raw)?;
     if matches!(raw, RawValue::Float32Bits(bits) if !f32::from_bits(bits).is_finite())
         || matches!(raw, RawValue::Float64Bits(bits) if !f64::from_bits(bits).is_finite())
     {
         return Err(CodecError::NonFinite.into());
     }
-    if target.metadata.min.is_some() || target.metadata.max.is_some() {
-        let physical = target.metadata.physical(codec.exact_number(raw)?)?;
-        if target.metadata.min.is_some_and(|min| physical < min)
-            || target.metadata.max.is_some_and(|max| physical > max)
+    if metadata.min.is_some() || metadata.max.is_some() {
+        let physical = metadata.physical(codec.exact_number(raw)?)?;
+        if metadata.min.is_some_and(|min| physical < min)
+            || metadata.max.is_some_and(|max| physical > max)
         {
             return Err(Error::PhysicalLimit);
         }
@@ -1487,7 +1508,7 @@ mod prepared_tests {
             ),
         ] {
             assert!(plan
-                .prepare_write(&mut session, 8, value, identity, context)
+                .prepare_write(&mut session, 8, value, &plan.pointers(), identity, context)
                 .is_err());
             assert!(session.pending_command().is_none(), "nothing was sent");
         }
@@ -1498,12 +1519,12 @@ mod prepared_tests {
             (9, value),
         ] {
             assert!(plan
-                .prepare_write(&mut session, id, value, ID, context)
+                .prepare_write(&mut session, id, value, &plan.pointers(), ID, context)
                 .is_err());
             assert!(session.pending_command().is_none());
         }
         let command = plan
-            .prepare_write(&mut session, 8, value, ID, context)
+            .prepare_write(&mut session, 8, value, &plan.pointers(), ID, context)
             .unwrap();
         assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 4, 1, 0, 0]);
         session.receive(&[0xff]).unwrap();
@@ -1512,13 +1533,13 @@ mod prepared_tests {
         session.receive(&[0xff]).unwrap();
         // One DOWNLOAD per acknowledged address.
         assert!(plan.commit_write(&mut session, ID, context).is_err());
-        let command = plan.read_back(&mut session, 8).unwrap();
+        let command = plan.read_back(&mut session, 8, &plan.pointers()).unwrap();
         assert_eq!(command.as_bytes(), &[0xf4, 4, 0, 2, 4, 1, 0, 0]);
         assert_eq!(plan.decode_read_back(8, &[4, 3, 2, 1]), Ok(value));
 
         // Permission lost between both steps: the value is discarded.
         let mut revoked = self::session();
-        plan.prepare_write(&mut revoked, 8, value, ID, context)
+        plan.prepare_write(&mut revoked, 8, value, &plan.pointers(), ID, context)
             .unwrap();
         revoked.receive(&[0xff]).unwrap();
         let off = TxContext {
@@ -1539,6 +1560,7 @@ mod prepared_tests {
                     &mut self::session(),
                     8,
                     value,
+                    &unverified.pointers(),
                     IdentityEvidence::UnverifiedAcknowledged,
                     context
                 )

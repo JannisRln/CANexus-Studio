@@ -8,6 +8,10 @@
 //! addresses behind it are no longer available until it was read again; the
 //! host must then stop using values of the old address (REQ-XCP-ELF-009).
 //!
+//! A value is written at the address its pointers have now. The host reads
+//! the pointers on the way ([`PreparedDaq::way`]) again right before, so that
+//! the write goes to the object the user sees.
+//!
 //! A pointer holds an address of the program, like the ELF, so the same
 //! ranges translate it into an XCP address.
 
@@ -20,10 +24,10 @@ use super::{
         dwarf::Kind,
         dynamic_daq::{ListRequest, Signal, Target},
         metadata::{Metadata, SymbolRef},
-        scalar::{ElementMap, MapError, MappedScalar, ScalarType, Width},
+        scalar::{MapError, MappedScalar, ScalarType, Width},
     },
-    CalibrationSession, Codec, Command, Compatibility, Error, IdentityEvidence, PreparedDaq,
-    RawValue, Session,
+    CalibrationSession, Codec, Command, Compatibility, Error, IdentityEvidence, MemoryMap,
+    PreparedDaq, PreparedIdentity, RawValue, Session, WriteBlock, MAX_CLASSIC_WRITE,
 };
 
 /// Most different pointers of one plan.
@@ -57,13 +61,15 @@ struct Pointer {
 }
 
 /// A signal behind a pointer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Indirect {
     id: u64,
     pointer: usize,
     offset: u64,
     codec: Codec,
-    conversion: super::super::metadata::Conversion,
+    metadata: Metadata,
+    /// Why the value is never written, as far as the firmware tells.
+    write: Result<(), WriteBlock>,
 }
 
 /// Pointers of a plan, each after the one that leads to it, and the signals
@@ -73,7 +79,9 @@ pub(super) struct Chains {
     pointers: Vec<Pointer>,
     signals: Vec<Indirect>,
     /// Ranges of the ECU that may be read.
-    ranges: Vec<ElementMap>,
+    ranges: Vec<MemoryMap>,
+    /// Writable memory of the ELF as start and length.
+    pub(super) writable: Vec<(u64, u64)>,
 }
 
 /// Why a signal behind a pointer has no address now.
@@ -175,6 +183,29 @@ impl Pointers {
         Some(self.locate(signal.pointer, signal.offset, signal.codec))
     }
 
+    /// Address of a signal behind a pointer for writing. The value must be
+    /// completely in writable memory of the ELF and of the ECU setup.
+    pub(super) fn writable(&self, id: u64) -> Option<Result<MappedScalar, Error>> {
+        let signal = self.chains.signal(id)?;
+        Some(signal.write.map_err(|_| Error::WriteDenied).and_then(|()| {
+            let (object, range) = self.object(signal.pointer).map_err(Error::Pointer)?;
+            let outside = Error::Pointer(PointerFault::OutsideRanges);
+            let start = object.checked_add(signal.offset).ok_or(outside)?;
+            let mapped = range.mapping.map(start, signal.codec).or(Err(outside))?;
+            let end = start
+                .checked_add(signal.codec.kind().bytes() as u64)
+                .ok_or(outside)?;
+            let ram = self.chains.writable.iter().any(|&(base, length)| {
+                start >= base && base.checked_add(length).is_some_and(|limit| end <= limit)
+            });
+            if ram && range.writable {
+                Ok(mapped)
+            } else {
+                Err(Error::TargetReadOnly)
+            }
+        }))
+    }
+
     /// Place behind a pointer, if that pointer can be followed now.
     fn locate(
         &self,
@@ -182,6 +213,15 @@ impl Pointers {
         offset: u64,
         codec: Codec,
     ) -> Result<MappedScalar, PointerFault> {
+        let (value, range) = self.object(pointer)?;
+        value
+            .checked_add(offset)
+            .and_then(|at| range.mapping.map(at, codec).ok())
+            .ok_or(PointerFault::OutsideRanges)
+    }
+
+    /// Program address of the object a pointer leads to and its range.
+    fn object(&self, pointer: usize) -> Result<(u64, &MemoryMap), PointerFault> {
         let Pointer {
             place,
             target_size,
@@ -189,7 +229,7 @@ impl Pointers {
         } = self.chains.pointers[pointer];
         if let Place::Behind { pointer, .. } = place {
             // The way to this pointer must be valid as well.
-            self.locate(pointer, 0, BYTE)?;
+            self.object(pointer)?;
         }
         let value = self.values[pointer]?;
         if value == 0 {
@@ -203,12 +243,11 @@ impl Pointers {
         value
             .checked_add(target_size.saturating_sub(1))
             .and_then(|last| {
-                self.chains
-                    .ranges
-                    .iter()
-                    .find(|range| range.map(value, BYTE).is_ok() && range.map(last, BYTE).is_ok())
+                self.chains.ranges.iter().find(|range| {
+                    range.mapping.map(value, BYTE).is_ok() && range.mapping.map(last, BYTE).is_ok()
+                })
             })
-            .and_then(|range| range.map(value.checked_add(offset)?, codec).ok())
+            .map(|range| (value, range))
             .ok_or(PointerFault::OutsideRanges)
     }
 }
@@ -244,7 +283,7 @@ impl CalibrationSession<'_> {
                 .maps
                 .iter()
                 .filter(|map| map.readable)
-                .map(|map| map.mapping)
+                .copied()
                 .collect(),
             ..Chains::default()
         };
@@ -284,13 +323,25 @@ impl CalibrationSession<'_> {
                 alignment: link.alignment,
             })?);
         }
-        let metadata: Metadata = self.semantics(signal.symbol)?;
+        let codec = self.codec(&path.value, true)?;
+        // Enum writes need a check of the written value (REQ-FW-009), and a
+        // written pointer would move everything behind it.
+        let write = if path.value.read_only() {
+            Err(WriteBlock::ReadOnly)
+        } else if path.value.ty().kind != Kind::BaseType {
+            Err(WriteBlock::UnsupportedType)
+        } else if codec.kind().bytes() > MAX_CLASSIC_WRITE {
+            Err(WriteBlock::TooLarge)
+        } else {
+            Ok(())
+        };
         chains.signals.push(Indirect {
             id: signal.id,
             pointer: before.ok_or(Error::UnsupportedType)?,
             offset: path.value.address_candidate(),
-            codec: self.codec(&path.value, true)?,
-            conversion: metadata.conversion,
+            codec,
+            metadata: self.semantics(signal.symbol)?,
+            write,
         });
         Ok(true)
     }
@@ -384,8 +435,48 @@ impl PreparedDaq {
         self.chains.signals.iter().map(|signal| signal.id)
     }
 
+    /// The pointers that lead to a signal, in the order to read them; none for
+    /// a signal with a fixed address.
+    #[must_use]
+    pub fn way(&self, id: u64) -> Vec<usize> {
+        let mut way = Vec::new();
+        let mut next = self.chains.signal(id).map(|signal| signal.pointer);
+        while let Some(pointer) = next {
+            way.push(pointer);
+            next = match self.chains.pointers[pointer].place {
+                Place::Behind { pointer, .. } => Some(pointer),
+                Place::Fixed(_) => None,
+            };
+        }
+        way.reverse();
+        way
+    }
+
+    /// Type of a signal behind a pointer, or why it is never written.
+    pub(super) fn indirect_write_type(&self, id: u64) -> Option<Result<ScalarType, WriteBlock>> {
+        let signal = self.chains.signal(id)?;
+        let plan = if self.identity == PreparedIdentity::Unverified {
+            Err(WriteBlock::IdentityUnchecked)
+        } else if self.chains.writable.is_empty() {
+            // Without the artifact bytes, writable memory is unknown.
+            Err(WriteBlock::NotMapped)
+        } else {
+            Ok(signal.codec.kind())
+        };
+        Some(signal.write.and(plan))
+    }
+
+    /// Limits and conversion of a signal behind a pointer.
+    pub(super) fn indirect_metadata(&self, id: u64) -> Option<&Metadata> {
+        self.chains.signal(id).map(|signal| &signal.metadata)
+    }
+
     /// Refuses pointer values of another plan or without the ECU's identity.
-    fn check(&self, pointers: &Pointers, identity: IdentityEvidence<'_>) -> Result<(), Error> {
+    pub(super) fn check(
+        &self,
+        pointers: &Pointers,
+        identity: IdentityEvidence<'_>,
+    ) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.chains, &pointers.chains) {
             return Err(Error::UnexpectedResponse);
         }
@@ -413,7 +504,7 @@ impl PreparedDaq {
                     mapped: pointers
                         .locate(signal.pointer, signal.offset, signal.codec)
                         .map_err(|_| Error::Mapping(MapError::OutsideRange))?,
-                    conversion: signal.conversion,
+                    conversion: signal.metadata.conversion,
                 })
             })
             .collect()
@@ -426,7 +517,7 @@ impl PreparedDaq {
             .map(|signal| super::super::daq::Entry {
                 signal: id,
                 codec: signal.codec,
-                conversion: signal.conversion,
+                conversion: signal.metadata.conversion,
             })
     }
 }
