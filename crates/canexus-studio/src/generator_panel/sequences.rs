@@ -224,12 +224,13 @@ impl SequencesUi {
 
     /// Switches between the frames and the sequences of a generator. Both
     /// keep running while the other one is shown.
-    pub(super) fn tabs(
+    pub(super) fn tabs<R>(
         &mut self,
         ui: &mut egui::Ui,
         config: &GeneratorConfig,
         running: (usize, usize),
-    ) {
+        actions: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
         ui.horizontal_wrapped(|ui| {
             for (open, name, count) in [
                 (false, "Frames", config.messages.len()),
@@ -239,7 +240,8 @@ impl SequencesUi {
                     self.open = open;
                 }
             }
-            // Behind the tabs, so that they do not move when a run starts.
+            let result = actions(ui);
+            // Behind the controls, so that they do not move when a run starts.
             let running: Vec<_> = [(running.0, "frame"), (running.1, "sequence")]
                 .into_iter()
                 .filter(|(count, _)| *count > 0)
@@ -249,7 +251,9 @@ impl SequencesUi {
                 let text = format!("Running: {}", running.join(", "));
                 ds::status(ui, StatusKind::Success, &text);
             }
-        });
+            result
+        })
+        .inner
     }
 
     pub(super) fn show(

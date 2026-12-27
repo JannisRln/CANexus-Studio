@@ -908,7 +908,7 @@ fn decode_sequence(
 // ------------------------------------------------------------------ files
 
 /// Reads at most [`MAX_FILE_BYTES`] of `path` as UTF-8 text.
-fn read_bounded(path: &Path) -> Result<String, String> {
+pub(crate) fn read_bounded(path: &Path) -> Result<String, String> {
     // Refuse FIFOs, devices and directories before opening: opening or
     // reading them could block the UI thread.
     let meta = fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -947,6 +947,20 @@ pub fn save_file(
     sequences: &[SequenceDraft],
 ) -> Result<usize, String> {
     let text = render(rows, sequences)?;
+    replace_file(path, &text, "send list", |existing| {
+        parse(existing, 1, 1).map(|_| ())
+    })?;
+    Ok(text.len())
+}
+
+/// Writes `text` atomically. An existing file is replaced only if `known`
+/// accepts its content as a `kind`; anything else is left untouched.
+pub(crate) fn replace_file(
+    path: &Path,
+    text: &str,
+    kind: &str,
+    known: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
     let existing = match fs::symlink_metadata(path) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -963,10 +977,10 @@ pub fn save_file(
             ));
         }
         read_bounded(path)
-            .and_then(|existing| parse(&existing, 1, 1).map(|_| ()))
+            .and_then(|existing| known(&existing))
             .map_err(|e| {
                 format!(
-                    "{} exists and is not a readable send list ({e}); nothing was overwritten. \
+                    "{} exists and is not a readable {kind} ({e}); nothing was overwritten. \
                      Choose a new path.",
                     path.display()
                 )
@@ -987,7 +1001,7 @@ pub fn save_file(
     }
     temp.persist(path)
         .map_err(|e| format!("Cannot replace {}: {}", path.display(), e.error))?;
-    Ok(text.len())
+    Ok(())
 }
 
 #[cfg(test)]

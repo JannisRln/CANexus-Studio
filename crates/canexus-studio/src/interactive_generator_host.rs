@@ -23,6 +23,7 @@ use canexus_core::{
     },
 };
 use canexus_project::{
+    generator_sequence::StepConfig,
     interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
     interactive_generator_binding::{GeneratorBinding, LiveValue, ResolvedDbc},
     new_workspace_id,
@@ -813,10 +814,19 @@ pub fn copy_messages(config: &GeneratorConfig, selected: &[String]) -> Result<St
 /// and save. No runtime, permission or active state is copied.
 pub fn paste_messages(config: &GeneratorConfig, text: &str) -> Result<GeneratorConfig, String> {
     config.validate()?;
-    let mut incoming = GeneratorConfig::decode(text)?;
+    let incoming = GeneratorConfig::decode(text)?;
     if incoming.messages.is_empty() {
         return Err("clipboard contains no messages".into());
     }
+    add_definitions(config, incoming)
+}
+
+/// Add all definitions of another generator with fresh identities. The rows
+/// have Use off, and sequences keep sending their own rows.
+pub fn add_definitions(
+    config: &GeneratorConfig,
+    mut incoming: GeneratorConfig,
+) -> Result<GeneratorConfig, String> {
     let mut candidate = config.clone();
     let mut group_ids = BTreeMap::new();
     for mut group in incoming.groups.drain(..) {
@@ -825,8 +835,10 @@ pub fn paste_messages(config: &GeneratorConfig, text: &str) -> Result<GeneratorC
         group.id = fresh;
         candidate.groups.push(group);
     }
+    let mut row_ids = BTreeMap::new();
     for mut row in incoming.messages.drain(..) {
-        row.id = new_workspace_id()?;
+        let fresh = new_workspace_id()?;
+        row_ids.insert(std::mem::replace(&mut row.id, fresh.clone()), fresh);
         // New rows never arrive ready to send.
         row.enabled = false;
         row.group = row
@@ -839,6 +851,19 @@ pub fn paste_messages(config: &GeneratorConfig, text: &str) -> Result<GeneratorC
             })
             .transpose()?;
         candidate.messages.push(row);
+    }
+    for mut sequence in incoming.sequences.drain(..) {
+        sequence.id = new_workspace_id()?;
+        for step in &mut sequence.steps {
+            if let StepConfig::Send { message } = step {
+                // A row that was deleted already must not turn into another.
+                *message = match row_ids.get(message) {
+                    Some(fresh) => fresh.clone(),
+                    None => new_workspace_id()?,
+                };
+            }
+        }
+        candidate.sequences.push(sequence);
     }
     candidate.encode()?;
     Ok(candidate)
