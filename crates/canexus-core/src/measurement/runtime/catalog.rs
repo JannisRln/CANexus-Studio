@@ -9,7 +9,10 @@ use crate::{
     protocol_plugin::j1939::{Header, Pgn},
     SourceId,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 /// Upper bound for the number of DBC files loaded at once.
 pub const MAX_DBC_FILES: usize = 16;
@@ -76,6 +79,8 @@ pub struct DbcMessageRef {
     /// Source line and description per signal, in the order of
     /// `message.signals`.
     pub signal_docs: Arc<[SignalDoc]>,
+    /// Computed on first use.
+    definition: OnceLock<String>,
 }
 
 /// Source documentation of one imported signal (DEV-011).
@@ -88,6 +93,12 @@ pub struct SignalDoc {
 }
 
 impl DbcMessageRef {
+    /// [`DbcMessage::definition_id`], computed once.
+    #[must_use]
+    pub fn definition_id(&self) -> &str {
+        self.definition.get_or_init(|| self.message.definition_id())
+    }
+
     /// Documentation of signal `index`, if any was retained.
     #[must_use]
     pub fn signal_doc(&self, index: usize) -> Option<&SignalDoc> {
@@ -422,6 +433,7 @@ pub fn import_text(
                     .map(Arc::from),
                 signal_docs,
                 message: Arc::new(message),
+                definition: OnceLock::new(),
             }
         })
         .collect();

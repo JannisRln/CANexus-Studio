@@ -233,6 +233,8 @@ pub struct Message {
     pub signals: Vec<Signal>,
     /// Missing resource, invalid signal encoding, or other host validation.
     pub problem: Option<String>,
+    /// The DBC defines the message differently than the row has accepted.
+    pub dbc_changed: bool,
     pub status: Status,
 }
 
@@ -266,6 +268,8 @@ pub enum Action {
     AddRequest(Pgn),
     Edit(MessageId, Draft),
     SignalValue(MessageId, String, f64),
+    /// Take over the changed DBC definition of these rows. Sends nothing.
+    AcceptDbc(Vec<MessageId>),
     Start(Vec<MessageId>),
     Stop(Vec<MessageId>),
     Duplicate(Vec<MessageId>),
@@ -444,6 +448,14 @@ fn start_problem(row: &Message, channels: &[Channel]) -> Option<String> {
 
 fn startable(row: &Message, channels: &[Channel]) -> bool {
     start_problem(row, channels).is_none()
+}
+
+const ACCEPT_HINT: &str = "The DBC defines this message differently than before. Check the signal \
+     values first. Values of signals that no longer exist are removed. Nothing is sent.";
+
+/// Whether a changed DBC definition can be taken over now.
+fn acceptable(row: &Message) -> bool {
+    row.dbc_changed && removable(row)
 }
 
 fn removable(row: &Message) -> bool {
@@ -931,6 +943,16 @@ impl GeneratorUi {
                     enabled.iter().map(|row| row.id.clone()).collect(),
                 ));
             }
+            let changed: Vec<_> = selected.iter().filter(|row| acceptable(row)).collect();
+            if !changed.is_empty()
+                && components::button(ui, ButtonKind::Secondary, "Accept DBC selected", true)
+                    .on_hover_text(ACCEPT_HINT)
+                    .clicked()
+            {
+                actions.push(Action::AcceptDbc(
+                    changed.iter().map(|row| row.id.clone()).collect(),
+                ));
+            }
             let sending = selected
                 .iter()
                 .any(|row| row.status.active || row.status.pending);
@@ -1383,6 +1405,21 @@ impl GeneratorUi {
                     if start.clicked() {
                         actions.push(Action::Start(vec![row.id.clone()]));
                     }
+                    if acceptable(row) {
+                        // In the place of Stop: a double click must not reach
+                        // Start, which is available right afterwards.
+                        let accept = components::button(ui, ButtonKind::Secondary, "Accept", true)
+                            .on_hover_text(ACCEPT_HINT);
+                        #[cfg(test)]
+                        self.test_controls.extend(
+                            [("accept", accept.rect), ("start", start.rect)]
+                                .map(|(control, rect)| ((row.id.clone(), control), rect)),
+                        );
+                        if accept.clicked() {
+                            actions.push(Action::AcceptDbc(vec![row.id.clone()]));
+                        }
+                        return;
+                    }
                     let stop = components::stop_button(ui, "Stop", !idle, !idle);
                     if stop.clicked() {
                         actions.push(Action::Stop(vec![row.id.clone()]));
@@ -1714,6 +1751,7 @@ mod tests {
                 },
                 signals: Vec::new(),
                 problem: None,
+                dbc_changed: false,
                 status: Status::default(),
             })
             .collect();
@@ -1740,6 +1778,7 @@ mod tests {
                 },
                 signals: Vec::new(),
                 problem: None,
+                dbc_changed: false,
                 status: Status::default(),
             }],
             vec![Channel {
@@ -1804,6 +1843,49 @@ mod tests {
             rows[0].draft.cycle_ms = 0;
             assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
             assert_eq!(state.test_controls, controls);
+        }
+    }
+
+    #[test]
+    fn a_changed_dbc_offers_accept_instead_of_start_on_an_idle_row() {
+        let context = egui::Context::default();
+        let (mut rows, channels) = fixture();
+        rows[0].problem = Some("changed".into());
+        rows[0].dbc_changed = true;
+        for active in [false, true] {
+            let mut state = GeneratorUi::default();
+            rows[0].status.active = active;
+            for _ in 0..2 {
+                frame(&context, &mut state, &rows, &channels, 1440.0, Vec::new());
+            }
+            let has = |state: &GeneratorUi, control| {
+                state.test_controls.contains_key(&("frame".into(), control))
+            };
+            assert_eq!(has(&state, "accept"), !active);
+            assert_eq!(has(&state, "stop"), active);
+            if active {
+                continue;
+            }
+            let accept = state.test_controls[&("frame".into(), "accept")];
+            let start = state.test_controls[&("frame".into(), "start")];
+            assert!(start.right() <= accept.left(), "{start:?} {accept:?}");
+            let pos = accept.center();
+            let click = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(&context, &mut state, &rows, &channels, 1440.0, click(true));
+            assert_eq!(
+                frame(&context, &mut state, &rows, &channels, 1440.0, click(false)),
+                vec![Action::AcceptDbc(vec!["frame".into()])]
+            );
         }
     }
 

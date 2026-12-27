@@ -627,8 +627,10 @@ pub fn project_message(
     let mut problem = row.validate().err();
     let mut payload = row.payload.clone();
     let mut signals = Vec::new();
+    let mut dbc_changed = false;
     if let Some(reference) = &row.dbc {
         if let Some(dbc) = resolved.filter(|dbc| dbc.message.name == reference.message) {
+            dbc_changed = dbc.definition != reference.definition;
             let definitions = &dbc.message.signals;
             let active = dbc
                 .message
@@ -708,6 +710,7 @@ pub fn project_message(
         },
         signals,
         problem,
+        dbc_changed,
         status: project_status(runtime, pending),
     }
 }

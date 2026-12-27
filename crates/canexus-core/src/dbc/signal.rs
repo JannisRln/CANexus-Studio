@@ -77,6 +77,18 @@ impl DbcPhysicalConversion {
         Ok(Self { factor, offset })
     }
 
+    /// Physical change per raw step.
+    #[must_use]
+    pub const fn factor(self) -> f64 {
+        self.factor
+    }
+
+    /// Physical value of raw zero.
+    #[must_use]
+    pub const fn offset(self) -> f64 {
+        self.offset
+    }
+
     /// Converts the raw integer using `raw * factor + offset`.
     ///
     /// The original integer is retained in the result. Raw integers beyond
@@ -259,6 +271,12 @@ impl DbcSignalLayout {
             DbcByteOrder::Intel => self.first_bit,
             DbcByteOrder::Motorola => self.first_bit / 8 * 8 + (7 - self.first_bit % 8),
         }
+    }
+
+    /// Signedness of an integer signal.
+    #[must_use]
+    pub const fn signedness(self) -> DbcSignedness {
+        self.signedness
     }
 
     /// Returns the declared byte order.

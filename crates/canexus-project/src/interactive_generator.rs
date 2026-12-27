@@ -11,7 +11,8 @@ use canexus_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
+    interactive_generator_binding::is_definition_id, new_workspace_id, valid_channel_name,
+    ProjectInstance, ResourceStatus, WidgetInstance,
 };
 
 pub const WIDGET_KIND: &str = "builtin.interactive_generator";
@@ -82,6 +83,11 @@ pub struct DbcReference {
     /// Slash-separated path relative to the root manifest.
     pub path: String,
     pub message: String,
+    /// [`DbcMessage::definition_id`](canexus_core::dbc::import::DbcMessage::definition_id)
+    /// of the message the user has accepted. The row is not sent while the
+    /// DBC defines the message differently. Empty: nothing accepted yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub definition: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub signals: BTreeMap<String, f64>,
 }
@@ -506,6 +512,7 @@ impl MessageConfig {
         if let Some(dbc) = &self.dbc {
             if !portable_path(&dbc.path)
                 || !valid_name(&dbc.message)
+                || !(dbc.definition.is_empty() || is_definition_id(&dbc.definition))
                 || dbc.signals.len() > MAX_SIGNALS_PER_MESSAGE
                 || dbc
                     .signals

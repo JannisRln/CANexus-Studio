@@ -224,11 +224,12 @@ impl Project<'_> {
             .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
             .filter(|slot| self.dbc_path(slot).as_deref() == Some(&reference.path))
             .find_map(|slot| {
-                let message = &slot.entry.message(id)?.message;
-                (message.name == reference.message).then(|| ResolvedDbc {
+                let entry = slot.entry.message(id)?;
+                (entry.message.name == reference.message).then(|| ResolvedDbc {
                     path: reference.path.clone(),
                     id,
-                    message: (**message).clone(),
+                    message: (*entry.message).clone(),
+                    definition: entry.definition_id().to_owned(),
                 })
             })
     }
@@ -626,6 +627,7 @@ fn dbc_row(key: &DbcKey, project: &Project<'_>) -> Result<MessageConfig, String>
     row.dbc = Some(DbcReference {
         path: key.path.clone(),
         message: key.message.clone(),
+        definition: message.definition_id().to_owned(),
         signals: initial_values(&message.message),
     });
     Ok(row)
@@ -716,6 +718,17 @@ fn apply(
                 select_start_values(&message, &mut reference.signals);
             }
         }
+        Action::AcceptDbc(ids) => {
+            for row in config.messages.iter_mut().filter(|r| ids.contains(&r.id)) {
+                let dbc = project
+                    .resolve(row)
+                    .ok_or("DBC message not available on this channel")?;
+                let reference = row.dbc.as_mut().ok_or("message has no DBC signals")?;
+                let known = |name: &String| dbc.message.signals.iter().any(|s| s.name == *name);
+                reference.signals.retain(|name, _| known(name));
+                reference.definition = dbc.definition;
+            }
+        }
         Action::Duplicate(ids) => {
             room(config, ids.len())?;
             let copies: Vec<_> = config
@@ -779,8 +792,13 @@ BO_ 300 Offset: 1 E
 "#;
 
     fn slots(channel: u32) -> Vec<DbcSlot> {
+        slots_of(channel, DBC)
+    }
+
+    fn slots_of(channel: u32, text: &str) -> Vec<DbcSlot> {
         let path = Path::new("/p/dbc/bus.dbc").to_path_buf();
-        let entry = import_text(DbcSourceId::new(1), "bus".into(), Some(path), DBC, false).unwrap();
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "bus".into(), Some(path), text, false).unwrap();
         vec![DbcSlot {
             entry: Arc::new(entry),
             enabled: true,
@@ -1055,6 +1073,55 @@ BA_ "GenSigStartValue" SG_ 100 Leaf 9;
         other.channel = "Drive".into();
         let error = LiveValue::of(&other, project.resolve(&other).as_ref()).unwrap_err();
         assert!(error.contains("Gone"), "{error}");
+    }
+
+    #[test]
+    fn a_changed_dbc_locks_its_rows_until_it_is_accepted() {
+        let dbcs = slots(1);
+        let before = project(&dbcs);
+        let mut widget = GeneratorWidget::default();
+        for name in ["Muxed", "Offset"] {
+            let choices = before.choices();
+            let choice = choices.iter().find(|c| c.key.message == name).unwrap();
+            act(&mut widget, &before, &Action::AddDbc(choice.key.clone()));
+        }
+        let id = widget.config.messages[0].id.clone();
+        let value = Action::SignalValue(id.clone(), "A".into(), 10.0);
+        act(&mut widget, &before, &value);
+        assert_eq!(draft(&widget, &before, 0).problem, None);
+
+        // Other scaling: the saved 10 would silently become other bytes.
+        let text = DBC.replace("A m0 : 8|8@1+ (1,0)", "A m0 : 8|8@1+ (2,0)");
+        let dbcs = slots_of(1, &text);
+        let after = project(&dbcs);
+        let shown = draft(&widget, &after, 0);
+        assert!(shown.dbc_changed);
+        assert!(shown.problem.unwrap().contains("DBC changed"));
+        assert_eq!(shown.signals.len(), 2, "the values can be checked");
+        let row = &widget.config.messages[0];
+        assert!(LiveValue::of(row, after.resolve(row).as_ref()).is_err());
+        let other = draft(&widget, &after, 1);
+        assert_eq!((other.dbc_changed, other.problem), (false, None));
+
+        // The lock is saved, and editing a value does not lift it.
+        let saved = widget.config.encode().unwrap();
+        let mut widget = GeneratorWidget::new(GeneratorConfig::decode(&saved).unwrap());
+        act(&mut widget, &after, &value);
+        assert!(draft(&widget, &after, 0).dbc_changed);
+        act(&mut widget, &after, &Action::AcceptDbc(vec![id.clone()]));
+        let shown = draft(&widget, &after, 0);
+        assert_eq!((shown.dbc_changed, shown.problem), (false, None));
+        assert!(shown.draft.payload.starts_with("00 05"));
+        assert!(draft(&widget, &before, 0).dbc_changed);
+
+        // A removed signal cannot block the row for ever.
+        let text = DBC.replace(" SG_ A m0 : 8|8@1+ (1,0) [0|255] \"\" E\n", "");
+        let dbcs = slots_of(1, &text);
+        let removed = project(&dbcs);
+        act(&mut widget, &removed, &Action::AcceptDbc(vec![id.clone()]));
+        assert_eq!(draft(&widget, &removed, 0).problem, None);
+        let missing = widget.edit(&Action::AcceptDbc(vec![id]), &project(&[]), |_| {});
+        assert!(missing.is_err(), "nothing to accept without the DBC");
     }
 
     #[test]

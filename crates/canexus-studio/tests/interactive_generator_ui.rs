@@ -35,6 +35,7 @@ fn assert_inert_rendering(density: design_system::Density) {
                     },
                     signals: Vec::new(),
                     problem: None,
+                    dbc_changed: false,
                     status: Status::default(),
                 }];
                 let channels = [Channel {
@@ -265,6 +266,7 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     config.messages[0].dbc = Some(canexus_project::interactive_generator::DbcReference {
         path: "bus.dbc".into(),
         message: "Frame".into(),
+        definition: String::new(),
         signals: BTreeMap::new(),
     });
     assert!(first.start(&config, &selected, 6, |_| None).is_err());
@@ -573,4 +575,111 @@ fn a_request_stops_and_says_why_when_an_ecu_has_its_source_address() {
     let notice = ids.notice("widget", "vin").unwrap();
     assert!(notice.contains("0xF9"), "{notice}");
     assert!(scheduler.poll(later).unwrap().is_empty());
+}
+
+/// REQ-TX-025, IG-E2E-06: a running job never mixes two DBC definitions.
+#[test]
+fn a_running_row_keeps_its_accepted_values_when_the_dbc_changes() {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use canexus_core::{
+        can::CanId,
+        dbc::{import::import_dbc, DbcSourceId},
+        event::ChannelId,
+        transmit::{
+            interactive::InteractiveRuntime, TargetKind, TxAuthorization, TxConfig, TxScheduler,
+        },
+    };
+    use canexus_project::{
+        interactive_generator::{DbcReference, GeneratorConfig, MessageConfig, SendMode},
+        interactive_generator_binding::ResolvedDbc,
+    };
+    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
+
+    let resolve = |factor: u32| {
+        let text = format!(
+            "VERSION \"\"\nBU_: E\nBO_ 100 M: 1 E\n SG_ S : 0|8@1+ ({factor},0) [0|0] \"\" E\n"
+        );
+        let import = import_dbc(DbcSourceId::new(1), true, &text).unwrap();
+        let (id, message) = import.source.into_messages().next().unwrap();
+        ResolvedDbc {
+            path: "bus.dbc".into(),
+            id,
+            definition: message.definition_id(),
+            message,
+        }
+    };
+    let generation = generation();
+    let channel = ChannelId::new(0);
+    let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+    scheduler
+        .register_channel(channel, TargetKind::Virtual)
+        .unwrap();
+    let auth = TxAuthorization::new([channel]);
+    let mut worker = InteractiveRuntime::new(generation);
+    let mut config = GeneratorConfig::default();
+    config.messages.push(MessageConfig {
+        id: "row".into(),
+        name: "M".into(),
+        group: None,
+        enabled: true,
+        channel: "drive".into(),
+        can_id: CanId::standard(100).unwrap().raw(),
+        extended: false,
+        fd: false,
+        brs: false,
+        payload: Vec::new(),
+        mode: SendMode::Cyclic,
+        period_ms: 10,
+        delay_ms: 0,
+        repetitions: 0,
+        dbc: Some(DbcReference {
+            path: "bus.dbc".into(),
+            message: "M".into(),
+            definition: resolve(1).definition,
+            signals: BTreeMap::from([("S".into(), 8.0)]),
+        }),
+        waveform: None,
+        requested_pgn: None,
+    });
+    let channels = BTreeMap::from([("drive".to_owned(), channel)]);
+    let mut ids = MeasurementIdentities::new(generation);
+    ids.register("widget", &config).unwrap();
+    ids.start(
+        &worker.snapshot(&scheduler),
+        "widget",
+        &config,
+        &["row".to_owned()],
+        &channels,
+        |_| Some(resolve(1)),
+        |request| {
+            let _ = worker.apply(&mut scheduler, request, &auth, Duration::ZERO);
+            Ok(())
+        },
+    )
+    .unwrap();
+    ids.reconcile(&worker.snapshot(&scheduler));
+    let sent = scheduler.poll(Duration::ZERO).unwrap();
+    assert_eq!(sent[0].frame.data(), [8]);
+
+    // Neither the new scaling nor an edit on top of it reaches the job.
+    for value in [8.0, 20.0] {
+        let reference = config.messages[0].dbc.as_mut().unwrap();
+        reference.signals.insert("S".into(), value);
+        ids.update_running(
+            &worker.snapshot(&scheduler),
+            "widget",
+            &config,
+            |_| Some(resolve(2)),
+            |_| panic!("no change may be sent"),
+        )
+        .unwrap();
+    }
+    let sent = scheduler.poll(Duration::from_millis(10)).unwrap();
+    assert_eq!(sent[0].frame.data(), [8]);
+    let snapshot = worker.snapshot(&scheduler);
+    let status = ids.status(&snapshot, "widget", "row");
+    let shown = project_message(&config.messages[0], status, false, Some(&resolve(2)));
+    assert!(shown.status.active && shown.dbc_changed && shown.problem.is_some());
+    assert_eq!(ids.accepted_payload("widget", "row"), Some(&[8][..]));
 }
