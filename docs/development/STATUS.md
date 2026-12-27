@@ -2,7 +2,7 @@
 
 ## DEV-012 — J1939 requests in generator sequences (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `@@BASE`. Owned scope: J1939 requests in `canexus-project/src/generator_sequence.rs`, `SequenceDefinition::source_addresses`, the address check in `sequence_host.rs` and `send_engine.rs`. REQ-TX-001, REQ-TX-021, REQ-J1939-009.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: J1939 requests in `canexus-project/src/generator_sequence.rs`, `SequenceDefinition::source_addresses`, the address check in `sequence_host.rs` and `send_engine.rs`. REQ-TX-001, REQ-TX-021, REQ-J1939-009.
 - Implemented: a sequence sends the J1939 requests of its generator, with the rules of a single row ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Before, they were refused.
 - Tests: conversion, groups not known to be read-only with and without jumps, a source address that is in use at the start or appears during the run, the same address on another channel, no measurement.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a sequence requests the Component ID repeatedly and the simulated ECU answers.
@@ -10,11 +10,12 @@
 
 ## DEV-041 / DEV-012 — Triggers saved with the project (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602, merged as `@@BASE` with @@N checks passed on `424429f3`. Owned scope: `canexus-project/src/trigger_definition.rs`, `canexus-studio/src/trigger_panel/project.rs`, their use in `trigger_panel.rs` and `project_ui.rs`. REQ-TX-012, REQ-GIT-004.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: `canexus-project/src/trigger_definition.rs`, `canexus-studio/src/trigger_panel/project.rs`, their use in `trigger_panel.rs` and `project_ui.rs`. REQ-TX-012, REQ-GIT-004.
 - Implemented: triggers are saved as one project file each and come back with the project ([format and rules](DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27), [DEV-DEC-107](DECISIONS.md)). Before, they were lost when the application was closed.
 - Tests: saved form and refusals; every condition and action saved and opened again; switch, rename, delete; busy project, discard, reload; missing channel or DBC; what cannot be saved.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger that starts a generator row is created and saved while measuring, is back after a restart, sends nothing before **Start** and fires after it.
-- Remaining: native Windows check, hardware. The form shows channels by number, not by their project name.
+- The first CI run found that the check of new project folders did not know `triggers`; corrected, and `test_x11_workflow.py --project-start` passed locally.
+- Remaining: CI, native Windows check, hardware. The form shows channels by number, not by their project name.
 
 ## DEV-012 / DEV-041 — Triggers start and stop generator sequences (2026-12-27)
 
