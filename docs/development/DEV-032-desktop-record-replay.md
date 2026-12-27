@@ -43,6 +43,16 @@ reader/replay engine, Trace panels.
 
   Replay is virtual only; nothing is transmitted.
 
+## Channel statistics while replaying (2026-12-27)
+
+Bus Statistics counts the replayed frames per channel (REQ-CAN-013) as long as no measurement runs. Before, it went on showing the last measurement.
+
+- **Rates** refer to the time of the recording. They are the same at every replay speed and stay visible while the replay is paused. After about half a second without frames they are zero.
+- **Totals** start at the beginning of the recording or after the last jump: seek, Stop, a changed range, or the next pass of a loop.
+- **Not available:** bus load, because recordings do not hold the bit rate; bus state and error frames, because recorded bus events are not synchronized with the frames.
+- Capture loss and capture memory belong to a measurement and are not shown for a recording.
+- After the recording is closed, the numbers of the last measurement are back.
+
 ## Import of ASC, BLF and MF4 logs (REQ-TX-018, Proposed; status unchanged)
 
 "Open recording…" also accepts `.asc`, `.blf` and `.mf4` (extension, case-insensitive) next to `.pcapng` and segment

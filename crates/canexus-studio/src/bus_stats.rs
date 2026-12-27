@@ -14,6 +14,9 @@
 //! application). Controller state, TEC/REC and error frames come from the
 //! hardware chip-state reports and are `None` for sources without a
 //! controller.
+//!
+//! [`ReplayStatistics`] does the same for a replayed recording, measured in
+//! the time of the recording instead of the time of the computer.
 
 use std::time::Duration;
 
@@ -92,6 +95,8 @@ pub struct ChannelStats {
 pub struct BusStatsSnapshot {
     /// The capture is running; after Stop the last totals stay, rates are 0.
     pub live: bool,
+    /// The rows count replayed frames, not a measurement.
+    pub replay: bool,
     /// Rows in channel order.
     pub channels: Vec<ChannelStats>,
     /// Frames of channels beyond the tracked limit.
@@ -283,34 +288,105 @@ impl BusStatsCollector {
     /// Closes the window and returns a snapshot once [`UPDATE_INTERVAL`] has
     /// elapsed since the previous one; `None` earlier.
     pub fn tick(&mut self, now: Duration) -> Option<BusStatsSnapshot> {
-        let elapsed = now.checked_sub(self.window_start)?;
-        if elapsed < UPDATE_INTERVAL {
-            return None;
-        }
+        let elapsed = self.elapsed(now)?;
         self.window_start = now;
-        for channel in &mut self.channels {
-            channel.close_window(elapsed);
-        }
+        self.close_windows(elapsed);
         // A configuration change takes effect between batches.
         self.timing.refresh();
         Some(self.snapshot(true))
     }
 
+    /// Length of the current window once it is complete.
+    fn elapsed(&self, now: Duration) -> Option<Duration> {
+        let elapsed = now.checked_sub(self.window_start)?;
+        (elapsed >= UPDATE_INTERVAL).then_some(elapsed)
+    }
+
+    fn close_windows(&mut self, elapsed: Duration) {
+        for channel in &mut self.channels {
+            channel.close_window(elapsed);
+        }
+    }
+
     /// Final snapshot at stop: totals stay, rates and load read zero or
     /// unavailable because nothing is flowing any more.
     pub fn finish(&mut self) -> BusStatsSnapshot {
-        for channel in &mut self.channels {
-            channel.close_window(Duration::ZERO);
-        }
+        self.close_windows(Duration::ZERO);
         self.snapshot(false)
     }
 
     fn snapshot(&self, live: bool) -> BusStatsSnapshot {
         BusStatsSnapshot {
             live,
+            replay: false,
             channels: self.channels.iter().map(|c| c.last.clone()).collect(),
             unattributed_frames: self.unattributed,
             timing: self.timing.snapshot(),
+        }
+    }
+}
+
+/// Statistics of the replayed frames since the start of the recording or the
+/// last jump. All times are positions in the recording, so the rates do not
+/// depend on the replay speed and stay readable while it is paused.
+#[derive(Default)]
+pub struct ReplayStatistics {
+    /// Created by the first frame after a jump.
+    collector: Option<BusStatsCollector>,
+}
+
+impl ReplayStatistics {
+    /// Counts `event`, recorded at `position`.
+    pub fn observe(&mut self, event: &Observed<CanFrame>, position: Duration) {
+        self.advance(position);
+        self.collector
+            .get_or_insert_with(|| BusStatsCollector::new(Vec::new(), position))
+            .observe(std::slice::from_ref(event));
+    }
+
+    /// Moves to `position` without a frame; `true` if the rates changed.
+    pub fn advance(&mut self, position: Duration) -> bool {
+        let Some(collector) = &mut self.collector else {
+            return false;
+        };
+        let Some(elapsed) = collector.elapsed(position) else {
+            return false;
+        };
+        collector.window_start = position;
+        if elapsed >= 2 * UPDATE_INTERVAL {
+            // The frames lie in the first part of a silent stretch. Spreading
+            // them over all of it would show a rate that never existed.
+            collector.close_windows(UPDATE_INTERVAL);
+            collector.close_windows(elapsed - UPDATE_INTERVAL);
+        } else {
+            collector.close_windows(elapsed);
+        }
+        true
+    }
+
+    /// Forgets everything after a jump.
+    pub fn restart(&mut self) {
+        self.collector = None;
+    }
+
+    /// Totals up to now with the rates of the last complete window.
+    #[must_use]
+    pub fn snapshot(&self, timing: TimingSnapshot) -> BusStatsSnapshot {
+        let collector = self.collector.as_ref();
+        let rows = collector.map_or(&[][..], |collector| &collector.channels);
+        BusStatsSnapshot {
+            live: false,
+            replay: true,
+            channels: rows
+                .iter()
+                .map(|channel| ChannelStats {
+                    rx_total: channel.rx_total,
+                    tx_total: channel.tx_total,
+                    ..channel.last.clone()
+                })
+                .collect(),
+            unattributed_frames: collector.map_or(0, |collector| collector.unattributed),
+            timing,
         }
     }
 }
@@ -576,6 +652,42 @@ mod tests {
         assert_eq!(last.channels[0].rx_fps, 0.0);
         assert_eq!(last.channels[0].bus_load_percent, None);
         assert_eq!(last.channels[0].rx_total, 1);
+    }
+
+    #[test]
+    fn replay_rates_follow_the_time_of_the_recording() {
+        let mut stats = ReplayStatistics::default();
+        let show = |stats: &ReplayStatistics| stats.snapshot(TimingSnapshot::default());
+        assert!(show(&stats).channels.is_empty());
+        // 100 frames per second on CAN 1 for one second, from second 7 on.
+        for index in 0..=100_u64 {
+            let event = event(0, EventDirection::Rx, index);
+            stats.observe(&event, ms(7_000 + 10 * index));
+        }
+        let shown = show(&stats);
+        assert!(shown.replay && !shown.live);
+        assert_eq!(shown.channels.len(), 1);
+        assert_eq!(shown.channels[0].rx_total, 101, "including the open window");
+        assert!((shown.channels[0].rx_fps - 100.0).abs() < 1e-9);
+        assert_eq!(shown.channels[0].bus_load_percent, None, "no bit rate");
+
+        // The rate of the open window counts until silence replaces it.
+        assert!(!stats.advance(ms(8_100)));
+        assert!(stats.advance(ms(8_500)));
+        assert!(show(&stats).channels[0].rx_fps > 0.0);
+        stats.observe(&event(0, EventDirection::Tx, 102), ms(20_000));
+        let shown = show(&stats);
+        assert_eq!(shown.channels[0].rx_fps, 0.0, "after a long silence");
+        assert_eq!(
+            (shown.channels[0].rx_total, shown.channels[0].tx_total),
+            (101, 1)
+        );
+
+        // A position before the window, as in an unsorted log, is only counted.
+        stats.observe(&event(1, EventDirection::Rx, 103), ms(10));
+        assert_eq!(show(&stats).channels[1].rx_total, 1);
+        stats.restart();
+        assert!(show(&stats).channels.is_empty());
     }
 
     #[test]

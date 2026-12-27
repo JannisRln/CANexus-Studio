@@ -5358,6 +5358,9 @@ struct App {
     /// Latest Bus Statistics of the running or last capture (REQ-CAN-013);
     /// cleared when a new capture starts.
     bus_stats: bus_stats::BusStatsSnapshot,
+    /// Statistics of the open recording. They take the place of `bus_stats`
+    /// as long as its frames take the place of the measurement.
+    replay_stats: Option<bus_stats::BusStatsSnapshot>,
     /// Start of the measurement and the time it has run, kept after Stop.
     measurement_time: Option<(Instant, Duration)>,
     developer_diagnostics_open: bool,
@@ -6110,6 +6113,7 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             bus_stats: bus_stats::BusStatsSnapshot::default(),
+            replay_stats: None,
             measurement_time: None,
             developer_diagnostics_open: false,
             timing_choice: msg_timing::TimeoutChoice::default(),
@@ -6905,7 +6909,7 @@ impl App {
                     ui,
                     &system_diagnostics::View {
                         snapshot,
-                        channels: &self.bus_stats,
+                        channels: self.replay_stats.as_ref().unwrap_or(&self.bus_stats),
                         hardware: &hardware,
                         recording: &recording,
                         offline: self.recording.is_offline_open(),
@@ -10022,18 +10026,10 @@ impl eframe::App for App {
             self.canopen_live = capture.canopen_snapshot();
             self.canopen_read = capture.tx().canopen_status();
         }
-        // Without a live measurement, an open recording's replay timing
-        // takes the Message timing table (DEV-032); closing it clears it.
-        match self
+        self.replay_stats = self
             .recording
-            .offline_message_timing(self.signals.dbc_library().slots(), self.timing_choice)
-        {
-            Some(timing) if self.capture.is_none() => self.bus_stats.timing = timing,
-            None if self.bus_stats.timing.replay => {
-                self.bus_stats.timing = msg_timing::TimingSnapshot::default();
-            }
-            _ => {}
-        }
+            .offline_statistics(self.signals.dbc_library().slots(), self.timing_choice)
+            .filter(|_| self.capture.is_none());
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {
@@ -10712,7 +10708,7 @@ impl eframe::App for App {
                     trigger_last: self.trigger_last.clone(),
                     trigger_jump: &mut trigger_jump,
                     plot_jump: &mut plot_jump,
-                    bus_stats: &self.bus_stats,
+                    bus_stats: self.replay_stats.as_ref().unwrap_or(&self.bus_stats),
                     bus_stats_capture_active: capture_running,
                     timing_choice: &mut self.timing_choice,
                     write_console: &mut self.write_console,
