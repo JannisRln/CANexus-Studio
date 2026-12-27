@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-012 — Acceptance of the Interactive Generator on virtual channels (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8c84c21f`; PR #603. Owned scope: `generator_panel/acceptance.rs`, `GeneratorWidget::execute`, `widget_room` in `project_pages.rs`. REQ-TX-020 to 027.
+- Implemented: the acceptance cases IG-E2E-01 to 11 run as tests with project files, pages, a virtual measurement and a recording ([matrix with what is still open](DEV-012-interactive-generator-integration.md#end-to-end-acceptance-matrix)).
+- Corrected: the catalog refused a second Interactive Generator on a page, also as a duplicate. The same applied to J1939 Network Explorer and J1939 Diagnostics, which have their own settings as well.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3383 passed, 0 failed, 73 ignored; the acceptance tests also passed three times with all cores busy. Looked at under Xvfb: a second generator is added to a page from the catalog; a running frame goes on when its widget is maximized and restored.
+- Remaining: CI, native windows, a real adapter.
+
 ## DEV-041 — Triggers on bus errors (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8c84c21f`; PR #603. Owned scope: `BusCondition` and `TriggerEngine::on_bus_event` in `canexus-core/src/trigger`, `ConditionConfig::Bus`, the backlog of `TriggerRuntime` in `capture.rs`, the form in `trigger_panel.rs`. REQ-TX-011.

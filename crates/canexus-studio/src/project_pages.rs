@@ -1344,7 +1344,10 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.xcp.virtual_ecu"
         | "builtin.measurement_configuration"
         | "builtin.database"
-        | "builtin.scripts" => true,
+        | "builtin.scripts"
+        | GENERATOR_KIND
+        | NETWORK_KIND
+        | DIAGNOSTICS_KIND => true,
         _ => count == 0 || builtin(&widget.kind).is_none(),
     }
 }
@@ -4046,6 +4049,28 @@ mod tests {
     }
 
     #[test]
+    fn widgets_with_their_own_settings_can_be_added_twice_to_a_page() {
+        let directory = tempfile::tempdir().unwrap();
+        for kind in [
+            GENERATOR_KIND,
+            NETWORK_KIND,
+            DIAGNOSTICS_KIND,
+            "builtin.graphics",
+        ] {
+            let (mut pages, _, _) =
+                ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+            pages.apply(pages.first_page_command()).unwrap();
+            for _ in 0..2 {
+                assert_eq!(pages.builtin_widget_unavailable(kind), None, "{kind}");
+                let command = pages.builtin_widget_command(kind).unwrap();
+                pages.apply(command).unwrap();
+            }
+            let panels: HashSet<_> = pages.bindings.iter().map(Binding::panel).collect();
+            assert_eq!(panels.len(), 2, "{kind}");
+        }
+    }
+
+    #[test]
     fn inspector_instances_have_distinct_stable_widget_slots() {
         let directory = tempfile::tempdir().unwrap();
         let mut slots = WidgetSlots::default();
@@ -5256,8 +5281,8 @@ mod tests {
         let page = active_page(pages.model()).clone();
         let mut ids = Vec::new();
         for _ in 0..2 {
-            let command =
-                builtin_add_command(&page, 0, GENERATOR_KIND, "Generator", Placement::Tab).unwrap();
+            // As the catalog does it, which checks for room on the page.
+            let command = pages.builtin_widget_command(GENERATOR_KIND).unwrap();
             let WorkspaceCommand::AddWidgetBeside { widget, .. } = &command else {
                 panic!("expected add command");
             };

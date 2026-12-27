@@ -506,6 +506,15 @@ impl sequences::Signals for Project<'_> {
     }
 }
 
+/// The live measurement, if any, as one frame of the desktop sees it.
+struct Live<'a> {
+    ids: Option<&'a mut MeasurementIdentities>,
+    runs: &'a mut SequenceRuns,
+    snapshot: Option<&'a InteractiveSnapshot>,
+    published: &'a sequences::Published,
+    tx: Option<&'a TxLink>,
+}
+
 /// One widget: its saved definition and its view state.
 #[derive(Clone, Default)]
 pub(crate) struct GeneratorWidget {
@@ -581,6 +590,35 @@ impl GeneratorWidget {
             let snapshot = snapshot.as_ref();
             actions = self.table(ui, widget, project, ids.as_deref(), snapshot, &channels);
         }
+        let live = Live {
+            ids,
+            runs,
+            snapshot: snapshot.as_ref(),
+            published: &published,
+            tx,
+        };
+        let copy = |text| ui.ctx().copy_text(text);
+        self.execute(widget, project, live, actions, sequence_actions, copy);
+    }
+
+    /// Applies what the user did in this frame: first the edits, then the
+    /// starts and stops, then changed values of running rows.
+    fn execute(
+        &mut self,
+        widget: &str,
+        project: &Project<'_>,
+        live: Live<'_>,
+        actions: Vec<Action>,
+        sequence_actions: Vec<sequences::Action>,
+        copy: impl Fn(String),
+    ) {
+        let Live {
+            ids,
+            runs,
+            snapshot,
+            published,
+            tx,
+        } = live;
         let mut starts = Vec::new();
         let mut stops = Vec::new();
         let mut failed = false;
@@ -589,7 +627,7 @@ impl GeneratorWidget {
                 Action::Start(rows) => starts.push(rows),
                 Action::Stop(rows) => stops.push(rows),
                 action => {
-                    let result = self.edit(&action, project, |text| ui.ctx().copy_text(text));
+                    let result = self.edit(&action, project, &copy);
                     failed |= result.is_err();
                     self.message = result.err();
                 }
@@ -608,7 +646,7 @@ impl GeneratorWidget {
                 }
             }
         }
-        let (Some(ids), Some(snapshot), Some(tx)) = (ids, snapshot.as_ref(), tx) else {
+        let (Some(ids), Some(snapshot), Some(tx)) = (ids, snapshot, tx) else {
             return;
         };
         let channels = project.channel_ids();
@@ -618,15 +656,15 @@ impl GeneratorWidget {
             let Some(sequence) = sequence else { continue };
             self.message = project
                 .compile(&self.config, sequence, &channels)
-                .and_then(|definition| runs.start(widget, sequence, definition, &published, tx))
+                .and_then(|definition| runs.start(widget, sequence, definition, published, tx))
                 .err();
         }
         for id in &sequence_stops {
-            if let Err(error) = runs.stop(widget, id, &published, tx) {
+            if let Err(error) = runs.stop(widget, id, published, tx) {
                 self.message = Some(error);
             }
         }
-        if let Err(error) = runs.stop_withdrawn(widget, &self.config, &published, tx) {
+        if let Err(error) = runs.stop_withdrawn(widget, &self.config, published, tx) {
             self.message = Some(error);
         }
         // Nor may it start the row.
@@ -1171,6 +1209,9 @@ fn apply(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod acceptance;
 
 #[cfg(test)]
 pub(crate) mod tests {
