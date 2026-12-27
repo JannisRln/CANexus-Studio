@@ -5,6 +5,7 @@
 //! stalling this view neither sends a frame nor stops one.
 
 mod sequences;
+pub(crate) mod triggers;
 
 use std::{
     cell::RefCell,
@@ -29,7 +30,7 @@ use canexus_project::{
         MAX_MESSAGES,
     },
     interactive_generator_binding::{row_can_id, LiveValue, ResolvedDbc},
-    new_workspace_id, valid_channel_name,
+    new_workspace_id, valid_channel_name, LoadedProject,
 };
 use canexus_studio::{
     design_system::{
@@ -44,10 +45,14 @@ use canexus_studio::{
 use eframe::egui;
 
 use crate::{
-    capture::TxLink, dbc_library::DbcSlot, j1939_transport, send_engine::TxCommand,
+    capture::TxLink,
+    dbc_library::DbcSlot,
+    j1939_transport,
+    send_engine::{RowId, TxCommand},
     send_model::default_physical,
 };
 use sequences::{SequenceRuns, SequencesUi};
+use triggers::{Source, TriggerRows};
 
 /// Active transmit jobs by project widget; widgets without any are absent.
 pub(crate) type ActiveJobs = BTreeMap<String, usize>;
@@ -57,6 +62,7 @@ pub(crate) type ActiveJobs = BTreeMap<String, usize>;
 pub(crate) struct GeneratorHost {
     ids: Option<MeasurementIdentities>,
     sequences: SequenceRuns,
+    triggers: TriggerRows,
 }
 
 impl GeneratorHost {
@@ -69,6 +75,7 @@ impl GeneratorHost {
         if self.ids.as_ref().map(MeasurementIdentities::generation) != generation {
             self.ids = generation.map(MeasurementIdentities::new);
             self.sequences.clear();
+            self.triggers.clear();
         }
         if let (Some(ids), Some(snapshot)) = (&mut self.ids, snapshot) {
             ids.reconcile(snapshot);
@@ -76,11 +83,34 @@ impl GeneratorHost {
         (self.ids.as_mut(), &mut self.sequences)
     }
 
-    /// Whether no widget was shown in this measurement yet.
+    /// Whether no widget was shown or used by a trigger in this measurement
+    /// yet.
     fn is_idle(&self) -> bool {
         self.ids
             .as_ref()
             .is_none_or(MeasurementIdentities::is_empty)
+    }
+
+    /// Rows of all generators, for the choice in the trigger form.
+    pub(crate) fn trigger_rows(&mut self, sources: &[Source<'_>]) -> Vec<(RowId, String)> {
+        self.triggers.names(sources)
+    }
+
+    /// Hands the rows that triggers use to the running measurement. Call it
+    /// after drawing, so that edits of this frame are included.
+    pub(crate) fn publish_trigger_rows(
+        &mut self,
+        wanted: &BTreeSet<RowId>,
+        sources: &[Source<'_>],
+        project: &Project<'_>,
+        tx: &TxLink,
+    ) {
+        let (_, snapshot) = tx.interactive_status();
+        self.attach(snapshot.as_ref());
+        if let (Some(ids), Some(snapshot)) = (&mut self.ids, snapshot) {
+            self.triggers
+                .publish(wanted, sources, project, ids, &snapshot, tx);
+        }
     }
 
     /// Adds the number of active jobs of each of these widgets that has any.
@@ -152,6 +182,21 @@ pub(crate) struct Project<'a> {
     /// desktop channel, as for DBC assignments and project captures.
     pub(crate) channels: Vec<&'a str>,
     pub(crate) dbcs: &'a [DbcSlot],
+}
+
+impl<'a> Project<'a> {
+    pub(crate) fn new(project: &'a LoadedProject, dbcs: &'a [DbcSlot]) -> Self {
+        Self {
+            directory: project.instance.context().project_dir(),
+            channels: project
+                .definition
+                .channels
+                .keys()
+                .map(String::as_str)
+                .collect(),
+            dbcs,
+        }
+    }
 }
 
 impl Project<'_> {

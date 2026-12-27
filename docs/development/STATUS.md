@@ -1,5 +1,29 @@
 # Implementation status
 
+## DEV-012 / DEV-041 — Triggers start and stop generator rows (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b8a4a68a`. Owned scope: `canexus-studio/src/generator_panel/triggers.rs`, `trigger_actions.rs`, the row choice in `trigger_panel.rs`. REQ-TX-012, REQ-TX-021, REQ-TX-022, REQ-TX-026.
+- Implemented: Start TX and Stop TX of a trigger work with the rows of all generators of the project, also of pages that are not shown ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Triggers start nothing after **Stop all** until they are resumed (DEV-DEC-106); before, the next match undid it, also for Transmit rows.
+- Tests: start, stop and every refusal through the dispatch of the capture worker, edits that are not published yet, values edited during a triggered run, row numbers, generators on other pages, Stop all and resume in a virtual capture.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3317 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a trigger on another page starts a generator row, the row shows it, Stop all holds, resume starts it again.
+- Remaining: CI, native Windows check, hardware.
+
+## DEV-012 — Sequences in the Interactive Generator (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3e136fa7`; PR #597, merged as `b8a4a68a` with 8 of 8 checks passed on `7745a990`. Owned scope: `canexus-project/src/generator_sequence.rs`, `canexus-studio/src/generator_panel/sequences.rs`, their use in `generator_panel.rs`. REQ-TX-001, REQ-TX-004, REQ-TX-021, REQ-TX-022, REQ-TX-024, REQ-TX-025.
+- Implemented: a generator widget saves, edits and runs sequences of its own rows through the existing sequence engine ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). A sequence start that **Stop all** discards is now reported as refused; before, it got no result.
+- Tests: saved form, invalid and unfinished sequences, step numbers after moving and removing; runs against the transmit engine including stop, full queue, removed rows and widgets; the editor.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3311 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: create, run, stop by clearing **Use**, save, reload without a start, minimize.
+- Remaining: native Windows check, hardware.
+
+## DEV-012 — Generator rows are locked when their DBC message changes (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2d744db3`; PR #595, merged as `3e136fa7` with 10 of 10 checks passed on `2ea5b3ea`. Owned scope: `DbcMessage::definition_id`, `DbcReference::definition`, `LiveValue::of`, **Accept** in the generator. REQ-TX-023, REQ-TX-025; IG-E2E-06 and IG-E2E-10 in part.
+- Implemented: a changed DBC message is not sent before the user accepts it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). This also fixes a wrong display: after a change a running row showed new bytes as sent while the job still encoded with the old definition.
+- Tests: what changes the fingerprint and its pinned value, lock, save, accept, removed signals, a running job, and the button.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
+- Remaining: native Windows check.
+
 ## DEV-025 — CANopen as an observer in the Trace (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: every protocol uses the observer interface of the Trace); branch `claude/charming-dijkstra-xjhjuw`; PR #596. Owned scope: `canexus-plugin-canopen/src/observer.rs`, its registration in `trace_observers.rs`, the recognition in `j1939_transport.rs`, updates of name filters in `trace_query_view.rs`. REQ-TRACE-074 partial.
@@ -19,22 +43,6 @@
 - Looked at under Xvfb with the built example and an ASC file (dark): activated after the replay had finished, matching answers green, refused ones red, answers without a command yellow; switched off, only its own frames changed.
 - Measured (release build, cloud VM): copying a frame for plugins costs the capture worker 6 to 11 ns in batches of 16 or 256 frames and about 21 ns for a single frame. The queue holds 16,384 frames, 2.25 MiB.
 - Remaining: live measurement on screen, native Windows check. CANopen: see the entry above.
-
-## DEV-012 — Sequences in the Interactive Generator (2026-12-27)
-
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3e136fa7`. Owned scope: `canexus-project/src/generator_sequence.rs`, `canexus-studio/src/generator_panel/sequences.rs`, their use in `generator_panel.rs`. REQ-TX-001, REQ-TX-004, REQ-TX-021, REQ-TX-022, REQ-TX-024, REQ-TX-025.
-- Implemented: a generator widget saves, edits and runs sequences of its own rows through the existing sequence engine ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). A sequence start that **Stop all** discards is now reported as refused; before, it got no result.
-- Tests: saved form, invalid and unfinished sequences, step numbers after moving and removing; runs against the transmit engine including stop, full queue, removed rows and widgets; the editor.
-- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3311 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: create, run, stop by clearing **Use**, save, reload without a start, minimize.
-- Remaining: CI, native Windows check, hardware.
-
-## DEV-012 — Generator rows are locked when their DBC message changes (2026-12-27)
-
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2d744db3`; PR #595, merged as `3e136fa7` with 10 of 10 checks passed on `2ea5b3ea`. Owned scope: `DbcMessage::definition_id`, `DbcReference::definition`, `LiveValue::of`, **Accept** in the generator. REQ-TX-023, REQ-TX-025; IG-E2E-06 and IG-E2E-10 in part.
-- Implemented: a changed DBC message is not sent before the user accepts it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). This also fixes a wrong display: after a change a running row showed new bytes as sent while the job still encoded with the old definition.
-- Tests: what changes the fingerprint and its pinned value, lock, save, accept, removed signals, a running job, and the button.
-- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
-- Remaining: native Windows check.
 
 ## DEV-025 / DEV-026 — One observer contract for the DBC and all protocols in the Trace (2026-12-27)
 

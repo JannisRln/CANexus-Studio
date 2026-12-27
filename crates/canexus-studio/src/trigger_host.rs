@@ -248,6 +248,8 @@ pub enum TriggerCommand {
     SetEnabled(TriggerId, bool),
     /// Re-arms a `Once` trigger that already fired.
     Rearm(TriggerId),
+    /// Allows StartTx actions again after a Stop all.
+    ResumeTx,
     /// The UI thread's answer to a forwarded logging request.
     LoggingOutcome {
         /// The request the outcome answers.
@@ -338,6 +340,8 @@ pub struct TriggerStatus {
     pub frames_shed: u64,
     /// Host-level problem to show to the user.
     pub notice: Option<String>,
+    /// StartTx actions are refused since a Stop all.
+    pub tx_paused: bool,
 }
 
 struct RowInfo {
@@ -364,6 +368,7 @@ pub struct TriggerHost {
     actions: ActionStats,
     effects: Vec<Effect>,
     notice: Option<String>,
+    tx_paused: bool,
     dirty: bool,
     /// Domain time of the newest frame and the worker wall time it was fed.
     last_frame: Option<(Duration, Duration)>,
@@ -394,6 +399,7 @@ impl TriggerHost {
             actions: ActionStats::default(),
             effects: Vec::new(),
             notice: None,
+            tx_paused: false,
             dirty: true,
             last_frame: None,
             batches_shed: 0,
@@ -415,6 +421,19 @@ impl TriggerHost {
     pub fn note(&mut self, text: impl Into<String>) {
         self.notice = Some(text.into());
         self.dirty = true;
+    }
+
+    /// Refuses StartTx actions until [`TriggerCommand::ResumeTx`]. The next
+    /// match would otherwise undo a Stop all within milliseconds.
+    pub fn pause_tx(&mut self) {
+        self.tx_paused = true;
+        self.dirty = true;
+    }
+
+    /// Whether StartTx actions are refused since a Stop all.
+    #[must_use]
+    pub const fn is_tx_paused(&self) -> bool {
+        self.tx_paused
     }
 
     /// Applies one UI command.
@@ -459,6 +478,7 @@ impl TriggerHost {
             TriggerCommand::ScriptOutcome { request, outcome } => {
                 self.script_outcome(request, &outcome);
             }
+            TriggerCommand::ResumeTx => self.tx_paused = false,
             TriggerCommand::Rearm(id) => {
                 if self.engine.rearm(id).is_ok() {
                     if let Some(row) = self.rows.get_mut(&id.0) {
@@ -766,13 +786,11 @@ impl TriggerHost {
             }
             TxOutcome::RefusedDisarmed => {
                 self.actions.tx_refused_disarmed += 1;
-                format!(
-                    "Start TX refused: transmission is not armed ({row}); arm it in the Send panel"
-                )
+                format!("Start TX refused: transmission is not armed in this measurement ({row})")
             }
             TxOutcome::RefusedStale => {
                 self.actions.tx_refused_stale += 1;
-                format!("Start TX refused: {row}: Send rows were just edited; the new definition is not published yet")
+                format!("Start TX refused: {row}: the measurement does not have its latest definition yet")
             }
             TxOutcome::RefusedMissingRow(reason) => {
                 self.actions.tx_refused_missing_row += 1;
@@ -924,6 +942,7 @@ impl TriggerHost {
             batches_shed: self.batches_shed,
             frames_shed: self.frames_shed,
             notice: self.notice.clone(),
+            tx_paused: self.tx_paused,
         })
     }
 }

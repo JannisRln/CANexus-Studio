@@ -3,7 +3,7 @@
 
 use crate::toolbar_icons::{compact_icon, icon_atom, icon_button, paint_icon, BUTTON_ICON_SIZE};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
 };
 
@@ -32,7 +32,10 @@ use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
     command_palette,
-    generator_panel::{ActiveJobs, GeneratorWidget},
+    generator_panel::{
+        triggers::{Definition, Source},
+        ActiveJobs, GeneratorWidget,
+    },
     j1939_widgets::{J1939View, J1939Widget, OpenDiagnostics, DIAGNOSTICS_KIND, NETWORK_KIND},
     panel_label,
     plot::PlotPreferences,
@@ -2557,6 +2560,34 @@ impl ProjectPages {
                 .iter()
                 .chain(self.detached.iter().flat_map(|page| &page.bindings))
                 .any(|binding| binding.instance.id == id)
+    }
+
+    /// All Interactive Generators, also those on pages that are not shown.
+    pub(crate) fn generators(&self) -> Vec<Source<'_>> {
+        let open: BTreeMap<_, _> = self
+            .bindings
+            .iter()
+            .chain(self.detached.iter().flat_map(|page| &page.bindings))
+            .filter_map(|binding| match &binding.view {
+                View::Generator(widget) => Some((binding.instance.id.as_str(), widget.config())),
+                _ => None,
+            })
+            .collect();
+        self.model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|widget| widget.kind == GENERATOR_KIND)
+            .map(|widget| Source {
+                widget: &widget.id,
+                title: &widget.title,
+                definition: open
+                    .get(widget.id.as_str())
+                    .map_or(Definition::Saved(&widget.configuration), |config| {
+                        Definition::Open(config)
+                    }),
+            })
+            .collect()
     }
 
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
@@ -5240,6 +5271,15 @@ mod tests {
             |binding| binding.instance.kind == "builtin.send" && binding.panel() == Panel::Send
         ));
 
+        // A trigger can use their rows wherever they are.
+        let open = |pages: &ProjectPages| {
+            let sources = pages.generators();
+            let open = |s: &Source<'_>| matches!(s.definition, Definition::Open(_));
+            assert!(sources.iter().map(|s| s.widget).eq(&ids));
+            sources.iter().filter(|source| open(source)).count()
+        };
+        assert_eq!(open(&pages), 2);
+
         // Neither minimizing nor another page counts as a removal.
         pages
             .apply(WorkspaceCommand::MinimizeWidget {
@@ -5255,6 +5295,7 @@ mod tests {
             .apply(WorkspaceCommand::SelectPage { page: other })
             .unwrap();
         assert!(ids.iter().all(|id| pages.contains_widget(id)));
+        assert_eq!(open(&pages), 0, "read from the saved page");
         pages
             .apply(WorkspaceCommand::RemoveWidget {
                 widget: ids[0].clone(),
