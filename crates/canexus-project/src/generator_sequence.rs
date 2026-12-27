@@ -3,22 +3,26 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
 use canexus_core::{
     can::{CanFrame, CanId},
+    dbc::import::DbcMessage,
     event::{ChannelId, EventDirection},
     transmit::sequence::{
         SequenceDefinition, SequenceError, SequenceLimits, SequenceStep, SequenceTimeout,
     },
-    trigger::{Condition, FrameCondition, IdMatch},
+    trigger::{
+        CompareOp, Condition, FrameCondition, IdMatch, SignalCondition, SignalTest, TriggerError,
+    },
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     interactive_generator::{
-        valid_id, valid_name, GeneratorConfig, MessageConfig, SendMode, MAX_TIME_MS,
+        portable_path, valid_id, valid_name, GeneratorConfig, MessageConfig, SendMode, MAX_TIME_MS,
     },
     valid_channel_name,
 };
@@ -29,7 +33,7 @@ pub const MAX_STEPS: usize = 64;
 pub const MAX_JUMPS: u32 = 10_000;
 
 /// Ordered steps, run once per explicit start.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SequenceConfig {
     pub id: String,
@@ -39,7 +43,7 @@ pub struct SequenceConfig {
 }
 
 /// One step. Step numbers start at 1, as shown to the user.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StepConfig {
     /// Sends a row of the same widget once, whatever its mode is.
@@ -58,6 +62,18 @@ pub enum StepConfig {
         timeout_ms: u64,
         on_timeout: OnTimeout,
     },
+    /// Waits until a received value of the signal passes the comparison. Values
+    /// from before the step do not count.
+    WaitForSignal {
+        /// `None` until the user has chosen one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<SignalReference>,
+        compare: Comparison,
+        /// Physical value.
+        value: f64,
+        timeout_ms: u64,
+        on_timeout: OnTimeout,
+    },
     /// Continues at `step`, at most `times` times in a run.
     Jump {
         step: usize,
@@ -65,6 +81,76 @@ pub enum StepConfig {
     },
     /// Ends the sequence successfully.
     End,
+}
+
+/// A signal of a DBC message on a project channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalReference {
+    pub channel: String,
+    /// Slash-separated path of the DBC relative to the root manifest.
+    pub path: String,
+    pub message: String,
+    pub can_id: u32,
+    pub extended: bool,
+    pub name: String,
+}
+
+impl SignalReference {
+    /// The identifier the DBC declares for the message.
+    #[must_use]
+    pub fn id(&self) -> Option<CanId> {
+        typed_id(self.can_id, self.extended)
+    }
+
+    fn is_valid(&self) -> bool {
+        valid_channel_name(&self.channel)
+            && portable_path(&self.path)
+            && valid_name(&self.message)
+            && valid_name(&self.name)
+            && self.id().is_some()
+    }
+}
+
+/// Definition of the message a signal belongs to, from the current DBC.
+pub struct SignalSource {
+    /// Identifiers of the frames the message describes.
+    pub id: IdMatch,
+    pub message: Arc<DbcMessage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    /// All comparisons with the sign shown to the user.
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::Equal, "="),
+        (Self::NotEqual, "≠"),
+        (Self::Less, "<"),
+        (Self::LessOrEqual, "≤"),
+        (Self::Greater, ">"),
+        (Self::GreaterOrEqual, "≥"),
+    ];
+
+    const fn operator(self) -> CompareOp {
+        match self {
+            Self::Equal => CompareOp::Eq,
+            Self::NotEqual => CompareOp::Ne,
+            Self::Less => CompareOp::Lt,
+            Self::LessOrEqual => CompareOp::Le,
+            Self::Greater => CompareOp::Gt,
+            Self::GreaterOrEqual => CompareOp::Ge,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +189,10 @@ impl StepConfig {
             | Self::WaitForFrame {
                 on_timeout: OnTimeout::Jump { step, .. },
                 ..
+            }
+            | Self::WaitForSignal {
+                on_timeout: OnTimeout::Jump { step, .. },
+                ..
             } => Some(step),
             _ => None,
         }
@@ -112,6 +202,10 @@ impl StepConfig {
         let time = |ms: &u64| (1..=MAX_TIME_MS).contains(ms);
         let jump = |step: &usize, times: &u32| {
             (1..=MAX_STEPS).contains(step) && (1..=MAX_JUMPS).contains(times)
+        };
+        let reaction = |on_timeout: &OnTimeout| match on_timeout {
+            OnTimeout::Fail | OnTimeout::Continue => true,
+            OnTimeout::Jump { step, times } => jump(step, times),
         };
         match self {
             Self::Send { message } => valid_id(message),
@@ -126,10 +220,19 @@ impl StepConfig {
                 valid_channel_name(channel)
                     && typed_id(*can_id, *extended).is_some()
                     && time(timeout_ms)
-                    && match on_timeout {
-                        OnTimeout::Fail | OnTimeout::Continue => true,
-                        OnTimeout::Jump { step, times } => jump(step, times),
-                    }
+                    && reaction(on_timeout)
+            }
+            Self::WaitForSignal {
+                signal,
+                value,
+                timeout_ms,
+                on_timeout,
+                ..
+            } => {
+                signal.as_ref().is_none_or(SignalReference::is_valid)
+                    && value.is_finite()
+                    && time(timeout_ms)
+                    && reaction(on_timeout)
             }
             Self::Jump { step, times } => jump(step, times),
             Self::End => true,
@@ -192,17 +295,19 @@ impl SequenceConfig {
     }
 
     /// Converts the sequence with the frames its rows have now. `frame`
-    /// encodes a row and must refuse a stale DBC.
+    /// encodes a row and must refuse a stale DBC; `source` looks up the
+    /// message of a signal in the DBCs of its channel.
     pub fn compile(
         &self,
         config: &GeneratorConfig,
         channels: &BTreeMap<String, ChannelId>,
         mut frame: impl FnMut(&MessageConfig) -> Result<CanFrame, String>,
+        mut source: impl FnMut(&SignalReference) -> Result<SignalSource, String>,
     ) -> Result<SequenceDefinition, SequenceProblem> {
         let count = self.steps.len();
         let mut steps = Vec::with_capacity(count);
         for (index, step) in self.steps.iter().enumerate() {
-            let step = core_step(step, count, config, channels, &mut frame);
+            let step = core_step(step, count, config, channels, &mut frame, &mut source);
             steps.push(step.map_err(|text| SequenceProblem {
                 step: Some(index + 1),
                 text,
@@ -226,6 +331,7 @@ fn core_step(
     config: &GeneratorConfig,
     channels: &BTreeMap<String, ChannelId>,
     frame: &mut impl FnMut(&MessageConfig) -> Result<CanFrame, String>,
+    source: &mut impl FnMut(&SignalReference) -> Result<SignalSource, String>,
 ) -> Result<SequenceStep, String> {
     let channel = |name: &str| {
         let channel = channels.get(name).copied();
@@ -234,6 +340,16 @@ fn core_step(
     let target = |step: usize| {
         let index = step.checked_sub(1).filter(|index| *index < count);
         index.ok_or_else(|| format!("step {step} does not exist"))
+    };
+    let reaction = |on_timeout: OnTimeout| {
+        Ok::<_, String>(match on_timeout {
+            OnTimeout::Fail => SequenceTimeout::Fail,
+            OnTimeout::Continue => SequenceTimeout::Continue,
+            OnTimeout::Jump { step, times } => SequenceTimeout::Goto {
+                target: target(step)?,
+                max_retries: times,
+            },
+        })
     };
     Ok(match step {
         StepConfig::Send { message } => {
@@ -274,14 +390,31 @@ fn core_step(
                         .with_direction(EventDirection::Rx),
                 ),
                 timeout: Duration::from_millis(*timeout_ms),
-                on_timeout: match *on_timeout {
-                    OnTimeout::Fail => SequenceTimeout::Fail,
-                    OnTimeout::Continue => SequenceTimeout::Continue,
-                    OnTimeout::Jump { step, times } => SequenceTimeout::Goto {
-                        target: target(step)?,
-                        max_retries: times,
-                    },
-                },
+                on_timeout: reaction(*on_timeout)?,
+            }
+        }
+        StepConfig::WaitForSignal {
+            signal,
+            compare,
+            value,
+            timeout_ms,
+            on_timeout,
+        } => {
+            let signal = signal.as_ref().ok_or("choose a signal")?;
+            let channel = channel(&signal.channel)?;
+            let SignalSource { id, message } = source(signal)?;
+            let test = SignalTest::Compare(compare.operator(), *value);
+            let condition = SignalCondition::new_shared(channel, id, message, &signal.name, test)
+                .map_err(|error| match error {
+                TriggerError::UnknownSignal { message, signal } => {
+                    format!("the DBC message {message} has no signal {signal}")
+                }
+                error => format!("{error:?}"),
+            })?;
+            SequenceStep::WaitFor {
+                condition: Condition::signal(condition.with_direction(EventDirection::Rx)),
+                timeout: Duration::from_millis(*timeout_ms),
+                on_timeout: reaction(*on_timeout)?,
             }
         }
         StepConfig::Jump { step, times } => SequenceStep::Goto {

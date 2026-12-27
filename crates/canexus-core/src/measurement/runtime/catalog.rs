@@ -7,6 +7,7 @@ use crate::{
     },
     event::ChannelId,
     protocol_plugin::j1939::{Header, Pgn},
+    trigger::IdMatch,
     SourceId,
 };
 use std::{
@@ -208,6 +209,35 @@ impl DbcEntry {
             ([only], _) | (_, [only]) => FrameMatch::Pgn(&self.messages[only.2]),
             _ => FrameMatch::AmbiguousPgn(pgn, group.len()),
         }
+    }
+
+    /// The identifiers whose frames `message` describes. For a J1939 message
+    /// these are all of its parameter group, or those of its sender if the
+    /// DBC defines the group several times.
+    #[must_use]
+    pub fn id_match(&self, message: &DbcMessageRef) -> IdMatch {
+        const SENDER: u32 = 0xFF;
+        const PDU1_GROUP: u32 = 0x03FF_0000;
+        const PDU2_GROUP: u32 = 0x03FF_FF00;
+        let exact = IdMatch::exact(message.can_id);
+        let Some(pgn) = message.pgn else {
+            return exact;
+        };
+        let sender = message.can_id.raw() & SENDER;
+        let same_group = |entry: &&(u32, u8, usize)| entry.0 == pgn.raw();
+        let group = self.j1939.iter().filter(same_group);
+        let mask = match group.clone().count() {
+            0 | 1 => 0,
+            _ if group.filter(|entry| u32::from(entry.1) == sender).count() == 1 => SENDER,
+            _ => return exact,
+        };
+        let mask = mask
+            | if pgn.is_pdu1() {
+                PDU1_GROUP
+            } else {
+                PDU2_GROUP
+            };
+        IdMatch::masked(message.can_id, mask).unwrap_or(exact)
     }
 
     /// Definition chosen by [`frame_match`](Self::frame_match).

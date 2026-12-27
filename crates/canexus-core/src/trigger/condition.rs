@@ -17,7 +17,10 @@ use std::{sync::Arc, time::Duration};
 use super::TriggerError;
 use crate::{
     can::{CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
-    dbc::import::DbcMessage,
+    dbc::{
+        import::{DbcMessage, DbcSignal},
+        signal::DbcValueType,
+    },
     event::{ChannelId, EventDirection},
 };
 
@@ -59,9 +62,17 @@ impl IdMatch {
         Ok(Self { id, mask })
     }
 
-    pub(crate) fn matches(&self, id: CanId) -> bool {
+    /// Whether frames with `id` match.
+    #[must_use]
+    pub fn matches(&self, id: CanId) -> bool {
         id.is_extended() == self.id.is_extended()
             && (id.raw() & self.mask) == (self.id.raw() & self.mask)
+    }
+}
+
+impl From<CanId> for IdMatch {
+    fn from(id: CanId) -> Self {
+        Self::exact(id)
     }
 }
 
@@ -202,7 +213,7 @@ pub enum SignalTest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignalCondition {
     pub(crate) channel: ChannelId,
-    pub(crate) can_id: CanId,
+    pub(crate) id: IdMatch,
     pub(crate) message: Arc<DbcMessage>,
     pub(crate) signal_index: usize,
     pub(crate) test: SignalTest,
@@ -213,19 +224,23 @@ impl SignalCondition {
     /// Resolves `signal` in `message` (cloned into an `Arc`) and validates the test.
     pub fn new(
         channel: ChannelId,
-        can_id: CanId,
+        id: impl Into<IdMatch>,
         message: &DbcMessage,
         signal: &str,
         test: SignalTest,
     ) -> Result<Self, TriggerError> {
-        Self::new_shared(channel, can_id, Arc::new(message.clone()), signal, test)
+        Self::new_shared(channel, id, Arc::new(message.clone()), signal, test)
     }
 
     /// Like [`Self::new`], sharing the message definition. Conditions that
     /// share one `Arc` decode the message only once per frame.
+    ///
+    /// A threshold that is a value of an integer signal is matched exactly:
+    /// 0.3 also when the signal has steps of 0.1 and decodes to
+    /// 0.30000000000000004.
     pub fn new_shared(
         channel: ChannelId,
-        can_id: CanId,
+        id: impl Into<IdMatch>,
         message: Arc<DbcMessage>,
         signal: &str,
         test: SignalTest,
@@ -252,10 +267,10 @@ impl SignalCondition {
         }
         Ok(Self {
             channel,
-            can_id,
+            id: id.into(),
+            test: on_raw_step(test, &message.signals[signal_index]),
             message,
             signal_index,
-            test,
             direction: None,
         })
     }
@@ -265,6 +280,30 @@ impl SignalCondition {
     pub fn with_direction(mut self, direction: EventDirection) -> Self {
         self.direction = Some(direction);
         self
+    }
+}
+
+/// Moves the threshold onto the decoded value of the raw step it stands for.
+fn on_raw_step(test: SignalTest, signal: &DbcSignal) -> SignalTest {
+    /// Distance in raw steps that comes from rounding, not from the user.
+    const ROUNDING: f64 = 1e-4;
+    let step = |value: f64| {
+        if signal.layout.value_type() != DbcValueType::Integer {
+            return value;
+        }
+        match signal.conversion.to_raw_float(value) {
+            Ok(raw) if (raw - raw.round()).abs() <= ROUNDING => {
+                signal.conversion.convert_float(raw.round())
+            }
+            _ => value,
+        }
+    };
+    match test {
+        SignalTest::Compare(op, value) => SignalTest::Compare(op, step(value)),
+        SignalTest::Rising(value) => SignalTest::Rising(step(value)),
+        SignalTest::Falling(value) => SignalTest::Falling(step(value)),
+        SignalTest::Crossing(value) => SignalTest::Crossing(step(value)),
+        SignalTest::Change => SignalTest::Change,
     }
 }
 

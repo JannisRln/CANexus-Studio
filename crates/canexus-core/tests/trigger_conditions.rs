@@ -80,8 +80,13 @@ fn id_cond(id: u16) -> Condition {
 }
 
 fn speed_message() -> DbcMessage {
-    let text = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\nBO_ 291 Engine: 8 ECU\n SG_ Speed : 0|16@1+ (1,0) [0|1000] \"km/h\" ECU\n";
-    let source = import_dbc(DbcSourceId::new(1), true, text).unwrap().source;
+    message_with("(1,0)")
+}
+
+/// The message with another factor and offset of its signal.
+fn message_with(conversion: &str) -> DbcMessage {
+    let text = format!("VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\nBO_ 291 Engine: 8 ECU\n SG_ Speed : 0|16@1+ {conversion} [0|1000] \"km/h\" ECU\n");
+    let source = import_dbc(DbcSourceId::new(1), true, &text).unwrap().source;
     let catalog = DbcCatalog::new(
         DbcChannel {
             source: SourceId::new(1),
@@ -344,6 +349,37 @@ fn signal_level_compare_and_edges_with_dbc_fixture() {
     assert_eq!(fires(&e.on_frame(&speed(0, 0, 5))), 0);
     assert_eq!(fires(&e.on_frame(&speed(1, 1, 5))), 0);
     assert_eq!(fires(&e.on_frame(&speed(2, 2, 6))), 1);
+}
+
+#[test]
+fn a_typed_threshold_equals_the_decoded_value_of_its_raw_step() {
+    let id = CanId::standard(291).unwrap();
+    let fires_at = |conversion: &str, op, value, raw| {
+        let message = message_with(conversion);
+        let test = SignalTest::Compare(op, value);
+        let condition = SignalCondition::new(CH0, id, &message, "Speed", test).unwrap();
+        let mut engine = engine_with(Condition::signal(condition), RearmPolicy::Every);
+        fires(&engine.on_frame(&speed(0, 0, raw))) == 1
+    };
+    assert_ne!(3.0 * 0.1, 0.3, "the reason for this rule");
+    for raw in 0..=1000_u16 {
+        for (conversion, scale, offset) in [("(0.1,0)", 10, 0), ("(0.01,-40)", 100, 40)] {
+            let typed: f64 = (f64::from(raw) / f64::from(scale)) - f64::from(offset);
+            let typed: f64 = format!("{typed:.2}").parse().unwrap();
+            assert!(fires_at(conversion, CompareOp::Eq, typed, raw), "{typed}");
+            assert!(fires_at(conversion, CompareOp::Ge, typed, raw), "{typed}");
+            assert!(fires_at(conversion, CompareOp::Le, typed, raw), "{typed}");
+            assert!(!fires_at(conversion, CompareOp::Ne, typed, raw), "{typed}");
+            assert!(!fires_at(conversion, CompareOp::Gt, typed, raw), "{typed}");
+            assert!(
+                !fires_at(conversion, CompareOp::Eq, typed, raw + 1),
+                "{typed}"
+            );
+        }
+    }
+    // A threshold between two steps stays there.
+    assert!(!fires_at("(0.1,0)", CompareOp::Ge, 0.35, 3));
+    assert!(fires_at("(0.1,0)", CompareOp::Ge, 0.35, 4));
 }
 
 #[test]

@@ -253,7 +253,7 @@ fn eval_signal(cond: &SignalCondition, last: &mut Option<f64>, ctx: &mut Ctx<'_>
     let mut edge = false;
     if let Some(obs) = ctx.frame {
         if obs.channel == cond.channel
-            && obs.value.id() == cond.can_id
+            && cond.id.matches(obs.value.id())
             && cond.direction.is_none_or(|d| d == obs.direction)
             && !obs.value.flags().remote
         {

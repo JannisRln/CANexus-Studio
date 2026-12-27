@@ -104,7 +104,7 @@ fn a_sequence_that_does_not_fit_is_named_and_leaves_nothing_behind() {
         (
             "kind = \"wait_for\"\ncondition = \"signal\"\ntimeout_ms = 5\non_timeout = \"fail\""
                 .to_owned(),
-            "step 2: waiting for a signal value",
+            "step 2: the file does not say which DBC message",
         ),
         (
             format!("{frame}channel = 1\ndirection = \"any\""),

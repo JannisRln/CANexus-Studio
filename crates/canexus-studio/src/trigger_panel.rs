@@ -1509,7 +1509,7 @@ fn message_picker(ui: &mut egui::Ui, library: &DbcLibrary, filter: &str) -> Opti
             if ui.selectable_label(false, label).clicked() {
                 return Some(SignalSource {
                     dbc_label: slot.entry.label.clone(),
-                    can_id: message.can_id,
+                    id: slot.entry.id_match(message),
                     message: Arc::clone(&message.message),
                 });
             }

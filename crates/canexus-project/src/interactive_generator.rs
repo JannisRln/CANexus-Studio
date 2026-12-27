@@ -162,7 +162,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
-fn portable_path(path: &str) -> bool {
+pub(crate) fn portable_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= crate::MAX_RESOURCE_LEN
         && path.split('/').all(|part| {

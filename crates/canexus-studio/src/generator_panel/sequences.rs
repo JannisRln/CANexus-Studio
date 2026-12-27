@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use canexus_core::transmit::sequence::SequenceDefinition;
 use canexus_project::{
     generator_sequence::{
-        OnTimeout, SequenceConfig, StepConfig, MAX_JUMPS, MAX_SEQUENCES, MAX_STEPS,
+        Comparison, OnTimeout, SequenceConfig, SignalReference, StepConfig, MAX_JUMPS,
+        MAX_SEQUENCES, MAX_STEPS,
     },
     interactive_generator::GeneratorConfig,
 };
@@ -25,6 +26,8 @@ use crate::{
 
 /// Longest wait or timeout offered by the editor.
 const MAX_WAIT_MS: u64 = 3_600_000;
+/// Most signals the picker lists at once.
+const MAX_SIGNALS: usize = 100;
 const STOP_FAILED: &str = "Stop failed. Stop all requested.";
 
 struct Run {
@@ -198,6 +201,8 @@ struct Editing {
 pub(super) struct SequencesUi {
     open: bool,
     editing: Option<Editing>,
+    /// Text in the search field of the signal picker.
+    signal_filter: String,
     #[cfg(test)]
     pub(super) test_controls: BTreeMap<String, egui::Rect>,
 }
@@ -211,10 +216,18 @@ pub(super) struct SequenceView<'a> {
     pub(super) unavailable: Option<String>,
 }
 
-/// Rows and channels a step can name.
+/// Signals of the project's DBCs.
+pub(super) trait Signals {
+    /// Up to `limit` signals whose label contains `text`.
+    fn find(&self, text: &str, limit: usize) -> Vec<(String, SignalReference)>;
+    fn unit(&self, signal: &SignalReference) -> Option<String>;
+}
+
+/// Rows, channels and signals a step can name.
 pub(super) struct Choices<'a> {
     pub(super) config: &'a GeneratorConfig,
     pub(super) channels: &'a [&'a str],
+    pub(super) signals: &'a dyn Signals,
 }
 
 impl SequencesUi {
@@ -427,6 +440,17 @@ impl SequencesUi {
                     }),
                 ),
                 (
+                    "Wait for signal",
+                    "Wait until a received signal has a value",
+                    Some(StepConfig::WaitForSignal {
+                        signal: None,
+                        compare: Comparison::Equal,
+                        value: 0.0,
+                        timeout_ms: 1000,
+                        on_timeout: OnTimeout::Fail,
+                    }),
+                ),
+                (
                     "Go to step",
                     "Repeat steps a number of times",
                     (count > 0).then_some(StepConfig::Jump { step: 1, times: 1 }),
@@ -517,6 +541,45 @@ impl SequencesUi {
                 ui.label("then");
                 on_timeout_ui(ui, on_timeout, number, count);
             }
+            StepConfig::WaitForSignal {
+                signal,
+                compare,
+                value,
+                timeout_ms,
+                on_timeout,
+            } => {
+                ui.label("Wait for signal");
+                self.signal_picker(ui, signal, number, choices.signals);
+                let sign = |compare: Comparison| {
+                    let mut all = Comparison::ALL.iter();
+                    all.find(|(c, _)| *c == compare)
+                        .map_or("", |(_, sign)| sign)
+                };
+                egui::ComboBox::from_id_salt("compare")
+                    .selected_text(sign(*compare))
+                    .width(50.0)
+                    .show_ui(ui, |ui| {
+                        for (choice, sign) in Comparison::ALL {
+                            ui.selectable_value(compare, choice, sign);
+                        }
+                    })
+                    .response
+                    .accessible_name(format!("Comparison of step {number}"));
+                let typed = self.text(ui, "value", &value.to_string(), 70.0, |text| {
+                    let value = text.trim().parse::<f64>().ok()?;
+                    value.is_finite().then_some(value)
+                });
+                if let Some(typed) = typed {
+                    *value = typed;
+                }
+                if let Some(unit) = signal.as_ref().and_then(|s| choices.signals.unit(s)) {
+                    ui.label(unit);
+                }
+                ui.label("for");
+                milliseconds(ui, timeout_ms, &format!("Timeout of step {number}"));
+                ui.label("then");
+                on_timeout_ui(ui, on_timeout, number, count);
+            }
             StepConfig::Jump { step, times } => {
                 ui.label("Go to step");
                 jump(ui, step, times, number, count);
@@ -524,6 +587,60 @@ impl SequencesUi {
             StepConfig::End => {
                 ui.label("End");
             }
+        }
+    }
+
+    fn signal_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        signal: &mut Option<SignalReference>,
+        number: usize,
+        signals: &dyn Signals,
+    ) {
+        let text = signal.as_ref().map_or_else(
+            || "Choose signal".to_owned(),
+            |signal| format!("{} · {}", signal.message, signal.name),
+        );
+        let hint = signal
+            .as_ref()
+            .map(|signal| format!("{} on {}", signal.path, signal.channel));
+        let response = egui::ComboBox::from_id_salt("signal")
+            .selected_text(text)
+            .width(200.0)
+            .height(300.0)
+            // A click into the search field must not close the list.
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.signal_filter)
+                        .hint_text("Find signal")
+                        .char_limit(128),
+                );
+                let found = signals.find(&self.signal_filter, MAX_SIGNALS);
+                if found.is_empty() {
+                    ui.label("No signal found. Assign a DBC to a channel of the project.");
+                }
+                let more = found.len() == MAX_SIGNALS;
+                for (index, (label, choice)) in found.into_iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        let current = signal.as_ref() == Some(&choice);
+                        let entry = ui.selectable_label(current, label);
+                        self.record("choice", &entry);
+                        if entry.clicked() {
+                            *signal = Some(choice);
+                            ui.close();
+                        }
+                    });
+                }
+                if more {
+                    ui.label(format!("The first {MAX_SIGNALS}; type to find others"));
+                }
+            })
+            .response
+            .accessible_name(format!("Signal of step {number}"));
+        self.record("signal", &response);
+        if let Some(hint) = hint {
+            response.on_hover_text(hint);
         }
     }
 
@@ -702,7 +819,7 @@ mod tests {
             Ok(CanFrame::new(id, CanFrameFlags::CLASSIC, 8, &row.payload).unwrap())
         };
         config.sequences[0]
-            .compile(config, &channels, frame)
+            .compile(config, &channels, frame, |_| Err("no signals".into()))
             .unwrap()
     }
 
@@ -861,6 +978,32 @@ mod tests {
         bench.start("first", &short).unwrap();
     }
 
+    /// A DBC with one signal.
+    struct OneSignal;
+
+    fn speed() -> SignalReference {
+        SignalReference {
+            channel: "Drive".into(),
+            path: "bus.dbc".into(),
+            message: "Engine".into(),
+            can_id: 0x123,
+            extended: false,
+            name: "Speed".into(),
+        }
+    }
+
+    impl Signals for OneSignal {
+        fn find(&self, text: &str, _: usize) -> Vec<(String, SignalReference)> {
+            let label = "Engine · Speed".to_owned();
+            let found = label.contains(text);
+            found.then(|| (label, speed())).into_iter().collect()
+        }
+
+        fn unit(&self, signal: &SignalReference) -> Option<String> {
+            (*signal == speed()).then(|| "rpm".into())
+        }
+    }
+
     fn frame(
         context: &egui::Context,
         ui_state: &mut SequencesUi,
@@ -879,6 +1022,7 @@ mod tests {
         let choices = Choices {
             config,
             channels: &["Body", "Drive"],
+            signals: &OneSignal,
         };
         let mut actions = Vec::new();
         let published = bench.published();
@@ -930,15 +1074,35 @@ mod tests {
             ("Send", send("a")),
             ("Wait", StepConfig::Wait { ms: 100 }),
             ("End", StepConfig::End),
+            (
+                "Wait for signal",
+                StepConfig::WaitForSignal {
+                    signal: None,
+                    compare: Comparison::Equal,
+                    value: 0.0,
+                    timeout_ms: 1000,
+                    on_timeout: OnTimeout::Fail,
+                },
+            ),
         ] {
             let actions = press(&config, &bench, control);
             config.sequences[0].steps.push(kind);
             let changed = config.sequences[0].clone();
             assert_eq!(actions, [Action::Change(changed)], "{control}");
         }
+        // The picker changes only the signal of its step.
+        assert!(press(&config, &bench, "signal").is_empty(), "opens");
+        let actions = press(&config, &bench, "choice");
+        if let Some(StepConfig::WaitForSignal { signal, .. }) = config.sequences[0].steps.last_mut()
+        {
+            *signal = Some(speed());
+        }
+        let changed = config.sequences[0].clone();
+        assert_eq!(actions, [Action::Change(changed)]);
         assert!(press(&config, &bench, "stop").is_empty(), "nothing runs");
         let id = || "s".to_owned();
         assert_eq!(press(&config, &bench, "start"), [Action::Start(id())]);
+        config.sequences[0].steps.pop();
         bench.start("w", &config).unwrap();
         bench.work(2);
         assert!(press(&config, &bench, "start").is_empty(), "it runs");
