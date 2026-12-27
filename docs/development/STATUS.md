@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-012 — Sequences in the Interactive Generator (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3e136fa7`. Owned scope: `canexus-project/src/generator_sequence.rs`, `canexus-studio/src/generator_panel/sequences.rs`, their use in `generator_panel.rs`. REQ-TX-001, REQ-TX-004, REQ-TX-021, REQ-TX-022, REQ-TX-024, REQ-TX-025.
+- Implemented: a generator widget saves, edits and runs sequences of its own rows through the existing sequence engine ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). A sequence start that **Stop all** discards is now reported as refused; before, it got no result.
+- Tests: saved form, invalid and unfinished sequences, step numbers after moving and removing; runs against the transmit engine including stop, full queue, removed rows and widgets; the editor.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3311 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: create, run, stop by clearing **Use**, save, reload without a start, minimize.
+- Remaining: CI, native Windows check, hardware.
+
 ## DEV-012 — Generator rows are locked when their DBC message changes (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2d744db3`. Owned scope: `DbcMessage::definition_id`, `DbcReference::definition`, `LiveValue::of`, **Accept** in the generator. REQ-TX-023, REQ-TX-025; IG-E2E-06 and IG-E2E-10 in part.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2d744db3`; PR #595, merged as `3e136fa7` with 10 of 10 checks passed on `2ea5b3ea`. Owned scope: `DbcMessage::definition_id`, `DbcReference::definition`, `LiveValue::of`, **Accept** in the generator. REQ-TX-023, REQ-TX-025; IG-E2E-06 and IG-E2E-10 in part.
 - Implemented: a changed DBC message is not sent before the user accepts it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). This also fixes a wrong display: after a change a running row showed new bytes as sent while the job still encoded with the old definition.
 - Tests: what changes the fingerprint and its pinned value, lock, save, accept, removed signals, a running job, and the button.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
-- Remaining: CI, native Windows check.
+- Remaining: native Windows check.
 
 ## DEV-025 / DEV-026 — One observer contract for the DBC and all protocols in the Trace (2026-12-27)
 

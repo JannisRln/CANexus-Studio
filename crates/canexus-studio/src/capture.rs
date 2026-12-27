@@ -589,6 +589,12 @@ impl TxLink {
         (status.armed && !status.disposed, status.interactive.clone())
     }
 
+    /// State of all running and recent sequences.
+    pub(crate) fn sequence_status(&self) -> crate::send_engine::SeqStatusMap {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        status.sequences.clone()
+    }
+
     /// Latest NMT operation without cloning the ordinary Send state.
     pub(crate) fn nmt_status(&self) -> crate::send_engine::nmt::Status {
         self.status
@@ -3643,6 +3649,8 @@ fn apply_safety_flags(
                     "Stop all was requested".into(),
                 ),
             );
+        } else if let TxCommand::SeqStart { id, .. } = request {
+            engine.refuse_sequence(id, "Stop all was requested");
         }
     }
     if flags & SAFETY_DISARM != 0 {
@@ -5972,6 +5980,27 @@ mod tests {
                 assert_eq!(host.status().actions.tx_rejected, 1);
             }
         }
+    }
+
+    #[test]
+    fn a_sequence_start_discarded_by_stop_all_is_reported() {
+        let (link, receiver) = TxLink::detached();
+        let port = TxPort {
+            commands: &receiver,
+            status: &Mutex::new(TxStatus::default()),
+            safety: &link.safety,
+            jobs: &link.jobs,
+            adapters: &link.adapters,
+            scripts: &Arc::new(ScriptTxQueue::new(link.commands.clone())),
+        };
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), Duration::ZERO);
+        link.send(seq_start(vec![seq_send(0x7a5)])).unwrap();
+        link.request_stop_all();
+        apply_safety_flags(&port, &mut engine, None, Duration::ZERO);
+        // Otherwise its widget would wait for the start for ever.
+        assert_eq!(seq_state(&engine.snapshot()), Some(SeqState::Refused));
+        assert!(engine.step(Duration::from_secs(1), 16).is_empty());
     }
 
     #[test]

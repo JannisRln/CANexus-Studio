@@ -24,7 +24,7 @@ use std::{
 
 use canexus_plugin_uds::session::Format as UdsFormat;
 
-use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
+use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost, FIRST_GENERATOR_SEQUENCE};
 
 pub(crate) mod canopen;
 pub(crate) mod j1939;
@@ -564,10 +564,10 @@ pub struct TxStatus {
 impl TxStatus {
     /// Number of running rows and sequences, as listed in the Transmit widget.
     pub(crate) fn transmit_jobs(&self) -> usize {
-        let sequences = self.sequences.values();
+        let sequences = self.sequences.range(..FIRST_GENERATOR_SEQUENCE);
         self.active.len()
             + sequences
-                .filter(|sequence| !sequence.state.is_final())
+                .filter(|(_, sequence)| !sequence.state.is_final())
                 .count()
     }
 }

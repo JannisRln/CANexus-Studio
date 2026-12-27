@@ -11,8 +11,9 @@ use canexus_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    interactive_generator_binding::is_definition_id, new_workspace_id, valid_channel_name,
-    ProjectInstance, ResourceStatus, WidgetInstance,
+    generator_sequence::{SequenceConfig, MAX_SEQUENCES},
+    interactive_generator_binding::is_definition_id,
+    new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
 };
 
 pub const WIDGET_KIND: &str = "builtin.interactive_generator";
@@ -21,7 +22,7 @@ pub const MAX_CONFIG_BYTES: usize = 16_384;
 pub const MAX_MESSAGES: usize = 64;
 pub const MAX_GROUPS: usize = 64;
 const FORMAT: &str = "canexus-interactive-generator";
-const MAX_TIME_MS: u64 = 3_600_000;
+pub(crate) const MAX_TIME_MS: u64 = 3_600_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +33,8 @@ pub struct GeneratorConfig {
     pub groups: Vec<MessageGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<MessageConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<SequenceConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +150,7 @@ pub struct ResourceIssue {
     pub status: ResourceStatus,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id
@@ -155,7 +158,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
@@ -194,6 +197,7 @@ impl Default for GeneratorConfig {
             schema_version: CONFIG_VERSION,
             groups: Vec::new(),
             messages: Vec::new(),
+            sequences: Vec::new(),
         }
     }
 }
@@ -226,6 +230,11 @@ impl GeneratorConfig {
         if self.groups.len() > MAX_GROUPS || self.messages.len() > MAX_MESSAGES {
             return Err("too many generator groups or messages".into());
         }
+        if self.sequences.len() > MAX_SEQUENCES {
+            return Err(format!(
+                "a generator holds at most {MAX_SEQUENCES} sequences"
+            ));
+        }
         let mut groups = BTreeSet::new();
         for group in &self.groups {
             if !valid_id(&group.id) || !valid_name(&group.name) || !groups.insert(&group.id) {
@@ -247,6 +256,15 @@ impl GeneratorConfig {
             message
                 .validate()
                 .map_err(|error| format!("{}: {error}", message.id))?;
+        }
+        let mut ids = BTreeSet::new();
+        for sequence in &self.sequences {
+            if !valid_id(&sequence.id) || !ids.insert(&sequence.id) {
+                return Err("invalid or duplicate generator sequence ID".into());
+            }
+            sequence
+                .validate()
+                .map_err(|error| format!("{}: {error}", sequence.id))?;
         }
         Ok(())
     }
@@ -396,8 +414,10 @@ impl GeneratorConfig {
     /// the explicit mapping from logical channels to legacy numeric indices.
     pub fn export_send_list(&self, channels: &BTreeMap<String, u32>) -> Result<String, String> {
         self.validate()?;
-        if !self.groups.is_empty() {
-            return Err("legacy send lists do not support groups".into());
+        if !self.groups.is_empty() || !self.sequences.is_empty() {
+            return Err(
+                "legacy send lists do not support groups or sequences of a generator".into(),
+            );
         }
         let mut names = BTreeSet::new();
         let mut rows = Vec::new();
