@@ -13,17 +13,15 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
     protocol_plugin::j1939::{
-        Config, Error, FrameRole, Header, Incomplete, Interruption, Message, Monitor, Outcome, Pgn,
-        Transport, BAM_TIMEOUT,
+        route::Route, Error, FrameRole, Header, Incomplete, Interruption, Message, Monitor,
+        Outcome, Pgn, Transport,
     },
-    time::EventTimestamp,
     SourceId,
 };
 use eframe::egui;
@@ -147,6 +145,18 @@ impl Transfer {
                 let found = slot.entry.group_match(self.pgn, self.sender);
                 found.message().map(|message| (slot, message))
             })
+    }
+
+    /// Identifier that stands for the message in a signal binding: that of
+    /// `definition` with the sender and destination of this transfer.
+    pub(crate) fn can_id(&self, definition: &DbcMessageRef) -> Option<CanId> {
+        Header {
+            priority: Header::decode(definition.can_id)?.priority,
+            pgn: self.pgn,
+            source: self.sender,
+            destination: self.pgn.is_pdu1().then_some(self.destination),
+        }
+        .encode()
     }
 
     pub(crate) fn pgn(&self) -> Pgn {
@@ -303,7 +313,7 @@ impl TransferLog {
             .lock()
             .iter()
             .filter(|route| route.monitor.senders().next().is_some())
-            .map(|route| route.channel)
+            .map(|route| route.channel())
             .collect();
         channels.sort_unstable_by_key(|channel| channel.get());
         channels.dedup();
@@ -318,99 +328,28 @@ impl TransferLog {
         read: impl FnOnce(&Monitor) -> T,
     ) -> Option<T> {
         let routes = self.nodes.lock();
-        let route = routes.iter().find(|route| route.channel == channel)?;
+        let route = routes.iter().find(|route| route.channel() == channel)?;
         Some(read(&route.monitor))
     }
 }
 
-/// Monitor of one source and channel with its own time base.
-struct Route {
-    source: SourceId,
-    channel: ChannelId,
-    monitor: Monitor,
-    first: EventTimestamp,
-    now: Duration,
-    sequence: Option<u64>,
+/// Observes a frame and links the transfers that ended with it.
+fn observe_route(route: &mut Route, event: &Observed<CanFrame>, log: &TransferLog) {
+    let source = route.source();
+    let message = match route.observe(event) {
+        Ok(Outcome::Message(message)) => Transfer::complete(source, message),
+        _ => None,
+    };
+    log_interrupted(route, log);
+    if let Some(transfer) = message {
+        log.add(transfer, MAX_LINKED_FRAMES);
+    }
 }
 
-impl Route {
-    fn new(event: &Observed<CanFrame>) -> Self {
-        let config = Config {
-            source: event.id.source,
-            channel: event.channel,
-            max_transfers: MAX_ACTIVE,
-        };
-        Self {
-            source: event.id.source,
-            channel: event.channel,
-            monitor: Monitor::new(config).expect("valid transfer limit"),
-            first: event.timestamp,
-            now: Duration::ZERO,
-            sequence: None,
-        }
-    }
-
-    fn matches(&self, event: &Observed<CanFrame>) -> bool {
-        event.id.source == self.source && event.channel == self.channel
-    }
-
-    /// Time since the first frame, never decreasing. `None` after a clock
-    /// discontinuity; received and transmitted frames may overlap slightly.
-    fn elapsed(&mut self, timestamp: EventTimestamp) -> Option<Duration> {
-        let ticks = u128::try_from(timestamp.delta_ticks(self.first)?).ok()?;
-        let resolution = self.first.resolution;
-        let nanos =
-            ticks * u128::from(resolution.numerator_ns()) / u128::from(resolution.denominator());
-        let elapsed = Duration::from_nanos(u64::try_from(nanos).ok()?);
-        if elapsed + BAM_TIMEOUT < self.now {
-            return None;
-        }
-        self.now = self.now.max(elapsed);
-        Some(self.now)
-    }
-
-    fn observe(&mut self, event: &Observed<CanFrame>, log: &TransferLog) {
-        let sequence = event.id.sequence;
-        let now = match self.elapsed(event.timestamp) {
-            Some(now) if self.sequence.is_none_or(|last| sequence > last) => now,
-            // A replay started again or the clock jumped: nothing before this
-            // frame may be joined with it.
-            _ => {
-                *self = Self::new(event);
-                Duration::ZERO
-            }
-        };
-        self.sequence = Some(sequence);
-        let outcome = self.monitor.observe(event, now);
-        self.log_interrupted(log);
-        if let Ok(Outcome::Message(message)) = outcome {
-            if let Some(transfer) = Transfer::complete(self.source, message) {
-                log.add(transfer, MAX_LINKED_FRAMES);
-            }
-        }
-    }
-
-    /// Ends transfers whose next frame is overdue at `timestamp`.
-    fn expire(&mut self, timestamp: EventTimestamp, log: &TransferLog) {
-        if let Some(now) = self.elapsed(timestamp) {
-            if self.monitor.expire(now).is_ok() {
-                self.log_interrupted(log);
-            }
-        }
-    }
-
-    fn note_loss(&mut self, log: &TransferLog) {
-        if let Some(sequence) = self.sequence {
-            self.monitor.note_loss_through(sequence);
-            self.log_interrupted(log);
-        }
-    }
-
-    fn log_interrupted(&self, log: &TransferLog) {
-        for transfer in self.monitor.interrupted() {
-            let transfer = Transfer::incomplete(self.source, self.channel, transfer);
-            log.add(transfer, MAX_LINKED_FRAMES);
-        }
+fn log_interrupted(route: &Route, log: &TransferLog) {
+    for transfer in route.monitor.interrupted() {
+        let transfer = Transfer::incomplete(route.source(), route.channel(), transfer);
+        log.add(transfer, MAX_LINKED_FRAMES);
     }
 }
 
@@ -442,13 +381,13 @@ impl TransferCollector {
             let route = match index {
                 Some(index) => &mut routes[index],
                 None if routes.len() < MAX_ROUTES => {
-                    routes.push(Route::new(event));
+                    routes.push(Route::new(event, MAX_ACTIVE));
                     routes.last_mut().expect("just added")
                 }
                 None => continue,
             };
             if needs_decoding(event) {
-                route.observe(event, &self.log);
+                observe_route(route, event, &self.log);
             } else {
                 route.monitor.note_traffic(event);
             }
@@ -458,7 +397,9 @@ impl TransferCollector {
                 continue;
             }
             if let Some(event) = events.iter().rev().find(|event| route.matches(event)) {
-                route.expire(event.timestamp, &self.log);
+                if route.expire(event.timestamp) {
+                    log_interrupted(route, &self.log);
+                }
             }
         }
         self.pending = routes.iter().any(|route| route.monitor.pending() != 0);
@@ -476,7 +417,9 @@ impl TransferCollector {
     /// Frames are missing at this position.
     pub(crate) fn note_gap(&mut self) {
         for route in self.log.nodes.lock().iter_mut() {
-            route.note_loss(&self.log);
+            if route.note_loss() {
+                log_interrupted(route, &self.log);
+            }
         }
     }
 

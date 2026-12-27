@@ -1303,11 +1303,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
             self.dirty = true;
             if let Some(feed) = &self.signals {
                 let first = self.first_ns;
-                feed.submit_timeline(
-                    self.scratch[start..]
-                        .iter()
-                        .map(|frame| (frame.observed, frame.timeline_ns.saturating_sub(first))),
-                );
+                let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+                while gaps.next_if(|&gap| gap < start).is_some() {}
+                feed.submit_timeline_with_gaps(self.scratch.iter().enumerate().skip(start).map(
+                    |(index, frame)| {
+                        let time = frame.timeline_ns.saturating_sub(first);
+                        (frame.observed, time, gaps.next_if_eq(&index).is_some())
+                    },
+                ));
                 if let Some(decoder) = &mut self.xcp {
                     for frame in &self.scratch[start..] {
                         decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));

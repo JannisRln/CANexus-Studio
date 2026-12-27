@@ -35,6 +35,7 @@ use crate::{
     app_service::SessionHandle,
     can::{CanFrame, CanId},
     dbc::{
+        codec::DbcSignalOutcome,
         import::{DbcMessage, DbcSignal, DbcValueEntry},
         signal::DbcValueType,
         DbcCatalog, DbcSourceId,
@@ -54,6 +55,7 @@ use crate::{
 };
 
 pub mod catalog;
+mod transfers;
 use catalog::{build_catalog, DbcSet, FrameMatch};
 
 /// Samples retained per signal; older samples are overwritten and counted.
@@ -993,8 +995,8 @@ impl StoreState {
         Some(self.series.len() - 1)
     }
 
-    /// Stores a sample decoded from `event`, after a pending gap marker.
-    fn store_frame_sample(&mut self, index: usize, event: &Observed<CanFrame>, sample: Sample) {
+    /// Stores a sample decoded from frames, after a pending gap marker.
+    fn store_frame_sample(&mut self, index: usize, sample: Sample) {
         let series = &mut self.series[index];
         // Production chunks are owner-qualified before decoding;
         // retain only observations matching that series' source.
@@ -1009,7 +1011,10 @@ impl StoreState {
             // Same frame provenance and time as the recovery sample, which
             // follows it.
             let gap = Sample {
-                observation: MeasurementObservation::from_frame(event, MeasurementReading::Gap),
+                observation: MeasurementObservation {
+                    reading: MeasurementReading::Gap,
+                    ..sample.observation
+                },
                 t: sample.t,
                 label: NO_LABEL,
             };
@@ -1192,6 +1197,7 @@ pub struct Decoder {
     catalogs: HashMap<(SourceId, ChannelId), Option<DbcCatalog<Arc<DbcMessage>>>>,
     wanted: HashMap<CanId, Vec<SignalKey>>,
     frame_routes: HashMap<(ChannelId, CanId), Vec<FrameRoute>>,
+    transfers: transfers::Transfers,
 }
 
 /// A frame source with at least one selected signal.
@@ -1225,6 +1231,8 @@ impl Decoder {
                     .push(meta.key.clone());
             }
         }
+        self.transfers
+            .select(&state.dbc, self.wanted.keys().copied());
         self.frame_routes.clear();
         let selected: HashMap<_, _> = state
             .selection
@@ -1273,6 +1281,7 @@ impl Decoder {
         timeline_ns: Option<&[u64]>,
     ) {
         self.refresh(state);
+        self.transfers.follow(state.data_generation);
         if !events.is_empty() {
             state.last_frame = Some(Instant::now());
         }
@@ -1294,6 +1303,9 @@ impl Decoder {
                 for route in routes {
                     route.decode(state, event, t);
                 }
+            }
+            if self.transfers.wants(event) {
+                self.decode_transfer(state, event, t);
             }
             let Some(targets) = self.wanted.get(&frame.id()) else {
                 continue;
@@ -1324,94 +1336,120 @@ impl Decoder {
             let Ok(outcomes) = interpretation.definition.decode_signals(frame) else {
                 continue;
             };
-            let bus = Bus {
-                source: event.id.source.get(),
-                channel: event.channel.get(),
+            let origin = Origin {
+                event,
+                transferred: None,
+                t,
             };
-            for outcome in outcomes {
-                for target in targets.iter().filter(|target| {
-                    target
-                        .as_dbc()
-                        .is_some_and(|key| key.dbc == dbc_id && key.signal == outcome.signal.name)
-                }) {
-                    let Some(index) = state.series_index(target, bus) else {
-                        continue;
-                    };
-                    let series = &mut state.series[index];
-                    let sample = match outcome.result {
-                        Ok(value) => {
-                            let reading = match value.raw {
-                                crate::dbc::signal::DbcSignalRaw::Float(v) => {
-                                    MeasurementReading::Valid {
-                                        raw: Some(match outcome.signal.layout.value_type() {
-                                            DbcValueType::Float32 => {
-                                                MeasurementScalar::Float32Bits((v as f32).to_bits())
-                                            }
-                                            _ => MeasurementScalar::Float64Bits(v.to_bits()),
-                                        }),
-                                        physical: MeasurementScalar::Float(value.physical),
-                                    }
+            store_outcomes(state, &origin, (dbc_id, targets), (outcomes, frame.data()));
+        }
+    }
+}
+
+/// Where decoded signals come from.
+struct Origin<'a> {
+    /// The frame, or the last one of several.
+    event: &'a Observed<CanFrame>,
+    /// Identifier that names a message of several frames.
+    transferred: Option<CanId>,
+    /// Place on the plot axis.
+    t: f64,
+}
+
+impl Origin<'_> {
+    fn observation(&self, reading: MeasurementReading) -> MeasurementObservation {
+        match self.transferred {
+            Some(message) => MeasurementObservation::from_transfer(self.event, message, reading),
+            None => MeasurementObservation::from_frame(self.event, reading),
+        }
+    }
+}
+
+/// Stores the outcomes of one message of the DBC `dbc_id` whose signals are
+/// among `targets`. `data` is the decoded payload.
+fn store_outcomes(
+    state: &mut StoreState,
+    origin: &Origin<'_>,
+    (dbc_id, targets): (DbcSourceId, &[SignalKey]),
+    (outcomes, data): (Vec<DbcSignalOutcome<'_>>, &[u8]),
+) {
+    let bus = Bus {
+        source: origin.event.id.source.get(),
+        channel: origin.event.channel.get(),
+    };
+    for outcome in outcomes {
+        for target in targets.iter().filter(|target| {
+            target
+                .as_dbc()
+                .is_some_and(|key| key.dbc == dbc_id && key.signal == outcome.signal.name)
+        }) {
+            let Some(index) = state.series_index(target, bus) else {
+                continue;
+            };
+            let series = &mut state.series[index];
+            let sample = match outcome.result {
+                Ok(value) => {
+                    let reading = match value.raw {
+                        crate::dbc::signal::DbcSignalRaw::Float(v) => MeasurementReading::Valid {
+                            raw: Some(match outcome.signal.layout.value_type() {
+                                DbcValueType::Float32 => {
+                                    MeasurementScalar::Float32Bits((v as f32).to_bits())
                                 }
-                                raw => MeasurementReading::dbc(raw, value.physical),
-                            };
-                            let label = value
-                                .label
-                                .and_then(|_| reading.raw()?.integer_key())
-                                .and_then(|key| {
-                                    series
-                                        .meta
-                                        .labels
-                                        .binary_search_by_key(&key, |e| e.raw)
-                                        .ok()
-                                })
-                                .map_or(NO_LABEL, |index| index as u32);
-                            let observation = MeasurementObservation::from_frame(event, reading);
-                            Sample {
-                                observation,
-                                t,
-                                label,
-                            }
-                        }
-                        Err(error) => {
-                            state.counters.decode_errors += 1;
-                            let layout = outcome.signal.layout;
-                            let raw = if !matches!(
-                                error,
-                                crate::dbc::signal::DbcDecodeError::NonFiniteResult
-                            ) {
-                                None
-                            } else {
-                                match layout.value_type() {
-                                    DbcValueType::Float32 => layout
-                                        .extract_bits(frame.data())
-                                        .ok()
-                                        .map(|bits| MeasurementScalar::Float32Bits(bits as u32)),
-                                    DbcValueType::Float64 => layout
-                                        .extract_bits(frame.data())
-                                        .ok()
-                                        .map(MeasurementScalar::Float64Bits),
-                                    DbcValueType::Integer => layout
-                                        .decode_signal(frame)
-                                        .ok()
-                                        .map(MeasurementScalar::from),
-                                }
-                            };
-                            Sample {
-                                observation: MeasurementObservation::from_frame(
-                                    event,
-                                    raw.map_or(
-                                        MeasurementReading::Invalid,
-                                        MeasurementReading::InvalidRaw,
-                                    ),
-                                ),
-                                t,
-                                label: NO_LABEL,
-                            }
-                        }
+                                _ => MeasurementScalar::Float64Bits(v.to_bits()),
+                            }),
+                            physical: MeasurementScalar::Float(value.physical),
+                        },
+                        raw => MeasurementReading::dbc(raw, value.physical),
                     };
-                    state.store_frame_sample(index, event, sample);
+                    let label = value
+                        .label
+                        .and_then(|_| reading.raw()?.integer_key())
+                        .and_then(|key| {
+                            series
+                                .meta
+                                .labels
+                                .binary_search_by_key(&key, |e| e.raw)
+                                .ok()
+                        })
+                        .map_or(NO_LABEL, |index| index as u32);
+                    Sample {
+                        observation: origin.observation(reading),
+                        t: origin.t,
+                        label,
+                    }
                 }
-            }
+                Err(error) => {
+                    state.counters.decode_errors += 1;
+                    let layout = outcome.signal.layout;
+                    let raw =
+                        if !matches!(error, crate::dbc::signal::DbcDecodeError::NonFiniteResult) {
+                            None
+                        } else {
+                            match layout.value_type() {
+                                DbcValueType::Float32 => layout
+                                    .extract_bits(data)
+                                    .ok()
+                                    .map(|bits| MeasurementScalar::Float32Bits(bits as u32)),
+                                DbcValueType::Float64 => layout
+                                    .extract_bits(data)
+                                    .ok()
+                                    .map(MeasurementScalar::Float64Bits),
+                                DbcValueType::Integer => layout
+                                    .decode_signal_payload(data)
+                                    .ok()
+                                    .map(MeasurementScalar::from),
+                            }
+                        };
+                    Sample {
+                        observation: origin.observation(
+                            raw.map_or(MeasurementReading::Invalid, MeasurementReading::InvalidRaw),
+                        ),
+                        t: origin.t,
+                        label: NO_LABEL,
+                    }
+                }
+            };
+            state.store_frame_sample(index, sample);
         }
     }
 }
@@ -1445,7 +1483,7 @@ impl FrameRoute {
                 t,
                 label,
             };
-            state.store_frame_sample(index, event, sample);
+            state.store_frame_sample(index, sample);
         });
     }
 }
@@ -1474,6 +1512,8 @@ enum Input {
     Frames {
         events: Vec<Observed<CanFrame>>,
         timeline_ns: Option<Vec<u64>>,
+        /// First event after each gap that the producer knows of.
+        gaps: Vec<RawEventId>,
     },
     /// A live capture batch read from the retained history, never pinned.
     Batch {
@@ -1810,7 +1850,7 @@ impl SignalFeed {
         while self.accepts(producer, epoch) && events.peek().is_some() {
             let mut chunk = Vec::with_capacity(events.size_hint().0.clamp(1, FRAMES_PER_CHUNK));
             chunk.extend(events.by_ref().take(FRAMES_PER_CHUNK));
-            self.send(producer, epoch, chunk, None);
+            self.send(producer, epoch, chunk, None, Vec::new());
         }
     }
 
@@ -1818,13 +1858,33 @@ impl SignalFeed {
     /// the recording start, so the plot axis stays recording-relative
     /// across seeks.
     pub fn submit_timeline(&self, events: impl Iterator<Item = (Observed<CanFrame>, u64)>) {
+        self.submit_timeline_with_gaps(events.map(|(event, time)| (event, time, false)));
+    }
+
+    /// Like [`submit_timeline`](Self::submit_timeline). The flag says that
+    /// records directly before the frame are missing, so that no J1939
+    /// multi-frame message is joined across them.
+    pub fn submit_timeline_with_gaps(
+        &self,
+        events: impl Iterator<Item = (Observed<CanFrame>, u64, bool)>,
+    ) {
         let Some((producer, epoch)) = self.admission() else {
             return;
         };
         let mut events = events.peekable();
         while self.accepts(producer, epoch) && events.peek().is_some() {
-            let (chunk, times): (Vec<_>, Vec<_>) = events.by_ref().take(FRAMES_PER_CHUNK).unzip();
-            self.send(producer, epoch, chunk, Some(times));
+            let mut gaps = Vec::new();
+            let (chunk, times): (Vec<_>, Vec<_>) = events
+                .by_ref()
+                .take(FRAMES_PER_CHUNK)
+                .map(|(event, time, after_gap)| {
+                    if after_gap {
+                        gaps.push(event.id);
+                    }
+                    (event, time)
+                })
+                .unzip();
+            self.send(producer, epoch, chunk, Some(times), gaps);
         }
     }
 
@@ -1928,6 +1988,7 @@ impl SignalFeed {
         epoch: u64,
         events: Vec<Observed<CanFrame>>,
         timeline_ns: Option<Vec<u64>>,
+        gaps: Vec<RawEventId>,
     ) {
         if events.is_empty() || !self.accepts(producer, epoch) {
             return;
@@ -1939,6 +2000,7 @@ impl SignalFeed {
             Input::Frames {
                 events,
                 timeline_ns,
+                gaps,
             },
             count,
         );
@@ -2097,7 +2159,7 @@ fn run_worker(shared: &Shared) {
                 state.start_at(start);
             }
         }
-        let (events, timeline_ns) = match chunk.input {
+        let (events, timeline_ns, gaps) = match chunk.input {
             Input::Xcp { batch, timeline_ns } => {
                 state.process_xcp(batch, timeline_ns.as_deref());
                 continue;
@@ -2105,9 +2167,10 @@ fn run_worker(shared: &Shared) {
             Input::Frames {
                 events,
                 timeline_ns,
-            } => (Frames::Copied(events), timeline_ns),
+                gaps,
+            } => (Frames::Copied(events), timeline_ns, gaps),
             Input::Batch { batch, len, source } => match batch.upgrade() {
-                Some(batch) => (Frames::Shared(batch), None),
+                Some(batch) => (Frames::Shared(batch), None, Vec::new()),
                 None => {
                     // The retained history released this batch before the
                     // decoder reached it: account it once as a gap.
@@ -2116,6 +2179,7 @@ fn run_worker(shared: &Shared) {
                         .retention_lost_frames
                         .saturating_add(len as u64);
                     state.mark_gap(Some(source));
+                    decoder.transfers.interrupt(Some(source));
                     continuity.next.remove(&source);
                     continue;
                 }
@@ -2124,12 +2188,16 @@ fn run_worker(shared: &Shared) {
         let events = events.as_slice();
         if shared.frame_gap.swap(false, Ordering::SeqCst) {
             state.mark_gap(None);
+            decoder.transfers.interrupt(None);
             // Already marked: resynchronize instead of counting twice.
             continuity.next.clear();
         }
-        if chunk.origin == FeedOrigin::Live {
-            continuity.check(&mut state, chunk.epoch, events);
-        }
+        let losses = if chunk.origin == FeedOrigin::Live {
+            continuity.check(&mut state, chunk.epoch, events)
+        } else {
+            gaps
+        };
+        decoder.transfers.note_losses(losses);
         decoder.process_timed(&mut state, events, timeline_ns.as_deref());
     }
 }
@@ -2147,7 +2215,14 @@ struct Continuity {
 }
 
 impl Continuity {
-    fn check(&mut self, state: &mut StoreState, epoch: u64, events: &[Observed<CanFrame>]) {
+    /// Marks the gaps and returns the first event after each.
+    fn check(
+        &mut self,
+        state: &mut StoreState,
+        epoch: u64,
+        events: &[Observed<CanFrame>],
+    ) -> Vec<RawEventId> {
+        let mut losses = Vec::new();
         if self.epoch != epoch {
             self.epoch = epoch;
             self.next.clear();
@@ -2161,6 +2236,7 @@ impl Continuity {
             match self.next.insert(source, following) {
                 Some(expected) if event.id.sequence > expected => {
                     state.mark_gap(Some(source));
+                    losses.push(event.id);
                 }
                 Some(expected) if event.id.sequence < expected => {
                     // Never move the expectation backwards.
@@ -2169,6 +2245,7 @@ impl Continuity {
                 _ => {}
             }
         }
+        losses
     }
 }
 
@@ -2953,6 +3030,7 @@ mod tests {
                 input: Input::Frames {
                     events: virtual_frames(2),
                     timeline_ns: None,
+                    gaps: Vec::new(),
                 },
             }),
             "fixture queue full"
@@ -3124,6 +3202,7 @@ mod tests {
                 Input::Frames {
                     events,
                     timeline_ns,
+                    ..
                 } => {
                     assert_eq!(timeline_ns.unwrap().len(), events.len());
                     events.len()
