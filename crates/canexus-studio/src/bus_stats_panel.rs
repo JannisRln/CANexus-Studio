@@ -57,8 +57,12 @@ fn use_table(width: f32) -> bool {
     width >= TABLE_WIDTH
 }
 
-fn session_status(capture_active: bool, live: bool, has_channels: bool) -> &'static str {
-    match (capture_active, live, has_channels) {
+fn session_status(capture_active: bool, stats: &BusStatsSnapshot) -> &'static str {
+    let has_channels = !stats.channels.is_empty();
+    if stats.replay {
+        return "Recording";
+    }
+    match (capture_active, stats.live, has_channels) {
         (true, true, _) => "Live statistics",
         (true, false, _) => "Waiting for current statistics",
         (false, true, _) => "Waiting for final statistics",
@@ -117,10 +121,13 @@ fn show_contents(
                             } else {
                                 StatusKind::Neutral
                             },
-                            session_status(capture_active, stats.live, !stats.channels.is_empty()),
+                            session_status(capture_active, stats),
                         );
-                        ui.separator();
-                        loss_status(ui, capture);
+                        // Says nothing about losses while it was recorded.
+                        if !stats.replay {
+                            ui.separator();
+                            loss_status(ui, capture);
+                        }
                     });
                     problems(ui, stats, capture);
                     crate::project_ui::section_label(ui, "Channels");
@@ -130,6 +137,8 @@ fn show_contents(
                             ui,
                             if capture_active {
                                 "Waiting for channel statistics."
+                            } else if stats.replay {
+                                "No frames replayed since the start or the last jump."
                             } else {
                                 "No measurement statistics."
                             },
@@ -140,13 +149,18 @@ fn show_contents(
                     if !stats.channels.is_empty() {
                         ui.weak(if stats.live {
                             "\u{2014} = unavailable"
+                        } else if stats.replay {
+                            "\u{2014} = unavailable. Rates in the time of the recording; \
+                             totals since its start or the last jump."
                         } else {
                             "\u{2014} = unavailable. Rates are zero after Stop; totals stay."
                         });
                     }
                     ui.separator();
-                    capture_health(ui, capture);
-                    ui.separator();
+                    if !stats.replay {
+                        capture_health(ui, capture);
+                        ui.separator();
+                    }
                     // Last: the only part that can be longer than the panel.
                     message_timing(ui, &stats.timing, capture_active, timing_choice);
                     let _ = statistics_details(ui);
@@ -771,6 +785,20 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    fn channel() -> ChannelStats {
+        ChannelStats {
+            channel: 0,
+            label: "Virtual".into(),
+            rx_fps: 100.0,
+            tx_fps: 1.0,
+            rx_total: 100,
+            tx_total: 1,
+            rates: None,
+            bus_load_percent: None,
+            controller: None,
+        }
+    }
+
     #[test]
     fn migrated_statistics_render_with_both_themes_and_densities() {
         use design_system::{configure_density, Density};
@@ -779,17 +807,8 @@ mod tests {
         design_system::legacy_host::configure_theme(&context);
         let stats = BusStatsSnapshot {
             live: true,
-            channels: vec![ChannelStats {
-                channel: 0,
-                label: "Virtual".into(),
-                rx_fps: 100.0,
-                tx_fps: 1.0,
-                rx_total: 100,
-                tx_total: 1,
-                rates: None,
-                bus_load_percent: None,
-                controller: None,
-            }],
+            replay: false,
+            channels: vec![channel()],
             unattributed_frames: 2,
             timing: timing_fixture(),
         };
@@ -1049,20 +1068,63 @@ mod tests {
 
     #[test]
     fn session_status_distinguishes_start_stop_and_empty_states() {
-        assert_eq!(session_status(true, true, true), "Live statistics");
+        let status = |active, live, replay, channels: bool| {
+            let mut stats = BusStatsSnapshot {
+                live,
+                replay,
+                ..BusStatsSnapshot::default()
+            };
+            if channels {
+                stats.channels = vec![channel()];
+            }
+            session_status(active, &stats)
+        };
+        assert_eq!(status(true, true, false, true), "Live statistics");
         assert_eq!(
-            session_status(true, false, true),
+            status(true, false, false, true),
             "Waiting for current statistics"
         );
         assert_eq!(
-            session_status(false, true, true),
+            status(false, true, false, true),
             "Waiting for final statistics"
         );
         assert_eq!(
-            session_status(false, false, true),
+            status(false, false, false, true),
             "Last session (capture stopped)"
         );
-        assert_eq!(session_status(false, false, false), "No channel statistics");
+        assert_eq!(status(false, false, false, false), "No channel statistics");
+        assert_eq!(status(false, false, true, false), "Recording");
+        assert_eq!(status(false, false, true, true), "Recording");
+    }
+
+    #[test]
+    fn a_recording_shows_no_state_of_a_measurement() {
+        let texts = |replay: bool| {
+            let stats = BusStatsSnapshot {
+                replay,
+                channels: vec![channel()],
+                ..BusStatsSnapshot::default()
+            };
+            let context = egui::Context::default();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                let mut timing = TimeoutChoice::default();
+                show(ui, &stats, &Snapshot::default(), false, &mut timing);
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|shown| shown == text);
+        let measurement = texts(false);
+        assert!(has(&measurement, "No capture loss"));
+        assert!(has(&measurement, "Accepted events"));
+        let recording = texts(true);
+        assert!(has(&recording, "Recording"));
+        assert!(!has(&recording, "No capture loss"));
+        assert!(!has(&recording, "Accepted events"));
     }
 
     #[test]

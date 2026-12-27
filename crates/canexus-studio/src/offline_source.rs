@@ -55,6 +55,7 @@ use canexus_core::{
 };
 
 use crate::{
+    bus_stats::BusStatsSnapshot,
     capture::{PageRequests, Snapshot, ROW_LIMIT},
     import,
     signal_store::SignalFeed,
@@ -1028,7 +1029,10 @@ pub struct OfflinePlayer<S: FrameSource> {
     triggers: Option<crate::replay_triggers::ReplayTriggers>,
     /// DBC message timing of the replayed frames (DEV-032).
     timing: crate::msg_timing::TimingCollector,
-    timing_dirty: bool,
+    /// Frames and rates per channel (REQ-CAN-013).
+    channels: crate::bus_stats::ReplayStatistics,
+    /// `timing` or `channels` changed since the last look.
+    statistics_dirty: bool,
     /// J1939 multi-frame messages of the replayed frames (DEV-046).
     transfers: crate::j1939_transport::TransferCollector,
 }
@@ -1085,7 +1089,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             wall_hint,
             triggers: None,
             timing: crate::msg_timing::TimingCollector::default(),
-            timing_dirty: false,
+            channels: crate::bus_stats::ReplayStatistics::default(),
+            statistics_dirty: false,
             transfers: crate::j1939_transport::TransferCollector::default(),
         })
     }
@@ -1094,16 +1099,17 @@ impl<S: FrameSource> OfflinePlayer<S> {
     pub(crate) fn set_timing(&mut self, request: crate::msg_timing::TimingRequest) {
         self.timing = crate::msg_timing::TimingCollector::for_replay(request);
         self.timing.refresh();
-        self.timing_dirty = true;
+        self.statistics_dirty = true;
     }
 
-    /// Current timing table when it changed since the last call (frames,
-    /// seek, range or a new configuration revision); clears the flag.
-    pub(crate) fn take_timing(&mut self) -> Option<crate::msg_timing::TimingSnapshot> {
+    /// Statistics when they changed since the last call (frames, seek, range
+    /// or a new timing configuration); clears the flag.
+    pub(crate) fn take_statistics(&mut self) -> Option<BusStatsSnapshot> {
         if self.timing.refresh() {
-            self.timing_dirty = true;
+            self.statistics_dirty = true;
         }
-        std::mem::take(&mut self.timing_dirty).then(|| self.timing.snapshot())
+        std::mem::take(&mut self.statistics_dirty)
+            .then(|| self.channels.snapshot(self.timing.snapshot()))
     }
 
     /// Attaches trigger evaluation; it sees every emitted frame in replay
@@ -1208,7 +1214,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.page_epoch = self.page_epoch.wrapping_add(1);
     }
 
-    /// Discards decoded samples and message timing after a position jump.
+    /// Discards decoded samples and statistics after a position jump.
     fn restart_measurements(&mut self) {
         if let Some(feed) = &self.signals {
             feed.reset();
@@ -1217,7 +1223,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             decoder.clear();
         }
         self.timing.restart();
-        self.timing_dirty = true;
+        self.channels.restart();
+        self.statistics_dirty = true;
         self.transfers.restart();
     }
 
@@ -1334,10 +1341,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
                     self.transfers.note_gap();
                 }
                 self.timing.observe(std::slice::from_ref(&frame.observed));
+                self.channels
+                    .observe(&frame.observed, Duration::from_nanos(frame.timeline_ns));
                 self.transfers
                     .observe(std::slice::from_ref(&frame.observed));
             }
-            self.timing_dirty = true;
+            self.statistics_dirty = true;
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
                     if let Some(evicted) = self.window.pop_front() {
@@ -1364,6 +1373,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
                     });
                 self.window.push_back(frame.observed);
             }
+        }
+        // Rates fall to zero on a silent bus. While due frames still wait, the
+        // position is ahead of them and says nothing about silence.
+        if next.is_some_and(|due| !due.is_zero()) {
+            let position = Duration::from_nanos(self.engine.position(now));
+            self.statistics_dirty |= self.channels.advance(position);
         }
         next
     }
@@ -1507,9 +1522,10 @@ pub struct OfflineSession {
     output: Arc<Mutex<Snapshot>>,
     pages: Arc<Mutex<PageRequests>>,
     status: Arc<Mutex<PlayerStatus>>,
-    /// DBC message timing configuration and published table (DEV-032).
+    /// DBC message timing configuration (DEV-032).
     timing: crate::msg_timing::TimingRequest,
-    timing_output: Arc<Mutex<crate::msg_timing::TimingSnapshot>>,
+    /// Published statistics of the replayed frames.
+    statistics: Arc<Mutex<BusStatsSnapshot>>,
     label: String,
     metadata: SourceMetadata,
     warnings: Vec<String>,
@@ -1556,8 +1572,8 @@ impl OfflineSession {
         player.set_triggers(replay_triggers);
         let timing = crate::msg_timing::TimingRequest::default();
         player.set_timing(timing.clone());
-        let timing_output = Arc::new(Mutex::new(crate::msg_timing::TimingSnapshot::default()));
-        let worker_timing = Arc::clone(&timing_output);
+        let statistics = Arc::new(Mutex::new(BusStatsSnapshot::default()));
+        let worker_statistics = Arc::clone(&statistics);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
@@ -1574,7 +1590,7 @@ impl OfflineSession {
                     &worker_output,
                     &worker_pages,
                     &worker_status,
-                    &worker_timing,
+                    &worker_statistics,
                 );
             })
             .map_err(|error| format!("Cannot start replay worker: {error}"))?;
@@ -1587,7 +1603,7 @@ impl OfflineSession {
             pages,
             status,
             timing,
-            timing_output,
+            statistics,
             label,
             metadata,
             warnings,
@@ -1623,10 +1639,10 @@ impl OfflineSession {
         self.timing.offer(dbc, choice);
     }
 
-    /// Latest message timing table of the replayed frames.
+    /// Latest statistics of the replayed frames.
     #[must_use]
-    pub fn message_timing(&self) -> crate::msg_timing::TimingSnapshot {
-        lock(&self.timing_output).clone()
+    pub fn statistics(&self) -> BusStatsSnapshot {
+        lock(&self.statistics).clone()
     }
 
     /// Display name of the recording.
@@ -1735,7 +1751,7 @@ fn run_worker<S: FrameSource>(
     output: &Mutex<Snapshot>,
     pages: &Mutex<PageRequests>,
     status: &Mutex<PlayerStatus>,
-    timing: &Mutex<crate::msg_timing::TimingSnapshot>,
+    statistics: &Mutex<BusStatsSnapshot>,
 ) {
     let origin = Instant::now();
     let mut last_publish = None::<Instant>;
@@ -1769,8 +1785,8 @@ fn run_worker<S: FrameSource>(
             last_publish = Some(Instant::now());
         }
         if publish_due {
-            if let Some(table) = player.take_timing() {
-                *lock(timing) = table;
+            if let Some(current) = player.take_statistics() {
+                *lock(statistics) = current;
             }
         }
         player.serve_pages();
@@ -1923,11 +1939,11 @@ mod tests {
         let request = TimingRequest::default();
         player.set_timing(request.clone());
         // Unconfigured until the panel offers a DBC set.
-        let empty = player.take_timing().unwrap();
+        let empty = player.take_statistics().unwrap().timing;
         assert!(empty.replay && !empty.configured);
         request.offer(std::slice::from_ref(&slot), TimeoutChoice::Cycles150);
         drain(&mut player);
-        let timing = player.take_timing().unwrap();
+        let timing = player.take_statistics().unwrap().timing;
         assert!(timing.replay && timing.configured);
         assert_eq!(timing.rows.len(), 1);
         let row = &timing.rows[0];
@@ -1942,16 +1958,71 @@ mod tests {
             row.state,
             canexus_core::statistics::message_timing::TimeoutState::WithinLimit
         );
-        assert!(player.take_timing().is_none(), "unchanged");
+        assert!(player.take_statistics().is_none(), "unchanged");
         player.seek(Duration::ZERO, 300 * STEP_NS);
         assert!(
-            player.take_timing().unwrap().rows.is_empty(),
+            player.take_statistics().unwrap().timing.rows.is_empty(),
             "seek restarts"
         );
         drain(&mut player);
-        let after = player.take_timing().unwrap();
+        let after = player.take_statistics().unwrap().timing;
         assert_eq!(after.rows[0].observations, 1, "only frame 512 after 300 ms");
         assert!(after.rows[0].periods.is_none());
+    }
+
+    /// REQ-CAN-013 for a recording: 500 frames per second on each of two
+    /// channels, with a silent second in the middle.
+    #[test]
+    fn replayed_frames_are_counted_per_channel_in_the_time_of_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames: Vec<_> = (0..1_000).map(frame).collect();
+        frames.extend((2_000..3_000).map(frame));
+        let set = crate::recording_fixtures::record_frames(dir.path(), &frames, 1 << 20);
+        for speed in [Speed::REAL_TIME, Speed::new(10_000).unwrap()] {
+            let factor = if speed == Speed::REAL_TIME { 1 } else { 10 };
+            let mut player = player(open(&set).unwrap());
+            assert!(player
+                .take_statistics()
+                .is_none_or(|s| s.channels.is_empty()));
+            player.set_speed(Duration::ZERO, speed);
+            player.play(Duration::ZERO);
+            // Polls every millisecond up to `end`, in recorded milliseconds.
+            let mut at = 0;
+            let mut run = |player: &mut OfflinePlayer<RecordingSource>, end: u64| {
+                while at < end {
+                    at += factor;
+                    player.poll(Duration::from_micros(at * 1_000 / factor));
+                }
+                let stats = player.take_statistics().unwrap();
+                assert!(stats.replay && !stats.live);
+                stats.channels
+            };
+            let shown = run(&mut player, 990);
+            assert_eq!(shown.len(), 2);
+            for channel in &shown {
+                assert!((channel.rx_fps - 500.0).abs() < 12.0, "{}", channel.rx_fps);
+                assert!((490..=500).contains(&channel.rx_total));
+                assert_eq!(channel.tx_total, 0);
+            }
+            let silent = run(&mut player, 1_990);
+            assert!(silent.iter().all(|c| c.rx_fps == 0.0 && c.rx_total == 500));
+            let shown = run(&mut player, 2_900);
+            assert!(shown.iter().all(|c| (c.rx_fps - 500.0).abs() < 12.0));
+
+            // Pausing keeps the numbers, a jump starts them anew.
+            player.pause(Duration::from_secs(9));
+            player.poll(Duration::from_secs(60));
+            assert!(player.take_statistics().is_none(), "nothing changed");
+            player.seek(Duration::from_secs(60), 0);
+            assert!(player.take_statistics().unwrap().channels.is_empty());
+        }
+
+        // Without a limit, late frames are not taken for silence.
+        let mut player = player(open(&set).unwrap());
+        drain(&mut player);
+        let shown = player.take_statistics().unwrap().channels;
+        assert!(shown.iter().all(|c| c.rx_total == 1_000));
+        assert!(shown.iter().all(|c| (c.rx_fps - 500.0).abs() < 12.0));
     }
 
     #[test]
@@ -2061,7 +2132,7 @@ mod tests {
         assert_eq!(provenance.id.sequence, 900);
         assert_eq!(provenance.timestamp.ticks, 1234);
         assert_eq!(provenance.reference_bounds_ns, (10, 24));
-        let timing = player.take_timing().unwrap();
+        let timing = player.take_statistics().unwrap().timing;
         assert_eq!(timing.loss_fences, 1, "one fence for the skipped record");
         let row = &timing.rows[0];
         assert_eq!(row.observations, 4);

@@ -261,16 +261,16 @@ impl RecordingUi {
         self.identity.as_ref().filter(|_| self.offline.is_some())
     }
 
-    /// Configures and returns the message timing of the open offline
-    /// recording (DEV-032); `None` without a recording.
-    pub(crate) fn offline_message_timing(
+    /// Statistics of the open offline recording, with the message timing
+    /// configured as given (DEV-032); `None` without a recording.
+    pub(crate) fn offline_statistics(
         &self,
         dbc: &[crate::dbc_library::DbcSlot],
         choice: crate::msg_timing::TimeoutChoice,
-    ) -> Option<crate::msg_timing::TimingSnapshot> {
+    ) -> Option<crate::bus_stats::BusStatsSnapshot> {
         let offline = self.offline.as_ref()?;
         offline.configure_message_timing(dbc, choice);
-        Some(offline.message_timing())
+        Some(offline.statistics())
     }
 
     /// Snapshot of the open offline recording; `None` selects the live Trace.
