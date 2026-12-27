@@ -454,6 +454,9 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) plugin: Option<crate::trace_values::PluginCells<'a>>,
     /// XCP routes of the project's ECUs, for names without a DBC message.
     pub(crate) xcp: &'a [crate::xcp_names::Route],
+    /// Payload bytes of the inspected frame that hold the signal selected in
+    /// the Trace, one bit per byte.
+    pub(crate) signal_bytes: u64,
 }
 
 impl Default for ViewContext<'_> {
@@ -475,6 +478,7 @@ impl Default for ViewContext<'_> {
             reference: None,
             plugin: None,
             xcp: &[],
+            signal_bytes: 0,
         }
     }
 }

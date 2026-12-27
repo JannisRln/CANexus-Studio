@@ -15,7 +15,10 @@ use std::collections::{HashMap, VecDeque};
 
 use eframe::egui;
 
-use crate::{trace_bus_events::Merged, trace_projection::TraceRow};
+use crate::{
+    trace_bus_events::Merged,
+    trace_projection::{MessageIdentity, TraceRow},
+};
 use crate::{trace_filter_groups::Target, Panel};
 use canexus_core::{
     can::{CanFrame, CanId},
@@ -448,6 +451,7 @@ impl InterpretationRevision {
 #[derive(Debug)]
 struct SignalFocus {
     observation: RawEventId,
+    message: MessageIdentity,
     revision: InterpretationRevision,
     target: crate::trace_filter_groups::Target,
 }
@@ -465,6 +469,7 @@ impl SignalFocus {
         }
         Some(Self {
             observation: event.id,
+            message: MessageIdentity::from(event),
             revision: InterpretationRevision::of(slot),
             target: signal_target(event, slots, name)?,
         })
@@ -475,7 +480,19 @@ impl SignalFocus {
         event: &Observed<CanFrame>,
         slots: &'a [DbcSlot],
     ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
-        if self.observation != event.id || self.target.channel != Some(event.channel.get()) {
+        if self.observation != event.id {
+            return None;
+        }
+        self.definition(event, slots)
+    }
+
+    /// The selected signal as defined for any frame of the message.
+    fn definition<'a>(
+        &self,
+        event: &Observed<CanFrame>,
+        slots: &'a [DbcSlot],
+    ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
+        if self.target.channel != Some(event.channel.get()) {
             return None;
         }
         let (slot, message) = find_message(slots, event.channel, event.value.id())?;
@@ -492,6 +509,29 @@ impl SignalFocus {
             .iter()
             .find(|signal| signal.name == name)?;
         Some((slot, signal))
+    }
+}
+
+/// Bytes of a payload of `length` bytes that hold bits of a signal, one bit
+/// per byte.
+fn occupied_bytes(layout: DbcSignalLayout, length: usize) -> u64 {
+    let bits = layout.occupied_bits();
+    (0..length.min(64))
+        .filter(|byte| bits[byte / 8] >> (byte % 8 * 8) & 0xFF != 0)
+        .fold(0, |bytes, byte| bytes | 1 << byte)
+}
+
+/// `2–3` for the bytes set in `bytes`, counted from 0 as in the DBC. The bytes
+/// of one signal are always adjacent.
+fn byte_list(bytes: u64) -> String {
+    if bytes == 0 {
+        return "None in this frame".to_owned();
+    }
+    let (first, last) = (bytes.trailing_zeros(), 63 - bytes.leading_zeros());
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}–{last}")
     }
 }
 
@@ -537,6 +577,60 @@ impl Expansion {
         self.focused_signal = None;
     }
 
+    /// Moves the selected signal to `event`, a newer frame of the same message
+    /// that replaced the selected one in a Fixed row.
+    pub(crate) fn follow_signal_focus(&mut self, event: &Observed<CanFrame>) {
+        if let Some(focus) = &mut self.focused_signal {
+            if focus.message == MessageIdentity::from(event) {
+                focus.observation = event.id;
+            }
+        }
+    }
+
+    /// The signal selected in the row that shows `event`: in a Fixed row the
+    /// message counts, otherwise the exact frame.
+    fn selected_signal<'a>(
+        &self,
+        event: &Observed<CanFrame>,
+        slots: &'a [DbcSlot],
+        fixed: bool,
+    ) -> Option<&'a DbcSignal> {
+        let focus = self.focused_signal.as_ref()?;
+        let same = if fixed {
+            focus.message == MessageIdentity::from(event)
+        } else {
+            focus.observation == event.id
+        };
+        let (_, signal) = same.then(|| focus.definition(event, slots))??;
+        Some(signal)
+    }
+
+    /// Payload bytes of `event` that hold the selected signal, one bit per
+    /// byte. Zero without a selected signal in this row, and when the
+    /// multiplexor of the frame selects other signals.
+    pub(crate) fn selected_bytes(
+        &self,
+        event: &Observed<CanFrame>,
+        slots: &[DbcSlot],
+        fixed: bool,
+    ) -> u64 {
+        let Some(signal) = self.selected_signal(event, slots, fixed) else {
+            return 0;
+        };
+        let active = find_message(slots, event.channel, event.value.id())
+            .and_then(|(_, found)| found.message.decode_signals(&event.value).ok())
+            .is_some_and(|outcomes| {
+                outcomes
+                    .iter()
+                    .any(|outcome| std::ptr::eq(outcome.signal, signal))
+            });
+        if active {
+            occupied_bytes(signal.layout, event.value.data().len())
+        } else {
+            0
+        }
+    }
+
     /// Reports the selected signal only for its exact observation and DBC revision.
     pub(crate) fn show_signal_focus(
         &self,
@@ -567,6 +661,9 @@ impl Expansion {
                     } else {
                         signal.unit.as_str()
                     });
+                    ui.end_row();
+                    ui.label("Payload bytes");
+                    ui.label(byte_list(self.selected_bytes(event, slots, false)));
                     ui.end_row();
                     ui.label("Bit length");
                     ui.monospace(signal.layout.bit_length().to_string());
@@ -837,6 +934,8 @@ pub(crate) struct SignalTable<'a> {
     pub(crate) width: f32,
     /// Show previous value and delta instead of only the value.
     pub(crate) compare: bool,
+    /// The rows are Fixed: a newer frame replaces the shown one.
+    pub(crate) fixed: bool,
     /// Possible destinations of the signals.
     pub(crate) widgets: &'a MeasurementWidgets,
     /// J1939 multi-frame messages of the capture.
@@ -1111,7 +1210,7 @@ fn signal_cell(
     text: &str,
     hover: &str,
     style: CellStyle,
-) {
+) -> egui::Response {
     let rich = match style {
         CellStyle::Header => egui::RichText::new(text).color(ui.visuals().weak_text_color()),
         CellStyle::Value => egui::RichText::new(text).monospace(),
@@ -1122,7 +1221,7 @@ fn signal_cell(
             .monospace()
             .color(canexus_studio::design_system::theme_for(ui.visuals()).primary),
     };
-    crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(hover);
+    crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(hover)
 }
 
 /// Background, tree line and signal symbol before the cells of a child line,
@@ -1172,6 +1271,7 @@ pub(crate) fn draw_children(
     let SignalTable {
         width,
         compare,
+        fixed,
         widgets,
         transfers,
     } = *table;
@@ -1231,6 +1331,9 @@ pub(crate) fn draw_children(
     let revision = source_revision(event, slots);
     let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
     result.layout_changed = expansion.record_count(&key, text.len());
+    let focused = expansion
+        .selected_signal(event, slots, fixed)
+        .map(|signal| signal.name.as_str());
     let height = line_height(ui);
     for display_index in visible {
         let Some(index) = display_index.checked_sub(1) else {
@@ -1252,6 +1355,8 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
+                // The name or another cell of the line that was clicked.
+                let mut used = None;
                 if is_transferred {
                     // A filter tests single frames, so the signal cannot be
                     // selected or dragged; widgets take it from the menu.
@@ -1282,7 +1387,13 @@ pub(crate) fn draw_children(
                         }
                     });
                 } else {
-                    let selected = selection.revision == revision && selection.contains(index);
+                    // The drag selection belongs to one frame; the clicked
+                    // signal of a Fixed row stays selected in newer frames.
+                    let selected = if selection.revision == revision {
+                        selection.contains(index)
+                    } else {
+                        focused == Some(entry.name.as_str())
+                    };
                     let response = ui
                         .add_sized(
                             [columns[0].1, height],
@@ -1298,11 +1409,8 @@ pub(crate) fn draw_children(
                         )
                         .on_hover_text(SIGNAL_HINT)
                         .accessible_name(line);
-                    if response.clicked() || response.drag_started() {
-                        selection.reset_if_changed(revision);
-                        selection.frame = Some(event.value.id());
-                        selection.respond(ui, &response, index, target);
-                    }
+                    used =
+                        (response.clicked() || response.drag_started()).then(|| response.clone());
                     response.context_menu(|ui| {
                         // A click inside the multi-selection adds all of it.
                         let request = widget_menu(ui, widgets, event.value.id(), |ui, label| {
@@ -1318,12 +1426,6 @@ pub(crate) fn draw_children(
                             result.add = request;
                         }
                     });
-                    if response.clicked() {
-                        if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
-                            expansion.focused_signal = Some(focus);
-                            result.signal_selected = true;
-                        }
-                    }
                 }
                 let mut cells: Vec<(String, String, CellStyle)> = Vec::with_capacity(5);
                 if compare {
@@ -1352,7 +1454,24 @@ pub(crate) fn draw_children(
                 cells.push((raw.0, raw.1, CellStyle::Value));
                 cells.push((bits.0, bits.1, CellStyle::Quiet));
                 for (&(_, width), (text, hover, style)) in columns[1..].iter().zip(&cells) {
-                    signal_cell(ui, width, height, text, hover, *style);
+                    let cell = signal_cell(ui, width, height, text, hover, *style);
+                    if cell.clicked() && !is_transferred {
+                        used = Some(cell);
+                    }
+                }
+                if let Some(response) = used {
+                    selection.reset_if_changed(revision);
+                    selection.frame = Some(event.value.id());
+                    selection.respond(ui, &response, index, target);
+                    if response.clicked() {
+                        if !selection.contains(index) {
+                            // Ctrl+click removed it from the selection.
+                            expansion.clear_signal_focus();
+                        } else if let Some(focus) = SignalFocus::new(event, slots, &entry.name) {
+                            expansion.focused_signal = Some(focus);
+                            result.signal_selected = true;
+                        }
+                    }
                 }
             } else {
                 crate::aligned_cell(

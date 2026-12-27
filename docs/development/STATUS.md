@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-025 — Payload bytes of a clicked signal in Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request on 2026-12-27: a click on a field of a decoded message highlights its bytes in the raw data); branch `claude/magical-maxwell-vatim1`; base `71dfb934`. Owned scope: the signal selection and signal lines in `trace_signals.rs`, `data_text` in `trace_style.rs`, the Data cell and the Inspector payload in `main.rs`. REQ-CAN-008, REQ-TRACE-014/056. Overlaps with #586 in `draw_children`; the branch that merges second reconciles it.
+- Implemented: a click on any cell of an expanded signal fills its bytes in the Data column and in the Inspector ([rules and limits](DEV-025-semantic-trace.md#payload-bytes-of-a-clicked-signal-2026-12-27)).
+- Changed: in Fixed the clicked signal stays selected in newer frames of the message, also in the Inspector.
+- Limits: not for J1939 multi-frame messages, the Interpretation column and the signal list of the Inspector.
+- Tests: `a_clicked_signal_marks_its_payload_bytes` (clicks on name, Raw and Bits, Intel and Motorola, both modes, Ctrl+click), `marked_bytes_follow_the_message_the_multiplexor_and_the_length`, `the_bytes_of_the_selected_signal_are_filled_without_a_gap` (both themes, contrast, decimal).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests (lib, bins, tests, examples) 3263 passed, 0 failed, 71 ignored; benchmarks not run.
+- Looked at under Xvfb with the demo vehicle: Fixed while measuring (dark), Chronological after Stop (light), one and two bytes, CAN FD, Inspector.
+- Remaining: CI, native Windows check.
+
 ## DEV-046 / DEV-011 — Signals of J1939 multi-frame messages in Graphics and Numeric (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3de4f36c`, PR #585; `main` with #584 merged in. Owned scope: `measurement/runtime/transfers.rs` and `protocol_plugin/j1939/route.rs` in `canexus-core/src` (new), the DBC part of `measurement/runtime.rs`, `measurement.rs`, `j1939_transport.rs`, the menus in `trace_signals.rs`, the signal feed in `offline_source.rs`. Rest of work package C; REQ-J1939-008; [DEV-DEC-102](DECISIONS.md).
