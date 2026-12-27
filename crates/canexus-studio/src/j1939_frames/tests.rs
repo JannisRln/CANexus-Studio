@@ -4,7 +4,7 @@ use crate::{
         tests::{config_dbc, frame, slot},
         TransferCollector,
     },
-    trace_profile::transfer_interpretation,
+    trace_observers::detail,
     trace_style::RowKind,
 };
 use canexus_core::can::{CanFrameFlags, CanId};
@@ -21,7 +21,7 @@ fn shown(dbc: &[DbcSlot], collector: &TransferCollector, event: &Observed<CanFra
     (
         view.frame_name(event).map(|name| name.to_string()),
         view.row_kind(event),
-        transfer_interpretation(&view, event),
+        detail(&view, event),
     )
 }
 
@@ -234,16 +234,16 @@ fn without_the_observer_only_the_dbc_describes_a_transfer() {
         ..ViewContext::default()
     };
     assert_eq!(view.row_kind(&events[0]), RowKind::Raw);
-    assert_eq!(transfer_interpretation(&view, &events[0]), None);
+    assert_eq!(detail(&view, &events[0]), None);
     let last = &events[2];
     assert_eq!(view.frame_name(last).unwrap().to_string(), "EngineConfig");
     let with = ViewContext {
         observers: &[],
         ..view
     };
-    let signals = transfer_interpretation(&view, last);
+    let signals = detail(&view, last);
     assert!(signals.as_deref().unwrap().contains("First"));
-    assert_eq!(signals, transfer_interpretation(&with, last));
+    assert_eq!(signals, detail(&with, last));
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn only_j1939_channels_are_interpreted_and_the_dbc_comes_first() {
         (name.as_deref(), kind),
         (Some("MyFaults"), RowKind::Message)
     );
-    assert_eq!(text, None, "the signals of the DBC are shown");
+    assert!(text.unwrap().starts_with("First = 4"), "signals of the DBC");
 
     // CAN FD, 11-bit identifiers and the extended data page are no J1939.
     let set = [config_dbc(1)];

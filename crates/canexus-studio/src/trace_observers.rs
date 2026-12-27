@@ -12,7 +12,7 @@ use std::{ops::Deref, sync::Arc};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    observer::{Info, Observer},
+    observer::{Info, Meaning, Name, Observer, Symbol},
 };
 use canexus_plugin_uds::observer::UdsObserver;
 use canexus_studio::{
@@ -22,7 +22,10 @@ use canexus_studio::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::{j1939_frames::J1939Observer, trace_format::ViewContext, xcp_names::XcpObserver};
+use crate::{
+    dbc_observer::DbcObserver, j1939_frames::J1939Observer, trace_format::ViewContext,
+    trace_profile::bounded, trace_style::RowKind, xcp_names::XcpObserver,
+};
 
 /// Most saved settings per view; bounds the saved layout.
 const MAX_SETTINGS: usize = 64;
@@ -49,31 +52,28 @@ impl Deref for Settings {
     }
 }
 
-/// Calls `visit` for the observers of `view` by priority until it returns a
-/// value. Runs per frame of a query, so it does not allocate.
-pub(crate) fn find<'a, R>(
-    view: &ViewContext<'a>,
-    mut visit: impl FnMut(&dyn Observer<'a>) -> Option<R>,
-) -> Option<R> {
-    visit_all(view, |observer, enabled| {
-        enabled.then(|| visit(observer)).flatten()
-    })
-}
-
-/// [`find`] including the observers that are switched off.
+/// Calls `visit` for the observers of `view` by priority, with whether the
+/// view uses each, until it returns a value. Runs per frame of a query, so it
+/// does not allocate.
 fn visit_all<'a, R>(
     view: &ViewContext<'a>,
     mut visit: impl FnMut(&dyn Observer<'a>, bool) -> Option<R>,
 ) -> Option<R> {
+    let dbc = DbcObserver {
+        slots: view.dbc,
+        transfers: view.transfers,
+        summary: view.summary,
+        choices: view.choices,
+    };
     let xcp = XcpObserver(view.xcp);
     let uds = UdsObserver(view.transfers.map(|log| &log.uds));
     let j1939 = J1939Observer {
         dbc: view.dbc,
         transfers: view.transfers,
     };
-    // Configured routes before conventional IDs, and those before a whole
-    // channel.
-    let known: [&dyn Observer<'a>; 3] = [&xcp, &uds, &j1939];
+    // Definitions of the project before protocols; of those, configured routes
+    // before conventional IDs, and those before a whole channel.
+    let known: [&dyn Observer<'a>; 4] = [&dbc, &xcp, &uds, &j1939];
     let settings = view.observers;
     for setting in settings {
         let observer = known.iter().find(|known| known.info().id == setting.id);
@@ -92,21 +92,69 @@ fn visit_all<'a, R>(
     None
 }
 
-/// Text of the first observer that has one for `event`. An observer that
-/// recognizes the frame without a text ends the search, so that name and text
-/// come from the same protocol.
-pub(crate) fn detail(
-    view: &ViewContext<'_>,
+/// Calls `visit` for the observers that describe `event`, by priority: those
+/// that only name it, and the first protocol that recognizes it. A second
+/// protocol is not asked, because a frame belongs to one.
+fn describe<'a, R>(
+    view: &ViewContext<'a>,
     event: &Observed<CanFrame>,
-    defined: bool,
-) -> Option<String> {
-    find(view, |observer| {
-        if let Some(text) = observer.detail(event, defined) {
-            return Some(Some(text));
+    mut visit: impl FnMut(&dyn Observer<'a>, Meaning<'a>) -> Option<R>,
+) -> Option<R> {
+    let mut claimed = false;
+    visit_all(view, |observer, enabled| {
+        let meaning = enabled.then(|| observer.observe(event)).flatten()?;
+        if !meaning.only_names() && std::mem::replace(&mut claimed, true) {
+            return None;
         }
-        observer.observe(event).is_some().then_some(None)
+        visit(observer, meaning)
     })
-    .flatten()
+}
+
+/// Name by the first observer that recognizes `event`.
+pub(crate) fn name<'a>(view: &ViewContext<'a>, event: &Observed<CanFrame>) -> Option<Name<'a>> {
+    describe(view, event, |_, meaning| Some(meaning.name))
+}
+
+/// One line of text by the first observer that has one for `event`.
+pub(crate) fn detail(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> Option<String> {
+    describe(view, event, |observer, _| observer.detail(event)).map(bounded)
+}
+
+/// How a row looks and which observer says so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Look<'a> {
+    pub(crate) kind: RowKind,
+    pub(crate) symbol: Option<Symbol>,
+    pub(crate) source: Option<&'a str>,
+}
+
+/// Look of the row of `event`. The protocol decides it, even if an observer
+/// above, such as a DBC, gave the name.
+pub(crate) fn look<'a>(view: &ViewContext<'a>, event: &Observed<CanFrame>) -> Look<'a> {
+    let mut named = None;
+    let protocol = describe(view, event, |observer, meaning| {
+        let title = observer.info().title;
+        if meaning.only_names() {
+            named.get_or_insert((title, meaning));
+            return None;
+        }
+        Some((title, meaning))
+    });
+    let kind = RowKind::of(
+        named.is_some(),
+        protocol.or(named).map(|(_, meaning)| meaning).as_ref(),
+    );
+    // Supporting traffic with a name of its own is an ordinary message.
+    let source = if kind == RowKind::Message {
+        named.or(protocol)
+    } else {
+        protocol
+    };
+    Look {
+        kind,
+        symbol: protocol.and_then(|(_, meaning)| meaning.symbol),
+        source: source.map(|(title, _)| title),
+    }
 }
 
 /// Every observer by priority and whether these settings use it.
@@ -227,7 +275,7 @@ pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     }
     ds::note(
         ui,
-        "The first observer that recognizes a frame describes it. A message name from a DBC stays.",
+        "The topmost observer that recognizes a frame names it. Colors and symbols come from the topmost protocol.",
     );
     changed
 }
@@ -235,10 +283,7 @@ pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        trace_style::RowKind,
-        xcp_names::tests::{frame, routes},
-    };
+    use crate::xcp_names::tests::{frame, routes};
     use canexus_core::observer::{Role, Status};
 
     const UDS: &str = "org.canexus.uds";
@@ -266,7 +311,7 @@ mod tests {
         };
         assert_eq!(view.row_kind(&answer), RowKind::Raw);
         assert_eq!(view.frame_name(&answer), None);
-        assert_eq!(view.row_source(&answer), None);
+        assert_eq!(look(&view, &answer).source, None);
     }
 
     #[test]
@@ -290,7 +335,7 @@ mod tests {
         assert_eq!(name(&settings), "demo_ecu DAQ");
         let current = settings.clone();
         let mut shown = list(&current);
-        shown.swap(0, 1);
+        shown.swap(1, 2);
         settings.apply(&shown);
         assert!(name(&settings).starts_with("UDS "));
         settings.set_enabled(UDS, false);
@@ -343,17 +388,49 @@ mod tests {
                 row("Measured", RowKind::Observed(Role::Control, Status::Bad)),
             ]
         );
+        assert_eq!(look(&view, &positive).source, Some("UDS and ISO-TP"));
+        assert_eq!(look(&view, &data).source, Some("DBC"));
+        assert_eq!(detail(&view, &positive).unwrap(), "A = 2");
+
+        // Above the DBC, a protocol also gives the name.
+        let mut settings = Settings::default();
+        let current = Settings::default();
+        let mut listed = list(&current);
+        listed.swap(0, 2);
+        settings.apply(&listed);
+        let moved = ViewContext {
+            observers: &settings,
+            ..view
+        };
+        let name = |event| moved.frame_name(event).unwrap().to_string();
+        assert_eq!(name(&positive), "UDS TesterPresent response");
+        assert_eq!(name(&other), "DiagAnswer", "not a diagnostic frame");
+        assert_eq!(look(&moved, &positive), look(&view, &positive));
+        assert_eq!(
+            detail(&moved, &positive).unwrap(),
+            "A = 2",
+            "the protocol has no text of its own"
+        );
+
+        let settings = off(crate::dbc_observer::ID);
+        let without = ViewContext {
+            observers: &settings,
+            ..view
+        };
+        assert_eq!(without.frame_name(&other), None);
+        assert_eq!(without.row_kind(&other), RowKind::Raw);
+        assert_eq!(detail(&without, &other), None);
+        assert_eq!(
+            without.row_kind(&data),
+            RowKind::Observed(Role::Data, Status::Neutral)
+        );
+
         let settings = off(UDS);
         let without = ViewContext {
             observers: &settings,
             ..view
         };
         assert_eq!(without.row_kind(&positive), RowKind::Message);
-        assert_eq!(
-            detail(&view, &positive, true),
-            None,
-            "the signals are shown"
-        );
     }
 
     #[test]
@@ -437,7 +514,10 @@ mod tests {
     #[test]
     fn every_observer_can_be_switched_and_moved() {
         let ids: Vec<_> = list(&[]).iter().map(|(info, _)| info.id).collect();
-        assert_eq!(ids, [XCP, UDS, "org.canexus.j1939"]);
+        assert_eq!(
+            ids,
+            [crate::dbc_observer::ID, XCP, UDS, "org.canexus.j1939"]
+        );
         for (index, id) in ids.iter().enumerate() {
             assert!(!ids[..index].contains(id));
             assert_eq!(off(id).disabled(), 1);

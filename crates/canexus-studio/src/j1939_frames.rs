@@ -88,9 +88,9 @@ impl<'a> Observer<'a> for J1939Observer<'_> {
         meaning(self.dbc, transfer.as_deref(), event)
     }
 
-    fn detail(&self, event: &Observed<CanFrame>, defined: bool) -> Option<String> {
+    fn detail(&self, event: &Observed<CanFrame>) -> Option<String> {
         let Some(transfer) = shown_transfer(self.dbc, self.transfers, event) else {
-            return (!defined).then(|| text(self.dbc, event)).flatten();
+            return text(self.dbc, event);
         };
         let note = transfer.note(self.dbc, event);
         Some(match transfer.completed_by(event) {
@@ -135,6 +135,7 @@ fn group_meaning(
         name: FrameName::new(name),
         role,
         status,
+        symbol: None,
     })
 }
 

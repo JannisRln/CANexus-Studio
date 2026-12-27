@@ -12,6 +12,7 @@ mod channel_map_ui;
 mod command_palette;
 mod craft_next_host;
 mod dbc_library;
+mod dbc_observer;
 mod demo_project;
 mod demo_traffic;
 mod diagnostics;
@@ -3449,7 +3450,7 @@ impl Panels<'_> {
                                     line_height,
                                 ));
                                 let kind = trace_bus_events::row_kind(&bus.value);
-                                kind.symbol(ui, line_height, || None);
+                                kind.symbol(ui, line_height, None, None);
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -3517,7 +3518,8 @@ impl Panels<'_> {
                         previous: frame_index.checked_sub(1).map(|i| rows[i].event.timestamp),
                         ..view
                     };
-                    let kind = view.row_kind(event);
+                    let look = trace_observers::look(&view, event);
+                    let kind = look.kind;
                     let color = trace_style::message_color(&trace.controls.colors, event);
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
                     let builder = trace_signals::row_builder(ui, row_id);
@@ -3538,7 +3540,7 @@ impl Panels<'_> {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
                         }
-                        kind.symbol(ui, line_height, || view.row_source(event));
+                        kind.symbol(ui, line_height, look.symbol, look.source);
                         for (index, &(column, _, width)) in row_columns.iter().enumerate() {
                             let is_anchor = index == anchor;
                             let cell = trace_cell(row, column, &view);
@@ -4638,10 +4640,8 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
             None => String::new(),
         },
-        Column::Interpretation => trace_profile::transfer_interpretation(view, event)
-            .unwrap_or_else(|| {
-                trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
-            }),
+        Column::Interpretation => trace_observers::detail(view, event)
+            .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),

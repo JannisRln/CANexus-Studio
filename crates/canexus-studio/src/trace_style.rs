@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    observer::{Meaning, Role, Status},
+    observer::{Meaning, Role, Status, Symbol},
 };
 use canexus_studio::design_system::{self, ThemeTokens};
 use eframe::egui::{self, Color32};
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::trace_projection::{MessageIdentity, TraceRow};
 
 /// Width in points of the symbol cell next to the disclosure control.
-const SYMBOL_WIDTH: f32 = 18.0;
+const SYMBOL_WIDTH: f32 = 20.0;
 /// Width in points of everything before the first column of a row.
 pub(crate) const LEAD_WIDTH: f32 = crate::trace_signals::DISCLOSURE_WIDTH + SYMBOL_WIDTH;
 /// Width in points of the bar that marks a selected or colored row.
@@ -54,15 +54,14 @@ enum Tone {
 }
 
 impl RowKind {
-    /// Kind of a frame with this meaning. `defined` tells that a DBC defines
-    /// it: such a message steps out of the ordinary traffic for a request or a
+    /// Kind of a frame with this meaning. `named` tells that another
+    /// observer, such as a DBC, already gave it a name: such a message steps out of the ordinary traffic for a request or a
     /// result, but never back behind it.
-    pub(crate) fn of(defined: bool, meaning: Option<&Meaning<'_>>) -> Self {
+    pub(crate) fn of(named: bool, meaning: Option<&Meaning<'_>>) -> Self {
         match meaning.map(|meaning| (meaning.role, meaning.status)) {
-            None if defined => Self::Message,
             None => Self::Raw,
             Some((Role::Message, Status::Neutral)) => Self::Message,
-            Some((Role::Transport | Role::Control | Role::Data, Status::Neutral)) if defined => {
+            Some((Role::Transport | Role::Control | Role::Data, Status::Neutral)) if named => {
                 Self::Message
             }
             Some((role, status)) => Self::Observed(role, status),
@@ -87,7 +86,7 @@ impl RowKind {
     /// Explanation of the symbol.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Message => "Message of a DBC or of a protocol",
+            Self::Message => "Message",
             Self::Raw => "Frame without a definition",
             Self::Observed(Role::Response, Status::Good) => "Positive response",
             Self::Observed(Role::Response, Status::Caution) => "Response pending",
@@ -146,11 +145,12 @@ impl RowKind {
 
     /// Draws the symbol cell. The explanation is shown on hover, with the
     /// observer that recognized the frame.
-    pub(crate) fn symbol<'a>(
+    pub(crate) fn symbol(
         self,
         ui: &mut egui::Ui,
         height: f32,
-        source: impl FnOnce() -> Option<&'a str>,
+        symbol: Option<Symbol>,
+        source: Option<&str>,
     ) {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(SYMBOL_WIDTH, height), egui::Sense::hover());
@@ -160,87 +160,207 @@ impl RowKind {
                 Tone::Normal => theme.on_surface_variant,
                 _ => self.text_color(&theme),
             };
-            self.paint(ui.painter(), rect.center(), egui::Stroke::new(1.2, color));
+            let stroke = egui::Stroke::new(1.2, color);
+            self.paint(ui.painter(), rect.center(), stroke, symbol);
         }
         response.on_hover_ui(|ui| {
-            ui.label(match source() {
+            ui.label(match source {
                 Some(source) => format!("{source}: {}", self.label()),
                 None => self.label().to_owned(),
             });
         });
     }
 
-    /// One distinct outline per meaning, about 11 points wide.
-    fn paint(self, painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke) {
-        let line = |points: &[(f32, f32)]| {
-            painter.add(egui::Shape::line(
-                points
-                    .iter()
-                    .map(|&(x, y)| center + egui::vec2(x, y))
-                    .collect(),
-                stroke,
-            ));
-        };
-        let envelope = [
-            (-5.5, -3.5),
-            (5.5, -3.5),
-            (5.5, 3.5),
-            (-5.5, 3.5),
-            (-5.5, -3.5),
-        ];
+    /// Symbol of a row whose observer names none; `None` for the kinds that no
+    /// observer reports.
+    const fn default_symbol(self) -> Option<Symbol> {
+        Some(match self {
+            Self::Message => Symbol::Envelope,
+            Self::Observed(Role::Response, Status::Caution) => Symbol::Dots,
+            Self::Observed(role, status) => match (status_symbol(status), role) {
+                (Some(symbol), _) => symbol,
+                (None, Role::Message) => Symbol::Envelope,
+                (None, Role::Request) => Symbol::ArrowRight,
+                (None, Role::Response) => Symbol::ArrowLeft,
+                (None, Role::Transport) => Symbol::Branch,
+                (None, Role::Control | Role::Data) => Symbol::Diamond,
+            },
+            Self::Raw | Self::BusError | Self::BusWarning | Self::BusActive => return None,
+        })
+    }
+
+    /// One distinct outline per meaning, about 11 points wide. A symbol of the
+    /// observer gets the status as a small mark, so that it never depends on
+    /// the color alone.
+    fn paint(
+        self,
+        painter: &egui::Painter,
+        center: egui::Pos2,
+        stroke: egui::Stroke,
+        symbol: Option<Symbol>,
+    ) {
+        let default = self.default_symbol();
+        if let Some(symbol) = symbol.filter(|symbol| Some(*symbol) != default) {
+            let status = match self {
+                Self::Observed(_, status) if status_symbol(status).is_some() => default,
+                _ => None,
+            };
+            let Some(status) = status else {
+                return paint_symbol(painter, center, stroke, symbol, 1.0);
+            };
+            paint_symbol(painter, center - egui::vec2(3.0, 1.0), stroke, symbol, 0.85);
+            return paint_symbol(painter, center + egui::vec2(6.0, 3.0), stroke, status, 0.6);
+        }
+        if let Some(symbol) = default {
+            return paint_symbol(painter, center, stroke, symbol, 1.0);
+        }
+        let line = |points: &[(f32, f32)]| polyline(painter, center, stroke, points, 1.0);
         match self {
-            Self::Message => {
-                line(&envelope);
-                line(&[(-5.5, -3.5), (0.0, 1.0), (5.5, -3.5)]);
-            }
-            Self::Raw => line(&envelope),
-            Self::Observed(_, Status::Good) => line(&[(-4.5, 0.0), (-1.5, 3.5), (4.5, -3.5)]),
-            Self::Observed(Role::Response, Status::Caution) => {
-                for x in [-4.0, 0.0, 4.0] {
-                    painter.circle_filled(center + egui::vec2(x, 0.0), 1.4, stroke.color);
-                }
-            }
-            Self::Observed(_, Status::Caution) => {
-                line(&[(0.0, -4.0), (0.0, 1.0)]);
-                painter.circle_filled(center + egui::vec2(0.0, 3.5), 0.9, stroke.color);
-            }
-            Self::Observed(_, Status::Bad) => {
-                line(&[(-3.5, -3.5), (3.5, 3.5)]);
-                line(&[(3.5, -3.5), (-3.5, 3.5)]);
-            }
-            Self::Observed(Role::Message, Status::Neutral) => line(&envelope),
-            Self::Observed(Role::Request, Status::Neutral) => {
-                line(&[(-5.0, 0.0), (5.0, 0.0)]);
-                line(&[(1.5, -3.5), (5.0, 0.0), (1.5, 3.5)]);
-            }
-            Self::Observed(Role::Response, Status::Neutral) => {
-                line(&[(5.0, 0.0), (-5.0, 0.0)]);
-                line(&[(-1.5, -3.5), (-5.0, 0.0), (-1.5, 3.5)]);
-            }
-            Self::Observed(Role::Transport, Status::Neutral) => {
-                line(&[(-2.0, -4.0), (-2.0, 1.0), (4.0, 1.0)]);
-            }
-            Self::Observed(Role::Control | Role::Data, Status::Neutral) => {
-                line(&[
-                    (0.0, -4.5),
-                    (4.5, 0.0),
-                    (0.0, 4.5),
-                    (-4.5, 0.0),
-                    (0.0, -4.5),
-                ]);
-            }
             Self::BusError => {
                 line(&[(0.0, -4.5), (5.0, 4.0), (-5.0, 4.0), (0.0, -4.5)]);
                 line(&[(0.0, -1.5), (0.0, 1.0)]);
                 painter.circle_filled(center + egui::vec2(0.0, 2.5), 0.8, stroke.color);
             }
-            Self::BusWarning | Self::BusActive => {
+            Self::BusWarning => {
                 painter.circle_stroke(center, 4.0, stroke);
-                if self == Self::BusActive {
-                    painter.circle_filled(center, 1.6, stroke.color);
-                } else {
-                    line(&[(-2.8, 2.8), (2.8, -2.8)]);
-                }
+                line(&[(-2.8, 2.8), (2.8, -2.8)]);
+            }
+            Self::BusActive => {
+                painter.circle_stroke(center, 4.0, stroke);
+                painter.circle_filled(center, 1.6, stroke.color);
+            }
+            Self::Raw | Self::Message | Self::Observed(..) => line(&FRAME),
+        }
+    }
+}
+
+const FRAME: [(f32, f32); 5] = [
+    (-5.5, -3.5),
+    (5.5, -3.5),
+    (5.5, 3.5),
+    (-5.5, 3.5),
+    (-5.5, -3.5),
+];
+
+/// Mark of a status that says something.
+const fn status_symbol(status: Status) -> Option<Symbol> {
+    match status {
+        Status::Neutral => None,
+        Status::Good => Some(Symbol::Check),
+        Status::Caution => Some(Symbol::Exclamation),
+        Status::Bad => Some(Symbol::Cross),
+    }
+}
+
+fn polyline(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    stroke: egui::Stroke,
+    points: &[(f32, f32)],
+    scale: f32,
+) {
+    painter.add(egui::Shape::line(
+        points
+            .iter()
+            .map(|&(x, y)| center + egui::vec2(x, y) * scale)
+            .collect(),
+        stroke,
+    ));
+}
+
+fn paint_symbol(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    stroke: egui::Stroke,
+    symbol: Symbol,
+    scale: f32,
+) {
+    let line = |points: &[(f32, f32)]| polyline(painter, center, stroke, points, scale);
+    let dot = |x: f32, y: f32, radius: f32| {
+        painter.circle_filled(
+            center + egui::vec2(x, y) * scale,
+            radius * scale,
+            stroke.color,
+        );
+    };
+    let circle = |x: f32, y: f32, radius: f32| {
+        painter.circle_stroke(center + egui::vec2(x, y) * scale, radius * scale, stroke);
+    };
+    match symbol {
+        Symbol::Envelope => {
+            line(&FRAME);
+            line(&[(-5.5, -3.5), (0.0, 1.0), (5.5, -3.5)]);
+        }
+        Symbol::ArrowRight => {
+            line(&[(-5.0, 0.0), (5.0, 0.0)]);
+            line(&[(1.5, -3.5), (5.0, 0.0), (1.5, 3.5)]);
+        }
+        Symbol::ArrowLeft => {
+            line(&[(5.0, 0.0), (-5.0, 0.0)]);
+            line(&[(-1.5, -3.5), (-5.0, 0.0), (-1.5, 3.5)]);
+        }
+        Symbol::Branch => line(&[(-2.0, -4.0), (-2.0, 1.0), (4.0, 1.0)]),
+        Symbol::Diamond => line(&[
+            (0.0, -4.5),
+            (4.5, 0.0),
+            (0.0, 4.5),
+            (-4.5, 0.0),
+            (0.0, -4.5),
+        ]),
+        Symbol::Check => line(&[(-4.5, 0.0), (-1.5, 3.5), (4.5, -3.5)]),
+        Symbol::Cross => {
+            line(&[(-3.5, -3.5), (3.5, 3.5)]);
+            line(&[(3.5, -3.5), (-3.5, 3.5)]);
+        }
+        Symbol::Dots => {
+            for x in [-4.0, 0.0, 4.0] {
+                dot(x, 0.0, 1.4);
+            }
+        }
+        Symbol::Exclamation => {
+            line(&[(0.0, -4.0), (0.0, 1.0)]);
+            dot(0.0, 3.5, 1.0);
+        }
+        Symbol::Key => {
+            circle(-3.0, 0.0, 2.3);
+            line(&[(-0.7, 0.0), (5.5, 0.0), (5.5, 2.8)]);
+            line(&[(2.8, 0.0), (2.8, 2.2)]);
+        }
+        Symbol::Pulse => line(&[
+            (-5.5, 0.5),
+            (-2.5, 0.5),
+            (-1.0, -4.0),
+            (1.2, 4.0),
+            (2.7, 0.5),
+            (5.5, 0.5),
+        ]),
+        Symbol::Power => {
+            // An open ring with a bar in the gap.
+            let ring: Vec<_> = (0..=12u8)
+                .map(|step| {
+                    let angle = (-55.0 + f32::from(step) * 290.0 / 12.0).to_radians();
+                    (4.0 * angle.cos(), 0.5 + 4.0 * angle.sin())
+                })
+                .collect();
+            line(&ring);
+            line(&[(0.0, -5.0), (0.0, 0.0)]);
+        }
+        Symbol::Clock => {
+            circle(0.0, 0.0, 4.5);
+            line(&[(0.0, -2.8), (0.0, 0.0), (2.2, 1.2)]);
+        }
+        Symbol::Flag => line(&[(-3.0, 4.5), (-3.0, -4.5), (4.0, -2.2), (-3.0, 0.3)]),
+        Symbol::Memory => {
+            line(&[
+                (-3.0, -3.0),
+                (3.0, -3.0),
+                (3.0, 3.0),
+                (-3.0, 3.0),
+                (-3.0, -3.0),
+            ]);
+            for y in [-1.5, 1.5] {
+                line(&[(-5.0, y), (-3.0, y)]);
+                line(&[(3.0, y), (5.0, y)]);
             }
         }
     }
@@ -592,6 +712,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Shapes that a row draws into its symbol cell.
+    fn drawn(kind: RowKind, symbol: Option<Symbol>) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            kind.symbol(ui, 20.0, symbol, None);
+        });
+        output.textures_delta.clear();
+        output.shapes.into_iter().map(|shape| shape.shape).collect()
+    }
+
+    #[test]
+    fn an_observer_chooses_the_symbol_and_the_status_stays_visible() {
+        let positive = RowKind::Observed(Role::Response, Status::Good);
+        let negative = RowKind::Observed(Role::Response, Status::Bad);
+        let request = RowKind::Observed(Role::Request, Status::Neutral);
+        for symbol in Symbol::ALL {
+            let shapes = drawn(request, Some(symbol));
+            assert!(!shapes.is_empty(), "{symbol:?}");
+            assert_eq!(
+                shapes == drawn(request, None),
+                symbol == Symbol::ArrowRight,
+                "{symbol:?}"
+            );
+        }
+        // Without color, the mark tells the two answers apart.
+        let count = |kind| drawn(kind, Some(Symbol::Key)).len();
+        assert_eq!(count(positive), count(request) + 1);
+        assert_eq!(count(negative), count(request) + 2);
+        assert_eq!(drawn(positive, Some(Symbol::Check)), drawn(positive, None));
     }
 
     #[test]

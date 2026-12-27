@@ -9,16 +9,14 @@
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{EventDirection, Observed},
-    observer::{Meaning, Name},
+    observer::Name,
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    dbc_library::DbcSlot, j1939_transport::TransferLog, trace_observers, trace_style::RowKind,
-};
+use crate::{dbc_library::DbcSlot, j1939_transport::TransferLog, trace_observers};
 
 /// Most clock domains whose measurement start a view tracks.
 const MAX_ORIGINS: usize = 8;
@@ -570,33 +568,15 @@ impl<'a> ViewContext<'a> {
         dbc_message_name(self.dbc, self.transfers, event)
     }
 
-    /// Name of a frame: its message in a DBC, otherwise what the first
-    /// observer calls it.
+    /// Name of a frame: what the first observer of the view calls it.
     pub(crate) fn frame_name(&self, event: &Observed<CanFrame>) -> Option<Name<'a>> {
-        dbc_message_name(self.dbc, self.transfers, event)
-            .map(Name::new)
-            .or_else(|| self.meaning(event).map(|meaning| meaning.name))
+        trace_observers::name(self, event)
     }
 
-    /// What the first observer of this view that recognizes `event` says.
-    fn meaning(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
-        trace_observers::find(self, |observer| observer.observe(event))
-    }
-
-    /// What the frame is. A DBC gives it a name, but only an observer knows
-    /// whether it is a request or how the answer turned out.
-    pub(crate) fn row_kind(&self, event: &Observed<CanFrame>) -> RowKind {
-        RowKind::of(
-            self.message_name(event).is_some(),
-            self.meaning(event).as_ref(),
-        )
-    }
-
-    /// Title of the observer that recognizes the frame.
-    pub(crate) fn row_source(&self, event: &Observed<CanFrame>) -> Option<&'a str> {
-        trace_observers::find(self, |observer| {
-            observer.observe(event).map(|_| observer.info().title)
-        })
+    /// What the frame is.
+    #[cfg(test)]
+    pub(crate) fn row_kind(&self, event: &Observed<CanFrame>) -> crate::trace_style::RowKind {
+        trace_observers::look(self, event).kind
     }
 }
 

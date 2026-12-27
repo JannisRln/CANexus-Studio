@@ -502,7 +502,7 @@ fn queries_filter_and_sort_by_the_name_of_the_last_frame() {
 
 #[test]
 fn the_interpretation_describes_each_frame_of_a_transfer() {
-    use crate::trace_profile::transfer_interpretation;
+    use crate::trace_observers::detail;
 
     let set = [config_dbc(1)];
     let other = [slot(1, &[(0x18F0_0400, "Eec1")], true)];
@@ -515,7 +515,7 @@ fn the_interpretation_describes_each_frame_of_a_transfer() {
             transfers: Some(collector.log()),
             ..ViewContext::default()
         };
-        transfer_interpretation(&view, event)
+        detail(&view, event)
     };
     assert_eq!(
         text(&set, &events[0]).unwrap(),

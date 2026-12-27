@@ -2,8 +2,8 @@
 //!
 //! Every protocol describes frames to the Trace through [`Observer`], whether
 //! it is built in or not. The answer is neutral: a name, what the frame does in
-//! the protocol and how it went. The host alone turns that into colors,
-//! symbols, columns and order, and a user can switch each observer off.
+//! the protocol, how it went and, if wanted, a symbol. The host draws it and
+//! alone chooses the colors, and a user can switch each observer off.
 //!
 //! An observer only reads. It receives no hardware, capture or transmit
 //! handle, and the frame, its order and the recording stay unchanged.
@@ -57,6 +57,51 @@ pub enum Status {
 
 impl Status {
     pub const ALL: [Self; 4] = [Self::Neutral, Self::Good, Self::Caution, Self::Bad];
+}
+
+/// Symbol of a frame, drawn by the host in the color of the status.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Symbol {
+    Envelope,
+    ArrowRight,
+    ArrowLeft,
+    /// Part of something longer.
+    Branch,
+    Diamond,
+    Check,
+    Cross,
+    Dots,
+    Exclamation,
+    /// Access or security.
+    Key,
+    /// Sign of life.
+    Pulse,
+    /// Reset, start or stop.
+    Power,
+    Clock,
+    Flag,
+    /// Memory, flash or stored data.
+    Memory,
+}
+
+impl Symbol {
+    pub const ALL: [Self; 15] = [
+        Self::Envelope,
+        Self::ArrowRight,
+        Self::ArrowLeft,
+        Self::Branch,
+        Self::Diamond,
+        Self::Check,
+        Self::Cross,
+        Self::Dots,
+        Self::Exclamation,
+        Self::Key,
+        Self::Pulse,
+        Self::Power,
+        Self::Clock,
+        Self::Flag,
+        Self::Memory,
+    ];
 }
 
 /// Name of a frame. It is ordered by its text and copied without allocating,
@@ -173,6 +218,18 @@ pub struct Meaning<'a> {
     pub name: Name<'a>,
     pub role: Role,
     pub status: Status,
+    /// `None` lets the host choose by role and status.
+    pub symbol: Option<Symbol>,
+}
+
+impl Meaning<'_> {
+    /// Whether this says only what the frame is called, as a DBC does. The
+    /// host then lets the first protocol below say what the frame does and how
+    /// it went.
+    #[must_use]
+    pub fn only_names(&self) -> bool {
+        self.role == Role::Message && self.status == Status::Neutral && self.symbol.is_none()
+    }
 }
 
 /// Identity of an observer for the user and for saved settings.
@@ -193,13 +250,13 @@ pub struct Info<'a> {
 pub trait Observer<'a> {
     fn info(&self) -> Info<'a>;
 
-    /// The meaning of `event`, or `None` if it does not belong to the protocol.
+    /// The meaning of `event`, or `None` if the observer does not know it.
     fn observe(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>>;
 
-    /// One line on the content of `event`. `defined` tells that a DBC defines
-    /// the frame: its signals are shown unless this text says more.
-    fn detail(&self, event: &Observed<CanFrame>, defined: bool) -> Option<String> {
-        let _ = (event, defined);
+    /// One line on the content of an `event` that [`Self::observe`] knows.
+    /// Without one the host asks the next observer.
+    fn detail(&self, event: &Observed<CanFrame>) -> Option<String> {
+        let _ = event;
         None
     }
 }

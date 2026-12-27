@@ -8,7 +8,7 @@ use crate::{
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    observer::{Info, Meaning, Name, Observer, Role, Status},
+    observer::{Info, Meaning, Name, Observer, Role, Status, Symbol},
     protocol_plugin::ProtocolPlugin,
 };
 
@@ -59,15 +59,29 @@ impl<'a> Observer<'a> for UdsObserver<'_> {
             name: Name::format(format_args!("{label}")),
             role,
             status,
+            symbol: symbol(label),
         })
     }
 
-    fn detail(&self, event: &Observed<CanFrame>, defined: bool) -> Option<String> {
-        let completions = self.0.filter(|_| !defined)?;
+    fn detail(&self, event: &Observed<CanFrame>) -> Option<String> {
+        let completions = self.0?;
         (physical(event) || completions.routed())
             .then(|| completions.exchange(event))
             .flatten()
             .map(|exchange| summary(&exchange))
+    }
+}
+
+/// Services that are easier to find by a symbol of their own.
+fn symbol(label: Label) -> Option<Symbol> {
+    let (Label::Service { name, .. } | Label::Negative(name, _)) = label else {
+        return None;
+    };
+    match name {
+        "SecurityAccess" => Some(Symbol::Key),
+        "TesterPresent" => Some(Symbol::Pulse),
+        "ECUReset" => Some(Symbol::Power),
+        _ => None,
     }
 }
 
@@ -139,5 +153,23 @@ mod tests {
             did: Some(0xffff),
         };
         assert!(long.to_string().len() <= MAX_FORMATTED_NAME);
+    }
+
+    #[test]
+    fn some_services_have_their_own_symbol() {
+        let of = |payload: &[u8], response| {
+            symbol(names::payload(payload, response, names::Stage::Single).unwrap())
+        };
+        for (service, params, expected) in [
+            (sid::SECURITY_ACCESS, &[1][..], Some(Symbol::Key)),
+            (sid::TESTER_PRESENT, &[0], Some(Symbol::Pulse)),
+            (sid::ECU_RESET, &[1], Some(Symbol::Power)),
+            (sid::SESSION_CONTROL, &[3], None),
+        ] {
+            let message = |first| [&[first], params].concat();
+            assert_eq!(of(&message(service), false), expected);
+            assert_eq!(of(&message(service + 0x40), true), expected);
+            assert_eq!(of(&[0x7f, service, 0x31], true), expected);
+        }
     }
 }

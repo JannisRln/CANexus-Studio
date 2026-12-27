@@ -614,28 +614,29 @@ pub(crate) fn interpretation(
     bounded(signals_text(decoded, limit).unwrap_or_else(|| fallback(event.value.data())))
 }
 
-/// [`interpretation`] of a frame that says more than its own DBC signals: the
-/// signals of a message of several frames on its last frame, otherwise the
-/// text of an observer.
-pub(crate) fn transfer_interpretation(
-    view: &crate::trace_format::ViewContext<'_>,
+/// Signals of the message that a DBC defines for `event`: on the last frame of
+/// a message of several frames those of that message, otherwise its own.
+pub(crate) fn dbc_text(
+    slots: &[DbcSlot],
+    transfers: Option<&crate::j1939_transport::TransferLog>,
     event: &Observed<CanFrame>,
+    policy: SummaryPolicy,
+    choices: &[SummaryChoice],
 ) -> Option<String> {
-    let signals = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event).and_then(
-        |transfer| {
-            let limit = view.summary.limit();
-            let payload = transfer.completed_by(event)?;
-            // The row names the message, so its content comes first.
-            let decoded = decode_transfer(view.dbc, &transfer, payload, limit.max(1));
-            signals_text(decoded, limit)
-        },
-    );
-    signals
-        .or_else(|| {
-            let defined = view.message_name(event).is_some();
-            crate::trace_observers::detail(view, event, defined)
-        })
-        .map(bounded)
+    let transfer = crate::j1939_transport::shown_transfer(slots, transfers, event);
+    let signals = transfer.and_then(|transfer| {
+        let payload = transfer.completed_by(event)?;
+        // The row names the message, so its content comes first.
+        let limit = policy.limit();
+        signals_text(
+            decode_transfer(slots, &transfer, payload, limit.max(1)),
+            limit,
+        )
+    });
+    signals.or_else(|| {
+        crate::trace_signals::find_message(slots, event.channel, event.value.id())
+            .map(|_| interpretation(slots, event, policy, choices))
+    })
 }
 
 /// The first `limit` signals as text; `None` without a message.
@@ -685,7 +686,7 @@ pub(crate) fn fallback(data: &[u8]) -> String {
     bytes
 }
 
-fn bounded(text: String) -> String {
+pub(crate) fn bounded(text: String) -> String {
     if text.chars().count() <= MAX_SUMMARY_CHARS {
         return text;
     }

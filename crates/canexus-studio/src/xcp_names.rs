@@ -99,6 +99,7 @@ fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meanin
         name: Name::pair(&route.ecu, packet),
         role,
         status,
+        symbol: None,
     })
 }
 
