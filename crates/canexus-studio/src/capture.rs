@@ -8,7 +8,10 @@ use crate::{
     j1939_transport::{TransferCollector, TransferLog},
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     script_tx::ScriptTxQueue,
-    send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
+    send_engine::{
+        FrameDefinition, JobRegistry, JobTable, RowDefinition, RowId, TxCommand, TxEngine,
+        TxStatus, TxTarget,
+    },
     service_link::{
         service_channel, LiveService, ScriptPort, ServiceEnds, ServiceLink, ServiceWorker,
         SharedService, Target,
@@ -465,7 +468,7 @@ impl TxLink {
     /// Until [`Self::publish_jobs_at`] stores that generation the worker
     /// refuses trigger-initiated starts (registry stale).
     pub fn mark_rows_edited(&self) -> u64 {
-        self.jobs.mark_edited()
+        self.jobs.rows.mark_edited()
     }
 
     /// Publishes the Send row definitions of edit generation `generation`
@@ -476,7 +479,12 @@ impl TxLink {
         while rows.len() > MAX_JOB_ROWS {
             rows.pop_last();
         }
-        self.jobs.replace(rows, generation)
+        self.jobs.rows.replace(rows, generation)
+    }
+
+    /// Generator rows that triggers may start.
+    pub(crate) fn generator_rows(&self) -> &JobTable<FrameDefinition> {
+        &self.jobs.frames
     }
 
     /// Marks an edit and publishes `rows` in one step (tests and callers
@@ -518,13 +526,19 @@ impl TxLink {
     /// The job registry, for tests.
     #[cfg(test)]
     pub(crate) fn job_table(&self) -> &crate::send_engine::JobTable {
+        &self.jobs.rows
+    }
+
+    /// All rows a trigger can start, for tests.
+    #[cfg(test)]
+    pub(crate) fn job_registry(&self) -> &JobRegistry {
         &self.jobs
     }
 
     /// The registered definition of a row, for tests.
     #[cfg(test)]
     pub(crate) fn registered_job(&self, row: RowId) -> Option<RowDefinition> {
-        self.jobs.get(row)
+        self.jobs.rows.get(row)
     }
 
     /// A link without a worker, for tests: returns the command receiver.
@@ -2987,6 +3001,10 @@ fn run(
         // thread, after the safety flags above, so a disarm or Stop all
         // requested by the UI always wins over a start in the same pass.
         trigger_runtime.pump(now);
+        // After the commands above, so Stop all wins over a queued resume.
+        if runtime.engine.take_stop_all() {
+            trigger_runtime.host.pause_tx();
+        }
         let effects = trigger_runtime.host.take_effects();
         if !effects.is_empty() {
             let service = capture_runtime.service.lock();
@@ -5762,6 +5780,36 @@ mod tests {
             link.status().actions.tx_started == 1
         });
         assert_eq!(link.status().actions.tx_refused_disarmed, 0);
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn stop_all_holds_until_trigger_starts_are_resumed() {
+        let (mut capture, _snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        publish_test_row(&tx, cyclic());
+        wait_until("ready", || tx.status().armed);
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Every)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+        );
+        wait_until("a start", || link.status().actions.tx_started == 1);
+        tx.request_stop_all();
+        wait_until("the pause", || link.status().tx_paused);
+        // Later matches of the same trigger do not undo it.
+        let refused = link.status().actions.tx_rejected;
+        wait_until("two more matches", || {
+            link.status().actions.tx_rejected >= refused + 2
+        });
+        assert_eq!(link.status().actions.tx_started, 1);
+        assert_eq!(tx.transmit_jobs(), 0);
+        assert!(tx.status().armed, "other sending stays possible");
+
+        link.send(TriggerCommand::ResumeTx).unwrap();
+        wait_until("another start", || link.status().actions.tx_started == 2);
+        assert!(!link.status().tx_paused);
         stop_and_wait(&mut capture);
     }
 

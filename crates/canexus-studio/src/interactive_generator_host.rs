@@ -14,9 +14,9 @@ use canexus_core::{
     session::Generation,
     transmit::{
         interactive::{
-            GeneratorId, GroupId, InteractiveError, InteractiveRequest, InteractiveSnapshot,
-            MessageId, MessageKey, MessageState, MessageStatus, MAX_INTERACTIVE_MESSAGES,
-            MAX_INTERACTIVE_REFUSALS,
+            GeneratorId, GroupId, InteractiveAction, InteractiveError, InteractiveRequest,
+            InteractiveSnapshot, MessageId, MessageKey, MessageState, MessageStatus, RunId,
+            StartMessage, MAX_INTERACTIVE_MESSAGES, MAX_INTERACTIVE_REFUSALS,
         },
         scheduler::FrameUpdateError,
         TxError,
@@ -57,6 +57,8 @@ struct RowState {
     accepted: Option<LiveValue>,
     /// Why the last command for this row had no effect.
     notice: Option<String>,
+    /// The latest run a trigger started; both values above are older.
+    trigger_run: Option<RunId>,
 }
 
 struct WidgetIdentities {
@@ -210,6 +212,60 @@ impl MeasurementIdentities {
                 (Intent::Stop(_) | Intent::StopWidget, _) => {}
             }
         }
+        // The values of a trigger's run are not known here. Forgetting the
+        // older ones makes `update_running` send the current ones.
+        for ids in self.widgets.values_mut() {
+            for (row, message) in &ids.messages {
+                let key = MessageKey {
+                    generator: ids.generator,
+                    message: *message,
+                };
+                let status = snapshot.messages.get(&key).filter(|s| s.by_trigger);
+                let Some(run) = status.and_then(|status| status.run) else {
+                    continue;
+                };
+                let state = ids.rows.entry(row.clone()).or_default();
+                if state.trigger_run != Some(run) {
+                    *state = RowState {
+                        trigger_run: Some(run),
+                        ..RowState::default()
+                    };
+                }
+            }
+        }
+    }
+
+    /// Identity of a registered row in this measurement.
+    #[must_use]
+    pub fn key(&self, widget: &str, row: &str) -> Option<MessageKey> {
+        let ids = self.widgets.get(widget)?;
+        Some(MessageKey {
+            generator: ids.generator,
+            message: *ids.messages.get(row)?,
+        })
+    }
+
+    /// What a start of this row would send now, for a trigger that starts it
+    /// later. Nothing is started here.
+    pub fn start_message(
+        &self,
+        widget: &str,
+        config: &GeneratorConfig,
+        row: &str,
+        channels: &BTreeMap<String, ChannelId>,
+        mut resolve: impl FnMut(&MessageConfig) -> Option<ResolvedDbc>,
+    ) -> Result<StartMessage, String> {
+        let definition = config.messages.iter().find(|message| message.id == row);
+        if definition.is_some_and(|row| !row.enabled) {
+            return Err("Use is off".into());
+        }
+        let binding = self.binding(widget, channels)?;
+        let request = binding.start(config, &[row.to_owned()], 0, &mut resolve)?;
+        match request.action {
+            InteractiveAction::StartGroup(mut starts) => starts.pop(),
+            _ => None,
+        }
+        .ok_or_else(|| "message no longer exists".into())
     }
 
     /// Whether a start or stop of this row has not been processed yet.
@@ -525,7 +581,9 @@ fn job_ended(error: &InteractiveError) -> bool {
     )
 }
 
-fn describe(error: &InteractiveError) -> String {
+/// Why the measurement refused a command, for the user.
+#[must_use]
+pub fn describe(error: &InteractiveError) -> String {
     match error {
         InteractiveError::HostDenied(reason) => reason.clone(),
         InteractiveError::Busy(_) => "a selected frame is still being sent".into(),

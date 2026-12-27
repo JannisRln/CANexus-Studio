@@ -21,8 +21,9 @@
 //!   The Script Manager starts a run only under its own gates (enabled row,
 //!   approved launch); a refusal is reported back and counted.
 //!
-//! A [`TxJobRef`] is the Send panel's row id: the panel is the host that
-//! assigns references.
+//! A [`TxJobRef`] below [`FIRST_GENERATOR_ROW`] is the Send panel's row id;
+//! from there on it names a row of an Interactive Generator. The panels assign
+//! the references.
 
 use std::{
     collections::VecDeque,
@@ -30,10 +31,13 @@ use std::{
     time::Duration,
 };
 
-use canexus_core::trigger::TxJobRef;
+use canexus_core::{transmit::interactive::StartMessage, trigger::TxJobRef};
+use canexus_studio::interactive_generator_host::describe;
 
 use crate::{
-    send_engine::{job_channel, JobRegistry, RowId, TxCommand, TxEngine},
+    send_engine::{
+        job_channel, JobRegistry, JobTable, RowId, RowJob, TxCommand, TxEngine, FIRST_GENERATOR_ROW,
+    },
     trigger_host::{
         Effect, EffectKind, LoggingKind, LoggingRequest, ScriptRequest, TriggerHost, TxOutcome,
     },
@@ -138,26 +142,60 @@ fn forward_script(host: &mut TriggerHost, request: ScriptRequest, scripts: &Scri
     }
 }
 
-/// Reads a row definition only if the registry is not stale before the read
-/// and still not stale after it. An edit that is not published yet means the
-/// registry may hold an old definition, and an edit bumped between the first
+/// What a job reference names.
+enum Job {
+    /// A row of the Transmit widget.
+    Row(RowJob),
+    /// A row of an Interactive Generator.
+    Frame(Box<StartMessage>),
+}
+
+/// Reads a definition only if the table is not stale before the read and
+/// still not stale after it. An edit that is not published yet means the
+/// table may hold an old definition, and an edit bumped between the first
 /// check and the read would otherwise go unnoticed. Returns `None` when
 /// stale, `Some(None)` when the row does not exist. `between` runs after the
 /// first check and before the read (a test hook; a no-op in production).
-fn fresh_definition(
-    registry: &JobRegistry,
+fn fresh_definition<D: Clone>(
+    table: &JobTable<D>,
     row: RowId,
     between: impl FnOnce(),
-) -> Option<Option<crate::send_engine::RowDefinition>> {
-    if registry.is_stale() {
+) -> Option<Option<D>> {
+    if table.is_stale() {
         return None;
     }
     between();
-    let definition = registry.get(row);
-    if registry.is_stale() {
+    let definition = table.get(row);
+    if table.is_stale() {
         return None;
     }
     Some(definition)
+}
+
+/// The job a start would run now with its label, see [`fresh_definition`].
+#[allow(clippy::type_complexity)] // Named by the one caller.
+fn fresh_job(registry: &JobRegistry, row: RowId) -> Option<Option<(String, Result<Job, String>)>> {
+    if row >= FIRST_GENERATOR_ROW {
+        let definition = fresh_definition(&registry.frames, row, || {})?;
+        return Some(definition.map(|frame| {
+            let label = format!("Generator row \"{}\"", frame.name);
+            (label, frame.start.map(Job::Frame))
+        }));
+    }
+    let definition = fresh_definition(&registry.rows, row, || {})?;
+    Some(definition.map(|definition| {
+        let label = format!("Send row \"{}\"", definition.name);
+        (label, definition.job.map(Job::Row))
+    }))
+}
+
+/// Label of a row without a definition.
+fn unnamed(row: RowId) -> String {
+    if row >= FIRST_GENERATOR_ROW {
+        "Generator row".to_owned()
+    } else {
+        format!("Send row #{row}")
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Flat worker context.
@@ -172,18 +210,15 @@ fn start_tx(
     now: Duration,
 ) {
     let row = row_of(job);
-    let Some(fetched) = fresh_definition(registry, row, || {}) else {
-        let label = format!("Send row #{row}");
-        host.report_tx(effect.origin, &label, &TxOutcome::RefusedStale);
+    let Some(fetched) = fresh_job(registry, row) else {
+        host.report_tx(effect.origin, &unnamed(row), &TxOutcome::RefusedStale);
         return;
     };
-    let Some(definition) = fetched else {
-        let label = format!("Send row #{row}");
+    let Some((label, job)) = fetched else {
         let outcome = TxOutcome::RefusedMissingRow("the row no longer exists".to_owned());
-        host.report_tx(effect.origin, &label, &outcome);
+        host.report_tx(effect.origin, &unnamed(row), &outcome);
         return;
     };
-    let label = format!("Send row \"{}\"", definition.name);
     // The same gate as a manual Start. Never auto-arm.
     if !engine.is_armed() {
         host.report_tx(effect.origin, &label, &TxOutcome::RefusedDisarmed);
@@ -194,7 +229,14 @@ fn start_tx(
         host.report_tx(effect.origin, &label, &outcome);
         return;
     }
-    let job = match definition.job {
+    if host.is_tx_paused() {
+        let outcome = TxOutcome::Rejected(
+            "Stop all was used; resume Start TX in the Trigger widget".to_owned(),
+        );
+        host.report_tx(effect.origin, &label, &outcome);
+        return;
+    }
+    let job = match job {
         Ok(job) => job,
         Err(reason) => {
             let outcome = TxOutcome::RefusedMissingRow(format!("the row is invalid ({reason})"));
@@ -202,26 +244,34 @@ fn start_tx(
             return;
         }
     };
-    if engine.is_running(row) {
+    if matches!(job, Job::Row(_)) && engine.is_running(row) {
         let outcome = TxOutcome::Rejected("already running".to_owned());
         host.report_tx(effect.origin, &label, &outcome);
         return;
     }
     // Dispatch-time check of the service approval for the row's endpoint.
-    if let Err(reason) = gate.allow(&[job_channel(&job).get()]) {
+    let channel = match &job {
+        Job::Row(job) => Ok(job_channel(job)),
+        Job::Frame(start) => start.plan.channel().map_err(|error| describe(&error)),
+    };
+    if let Err(reason) = channel.and_then(|channel| gate.allow(&[channel.get()])) {
         host.report_tx(effect.origin, &label, &TxOutcome::Rejected(reason));
         return;
     }
-    engine.apply(TxCommand::Start { row, job }, now);
-    let outcome = if engine.is_running(row) {
-        TxOutcome::Started
-    } else {
-        TxOutcome::Rejected(
-            engine
-                .row_error(row)
-                .unwrap_or_else(|| "refused by the TX engine".to_owned()),
-        )
+    let started = match job {
+        Job::Row(job) => {
+            engine.apply(TxCommand::Start { row, job }, now);
+            if engine.is_running(row) {
+                Ok(())
+            } else {
+                Err(engine
+                    .row_error(row)
+                    .unwrap_or_else(|| "refused by the TX engine".to_owned()))
+            }
+        }
+        Job::Frame(start) => engine.start_frame(*start, now),
     };
+    let outcome = started.map_or_else(TxOutcome::Rejected, |()| TxOutcome::Started);
     host.report_tx(effect.origin, &label, &outcome);
 }
 
@@ -234,13 +284,25 @@ fn stop_tx(
     now: Duration,
 ) {
     let row = row_of(job);
-    let label = registry.get(row).map_or_else(
-        || format!("Send row #{row}"),
-        |definition| format!("Send row \"{}\"", definition.name),
-    );
     // Stopping is never gated and also withdraws a finished job's requests.
-    let running = engine.is_running(row);
-    engine.apply(TxCommand::Stop(row), now);
+    // The latest known name and identity do, even if an edit is pending.
+    let (label, running) = if row >= FIRST_GENERATOR_ROW {
+        let frame = registry.frames.get(row);
+        let key = frame.as_ref().and_then(|frame| frame.key);
+        (
+            frame.map(|frame| format!("Generator row \"{}\"", frame.name)),
+            key.is_some_and(|key| engine.stop_frame(key)),
+        )
+    } else {
+        let running = engine.is_running(row);
+        engine.apply(TxCommand::Stop(row), now);
+        let definition = registry.rows.get(row);
+        (
+            definition.map(|definition| format!("Send row \"{}\"", definition.name)),
+            running,
+        )
+    };
+    let label = label.unwrap_or_else(|| unnamed(row));
     let outcome = if running {
         TxOutcome::Stopped
     } else {
@@ -253,7 +315,7 @@ fn stop_tx(
 mod tests {
     use super::*;
     use crate::{
-        send_engine::{JobTable, RowDefinition, RowJob},
+        send_engine::{RowDefinition, TriggerJobs},
         send_model::SendRow,
         trigger_host::ActionOrigin,
     };
@@ -286,9 +348,9 @@ mod tests {
                 job: Ok(job),
             },
         );
-        let table = JobTable::default();
-        assert!(table.replace(map, table.mark_edited()));
-        Arc::new(table)
+        let jobs = TriggerJobs::default();
+        assert!(jobs.rows.replace(map, jobs.rows.mark_edited()));
+        Arc::new(jobs)
     }
 
     struct AllowAll;
@@ -488,8 +550,8 @@ mod tests {
         let mut engine = TxEngine::new();
         engine.apply(TxCommand::Arm(true), Duration::ZERO);
         let registry = registry_with_row(1);
-        registry.mark_edited();
-        assert!(registry.is_stale());
+        registry.rows.mark_edited();
+        assert!(registry.rows.is_stale());
         let effects = vec![effect(EffectKind::StartTx(TxJobRef(1)))];
         dispatch(
             &mut host,
@@ -506,17 +568,17 @@ mod tests {
         assert!(engine.step(Duration::from_secs(1), 16).is_empty());
         assert_eq!(host.status().actions.tx_refused_stale, 1);
         // Publishing the current generation clears the condition.
-        let generation = registry.mark_edited();
-        assert!(registry.replace(BTreeMap::new(), generation));
-        assert!(!registry.is_stale());
+        let generation = registry.rows.mark_edited();
+        assert!(registry.rows.replace(BTreeMap::new(), generation));
+        assert!(!registry.rows.is_stale());
     }
 
     #[test]
     fn an_edit_between_the_check_and_the_read_is_refused_as_stale() {
         let registry = registry_with_row(1);
-        assert!(fresh_definition(&registry, 1, || {}).is_some());
-        let bumped = fresh_definition(&registry, 1, || {
-            registry.mark_edited();
+        assert!(fresh_definition(&registry.rows, 1, || {}).is_some());
+        let bumped = fresh_definition(&registry.rows, 1, || {
+            registry.rows.mark_edited();
         });
         assert!(bumped.is_none(), "a bump after the first check is stale");
     }
