@@ -174,3 +174,44 @@ fn a_higher_priority_group_definition_hides_an_exact_one() {
     assert_eq!(shadowed_by(&slots, 1, id), Some(0));
     assert_eq!(shadowed_by(&slots, 1, ext(0x18F0_0400)), None);
 }
+
+#[test]
+fn a_condition_on_a_message_accepts_the_frames_it_describes() {
+    let groups = marked(&[
+        (0x0CF0_0400, "Eec1"),
+        (0x0C00_0B00, "Tsc1"),
+        (0x18FE_CA00, "EngineDm1"),
+        (0x18FE_CA0B, "BrakeDm1"),
+        (0x18FE_EE00, "Temperature"),
+        (0x10FE_EE00, "TemperatureFast"),
+    ]);
+    let ids = [
+        0x0CF0_0400,
+        0x18F0_0421,
+        0x18F0_0500,
+        0x0DF0_0400,
+        0x0EF0_0400,
+        0x0C00_0B00,
+        0x0C00_2A17,
+        0x18FE_CA00,
+        0x0CFE_CA0B,
+        0x18FE_CA17,
+        0x18FE_EE00,
+        0x10FE_EE00,
+        0x14FE_EE00,
+    ];
+    for text in [groups, message(0x18F0_0400, "Plain")] {
+        let entry = entry(1, &text);
+        for message in entry.messages.iter() {
+            let condition = entry.id_match(message);
+            for id in ids {
+                assert_eq!(
+                    condition.matches(ext(id)),
+                    name(&entry, id) == Some(message.message.name.as_str()),
+                    "{} and {id:X}",
+                    message.message.name
+                );
+            }
+        }
+    }
+}

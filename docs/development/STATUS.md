@@ -1,12 +1,21 @@
 # Implementation status
 
+## DEV-012 / DEV-041 — Generator sequences wait for a signal value (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `130602c5`. Owned scope: the signal step in `canexus-project/src/generator_sequence.rs` and `canexus-studio/src/generator_panel/sequences.rs`, thresholds and identifiers in `canexus-core/src/trigger/condition.rs`, `DbcEntry::id_match`. REQ-TX-001, REQ-TX-011, REQ-TX-021.
+- Implemented: the step **Wait for signal** compares a received DBC signal with a value ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
+- Fixed for triggers too: "= 0.3" never matched a signal with steps of 0.1, because the decoded value is 0.30000000000000004; and a signal of a J1939 message only counted with exactly the identifier in the DBC, not from other senders or with another priority.
+- Tests: thresholds for all raw values of two scalings, identifiers of a condition against the matching in Trace, saved form and refusals, the picker, and a sequence that sends after a J1939 signal of another sender.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3350 passed, 0 failed, 72 ignored, with #596 merged in. Looked at under Xvfb on the virtual bus: a signal is found and chosen, the sequence sends when its value is received and fails after the time limit when it is not.
+- Remaining: CI, native Windows check, hardware.
+
 ## DEV-012 — Import and export in the Interactive Generator (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b256975a`. Owned scope: `canexus-project/src/generator_import.rs`, `canexus-studio/src/generator_panel/files.rs`. REQ-TX-002, REQ-TX-021.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b256975a`; PR #599, merged as `3aa00b65` with 8 of 8 checks passed on `32c6e700`. Owned scope: `canexus-project/src/generator_import.rs`, `canexus-studio/src/generator_panel/files.rs`. REQ-TX-002, REQ-TX-021.
 - Implemented: a generator exports its frames, groups and sequences to a file and imports such files and send lists of the Transmit widget ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). The unused conversion of a generator into a send list is removed.
 - Tests: every step kind of a send list, sequences that do not fit, unusable files, new identities with **Use** off, deleted rows, files written by the Transmit widget, foreign files that stay untouched.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3324 passed, 0 failed, 71 ignored. Looked at under Xvfb with a scripted file dialog: export, import of that file and of a send list, a sequence that was left out, a refused foreign file.
-- Remaining: CI, native file dialogs on Windows.
+- Remaining: native file dialogs on Windows.
 
 ## DEV-012 / DEV-041 — Triggers start and stop generator rows (2026-12-27)
 

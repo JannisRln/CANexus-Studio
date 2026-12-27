@@ -12,6 +12,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 use canexus_core::{
@@ -25,7 +26,7 @@ use canexus_core::{
     transmit::interactive::InteractiveSnapshot,
 };
 use canexus_project::{
-    generator_sequence::SequenceConfig,
+    generator_sequence::{SequenceConfig, SignalReference, SignalSource},
     interactive_generator::{
         DbcReference, GeneratorConfig, MessageConfig, MessageGroup, SendMode, MAX_GROUPS,
         MAX_MESSAGES,
@@ -47,7 +48,7 @@ use eframe::egui;
 
 use crate::{
     capture::TxLink,
-    dbc_library::DbcSlot,
+    dbc_library::{DbcEntry, DbcMessageRef, DbcSlot},
     j1939_transport,
     send_engine::{RowId, TxCommand},
     send_model::default_physical,
@@ -285,18 +286,30 @@ impl Project<'_> {
         let reference = row.dbc.as_ref()?;
         let channel = self.channel_id(&row.channel)?;
         let id = row_can_id(row)?;
+        let (_, entry) = self.message(channel, &reference.path, id, &reference.message)?;
+        Some(ResolvedDbc {
+            path: reference.path.clone(),
+            id,
+            message: (*entry.message).clone(),
+            definition: entry.definition_id().to_owned(),
+        })
+    }
+
+    /// A message by its identifier and name, from a DBC assigned to `channel`.
+    fn message(
+        &self,
+        channel: ChannelId,
+        path: &str,
+        id: CanId,
+        name: &str,
+    ) -> Option<(&DbcEntry, &DbcMessageRef)> {
         self.dbcs
             .iter()
             .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
-            .filter(|slot| self.dbc_path(slot).as_deref() == Some(&reference.path))
+            .filter(|slot| self.dbc_path(slot).as_deref() == Some(path))
             .find_map(|slot| {
-                let entry = slot.entry.message(id)?;
-                (entry.message.name == reference.message).then(|| ResolvedDbc {
-                    path: reference.path.clone(),
-                    id,
-                    message: (*entry.message).clone(),
-                    definition: entry.definition_id().to_owned(),
-                })
+                let message = slot.entry.message(id)?;
+                (message.message.name == name).then_some((&*slot.entry, message))
             })
     }
 
@@ -305,6 +318,33 @@ impl Project<'_> {
             .iter()
             .filter_map(|name| Some(((*name).to_owned(), self.channel_id(name)?)))
             .collect()
+    }
+
+    /// The definition of a signal a sequence waits for.
+    fn signal_source(&self, signal: &SignalReference) -> Result<SignalSource, String> {
+        let found = self
+            .channel_id(&signal.channel)
+            .zip(signal.id())
+            .and_then(|(channel, id)| self.message(channel, &signal.path, id, &signal.message));
+        let (entry, message) = found.ok_or_else(|| {
+            let SignalReference {
+                message,
+                path,
+                channel,
+                ..
+            } = signal;
+            format!("{message} is not in {path} on {channel}")
+        })?;
+        if !fits_one_frame(message) {
+            return Err(format!(
+                "{} is sent in several frames; a sequence cannot wait for it",
+                signal.message
+            ));
+        }
+        Ok(SignalSource {
+            id: entry.id_match(message),
+            message: Arc::clone(&message.message),
+        })
     }
 
     /// The frame a row sends now.
@@ -327,6 +367,60 @@ impl Project<'_> {
                 },
             })
             .collect()
+    }
+}
+
+/// Whether the message arrives in one CAN frame. Longer J1939 messages are
+/// split by the transport protocol.
+fn fits_one_frame(message: &DbcMessageRef) -> bool {
+    message.pgn.is_none() || message.message.length <= 8
+}
+
+impl sequences::Signals for Project<'_> {
+    fn find(&self, text: &str, limit: usize) -> Vec<(String, SignalReference)> {
+        let text = text.trim().to_lowercase();
+        let several = self.channels.len() > 1;
+        let mut found = Vec::new();
+        for (name, index) in self.channels.iter().zip(0_u32..) {
+            let channel = ChannelId::new(index);
+            let slots = self.dbcs.iter().filter(|slot| slot.enabled);
+            for slot in slots.filter(|slot| slot.scope.applies_to(channel)) {
+                let Some(path) = self.dbc_path(slot) else {
+                    continue;
+                };
+                for message in slot.entry.messages.iter().filter(|m| fits_one_frame(m)) {
+                    for signal in &message.message.signals {
+                        let mut label = format!("{} · {}", message.message.name, signal.name);
+                        if several {
+                            label = format!("{name} · {label}");
+                        }
+                        if !label.to_lowercase().contains(&text) {
+                            continue;
+                        }
+                        let signal = SignalReference {
+                            channel: (*name).to_owned(),
+                            path: path.clone(),
+                            message: message.message.name.clone(),
+                            can_id: message.can_id.raw(),
+                            extended: message.can_id.is_extended(),
+                            name: signal.name.clone(),
+                        };
+                        found.push((label, signal));
+                        if found.len() == limit {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn unit(&self, signal: &SignalReference) -> Option<String> {
+        let source = self.signal_source(signal).ok()?;
+        let mut signals = source.message.signals.iter();
+        let found = signals.find(|candidate| candidate.name == signal.name)?;
+        Some(found.unit.clone()).filter(|unit| !unit.is_empty())
     }
 }
 
@@ -441,7 +535,12 @@ impl GeneratorWidget {
             let sequence = self.config.sequences.iter().find(|s| s.id == *id);
             let Some(sequence) = sequence else { continue };
             self.message = sequence
-                .compile(&self.config, &channels, |row| project.frame(row))
+                .compile(
+                    &self.config,
+                    &channels,
+                    |row| project.frame(row),
+                    |signal| project.signal_source(signal),
+                )
                 .map_err(|problem| problem.to_string())
                 .and_then(|definition| runs.start(widget, sequence, definition, &published, tx))
                 .err();
@@ -575,11 +674,13 @@ impl GeneratorWidget {
         let frames = RefCell::new(BTreeMap::new());
         let ids = project.channel_ids();
         let view = |sequence: &SequenceConfig| {
-            let problem = sequence.compile(config, &ids, |row| {
+            let frame = |row: &MessageConfig| {
                 let mut frames = frames.borrow_mut();
                 let frame = frames.entry(row.id.clone());
                 frame.or_insert_with(|| project.frame(row)).clone()
-            });
+            };
+            let source = |signal: &SignalReference| project.signal_source(signal);
+            let problem = sequence.compile(config, &ids, frame, source);
             let rows = sequence.messages();
             let mut used = config
                 .messages
@@ -602,6 +703,7 @@ impl GeneratorWidget {
         let choices = sequences::Choices {
             config,
             channels: &project.channels,
+            signals: project,
         };
         self.sequences
             .show(ui, widget, &choices, runs, published, view)
@@ -996,13 +1098,25 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::time::Duration;
 
-    use canexus_core::dbc::DbcSourceId;
+    use canexus_core::{
+        can::CanFrameFlags,
+        dbc::DbcSourceId,
+        event::{EventDirection, Observed, RawEventId},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+        SourceId,
+    };
+    use canexus_project::generator_sequence::{Comparison, OnTimeout, StepConfig};
     use canexus_studio::interactive_generator_ui::Message;
 
-    use super::*;
-    use crate::dbc_library::{import_text, ChannelScope};
+    use super::{sequences::Signals, *};
+    use crate::{
+        dbc_library::{import_text, ChannelScope},
+        send_engine::TxEngine,
+    };
 
     const DBC: &str = r#"VERSION ""
 BU_: E
@@ -1426,6 +1540,113 @@ BA_ "GenSigStartValue" SG_ 100 Leaf 9;
             enabled: true,
             scope: ChannelScope::Channel(channel),
         }]
+    }
+
+    #[test]
+    fn signals_are_found_by_name_on_the_channels_of_their_dbc() {
+        let mut dbcs = j1939_slots(1);
+        let project = project(&dbcs);
+        let labels = |text: &str, limit| {
+            let found = project.find(text, limit).into_iter();
+            found.map(|(label, _)| label).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(" eec1 ", 9), ["Drive · EEC1 · Speed"]);
+        assert_eq!(labels("", 1).len(), 1);
+        assert_eq!(labels("", 9).len(), 2);
+        assert!(labels("Body", 9).is_empty(), "no DBC there");
+        let (_, speed) = project.find("speed", 1).remove(0);
+        assert_eq!(project.unit(&speed).as_deref(), Some("rpm"));
+        let other = |edit: fn(&mut SignalReference)| {
+            let mut signal = speed.clone();
+            edit(&mut signal);
+            project.signal_source(&signal).err().unwrap()
+        };
+        let missing = "EEC1 is not in dbc/truck.dbc on Body";
+        assert_eq!(other(|signal| signal.channel = "Body".into()), missing);
+        assert!(other(|signal| signal.can_id += 1).contains("is not in"));
+        assert!(other(|signal| signal.message = "X".into()).contains("is not in"));
+
+        let long = J1939_DBC.replace("EEC1: 8 E", "EEC1: 20 E");
+        assert_ne!(long, J1939_DBC);
+        let id = DbcSourceId::new(1);
+        let path = Some(Path::new("/p/dbc/truck.dbc").to_path_buf());
+        dbcs[0].entry = Arc::new(import_text(id, "t".into(), path, &long, false).unwrap());
+        let project = self::project(&dbcs);
+        assert!(project.find("speed", 9).is_empty());
+        let error = project.signal_source(&speed).err().unwrap();
+        assert!(error.contains("several frames"), "{error}");
+    }
+
+    #[test]
+    fn a_sequence_sends_after_a_j1939_signal_of_any_sender_has_its_value() {
+        let dbcs = j1939_slots(1);
+        let project = project(&dbcs);
+        let mut row = new_row("Answer".into(), "Drive").unwrap();
+        row.enabled = true;
+        let sequence = SequenceConfig {
+            id: "s".into(),
+            name: "Speed".into(),
+            steps: vec![
+                StepConfig::WaitForSignal {
+                    signal: Some(project.find("speed", 1).remove(0).1),
+                    compare: Comparison::Equal,
+                    value: 100.5,
+                    timeout_ms: 100,
+                    on_timeout: OnTimeout::Fail,
+                },
+                StepConfig::Send {
+                    message: row.id.clone(),
+                },
+            ],
+        };
+        let mut config = GeneratorConfig::default();
+        config.messages.push(row);
+        let definition = sequence
+            .compile(
+                &config,
+                &project.channel_ids(),
+                |row| project.frame(row),
+                |signal| project.signal_source(signal),
+            )
+            .unwrap();
+        let ms = Duration::from_millis;
+        let received = |at: u64, direction, rpm: f64| {
+            let raw = ((rpm / 0.125) as u16).to_le_bytes();
+            let data = [0, 0, 0, raw[0], raw[1], 0, 0, 0];
+            // The DBC declares sender 0 and priority 6.
+            let id = CanId::extended(0x0CF0_0421).unwrap();
+            Observed {
+                id: RawEventId {
+                    source: SourceId::new(0),
+                    sequence: at,
+                },
+                channel: ChannelId::new(1),
+                direction,
+                timestamp: EventTimestamp::new(
+                    at,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1_000_000, 1).unwrap(),
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                value: CanFrame::new(id, CanFrameFlags::CLASSIC, 8, &data).unwrap(),
+            }
+        };
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), ms(0));
+        let def = Box::new(definition);
+        engine.apply(TxCommand::SeqStart { id: 1, def }, ms(0));
+        let mut sent = Vec::new();
+        for (at, direction, rpm) in [
+            (10, EventDirection::Rx, 100.0),
+            (20, EventDirection::Tx, 100.5),
+            (30, EventDirection::Rx, 100.5),
+        ] {
+            engine.step(ms(at), 16);
+            engine.feed_frames(&[received(at, direction, rpm)], ms(at));
+            sent.push(engine.step(ms(at + 1), 16).len());
+        }
+        assert_eq!(sent, [0, 0, 1]);
     }
 
     #[test]

@@ -266,7 +266,7 @@ fn sequence(
 
 fn wait_for(wait: &WaitFor, channels: &[&str]) -> Result<StepConfig, String> {
     if wait.condition != "frame" {
-        return Err("waiting for a signal value is not supported".into());
+        return Err("the file does not say which DBC message the signal belongs to".into());
     }
     if !wait.data.trim().is_empty() || !wait.mask.trim().is_empty() {
         return Err("waiting for data bytes is not supported".into());

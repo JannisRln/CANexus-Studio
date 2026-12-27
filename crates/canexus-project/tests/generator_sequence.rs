@@ -1,14 +1,18 @@
 //! Portable generator sequences: saved form, step numbers and conversion.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
+    dbc::{import::import_dbc, DbcSourceId},
     event::ChannelId,
     transmit::sequence::{SequenceDefinition, SequenceStep, SequenceTimeout},
 };
 use canexus_project::{
-    generator_sequence::{OnTimeout, SequenceConfig, SequenceProblem, StepConfig},
+    generator_sequence::{
+        Comparison, OnTimeout, SequenceConfig, SequenceProblem, SignalReference, SignalSource,
+        StepConfig,
+    },
     interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
 };
 
@@ -54,6 +58,44 @@ fn wait_for(on_timeout: OnTimeout) -> StepConfig {
     }
 }
 
+fn speed() -> SignalReference {
+    SignalReference {
+        channel: "Drive".into(),
+        path: "dbc/bus.dbc".into(),
+        message: "Engine".into(),
+        can_id: 0x18F0_0400,
+        extended: true,
+        name: "Speed".into(),
+    }
+}
+
+fn wait_for_signal(signal: Option<SignalReference>, on_timeout: OnTimeout) -> StepConfig {
+    StepConfig::WaitForSignal {
+        signal,
+        compare: Comparison::GreaterOrEqual,
+        value: 12.5,
+        timeout_ms: 300,
+        on_timeout,
+    }
+}
+
+fn source(signal: &SignalReference) -> Result<SignalSource, String> {
+    let text = "BU_: E\nBO_ 2565866496 Engine: 8 E\n SG_ Speed : 0|8@1+ (0.5,0) [0|1] \"\" E\n";
+    let import = import_dbc(DbcSourceId::new(1), true, text).unwrap();
+    let id = signal.id().unwrap();
+    let message = import
+        .source
+        .messages()
+        .find(|(found, _)| *found == id)
+        .unwrap()
+        .1
+        .clone();
+    Ok(SignalSource {
+        id: id.into(),
+        message: Arc::new(message),
+    })
+}
+
 fn config(steps: Vec<StepConfig>) -> GeneratorConfig {
     let mut config = GeneratorConfig::default();
     config.messages = vec![row("a"), row("b")];
@@ -77,7 +119,7 @@ fn frame() -> CanFrame {
 
 fn compile(config: &GeneratorConfig) -> Result<SequenceDefinition, SequenceProblem> {
     let channels = BTreeMap::from([("Drive".to_owned(), ChannelId::new(1))]);
-    config.sequences[0].compile(config, &channels, |_| Ok(frame()))
+    config.sequences[0].compile(config, &channels, |_| Ok(frame()), source)
 }
 
 fn problem(config: &GeneratorConfig) -> String {
@@ -98,6 +140,7 @@ fn every_step_kind_is_saved_and_converted() {
         StepConfig::End,
         wait_for(OnTimeout::Fail),
         wait_for(OnTimeout::Continue),
+        wait_for_signal(Some(speed()), retry(2)),
     ];
     let config = config(steps);
     let text = config.encode().unwrap();
@@ -172,11 +215,34 @@ fn a_sequence_that_cannot_run_says_which_step_and_why() {
 
     let stale = config(vec![send("a")]);
     let channels = BTreeMap::from([("Drive".to_owned(), ChannelId::new(1))]);
-    let refused = stale.sequences[0].compile(&stale, &channels, |_| Err("DBC changed".into()));
+    let refused =
+        stale.sequences[0].compile(&stale, &channels, |_| Err("DBC changed".into()), source);
     assert_eq!(
         refused.unwrap_err().to_string(),
         "Step 1: Frame a: DBC changed"
     );
+}
+
+#[test]
+fn a_wait_for_a_signal_needs_one_that_the_dbc_has() {
+    let step = |signal| config(vec![wait_for_signal(signal, OnTimeout::Fail)]);
+    assert_eq!(problem(&step(None)), "Step 1: choose a signal");
+    let mut other = speed();
+    other.name = "Torque".into();
+    assert_eq!(
+        problem(&step(Some(other))),
+        "Step 1: the DBC message Engine has no signal Torque"
+    );
+    let mut other = speed();
+    other.channel = "Body".into();
+    assert_eq!(
+        problem(&step(Some(other))),
+        "Step 1: channel Body is not in the project"
+    );
+    // An unfinished step can be saved.
+    let unfinished = step(None);
+    let text = unfinished.encode().unwrap();
+    assert_eq!(GeneratorConfig::decode(&text).unwrap(), unfinished);
 }
 
 #[test]
@@ -193,6 +259,21 @@ fn invalid_saved_steps_are_refused() {
             channel: "Drive".into(),
             can_id: 0x800,
             extended: false,
+            timeout_ms: 1,
+            on_timeout: OnTimeout::Fail,
+        },
+        wait_for_signal(None, retry(0)),
+        wait_for_signal(
+            Some(SignalReference {
+                path: "/etc/bus.dbc".into(),
+                ..speed()
+            }),
+            OnTimeout::Fail,
+        ),
+        StepConfig::WaitForSignal {
+            signal: None,
+            compare: Comparison::Equal,
+            value: f64::NAN,
             timeout_ms: 1,
             on_timeout: OnTimeout::Fail,
         },
@@ -218,6 +299,7 @@ fn jumps_follow_their_step_when_steps_move_or_go() {
             StepConfig::Wait { ms: 3 },
             jump(3),
             wait_for(retry(1)),
+            wait_for_signal(None, retry(3)),
         ]
     };
     let targets = |sequence: &SequenceConfig| {
@@ -226,6 +308,10 @@ fn jumps_follow_their_step_when_steps_move_or_go() {
             .filter_map(|step| match step {
                 StepConfig::Jump { step, .. }
                 | StepConfig::WaitForFrame {
+                    on_timeout: OnTimeout::Jump { step, .. },
+                    ..
+                }
+                | StepConfig::WaitForSignal {
                     on_timeout: OnTimeout::Jump { step, .. },
                     ..
                 } => Some(*step),
@@ -237,17 +323,17 @@ fn jumps_follow_their_step_when_steps_move_or_go() {
 
     let mut moved = sequence();
     moved.swap_with_next(1);
-    assert_eq!(targets(&moved), [2, 1]);
+    assert_eq!(targets(&moved), [2, 1, 2]);
     moved.swap_with_next(1);
     assert_eq!(moved, sequence());
     moved.swap_with_next(0);
-    assert_eq!(targets(&moved), [3, 2]);
+    assert_eq!(targets(&moved), [3, 2, 3]);
 
     let mut removed = sequence();
     removed.remove_step(0);
     // The retry pointed to the removed step and now points to its successor.
-    assert_eq!(targets(&removed), [2, 1]);
+    assert_eq!(targets(&removed), [2, 1, 2]);
     removed.remove_step(9);
     removed.swap_with_next(3);
-    assert_eq!(removed.steps.len(), 4, "a wrong index changes nothing");
+    assert_eq!(removed.steps.len(), 5, "a wrong index changes nothing");
 }

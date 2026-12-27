@@ -273,8 +273,8 @@ pub const COMPARE_OPS: [(CompareOp, &str); 6] = [
 pub struct SignalSource {
     /// Label of the DBC the message came from.
     pub dbc_label: String,
-    /// Frame identifier of the message.
-    pub can_id: CanId,
+    /// Identifiers of the frames the message describes.
+    pub id: IdMatch,
     /// Imported message definition.
     pub message: Arc<DbcMessage>,
 }
@@ -327,7 +327,7 @@ impl SignalDraft {
         };
         SignalCondition::new_shared(
             ChannelId::new(self.channel),
-            source.can_id,
+            source.id,
             Arc::clone(&source.message),
             &self.signal,
             test,
@@ -985,7 +985,7 @@ mod tests {
         let mut leaf = SignalDraft {
             source: Some(SignalSource {
                 dbc_label: "demo".to_owned(),
-                can_id: message.can_id,
+                id: entry.id_match(&message),
                 message: Arc::clone(&message.message),
             }),
             signal,

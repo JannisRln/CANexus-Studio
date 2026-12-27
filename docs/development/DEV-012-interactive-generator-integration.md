@@ -16,10 +16,12 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Minimized.** A minimized generator keeps sending. The bar of minimized widgets then shows **Sending (n)** next to it, with n active rows (REQ-UX-028). Transmit shows its active rows and sequences the same way.
 - **DBC messages.** Only signals the multiplexor selects are encoded; values of the others stay saved. Messages over 8 bytes start with FD on. A row uses the DBC assigned to its own channel.
 - **Changed DBC.** A row saves a short fingerprint of its message definition (`DbcMessage::definition_id`: length, names, bits, types, scaling, units and multiplexing; not limits, value labels or start values). If the DBC defines the message differently, the row cannot be started and shows **Accept** in the place of **Stop**, so that a double click cannot reach **Start**; for several rows there is **Accept DBC selected**. Accepting removes the values of signals that no longer exist and sends nothing. A running row keeps sending the values accepted before, even if they are edited, and has to be stopped first. Rows saved without a fingerprint have to be accepted once.
-- **Sequences.** The view **Sequences** next to **Frames** holds up to 16 sequences with 64 steps each: send a frame of this generator once, wait, wait for a received frame with a time limit, go to a step a number of times, end. They are saved with the widget and start only with **Start**.
+- **Sequences.** The view **Sequences** next to **Frames** holds up to 16 sequences with 64 steps each: send a frame of this generator once, wait, wait for a received frame or signal value with a time limit, go to a step a number of times, end. They are saved with the widget and start only with **Start**.
   - A step names a row, so the rules of the row apply: **Use** must be on, a changed DBC blocks the start, and the row's channel is used. Cycle, delay and count of the row do not matter. J1939 requests and waveforms are refused.
   - A start takes the frames the rows have at that moment. Later edits do not reach a running sequence.
   - Clearing **Use** of a row it sends, or deleting that row or the widget, stops the sequence. So do **Stop all** and the end of the measurement. Stopping the row's own job does not.
+  - A signal comes from a DBC assigned to its channel, and is compared with a physical value. Only values received after the step began count; the first one that passes ends the wait. If the DBC no longer has the message or signal, the sequence cannot start and says why.
+  - The signal of a J1939 message counts from every sender, priority and destination, as Trace shows it; if the DBC defines the group for several senders, only from the chosen one. Messages of several frames are not offered.
   - A wait ends on a poll of the worker, so a step can start some milliseconds late.
 - **Triggers.** **Start TX** and **Stop TX** of a trigger offer the rows of all generators in the project, also on pages that are not shown. The start runs in the capture worker through the same service as the **Start** button, with the same checks: **Use**, DBC, channel approval, free J1939 source address. The row then shows and stops it like a start of its own.
   - The measurement gets a changed row at the end of the frame in which it was edited. Until then a trigger start is refused, never sent with the old values.
@@ -28,13 +30,13 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Files.** **Export…** saves all frames, groups and sequences of a generator, as they are saved with the project. **Import…** adds those of such a file, or of a send list of the Transmit widget, to the generator. Both work during a measurement; neither starts anything.
   - Imported rows have **Use** off. Existing rows and sequences stay, and imported sequences send the imported rows.
   - A send list names channels by number; they become the project channels in that order. It holds DBC messages as plain frames. A frame inside a sequence becomes a row.
-  - A send list with a row that cannot be read is refused as a whole. A sequence that waits for a signal value, data bytes, a sent frame or any channel is left out, and the widget says so.
+  - A send list with a row that cannot be read is refused as a whole. A sequence that waits for a signal value (the file does not name its message), data bytes, a sent frame or any channel is left out, and the widget says so.
   - Export replaces an existing file only if it is a generator file.
 - **Start values.** A new row takes the start values of the DBC (`GenSigStartValue`). A signal another multiplexor value selects gets its start value at that moment, unless it has a changed value. The attribute is a raw value and is converted; its default in the DBC counts too. A value the signal cannot store is ignored. Without a start value a signal starts at physical zero or the nearest declared limit. The Transmit widget does the same, with raw zero as its fallback. Existing rows keep their values.
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: sequences started by triggers, waiting for a signal value and J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+Open: sequences started by triggers, J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 
 ## Package H checkpoint (2026-12-12)
 
