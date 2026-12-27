@@ -32,7 +32,7 @@ use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
     command_palette,
-    generator_panel::GeneratorWidget,
+    generator_panel::{ActiveJobs, GeneratorWidget},
     j1939_widgets::{J1939View, J1939Widget, OpenDiagnostics, DIAGNOSTICS_KIND, NETWORK_KIND},
     panel_label,
     plot::PlotPreferences,
@@ -1670,8 +1670,13 @@ fn widget_more_entries(
 }
 
 /// Toolbar of the page's minimized widgets. A click restores a widget; its
-/// context menu offers the shared widget actions. Hidden when empty.
-fn minimized_toolbar(ui: &mut egui::Ui, page: &WorkspacePage) -> Option<PageAction> {
+/// context menu offers the shared widget actions. A widget in `sending` shows
+/// that it still transmits (REQ-UX-028). Hidden when empty.
+fn minimized_toolbar(
+    ui: &mut egui::Ui,
+    page: &WorkspacePage,
+    sending: &ActiveJobs,
+) -> Option<PageAction> {
     if page.minimized.is_empty() {
         return None;
     }
@@ -1700,6 +1705,12 @@ fn minimized_toolbar(ui: &mut egui::Ui, page: &WorkspacePage) -> Option<PageActi
                                 action = Some(chosen);
                             }
                         });
+                        if let Some(jobs) = sending.get(id) {
+                            let text = format!("Sending ({jobs})");
+                            ds::status(ui, StatusKind::Success, &text).on_hover_text(
+                                "This widget keeps sending while it is minimized. Restore it to stop its frames, or use Measurement > Stop all transmission.",
+                            );
+                        }
                     });
                 }
             });
@@ -2523,6 +2534,17 @@ impl ProjectPages {
         (&self.model, &mut self.bindings)
     }
 
+    /// Minimized widgets of one kind on every page.
+    pub(crate) fn minimized<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a str> {
+        self.model.pages().iter().flat_map(move |page| {
+            let of_kind = move |id: &&String| {
+                let mut widgets = page.widgets.iter();
+                widgets.any(|widget| widget.id == **id && widget.kind == kind)
+            };
+            page.minimized.iter().filter(of_kind).map(String::as_str)
+        })
+    }
+
     /// Whether a widget exists on any page, shown or not.
     pub(crate) fn contains_widget(&self, id: &str) -> bool {
         self.model
@@ -3342,6 +3364,7 @@ impl ProjectPages {
         &mut self,
         ui: &mut egui::Ui,
         _native: &[NativeWidgetType],
+        sending: &ActiveJobs,
     ) -> Option<PageAction> {
         let mut command = None;
         let mut window_action = None;
@@ -3417,7 +3440,7 @@ impl ProjectPages {
             });
         });
         if self.has_root_pages() {
-            if let Some(chosen) = minimized_toolbar(ui, active_page(&self.model)) {
+            if let Some(chosen) = minimized_toolbar(ui, active_page(&self.model), sending) {
                 window_action = Some(chosen);
             }
         }
@@ -3679,6 +3702,7 @@ impl DetachedPage {
         model: &WorkspaceDefinition,
         windows: &WindowPlacement,
         _native: &[NativeWidgetType],
+        sending: &ActiveJobs,
     ) -> Option<PageAction> {
         let mut action = None;
         let page = model
@@ -3771,7 +3795,7 @@ impl DetachedPage {
                 });
             });
         });
-        if let Some(chosen) = minimized_toolbar(ui, page) {
+        if let Some(chosen) = minimized_toolbar(ui, page, sending) {
             action = Some(chosen);
         }
         action
@@ -4377,7 +4401,7 @@ mod tests {
                         ..Default::default()
                     };
                     let mut output = context.run_ui(input, |ui| {
-                        assert!(pages.controls(ui, &[]).is_none());
+                        assert!(pages.controls(ui, &[], &ActiveJobs::new()).is_none());
                     });
                     output.textures_delta.clear();
                     assert_eq!(pages.model(), &original);
@@ -5222,6 +5246,9 @@ mod tests {
                 widget: ids[0].clone(),
             })
             .unwrap();
+        let minimized: Vec<_> = pages.minimized(GENERATOR_KIND).collect();
+        assert_eq!(minimized, [ids[0].as_str()]);
+        assert_eq!(pages.minimized("builtin.send").count(), 0);
         let other = pages.model().pages().iter().find(|p| p.id != page.id);
         let other = other.unwrap().id.clone();
         pages
@@ -5248,7 +5275,7 @@ mod tests {
         let mut page = sample_project_workspace().unwrap().pages()[0].clone();
         let context = egui::Context::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            assert!(minimized_toolbar(ui, &page).is_none());
+            assert!(minimized_toolbar(ui, &page, &ActiveJobs::new()).is_none());
         });
         output.textures_delta.clear();
         let mut workspace = WorkspaceDefinition::new(page.id.clone(), vec![page]).unwrap();
@@ -5260,10 +5287,33 @@ mod tests {
         page = workspace.pages()[0].clone();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             let top = ui.cursor().top();
-            assert!(minimized_toolbar(ui, &page).is_none());
+            assert!(minimized_toolbar(ui, &page, &ActiveJobs::new()).is_none());
             assert!(ui.cursor().top() > top);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_minimized_widget_that_sends_says_so() {
+        let mut page = sample_project_workspace().unwrap().pages()[0].clone();
+        page.minimized = vec!["send-1".into(), "signals-1".into()];
+        let texts = |sending: &ActiveJobs| {
+            let context = egui::Context::default();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                assert!(minimized_toolbar(ui, &page, sending).is_none());
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts
+                .filter(|text| text.starts_with("Sending"))
+                .collect::<Vec<_>>()
+        };
+        assert!(texts(&ActiveJobs::new()).is_empty());
+        let sending = ActiveJobs::from([("send-1".to_owned(), 2), ("other".to_owned(), 1)]);
+        assert_eq!(texts(&sending), ["Sending (2)"]);
     }
 
     #[test]

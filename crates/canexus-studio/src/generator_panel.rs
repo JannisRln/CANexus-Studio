@@ -41,6 +41,9 @@ use crate::{
     send_model::default_physical,
 };
 
+/// Active transmit jobs by project widget; widgets without any are absent.
+pub(crate) type ActiveJobs = BTreeMap<String, usize>;
+
 /// Command tracking of the live measurement, shared by all generator widgets.
 #[derive(Default)]
 pub(crate) struct GeneratorHost(Option<MeasurementIdentities>);
@@ -65,6 +68,30 @@ impl GeneratorHost {
         let ids = self.0.as_mut()?;
         ids.reconcile(snapshot);
         Some(ids)
+    }
+
+    /// Adds the number of active jobs of each of these widgets that has any.
+    pub(crate) fn count_active<'a>(
+        &mut self,
+        tx: &TxLink,
+        widgets: impl Iterator<Item = &'a str>,
+        counts: &mut ActiveJobs,
+    ) {
+        let mut widgets = widgets.peekable();
+        if widgets.peek().is_none() || self.0.as_ref().is_none_or(MeasurementIdentities::is_empty) {
+            return;
+        }
+        let (_, snapshot) = tx.interactive_status();
+        let (Some(ids), Some(snapshot)) = (self.attach(snapshot.as_ref()), snapshot.as_ref())
+        else {
+            return;
+        };
+        for widget in widgets {
+            let jobs = ids.active_jobs(snapshot, widget);
+            if jobs > 0 {
+                counts.insert(widget.to_owned(), jobs);
+            }
+        }
     }
 
     /// Stops the frames of widgets that were removed from the project, with
