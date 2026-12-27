@@ -1,7 +1,8 @@
 //! Typed DBC attributes: `BA_DEF_`, `BA_DEF_DEF_` and `BA_` (DEV-011).
 //!
 //! Definitions of every object scope are type checked; values are retained
-//! for messages (`BO_`) only. Message values hold explicit assignments; a
+//! for messages (`BO_`) only, apart from the start value of a signal
+//! ([`super::import::DbcSignal::start_value`]). Message values hold explicit assignments; a
 //! definition's default applies when a message has none (see
 //! [`super::import::DbcImport::message_attribute`]), so memory scales with the
 //! statements in the file, not with messages times definitions.
@@ -26,6 +27,8 @@ pub const MAX_CYCLE_TIME_MS: i64 = 3_600_000;
 
 /// Name of the conventional message cycle-time attribute (milliseconds).
 pub const CYCLE_TIME_ATTRIBUTE: &str = "GenMsgCycleTime";
+/// Name of the conventional signal start-value attribute (raw value).
+pub const START_VALUE_ATTRIBUTE: &str = "GenSigStartValue";
 /// Name of the conventional message frame-format attribute.
 pub const FRAME_FORMAT_ATTRIBUTE: &str = "VFrameFormat";
 /// Name of the conventional network protocol attribute.
@@ -139,11 +142,14 @@ pub(crate) enum AttributeStatement {
         name: String,
         value: String,
     },
-    /// A message assignment; other scopes are validated by name only.
+    /// A message or signal assignment; other scopes are validated by name only.
     Assignment {
         name: String,
         scope: DbcAttributeScope,
         message: Option<CanId>,
+        /// Signal name of a signal assignment; its `message` is `None` when
+        /// the identifier is not valid.
+        signal: Option<String>,
         value: String,
     },
     /// Relation attributes are outside the model.
@@ -180,6 +186,7 @@ pub(crate) fn parse_statement(
             let (name, rest) = tokens[1..].split_first().ok_or(AttributeIssue::Invalid)?;
             let name = text(name)?;
             let (scope, rest) = scope_prefix(rest);
+            let mut signal = None;
             let (message, rest) = match scope {
                 DbcAttributeScope::Network => (None, rest),
                 DbcAttributeScope::Message => {
@@ -190,13 +197,20 @@ pub(crate) fn parse_statement(
                         rest,
                     )
                 }
-                DbcAttributeScope::Signal => (None, rest.get(2..).ok_or(AttributeIssue::Invalid)?),
+                DbcAttributeScope::Signal => {
+                    let [id, name, rest @ ..] = rest else {
+                        return Err(AttributeIssue::Invalid);
+                    };
+                    signal = Some(name.clone());
+                    (id.parse().ok().and_then(&decode_id), rest)
+                }
                 _ => (None, rest.get(1..).ok_or(AttributeIssue::Invalid)?),
             };
             Ok(AttributeStatement::Assignment {
                 name,
                 scope,
                 message,
+                signal,
                 value: single(rest)?,
             })
         }
@@ -409,6 +423,15 @@ pub fn declares_j1939(
     match frame_format {
         Some(format) => is(format, "J1939PG"),
         None => protocol.is_some_and(|protocol| is(protocol, "J1939")),
+    }
+}
+
+/// Raw number of a `GenSigStartValue` value.
+pub(crate) fn start_value(value: &DbcAttributeValue) -> Option<f64> {
+    match value {
+        DbcAttributeValue::Int(raw) => Some(*raw as f64),
+        DbcAttributeValue::Float(raw) => Some(*raw),
+        _ => None,
     }
 }
 

@@ -12,10 +12,11 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Running frames.** A changed payload or signal value reaches the running job without a restart. If the change is refused, the old value keeps running, and the row says so. Payload text applies on Enter or when the field loses focus, so half-typed values are not sent.
 - **Stopping.** Stop works for one or several rows, also while a start is still waiting. Deleting the widget or its page stops only its frames. If a stop cannot be queued, Stop all is requested.
 - **DBC messages.** Only signals the multiplexor selects are encoded; values of the others stay saved. Messages over 8 bytes start with FD on. A row uses the DBC assigned to its own channel.
+- **Start values.** A new row takes the start values of the DBC (`GenSigStartValue`), also for signals another multiplexor value selects. The attribute is a raw value and is converted; its default in the DBC counts too. A value the signal cannot store is ignored. Without a start value a signal starts at physical zero or the nearest declared limit. The Transmit widget does the same, with raw zero as its fallback. Existing rows keep their values.
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: sequences, triggers and send-list files in the generator, exact DBC revision fencing (a DBC that disappears leaves the last accepted value running and marks the row), DBC start values (`GenSigStartValue`), delay and repetition columns, the state of a minimized generator that is sending (REQ-UX-028), Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+Open: sequences, triggers and send-list files in the generator, exact DBC revision fencing (a DBC that disappears leaves the last accepted value running and marks the row), delay and repetition columns, the state of a minimized generator that is sending (REQ-UX-028), Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 
 ## Package H checkpoint (2026-12-12)
 
