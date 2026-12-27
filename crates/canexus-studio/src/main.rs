@@ -9967,6 +9967,21 @@ impl eframe::App for App {
         self.generators.stop_removed(live_tx.as_ref(), |widget| {
             pages.is_some_and(|pages| pages.contains_widget(widget))
         });
+        // A minimized widget that still sends says so (REQ-UX-028).
+        let mut sending = generator_panel::ActiveJobs::new();
+        if let (Some(tx), Some(pages)) = (&live_tx, pages) {
+            self.generators.count_active(
+                tx,
+                pages.minimized(canexus_project::interactive_generator::WIDGET_KIND),
+                &mut sending,
+            );
+            for widget in pages.minimized("builtin.send") {
+                let jobs = tx.transmit_jobs();
+                if jobs > 0 {
+                    sending.insert(widget.to_owned(), jobs);
+                }
+            }
+        }
         // Creation may already have completed read-only discovery on its worker.
         // Adopt that snapshot; otherwise refresh discovery for an opened project
         // with logical channels. Neither discovery nor mapping starts capture.
@@ -10344,7 +10359,7 @@ impl eframe::App for App {
         } else {
             let busy = self.project.workspace_busy();
             self.project_pages.as_mut().and_then(|pages| {
-                ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets))
+                ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets, &sending))
                     .inner
             })
         };
@@ -10395,7 +10410,7 @@ impl eframe::App for App {
             self.project_pages.as_mut().and_then(|pages| {
                 egui::Panel::bottom("application-pages")
                     .show(ui, |ui| {
-                        ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets))
+                        ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets, &sending))
                             .inner
                     })
                     .inner
@@ -10731,7 +10746,7 @@ impl eframe::App for App {
                             });
                         });
                         let command = egui::Panel::bottom("detached-pages").show(ui, |ui| {
-                            ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets)).inner
+                            ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets, &sending)).inner
                         }).inner;
                         let command = menu_command.or(command);
                         let mut chrome = None;

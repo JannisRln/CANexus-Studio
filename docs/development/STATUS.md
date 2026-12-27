@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-012 / DEV-025 — Minimized widgets show that they send (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `12f0f755`. Owned scope: the minimized-widget toolbar in `project_pages.rs`, job counts in `generator_panel.rs`, `interactive_generator_host.rs`, `send_engine.rs` and `capture.rs`. REQ-UX-028.
+- Implemented: **Sending (n)** next to a minimized Interactive Generator or Transmit widget with active jobs, in the main window and in detached windows.
+- Tests: `a_minimized_widget_that_sends_says_so`, plus job counts in the generator tests of `capture.rs` and `project_pages.rs`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3266 passed, 0 failed, 71 ignored (benchmarks not run). Looked at under Xvfb on the virtual bus (light, compact): two cyclic rows sent while minimized; the state disappeared after **Stop all transmission**. Not seen on screen: Transmit, a detached window, dark theme.
+- Remaining: CI, native Windows check.
+
 ## DEV-012 / DEV-011 — DBC start values for transmit rows (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `67165b38`. Owned scope: start values in `canexus-core/src/dbc/attributes.rs` and `import.rs`, new rows in `generator_panel.rs` and `send_model.rs`. REQ-TX-023, REQ-TX-005, REQ-DBC-002.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `67165b38`, PR #587, merged as `12f0f755` with 10 of 10 checks passed on `557e4f3b`. Owned scope: start values in `canexus-core/src/dbc/attributes.rs` and `import.rs`, new rows in `generator_panel.rs` and `send_model.rs`. REQ-TX-023, REQ-TX-005, REQ-DBC-002.
 - Implemented: `DbcSignal::start_value` from `GenSigStartValue`; new rows in the generator and in Transmit use it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
 - Tests: `start_values_are_raw_and_become_physical`, `a_new_row_takes_the_start_values_of_the_dbc`, `a_binding_starts_with_the_start_values_of_the_dbc`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3265 passed, 0 failed, 71 ignored (benchmarks not run). Not looked at on screen; the controls are unchanged.
-- Remaining: CI; a DBC file from a Vector tool.
+- Remaining: a DBC file from a Vector tool.
 
 ## DEV-046 / DEV-008 — Filters for J1939 multi-frame messages in Trace (2026-12-27)
 

@@ -540,6 +540,17 @@ pub struct TxStatus {
     pub interactive: Option<InteractiveSnapshot>,
 }
 
+impl TxStatus {
+    /// Number of running rows and sequences, as listed in the Transmit widget.
+    pub(crate) fn transmit_jobs(&self) -> usize {
+        let sequences = self.sequences.values();
+        self.active.len()
+            + sequences
+                .filter(|sequence| !sequence.state.is_final())
+                .count()
+    }
+}
+
 /// Immutable DBC job routing needed by the service's update authorization.
 struct DbcRun {
     channel: ChannelId,
