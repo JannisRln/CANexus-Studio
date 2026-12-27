@@ -260,6 +260,6 @@ pub(super) fn refusal(error: canexus_core::xcp::calibration::Error) -> &'static 
             "The ECU offers no calibration access (CAL/PAG) over XCP"
         }
         Error::Codec(_) => "The value does not fit the variable's type",
-        _ => "The request was refused before it was sent",
+        _ => "The write was refused before it was sent",
     }
 }

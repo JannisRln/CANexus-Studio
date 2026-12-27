@@ -4,6 +4,7 @@
 //! an XCP wire address, session binding or write authorization.
 
 use crate::dwarf::{Catalog, DieId, Fact, Kind, Location, Node, ResolveError};
+use crate::pointer::{Opaque, MAX_HOPS};
 use crate::ByteOrder;
 use serde::Deserialize;
 
@@ -21,7 +22,8 @@ pub fn text_valid(value: &str, max: usize) -> bool {
 }
 
 /// A logical, build-independent selector. Names are exact UTF-8 bytes;
-/// no dotted-path splitting, demangling, case folding or pointer traversal.
+/// no dotted-path splitting, demangling, case folding or implicit pointer
+/// traversal: following a pointer is a step of its own ([`Step::Target`]).
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolKey {
@@ -41,11 +43,87 @@ pub struct SymbolKey {
 #[derive(Clone, Debug, Deserialize, serde::Serialize, Hash, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
-    Member { name: String },
-    Element { ordinals: Vec<u64> },
+    Member {
+        name: String,
+    },
+    Element {
+        ordinals: Vec<u64>,
+    },
+    /// What a pointer refers to. `as_type` names the type of that object if
+    /// it is another one than the declared type, for example a derived one.
+    Target {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_type: Option<String>,
+    },
+}
+
+/// C notation of a path, such as `list->next->value` or
+/// `((can_fault *)list)->id`. For display and unique within one scope, but
+/// never parsed back into a selector.
+#[must_use]
+pub fn path_text(scope: &[String], root: &str, steps: &[Step]) -> String {
+    use std::fmt::Write as _;
+    // `*` binds weaker than the operators that follow a name.
+    let operand = |path: &str| {
+        if path.starts_with('*') {
+            format!("({path})")
+        } else {
+            path.to_owned()
+        }
+    };
+    let mut path = String::new();
+    for name in scope {
+        path.push_str(name);
+        path.push_str("::");
+    }
+    path.push_str(root);
+    let mut followed = false;
+    for step in steps {
+        if followed && !matches!(step, Step::Member { .. }) {
+            path = format!("*{path}");
+        }
+        match step {
+            Step::Member { name } => {
+                path = operand(&path);
+                path.push_str(if followed { "->" } else { "." });
+                path.push_str(name);
+            }
+            Step::Element { ordinals } => {
+                path = operand(&path);
+                for index in ordinals {
+                    let _ = write!(path, "[{index}]");
+                }
+            }
+            Step::Target { as_type } => {
+                if let Some(name) = as_type {
+                    path = format!("(({name} *){path})");
+                }
+            }
+        }
+        followed = matches!(step, Step::Target { .. });
+    }
+    if followed {
+        path = format!("*{path}");
+    }
+    path
 }
 
 impl SymbolKey {
+    /// [`path_text`] of this selector.
+    #[must_use]
+    pub fn path(&self) -> String {
+        let scope = self.scope.as_deref().unwrap_or_default();
+        path_text(scope, &self.root, &self.steps)
+    }
+
+    /// Whether the selected value is behind a pointer.
+    #[must_use]
+    pub fn follows_pointers(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Target { .. }))
+    }
+
     /// Validates a selector constructed outside JSON parsing.
     #[must_use]
     pub fn is_valid(&self) -> bool {
@@ -63,7 +141,16 @@ impl SymbolKey {
                 Step::Element { ordinals } => {
                     !ordinals.is_empty() && ordinals.len() <= MAX_DIMENSIONS
                 }
+                Step::Target { as_type } => as_type
+                    .as_ref()
+                    .is_none_or(|name| text_valid(name, MAX_NAME)),
             })
+            && self
+                .steps
+                .iter()
+                .filter(|step| matches!(step, Step::Target { .. }))
+                .count()
+                <= MAX_HOPS
     }
 }
 
@@ -79,6 +166,14 @@ pub enum ResolutionError {
     Layout(ResolveError),
     AddressOverflow,
     ExpectedTypeMismatch,
+    /// The value is behind a pointer, so the ELF has no address for it.
+    BehindPointer,
+    /// Only a pointer with a plain address can be followed.
+    NotAPointer,
+    /// The type behind the pointer is not known.
+    Opaque(Opaque),
+    /// Several different types have the name to read a pointer as.
+    AmbiguousType,
 }
 
 impl From<ResolveError> for ResolutionError {
@@ -238,6 +333,8 @@ pub struct Cursor<'catalog, 'elf> {
     offset: u64,
     size: u64,
     read_only: bool,
+    /// Behind a pointer: `base` is 0 and `offset` starts at that object.
+    behind: bool,
 }
 
 impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
@@ -304,10 +401,34 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             offset: 0,
             size: root_size,
             read_only,
+            behind: false,
         })
     }
 
-    /// Applies one member or element step.
+    /// Bytes of the object at this cursor.
+    pub(crate) const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Cursor at an object of type `id` whose address only the ECU knows.
+    pub(crate) fn behind(
+        &self,
+        catalog: &'catalog Catalog<'elf>,
+        id: DieId,
+    ) -> Result<Self, ResolutionError> {
+        Ok(Self {
+            root: self.root,
+            base: 0,
+            id,
+            offset: 0,
+            size: catalog.type_byte_size(id)?,
+            read_only: const_qualified(catalog, id)?,
+            behind: true,
+        })
+    }
+
+    /// Applies one member or element step. A pointer is followed with
+    /// [`Self::follow`].
     pub fn step(
         &self,
         catalog: &'catalog Catalog<'elf>,
@@ -322,6 +443,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
                 let layout = catalog.array_element_layout(self.id, ordinals)?;
                 (layout.type_id, layout.byte_offset, layout.byte_size)
             }
+            Step::Target { .. } => return Err(ResolutionError::BehindPointer),
         };
         if !relative
             .checked_add(next_size)
@@ -339,11 +461,25 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
                 .ok_or(ResolutionError::AddressOverflow)?,
             size: next_size,
             read_only: self.read_only | const_qualified(catalog, next)?,
+            behind: self.behind,
         })
     }
 
-    /// Completes the resolution at the current step.
+    /// Completes the resolution at the current step. A value behind a
+    /// pointer has no address in the ELF.
     pub fn resolved(
+        &self,
+        catalog: &'catalog Catalog<'elf>,
+    ) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {
+        if self.behind {
+            return Err(ResolutionError::BehindPointer);
+        }
+        self.place(catalog)
+    }
+
+    /// Like [`Self::resolved`], but behind a pointer the address candidate is
+    /// the offset inside the object it refers to.
+    pub fn place(
         &self,
         catalog: &'catalog Catalog<'elf>,
     ) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {

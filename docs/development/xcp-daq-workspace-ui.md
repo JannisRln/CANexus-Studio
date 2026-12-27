@@ -162,39 +162,54 @@ up to 16,384 elements each are supported. Rows and columns are the dimensions
 in the firmware; axes and units are not known. Choosing another array restarts
 the XCP session of the ECU, which leaves a short gap in its signals.
 
-## XCP Pointer
+## Values behind pointers
 
-Widgets > XCP > XCP Pointer (kind `builtin.xcp.pointer`, DEV-DEC-099). It shows
-where a pointer of an ECU points to and what is there. The demo project
-contains one for `fault_list`, next to the Ignition Map; `active_gear` changes
-while the vehicle drives, `knock_map` is null and `idle_hook` points to a
-function.
+A value behind a pointer is measured like any other signal (DEV-DEC-100). The
+demo project shows `active_gear->ratio` and `fault_list->next->value` in XCP
+Values. In its firmware, `active_gear` changes while the vehicle drives,
+`knock_map` is null and `idle_hook` points to a function.
 
-1. **Choose pointer** searches the pointers in the ECU's firmware.
-2. Start the measurement (F9). The type and its fields come from the firmware
-   and are shown before anything is read. A pointer needs no measured signal.
-3. **Read pointer** reads only the address and names the variable or function
-   that is there. **Read target** also reads the object behind it.
-4. **Follow** on a pointer inside the object goes one step further and reads
-   that object. The line above the values shows the way; a click goes back.
+1. Open a pointer in the Symbol Explorer. It lists what its type has: the fields
+   of a structure, or the value itself (`*knock_map`). Pointers inside open the
+   same way. This uses only the firmware; the ECU is not read.
+2. Drag a field to a plot or value display, or use **Add to**. Rate, recording
+   and replay work as for other signals. The pointer itself is a value too.
+3. If the program stores another structure than the declared one, choose it under
+   **Points to** in the details. Structures that begin with the declared type
+   come first and are marked. The name then has the cast, for example
+   `((derived_t *)root)->inner.a`.
 
-Nothing is read by itself, and nothing behind a pointer is written or measured
-with DAQ. Every request starts at the variable again. Before an address is used,
-it must be not null, aligned for its type, and completely inside the ECU's
-address ranges. After the object, the pointers are read again; if one changed
-meanwhile, no values are shown. Values are therefore from one moment, with
-their age, and not live.
+When the measurement starts, the pointers on the way are read first. An address
+is used only if it is not null, aligned for its type, and completely inside the
+ECU's address ranges. The value is then measured by DAQ at that address. The
+pointers are read again at least every 100 ms:
+
+| Pointer | Value |
+| --- | --- |
+| Unchanged | Measured by DAQ at its rate |
+| Changed | Read every 100 ms at the new address, until DAQ is restarted |
+| Null, misaligned, outside the ranges or refused by the ECU | None, until the pointer is valid again |
+
+The ECU menu in the status bar names the signals of the last two rows and the
+reason. The other signals are not affected.
 
 An address in a pointer is one of the program, as in the ELF. The address ranges
 of the ECU setup translate it, so they must also cover what is pointed to.
 
-Limits: up to 16 pointers per ECU, 16 steps, and the first 256 values of an
-object. C does not say how many elements a pointer to an array has, so one is
-shown. On Classic CAN, 64-bit pointers cannot be read and 8-byte values are
-listed without a value, because they need two reads. A type that is only
-declared in the unit of the variable, `void *` and functions are not followed.
-Members of C++ base classes are not listed. Choosing another pointer restarts
-the running measurement, as for arrays.
+Limits:
+
+- After a pointer changed, samples can come from the old object until the next
+  check, normally up to 100 ms. Pointers that change all the time are better
+  not measured this way.
+- Values behind pointers are only read, never written.
+- A way has at most 8 pointers, an ECU at most 64 different ones.
+- C does not say how many elements a pointer to an array has. One is shown.
+- The search finds pointers, not the fields behind them. Open the pointer first.
+  At most 512 rows behind pointers are listed, and 64 elements per array.
+- Dragging a structure leaves out the pointers in it.
+- On Classic CAN, 64-bit pointers cannot be read.
+- `void *`, functions and types that the firmware only declares cannot be opened.
+- **Save Project** closes the opened pointers in the explorer.
 
 ## Remaining production gates
 

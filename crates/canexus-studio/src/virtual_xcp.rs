@@ -531,6 +531,15 @@ mod tests {
         }
     }
 
+    /// Values behind pointers are measured by DAQ at the address read before
+    /// the start, and polled once their pointer changed.
+    #[test]
+    fn pointer_targets_are_measured_and_followed() {
+        for layout in [Layout::Pointers, Layout::NullPointer] {
+            dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual, true, layout);
+        }
+    }
+
     /// One DAQ list per rate: the float on the 10 ms event (alone it cannot
     /// carry the 4-byte timestamp in an 8-byte DTO, so its list runs
     /// without one) and the engine speed on the 100 ms event.
@@ -606,6 +615,10 @@ mod tests {
         Calibrated,
         /// Only arrays, no measured variable.
         Arrays,
+        /// Values behind pointers next to ordinary ones.
+        Pointers,
+        /// Only a value behind a pointer that is null.
+        NullPointer,
         /// `Calibrated` while six rows send every millisecond.
         Loaded,
     }
@@ -652,11 +665,12 @@ mod tests {
             }
         };
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let tap = RecordingUi::new().tap();
         let mut capture = Capture::start_with_source(
             Arc::clone(&snapshot),
             ResourceManager::new(manual_profile(32).unwrap()),
             Arc::new(Mutex::new(PageRequests::default())),
-            RecordingUi::new().tap(),
+            Arc::clone(&tap),
             None,
             None,
             source,
@@ -775,8 +789,11 @@ mod tests {
                 steps: vec![],
             });
         }
-        if layout == Layout::Arrays {
-            keys.clear();
+        match layout {
+            Layout::Arrays => keys.clear(),
+            Layout::Pointers => keys.extend(pointer_keys()),
+            Layout::NullPointer => keys = vec![pointer_keys()[2].clone()],
+            _ => {}
         }
         let symbols: Vec<_> = keys
             .iter()
@@ -871,20 +888,12 @@ mod tests {
                     })
                     .into(),
                 )
-                .with_pointers(session.prepare_pointers(
-                    &["fault_list", "active_gear", "idle_hook", "engine"].map(|name| SymbolKey {
-                        root: name.into(),
-                        unit: Some("demo_ecu.c".into()),
-                        scope: Some(vec![]),
-                        steps: vec![],
-                    }),
-                    artifact.bytes(),
-                ))
                 .with_polled(vec![], 8)
                 .unwrap(),
             _ => prepared,
         };
         let polled = matches!(layout, Layout::Polled | Layout::Arrays);
+        let pointers = matches!(layout, Layout::Pointers | Layout::NullPointer);
         let plan = if polled {
             DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, Vec::new())
         } else if layout == Layout::Mixed {
@@ -940,9 +949,13 @@ mod tests {
                     status.phase,
                     status.reason
                 );
+                let null = |name: &str| pointers && name == "*knock_map";
                 matches!(status.phase, Phase::Measuring { packets, .. }
-                    if packets >= 5 || polled)
-                    && status.signals.iter().all(|(_, value)| value.is_some())
+                    if packets >= 5 || polled || layout == Layout::NullPointer)
+                    && status
+                        .signals
+                        .iter()
+                        .all(|(name, value)| value.is_some() || null(name))
             }),
         );
         let (_, status) = link.probe_status();
@@ -951,11 +964,26 @@ mod tests {
             epk.then_some(canexus_core::xcp::identity::Compatibility::Match)
         );
         if layout == Layout::Arrays {
-            pointers_are_read_on_request(&link, target, &plan);
             arrays_are_read_and_written(&link, target, &plan, epk);
             link.send(TxCommand::XcpEnd(target)).unwrap();
             wait(
                 "stop after the transfers",
+                Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
+            );
+            capture.stop();
+            wait("capture end", Box::new(|| capture.is_finished()));
+            return;
+        }
+        if pointers {
+            if layout == Layout::Pointers {
+                pointers_are_followed_and_watched(&link, &tap);
+            } else {
+                assert_eq!(status.pointers.len(), 1);
+                assert!(tap.daq_contexts().0.is_empty());
+            }
+            link.send(TxCommand::XcpEnd(target)).unwrap();
+            wait(
+                "stop of the pointer session",
                 Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
             );
             capture.stop();
@@ -1108,82 +1136,89 @@ mod tests {
         wait("capture end", Box::new(|| capture.is_finished()));
     }
 
-    /// Reads pointers and what they refer to in a running session.
-    fn pointers_are_read_on_request(
+    /// The session with every signal behind pointers of [`pointer_keys`].
+    fn pointers_are_followed_and_watched(
         link: &crate::capture::TxLink,
-        target: crate::send_engine::xcp::Probe,
-        plan: &crate::send_engine::xcp::DynamicPlan,
+        tap: &crate::recording_controller::RecordingTap,
     ) {
-        use crate::send_engine::{
-            xcp::{PointerRequest, PointerState},
-            TxCommand,
+        use crate::send_engine::xcp::{Phase, PointerNote};
+        use canexus_core::xcp::calibration::PointerFault;
+        let note = |name: &str| {
+            let (_, status) = link.probe_status();
+            assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
+            let note = status.pointers.iter().find(|(known, _)| known == name);
+            note.map(|(_, note)| *note)
         };
-        use canexus_core::xcp::{
-            calibration::{Opaque, PointerFault, PointerResult},
-            scalar::RawValue,
-        };
-        let request = |pointer, token, plan, path: &[u32], object| {
-            link.send(TxCommand::XcpPointer(
-                target,
-                PointerRequest {
-                    plan,
-                    pointer,
-                    token,
-                    path: path.to_vec(),
-                    object,
-                },
-            ))
-            .unwrap();
-            let end = std::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                let (_, status) = link.probe_status();
-                assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
-                match status.pointers.get(&pointer) {
-                    Some((known, state)) if *known == token && state.finished() => {
-                        return state.clone()
-                    }
-                    _ => {}
-                }
-                assert!(std::time::Instant::now() < end, "read {token} hangs");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        let read = |pointer, token, path: &[u32], object| -> PointerResult {
-            match request(pointer, token, plan.id, path, object) {
-                PointerState::Read(result) => result.as_ref().clone(),
-                other => panic!("{other:?}"),
-            }
-        };
-        // Nothing is read before the first request.
-        assert!(link.probe_status().1.pointers.is_empty());
-        let first = u64::from(FAULT_MEMORY);
-        let value = read(0, 1, &[], false);
-        assert_eq!((value.values, value.object), (vec![first], None));
-        let next = 5;
-        let second = read(0, 2, &[next], true);
-        assert_eq!(second.values, [first, first + u64::from(FAULT_ENTRY_LEN)]);
-        assert_eq!(second.object.unwrap()[0], Some(RawValue::Unsigned(0x0562)));
-        let end = read(0, 3, &[next, next, next], true);
-        assert_eq!(end.fault, Some(PointerFault::Null));
-        // The pointer follows the gear: it can change during the read.
-        let gear = read(1, 4, &[], true);
-        if gear.fault != Some(PointerFault::Changed) {
-            let engaged = (gear.values[0] - u64::from(GEAR_TABLE)) / u64::from(GEAR_DATA_LEN);
-            let ratio = GEARS[engaged as usize].0.to_bits();
-            let object = gear.object.unwrap();
-            assert_eq!(object[0], Some(RawValue::Float32Bits(ratio)));
+        let value = |index: usize| link.probe_status().1.signals[index].1;
+        assert_eq!(
+            note("*knock_map"),
+            Some(PointerNote::Fault(PointerFault::Null))
+        );
+        assert_eq!(value(4), None);
+        assert_eq!(note("fault_list->next->value"), None);
+        assert!((value(2).unwrap() - 10.9).abs() < 1e-6);
+        // The pointer follows the gear. Its value then comes from the new
+        // object, while DAQ and the other signals continue.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let first = value(5).unwrap();
+        while note("active_gear->ratio") != Some(PointerNote::Polled) {
+            assert!(std::time::Instant::now() < end, "the gear never changed");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let hook = read(2, 5, &[], true);
-        assert_eq!(hook.fault, Some(PointerFault::Opaque(Opaque::Function)));
-        // Another plan, a variable that is no pointer and an invalid path.
-        for (pointer, token, plan, path) in [
-            (0, 6, plan.id + 1000, &[][..]),
-            (3, 7, plan.id, &[]),
-            (0, 8, plan.id, &[0]),
-        ] {
-            let state = request(pointer, token, plan, path, false);
-            assert!(matches!(state, PointerState::NotRead(_)), "{state:?}");
+        let Phase::Measuring { packets, .. } = link.probe_status().1.phase else {
+            panic!("DAQ ended with the changed pointer");
+        };
+        loop {
+            let (_, status) = link.probe_status();
+            let (ratio, gear) = (status.signals[3].1.unwrap(), status.signals[5].1.unwrap());
+            let engaged = (gear - f64::from(GEAR_TABLE)) / f64::from(GEAR_DATA_LEN);
+            if gear != first
+                && ratio == f64::from(GEARS[engaged as usize].0)
+                && matches!(status.phase, Phase::Measuring { packets: now, .. } if now > packets + 20)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "{ratio} in gear {engaged}");
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(note("fault_list->next->value"), None);
+        // A recording knows from which frame on the old address is stale.
+        let (contexts, error) = tap.daq_contexts();
+        assert_eq!((contexts.len(), error), (2, None));
+        assert!(contexts[0].from_sequence < contexts[1].from_sequence);
+        let moved = |context: &canexus_core::measurement::xcp_replay::XcpDaqDecodeContext| {
+            let entries = context
+                .lists
+                .iter()
+                .flat_map(|list| list.odts.iter().flatten());
+            let moved = entries.filter(|entry| entry.moved);
+            moved.map(|entry| entry.signal).collect::<Vec<_>>()
+        };
+        assert!(moved(&contexts[0]).is_empty());
+        assert_eq!(moved(&contexts[1]), [4]);
+    }
+
+    /// `fault_list->next->value`, `active_gear->ratio`, `*knock_map` and
+    /// `active_gear` itself.
+    fn pointer_keys() -> [canexus_core::xcp::metadata::SymbolKey; 4] {
+        use canexus_core::xcp::metadata::{Step, SymbolKey};
+        let target = || Step::Target { as_type: None };
+        let member = |name: &str| Step::Member { name: name.into() };
+        [
+            (
+                "fault_list",
+                vec![target(), member("next"), target(), member("value")],
+            ),
+            ("active_gear", vec![target(), member("ratio")]),
+            ("knock_map", vec![target()]),
+            ("active_gear", vec![]),
+        ]
+        .map(|(root, steps)| SymbolKey {
+            root: root.into(),
+            unit: Some("demo_ecu.c".into()),
+            scope: Some(vec![]),
+            steps,
+        })
     }
 
     /// Reads, writes and refuses arrays in a running session without signals.

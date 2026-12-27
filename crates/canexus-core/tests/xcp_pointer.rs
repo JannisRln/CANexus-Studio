@@ -1,21 +1,25 @@
-//! Pointers of a prepared plan against the demo firmware and the simulated
-//! ECU (REQ-ELF-006/007, REQ-XCP-ELF-009).
-
-use std::sync::Arc;
+//! Signals behind pointers against the demo firmware and the simulated ECU
+//! (REQ-ELF-006/007, REQ-XCP-ELF-009).
 
 use canexus_core::xcp::{
     calibration::{
-        CalibrationSession, Config, Content, MemoryMap, ObjectType, Opaque, Pointee, PointerError,
-        PointerFault, PointerResult, PreparedDaq, PreparedPointer, MAX_HOPS, MAX_POINTERS,
+        CalibrationSession, Config, Error, MemoryMap, PointerFault, Pointers, PreparedDaq,
+        WriteBlock,
     },
+    daq::ListSpec,
     dwarf::{Catalog, Limits},
+    dynamic_daq::Signal,
     identity::{DaqIdentity, IdentityEvidence},
-    metadata::{Definitions, SymbolKey},
+    metadata::{Definitions, Step, SymbolKey, SymbolRef},
     scalar::{ElementMap, RawValue},
     sim_ecu::{SimConfig, SimEcu, SimRegion},
     AddressGranularity, ByteOrder, Padding, Response, Session,
 };
-use canexus_signal_engine::fixture::{Fixture, Member, Ty};
+use canexus_firmware_debug::{
+    pointer::{resolve_path, target_types, Opaque},
+    selector::{resolve, ResolutionError},
+};
+use canexus_signal_engine::fixture::{Fixture, Ty};
 
 /// One address for every use: the catalog is bound to these exact bytes.
 static ELF: &[u8] = include_bytes!("../../canexus-studio/assets/demo-firmware/demo_ecu.elf");
@@ -27,14 +31,27 @@ const FAULT_MEMORY: u32 = RAM + 0xa0;
 const FAULT_LIST: u32 = RAM + 0xc4;
 const GEAR_TABLE: u32 = RAM + 0xc8;
 const ACTIVE_GEAR: u32 = RAM + 0xf8;
-const IDLE_HOOK: u32 = RAM + 0x100;
 
-fn variable(root: &str) -> SymbolKey {
+/// `fault_list->next->code` as root and steps: `>` follows a pointer,
+/// `>type` as another type, `.name` selects a member and `[n]` an element.
+fn key(root: &str, steps: &[&str]) -> SymbolKey {
+    let steps = steps
+        .iter()
+        .map(|step| match step.split_at(1) {
+            (">", ty) => Step::Target {
+                as_type: (!ty.is_empty()).then(|| ty.to_owned()),
+            },
+            (".", name) => Step::Member { name: name.into() },
+            (_, index) => Step::Element {
+                ordinals: vec![index.trim_end_matches(']').parse().unwrap()],
+            },
+        })
+        .collect();
     SymbolKey {
         root: root.into(),
         unit: None,
         scope: None,
-        steps: Vec::new(),
+        steps,
     }
 }
 
@@ -43,8 +60,8 @@ fn prepare(
     ranges: &[ElementMap],
     identity: DaqIdentity,
     max_cto: u8,
-    pointers: &[SymbolKey],
-) -> PreparedDaq {
+    signals: &[SymbolKey],
+) -> Result<PreparedDaq, Error> {
     let catalog = Catalog::parse(elf, Limits::default()).unwrap();
     let maps: Vec<_> = ranges
         .iter()
@@ -70,10 +87,18 @@ fn prepare(
         },
     )
     .unwrap();
-    session
-        .prepare_daq_with(&[], identity, elf)
-        .unwrap()
-        .with_pointers(session.prepare_pointers(pointers, elf))
+    let symbols: Vec<_> = signals
+        .iter()
+        .map(|selector| SymbolRef::Direct {
+            selector: selector.clone(),
+        })
+        .collect();
+    let signals: Vec<_> = symbols
+        .iter()
+        .zip(1..)
+        .map(|(symbol, id)| Signal { id, symbol })
+        .collect();
+    session.prepare_daq_with(&signals, identity, elf)
 }
 
 fn range(start: u64, length: u64, extension: u8, address: u32) -> ElementMap {
@@ -86,10 +111,9 @@ const EPK_CHECK: DaqIdentity = DaqIdentity::Epk {
     length: 32,
 };
 
-fn plan(pointers: &[&str]) -> PreparedDaq {
-    let keys: Vec<_> = pointers.iter().map(|name| variable(name)).collect();
+fn plan(signals: &[SymbolKey]) -> PreparedDaq {
     let ram = range(RAM.into(), RAM_LEN, 0, RAM);
-    prepare(ELF, &[ram], EPK_CHECK, 8, &keys)
+    prepare(ELF, &[ram], EPK_CHECK, 8, signals).unwrap()
 }
 
 /// A connected session with a RAM the test fills.
@@ -97,7 +121,7 @@ struct Bench {
     session: Session,
     ecu: SimEcu,
     extension: u8,
-    /// Address and length of every read of the current request.
+    /// Address and length of every read since the last call of `read`.
     reads: Vec<(u32, u8)>,
 }
 
@@ -148,198 +172,186 @@ impl Bench {
         assert!(self.ecu.write(self.extension, address, bytes));
     }
 
-    /// Runs one request; `between` changes the ECU before each read.
-    fn run(
-        &mut self,
-        plan: &PreparedDaq,
-        path: &[u32],
-        object: bool,
-        mut between: impl FnMut(usize, &mut SimEcu),
-    ) -> PointerResult {
+    /// Reads every pointer once, like the start of a measurement.
+    fn read(&mut self, plan: &PreparedDaq, pointers: &mut Pointers) -> Vec<usize> {
         self.reads.clear();
-        let pointer = plan.pointer(0).unwrap();
-        let mut read = pointer.begin(path, object).unwrap();
-        loop {
-            let (done, total) = pointer.progress(&read);
-            assert!(done < total, "{done} of {total}");
+        let mut changed = Vec::new();
+        for pointer in 0..pointers.len() {
             let command = plan
-                .read_pointer(&mut self.session, 0, &read, EPK)
-                .expect("a checked address");
-            let bytes = command.as_bytes();
-            assert_eq!(bytes[0], 0xf4, "only SHORT_UPLOAD");
-            let address = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            between(self.reads.len(), &mut self.ecu);
-            self.reads.push((address, bytes[1]));
-            let reply = self.ecu.process(bytes, 0).unwrap();
-            let Response::Read(data) = self.session.receive(&reply).unwrap() else {
-                panic!("not readable: {address:#x}");
-            };
-            if let Some(result) = pointer.accept(&mut read, data).unwrap() {
-                return result;
+                .read_pointer(&mut self.session, pointers, pointer, EPK)
+                .unwrap();
+            let Some(command) = command else { continue };
+            let answer = self.answer(command.as_bytes());
+            let answer = answer.as_deref().map_err(|code| *code);
+            if pointers.accept(pointer, answer).unwrap() {
+                changed.push(pointer);
             }
         }
+        changed
+    }
+
+    /// The bytes the ECU answers to one SHORT_UPLOAD, or its error.
+    fn answer(&mut self, command: &[u8]) -> Result<Vec<u8>, u8> {
+        assert_eq!(command[0], 0xf4, "only SHORT_UPLOAD");
+        let address = u32::from_le_bytes(command[4..8].try_into().unwrap());
+        self.reads.push((address, command[1]));
+        let reply = self.ecu.process(command, 0).unwrap();
+        match self.session.receive(&reply).unwrap() {
+            Response::Read(data) => Ok(data.to_vec()),
+            Response::Rejected { code, .. } => Err(code),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Reads one signal at its address now.
+    fn value(&mut self, plan: &PreparedDaq, pointers: &Pointers, id: u64) -> RawValue {
+        let command = plan.poll(&mut self.session, id, pointers, EPK).unwrap();
+        let bytes = self.answer(command.as_bytes()).unwrap();
+        plan.decode_poll(id, &bytes).unwrap().raw.unwrap()
     }
 }
 
-fn field(object: &ObjectType, path: &str) -> u32 {
-    let index = object.fields.iter().position(|field| field.path == path);
-    index.unwrap_or_else(|| panic!("no {path}")) as u32
+fn address(pointers: &Pointers, id: u64) -> Result<u32, PointerFault> {
+    pointers
+        .address(id)
+        .expect("a signal behind a pointer")
+        .map(|mapped| mapped.address())
 }
 
-fn target(pointer: &PreparedPointer) -> &ObjectType {
-    pointer.object(pointer.target()).unwrap()
+const SPEC: ListSpec = ListSpec {
+    list: 0,
+    event: 1,
+    prescaler: 1,
+    timestamp: false,
+};
+
+#[test]
+fn paths_read_like_c() {
+    for (key, text) in [
+        (key("list", &[]), "list"),
+        (key("list", &[">"]), "*list"),
+        (key("list", &[">", ".value"]), "list->value"),
+        (
+            key("list", &[">", ".next", ">", ".value"]),
+            "list->next->value",
+        ),
+        (key("map", &[">", "[3]"]), "(*map)[3]"),
+        (key("table", &["[2]", ">", ".x", "[1]"]), "table[2]->x[1]"),
+        (key("pp", &[">", ">"]), "**pp"),
+        (key("pp", &[">", ">", ".x"]), "(*pp)->x"),
+        (
+            key("list", &[">can_fault", ".id"]),
+            "((can_fault *)list)->id",
+        ),
+        (key("list", &[">can_fault"]), "*((can_fault *)list)"),
+    ] {
+        assert_eq!(key.path(), text);
+        assert!(key.is_valid());
+    }
+    let hops = |count| key("p", &vec![">"; count]);
+    assert!(hops(8).is_valid());
+    assert!(!hops(9).is_valid());
 }
 
 #[test]
-fn the_firmware_alone_describes_what_pointers_lead_to() {
+fn an_offset_behind_a_pointer_is_never_an_address() {
+    let catalog = Catalog::parse(ELF, Limits::default()).unwrap();
+    let value = key("fault_list", &[">", ".next", ">", ".value"]);
+    assert_eq!(
+        resolve(&catalog, &value).unwrap_err(),
+        ResolutionError::BehindPointer
+    );
+    let path = resolve_path(&catalog, &value).unwrap();
+    let places: Vec<_> = path
+        .links
+        .iter()
+        .map(|link| {
+            (
+                link.pointer.address_candidate(),
+                link.target_size,
+                link.alignment,
+            )
+        })
+        .collect();
+    assert_eq!(places, [(FAULT_LIST.into(), 12, 4), (8, 12, 4)]);
+    assert_eq!(path.value.address_candidate(), 4);
+
+    let error = |root, steps: &[&str]| resolve_path(&catalog, &key(root, steps)).unwrap_err();
+    assert_eq!(
+        error("idle_hook", &[">"]),
+        ResolutionError::Opaque(Opaque::Function)
+    );
+    assert_eq!(error("engine", &[">"]), ResolutionError::NotAPointer);
+    assert_eq!(
+        error("fault_list", &[">missing_type"]),
+        ResolutionError::MissingType
+    );
+}
+
+#[test]
+fn pointers_are_read_once_and_in_order() {
     let plan = plan(&[
-        "fault_list",
-        "active_gear",
-        "knock_map",
-        "idle_hook",
-        "engine",
-        "missing",
+        key("fault_list", &[">", ".code"]),
+        key("fault_list", &[">", ".next", ">", ".value"]),
+        key("fault_list", &[">", ".next", ">", ".code"]),
+        key("fault_list", &[]),
+        key("active_gear", &[">", ".ratio"]),
     ]);
-    let list = plan.pointer(0).unwrap();
-    assert_eq!((list.address(), list.width()), (FAULT_LIST, 4));
-    assert_eq!(list.type_name(), "fault_entry_t *");
-    let entry = target(list);
-    assert_eq!(
-        (entry.name.as_str(), entry.byte_size, entry.alignment),
-        ("fault_entry_t", 12, 4)
-    );
-    let paths: Vec<_> = entry.fields.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(
-        paths,
-        ["code", "count", "active", "severity", "value", "next"]
-    );
-    assert!(matches!(entry.fields[3].content, Content::Bits(_)));
-    // The list refers to itself: one type, and any number of steps through it.
-    assert_eq!(list.objects().len(), 1);
-    let next = field(entry, "next");
-    assert_eq!(entry.fields[next as usize].type_name, "fault_entry *");
-    assert_eq!(list.follow(&[next, next, next]), Some(list.target()));
-    assert!(list.begin(&[next; MAX_HOPS], true).is_some());
-    assert!(list.begin(&[next; MAX_HOPS + 1], true).is_none());
-    // Only pointers can be followed.
-    assert!(list.begin(&[0], false).is_none());
-    assert!(list.begin(&[99], false).is_none());
-
-    let map = plan.pointer(2).unwrap();
-    assert_eq!(map.type_name(), "uint16_t *");
-    assert_eq!(target(map).fields.len(), 1);
-    assert_eq!(target(map).fields[0].path, "");
-    let hook = plan.pointer(3).unwrap();
-    assert_eq!(hook.target(), Pointee::Opaque(Opaque::Function));
-    assert_eq!(hook.type_name(), "function *");
-    assert_eq!(hook.name_at(0x8000_0001), Some(("_start", 0)));
-    assert_eq!(hook.name_at(GEAR_TABLE.into()), Some(("gear_table", 0)));
-    assert_eq!(
-        hook.name_at(u64::from(GEAR_TABLE) + 9),
-        Some(("gear_table", 9))
-    );
-    assert_eq!(hook.name_at(0x1234), None);
-    // One unusable pointer does not affect the others.
-    let error = |index: usize| plan.pointers()[index].as_ref().unwrap_err();
-    assert_eq!(*error(4), PointerError::NotAPointer);
-    assert_eq!(*error(5), PointerError::Unresolved);
-}
-
-#[test]
-fn reading_the_pointer_does_not_touch_its_target() {
-    let plan = plan(&["fault_list"]);
     let mut bench = Bench::demo();
-    let result = bench.run(&plan, &[], false, |_, _| {});
-    assert_eq!(bench.reads, [(FAULT_LIST, 4)]);
-    assert_eq!(result.values, [u64::from(FAULT_MEMORY)]);
-    assert_eq!((result.fault, result.object), (None, None));
-}
-
-#[test]
-fn the_object_is_read_in_whole_values_and_the_pointer_checked_again() {
-    let plan = plan(&["fault_list"]);
-    let mut bench = Bench::demo();
-    let result = bench.run(&plan, &[], true, |_, _| {});
+    let gear = GEAR_TABLE + 16;
+    bench.put(ACTIVE_GEAR, &gear.to_le_bytes());
+    let mut pointers = plan.pointers();
+    // Three pointers for four signals; the variable itself needs none.
+    assert_eq!(pointers.len(), 3);
+    assert_eq!(address(&pointers, 1), Err(PointerFault::Unread));
+    assert!(pointers.address(4).is_none());
+    assert_eq!(bench.read(&plan, &mut pointers), [0, 1, 2]);
     assert_eq!(
         bench.reads,
-        [
-            (FAULT_LIST, 4),
-            (FAULT_MEMORY, 4),
-            (FAULT_MEMORY + 4, 4),
-            (FAULT_MEMORY + 8, 4),
-            (FAULT_LIST, 4)
-        ]
+        [(FAULT_LIST, 4), (FAULT_MEMORY + 8, 4), (ACTIVE_GEAR, 4)]
     );
+    assert_eq!(address(&pointers, 1), Ok(FAULT_MEMORY));
+    assert_eq!(address(&pointers, 2), Ok(FAULT_MEMORY + 16));
+    assert_eq!(address(&pointers, 3), Ok(FAULT_MEMORY + 12));
+    assert_eq!(address(&pointers, 5), Ok(gear));
     assert_eq!(
-        result.object.unwrap(),
-        [
-            RawValue::Unsigned(0x100),
-            RawValue::Unsigned(1),
-            RawValue::Unsigned(1),
-            RawValue::Unsigned(5),
-            RawValue::Float32Bits(0.5_f32.to_bits()),
-            RawValue::Unsigned(u64::from(FAULT_MEMORY) + 12),
-        ]
-        .map(Some)
+        bench.value(&plan, &pointers, 2),
+        RawValue::Float32Bits(1.5_f32.to_bits())
     );
+    // Nothing changed, so nothing moves.
+    assert!(bench.read(&plan, &mut pointers).is_empty());
 }
 
 #[test]
-fn every_step_starts_at_the_variable_again() {
-    let plan = plan(&["fault_list"]);
-    let next = field(target(plan.pointer(0).unwrap()), "next");
+fn a_changed_pointer_takes_everything_behind_it_along() {
+    let plan = plan(&[
+        key("fault_list", &[">", ".code"]),
+        key("fault_list", &[">", ".next", ">", ".code"]),
+    ]);
     let mut bench = Bench::demo();
-    let result = bench.run(&plan, &[next, next], true, |_, _| {});
-    let memory = u64::from(FAULT_MEMORY);
-    assert_eq!(result.values, [memory, memory + 12, memory + 24]);
-    assert_eq!(result.object.unwrap()[0], Some(RawValue::Unsigned(0x102)));
-    // The end of the list is known without reading behind it.
-    let result = bench.run(&plan, &[next, next, next], true, |_, _| {});
-    assert_eq!(result.values.last(), Some(&0));
-    assert_eq!(result.fault, Some(PointerFault::Null));
-    assert_eq!(result.object, None);
+    let mut pointers = plan.pointers();
+    bench.read(&plan, &mut pointers);
+    // The list now starts at its second entry.
+    let second = (FAULT_MEMORY + 12).to_le_bytes();
+    assert!(pointers.accept(0, Ok(&second)).unwrap());
+    assert_eq!(address(&pointers, 1), Ok(FAULT_MEMORY + 12));
+    // The next entry is unknown until its pointer was read at the new place.
+    assert_eq!(address(&pointers, 2), Err(PointerFault::Unread));
+    bench.put(FAULT_LIST, &second);
+    assert_eq!(bench.read(&plan, &mut pointers), [1]);
+    assert_eq!(address(&pointers, 2), Ok(FAULT_MEMORY + 24));
 
-    // The list was changed: nothing of the way before is used.
-    bench.put(FAULT_LIST, &(FAULT_MEMORY + 24).to_le_bytes());
-    let result = bench.run(&plan, &[next, next], true, |_, _| {});
-    assert_eq!(result.values, [memory + 24, 0]);
-    assert_eq!(result.fault, Some(PointerFault::Null));
+    // The start becomes null: the way behind it must not be used either.
+    bench.put(FAULT_LIST, &[0; 4]);
+    assert_eq!(bench.read(&plan, &mut pointers), [0]);
+    assert_eq!(bench.reads, [(FAULT_LIST, 4)]);
+    assert_eq!(address(&pointers, 1), Err(PointerFault::Null));
+    assert_eq!(address(&pointers, 2), Err(PointerFault::Null));
 }
 
 #[test]
-fn a_pointer_that_changes_during_the_read_gives_no_values() {
-    let plan = plan(&["fault_list"]);
-    let next = field(target(plan.pointer(0).unwrap()), "next");
-    let other = (FAULT_MEMORY + 12).to_le_bytes();
-    for (path, object, at) in [
-        (&[][..], true, 1),
-        (&[][..], true, 4),
-        (&[next][..], true, 2),
-        (&[next][..], false, 1),
-    ] {
-        let mut bench = Bench::demo();
-        let result = bench.run(&plan, path, object, |read, ecu| {
-            if read == at {
-                ecu.write(0, FAULT_LIST, &other);
-            }
-        });
-        assert_eq!(result.fault, Some(PointerFault::Changed), "{path:?} {at}");
-        assert_eq!(result.object, None);
-    }
-    // A wrong value behind a changed pointer is not blamed on the ECU.
-    let mut bench = Bench::demo();
-    let result = bench.run(&plan, &[next], true, |read, ecu| {
-        if read == 1 {
-            ecu.write(0, FAULT_LIST, &other);
-            ecu.write(0, FAULT_MEMORY + 8, &[0xff; 4]);
-        }
-    });
-    assert_eq!(result.fault, Some(PointerFault::Changed));
-}
-
-#[test]
-fn invalid_values_are_never_read() {
-    let plan = plan(&["active_gear"]);
+fn invalid_pointers_lead_to_no_address() {
+    let plan = plan(&[key("active_gear", &[">", ".ratio"])]);
     let mut bench = Bench::demo();
     let end = RAM + RAM_LEN as u32;
     for (value, fault) in [
@@ -352,203 +364,135 @@ fn invalid_values_are_never_read() {
         (0x8000_0010, PointerFault::OutsideRanges),
     ] {
         bench.put(ACTIVE_GEAR, &value.to_le_bytes());
-        for object in [false, true] {
-            let result = bench.run(&plan, &[], object, |_, _| {});
-            assert_eq!(result.fault, Some(fault), "{value:#x}");
-            assert_eq!(result.values, [u64::from(value)]);
-            assert_eq!(bench.reads, [(ACTIVE_GEAR, 4)], "{value:#x}");
-        }
+        let mut pointers = plan.pointers();
+        bench.read(&plan, &mut pointers);
+        assert_eq!(address(&pointers, 1), Err(fault), "{value:#x}");
+        assert!(plan.poll(&mut bench.session, 1, &pointers, EPK).is_err());
+        assert_eq!(bench.reads, [(ACTIVE_GEAR, 4)], "{value:#x}");
     }
-    bench.put(ACTIVE_GEAR, &(end - 8).to_le_bytes());
-    assert_eq!(bench.run(&plan, &[], true, |_, _| {}).fault, None);
+    let mut pointers = plan.pointers();
+    pointers.accept(0, Err(0x24)).unwrap();
+    assert_eq!(address(&pointers, 1), Err(PointerFault::Refused(0x24)));
+    // An answer of another length is not a pointer.
+    assert!(pointers.accept(0, Ok(&[1, 2, 3])).is_err());
+    assert!(pointers.accept(1, Ok(&[0; 4])).is_err());
 }
 
 #[test]
-fn a_function_pointer_is_read_but_not_followed() {
-    let plan = plan(&["idle_hook"]);
+fn only_reachable_signals_are_configured() {
+    let plan = plan(&[
+        key("knock_map", &[">"]),
+        key("fault_list", &[">", ".code"]),
+        key("fault_list", &[]),
+    ]);
+    let mut lists = plan.single_list(SPEC);
+    lists[0].signals = vec![1];
+    lists.push(lists[0].clone());
+    lists[1].spec.list = 1;
+    lists[1].signals = vec![1, 2, 3];
     let mut bench = Bench::demo();
-    bench.put(IDLE_HOOK, &0x8000_0001_u32.to_le_bytes());
-    let result = bench.run(&plan, &[], true, |_, _| {});
-    assert_eq!(result.values, [0x8000_0001]);
-    assert_eq!(result.fault, Some(PointerFault::Opaque(Opaque::Function)));
-    assert_eq!(bench.reads.len(), 1);
+    let mut pointers = plan.pointers();
+    let fixed_only = plan.reachable(&lists, &pointers);
+    assert_eq!(fixed_only[0].signals, [3]);
+    bench.read(&plan, &mut pointers);
+    let reachable = plan.reachable(&lists, &pointers);
+    // The list of the null pointer is gone and the other one moved up.
+    assert_eq!(reachable.len(), 1);
+    assert_eq!((reachable[0].spec.list, reachable[0].spec.event), (0, 1));
+    assert_eq!(reachable[0].signals, [2, 3]);
+    assert_eq!(plan.write_type(2), Some(Err(WriteBlock::BehindPointer)));
+    assert_eq!(plan.indirect().collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn pointers_need_the_verified_firmware_and_their_own_plan() {
+    let signals = [key("fault_list", &[">", ".code"])];
+    let (first, other) = (plan(&signals), plan(&signals));
+    let mut bench = Bench::demo();
+    for (pointers, identity) in [
+        (first.pointers(), IdentityEvidence::Epk(b"another firmware")),
+        (first.pointers(), IdentityEvidence::UnverifiedAcknowledged),
+        (other.pointers(), EPK),
+    ] {
+        assert!(first
+            .read_pointer(&mut bench.session, &pointers, 0, identity)
+            .is_err());
+    }
+    assert!(first
+        .read_pointer(&mut bench.session, &first.pointers(), 1, EPK)
+        .is_err());
 }
 
 #[test]
 fn ranges_translate_program_addresses_into_ecu_addresses() {
     let moved = range(RAM.into(), RAM_LEN, 3, 0x1000);
-    let plan = prepare(ELF, &[moved], EPK_CHECK, 8, &[variable("active_gear")]);
+    let signals = [key("active_gear", &[">", ".ratio"])];
+    let plan = prepare(ELF, &[moved], EPK_CHECK, 8, &signals).unwrap();
     let mut bench = Bench::new(3, 0x1000, RAM_LEN as usize, 8);
     // The pointer holds the address the program uses.
     bench.put(0x1000 + 0xf8, &(GEAR_TABLE + 16).to_le_bytes());
     bench.put(0x1000 + 0xd8, &2.2_f32.to_le_bytes());
-    let result = bench.run(&plan, &[], true, |_, _| {});
-    assert_eq!(bench.reads[1].0, 0x1000 + 0xd8);
+    let mut pointers = plan.pointers();
+    bench.read(&plan, &mut pointers);
+    assert_eq!(address(&pointers, 1), Ok(0x1000 + 0xd8));
     assert_eq!(
-        result.object.unwrap()[0],
-        Some(RawValue::Float32Bits(2.2_f32.to_bits()))
+        bench.value(&plan, &pointers, 1),
+        RawValue::Float32Bits(2.2_f32.to_bits())
     );
-    // The variable itself must be inside a range too.
+    // The pointer itself must be inside a range too.
     let part = range(RAM.into(), 0xf8, 0, RAM);
-    let plan = prepare(ELF, &[part], EPK_CHECK, 8, &[variable("active_gear")]);
-    assert_eq!(
-        *plan.pointers()[0].as_ref().unwrap_err(),
-        PointerError::NotMapped
-    );
+    assert!(prepare(ELF, &[part], EPK_CHECK, 8, &signals).is_err());
+}
+
+/// 64-bit firmware with `root`, a pointer to `base`, and other types.
+fn derived_types() -> Vec<u8> {
+    let mut f = Fixture::default();
+    let byte = f.base("u8", 1, 8);
+    let word = f.base("u32", 4, 7);
+    let base = f.record("base", &[("kind", word)]);
+    let derived = f.record("derived", &[("base", base), ("extra", word)]);
+    let other = f.record("another", &[("flag", byte)]);
+    let pointer = f.add(Ty::Pointer(base));
+    let unit = f.unit("a.c");
+    f.variable(unit, "root", pointer, Some(0x1000));
+    f.variable(unit, "d", derived, Some(0x2000));
+    f.variable(unit, "o", other, Some(0x3000));
+    f.elf()
 }
 
 #[test]
-fn reading_needs_the_verified_firmware_and_a_session() {
-    let plan = plan(&["fault_list"]);
-    let mut bench = Bench::demo();
-    let read = plan.pointer(0).unwrap().begin(&[], false).unwrap();
-    for wrong in [
-        IdentityEvidence::Epk(b"another firmware"),
-        IdentityEvidence::UnverifiedAcknowledged,
-    ] {
-        assert!(plan
-            .read_pointer(&mut bench.session, 0, &read, wrong)
-            .is_err());
-    }
-    assert!(plan
-        .read_pointer(&mut bench.session, 1, &read, EPK)
-        .is_err());
-    let mut offline = Session::new(8, 8, Padding::AllowTrailing).unwrap();
-    assert!(plan.read_pointer(&mut offline, 0, &read, EPK).is_err());
-    // An answer of another length is not a pointer.
-    let pointer = plan.pointer(0).unwrap();
-    assert!(pointer.accept(&mut read.clone(), &[1, 2, 3]).is_err());
-}
-
-#[test]
-fn a_plan_holds_a_limited_number_of_pointers() {
-    let plan = plan(&["fault_list"; MAX_POINTERS + 1]);
-    assert!(plan.pointer(MAX_POINTERS - 1).is_some());
+fn a_pointer_can_be_read_as_another_type() {
+    let elf = derived_types();
+    let catalog = Catalog::parse(&elf, Limits::default()).unwrap();
+    let root = resolve(&catalog, &key("root", &[])).unwrap();
+    let types = target_types(&catalog, root.selected_type(), |_| true, 10);
+    let types: Vec<_> = types
+        .iter()
+        .map(|ty| (ty.name.as_str(), ty.byte_size, ty.derived))
+        .collect();
+    assert_eq!(types, [("derived", 8, true), ("another", 1, false)]);
+    let extra = key("root", &[">derived", ".extra"]);
+    let path = resolve_path(&catalog, &extra).unwrap();
     assert_eq!(
-        *plan.pointers()[MAX_POINTERS].as_ref().unwrap_err(),
-        PointerError::TooMany
+        (path.links[0].target_size, path.value.address_candidate()),
+        (8, 4)
     );
-}
+    // Without the other type there is no such member.
+    assert!(resolve_path(&catalog, &key("root", &[">", ".extra"])).is_err());
 
-/// Firmware of a 64-bit target with one `root` pointer to `ty`.
-fn synthetic(
-    build: impl FnOnce(&mut Fixture) -> canexus_signal_engine::fixture::TypeId,
-) -> Vec<u8> {
-    let mut fixture = Fixture::default();
-    let ty = build(&mut fixture);
-    let pointer = fixture.add(Ty::Pointer(ty));
-    let unit = fixture.unit("a.c");
-    fixture.variable(unit, "root", pointer, Some(0x1000));
-    fixture.elf()
-}
-
-fn synthetic_plan(elf: &[u8], max_cto: u8) -> PreparedDaq {
-    let all = range(0x1000, 0x1000_0000, 0, 0x1000);
-    let identity = DaqIdentity::Unverified;
-    prepare(elf, &[all], identity, max_cto, &[variable("root")])
-}
-
-#[test]
-fn a_pointer_that_needs_two_reads_is_refused() {
-    let elf = synthetic(|f| f.base("int", 4, 5));
-    let plan = synthetic_plan(&elf, 8);
-    assert_eq!(
-        *plan.pointers()[0].as_ref().unwrap_err(),
-        PointerError::TooLarge(8)
-    );
-    let plan = synthetic_plan(&elf, 16);
-    assert_eq!(plan.pointer(0).unwrap().width(), 8);
-}
-
-#[test]
-fn nested_values_unions_and_packed_types_keep_their_place() {
-    let elf = synthetic(|f| {
-        let byte = f.base("u8", 1, 8);
-        let word = f.base("u32", 4, 7);
-        let words = f.array(word, &[2, 2]);
-        let inner = f.record("inner", &[("flag", byte), ("table", words)]);
-        let either = f.add(Ty::Union {
-            name: None,
-            size: 4,
-            members: [("raw", word), ("low", byte)]
-                .map(|(name, ty)| Member {
-                    name: Some(name.into()),
-                    ty,
-                    offset: 0,
-                })
-                .into(),
-        });
-        f.add(Ty::Struct {
-            name: Some("outer".into()),
-            size: 21,
-            members: vec![
-                Member {
-                    name: None,
-                    ty: either,
-                    offset: 0,
-                },
-                Member {
-                    name: Some("inner".into()),
-                    ty: inner,
-                    offset: 4,
-                },
-            ],
-        })
-    });
-    let plan = synthetic_plan(&elf, 16);
-    let object = target(plan.pointer(0).unwrap()).clone();
-    let paths: Vec<_> = object.fields.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(
-        paths,
-        [
-            "raw",
-            "low",
-            "inner.flag",
-            "inner.table[0][0]",
-            "inner.table[0][1]",
-            "inner.table[1][0]",
-            "inner.table[1][1]"
-        ]
-    );
-    // Values at odd offsets prove a packed type: any address is possible.
-    assert_eq!((object.alignment, object.truncated), (1, false));
-}
-
-#[test]
-fn huge_and_deep_types_stay_bounded() {
-    let elf = synthetic(|f| {
-        let byte = f.base("u8", 1, 8);
-        f.array(byte, &[100_000])
-    });
-    let plan = synthetic_plan(&elf, 16);
-    let object = target(plan.pointer(0).unwrap());
-    assert_eq!((object.fields.len(), object.truncated), (256, true));
-    // Elements without any value must not be visited one by one.
-    let elf = synthetic(|f| {
-        let empty = f.add(Ty::Struct {
-            name: Some("empty".into()),
-            size: 1,
-            members: Vec::new(),
-        });
-        f.array(empty, &[u32::MAX.into()])
-    });
-    let plan = synthetic_plan(&elf, 16);
-    let object = target(plan.pointer(0).unwrap());
-    assert_eq!((object.fields.len(), object.truncated), (0, true));
-    // A long chain of different types ends at a limit.
-    let elf = synthetic(|f| {
-        let mut ty = f.base("u8", 1, 8);
-        for level in 0..100 {
-            let pointer = f.add(Ty::Pointer(ty));
-            ty = f.record(&format!("s{level}"), &[("next", pointer)]);
-        }
-        ty
-    });
-    let plan = synthetic_plan(&elf, 16);
-    let pointer: &Arc<PreparedPointer> = plan.pointer(0).unwrap();
-    assert_eq!(pointer.objects().len(), 64);
-    assert_eq!(
-        pointer.objects()[63].fields[0].content,
-        Content::Pointer(Pointee::Opaque(Opaque::Limit))
-    );
+    let all = range(0x1000, 0x10_0000, 0, 0x1000);
+    let prepare = |max_cto| {
+        prepare(
+            &elf,
+            &[all],
+            DaqIdentity::Unverified,
+            max_cto,
+            std::slice::from_ref(&extra),
+        )
+    };
+    // An 8-byte pointer cannot be read in one piece on Classic CAN.
+    assert!(prepare(8).is_err());
+    let mut pointers = prepare(16).unwrap().pointers();
+    pointers.accept(0, Ok(&0x2000_u64.to_le_bytes())).unwrap();
+    assert_eq!(address(&pointers, 1), Ok(0x2004));
 }

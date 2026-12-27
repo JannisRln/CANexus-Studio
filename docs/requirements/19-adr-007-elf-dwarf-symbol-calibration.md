@@ -88,6 +88,8 @@ The DWARF type graph supports primitives, typedefs, enums, structs/classes, unio
 
 For dynamic target access, reject null/unmapped/out-of-range values, enforce target pointer width, endianness, alignment and memory-range rules, cap traversal depth (initial implementation: one explicit level per action), re-read/revalidate on new access and never treat a previously resolved address as permanent. Pointer-value read and pointed-object read are distinct operations.
 
+**Amendment, owner decision of 2026-12-27 ([DEV-DEC-100](../development/DECISIONS.md)).** Most pointers of an ECU are set once at its start. A value behind a pointer, for example `fault_list->next->value`, is therefore a normal signal when the user selects it. That selection is the explicit request for the pointers on its way, including several steps, and it may be measured with DAQ at the resolved address. This supersedes the parts above that require a separate action per read, limit an action to one level and exclude DAQ. What stays: browsing never reads the ECU, nothing is followed that no selected signal needs, every address is checked before use, the pointers are checked again during the measurement, and a resolved address is never kept for another session. Writing through pointers stays excluded. The user can choose another type for the target, because C programs often declare a base type.
+
 ## Metadata and dashboard model
 
 Illustrative metadata:
@@ -161,7 +163,7 @@ External plugins consume versioned services, not unstable internal Rust types. E
 | REQ-ELF-004 | P0 | Interpret supported DWARF struct/array/member/enum/bitfield layouts using target ABI. |
 | REQ-ELF-005 | P0 | Detect ambiguous/missing symbols and incompatible structural changes. |
 | REQ-ELF-006 | P0 | Resolve pointee types statically without implicit runtime dereferencing. |
-| REQ-ELF-007 | P1 | Support explicit, validated pointer-value and pointed-object reads as separate operations. |
+| REQ-ELF-007 | P1 | Support explicit, validated pointer-value and pointed-object reads as separate operations. Amended 2026-12-27: a selected signal behind pointers is the explicit request for both (DEV-DEC-100). |
 | REQ-ELF-008 | P1 | Compare two builds semantically, including address-only vs type/layout changes. |
 | REQ-SYM-001 | P0 | Support optional symbol definition files containing stable aliases/selectors only. |
 | REQ-SYM-002 | P0 | Allow raw ELF/DWARF symbols to be used without configured aliases if unambiguous. |
@@ -180,7 +182,7 @@ External plugins consume versioned services, not unstable internal Rust types. E
 | REQ-XCP-ELF-006 | P1 | Configure DAQ only for targets/events supported by the ECU. |
 | REQ-XCP-ELF-007 | P0 | Report unresolvable addresses, unsupported types and XCP/ECU errors clearly. |
 | REQ-XCP-ELF-008 | P0 | Show unavailable/mismatched firmware identity; confirmed mismatch requires explicit acknowledgement before risky writes, no special development mode. |
-| REQ-XCP-ELF-009 | P1 | Never automatically dereference pointers or DAQ-subscribe dynamic pointer targets. |
+| REQ-XCP-ELF-009 | P1 | Never automatically dereference pointers or DAQ-subscribe dynamic pointer targets. Amended 2026-12-27: follow only the pointers of signals the user selected; DAQ may measure their checked targets while the pointers are monitored, and a changed target is never shown from its old address as current (DEV-DEC-100). |
 | REQ-PROJ-013 | P0 | One manifest remains mandatory; optional symbol/metadata/dashboard files follow ADR-006 relative-path rules. |
 | REQ-PROJ-014 | P1 | No-op project load/save produces no generated files or unexpected Git diffs. |
 
@@ -193,8 +195,8 @@ IDs above are new for this ADR; preserve already accepted IDs in earlier specifi
 3. Rename source symbol and update one alias mapping: metadata and dashboards need no changes.
 4. Verify target struct padding, bitfields and multidimensional array element offsets using compiled DWARF fixtures.
 5. Show pointee type hierarchy without issuing any XCP request.
-6. Explicit pointer-value read does not read pointed memory; separate target read requires valid address, range and access.
-7. Pointer value changes: no reuse of stale dynamic target address; no implicit recursive traversal or DAQ.
+6. Selecting a pointer reads only its value; selecting a value behind it requires valid address, alignment, range and access (amended 2026-12-27).
+7. Pointer value changes: no reuse of stale dynamic target address; no traversal beyond the selected signals (amended 2026-12-27).
 8. Read and write a supported scalar through a simulated XCP target; validate wire representation and ECU error reporting.
 9. Unknown firmware identity: show a warning, no special mode; confirmed mismatch: require an explicit acknowledgement for risky writes.
 10. An unknown location, ambiguous symbol or unsupported target representation cannot result in a guessed XCP operation.

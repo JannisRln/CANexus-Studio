@@ -3,9 +3,11 @@ use super::{
     components, design_system, egui,
     resolution::{Binding, Evidence},
     signal_list::{self, Measured},
-    symbol_index::{Access, Candidate, Page, Values, View},
+    symbol_index::{is_behind, Access, Candidate, Page, Row, Values, View},
     Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
 };
+use canexus_core::xcp::metadata::Opaque;
+
 use crate::{
     signals::DisplayKind,
     toolbar_icons::{icon_button, ToolbarIcon},
@@ -76,7 +78,21 @@ pub(super) struct Explorer {
     pub(super) viewport: (f32, f32),
     /// Height of the details below a narrow list, as last drawn.
     details_height: f32,
+    /// Search for the type to read a pointer as.
+    types: TypeSearch,
 }
+
+/// Types offered for one pointer.
+#[derive(Default, Debug)]
+struct TypeSearch {
+    text: String,
+    /// Pointer row and search text the results belong to.
+    of: Option<(usize, String)>,
+    found: Vec<canexus_core::xcp::metadata::TargetType>,
+}
+
+/// Most types offered at once.
+const MAX_TYPES: usize = 50;
 
 /// Collapse state of the Symbol Explorer inside the XCP widget
 /// (REQ-XCP-UX-003, widget-local part). It is runtime state only: it never
@@ -189,6 +205,10 @@ impl Explorer {
                 .retain(|&id| !page.index.is_description(id));
             self.focus = self.focus.filter(|&id| !page.index.is_description(id));
         }
+        // Rows behind pointers belong to the index that made them.
+        self.view.expanded.retain(|&id| !is_behind(id));
+        self.view.casts.retain(|&id, _| !is_behind(id));
+        self.focus = self.focus.filter(|&id| !is_behind(id));
         self.clear_target();
         self.forget_values();
         self.view.reveal = None;
@@ -241,6 +261,7 @@ impl Explorer {
     pub fn release_rows(&mut self) {
         self.view.expanded.clear();
         self.view.collapsed.clear();
+        self.view.casts.clear();
         self.view.favorites.clear();
         self.view.only_favorites = false;
         self.view.reveal = None;
@@ -449,12 +470,16 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
     if let Some(prefix) = row
         .name
         .strip_suffix(leaf)
-        .filter(|s| s.ends_with('.') || s.ends_with("::"))
+        .filter(|s| s.ends_with('.') || s.ends_with("::") || s.ends_with("->"))
     {
         append(&mut job, prefix.len(), row.name.len());
         if !tree {
             job.append(" · ", 0., plain.clone());
-            append(&mut job, 0, prefix.trim_end_matches(['.', ':']).len());
+            append(
+                &mut job,
+                0,
+                prefix.trim_end_matches(['.', ':', '-', '>']).len(),
+            );
         }
     } else {
         append(&mut job, 0, row.name.len());
@@ -807,6 +832,7 @@ impl XcpView {
                         Access::Static,
                         Access::Scalar,
                         Access::Mutable,
+                        Access::Pointer,
                     ] {
                         if ui
                             .selectable_value(&mut explorer.view.access, value, access_label(value))
@@ -952,6 +978,12 @@ impl XcpView {
                     go = Some(0);
                 }
                 if let Some(id) = actions.reveal {
+                    // The tree finds the pointer; opened ones stay open.
+                    let id = index
+                        .ancestors(id)
+                        .into_iter()
+                        .find(|&above| is_behind(id) && !is_behind(above))
+                        .unwrap_or(id);
                     state.search.clear();
                     explorer.view.tree = Some(true);
                     explorer.view.only_favorites = false;
@@ -1075,6 +1107,15 @@ fn elf_details(ui: &mut egui::Ui, page: &Page, generation: u64) {
     ));
     if let Some((StatusKind::Info, text)) = identity_note(page) {
         ui.small(text);
+    }
+}
+
+/// Where a variable is, as far as the firmware says.
+fn address(row: &Row) -> &str {
+    if row.level > 0 {
+        "read from the ECU through the pointer"
+    } else {
+        &row.address
     }
 }
 
@@ -1255,7 +1296,7 @@ impl Explorer {
                                 for &id in &page.filtered_tree[range] {
                                     let row = &page.rows[id];
                                     ui.horizontal(|ui| {
-                                        self.expander(ui, page, id, actions);
+                                        self.expander(ui, page, id, row.depth, actions);
                                         let label =
                                             if row.depth == 0 { &row.name } else { &row.leaf };
                                         if ui
@@ -1295,7 +1336,7 @@ impl Explorer {
                 ui.label(format!(
                     "{}–{} of {}",
                     (offset + 1).min(page.total),
-                    offset + page.candidates.len(),
+                    offset + page.candidates.iter().filter(|c| !is_behind(c.id)).count(),
                     page.total
                 ));
                 if ui
@@ -1307,6 +1348,9 @@ impl Explorer {
                 {
                     actions.page = Some(offset + PAGE_SIZE);
                 }
+            }
+            if page.cut {
+                ui.small("Not every opened pointer fits here. Close some to see the rest.");
             }
             if let Some(total) = self.compatible {
                 ui.add(
@@ -1324,16 +1368,24 @@ impl Explorer {
         });
     }
 
-    fn expander(&mut self, ui: &mut egui::Ui, page: &Page, id: usize, actions: &mut Actions) {
+    fn expander(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        id: usize,
+        depth: usize,
+        actions: &mut Actions,
+    ) {
         let row = &page.rows[id];
-        ui.add_space((row.depth as f32 * 15.).min(ui.available_width() * 0.4));
+        ui.add_space((depth as f32 * 15.).min(ui.available_width() * 0.4));
         if !row.expandable {
             ui.add_space(19.);
             return;
         }
-        let filtered = !page.request.filter.is_empty()
-            || self.view.only_favorites
-            || self.view.access != Access::All;
+        let filtered = !row.opens_by_hand()
+            && (!page.request.filter.is_empty()
+                || self.view.only_favorites
+                || self.view.access != Access::All);
         let open = if filtered {
             !self.view.collapsed.contains(&id)
         } else {
@@ -1377,13 +1429,15 @@ impl Explorer {
             let [names, types, rates] = columns(ui);
             signal_list::cell(ui, names, height, |ui| {
                 if tree {
-                    self.expander(ui, page, id, actions);
+                    self.expander(ui, page, id, row.depth, actions);
+                } else if row.opens_by_hand() {
+                    self.expander(ui, page, id, row.level, actions);
                 }
                 let response = ui
                     .add(
                         egui::Button::selectable(
                             self.focus == Some(id),
-                            highlighted(ui, c, &row.leaf, tree && row.depth > 0),
+                            highlighted(ui, c, &row.leaf, row.level > 0 || tree && row.depth > 0),
                         )
                         .truncate()
                         .sense(egui::Sense::click_and_drag()),
@@ -1392,7 +1446,7 @@ impl Explorer {
                         "{}\n{} · {}\n{}{}",
                         row.name,
                         row.ty,
-                        row.address,
+                        address(row),
                         c.hit.evidence,
                         signal.map_or_else(String::new, |signal| format!(
                             "\nShown in {}",
@@ -1460,7 +1514,7 @@ impl Explorer {
         };
         if ui
             .add_enabled(
-                row.concrete_path.is_none(),
+                row.concrete_path.is_none() && !is_behind(id),
                 icon_button(ToolbarIcon::Pin, label),
             )
             .clicked()
@@ -1533,7 +1587,7 @@ impl Explorer {
                         text += &format!(" · {} not measurable, left out", values.skipped);
                     }
                     ui.small(text)
-                        .on_hover_text("Pointers and other unsupported members are left out.");
+                        .on_hover_text("Pointers inside a structure and unsupported members are left out. Open a pointer to add what it leads to.");
                 }
             }
             Some(Err(problem)) if !resolving => {
@@ -1598,6 +1652,89 @@ impl Explorer {
         }
     }
 
+    /// What a pointer leads to, and the choice of another type for it.
+    fn points_to(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        id: usize,
+        declared: Result<(), Opaque>,
+        actions: &mut Actions,
+    ) {
+        if declared == Err(Opaque::Function) {
+            ui.small(Opaque::Function.to_string());
+            return;
+        }
+        let cast = self.view.casts.get(&id).cloned();
+        let mut choice = cast.clone();
+        ui.horizontal(|ui| {
+            let label = ui.label("Points to");
+            let current = cast.as_deref().unwrap_or(match declared {
+                Ok(()) => "Declared type",
+                Err(_) => "Unknown type",
+            });
+            egui::ComboBox::from_id_salt("pointer-type")
+                .selected_text(current)
+                .width(180.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    let search = ui.add(
+                        components::line_edit(&mut self.types.text).hint_text("Search structures"),
+                    );
+                    search.accessible_name("Search structures");
+                    let of = (id, self.types.text.clone());
+                    if self.types.of.as_ref() != Some(&of) {
+                        self.types.found =
+                            page.index
+                                .target_types(id, &self.types.text, MAX_TYPES + 1);
+                        self.types.of = Some(of);
+                    }
+                    if ui
+                        .selectable_label(choice.is_none(), "Declared type")
+                        .clicked()
+                    {
+                        choice = None;
+                        ui.close();
+                    }
+                    for ty in self.types.found.iter().take(MAX_TYPES) {
+                        let mut text = format!("{} · {} B", ty.name, ty.byte_size);
+                        if ty.derived {
+                            text += " · begins with the declared type";
+                        }
+                        if ui
+                            .selectable_label(choice.as_ref() == Some(&ty.name), text)
+                            .clicked()
+                        {
+                            choice = Some(ty.name.clone());
+                            ui.close();
+                        }
+                    }
+                    if self.types.found.len() > MAX_TYPES {
+                        ui.weak("More types match. Refine the search.");
+                    }
+                })
+                .response
+                .labelled_by(label.id)
+                .on_hover_text(
+                    "Choose the actual type if the pointer refers to a derived or untyped object. The ECU cannot confirm this choice.",
+                );
+        });
+        if choice != cast {
+            match choice {
+                Some(name) => {
+                    self.view.casts.insert(id, name);
+                }
+                None => {
+                    self.view.casts.remove(&id);
+                }
+            }
+            self.view.expanded.insert(id);
+            actions.refresh = true;
+        } else if let (Err(opaque), None) = (declared, &cast) {
+            ui.small(opaque.to_string());
+        }
+    }
+
     fn inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -1624,6 +1761,9 @@ impl Explorer {
         pane(ui, "Selected variable", |ui| {
             ui.monospace(&row.name);
             self.value_controls(ui, page, id, actions);
+            if let Some(pointer) = &row.pointer {
+                self.points_to(ui, page, id, *pointer, actions);
+            }
             ui.separator();
             ui.spacing_mut().item_spacing.y = 2.;
             let fact = |ui: &mut egui::Ui, key: &str, value: &str| {
@@ -1652,7 +1792,11 @@ impl Explorer {
             if let Some(s) = &row.selection {
                 fact(ui, "Source", &s.unit);
             }
-            fact(ui, "ELF address", &row.address);
+            if row.level > 0 {
+                fact(ui, "Address", address(row));
+            } else {
+                fact(ui, "ELF address", &row.address);
+            }
             fact(ui, "Aliases", &extra.aliases.join(", "));
             match &row.facts {
                 Ok(f) => {
@@ -1664,7 +1808,11 @@ impl Explorer {
                     fact(
                         ui,
                         "Access",
-                        if f.read_only {
+                        if row.level > 0 {
+                            "Read-only, checked while measuring"
+                        } else if row.pointer.is_some() {
+                            "Read-only pointer"
+                        } else if f.read_only {
                             "Read-only scalar"
                         } else {
                             "Static scalar"

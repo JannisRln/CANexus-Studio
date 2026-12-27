@@ -159,8 +159,6 @@ pub(super) struct Key {
     pub(super) events: Vec<Option<u16>>,
     /// Arrays and data blocks, which are read and written on request.
     pub(super) blocks: Vec<Selection>,
-    /// Pointers, which are read on request.
-    pub(super) pointers: Vec<Selection>,
 }
 
 /// One DAQ list per distinct event in ascending event order, numbered from
@@ -380,11 +378,7 @@ impl Key {
                     .iter()
                     .map(|block| session.prepare_block(&block.key(), elf.bytes()))
                     .collect(),
-            )
-            .with_pointers(session.prepare_pointers(
-                &self.pointers.iter().map(Selection::key).collect::<Vec<_>>(),
-                elf.bytes(),
-            ));
+            );
         let descriptors = self
             .selected
             .iter()
@@ -637,7 +631,6 @@ impl Setup {
             ieee: self.mapping.ieee,
             events: Vec::new(),
             blocks: Vec::new(),
-            pointers: Vec::new(),
         };
         if self.key.as_ref() != Some(&key) {
             self.clear();
@@ -808,7 +801,6 @@ mod tests {
             ieee: true,
             events: vec![None, None],
             blocks: Vec::new(),
-            pointers: Vec::new(),
         };
         let problem = key.prepare(&project).unwrap_err();
         assert_eq!(
@@ -866,7 +858,6 @@ mod tests {
             ieee: false,
             events: Vec::new(),
             blocks: Vec::new(),
-            pointers: Vec::new(),
         };
         let mut polling = key.clone();
         polling.events = vec![None];

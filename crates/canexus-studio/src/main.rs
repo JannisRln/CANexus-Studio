@@ -6990,11 +6990,6 @@ impl App {
                     .as_ref()
                     .map(|pages| pages.xcp_arrays())
                     .unwrap_or_default(),
-                pointers: self
-                    .project_pages
-                    .as_ref()
-                    .map(|pages| pages.xcp_pointers())
-                    .unwrap_or_default(),
                 tx: tx.as_ref(),
                 generation: if tx.is_some() { snapshot.epoch } else { 0 },
             },

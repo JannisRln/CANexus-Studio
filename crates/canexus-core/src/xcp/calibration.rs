@@ -19,10 +19,7 @@ use super::{
 mod block;
 mod pointer;
 pub use block::{BlockError, PreparedBlock, MAX_BLOCKS, MAX_BLOCK_ELEMENTS};
-pub use pointer::{
-    Content, Field, ObjectType, Opaque, Pointee, PointerError, PointerFault, PointerRead,
-    PointerResult, PreparedPointer, MAX_FIELDS, MAX_HOPS, MAX_POINTERS,
-};
+pub use pointer::{PointerFault, Pointers, MAX_POINTERS};
 
 const MAX_MAPS: usize = 256;
 
@@ -90,6 +87,8 @@ pub enum Error {
     PhysicalLimit,
     /// An element of a curve or map has conflicting declarations.
     AmbiguousMetadata,
+    /// More than [`MAX_POINTERS`] pointers lead to the signals of one plan.
+    TooManyPointers,
 }
 
 impl From<super::Error> for Error {
@@ -208,8 +207,10 @@ pub struct PreparedDaq {
     polled: Vec<u64>,
     /// Arrays and data blocks read and written next to the targets.
     blocks: Vec<Result<PreparedBlock, BlockError>>,
-    /// Pointers read on request next to the targets.
-    pointers: Vec<Result<std::sync::Arc<PreparedPointer>, PointerError>>,
+    /// Signals behind pointers, whose addresses each session reads.
+    chains: std::sync::Arc<pointer::Chains>,
+    /// Every signal in preparation order.
+    ids: Vec<u64>,
     token: std::sync::Arc<()>,
 }
 
@@ -226,6 +227,8 @@ pub enum WriteBlock {
     TooLarge,
     /// The plan was prepared without an identity check of the ECU.
     IdentityUnchecked,
+    /// The address is only as current as the last read of the pointer.
+    BehindPointer,
 }
 
 impl std::fmt::Display for WriteBlock {
@@ -235,6 +238,7 @@ impl std::fmt::Display for WriteBlock {
             Self::NotMapped => "Outside the ECU's configured address ranges",
             Self::UnsupportedType => "Writing this type is not supported",
             Self::TooLarge => "Larger than one XCP write on Classic CAN (6 bytes)",
+            Self::BehindPointer => "Values behind a pointer are only read",
             Self::IdentityUnchecked => {
                 "The ECU setup has no firmware identity check, which writing requires"
             }
@@ -249,7 +253,7 @@ impl std::fmt::Debug for PreparedDaq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedDaq")
             .field("endpoint", &self.endpoint)
-            .field("signals", &self.targets.len())
+            .field("signals", &self.ids.len())
             .finish_non_exhaustive()
     }
 }
@@ -318,20 +322,18 @@ impl PreparedDaq {
     #[must_use]
     pub fn matches_selection(&self, endpoint: u64, count: usize) -> bool {
         self.endpoint == endpoint
-            && self.targets.len() == count
-            && self
-                .targets
-                .iter()
-                .enumerate()
-                .all(|(index, target)| target.id == index as u64 + 1)
+            && self.ids.len() == count
+            && self.ids.iter().copied().eq(1..=count as u64)
     }
 
     /// Start only after receiving the complete identity on this exact session.
     /// The caller owns live authorization, transport isolation and revocation.
+    /// `lists` come from [`Self::reachable`] if the plan has pointers.
     pub fn begin(
         &self,
         session: &mut Session,
         lists: &[super::dynamic_daq::ListRequest],
+        pointers: &Pointers,
         identity: IdentityEvidence<'_>,
         exclusive: bool,
     ) -> Result<Command, Error> {
@@ -349,6 +351,7 @@ impl PreparedDaq {
             .iter()
             .filter(|target| !self.polled.contains(&target.id))
             .copied()
+            .chain(self.followed(lists, pointers, identity)?)
             .collect();
         let command = session.begin_dynamic_daq(lists, &listed)?;
         let transaction = session
@@ -364,12 +367,8 @@ impl PreparedDaq {
     /// `max_cto` bytes: such a value could tear between two reads.
     pub fn with_polled(mut self, polled: Vec<u64>, max_cto: usize) -> Result<Self, Error> {
         for id in &polled {
-            let target = self
-                .targets
-                .iter()
-                .find(|target| target.id == *id)
-                .ok_or(Error::UnexpectedResponse)?;
-            let requested = target.mapped.codec().kind().bytes();
+            let entry = self.entry(*id).ok_or(Error::UnexpectedResponse)?;
+            let requested = entry.codec.kind().bytes();
             let maximum = max_cto.saturating_sub(1);
             if requested > maximum {
                 return Err(super::Error::ReadTooLarge { requested, maximum }.into());
@@ -385,35 +384,52 @@ impl PreparedDaq {
         &self.polled
     }
 
-    /// Begins the read of one polled target. Like [`Self::begin`], this needs
+    fn entry(&self, id: u64) -> Option<super::daq::Entry> {
+        let fixed = self.targets.iter().find(|target| target.id == id);
+        fixed
+            .map(|target| super::daq::Entry {
+                signal: id,
+                codec: target.mapped.codec(),
+                conversion: target.conversion,
+            })
+            .or_else(|| self.indirect_entry(id))
+    }
+
+    /// Begins the read of one polled target, or of any signal behind a
+    /// pointer at its address now. Like [`Self::begin`], this needs
     /// matching identity evidence of the exact session; it changes nothing in
     /// the ECU and does not touch a running DAQ list.
     pub fn poll(
         &self,
         session: &mut Session,
         id: u64,
+        pointers: &Pointers,
         identity: IdentityEvidence<'_>,
     ) -> Result<Command, Error> {
         if self.compare(identity) != Compatibility::Match {
             return Err(Error::DynamicDaqIdentityRequired);
         }
-        Ok(self.polled_target(id)?.mapped.read(session)?)
+        let mapped = match pointers.address(id) {
+            Some(address) => address.map_err(|_| Error::ReadDenied)?,
+            None => self.polled_target(id)?.mapped,
+        };
+        Ok(mapped.read(session)?)
     }
 
     /// Decodes the bytes of a completed [`Self::poll`] read.
     pub fn decode_poll(&self, id: u64, bytes: &[u8]) -> Result<super::daq::Sample, Error> {
-        let target = self.polled_target(id)?;
-        Ok(super::daq::Entry {
-            signal: id,
-            codec: target.mapped.codec(),
-            conversion: target.conversion,
-        }
-        .decode_sample(bytes))
+        Ok(self
+            .entry(id)
+            .ok_or(Error::UnexpectedResponse)?
+            .decode_sample(bytes))
     }
 
     /// The type a target is written as, or why it cannot be written. This
     /// grants no permission: ECU protection and the live session decide.
     pub fn write_type(&self, id: u64) -> Option<Result<super::scalar::ScalarType, WriteBlock>> {
+        if self.indirect().any(|signal| signal == id) {
+            return Some(Err(WriteBlock::BehindPointer));
+        }
         Some(
             self.write_entry(id)?
                 .as_ref()
@@ -522,14 +538,14 @@ impl PreparedDaq {
     pub fn single_list(&self, spec: super::daq::ListSpec) -> Vec<super::dynamic_daq::ListRequest> {
         vec![super::dynamic_daq::ListRequest {
             spec,
-            signals: self.targets.iter().map(|target| target.id).collect(),
+            signals: self.ids.clone(),
         }]
     }
 
     /// Target IDs of this plan, in preparation order.
     #[must_use]
     pub fn signal_ids(&self) -> Vec<u64> {
-        self.targets.iter().map(|target| target.id).collect()
+        self.ids.clone()
     }
 
     fn transaction<'s>(&self, session: &'s Session) -> Option<&'s super::dynamic_daq::Transaction> {
@@ -813,7 +829,17 @@ impl<'a> CalibrationSession<'a> {
         Ok(self.session.daq_control(control)?)
     }
 
-    /// Resolve static readable symbols while the ELF snapshot is borrowed.
+    fn split<'s>(
+        &self,
+        signals: &[super::dynamic_daq::Signal<'s>],
+    ) -> Result<(Vec<super::dynamic_daq::Signal<'s>>, pointer::Chains), Error> {
+        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
+        }
+        self.chains(signals)
+    }
+
+    /// Resolve readable symbols while the ELF snapshot is borrowed.
     /// The returned plan owns all facts needed for later session checks.
     pub fn prepare_daq(
         &self,
@@ -824,6 +850,7 @@ impl<'a> CalibrationSession<'a> {
             .identity_contract
             .ok_or(Error::NoIdentityContract)?;
         let artifact_id = self.artifact_id.ok_or(Error::DynamicDaqIdentityRequired)?;
+        let (fixed, chains) = self.split(signals)?;
         Ok(PreparedDaq {
             endpoint: self.config.endpoint,
             identity: PreparedIdentity::BuildId {
@@ -831,11 +858,12 @@ impl<'a> CalibrationSession<'a> {
                 artifact_id: artifact_id.into(),
             },
             // Without the artifact bytes, writable memory is unknown.
-            writes: signals.iter().map(|_| Err(WriteBlock::NotMapped)).collect(),
-            targets: self.daq_targets(signals, None)?,
+            writes: fixed.iter().map(|_| Err(WriteBlock::NotMapped)).collect(),
+            targets: self.daq_targets(&fixed, None)?,
             polled: Vec::new(),
             blocks: Vec::new(),
-            pointers: Vec::new(),
+            chains: std::sync::Arc::new(chains),
+            ids: signals.iter().map(|signal| signal.id).collect(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -843,7 +871,7 @@ impl<'a> CalibrationSession<'a> {
     /// Like [`Self::prepare_daq`] with an explicit identity mode. `artifact`
     /// must be the exact bytes this session was created from; an EPK is
     /// captured from its read-only loadable segments. Without signals the plan
-    /// serves only its blocks and pointers ([`PreparedDaq::with_blocks`]).
+    /// serves only its blocks ([`PreparedDaq::with_blocks`]).
     pub fn prepare_daq_with(
         &self,
         signals: &[super::dynamic_daq::Signal<'_>],
@@ -885,19 +913,20 @@ impl<'a> CalibrationSession<'a> {
             }
             DaqIdentity::Unverified => PreparedIdentity::Unverified,
         };
-        let targets = if signals.is_empty() {
-            Vec::new()
+        let (fixed, chains) = if signals.is_empty() {
+            Default::default()
         } else {
-            self.daq_targets(signals, None)?
+            self.split(signals)?
         };
+        let targets = self.daq_targets(&fixed, None)?;
         let writes = if identity == PreparedIdentity::Unverified {
-            signals
+            fixed
                 .iter()
                 .map(|_| Err(WriteBlock::IdentityUnchecked))
                 .collect()
         } else {
             let writable = identity::elf_writable_ranges(artifact).map_err(Error::Identity)?;
-            signals
+            fixed
                 .iter()
                 .map(|signal| self.write_target(signal.symbol, &writable))
                 .collect()
@@ -909,7 +938,8 @@ impl<'a> CalibrationSession<'a> {
             writes,
             polled: Vec::new(),
             blocks: Vec::new(),
-            pointers: Vec::new(),
+            chains: std::sync::Arc::new(chains),
+            ids: signals.iter().map(|signal| signal.id).collect(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -949,7 +979,11 @@ impl<'a> CalibrationSession<'a> {
     /// Whether one symbol can be measured with the configured address maps,
     /// so a caller can leave out single symbols instead of the whole plan.
     pub fn check_readable(&self, symbol: &SymbolRef) -> Result<(), Error> {
-        self.target(symbol, false).map(|_| ())
+        let signal = super::dynamic_daq::Signal { id: 0, symbol };
+        if self.split(&[signal])?.0.is_empty() {
+            return Ok(());
+        }
+        self.signal_target(symbol).map(|_| ())
     }
 
     fn daq_targets(
@@ -957,12 +991,9 @@ impl<'a> CalibrationSession<'a> {
         signals: &[super::dynamic_daq::Signal<'_>],
         session: Option<&Session>,
     ) -> Result<Vec<super::dynamic_daq::Target>, Error> {
-        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
-            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
-        }
         let mut targets = Vec::with_capacity(signals.len());
         for signal in signals {
-            let target = self.target(signal.symbol, false)?;
+            let target = self.signal_target(signal.symbol)?;
             if let Some(session) = session {
                 target.mapped.check_session(session)?;
             }
@@ -991,6 +1022,9 @@ impl<'a> CalibrationSession<'a> {
         }
         if self.compatibility != Compatibility::Match {
             return Err(Error::DynamicDaqIdentityRequired);
+        }
+        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
         }
         let targets = self.daq_targets(signals, Some(&self.session))?;
         let lists = [super::dynamic_daq::ListRequest {
@@ -1025,9 +1059,43 @@ impl<'a> CalibrationSession<'a> {
         if write && resolved.read_only() {
             return Err(Error::WriteDenied);
         }
-        let ty = resolved.ty();
         // Enum writes need a check of the written value (REQ-FW-009).
-        if !(ty.kind == Kind::BaseType || ty.kind == Kind::Enumeration && !write)
+        if write && resolved.ty().kind == Kind::Enumeration {
+            return Err(Error::UnsupportedType);
+        }
+        let codec = self.codec(&resolved, false)?;
+        Ok(Target {
+            mapped: self.map(resolved.address_candidate(), codec, write)?,
+            metadata: self.semantics(symbol)?,
+        })
+    }
+
+    /// Like [`Self::target`] for measuring, which also reads the value of a
+    /// pointer.
+    fn signal_target(&self, symbol: &SymbolRef) -> Result<Target, Error> {
+        let resolved = self
+            .definitions
+            .resolve(self.catalog.get(), symbol)
+            .map_err(Error::Resolve)?;
+        let codec = self.codec(&resolved, true)?;
+        Ok(Target {
+            mapped: self.map(resolved.address_candidate(), codec, false)?,
+            metadata: self.semantics(symbol)?,
+        })
+    }
+
+    /// Encoding of a value, if this profile can read it. A pointer is an
+    /// address and only read where `pointers` permits it.
+    fn codec(
+        &self,
+        resolved: &super::metadata::Resolved<'_, '_>,
+        pointers: bool,
+    ) -> Result<Codec, Error> {
+        let ty = resolved.ty();
+        if pointers && ty.kind == Kind::Pointer {
+            return self.pointer_codec(resolved);
+        }
+        if !matches!(ty.kind, Kind::BaseType | Kind::Enumeration)
             || ty.address_class != Fact::Missing
             || ty.bit_size != Fact::Missing
             || ty.data_bit_offset != Fact::Missing
@@ -1040,40 +1108,42 @@ impl<'a> CalibrationSession<'a> {
             let Fact::Value(encoding) = ty.encoding else {
                 return Err(Error::UnsupportedType);
             };
+            // IEEE float/canonical bool support is an explicit initial target
+            // profile, not a generic inference for arbitrary processor ABIs.
             if !self.config.ieee754_and_canonical_bool && matches!(encoding, 2 | 4) {
                 return Err(Error::UnsupportedType);
             }
         }
-        let codec = Codec::for_reading(self.catalog.get(), &resolved)?;
-        // IEEE float/canonical bool support is an explicit initial target
-        // profile, not a generic inference for arbitrary processor ABIs.
+        Ok(Codec::for_reading(self.catalog.get(), resolved)?)
+    }
+
+    /// Place of an ELF address in the configured ranges.
+    fn map(&self, address: u64, codec: Codec, write: bool) -> Result<MappedScalar, Error> {
         let mut last_error = MapError::OutsideRange;
         for map in self.config.maps {
-            match map.mapping.map(resolved.address_candidate(), codec) {
-                Ok(mapped) => {
-                    if write && !map.writable {
-                        return Err(Error::WriteDenied);
-                    }
-                    if !write && !map.readable {
-                        return Err(Error::ReadDenied);
-                    }
-                    let metadata = self
-                        .definitions
-                        .effective_metadata(symbol)
-                        .map_err(|_| Error::AmbiguousMetadata)?
-                        .map_or_else(Metadata::default, |semantic| Metadata {
-                            min: semantic.metadata.min,
-                            max: semantic.metadata.max,
-                            conversion: semantic.metadata.conversion,
-                            ..Metadata::default()
-                        });
-                    return Ok(Target { mapped, metadata });
-                }
+            match map.mapping.map(address, codec) {
+                Ok(_) if write && !map.writable => return Err(Error::WriteDenied),
+                Ok(_) if !write && !map.readable => return Err(Error::ReadDenied),
+                Ok(mapped) => return Ok(mapped),
                 Err(MapError::OutsideRange) => {}
                 Err(error) => last_error = error,
             }
         }
         Err(last_error.into())
+    }
+
+    /// Conversion and limits of a value.
+    fn semantics(&self, symbol: &SymbolRef) -> Result<Metadata, Error> {
+        Ok(self
+            .definitions
+            .effective_metadata(symbol)
+            .map_err(|_| Error::AmbiguousMetadata)?
+            .map_or_else(Metadata::default, |semantic| Metadata {
+                min: semantic.metadata.min,
+                max: semantic.metadata.max,
+                conversion: semantic.metadata.conversion,
+                ..Metadata::default()
+            }))
     }
 
     pub fn read(&mut self, symbol: &SymbolRef, context: TxContext) -> Result<Command, Error> {
@@ -1340,7 +1410,8 @@ mod prepared_tests {
             })],
             polled: Vec::new(),
             blocks: Vec::new(),
-            pointers: Vec::new(),
+            chains: std::sync::Arc::default(),
+            ids: vec![8],
             token: std::sync::Arc::new(()),
         }
     }
@@ -1368,15 +1439,23 @@ mod prepared_tests {
         let plan = prepared().with_polled(vec![8], 8).unwrap();
         let mut session = session();
         assert!(plan
-            .poll(&mut session, 8, IdentityEvidence::Epk(b"abcd"))
+            .poll(
+                &mut session,
+                8,
+                &plan.pointers(),
+                IdentityEvidence::Epk(b"abcd")
+            )
             .is_err());
-        let command = plan.poll(&mut session, 8, ID).unwrap();
+        let command = plan.poll(&mut session, 8, &plan.pointers(), ID).unwrap();
         assert_eq!(command.as_bytes(), &[0xf4, 4, 0, 2, 4, 1, 0, 0]);
         let sample = plan.decode_poll(8, &[1, 0, 0, 0]).unwrap();
         assert_eq!(sample.signal, 8);
         assert!(sample.physical.is_ok());
         // A target that is not polled is never read this way.
-        assert!(prepared().poll(&mut self::session(), 8, ID).is_err());
+        let listed = prepared();
+        assert!(listed
+            .poll(&mut self::session(), 8, &listed.pointers(), ID)
+            .is_err());
     }
 
     #[test]
@@ -1473,8 +1552,14 @@ mod prepared_tests {
         let plan = prepared();
         let mut session = session();
         assert_eq!(
-            plan.begin(&mut session, &plan.single_list(SPEC), ID, false)
-                .unwrap_err(),
+            plan.begin(
+                &mut session,
+                &plan.single_list(SPEC),
+                &plan.pointers(),
+                ID,
+                false
+            )
+            .unwrap_err(),
             Error::DynamicDaqConsentRequired
         );
         for id in [
@@ -1494,8 +1579,14 @@ mod prepared_tests {
             IdentityEvidence::UnverifiedAcknowledged,
         ] {
             assert_eq!(
-                plan.begin(&mut session, &plan.single_list(SPEC), id, true)
-                    .unwrap_err(),
+                plan.begin(
+                    &mut session,
+                    &plan.single_list(SPEC),
+                    &plan.pointers(),
+                    id,
+                    true
+                )
+                .unwrap_err(),
                 Error::DynamicDaqIdentityRequired
             );
             assert!(session.pending_command().is_none());
@@ -1520,8 +1611,14 @@ mod prepared_tests {
             ID,
         ] {
             assert_eq!(
-                epk.begin(&mut epk_session, &epk.single_list(SPEC), wrong, true)
-                    .unwrap_err(),
+                epk.begin(
+                    &mut epk_session,
+                    &epk.single_list(SPEC),
+                    &epk.pointers(),
+                    wrong,
+                    true
+                )
+                .unwrap_err(),
                 Error::DynamicDaqIdentityRequired
             );
         }
@@ -1529,6 +1626,7 @@ mod prepared_tests {
             .begin(
                 &mut epk_session,
                 &epk.single_list(SPEC),
+                &epk.pointers(),
                 IdentityEvidence::Epk(b"EPK1"),
                 true
             )
@@ -1543,6 +1641,7 @@ mod prepared_tests {
                 .begin(
                     &mut session,
                     &unverified.single_list(SPEC),
+                    &unverified.pointers(),
                     IdentityEvidence::UnverifiedAcknowledged,
                     false
                 )
@@ -1551,7 +1650,13 @@ mod prepared_tests {
         );
         assert_eq!(
             unverified
-                .begin(&mut session, &unverified.single_list(SPEC), ID, true)
+                .begin(
+                    &mut session,
+                    &unverified.single_list(SPEC),
+                    &unverified.pointers(),
+                    ID,
+                    true
+                )
                 .unwrap_err(),
             Error::DynamicDaqIdentityRequired
         );
@@ -1559,6 +1664,7 @@ mod prepared_tests {
             .begin(
                 &mut session,
                 &unverified.single_list(SPEC),
+                &unverified.pointers(),
                 IdentityEvidence::UnverifiedAcknowledged,
                 true
             )
@@ -1582,8 +1688,14 @@ mod prepared_tests {
         let other = prepared();
         let mut session = session();
         let mut command = Some(
-            plan.begin(&mut session, &plan.single_list(SPEC), ID, true)
-                .unwrap(),
+            plan.begin(
+                &mut session,
+                &plan.single_list(SPEC),
+                &plan.pointers(),
+                ID,
+                true,
+            )
+            .unwrap(),
         );
         for opcode in [0xd6, 0xd5, 0xd4, 0xd3, 0xe2, 0xe1, 0xe0] {
             assert_eq!(command.unwrap().as_bytes()[0], opcode);
@@ -1670,11 +1782,19 @@ mod prepared_tests {
                 },
             ],
         ] {
-            assert!(plan.begin(&mut session, &invalid, ID, true).is_err());
+            assert!(plan
+                .begin(&mut session, &invalid, &plan.pointers(), ID, true)
+                .is_err());
         }
         let mut command = Some(
-            plan.begin(&mut session, &[fast, slow.clone()], ID, true)
-                .unwrap(),
+            plan.begin(
+                &mut session,
+                &[fast, slow.clone()],
+                &plan.pointers(),
+                ID,
+                true,
+            )
+            .unwrap(),
         );
         for opcode in [
             0xd6, 0xd5, 0xd4, 0xd4, 0xd3, 0xd3, 0xe2, 0xe1, 0xe2, 0xe1, 0xe0, 0xe0,

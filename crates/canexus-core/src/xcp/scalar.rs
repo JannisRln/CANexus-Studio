@@ -6,7 +6,7 @@
 
 use super::{AddressGranularity, ByteOrder, Command, Session, State, WriteAccess};
 use crate::dbc::import::DbcValueEntry;
-use canexus_firmware_debug::dwarf::{Catalog, Fact, Kind, Node};
+use canexus_firmware_debug::dwarf::{Catalog, Fact, Kind};
 use canexus_firmware_debug::selector::Resolved;
 use canexus_firmware_debug::types::{IntegerLayout, IntegerValue, LayoutError, TypeGraph};
 
@@ -30,7 +30,7 @@ impl Width {
         }
     }
 
-    pub(super) fn from_bytes(bytes: u64) -> Result<Self, CodecError> {
+    fn from_bytes(bytes: u64) -> Result<Self, CodecError> {
         match bytes {
             1 => Ok(Self::One),
             2 => Ok(Self::Two),
@@ -215,15 +215,10 @@ fn integer_error(error: LayoutError) -> CodecError {
 /// Of several names with the same value, the first in the source is used.
 #[must_use]
 pub fn enum_labels(catalog: &Catalog<'_>, resolved: &Resolved<'_, '_>) -> Vec<DbcValueEntry> {
-    type_labels(catalog, resolved.ty())
-}
-
-/// [`enum_labels`] of a type without aliases and qualifiers.
-pub(super) fn type_labels(catalog: &Catalog<'_>, ty: &Node<'_>) -> Vec<DbcValueEntry> {
-    if ty.kind != Kind::Enumeration {
+    if resolved.ty().kind != Kind::Enumeration {
         return Vec::new();
     }
-    let Ok(layout) = TypeGraph::new(catalog).readable_enum(ty.id) else {
+    let Ok(layout) = TypeGraph::new(catalog).readable_enum(resolved.ty().id) else {
         return Vec::new();
     };
     let mut labels: Vec<_> = layout
@@ -288,28 +283,20 @@ impl Codec {
         catalog: &Catalog<'_>,
         resolved: &Resolved<'_, '_>,
     ) -> Result<Self, CodecError> {
-        Self::for_type(catalog, resolved.ty(), resolved.byte_size())
-    }
-
-    /// [`Self::for_reading`] of a type without aliases and qualifiers.
-    pub(super) fn for_type(
-        catalog: &Catalog<'_>,
-        ty: &Node<'_>,
-        byte_size: u64,
-    ) -> Result<Self, CodecError> {
+        let ty = resolved.ty();
         match (ty.kind, ty.encoding) {
             (Kind::BaseType, Fact::Value(encoding)) => {
-                Self::from_dwarf_base(encoding, byte_size, catalog.byte_order())
+                Self::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())
             }
             (Kind::Enumeration, _) => {
                 let storage = TypeGraph::new(catalog)
                     .readable_enum(ty.id)
                     .map_err(integer_error)?
                     .storage;
-                if storage.bytes() as u64 != byte_size {
+                if storage.bytes() as u64 != resolved.byte_size() {
                     return Err(CodecError::UnsupportedRepresentation);
                 }
-                let width = Width::from_bytes(byte_size)?;
+                let width = Width::from_bytes(resolved.byte_size())?;
                 let kind = if storage.is_signed() {
                     ScalarType::Signed(width)
                 } else {
@@ -324,6 +311,14 @@ impl Codec {
     #[must_use]
     pub const fn kind(self) -> ScalarType {
         self.kind
+    }
+
+    /// Encoding of a plain pointer: an unsigned address of the program.
+    pub fn for_address(catalog: &Catalog<'_>, byte_size: u64) -> Result<Self, CodecError> {
+        Ok(Self::new(
+            ScalarType::Unsigned(Width::from_bytes(byte_size)?),
+            catalog.byte_order(),
+        ))
     }
 
     #[must_use]

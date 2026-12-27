@@ -2,13 +2,14 @@
 //!
 //! This crate contains only bounded, safe parsers: ELF headers and GNU
 //! build-ID notes ([`elf`]), ELF symbol tables ([`symbols`]), the DWARF DIE
-//! catalog ([`dwarf`]) and static resolution of logical selectors
-//! ([`selector`]). It performs no file I/O, device access or transport work,
+//! catalog ([`dwarf`]), static resolution of logical selectors
+//! ([`selector`]) and paths through pointers ([`pointer`]). It performs no file I/O, device access or transport work,
 //! so both `canexus-core` and `canexus-signal-engine` share one parser
 //! implementation without GUI, hardware or XCP transport dependencies.
 
 pub mod dwarf;
 pub mod elf;
+pub mod pointer;
 pub mod selector;
 pub mod symbols;
 pub mod types;

@@ -98,9 +98,6 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.array", "XCP Array")
         .in_measurement()
         .in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.pointer", "XCP Pointer")
-        .in_measurement()
-        .in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
@@ -130,7 +127,6 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.xcp.daq" => ToolbarIcon::Table,
         "builtin.xcp.calibration" => ToolbarIcon::Edit,
         "builtin.xcp.array" => ToolbarIcon::Table,
-        "builtin.xcp.pointer" => ToolbarIcon::Target,
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
@@ -289,9 +285,9 @@ pub(crate) use xcp::{
     calibration, is_unreadable, limits, parameter_sets, release_idle_indices, searchable_ecus,
     set_graphics_targets, set_measured_signals, take_graphics_additions, take_setup_request,
     take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs, MeasureRequest, Routes,
-    ShownArray, ShownPointer, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
+    ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
-use xcp::{ArrayView, PointerView, XcpView};
+use xcp::{ArrayView, XcpView};
 
 #[derive(Clone)]
 enum View {
@@ -306,7 +302,6 @@ enum View {
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
     XcpArray(Box<ArrayView>),
-    XcpPointer(Box<PointerView>),
     J1939(Box<J1939View>),
     Scripts,
     WriteConsole,
@@ -395,7 +390,6 @@ impl Binding {
             }
             View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
             View::XcpArray(view) => view.show(ui, project),
-            View::XcpPointer(view) => view.show(ui, project),
             View::J1939(view) => view.show(ui, &self.instance.kind, snapshot),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
@@ -573,7 +567,6 @@ fn read_view(
             }
             Ok(View::XcpArray(Box::new(value)))
         }
-        "builtin.xcp.pointer" => Ok(View::XcpPointer(Box::new(decode(config)?))),
         kind if kind.starts_with("builtin.xcp.") && builtin(kind).is_some() => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
@@ -630,7 +623,6 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Xcp(value) => encode(value),
         View::XcpArray(value) => encode(value),
-        View::XcpPointer(value) => encode(value),
         View::J1939(value) => encode(value),
         View::Native(value) => encode(value),
         View::Generator(widget) => widget.config().encode(),
@@ -698,7 +690,6 @@ fn projected_binding(
         | View::Inspector
         | View::Xcp(_)
         | View::XcpArray(_)
-        | View::XcpPointer(_)
         | View::J1939(_)
         | View::Scripts
         | View::WriteConsole
@@ -1341,7 +1332,6 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.numeric"
         | "builtin.xcp.calibration"
         | "builtin.xcp.array"
-        | "builtin.xcp.pointer"
         | "builtin.xcp.symbols"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
@@ -2788,38 +2778,9 @@ impl ProjectPages {
             .collect()
     }
 
-    /// Arrays of the XCP Array widgets on every page.
+    /// Arrays of the XCP Array widgets on every page: open widgets give their
+    /// current choice, hidden ones the saved one.
     pub(crate) fn xcp_arrays(&self) -> Vec<ShownArray> {
-        self.chosen(
-            "builtin.xcp.array",
-            |view| match view {
-                View::XcpArray(view) => view.shown(),
-                _ => None,
-            },
-            |configuration| decode::<ArrayView>(configuration).ok()?.shown(),
-        )
-    }
-
-    /// Pointers of the XCP Pointer widgets on every page.
-    pub(crate) fn xcp_pointers(&self) -> Vec<ShownPointer> {
-        self.chosen(
-            "builtin.xcp.pointer",
-            |view| match view {
-                View::XcpPointer(view) => view.shown(),
-                _ => None,
-            },
-            |configuration| decode::<PointerView>(configuration).ok()?.shown(),
-        )
-    }
-
-    /// What the widgets of one kind show: open widgets give their current
-    /// choice, hidden ones the saved one.
-    fn chosen<T>(
-        &self,
-        kind: &str,
-        current: impl Fn(&View) -> Option<T>,
-        saved: impl Fn(&str) -> Option<T>,
-    ) -> Vec<T> {
         let open: HashMap<&str, &Binding> = self
             .bindings
             .iter()
@@ -2827,16 +2788,20 @@ impl ProjectPages {
             .map(|binding| (binding.instance.id.as_str(), binding))
             .collect();
         let widgets = self.model.pages().iter().flat_map(|page| &page.widgets);
-        // Visible widgets first: a session holds a limited number.
+        // Visible arrays first: a session holds a limited number.
         let (shown, hidden): (Vec<_>, Vec<_>) = widgets
-            .filter(|widget| widget.kind == kind)
+            .filter(|widget| widget.kind == "builtin.xcp.array")
             .partition(|widget| open.contains_key(widget.id.as_str()));
         shown
             .into_iter()
             .chain(hidden)
             .filter_map(|widget| match open.get(widget.id.as_str()) {
-                Some(binding) => current(&binding.view),
-                None => saved(&widget.configuration),
+                Some(Binding {
+                    view: View::XcpArray(view),
+                    ..
+                }) => view.shown(),
+                Some(_) => None,
+                None => decode::<ArrayView>(&widget.configuration).ok()?.shown(),
             })
             .collect()
     }
@@ -5485,7 +5450,7 @@ mod demo_page_tests {
                 }
             }
         }
-        // Four plotted, five shown as values and one parameter.
-        assert_eq!(xcp_bindings, 10);
+        // Four plotted, seven shown as values and one parameter.
+        assert_eq!(xcp_bindings, 12);
     }
 }

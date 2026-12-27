@@ -23,7 +23,7 @@ column was checked in the code or in the running demo project.
 | --- | --- | --- |
 | Measure by adding a signal to a display | Yes, DAQ or polling | Yes |
 | Change parameters online | New: Calibration Table for scalars, XCP Array for arrays | Yes |
-| Follow pointers online | New: XCP Pointer, read on request | Not compared |
+| Follow pointers online | New: values behind pointers as normal signals, checked during the measurement | Not compared |
 | Value table with one row per signal | New: Numeric Display | Yes |
 | Curves and maps | Formats exist in the Core, no editor | Yes |
 | Units, conversions and limits | Units only as far as known; raw values are written; limits are set in the project | From A2L |

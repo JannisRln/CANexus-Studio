@@ -35,7 +35,7 @@ use crate::{
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalBinding, XcpSignalDescriptor},
-        MeasurementObservation, XcpDaqOrigin,
+        MeasurementObservation, MeasurementReading, XcpDaqOrigin,
     },
     xcp::{
         daq::{self, EcuTimestamp, ResolutionInfo},
@@ -184,6 +184,10 @@ pub struct ContextEntry {
     pub byte_order: ContextByteOrder,
     /// Physical conversion.
     pub conversion: ContextConversion,
+    /// The pointer that leads to this signal changed, so the ECU still sends
+    /// the value of an object the signal no longer refers to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
 }
 
 impl ContextEntry {
@@ -251,7 +255,8 @@ pub struct XcpDaqDecodeContext {
     pub slave: u32,
     /// Whether both identifiers are 29-bit.
     pub extended: bool,
-    /// Original capture sequence of the slave START response.
+    /// Original capture sequence of the slave START response, or of the frame
+    /// that showed that a signal has [`ContextEntry::moved`].
     pub from_sequence: u64,
     /// Negotiated ECU timestamp format, present when any list carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +314,8 @@ pub struct LiveDaq<'a> {
     pub byte_order: ByteOrder,
     pub resolution: Option<ResolutionInfo>,
     pub descriptors: &'a [XcpSignalDescriptor],
+    /// Signals whose pointer changed since the lists were configured.
+    pub moved: &'a [u64],
     pub build_identity: Option<&'a [u8]>,
 }
 
@@ -319,7 +326,7 @@ pub struct LiveList<'a> {
     pub entries: &'a [Vec<daq::Entry>],
 }
 
-fn context_odts(entries: &[Vec<daq::Entry>]) -> Vec<Vec<ContextEntry>> {
+fn context_odts(entries: &[Vec<daq::Entry>], moved: &[u64]) -> Vec<Vec<ContextEntry>> {
     entries
         .iter()
         .map(|odt| {
@@ -329,6 +336,7 @@ fn context_odts(entries: &[Vec<daq::Entry>]) -> Vec<Vec<ContextEntry>> {
                     scalar: entry.codec.kind().into(),
                     byte_order: entry.codec.order().into(),
                     conversion: entry.conversion.into(),
+                    moved: moved.contains(&entry.signal),
                 })
                 .collect()
         })
@@ -364,7 +372,7 @@ impl XcpDaqDecodeContext {
                     event: list.spec.event,
                     first_pid: list.first_pid,
                     timestamped: list.spec.timestamp,
-                    odts: context_odts(list.entries),
+                    odts: context_odts(list.entries, live.moved),
                 })
                 .collect(),
             signals: live
@@ -495,7 +503,11 @@ impl XcpDaqDecodeContext {
                     odts: list
                         .odts
                         .iter()
-                        .map(|odt| odt.iter().map(|entry| entry.entry()).collect())
+                        .map(|odt| {
+                            odt.iter()
+                                .map(|entry| (entry.entry(), entry.moved))
+                                .collect()
+                        })
                         .collect(),
                 })
                 .collect(),
@@ -530,7 +542,7 @@ struct PreparedList {
     event: u16,
     first_pid: u8,
     timestamped: bool,
-    odts: Vec<Vec<daq::Entry>>,
+    odts: Vec<Vec<(daq::Entry, bool)>>,
 }
 
 impl Drop for Prepared {
@@ -575,13 +587,13 @@ impl Prepared {
         };
         let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         let mut decoded = Vec::with_capacity(group.len());
-        for entry in group {
+        for (entry, moved) in group {
             let end = offset + entry.codec.kind().bytes();
             let Some(field) = bytes.get(offset..end) else {
                 return false;
             };
             let index = (entry.signal - 1) as usize;
-            let Some(observation) = daq_observation(
+            let Some(mut observation) = daq_observation(
                 frame,
                 XcpDaqOrigin {
                     list: list.list,
@@ -594,6 +606,9 @@ impl Prepared {
             ) else {
                 return false;
             };
+            if *moved {
+                observation.reading = MeasurementReading::Invalid;
+            }
             decoded.push((index, observation));
             offset = end;
         }
@@ -777,7 +792,7 @@ mod tests {
     use crate::{
         can::CanFrameFlags,
         event::RawEventId,
-        measurement::{MeasurementReading, MeasurementScalar},
+        measurement::MeasurementScalar,
         time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
@@ -820,12 +835,14 @@ mod tests {
                             scale: 0.5,
                             offset: 10.0,
                         },
+                        moved: false,
                     }],
                     vec![ContextEntry {
                         signal: 2,
                         scalar: ContextScalar::I8,
                         byte_order: ContextByteOrder::Little,
                         conversion: ContextConversion::Identity,
+                        moved: false,
                     }],
                 ],
             }],
@@ -946,6 +963,7 @@ mod tests {
                 scalar: ContextScalar::I8,
                 byte_order: ContextByteOrder::Little,
                 conversion: ContextConversion::Identity,
+                moved: false,
             }]],
         });
         c.lists[0].odts.pop();
@@ -1008,6 +1026,34 @@ mod tests {
             .collect();
         // Contexts are ordered by sequence: the linear layout, then identity.
         assert_eq!(values, [30.0, 40.0]);
+    }
+
+    #[test]
+    fn a_moved_signal_has_no_value_while_the_others_continue() {
+        let mut moved = context(100, false);
+        moved.lists[0].odts[0][0].moved = true;
+        let line = serde_json::to_string(&moved).unwrap();
+        assert_eq!(line.matches("moved").count(), 1);
+        let mut decoder = XcpReplayDecoder::new(vec![context(0, false), moved]).unwrap();
+        decoder.take_batches();
+        for (sequence, data) in [(50, &[4, 40, 0][..]), (150, &[4, 40, 0]), (151, &[5, 7])] {
+            decoder.offer(&frame(sequence, 0x601, data, EventDirection::Rx), 0);
+        }
+        let readings: Vec<_> = decoder
+            .take_batches()
+            .iter()
+            .flat_map(|(batch, _)| batch.samples.clone())
+            .map(|(index, observation)| (index, observation.reading.raw()))
+            .collect();
+        assert_eq!(
+            readings,
+            [
+                (0, Some(MeasurementScalar::Unsigned(40))),
+                (0, None),
+                (1, Some(MeasurementScalar::Signed(7))),
+            ]
+        );
+        assert_eq!(decoder.counters().rejected_packets, 0);
     }
 
     type Mutation = fn(&mut XcpDaqDecodeContext);

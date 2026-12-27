@@ -15,9 +15,6 @@ mod link;
 mod link_check;
 mod measure;
 pub(crate) mod parameter_sets;
-mod picker;
-mod pointer;
-mod pointers;
 mod resolution;
 mod routes;
 mod signal_list;
@@ -41,9 +38,9 @@ use std::{
 };
 
 use canexus_core::xcp::{
-    dwarf::{Catalog, Kind},
+    dwarf::{Catalog, Fact, Kind},
     identity::elf_build_id,
-    metadata::{self, Step, SymbolKey},
+    metadata::{self, is_plain, path_text, resolve_path, Step, SymbolKey},
     scalar::Codec,
 };
 use canexus_project::{
@@ -62,9 +59,8 @@ use crate::{capture::Snapshot, project_ui::ProjectUi};
 pub(crate) use array::ArrayView;
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{
-    EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray, ShownPointer,
+    EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray,
 };
-pub(crate) use pointer::PointerView;
 pub(crate) use routes::Routes;
 pub(crate) use signal_list::{
     is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,
@@ -122,25 +118,7 @@ impl Selection {
     }
 
     fn label(&self) -> String {
-        let mut path = if self.scope.is_empty() {
-            self.root.clone()
-        } else {
-            format!("{}::{}", self.scope.join("::"), self.root)
-        };
-        for step in &self.steps {
-            match step {
-                Step::Member { name } => {
-                    path.push('.');
-                    path.push_str(name);
-                }
-                Step::Element { ordinals } => {
-                    for index in ordinals {
-                        path.push_str(&format!("[{index}]"))
-                    }
-                }
-            }
-        }
-        path
+        path_text(&self.scope, &self.root, &self.steps)
     }
 
     fn compatible(&self, facts: &ScalarFacts) -> Result<(), String> {
@@ -162,12 +140,9 @@ struct ScalarFacts {
 }
 
 fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFacts, String> {
-    let root = metadata::Cursor::for_selector(catalog, &selection.key())
-        .map_err(resolution_reason)?
-        .resolved(catalog)
-        .map_err(resolution_reason)?
-        .root();
-    root_scalar_facts(catalog, root, selection)
+    let cursor =
+        metadata::Cursor::for_selector(catalog, &selection.key()).map_err(resolution_reason)?;
+    facts_from(catalog, cursor, selection)
 }
 
 /// Plain reason why a variable has no measurable address.
@@ -180,6 +155,10 @@ fn resolution_reason(error: metadata::ResolutionError) -> String {
         E::AmbiguousVariable => {
             "Several variables have this name, file and scope · cannot tell them apart".into()
         }
+        E::NotAPointer => "This is no longer a pointer with a plain address".into(),
+        E::Opaque(opaque) => opaque.to_string(),
+        E::MissingType => "The firmware has no type with this name".into(),
+        E::AmbiguousType => "Several different types have this name · cannot tell them apart".into(),
         error => format!("{error:?}"),
     }
 }
@@ -191,44 +170,84 @@ fn root_scalar_facts(
     root: &canexus_core::xcp::dwarf::Node<'_>,
     selection: &Selection,
 ) -> Result<ScalarFacts, String> {
-    let resolve =
-        |steps: &[Step]| metadata::resolve_root(catalog, root, steps).map_err(resolution_reason);
-    let resolved = resolve(&selection.steps)?;
-    let ty = resolved.ty();
-    if !matches!(ty.kind, Kind::BaseType | Kind::Enumeration) {
-        return Err(format!("{:?} values cannot be measured", ty.kind));
+    let cursor = metadata::Cursor::root(catalog, root).map_err(resolution_reason)?;
+    facts_from(catalog, cursor, selection)
+}
+
+/// Facts of the value that the selection's steps lead to from `cursor`.
+fn facts_from<'c, 'e>(
+    catalog: &'c Catalog<'e>,
+    mut cursor: metadata::Cursor<'c, 'e>,
+    selection: &Selection,
+) -> Result<ScalarFacts, String> {
+    // The object before every step, and the value last.
+    let mut objects = Vec::with_capacity(selection.steps.len() + 1);
+    objects.push(cursor.place(catalog).map_err(resolution_reason)?);
+    for step in &selection.steps {
+        cursor = match step {
+            Step::Target { as_type } => cursor
+                .follow(catalog, as_type.as_deref())
+                .map(|(_, target)| target),
+            step => cursor.step(catalog, step),
+        }
+        .map_err(resolution_reason)?;
+        objects.push(cursor.place(catalog).map_err(resolution_reason)?);
     }
-    let codec = Codec::for_reading(catalog, &resolved).map_err(|error| {
-        if ty.kind == Kind::Enumeration {
-            "The firmware does not describe how this enum is stored".into()
-        } else {
-            format!("{error:?}")
+    let resolved = objects.pop().ok_or("Missing variable")?;
+    let ty = resolved.ty();
+    let pointer = ty.kind == Kind::Pointer;
+    let codec = match ty.kind {
+        Kind::BaseType | Kind::Enumeration => {
+            Codec::for_reading(catalog, &resolved).map_err(|error| {
+                if ty.kind == Kind::Enumeration {
+                    "The firmware does not describe how this enum is stored".into()
+                } else {
+                    format!("{error:?}")
+                }
+            })?
         }
-    })?;
+        Kind::Pointer if is_plain(catalog, resolved.selected_type()) => {
+            Codec::for_address(catalog, resolved.byte_size())
+                .map_err(|_| "Pointers of this size cannot be measured")?
+        }
+        kind => return Err(format!("{kind:?} values cannot be measured")),
+    };
+    // From the value back to the variable. A pointer starts a new object, so
+    // offsets after it count from there.
     let mut layout = Vec::new();
-    for depth in (0..selection.steps.len()).rev() {
-        let parent = resolve(&selection.steps[..depth])?;
+    let mut end = resolved.address_candidate();
+    let mut size = resolved.byte_size();
+    for (parent, step) in objects.iter().zip(&selection.steps).rev() {
         layout.push(parent.byte_size());
-        if parent.ty().kind == Kind::Array {
-            let extents = catalog
-                .array_extents(parent.ty().id)
-                .map_err(|e| format!("{e:?}"))?;
-            layout.push(extents.len() as u64);
-            layout.extend(extents);
+        if matches!(step, Step::Target { .. }) {
+            layout.extend([0, size]);
+            end = parent.address_candidate();
         } else {
-            layout.push(0);
+            if parent.ty().kind == Kind::Array {
+                let extents = catalog
+                    .array_extents(parent.ty().id)
+                    .map_err(|e| format!("{e:?}"))?;
+                layout.push(extents.len() as u64);
+                layout.extend(extents);
+            } else {
+                layout.push(0);
+            }
+            layout.push(
+                end.checked_sub(parent.address_candidate())
+                    .ok_or("Invalid member offset")?,
+            );
         }
-        layout.push(
-            resolved
-                .address_candidate()
-                .checked_sub(parent.address_candidate())
-                .ok_or("Invalid member offset")?,
-        );
+        size = parent.byte_size();
     }
     let facts = ScalarFacts {
         layout,
-        type_name: String::from_utf8_lossy(ty.name.unwrap_or_default()).into_owned(),
-        read_only: resolved.read_only(),
+        type_name: if pointer {
+            catalog.type_label(Fact::Value(resolved.selected_type()))
+        } else {
+            String::from_utf8_lossy(ty.name.unwrap_or_default()).into_owned()
+        },
+        // Pointers and what they lead to are only read.
+        read_only: resolved.read_only() || pointer || selection.key().follows_pointers(),
         bytes: codec.kind().bytes(),
         representation: format!("{:?} / {:?}", codec.kind(), codec.order()),
     };
@@ -241,8 +260,8 @@ fn value_labels(
     catalog: &Catalog<'_>,
     selection: &Selection,
 ) -> Vec<canexus_core::dbc::import::DbcValueEntry> {
-    metadata::resolve(catalog, &selection.key())
-        .map(|resolved| canexus_core::xcp::scalar::enum_labels(catalog, &resolved))
+    resolve_path(catalog, &selection.key())
+        .map(|path| canexus_core::xcp::scalar::enum_labels(catalog, &path.value))
         .unwrap_or_default()
 }
 
@@ -3149,7 +3168,7 @@ mod tests {
                 .paths,
             ["wheels[2].gain[0][0]", "wheels[2].gain[0][1]"]
         );
-        // A whole struct; the pointer is counted, not silently dropped.
+        // A whole struct; its pointer is counted, not silently dropped.
         let car = values("car", "car", &[]).unwrap();
         assert_eq!(car.paths.len(), 6);
         assert_eq!(car.skipped, 1);
@@ -3165,7 +3184,8 @@ mod tests {
         for wrong in ["100", "3-1", "x", ",", "0-18446744073709551615"] {
             assert!(values("big", "big", &[wrong]).is_err(), "{wrong}");
         }
-        assert!(values("next", "car.next", &[]).is_err());
+        // Chosen itself, a pointer is a value.
+        assert_eq!(values("next", "car.next", &[]).unwrap().paths, ["car.next"]);
     }
 
     #[test]
