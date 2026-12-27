@@ -437,32 +437,30 @@ fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
     );
 }
 
-#[test]
-#[ignore = "requires externally built SDK packages; run in native SDK CI"]
-fn sdk_trace_view_computes_columns_through_the_panel_session() {
-    use canexus_core::{
-        can::{CanFrame, CanFrameFlags, CanId},
-        event::{ChannelId, EventDirection, Observed, RawEventId},
-        plugin_host::trace_view::Value,
-        time::{EventTimestamp, TimestampOrigin, TimestampQuality},
-    };
-    use canexus_plugin_native::panel_session::{Operation, Prepared, Session, Update};
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags, CanId},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    time::{EventTimestamp, TimestampOrigin, TimestampQuality},
+};
+use canexus_plugin_native::panel_session::{Operation, Prepared, Session, Update};
 
-    fn poll(session: &mut Session) -> Update {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(update) = session.poll() {
-                return update;
-            }
-            assert!(Instant::now() < deadline, "panel owner did not respond");
-            std::thread::sleep(Duration::from_millis(2));
+fn poll(session: &mut Session) -> Update {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(update) = session.poll() {
+            return update;
         }
+        assert!(Instant::now() < deadline, "panel owner did not respond");
+        std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn session(example: &str) -> (tempfile::TempDir, Session) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("installed");
     fs::create_dir(&root).unwrap();
     let stage_root = stage(directory.path());
-    let (store, image) = prepare("trace-view", &root);
+    let (store, image) = prepare(example, &root);
     let prepared = Prepared {
         image: Arc::new(image),
         trust: Arc::new(RwLock::new(store)),
@@ -471,19 +469,15 @@ fn sdk_trace_view_computes_columns_through_the_panel_session() {
         workspace_file: None,
     };
     // SAFETY: independently built repository-owned fixture and private stage.
-    let mut session = unsafe { Session::start(move || Ok(prepared), None) }.unwrap();
-    let catalog = poll(&mut session)
-        .snapshot
-        .unwrap()
-        .trace_views
-        .unwrap()
-        .unwrap();
-    assert_eq!(catalog.views()[0].value_columns().count(), 2);
-    let data = [0xB0, 0x04, 0xB4];
-    let frame = Observed {
+    let session = unsafe { Session::start(move || Ok(prepared), None) }.unwrap();
+    (directory, session)
+}
+
+fn frame(id: u16, sequence: u64, data: &[u8]) -> Observed<CanFrame> {
+    Observed {
         id: RawEventId {
             source: SourceId::new(1),
-            sequence: 1,
+            sequence,
         },
         channel: ChannelId::new(0),
         timestamp: EventTimestamp::new(
@@ -495,13 +489,29 @@ fn sdk_trace_view_computes_columns_through_the_panel_session() {
         ),
         direction: EventDirection::Rx,
         value: CanFrame::new(
-            CanId::standard(0x123).unwrap(),
+            CanId::standard(id).unwrap(),
             CanFrameFlags::CLASSIC,
-            3,
-            &data,
+            data.len() as u8,
+            data,
         )
         .unwrap(),
-    };
+    }
+}
+
+#[test]
+#[ignore = "requires externally built SDK packages; run in native SDK CI"]
+fn sdk_trace_view_computes_columns_through_the_panel_session() {
+    use canexus_core::plugin_host::trace_view::Value;
+
+    let (_directory, mut session) = session("trace-view");
+    let catalog = poll(&mut session)
+        .snapshot
+        .unwrap()
+        .trace_views
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.views()[0].value_columns().count(), 2);
+    let frame = frame(0x123, 1, &[0xB0, 0x04, 0xB4]);
     session
         .submit(Operation::TraceRows {
             view: "checksum".into(),
@@ -514,6 +524,46 @@ fn sdk_trace_view_computes_columns_through_the_panel_session() {
         update.trace_rows,
         Some(vec![vec![Value::Text("OK".into()), Value::Number(12.0)]])
     );
+    session.submit(Operation::Shutdown).unwrap();
+    assert!(poll(&mut session).closed);
+}
+
+#[test]
+#[ignore = "requires externally built SDK packages; run in native SDK CI"]
+fn sdk_trace_observer_matches_answers_through_the_panel_session() {
+    use canexus_core::observer::Status;
+
+    let (_directory, mut session) = session("trace-observer");
+    let snapshot = poll(&mut session).snapshot.unwrap();
+    assert_eq!(snapshot.trace_views, Ok(None));
+    let observer = snapshot.trace_observer.unwrap().unwrap();
+    assert_eq!(observer.info().title, "SDK commands");
+    let mut observe = |restart, frames| {
+        session
+            .submit(Operation::Observe { restart, frames })
+            .unwrap();
+        let update = poll(&mut session);
+        assert_eq!(update.result, Ok(None));
+        let found = update.observed.unwrap();
+        found
+            .into_iter()
+            .map(|one| one.map(|one| one.status))
+            .collect::<Vec<_>>()
+    };
+    let command = frame(0x240, 1, &[0x11]);
+    // More frames than one native call takes.
+    let mut frames = vec![command];
+    frames.extend((2..100).map(|at| frame(0x300, at, &[])));
+    frames.push(frame(0x241, 100, &[0, 0x11]));
+    let found = observe(true, frames);
+    assert_eq!(found[0], Some(Status::Neutral));
+    assert!(found[1..99].iter().all(Option::is_none));
+    assert_eq!(found[99], Some(Status::Good));
+    observe(false, vec![command]);
+    let refused = frame(0x241, 102, &[7, 0x11]);
+    assert_eq!(observe(false, vec![refused]), [Some(Status::Bad)]);
+    observe(false, vec![command]);
+    assert_eq!(observe(true, vec![refused]), [Some(Status::Caution)]);
     session.submit(Operation::Shutdown).unwrap();
     assert!(poll(&mut session).closed);
 }

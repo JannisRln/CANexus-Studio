@@ -595,6 +595,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         xcp: &spec.filters.xcp,
         observers: &spec.filters.observers,
         transfers: Some(&source.transfers),
+        latest: spec.mode == TraceMode::Fixed,
         ..ViewContext::default()
     };
     // `keep_last` selects the highest sequences, which only equals "newest"

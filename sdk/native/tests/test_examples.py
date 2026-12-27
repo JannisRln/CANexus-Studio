@@ -99,6 +99,44 @@ class Examples(unittest.TestCase):
                             self.assertEqual(self.invoke(lib, a, b"trace_view.rows", bad)[0], 1)
                         self.assertEqual(
                             self.invoke(lib, a, b"trace_view.rows", request, capacity=20)[:2], (2, 0))
+                    elif name == "trace-observer":
+                        import json
+                        status, _, reply = self.invoke(lib, a, b"trace_observer.describe")
+                        self.assertEqual(status, 0)
+                        self.assertEqual(json.loads(reply)["title"], "SDK commands")
+
+                        def observe(handle, restart, frames, **options):
+                            chunk = struct.pack("<4sB3x3Q4I9Q", b"CXB2", 1, 0, 0, 0,
+                                                len(frames), 0, len(frames), 0, *([0] * 9))
+                            for sequence, (can_id, data) in enumerate(frames):
+                                chunk += struct.pack(
+                                    "<QI4B4Q2I4B", sequence, 1, 0, 2, 0, 0, 1, 1, 1, 1,
+                                    len(data), can_id, 0, len(data), 0, 0) + data
+                            return self.invoke(lib, handle, b"trace_observer.observe",
+                                               struct.pack("<I", restart) + chunk, **options)
+
+                        def results(handle, restart, frames):
+                            status, _, reply = observe(handle, restart, frames)
+                            self.assertEqual(status, 0)
+                            return [(one["index"], one["name"], one.get("status"))
+                                    for one in json.loads(reply)["frames"]]
+
+                        command, good, bad = ((0x240, b"\x11"), (0x241, b"\x00\x11"),
+                                              (0x241, b"\x07\x11"))
+                        self.assertEqual(
+                            results(a, 1, [(0x100, b""), command, good, good, command, bad]),
+                            [(1, "Command 11", None), (2, "Answer 11", "good"),
+                             (3, "Answer 11", "caution"), (4, "Command 11", None),
+                             (5, "Answer 11", "bad")])
+                        # The command is remembered until the stream is interrupted.
+                        results(a, 0, [command])
+                        self.assertEqual(results(b, 0, [good])[0][2], "caution")
+                        self.assertEqual(results(a, 0, [good])[0][2], "good")
+                        results(a, 0, [command])
+                        self.assertEqual(results(a, 1, [good])[0][2], "caution")
+                        self.assertEqual(observe(a, 2, [good])[0], 1)
+                        self.assertEqual(observe(a, 0, [good] * 65)[0], 1)
+                        self.assertEqual(observe(a, 0, [good], capacity=20)[:2], (2, 0))
                     elif name == "format":
                         status, _, encoded = self.invoke(lib, a, b"format.encode", b"test")
                         self.assertEqual(status, 0)

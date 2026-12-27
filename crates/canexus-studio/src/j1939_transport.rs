@@ -241,6 +241,8 @@ pub(crate) struct TransferLog {
     j1939: Arc<Mutex<Links>>,
     nodes: Nodes,
     pub(crate) uds: crate::uds_capture::Completions,
+    /// What the observers of plugins say about the frames.
+    pub(crate) external: crate::external_observers::Externals,
 }
 
 impl TransferLog {
@@ -373,6 +375,7 @@ impl TransferCollector {
     /// Consumes ordered frames. Call it before views can see them, because a
     /// running filter evaluates each frame only once.
     pub(crate) fn observe(&mut self, events: &[Observed<CanFrame>]) {
+        self.log.external.push(events);
         // 11-bit identifiers alone take the lock only while a transfer waits.
         if !self.pending && !events.iter().any(|event| event.value.id().is_extended()) {
             return;
@@ -418,6 +421,7 @@ impl TransferCollector {
 
     /// Frames are missing at this position.
     pub(crate) fn note_gap(&mut self) {
+        self.log.external.interrupt();
         for route in self.log.nodes.lock().iter_mut() {
             if route.note_loss() {
                 log_interrupted(route, &self.log);
@@ -427,6 +431,7 @@ impl TransferCollector {
 
     /// Forgets transfers in progress and all nodes after a position jump.
     pub(crate) fn restart(&mut self) {
+        self.log.external.interrupt();
         self.log.nodes.lock().clear();
     }
 }

@@ -224,9 +224,10 @@ impl Catalog {
         }
         let declares = |id| manifest.actions.iter().find(|action| action.id == id);
         if declares(DESCRIBE_ACTION).is_none()
-            && declares(super::trace_view::DESCRIBE_ACTION).is_some()
+            && (declares(super::trace_view::DESCRIBE_ACTION).is_some()
+                || declares(super::trace_observer::DESCRIBE_ACTION).is_some())
         {
-            // A plugin may contribute only Trace Views and no panel type.
+            // A plugin may contribute only to the Trace and no panel type.
             return Ok(Self {
                 project,
                 instance,

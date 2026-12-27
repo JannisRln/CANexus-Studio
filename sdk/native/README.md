@@ -10,6 +10,7 @@ example packaging tool).
     python build.py protocol out/org.canexus.sdk.protocol
     python build.py panel out/org.canexus.sdk.panel
     python build.py trace-view out/org.canexus.sdk.trace-view
+    python build.py trace-observer out/org.canexus.sdk.trace-observer
     python build.py format out/org.canexus.sdk.format
     python -m unittest discover -s tests -v
 
@@ -105,6 +106,51 @@ Activating a plugin that declares the capability gives it the displayed frames;
 the user is not asked again. No subscription is opened for a panel plugin.
 See `examples/trace_view_fixture.h`, `cx_trace_rows_open` in
 `include/canexus_trace_view.h` and `trace_rows` in the Rust helper crate.
+
+### Trace observer
+A panel plugin can tell the Trace what frames mean, in the same terms as the
+built-in protocols: a name, a role, a status, optionally a symbol and one line
+of text. The host draws the result and alone chooses the colors: good is green,
+caution is the warning color, bad is red. The user can switch the observer off
+and change its priority in the **Observers** side view of each Trace. Neither
+`panel.describe` nor a Trace View is required.
+
+`trace_observer.describe` (no request, at most 4096 reply bytes) returns:
+
+    {"schema_version":1,"title":"SDK commands","description":"Which frames it knows."}
+
+`trace_observer.observe` needs the `receive_capture` capability (therefore ABI 2
+and an exported `cx_plugin_capture`) and max_request_bytes of at least 8060. Its
+request is a u32 with flags followed by one CXB2 CAN chunk with at most 64
+frames, whose source, generation, subscription and counters are zero. The reply
+lists the frames the plugin knows, by ascending index in the request:
+
+    {"frames":[{"index":3,"name":"Answer 11","role":"response","status":"good",
+     "symbol":"key","text":"Result 0"}]}
+
+- `role`: message, request, response, transport, control, data
+- `status`: neutral (default), good, caution, bad
+- `symbol` (optional): envelope, arrow_right, arrow_left, branch, diamond, check,
+  cross, dots, exclamation, key, pulse, power, clock, flag, memory
+- `name` has at most 96 bytes, `text` (optional) 256, without control characters
+
+A reply with an unknown field or value is rejected as a whole. A `message` with
+neutral status and no symbol only names the frame; the first protocol below then
+gives the color.
+
+The requests pass **every** CAN frame of the measurement or replay in order, so
+the plugin may remember a request and judge the answer that comes later, also in
+a following call. Flag 1 (restart) says that frames are missing before the first
+one or that the position has jumped: forget what you remembered. Judge a frame
+when it arrives; an earlier answer cannot be changed. Capture never waits for a
+plugin. One that falls more than 16384 frames behind misses the oldest ones, and
+the side view shows how many. After three failed calls in a row it is not asked
+again until it is activated anew.
+
+Activating a plugin that declares the capability and both actions gives it all
+these frames; the user is not asked again. It cannot transmit. See
+`examples/trace_observer_fixture.h`, `cx_trace_observe_open` in
+`include/canexus_trace_observer.h` and `trace_observe` in the Rust helper crate.
 
 ### Examples and limitations
 The passive protocol counts CAN ID 0x123 and reads its last first byte.

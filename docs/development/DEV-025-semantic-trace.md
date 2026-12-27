@@ -318,4 +318,18 @@ Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial
 
 Tests: `observer::tests` (Core and UDS), `trace_observers::tests`, `an_observer_chooses_the_symbol_and_the_status_stays_visible`, `without_the_observer_only_the_dbc_describes_a_transfer`. Looked at under Xvfb with an ASC file of UDS frames (dark, 1700 × 950): colors, symbols, tooltip, order, UDS off.
 
-Not yet: external plugins as observers with an example, CANopen, native Windows walkthrough.
+Not yet: CANopen, native Windows walkthrough. Plugins as observers followed on the same day, see below.
+
+## Plugins as observers (2026-12-27)
+
+Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial ([DEV-DEC-104](DECISIONS.md)). A native plugin can name and judge frames like a built-in protocol, for example show an answer in green only if it belongs to the last request. Experimental, not a frozen SDK.
+
+- **Contract** (`canexus_core::plugin_host::trace_observer`): `trace_observer.describe` returns title and description, `trace_observer.observe` takes up to 64 frames and returns name, role, status, optional symbol and text per known frame. Every reply is checked and rejected as a whole. See the [native SDK README](../../sdk/native/README.md#trace-observer).
+- **Way of a frame** (`external_observers.rs`): the capture or replay worker copies it into a ring of 16384 frames, next to the J1939 transfers. The desktop passes up to 1024 frames at a time to the plugin's own worker; displayed plugin columns and clicks of the user go first. Gaps, seeks and loops of a replay reach the plugin as a restart.
+- **Answers** are kept per exact frame, at most 131072 per plugin and 16 MiB of text; the oldest go first. Views, name filter, search, sort and export read them like those of a built-in observer. A name filter or a sort by name runs again when answers arrive, at most once per second.
+- **Side view:** an active plugin appears under its title and can be switched off and moved. A warning says when it is not active, has stopped after three errors in a row, or missed frames.
+- **Fixed mode:** a row keeps the answer to the previous frame of its message until the plugin has judged the new one.
+
+Limits: a plugin activated later starts with the last 16384 frames; play a longer recording again to color it completely. Plugins end with the measurement, so its very last frames can stay without an answer. A minimized window that does not draw passes no frames. A plugin judges a frame once, so it cannot change an earlier one.
+
+SDK: `canexus_trace_observer.h`, C example `trace-observer` and `trace_observe` in the Rust helper crate.
