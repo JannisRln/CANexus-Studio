@@ -534,9 +534,8 @@ fn initial_value(signal: &DbcSignal) -> f64 {
     }
 }
 
-/// Start values of the signals the initial multiplexor values select, and of
-/// all with a start value in the DBC. Others get a value when the user selects
-/// and sets them.
+/// Start values of the signals the initial multiplexor values select. Others
+/// get theirs when the multiplexor selects them ([`select_start_values`]).
 fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
     let values: Vec<f64> = message.signals.iter().map(initial_value).collect();
     let active = message.active_signals(|index| values.get(index).copied());
@@ -545,11 +544,40 @@ fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
         .iter()
         .zip(values)
         .zip(active)
-        .filter(|((signal, value), active)| {
-            (*active || signal.start_value.is_some()) && value.is_finite()
-        })
+        .filter(|((_, value), active)| *active && value.is_finite())
         .map(|((signal, value), _)| (signal.name.clone(), value))
         .collect()
+}
+
+/// Gives signals the multiplexor now selects their start value of the DBC,
+/// unless they have a value. Start values of deselected signals are dropped,
+/// because a row saves a limited number of values.
+fn select_start_values(message: &DbcMessage, values: &mut BTreeMap<String, f64>) {
+    // A start value can itself select further signals. Every pass but the last
+    // adds a value of a selected signal, so this ends.
+    loop {
+        let mut added = false;
+        let active = message.active_signals(|index| {
+            let signal = &message.signals[index];
+            values.get(&signal.name).copied()
+        });
+        for (signal, active) in message.signals.iter().zip(active) {
+            let Some(start) = signal.start_value else {
+                continue;
+            };
+            if active {
+                values.entry(signal.name.clone()).or_insert_with(|| {
+                    added = true;
+                    start
+                });
+            } else if values.get(&signal.name) == Some(&start) {
+                values.remove(&signal.name);
+            }
+        }
+        if !added {
+            break;
+        }
+    }
 }
 
 fn dbc_row(key: &DbcKey, project: &Project<'_>) -> Result<MessageConfig, String> {
@@ -654,18 +682,29 @@ fn apply(
                 Mode::Waveform => SendMode::Waveform,
             };
             row.period_ms = draft.cycle_ms;
+            // Single frames cannot wait or count; a delay would prevent the start.
+            let single = matches!(draft.mode, Mode::OneShot | Mode::OnChange);
+            row.delay_ms = if single { 0 } else { draft.delay_ms };
+            row.repetitions = if single { 0 } else { draft.repetitions };
         }
         Action::SignalValue(id, signal, value) => {
-            let reference = config
-                .messages
-                .iter_mut()
-                .find(|row| row.id == *id)
-                .and_then(|row| row.dbc.as_mut())
-                .ok_or("message has no DBC signals")?;
+            let row = config.messages.iter_mut().find(|row| row.id == *id);
+            let row = row.ok_or("message has no DBC signals")?;
+            let resolved = project.resolve(row);
+            let reference = row.dbc.as_mut().ok_or("message has no DBC signals")?;
             if !value.is_finite() {
                 return Err("signal value must be finite".into());
             }
             reference.signals.insert(signal.clone(), *value);
+            let message = resolved.map(|dbc| dbc.message);
+            let message = message.filter(|message| message.name == reference.message);
+            let is_multiplexor = |message: &DbcMessage| {
+                let mut signals = message.signals.iter();
+                signals.any(|entry| entry.name == *signal && entry.is_multiplexor)
+            };
+            if let Some(message) = message.filter(|message| is_multiplexor(message)) {
+                select_start_values(&message, &mut reference.signals);
+            }
         }
         Action::Duplicate(ids) => {
             room(config, ids.len())?;
@@ -860,14 +899,88 @@ BO_ 300 Offset: 1 E
         };
         // The multiplexor selects B, which has no start value.
         assert_eq!(data(&widget), [1, 0]);
-        // A keeps its start value until the multiplexor selects it.
+        // A gets its start value when the multiplexor selects it.
         let id = widget.config.messages[0].id.clone();
         act(
             &mut widget,
             &project,
-            &Action::SignalValue(id, "Sel".into(), 0.0),
+            &Action::SignalValue(id.clone(), "Sel".into(), 0.0),
         );
         assert_eq!(data(&widget), [0, 5]);
+        // A changed value stays saved while another signal is selected.
+        for (signal, value) in [("A", 6.0), ("Sel", 1.0), ("Sel", 0.0)] {
+            let action = Action::SignalValue(id.clone(), signal.into(), value);
+            act(&mut widget, &project, &action);
+        }
+        assert_eq!(data(&widget), [0, 6]);
+    }
+
+    #[test]
+    fn start_values_reach_signals_of_a_nested_multiplexor() {
+        let text = r#"VERSION ""
+BU_: E
+BO_ 100 Nested: 8 E
+ SG_ Outer M : 0|8@1+ (1,0) [0|0] "" E
+ SG_ Inner m1M : 8|8@1+ (1,0) [0|0] "" E
+ SG_ Leaf m3 : 16|8@1+ (1,0) [0|0] "" E
+SG_MUL_VAL_ 100 Inner Outer 1-1;
+SG_MUL_VAL_ 100 Leaf Inner 3-3;
+BA_DEF_ SG_ "GenSigStartValue" INT 0 0;
+BA_ "GenSigStartValue" SG_ 100 Inner 3;
+BA_ "GenSigStartValue" SG_ 100 Leaf 9;
+"#;
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "bus".into(), None, text, false).unwrap();
+        let message = entry.message(CanId::standard(100).unwrap()).unwrap();
+        let message = &message.message;
+        let mut values = initial_values(message);
+        let outer = |value| BTreeMap::from([("Outer".to_owned(), value)]);
+        assert_eq!(values, outer(0.0));
+        values.insert("Outer".into(), 1.0);
+        select_start_values(message, &mut values);
+        let mut all = outer(1.0);
+        all.extend([("Inner".to_owned(), 3.0), ("Leaf".to_owned(), 9.0)]);
+        assert_eq!(values, all);
+        values.insert("Outer".into(), 0.0);
+        select_start_values(message, &mut values);
+        assert_eq!(values, outer(0.0));
+    }
+
+    #[test]
+    fn a_large_multiplexed_message_with_start_values_can_be_added() {
+        use std::fmt::Write;
+        // 510 signals with long names, one selected by each multiplexor value.
+        let mut text = String::from(
+            "VERSION \"\"\nBU_: E\nBO_ 100 Large: 8 E\n SG_ Sel M : 0|16@1+ (1,0) [0|0] \"\" E\n",
+        );
+        for value in 0..510 {
+            let name = format!("Signal_with_a_long_name_{value:08}");
+            writeln!(text, " SG_ {name} m{value} : 16|16@1+ (1,0) [0|0] \"\" E").unwrap();
+        }
+        text.push_str(
+            "BA_DEF_ SG_ \"GenSigStartValue\" INT 0 0;\nBA_DEF_DEF_ \"GenSigStartValue\" 7;\n",
+        );
+        let mut dbcs = slots(1);
+        let path = Path::new("/p/dbc/bus.dbc").to_path_buf();
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "bus".into(), Some(path), &text, false).unwrap();
+        dbcs[0].entry = Arc::new(entry);
+        let project = project(&dbcs);
+        let mut widget = GeneratorWidget::default();
+        act(
+            &mut widget,
+            &project,
+            &Action::AddDbc(project.choices()[0].key.clone()),
+        );
+        let id = widget.config.messages[0].id.clone();
+        for selected in 7..207_u8 {
+            let action = Action::SignalValue(id.clone(), "Sel".into(), selected.into());
+            act(&mut widget, &project, &action);
+            let row = &widget.config.messages[0];
+            let value = LiveValue::of(row, project.resolve(row).as_ref()).unwrap();
+            assert_eq!(value.frame.data()[..4], [selected, 0, 7, 0]);
+            assert_eq!(row.dbc.as_ref().unwrap().signals.len(), 2);
+        }
     }
 
     #[test]
@@ -917,6 +1030,21 @@ BO_ 300 Offset: 1 E
         assert_eq!(row.group, Some(group));
         assert_eq!(row.payload, [1, 2, 3]);
         assert_eq!(row.repetitions, 0, "cyclic means until stopped");
+        edited.delay_ms = 250;
+        edited.repetitions = 3;
+        let edit = Action::Edit(id.clone(), edited.clone());
+        act(&mut widget, &project, &edit);
+        let shown = draft(&widget, &project, 0).draft;
+        assert_eq!((shown.delay_ms, shown.repetitions), (250, 3));
+        // Another mode has no delay, which would prevent its start.
+        edited.mode = Mode::OneShot;
+        act(
+            &mut widget,
+            &project,
+            &Action::Edit(id.clone(), edited.clone()),
+        );
+        let row = &widget.config.messages[0];
+        assert_eq!((row.delay_ms, row.repetitions), (0, 0));
 
         let saved = widget.config.clone();
         edited.payload = ["00"; 9].join(" ");

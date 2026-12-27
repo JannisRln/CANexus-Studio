@@ -1,12 +1,21 @@
 # Implementation status
 
+## DEV-012 — Generator: start values of large messages, delay and count (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `088a3bc4`. Owned scope: `generator_panel.rs`, table columns in `interactive_generator_ui.rs`. REQ-TX-021, REQ-TX-023.
+- Fixed regression of #587: a multiplexed DBC message with more than 64 start values could not be added, because a row also saved those of signals that were not selected. They are now set when the multiplexor selects the signal.
+- Implemented: columns **Delay ms** and **Count** for cyclic frames. The saved format already had both ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)).
+- Tests: `a_large_multiplexed_message_with_start_values_can_be_added` (failed before the fix), `start_values_reach_signals_of_a_nested_multiplexor`, `row_edits_reach_the_saved_definition_or_change_nothing` extended.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3268 passed, 0 failed, 71 ignored (benchmarks not run). Looked at under Xvfb on the virtual bus (light, compact): a frame with Count 3 ended as "Completed · 3/3"; both columns. The start delay was not measured.
+- Remaining: CI, native Windows check, a DBC file from a Vector tool.
+
 ## DEV-012 / DEV-025 — Minimized widgets show that they send (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `12f0f755`. Owned scope: the minimized-widget toolbar in `project_pages.rs`, job counts in `generator_panel.rs`, `interactive_generator_host.rs`, `send_engine.rs` and `capture.rs`. REQ-UX-028.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `12f0f755`, PR #588, merged as `088a3bc4` with 7 of 7 checks passed on `135802b9`. Owned scope: the minimized-widget toolbar in `project_pages.rs`, job counts in `generator_panel.rs`, `interactive_generator_host.rs`, `send_engine.rs` and `capture.rs`. REQ-UX-028.
 - Implemented: **Sending (n)** next to a minimized Interactive Generator or Transmit widget with active jobs, in the main window and in detached windows.
 - Tests: `a_minimized_widget_that_sends_says_so`, plus job counts in the generator tests of `capture.rs` and `project_pages.rs`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3266 passed, 0 failed, 71 ignored (benchmarks not run). Looked at under Xvfb on the virtual bus (light, compact): two cyclic rows sent while minimized; the state disappeared after **Stop all transmission**. Not seen on screen: Transmit, a detached window, dark theme.
-- Remaining: CI, native Windows check.
+- Remaining: native Windows check.
 
 ## DEV-012 / DEV-011 — DBC start values for transmit rows (2026-12-27)
 

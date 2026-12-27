@@ -690,6 +690,8 @@ pub fn project_message(
             dlc,
             payload,
             cycle_ms: row.period_ms,
+            delay_ms: row.delay_ms,
+            repetitions: row.repetitions,
             mode: match row.mode {
                 SendMode::OneShot => Mode::OneShot,
                 SendMode::Cyclic => Mode::Cyclic,
