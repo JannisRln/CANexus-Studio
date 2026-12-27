@@ -5,7 +5,7 @@
 - In Progress; owner/session: Claude Code session (owner request: every protocol uses the observer interface of the Trace); branch `claude/charming-dijkstra-xjhjuw`; PR #596. Owned scope: `canexus-plugin-canopen/src/observer.rs`, its registration in `trace_observers.rs`, the recognition in `j1939_transport.rs`, updates of name filters in `trace_query_view.rs`. REQ-TRACE-074 partial.
 - Implemented: NMT, SYNC, TIME, EMCY, PDO, SDO and heartbeat have names; a positive SDO response is green, an SDO abort and an EMCY are red ([rules and limits](DEV-025-semantic-trace.md#canopen-as-an-observer-2026-12-27), [DEV-DEC-105](DECISIONS.md)). Only channels that showed CANopen are named.
 - Tests: `observer::tests` in `canexus-plugin-canopen`, `canopen_answers_are_colored_once_the_channel_shows_canopen`, `a_recognized_canopen_channel_updates_a_finished_name_filter`.
-- Local evidence (Linux, 1.100.0): fmt check, project state, the tests of the observer in `canexus-plugin-canopen` and the `trace_query_view` tests passed; workspace Clippy and all workspace tests are still running.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests with all targets 3320 passed, 0 failed, 72 ignored.
 - Looked at under Xvfb with an ASC file (dark): the messages above, a block transfer and UDS on the same channel, in the views Combined and Semantic.
 - Remaining: live measurement on a real CANopen bus, native Windows check.
 
