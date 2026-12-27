@@ -204,13 +204,23 @@ A question first names the faults, the ECU with its NAME, channel, own address a
 - An ECU may delete related data, too. Which data that is depends on the ECU.
 - The layout of DM22 follows public descriptions and was not checked against a real ECU.
 
+## From the Explorer to Diagnostics (2026-12-27)
+
+**Open Diagnostics** at the selected ECU of the Network Explorer shows its faults on the same page. It sends nothing.
+
+1. A Diagnostics widget that already shows this channel and ECU comes to the front.
+2. Otherwise the first Diagnostics widget of the page switches to this ECU. Its own address and list stay.
+3. Without one, a new Diagnostics widget is added. It takes channel and own address from the Explorer.
+
+A minimized widget is docked again. Answers, results and running requests of the J1939 widgets now survive minimizing, changing the page and adding widgets. They end with the widget, the project or the next measurement and are never saved.
+
 ## Acceptance and evidence matrix
 
 | Requirement | Baseline / gap | Required test evidence (not run) |
 |---|---|---|
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
 | 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
-| 004/007 | Both widgets on the common catalog and the shared monitor and their requests present, with tests; open: Open Diagnostics, native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
+| 004/007 | Both widgets on the common catalog and the shared monitor and their requests and Open Diagnostics present, with tests; open: native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
 | 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Requests from the generator and a virtual ECU that answers present, with tests; open: address claim, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
 | 010 | Requests for DM1 and DM2 and clearing with DM3, DM11 and DM22 for one ECU present, with tests on a virtual ECU; open: real ECU | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |

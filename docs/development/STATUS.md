@@ -10,9 +10,19 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, workspace tests (3224 passed, 0 failed, 71 ignored) and project state passed. Used in the app under Xvfb with the simulated ECU: open pointers, drag a field to a plot and a null pointer to a value display, list of target types, status texts, write `fault_list->value` in the Calibration Table. The texts for a changed pointer during a write were not seen on screen.
 - Open: CI, Windows, a real ECU, big-endian and 64-bit targets in the app.
 
+## DEV-046 / DEV-025 — Open Diagnostics from the J1939 Network Explorer (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `44e3f721`. Owned scope: `project_pages/j1939.rs` (new) with its hooks in `project_pages.rs` and `main.rs`, `j1939_widgets.rs`. REQ-J1939-007.
+- Implemented: a button at the selected ECU shows its faults in a Diagnostics widget of the page, or adds one ([rules](DEV-046-j1939-integration.md#from-the-explorer-to-diagnostics-2026-12-27)).
+- Fixed: answers and running requests of the J1939 widgets were lost when a page was rebuilt, for example by minimizing a widget (since #582).
+- Tests: four in `project_pages/j1939.rs` (add and reuse, preferred and hidden widget, missing Explorer, kept and dropped answers), `the_explorer_asks_once_to_open_the_diagnostics_of_the_selected_ecu` (click, nothing sent).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3232 passed, 0 failed, 71 ignored (benchmarks not run). The click test passed 24 of 24 runs with random pauses of 1 s.
+- Looked at under Xvfb (virtual bus, light, compact): the button with a minimized Diagnostics widget, the kept VIN. The icon of the button was changed afterwards and not looked at again. Not seen: a page in its own window.
+- Remaining: CI, native Windows check.
+
 ## DEV-046 / DEV-017 — Clearing J1939 faults (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`, on top of the requests below, same PR #582. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939`, `send_engine/j1939.rs`, `j1939_widgets.rs`, `j1939_widgets/requests.rs`. Rest of work package E; REQ-J1939-010; [DEV-DEC-098](DECISIONS.md).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`, on top of the requests below, PR #582, merged as `44e3f721` with 11 of 11 checks passed on `531b4c94`. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939`, `send_engine/j1939.rs`, `j1939_widgets.rs`, `j1939_widgets/requests.rs`. Rest of work package E; REQ-J1939-010; [DEV-DEC-098](DECISIONS.md).
 - Implemented: J1939 Diagnostics clears all active or previous faults of one ECU (DM11, DM3) or a single one (DM22) after a confirmation, and shows acknowledgement, refusal or a missing answer. The simulated ECU clears its faults ([rules and limits](DEV-046-j1939-integration.md#clearing-faults-2026-12-27)).
 - Limits: one ECU per command; refusal codes of DM22 as numbers.
 - Tests: three more in `canexus-core/tests/j1939_exchange.rs` (bytes and effect, refused addresses and faults, foreign answers), `faults_are_cleared_only_after_the_confirmation` (clicks in the widget, virtual ECU).
@@ -23,7 +33,7 @@
 
 ## DEV-046 / DEV-012 / DEV-017 — Requests from the J1939 widgets (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939` (new), `send_engine/j1939.rs` (new), `j1939_widgets.rs`, `j1939_widgets/requests.rs` (new), the J1939 parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. Work packages D and E in part; REQ-J1939-007/010 (partial), REQ-SIM-003; [DEV-DEC-097](DECISIONS.md).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`, PR #582, merged as `44e3f721`. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939` (new), `send_engine/j1939.rs` (new), `j1939_widgets.rs`, `j1939_widgets/requests.rs` (new), the J1939 parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. Work packages D and E in part; REQ-J1939-007/010 (partial), REQ-SIM-003; [DEV-DEC-097](DECISIONS.md).
 - Implemented: the Network Explorer asks for address claims and for information of one ECU, Diagnostics for DM1 and DM2 of one or all ECUs. The answer, a refusal, silence and an incomplete answer are told apart. Long answers to CANexus alone are received with own flow control (CTS, acknowledgement, abort). A simulated J1939 ECU answers on the virtual bus ([rules and limits](DEV-046-j1939-integration.md#requests-from-the-widgets-2026-12-27)).
 - Limits: no clearing of faults, no address claim, no Open Diagnostics from the Explorer.
 - Tests: `canexus-core/tests/j1939_exchange.rs` (8: answers, blocks, refusals, foreign and early frames, interruption, conflict), three in `send_engine/j1939.rs`, `a_j1939_request_holds_its_grant_and_revocation_withdraws_it`, `a_virtual_measurement_answers_the_requests_of_both_widgets` (widget to worker and back), `identification_is_split_into_its_named_fields`.

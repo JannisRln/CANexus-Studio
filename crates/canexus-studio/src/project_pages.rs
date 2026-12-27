@@ -33,7 +33,7 @@ use crate::{
     capture::Snapshot,
     command_palette,
     generator_panel::GeneratorWidget,
-    j1939_widgets::{J1939View, J1939Widget, DIAGNOSTICS_KIND, NETWORK_KIND},
+    j1939_widgets::{J1939View, J1939Widget, OpenDiagnostics, DIAGNOSTICS_KIND, NETWORK_KIND},
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
@@ -278,6 +278,7 @@ pub(crate) struct Views {
     pub(crate) canopen: CanopenPreferences,
 }
 
+mod j1939;
 mod placement;
 mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
@@ -1379,6 +1380,8 @@ pub(crate) enum PageAction {
     DuplicateWidget(String),
     /// Dock a minimized widget again, where it was when minimized if possible.
     RestoreWidget(String),
+    /// Show J1939 Diagnostics for an ECU on the page of this widget.
+    J1939Diagnostics(String, OpenDiagnostics),
     /// Ask for a widget name or a delete confirmation; changes nothing yet.
     Dialog(WidgetDialog),
 }
@@ -2345,6 +2348,9 @@ pub(crate) struct ProjectPages {
     maximized: Option<Panel>,
     windows: WindowPlacement,
     pub(crate) detached: Vec<DetachedPage>,
+    /// J1939 widgets with their answers by widget ID, while a page is rebuilt
+    /// or the widget is hidden.
+    j1939: HashMap<String, J1939Widget>,
 }
 
 fn capture_projection(
@@ -2499,6 +2505,7 @@ impl ProjectPages {
                 maximized: None,
                 windows,
                 detached,
+                j1939: HashMap::new(),
             },
             projection.layout,
             views,
@@ -2888,6 +2895,8 @@ impl ProjectPages {
                 Err("Create a project page before adding widgets".into())
             };
         }
+        // A widget that left the dock loses its renderer below.
+        self.keep_j1939();
         let (active, mut pages) = self.model.clone().into_parts();
         let root = if self.has_root_pages() {
             let captured = capture_projection(
@@ -3123,6 +3132,7 @@ impl ProjectPages {
         mut windows: WindowPlacement,
         unconfigured: bool,
     ) -> Result<(Layout<Panel>, Views), String> {
+        self.keep_j1939();
         windows.reconcile(&mut model)?;
         let mut slots = self.slots.clone();
         let projection = root_projection(&model, &self.directory, &mut slots)?;
@@ -3143,6 +3153,7 @@ impl ProjectPages {
         self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
+        self.resume_j1939();
         Ok((projection.layout, views))
     }
 
