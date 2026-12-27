@@ -235,6 +235,15 @@ pub struct ResolvedResource {
     pub revision: ResourceRevision,
 }
 
+impl ResolvedResource {
+    /// Whether the file lies outside the folder of the project, so that a
+    /// copy of the project does not contain it (REQ-PROJ-008).
+    #[must_use]
+    pub fn is_outside(&self, instance: &ProjectInstance) -> bool {
+        !self.path.starts_with(instance.context().project_dir())
+    }
+}
+
 /// A successfully opened project. May still carry diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedProject {
