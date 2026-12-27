@@ -1,15 +1,23 @@
 # Implementation status
 
+## DEV-046 / DEV-008 — Filters for J1939 multi-frame messages in Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `71dfb93c`. Owned scope: `trace_signal_filter.rs`, `trace_filter_groups.rs`, `trace_controls.rs`, `trace_signals.rs`, `j1939_transport.rs`, the row menu in `main.rs`. Last part of work package C; REQ-J1939-008.
+- Implemented: the signal filter and Pass/Stop rules cover messages of several frames by their last frame. Their signals can be selected and dragged in Trace ([rules and limits](DEV-046-j1939-integration.md#filters-for-multi-frame-messages-in-trace-2026-12-27)).
+- Tests: `filters_cover_finished_messages_by_their_last_frame` (through the history query), `a_finished_message_is_filtered_by_its_value`, `reassembled_signals_are_dragged_with_the_identifier_of_their_message`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3262 passed, 0 failed, 71 ignored (benchmarks not run).
+- Looked at under Xvfb (imported ASC file made for this test, light, compact, Classic): a signal dragged to Graphics, the same signal as a Pass rule. Not seen on screen: the signal filter field, the menu of the semantic profiles, a live measurement, dark theme.
+- Remaining: CI, native Windows check, a real J1939 DBC and recording.
+
 ## DEV-046 / DEV-011 — Signals of J1939 multi-frame messages in Graphics and Numeric (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3de4f36c`, PR #585; `main` with #584 merged in. Owned scope: `measurement/runtime/transfers.rs` and `protocol_plugin/j1939/route.rs` in `canexus-core/src` (new), the DBC part of `measurement/runtime.rs`, `measurement.rs`, `j1939_transport.rs`, the menus in `trace_signals.rs`, the signal feed in `offline_source.rs`. Rest of work package C; REQ-J1939-008; [DEV-DEC-102](DECISIONS.md).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3de4f36c`, PR #585, merged as `71dfb93c` with 11 of 11 checks passed on `c6c08e21`. Owned scope: `measurement/runtime/transfers.rs` and `protocol_plugin/j1939/route.rs` in `canexus-core/src` (new), the DBC part of `measurement/runtime.rs`, `measurement.rs`, `j1939_transport.rs`, the menus in `trace_signals.rs`, the signal feed in `offline_source.rs`. Rest of work package C; REQ-J1939-008; [DEV-DEC-102](DECISIONS.md).
 - Implemented: the signal decoder joins BAM and RTS/CTS transfers, so signals of long J1939 messages have values in Graphics and Numeric, live and in replay. They are added from the Signal Explorer or from the menu of the last frame in Trace ([rules and limits](DEV-046-j1939-integration.md#signals-of-multi-frame-messages-in-graphics-and-numeric-2026-12-27)).
 - A replay now tells the signal decoder about unreadable records, so that no value is made from the parts of two messages.
-- Limits: not in filters.
 - Tests: eight in `runtime/transfers.rs` (one value per message, several senders, losses in and between deliveries, new dataset, plain DBC, priority of DBCs, destination, both feeds through the decode thread), `a_replay_decodes_the_signals_of_finished_messages_only`, `a_finished_message_has_an_identifier_to_bind`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3242 passed, 0 failed, 71 ignored (benchmarks not run, so the cost of the decoder was not measured).
 - Looked at under Xvfb (imported ASC file made for this test, light, compact): the menu on a signal, the curve in Graphics, no values for incomplete transfers. Not seen on screen: a live measurement, Numeric, the menu of the row, dark theme.
-- Remaining: CI, native Windows check, a real J1939 DBC and recording.
+- Remaining: native Windows check, a real J1939 DBC and recording.
 
 ## DEV-044 / DEV-025 / DEV-029 — Values behind pointers as XCP signals (2026-12-27)
 

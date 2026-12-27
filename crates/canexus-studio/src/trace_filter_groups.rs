@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dbc_library::{ChannelScope, DbcEntry, DbcSlot},
+    j1939_transport::Transfer,
     trace_signal_filter::SignalFilter,
 };
 
@@ -719,7 +720,8 @@ impl FilterGroups {
 struct CompiledRule {
     id: CanId,
     /// DBC and parameter group of a rule bound to a J1939 message; it covers
-    /// every frame that DBC interprets with the message.
+    /// every frame that DBC interprets with the message, and the last frame of
+    /// a message that needs several.
     group: Option<(Arc<DbcEntry>, Pgn)>,
     channel: Option<u32>,
     signal: Option<SignalFilter>,
@@ -763,12 +765,21 @@ impl CompiledRule {
         })
     }
 
-    fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+    fn matches(
+        &self,
+        slots: &[DbcSlot],
+        transfer: Option<&Transfer>,
+        event: &Observed<CanFrame>,
+    ) -> bool {
         let id = event.value.id();
         let covered = match &self.group {
-            Some((entry, _)) => entry
-                .frame_message(id)
-                .is_some_and(|message| message.can_id == self.id),
+            Some((entry, _)) => [
+                transfer.and_then(|transfer| transfer.message_in(entry)),
+                entry.frame_message(id),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|message| message.can_id == self.id),
             None => self.id == id,
         };
         covered
@@ -778,7 +789,7 @@ impl CompiledRule {
             && self
                 .signal
                 .as_ref()
-                .is_none_or(|signal| signal.matches(slots, event))
+                .is_none_or(|signal| signal.matches(slots, transfer, event))
     }
 
     fn undecodable(&self) -> u64 {
@@ -805,14 +816,26 @@ impl RuleIndex {
         self.by_id.is_empty() && self.by_group.is_empty()
     }
 
-    fn any(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+    fn any(
+        &self,
+        slots: &[DbcSlot],
+        transfer: Option<&Transfer>,
+        event: &Observed<CanFrame>,
+    ) -> bool {
         let id = event.value.id();
-        let matches = |rules: &Vec<CompiledRule>| rules.iter().any(|r| r.matches(slots, event));
+        let matches = |rules: &Vec<CompiledRule>| {
+            let mut rules = rules.iter();
+            rules.any(|rule| rule.matches(slots, transfer, event))
+        };
         self.by_id.get(&id).is_some_and(matches)
             || (!self.by_group.is_empty()
-                && Header::decode(id)
-                    .and_then(|header| self.by_group.get(&header.pgn))
-                    .is_some_and(matches))
+                && [
+                    Header::decode(id).map(|header| header.pgn),
+                    transfer.map(Transfer::pgn),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|pgn| self.by_group.get(&pgn).is_some_and(matches)))
     }
 
     fn rules(&self) -> impl Iterator<Item = &CompiledRule> {
@@ -828,8 +851,20 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
-    pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
-        !self.stop.any(slots, event) && (self.pass.is_empty() || self.pass.any(slots, event))
+    /// Whether `event` passes. `transfer` is the J1939 transfer it completes.
+    pub(crate) fn matches(
+        &self,
+        slots: &[DbcSlot],
+        transfer: Option<&Transfer>,
+        event: &Observed<CanFrame>,
+    ) -> bool {
+        !self.stop.any(slots, transfer, event)
+            && (self.pass.is_empty() || self.pass.any(slots, transfer, event))
+    }
+
+    /// Whether a rule can cover a message of several frames.
+    pub(crate) fn has_groups(&self) -> bool {
+        !(self.pass.by_group.is_empty() && self.stop.by_group.is_empty())
     }
 
     pub(crate) fn undecodable(&self) -> u64 {
@@ -859,12 +894,12 @@ mod tests {
             .add_targets(1, FilterKind::Pass, &[Target::frame(&first)])
             .unwrap();
         assert!(!groups.active());
-        assert!(groups.compile(&[]).unwrap().matches(&[], &second));
+        assert!(groups.compile(&[]).unwrap().matches(&[], None, &second));
         groups.groups[0].enabled = true;
         assert!(groups.active());
         let compiled = groups.compile(&[]).unwrap();
-        assert!(compiled.matches(&[], &first));
-        assert!(!compiled.matches(&[], &second));
+        assert!(compiled.matches(&[], None, &first));
+        assert!(!compiled.matches(&[], None, &second));
     }
 
     #[test]
@@ -969,18 +1004,18 @@ mod tests {
         // The Stop list of the second group also hides a match of the first.
         groups.add_targets(two, FilterKind::Stop, &a).unwrap();
         let compiled = groups.compile(&[]).unwrap();
-        assert!(!compiled.matches(&[], &first));
-        assert!(compiled.matches(&[], &second));
+        assert!(!compiled.matches(&[], None, &first));
+        assert!(compiled.matches(&[], None, &second));
         // Disabling a group suspends both of its lists.
         groups.groups[1].enabled = false;
         let compiled = groups.compile(&[]).unwrap();
-        assert!(compiled.matches(&[], &first));
-        assert!(!compiled.matches(&[], &second));
+        assert!(compiled.matches(&[], None, &first));
+        assert!(!compiled.matches(&[], None, &second));
         groups.groups[0].enabled = false;
         groups.groups[1].enabled = true;
-        assert!(!groups.compile(&[]).unwrap().matches(&[], &first));
+        assert!(!groups.compile(&[]).unwrap().matches(&[], None, &first));
         groups.bypass = true;
-        assert!(groups.compile(&[]).unwrap().matches(&[], &first));
+        assert!(groups.compile(&[]).unwrap().matches(&[], None, &first));
         assert!(!groups.groups[0].enabled);
     }
 
@@ -1017,7 +1052,7 @@ mod tests {
             .unwrap();
         assert!(groups.groups[0].pass.is_empty());
         assert_eq!(groups.groups[0].stop, rules);
-        assert!(!groups.compile(&[]).unwrap().matches(&[], &first));
+        assert!(!groups.compile(&[]).unwrap().matches(&[], None, &first));
         // To another group: each rule keeps its list.
         groups
             .move_rules(None, Some(FilterKind::Pass), &keys[..1])
@@ -1101,17 +1136,29 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
 
         let mut event = test_event(1);
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
-        assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
+        assert!(groups
+            .compile(&slots)
+            .unwrap()
+            .matches(&slots, None, &event));
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[1, 42]).unwrap();
-        assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
+        assert!(!groups
+            .compile(&slots)
+            .unwrap()
+            .matches(&slots, None, &event));
         groups.groups[0].pass[0].condition = "> 50".into();
         event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
-        assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
+        assert!(!groups
+            .compile(&slots)
+            .unwrap()
+            .matches(&slots, None, &event));
         groups.groups[0].pass[0].condition = "> 40".into();
-        assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
+        assert!(groups
+            .compile(&slots)
+            .unwrap()
+            .matches(&slots, None, &event));
         assert!(groups.compile(&[]).is_err());
         groups.groups[0].enabled = false;
-        assert!(groups.compile(&[]).unwrap().matches(&[], &event));
+        assert!(groups.compile(&[]).unwrap().matches(&[], None, &event));
     }
 
     #[test]
@@ -1155,7 +1202,7 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
                 frame(0x0CF0_0421, 10),
                 frame(0x18F0_0500, 50),
             ]
-            .map(|event| compiled.matches(&slots, &event))
+            .map(|event| compiled.matches(&slots, None, &event))
         };
         assert_eq!(matched("Eec1", ""), [true, true, true, false]);
         assert_eq!(matched("Eec1.Speed", "> 20"), [true, true, false, false]);
@@ -1167,12 +1214,12 @@ SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
         let mut groups = FilterGroups::default();
         let pass = groups.add_group().unwrap();
         let event = test_event(1);
-        assert!(groups.compile(&[]).unwrap().matches(&[], &event));
+        assert!(groups.compile(&[]).unwrap().matches(&[], None, &event));
         let mut target = Target::frame(&event);
         target.extended = true;
         groups
             .add_targets(pass, FilterKind::Pass, &[target])
             .unwrap();
-        assert!(!groups.compile(&[]).unwrap().matches(&[], &event));
+        assert!(!groups.compile(&[]).unwrap().matches(&[], None, &event));
     }
 }

@@ -27,7 +27,7 @@ use canexus_core::{
 use eframe::egui;
 
 use crate::{
-    dbc_library::{DbcMessageRef, DbcSlot},
+    dbc_library::{DbcEntry, DbcMessageRef, DbcSlot},
     j1939_frames,
     trace_format::ViewContext,
     trace_signals::{self, FrameSignals},
@@ -141,10 +141,12 @@ impl Transfer {
         slots
             .iter()
             .filter(|slot| slot.enabled && slot.scope.applies_to(self.channel))
-            .find_map(|slot| {
-                let found = slot.entry.group_match(self.pgn, self.sender);
-                found.message().map(|message| (slot, message))
-            })
+            .find_map(|slot| self.message_in(&slot.entry).map(|message| (slot, message)))
+    }
+
+    /// The definition of the transferred group in one DBC.
+    pub(crate) fn message_in<'a>(&self, entry: &'a DbcEntry) -> Option<&'a DbcMessageRef> {
+        entry.group_match(self.pgn, self.sender).message()
     }
 
     /// Identifier that stands for the message in a signal binding: that of
@@ -448,6 +450,17 @@ pub(crate) fn shown_transfer(
         .filter(|_| is_j1939_channel(slots, event.channel))
 }
 
+/// The transfer that `event` completes; its message gives the frame its name
+/// and signals.
+pub(crate) fn completed_transfer(
+    transfers: Option<&TransferLog>,
+    event: &Observed<CanFrame>,
+) -> Option<Arc<Transfer>> {
+    transfers?
+        .get(event)
+        .filter(|transfer| transfer.completed_by(event).is_some())
+}
+
 /// Signals of the message that `event` completes, if a DBC defines it.
 pub(crate) fn completed_signals(
     slots: &[DbcSlot],
@@ -470,9 +483,7 @@ pub(crate) fn event_message<'a>(
     transfers: Option<&TransferLog>,
     event: &Observed<CanFrame>,
 ) -> Option<(&'a DbcSlot, &'a DbcMessageRef)> {
-    transfers
-        .and_then(|log| log.get(event))
-        .filter(|transfer| transfer.completed_by(event).is_some())
+    completed_transfer(transfers, event)
         .and_then(|transfer| transfer.message(slots))
         .or_else(|| trace_signals::find_message(slots, event.channel, event.value.id()))
 }

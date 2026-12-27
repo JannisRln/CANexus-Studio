@@ -214,7 +214,7 @@ fn ambiguous_signal_lists_candidates_and_qualification_resolves_it() {
 #[test]
 fn names_resolve_case_insensitively_only_without_an_exact_match() {
     let filter = compile("enginespeed > 1000");
-    assert!(filter.matches(&slots(), &engine(2000, 0)));
+    assert!(filter.matches(&slots(), None, &engine(2000, 0)));
     assert_eq!(filter.resolved.signal, "EngineSpeed");
 }
 
@@ -229,7 +229,7 @@ fn enum_text_must_exist_in_the_value_table() {
 #[test]
 fn numeric_comparisons_use_physical_values() {
     let slots = slots();
-    let check = |text: &str, rpm: u16| compile(text).matches(&slots, &engine(rpm, 0));
+    let check = |text: &str, rpm: u16| compile(text).matches(&slots, None, &engine(rpm, 0));
     assert!(check("EngineSpeed > 1000", 1001));
     assert!(!check("EngineSpeed > 1000", 1000));
     assert!(check("EngineSpeed >= 1000", 1000));
@@ -243,9 +243,9 @@ fn numeric_comparisons_use_physical_values() {
     assert!(!check("EngineSpeed 100..200", 201));
     // Temp raw 100 -> 100 * 0.5 - 10 = 40; scaling and offset apply.
     let motor = frame_event(257, CanFrameFlags::CLASSIC, &[100, 0, 0, 0, 0, 0, 0, 0]);
-    assert!(compile("Motor.Temp 20..80").matches(&slots, &motor));
-    assert!(compile("Temp = 40").matches(&slots, &motor));
-    assert!(!compile("Temp > 40").matches(&slots, &motor));
+    assert!(compile("Motor.Temp 20..80").matches(&slots, None, &motor));
+    assert!(compile("Temp = 40").matches(&slots, None, &motor));
+    assert!(!compile("Temp > 40").matches(&slots, None, &motor));
 }
 
 #[test]
@@ -254,15 +254,15 @@ fn enum_text_matches_value_table_labels() {
     let drive = engine(0, 1);
     let park = engine(0, 0);
     let unlabeled = engine(0, 3);
-    assert!(compile("Gear = \"Drive\"").matches(&slots, &drive));
-    assert!(compile("Gear = drive").matches(&slots, &drive));
-    assert!(!compile("Gear = \"Drive\"").matches(&slots, &park));
-    assert!(compile("Gear != \"Drive\"").matches(&slots, &park));
-    assert!(compile("Gear != \"Drive\"").matches(&slots, &unlabeled));
-    assert!(!compile("Gear = \"Drive\"").matches(&slots, &unlabeled));
-    assert!(compile("Gear = \"Not Available\"").matches(&slots, &engine(0, 2)));
+    assert!(compile("Gear = \"Drive\"").matches(&slots, None, &drive));
+    assert!(compile("Gear = drive").matches(&slots, None, &drive));
+    assert!(!compile("Gear = \"Drive\"").matches(&slots, None, &park));
+    assert!(compile("Gear != \"Drive\"").matches(&slots, None, &park));
+    assert!(compile("Gear != \"Drive\"").matches(&slots, None, &unlabeled));
+    assert!(!compile("Gear = \"Drive\"").matches(&slots, None, &unlabeled));
+    assert!(compile("Gear = \"Not Available\"").matches(&slots, None, &engine(0, 2)));
     // The numeric value of an enum signal compares as well.
-    assert!(compile("Gear = 1").matches(&slots, &drive));
+    assert!(compile("Gear = 1").matches(&slots, None, &drive));
 }
 
 #[test]
@@ -271,18 +271,18 @@ fn rows_of_other_messages_or_unknown_ids_do_not_match() {
     let filter = compile("EngineSpeed >= 0");
     let motor = frame_event(257, CanFrameFlags::CLASSIC, &[0; 8]);
     let unknown = frame_event(999, CanFrameFlags::CLASSIC, &[0; 8]);
-    assert!(!filter.matches(&slots, &motor));
-    assert!(!filter.matches(&slots, &unknown));
+    assert!(!filter.matches(&slots, None, &motor));
+    assert!(!filter.matches(&slots, None, &unknown));
     // `!=` does not turn a missing signal into a match either.
-    assert!(!compile("EngineSpeed != 5").matches(&slots, &motor));
+    assert!(!compile("EngineSpeed != 5").matches(&slots, None, &motor));
     assert_eq!(filter.undecodable(), 0, "other messages are not errors");
     // A disabled DBC or a channel outside its scope finds no message.
     let mut disabled = slots.clone();
     disabled[0].enabled = false;
-    assert!(!filter.matches(&disabled, &engine(1, 0)));
+    assert!(!filter.matches(&disabled, None, &engine(1, 0)));
     let mut scoped = slots.clone();
     scoped[0].scope = ChannelScope::Channel(3);
-    assert!(!filter.matches(&scoped, &engine(1, 0)));
+    assert!(!filter.matches(&scoped, None, &engine(1, 0)));
 }
 
 #[test]
@@ -293,11 +293,11 @@ fn classic_and_fd_frames_decode_alike() {
     payload.extend([0; 4]);
     let fd = frame_event(256, CanFrameFlags::FD, &payload);
     assert!(
-        filter.matches(&slots, &fd),
+        filter.matches(&slots, None, &fd),
         "2000 rpm in a 12-byte FD frame"
     );
-    assert!(filter.matches(&slots, &engine(2000, 0)));
-    assert!(!filter.matches(&slots, &engine(500, 0)));
+    assert!(filter.matches(&slots, None, &engine(2000, 0)));
+    assert!(!filter.matches(&slots, None, &engine(500, 0)));
     assert_eq!(filter.undecodable(), 0);
 }
 
@@ -308,10 +308,13 @@ fn multiplexed_signals_match_only_while_active() {
     let b = compile("B = 14");
     let sel0 = frame_event(512, CanFrameFlags::CLASSIC, &[0, 7, 0, 0]);
     let sel1 = frame_event(512, CanFrameFlags::CLASSIC, &[1, 7, 0, 0]);
-    assert!(a.matches(&slots, &sel0));
-    assert!(!a.matches(&slots, &sel1), "A is inactive when Sel = 1");
-    assert!(b.matches(&slots, &sel1));
-    assert!(!b.matches(&slots, &sel0));
+    assert!(a.matches(&slots, None, &sel0));
+    assert!(
+        !a.matches(&slots, None, &sel1),
+        "A is inactive when Sel = 1"
+    );
+    assert!(b.matches(&slots, None, &sel1));
+    assert!(!b.matches(&slots, None, &sel0));
     assert_eq!(
         a.undecodable() + b.undecodable(),
         0,
@@ -325,7 +328,7 @@ fn decode_errors_do_not_match_and_are_counted() {
     let filter = compile("Gear != \"Park\"");
     // Gear lies at byte 2: a 2-byte payload cannot carry it.
     let short = frame_event(256, CanFrameFlags::CLASSIC, &[1, 0]);
-    assert!(!filter.matches(&slots, &short));
+    assert!(!filter.matches(&slots, None, &short));
     assert_eq!(filter.undecodable(), 1);
     // Remote frames fail as a whole.
     let remote = frame_event(
@@ -336,10 +339,10 @@ fn decode_errors_do_not_match_and_are_counted() {
         },
         &[],
     );
-    assert!(!filter.matches(&slots, &remote));
+    assert!(!filter.matches(&slots, None, &remote));
     assert_eq!(filter.undecodable(), 2);
     // Good rows still match and do not add to the count.
-    assert!(filter.matches(&slots, &engine(0, 1)));
+    assert!(filter.matches(&slots, None, &engine(0, 1)));
     assert_eq!(filter.undecodable(), 2);
 }
 
@@ -372,7 +375,7 @@ fn inclusive_bounds_tolerate_floating_point_scaling() {
         parse(text, &slots)
             .unwrap()
             .unwrap()
-            .matches(&slots, &event)
+            .matches(&slots, None, &event)
     };
     assert!(check("Tenth <= 0.3"));
     assert!(check("Tenth >= 0.3"));
@@ -497,20 +500,20 @@ fn explicit_dbc_filter_is_independent_of_priority_and_channel() {
         .unwrap()
         .unwrap();
 
-    assert!(default.matches(&slots, &raw));
-    assert!(alternate.matches(&slots, &raw));
-    assert!(!other.matches(&slots, &raw));
+    assert!(default.matches(&slots, None, &raw));
+    assert!(alternate.matches(&slots, None, &raw));
+    assert!(!other.matches(&slots, None, &raw));
     let mut channel_one = raw;
     channel_one.channel = ChannelId::new(1);
-    assert!(other.matches(&slots, &channel_one));
-    assert!(!alternate.matches(&slots, &channel_one));
+    assert!(other.matches(&slots, None, &channel_one));
+    assert!(!alternate.matches(&slots, None, &channel_one));
 
     slots.swap(0, 1);
-    assert!(!default.matches(&slots, &raw));
-    assert!(alternate.matches(&slots, &raw));
+    assert!(!default.matches(&slots, None, &raw));
+    assert!(alternate.matches(&slots, None, &raw));
     slots[0].enabled = false;
-    assert!(!alternate.matches(&slots, &raw));
-    assert!(default.matches(&slots, &raw));
+    assert!(!alternate.matches(&slots, None, &raw));
+    assert!(default.matches(&slots, None, &raw));
     assert!(parse("@alternative file.dbc::Value = 20", &slots)
         .unwrap_err()
         .contains("disabled"));
@@ -527,15 +530,15 @@ fn explicit_dbc_filter_rejects_missing_ambiguous_and_stale_sources() {
     assert!(parse_syntax("@primary.dbc Value = 1").is_err());
     let filter = parse("@primary.dbc::Value = 10", &slots).unwrap().unwrap();
     let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10, 0]);
-    assert!(filter.matches(&slots, &raw));
+    assert!(filter.matches(&slots, None, &raw));
 
     let replacement = collision_slots().remove(0);
     slots[0] = replacement.clone();
-    assert!(!filter.matches(&slots, &raw));
+    assert!(!filter.matches(&slots, None, &raw));
     assert!(parse("@primary.dbc::Value = 10", &slots)
         .unwrap()
         .unwrap()
-        .matches(&slots, &raw));
+        .matches(&slots, None, &raw));
     slots.push(replacement);
     assert!(parse("@primary.dbc::Value = 10", &slots)
         .unwrap_err()
@@ -593,11 +596,11 @@ fn exact_filter_never_matches_another_typed_id_with_the_same_names() {
         &[10],
     )
     .unwrap();
-    assert!(filter.matches(&slots, &raw));
-    assert!(!filter.matches(&slots, &other));
-    assert!(!filter.matches(&slots, &extended));
+    assert!(filter.matches(&slots, None, &raw));
+    assert!(!filter.matches(&slots, None, &other));
+    assert!(!filter.matches(&slots, None, &extended));
     assert_eq!(filter.undecodable(), 0);
 
     slots[0] = collision_slots().remove(0);
-    assert!(!filter.matches(&slots, &raw));
+    assert!(!filter.matches(&slots, None, &raw));
 }

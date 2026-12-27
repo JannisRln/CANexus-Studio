@@ -940,11 +940,16 @@ impl TraceFilters {
 
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
+        let joined = self.signal.is_some() || self.groups.as_ref().is_ok_and(Compiled::has_groups);
+        let transfer = joined
+            .then(|| crate::j1939_transport::completed_transfer(ctx.transfers, event))
+            .flatten();
+        let transfer = transfer.as_deref();
         !(self.hide_xcp && crate::xcp_names::carries_xcp(&self.xcp, event))
             && self
                 .groups
                 .as_ref()
-                .is_ok_and(|groups| groups.matches(ctx.dbc, event))
+                .is_ok_and(|groups| groups.matches(ctx.dbc, transfer, event))
             && self
                 .sequence
                 .as_ref()
@@ -984,7 +989,7 @@ impl TraceFilters {
             && self
                 .signal
                 .as_ref()
-                .is_none_or(|filter| filter.matches(ctx.dbc, event))
+                .is_none_or(|filter| filter.matches(ctx.dbc, transfer, event))
             && self.name.as_ref().is_none_or(|needle| {
                 // Looked up per candidate row of the bounded page, and only
                 // while a Name filter is set.

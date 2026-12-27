@@ -3831,9 +3831,12 @@ for candidate in rows.iter().filter(|candidate| {
                                         })
                                         .response
                                         .on_hover_text("Signals of this message in the collapsed Selected summary");
+                                    }
+                                    if let Some((_, message, _)) = trace_signals::bindable_message(dbc, view.transfers, event) {
                                         ui.menu_button("Filter by signal value", |ui| {
-                                            for signal in &signals {
-                                                let text = trace_profile::signal_filter_text(dbc, event, signal);
+                                            for signal in &message.message.signals {
+                                                let signal = signal.name.as_str();
+                                                let text = trace_profile::signal_filter_text(dbc, view.transfers, event, signal);
                                                 let label = text.clone().unwrap_or_else(|| format!("{signal} (unavailable)"));
                                                 if ui
                                                     .add_enabled(text.is_some(), egui::Button::new(label))
