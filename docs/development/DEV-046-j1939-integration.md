@@ -77,7 +77,7 @@ Signals can be added to Graphics and Numeric from the menu of the last frame or 
 
 ## Signals of multi-frame messages in Graphics and Numeric (2026-12-27)
 
-A selected signal of a message that needs several frames gets a value when the transfer is complete, live and in replay ([DEV-DEC-099](DECISIONS.md)). Add it from the Signal Explorer, or in Trace with **Add to Graphics/Numeric** on the last frame or on one of its signals.
+A selected signal of a message that needs several frames gets a value when the transfer is complete, live and in replay ([DEV-DEC-102](DECISIONS.md)). Add it from the Signal Explorer, or in Trace with **Add to Graphics/Numeric** on the last frame or on one of its signals.
 
 | Point | Rule |
 |---|---|
