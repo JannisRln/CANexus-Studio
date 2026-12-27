@@ -80,25 +80,7 @@ impl XcpSignalKey {
         {
             return None;
         }
-        let mut name = symbol.scope.as_ref()?.join("::");
-        if !name.is_empty() {
-            name.push_str("::");
-        }
-        name.push_str(&symbol.root);
-        for step in &symbol.steps {
-            match step {
-                Step::Member { name: member } => {
-                    name.push('.');
-                    name.push_str(member);
-                }
-                Step::Element { ordinals } => {
-                    for index in ordinals {
-                        use std::fmt::Write as _;
-                        let _ = write!(name, "[{index}]");
-                    }
-                }
-            }
-        }
+        let name = symbol.path();
         Some(Self {
             artifact,
             ecu,

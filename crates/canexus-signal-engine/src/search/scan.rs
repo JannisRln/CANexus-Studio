@@ -227,6 +227,8 @@ impl<'a, 'q> Worker<'a, 'q> {
             Access::Static => flags & FLAG_ADDRESS != 0,
             Access::Scalar | Access::Mutable => flags & FLAG_SCALAR != 0,
             Access::Aggregate => flags & FLAG_EXPANDABLE != 0 && flags & FLAG_ADDRESS != 0,
+            // The kind of the values below is not summarized.
+            Access::Pointer => flags & FLAG_ADDRESS != 0,
         }
     }
 
@@ -241,6 +243,7 @@ impl<'a, 'q> Worker<'a, 'q> {
             Access::Scalar => flags & FLAG_SCALAR != 0,
             Access::Mutable => flags & FLAG_SCALAR != 0 && flags & FLAG_READ_ONLY == 0,
             Access::Aggregate => flags & FLAG_EXPANDABLE != 0 && flags & FLAG_ADDRESS != 0,
+            Access::Pointer => flags & FLAG_ADDRESS != 0 && self.ix.is_pointer(t),
         }
     }
 

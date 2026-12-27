@@ -27,7 +27,7 @@ const MAX_QUEUED: usize = 16;
 /// Largest response of a Classic CAN session.
 const MAX_CTO: usize = 8;
 /// Most "busy" answers in a row before a read gives up.
-const MAX_BUSY: u8 = 50;
+pub(super) const MAX_BUSY: u8 = 50;
 
 /// Elements to write with their values, in ascending order.
 pub(crate) type Changes = Arc<[(u32, RawValue)]>;

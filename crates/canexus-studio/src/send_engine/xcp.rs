@@ -23,8 +23,10 @@ use canexus_core::{
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 mod block;
+mod follow;
 mod write;
 pub(crate) use block::{BlockAction, BlockRequest, BlockState, Blocks, Changes};
+pub(crate) use follow::{PointerNote, PointerNotes};
 pub(crate) use write::{WriteRequest, WriteState, Writes};
 const HISTORY: usize = 256;
 const PENDING_MEASUREMENTS: usize = 4096;
@@ -98,7 +100,11 @@ struct LiveList {
 struct Dynamic {
     plan: Arc<DynamicPlan>,
     acquisition: Arc<XcpAcquisition>,
+    /// Lists to configure: those of the plan without signals that have no
+    /// address now.
+    requests: Vec<dynamic_daq::ListRequest>,
     lists: Vec<LiveList>,
+    following: follow::Following,
     output: Output,
     published: bool,
 }
@@ -166,6 +172,11 @@ impl Dynamic {
             let field = bytes
                 .get(offset..end)
                 .ok_or("Truncated dynamic DAQ measurement")?;
+            if self.following.displaced.contains(&entry.signal) {
+                // A value of the object the signal referred to before.
+                offset = end;
+                continue;
+            }
             let index = entry
                 .signal
                 .checked_sub(1)
@@ -352,6 +363,8 @@ pub(crate) struct Status {
     pub writes: Writes,
     /// Latest transfer of each array or data block in this session.
     pub blocks: Blocks,
+    /// Signals behind pointers that are not measured as requested.
+    pub pointers: PointerNotes,
 }
 
 impl Status {
@@ -408,8 +421,8 @@ struct Pending {
     echo: bool,
     reply: Option<Observed<CanFrame>>,
     info: Option<ConnectionInfo>,
-    /// The recording decode context of this acquisition was handed out.
-    context_taken: bool,
+    /// Recording decode contexts of this acquisition.
+    context: follow::Contexts,
     /// The last session on this route ended without a disconnect, so the ECU
     /// may still send its lists.
     recover: Recovery,
@@ -424,12 +437,20 @@ enum Recovery {
     Done,
 }
 
+/// One read of a polling round.
+#[derive(Clone, Copy)]
+enum Read {
+    Pointer(usize),
+    Signal(u64),
+}
+
 /// Progress of the SHORT_UPLOAD rounds of a measuring session.
 #[derive(Default)]
 struct Polling {
     /// Signal of the outstanding read.
     active: Option<u64>,
-    /// Position in the plan's polled signals.
+    /// Position in the pointers, the plan's polled signals and the displaced
+    /// ones.
     cursor: usize,
     /// Start of the current round.
     round: Duration,
@@ -440,18 +461,32 @@ struct Polling {
 }
 
 impl Polling {
-    /// The next signal to read, if one is due.
-    fn next(&mut self, polled: &[u64], now: Duration) -> Option<u64> {
+    /// The next read, if one is due. Pointers go first in every round, so
+    /// that the signals are read at their addresses now.
+    fn next(&mut self, dynamic: &Dynamic, now: Duration) -> Option<Read> {
         if now < self.due {
             return None;
         }
         if self.cursor == 0 {
             self.round = now;
         }
-        while let Some(&id) = polled.get(self.cursor) {
+        let following = &dynamic.following;
+        let pointers = following.pointers.len();
+        let mut signals = dynamic
+            .plan
+            .prepared
+            .polled()
+            .iter()
+            .chain(&following.displaced)
+            .skip(self.cursor.saturating_sub(pointers));
+        if self.cursor < pointers {
             self.cursor += 1;
-            if !self.refused.contains(&id) {
-                return Some(id);
+            return Some(Read::Pointer(self.cursor - 1));
+        }
+        for &id in &mut signals {
+            self.cursor += 1;
+            if !self.refused.contains(&id) && following.reachable(id) {
+                return Some(Read::Signal(id));
             }
         }
         self.cursor = 0;
@@ -500,21 +535,23 @@ impl TxEngine {
     }
 
     /// Captures the decode context of the verified dynamic acquisition once,
-    /// after the actual START transition (DEV-DEC-049). Recordings store it
+    /// after the actual START transition (DEV-DEC-049), and again when a
+    /// signal's pointer changed. Recordings store it
     /// so replay can decode the raw DAQ frames. A capture failure is
     /// returned, never hidden, so a recording cannot claim decodable output.
     pub(crate) fn take_xcp_context(&mut self) -> Option<Result<XcpDaqDecodeContext, ContextError>> {
         let ready = self.xcp.current() && matches!(self.xcp.status.phase, Phase::Measuring { .. });
         let pending = self.xcp.pending.as_mut()?;
-        if !ready || pending.end || pending.context_taken {
+        if !ready || pending.end {
             return None;
         }
         let dynamic = pending.dynamic.as_ref()?;
         let stream = pending.stream.as_ref()?;
         // Polled values have no DAQ frames a recording could decode.
-        if !matches!(pending.probe.mode, Mode::Dynamic(..)) {
+        if dynamic.lists.is_empty() {
             return None;
         }
+        let from_sequence = pending.context.due(stream.start_sequence)?;
         let lists: Vec<_> = dynamic
             .lists
             .iter()
@@ -532,16 +569,17 @@ impl TxEngine {
                 channel: probe.channel,
                 master: probe.master,
                 slave: probe.slave,
-                from_sequence: stream.start_sequence,
+                from_sequence,
                 lists: &lists,
                 byte_order: info.byte_order,
                 resolution: pending.resolution,
                 descriptors: &dynamic.plan.descriptors,
+                moved: &dynamic.following.displaced,
                 build_identity: probe.identity.as_ref().and_then(Expected::build_id),
             }),
             None => Err(ContextError::Timestamp),
         };
-        pending.context_taken = true;
+        pending.context.take();
         Some(context)
     }
 
@@ -659,7 +697,9 @@ impl TxEngine {
                         plan.id,
                         Arc::clone(&plan.descriptors),
                     )),
+                    requests: plan.lists.clone(),
                     lists: Vec::new(),
+                    following: follow::Following::new(&plan.prepared),
                     published: false,
                     plan,
                 })
@@ -763,7 +803,7 @@ impl TxEngine {
             echo: false,
             reply: None,
             info: None,
-            context_taken: false,
+            context: follow::Contexts::default(),
             recover: if self.xcp.abandoned == Some(route(&probe)) {
                 Recovery::Due
             } else {
@@ -1067,6 +1107,18 @@ struct Stream {
 }
 
 impl Stream {
+    /// A measurement whose values are all polled.
+    fn without_lists() -> Self {
+        Self {
+            history: VecDeque::new(),
+            start_sequence: 0,
+            first_pids: Vec::new(),
+            stopped: 0,
+            packets: 0,
+            latest: None,
+        }
+    }
+
     fn phase(&self) -> Phase {
         Phase::Measuring {
             first_pid: self.first_pids.first().copied().unwrap_or_default(),
@@ -1083,6 +1135,8 @@ enum Next {
     Upload,
     /// Read one polled signal.
     Poll(u64),
+    /// Read one pointer.
+    Pointer(canexus_core::xcp::Command),
     /// A checked command of a calibration write or a block transfer.
     Write(canexus_core::xcp::Command),
     /// Read the next EPK chunk with SHORT_UPLOAD.
@@ -1104,6 +1158,18 @@ impl Pending {
         status: &mut Status,
     ) -> Result<Option<Phase>, &'static str> {
         if matches!(status.phase, Phase::Online(_) | Phase::Measuring { .. }) {
+            if let Some(pointer) = self.dynamic.as_ref().and_then(|d| d.following.active) {
+                if self.confirmed && self.reply.is_some() {
+                    let frame = self.reply.take().ok_or("Missing pointer response")?;
+                    self.dispatched = None;
+                    self.echo = false;
+                    self.accept_pointer(pointer, &frame, status)?;
+                } else if now.saturating_sub(self.since) >= RESPONSE_LIMIT {
+                    return Err(self.silence());
+                } else {
+                    return Ok(self.stream.as_ref().map(Stream::phase));
+                }
+            }
             if let Some(id) = self.polling.active {
                 if self.confirmed && self.reply.is_some() {
                     self.finish_poll(id, status)?;
@@ -1146,15 +1212,8 @@ impl Pending {
                     return Ok(self.stream.as_ref().map(Stream::phase));
                 }
                 self.give_turn();
-                let due = self
-                    .dynamic
-                    .as_ref()
-                    .and_then(|d| self.polling.next(d.plan.prepared.polled(), now));
-                if let Some(id) = due {
-                    self.issue(Next::Poll(id), context, scheduler, now)?;
-                    self.polling.active = Some(id);
-                } else {
-                    // No poll is due: the block does not have to wait.
+                if !self.start_read(context, scheduler, now)? {
+                    // No read is due: the block does not have to wait.
                     self.start_block(context, scheduler, now, status)?;
                 }
                 return Ok(self.stream.as_ref().map(Stream::phase));
@@ -1212,11 +1271,53 @@ impl Pending {
             return Ok(None);
         }
         let next = if let Some(reply) = self.reply.take() {
-            self.advance(reply.value, status)?
+            self.advance(reply, status)?
         } else {
             Next::Connect
         };
         self.issue(next, context, scheduler, now)
+    }
+
+    /// Sends the next read of the polling round, if one is due.
+    fn start_read(
+        &mut self,
+        context: Context,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        while let Some(read) = self
+            .dynamic
+            .as_ref()
+            .and_then(|dynamic| self.polling.next(dynamic, now))
+        {
+            match read {
+                Read::Signal(id) => {
+                    self.issue(Next::Poll(id), context, scheduler, now)?;
+                    self.polling.active = Some(id);
+                }
+                Read::Pointer(pointer) => {
+                    let Some(command) = self.pointer_command(pointer)? else {
+                        continue;
+                    };
+                    self.issue(Next::Pointer(command), context, scheduler, now)?;
+                    if let Some(dynamic) = &mut self.dynamic {
+                        dynamic.following.active = Some(pointer);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Specs and event channels of the lists to configure.
+    fn select_lists(&mut self) {
+        if let Some(dynamic) = &self.dynamic {
+            self.lists = dynamic.requests.iter().map(|list| list.spec).collect();
+            self.events = self.lists.iter().map(|list| list.event).collect();
+            self.events.sort_unstable();
+            self.events.dedup();
+        }
     }
 
     fn issue(
@@ -1249,11 +1350,17 @@ impl Pending {
                     .and_then(|(d, expected)| {
                         d.plan
                             .prepared
-                            .poll(&mut self.session, id, evidence(expected, &self.identity))
+                            .poll(
+                                &mut self.session,
+                                id,
+                                &d.following.pointers,
+                                evidence(expected, &self.identity),
+                            )
                             .map_err(|_| "ELF plan incompatible with ECU limits")
                     })?;
                 (Ok(command), Phase::Preparing("Polling"))
             }
+            Next::Pointer(command) => (Ok(command), Phase::Preparing("Reading pointers")),
             Next::Write(command) => (Ok(command), Phase::Preparing("Writing")),
             Next::Epk => (self.epk_chunk(), Phase::Preparing("Reading ECU EPK")),
             Next::Status => (
@@ -1412,10 +1519,18 @@ impl Pending {
             .short_upload(address, extension, u8::try_from(chunk).unwrap_or(0))
     }
 
-    fn advance(&mut self, frame: CanFrame, status: &mut Status) -> Result<Next, &'static str> {
+    fn advance(
+        &mut self,
+        frame: Observed<CanFrame>,
+        status: &mut Status,
+    ) -> Result<Next, &'static str> {
+        if let Some(pointer) = self.dynamic.as_ref().and_then(|d| d.following.active) {
+            self.accept_pointer(pointer, &frame, status)?;
+            return self.start_acquisition(status);
+        }
         let reply = self
             .session
-            .receive(frame.data())
+            .receive(frame.value.data())
             .map_err(|_| "Malformed XCP reply")?;
         match reply {
             Response::Connected(info) if self.recover == Recovery::Due => {
@@ -1504,7 +1619,8 @@ impl Pending {
                     }
                     let result = d.plan.prepared.begin(
                         &mut self.session,
-                        &d.plan.lists,
+                        &d.requests,
+                        &d.following.pointers,
                         evidence(expected, &self.identity),
                         self.probe.allocation_confirmed,
                     );
@@ -1560,6 +1676,11 @@ impl Pending {
                 ));
             }
         }
+        self.start_acquisition(status)
+    }
+
+    /// Continues after the identity check, or after a pointer was read.
+    fn start_acquisition(&mut self, status: &mut Status) -> Result<Next, &'static str> {
         Ok(match self.probe.mode {
             Mode::Check => Next::Disconnect,
             Mode::Session => Next::Stay,
@@ -1568,14 +1689,7 @@ impl Pending {
                     .info
                     .is_some_and(|info| info.granularity == AddressGranularity::Byte) =>
             {
-                self.stream = Some(Stream {
-                    history: VecDeque::new(),
-                    start_sequence: 0,
-                    first_pids: Vec::new(),
-                    stopped: 0,
-                    packets: 0,
-                    latest: None,
-                });
+                self.stream = Some(Stream::without_lists());
                 Next::Stay
             }
             Mode::Poll(_) => refuse(
@@ -1589,7 +1703,15 @@ impl Pending {
                 }) =>
             {
                 if self.dynamic.is_some() {
-                    Next::Control(Control::ProcessorInfo)
+                    match self.resolve_pointers(status)? {
+                        Some(read) => read,
+                        None if self.lists.is_empty() => {
+                            // Nothing has an address yet: like polling only.
+                            self.stream = Some(Stream::without_lists());
+                            Next::Stay
+                        }
+                        None => Next::Control(Control::ProcessorInfo),
+                    }
                 } else {
                     Next::Status
                 }

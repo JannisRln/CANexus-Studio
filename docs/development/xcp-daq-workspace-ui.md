@@ -162,6 +162,64 @@ up to 16,384 elements each are supported. Rows and columns are the dimensions
 in the firmware; axes and units are not known. Choosing another array restarts
 the XCP session of the ECU, which leaves a short gap in its signals.
 
+## Values behind pointers
+
+A value behind a pointer is measured like any other signal (DEV-DEC-100). The
+demo project shows `active_gear->ratio` and `fault_list->next->value` in XCP
+Values. In its firmware, `active_gear` changes while the vehicle drives,
+`knock_map` is null and `idle_hook` points to a function.
+
+1. Open a pointer in the Symbol Explorer. It lists what its type has: the fields
+   of a structure, or the value itself (`*knock_map`). Pointers inside open the
+   same way. This uses only the firmware; the ECU is not read.
+2. Drag a field to a plot or value display, or use **Add to**. Rate, recording
+   and replay work as for other signals. The pointer itself is a value too.
+3. If the program stores another structure than the declared one, choose it under
+   **Points to** in the details. Structures that begin with the declared type
+   come first and are marked. The name then has the cast, for example
+   `((derived_t *)root)->inner.a`.
+
+When the measurement starts, the pointers on the way are read first. An address
+is used only if it is not null, aligned for its type, and completely inside the
+ECU's address ranges. The value is then measured by DAQ at that address. The
+pointers are read again at least every 100 ms:
+
+| Pointer | Value |
+| --- | --- |
+| Unchanged | Measured by DAQ at its rate |
+| Changed | Read every 100 ms at the new address, until DAQ is restarted |
+| Null, misaligned, outside the ranges or refused by the ECU | None, until the pointer is valid again |
+
+To change a value, drag it to a [Calibration Table](#calibration-table) and
+write it there like any other parameter. Right before, the pointers are read
+again. If one changed since you requested the write, or is invalid, nothing is
+sent and the State column says so. The value must be in writable memory and not
+declared `const`. After the write, the pointers are checked once more: if one
+changed in this short time, the row says that the value may be in the previous
+object.
+
+The ECU menu in the status bar names the signals of the last two table rows and the
+reason. The other signals are not affected.
+
+An address in a pointer is one of the program, as in the ELF. The address ranges
+of the ECU setup translate it, so they must also cover what is pointed to.
+
+Limits:
+
+- After a pointer changed, samples can come from the old object until the next
+  check, normally up to 100 ms. Pointers that change all the time are better
+  not measured this way.
+- A pointer itself is not written, nor are enumerations and whole arrays behind
+  pointers.
+- A way has at most 8 pointers, an ECU at most 64 different ones.
+- C does not say how many elements a pointer to an array has. One is shown.
+- The search finds pointers, not the fields behind them. Open the pointer first.
+  At most 512 rows behind pointers are listed, and 64 elements per array.
+- Dragging a structure leaves out the pointers in it.
+- On Classic CAN, 64-bit pointers cannot be read.
+- `void *`, functions and types that the firmware only declares cannot be opened.
+- **Save Project** closes the opened pointers in the explorer.
+
 ## Remaining production gates
 
 Concurrent multi-ECU sessions, automatic event enumeration, multiple

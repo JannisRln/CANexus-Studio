@@ -185,6 +185,7 @@ fn ranked_pages_equal_exhaustive_reference() {
         Access::Scalar,
         Access::Mutable,
         Access::Aggregate,
+        Access::Pointer,
     ];
     let configs = [(1, 0, 25), (4, 0, 7), (3, 5, 40)];
     let mut case = 0usize;
@@ -202,7 +203,7 @@ fn ranked_pages_equal_exhaustive_reference() {
                 for step in 0..2 {
                     case += 1;
                     let mut request = SearchQuery::new(text, &fields);
-                    request.access = accesses[(case + step) % 4];
+                    request.access = accesses[(case + step) % accesses.len()];
                     let (threads, offset, limit) = configs[case % 3];
                     let options = SearchOptions {
                         threads,

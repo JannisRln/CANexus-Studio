@@ -313,6 +313,14 @@ impl Codec {
         self.kind
     }
 
+    /// Encoding of a plain pointer: an unsigned address of the program.
+    pub fn for_address(catalog: &Catalog<'_>, byte_size: u64) -> Result<Self, CodecError> {
+        Ok(Self::new(
+            ScalarType::Unsigned(Width::from_bytes(byte_size)?),
+            catalog.byte_order(),
+        ))
+    }
+
     #[must_use]
     pub const fn order(self) -> ByteOrder {
         self.order

@@ -164,7 +164,7 @@ impl RecordingTap {
         }
     }
 
-    fn daq_contexts(&self) -> (Vec<Arc<XcpDaqDecodeContext>>, Option<String>) {
+    pub(crate) fn daq_contexts(&self) -> (Vec<Arc<XcpDaqDecodeContext>>, Option<String>) {
         let slot = lock(&self.daq_contexts);
         (slot.contexts.clone(), slot.error.clone())
     }
