@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use canexus_core::{
     can::CanId,
+    dbc::import::MAX_SIGNALS_PER_MESSAGE,
     protocol_plugin::j1939::{request::Request, Pgn},
 };
 use serde::{Deserialize, Serialize};
@@ -505,7 +506,7 @@ impl MessageConfig {
         if let Some(dbc) = &self.dbc {
             if !portable_path(&dbc.path)
                 || !valid_name(&dbc.message)
-                || dbc.signals.len() > 64
+                || dbc.signals.len() > MAX_SIGNALS_PER_MESSAGE
                 || dbc
                     .signals
                     .iter()
