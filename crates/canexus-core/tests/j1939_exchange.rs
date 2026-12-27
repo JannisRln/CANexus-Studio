@@ -4,8 +4,10 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::j1939::{
-        control::Answer,
-        exchange::{BeginError, Exchange, Failure, Reply, Report, ANSWER_TIMEOUT, PACKET_TIMEOUT},
+        control::{Answer, FaultList},
+        exchange::{
+            BeginError, Clear, Exchange, Failure, Reply, Report, ANSWER_TIMEOUT, PACKET_TIMEOUT,
+        },
         request::{Request, GLOBAL_ADDRESS, NULL_ADDRESS},
         sim::SimulatedEcu,
         Name, Pgn,
@@ -47,8 +49,17 @@ struct Bench {
 
 impl Bench {
     fn new(pgn: u32, destination: u8) -> Self {
+        Self::with(Exchange::begin(ChannelId::new(0), request(pgn, destination)).unwrap())
+    }
+
+    fn clear(clear: Clear) -> Self {
+        let request = request(clear.pgn().raw(), 0);
+        Self::with(Exchange::begin_clear(ChannelId::new(0), request, clear).unwrap())
+    }
+
+    fn with(exchange: Exchange) -> Self {
         Self {
-            exchange: Exchange::begin(ChannelId::new(0), request(pgn, destination)).unwrap(),
+            exchange,
             now: 0,
             sequence: 0,
             sent: Vec::new(),
@@ -291,4 +302,104 @@ fn a_missing_echo_a_conflict_and_the_host_end_the_request() {
     bench.exchange.cancel("stopped");
     assert!(bench.send().is_empty());
     assert_eq!(bench.result(), Err(Failure::Cancelled("stopped".into())));
+}
+
+/// Bytes after the lamps of the DM1 or DM2 that `ecu` sends now.
+fn records(ecu: &mut [SimulatedEcu], pgn: u32) -> Vec<u8> {
+    match Bench::new(pgn, 0).run(ecu).result {
+        Ok(Reply::Payload(data)) => data[2..].to_vec(),
+        result => panic!("{result:?}"),
+    }
+}
+
+#[test]
+fn clearing_is_acknowledged_and_changes_only_the_named_faults() {
+    use FaultList::{Active, PreviouslyActive};
+    let mut ecu = [SimulatedEcu::new(0, NAME)];
+    let one = |list, spn, fmi| Clear::Fault { list, spn, fmi };
+
+    // SPN 520192 (0x7F000) needs all 19 bits.
+    let mut bench = Bench::clear(one(PreviouslyActive, 520_192, 3));
+    let report = bench.run(&mut ecu);
+    assert_eq!(report.result, Ok(Reply::Acknowledged));
+    assert_eq!(report.clear, Some(one(PreviouslyActive, 520_192, 3)));
+    assert_eq!(
+        bench.sent,
+        [vec![0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0xf0, 0xe3]]
+    );
+    assert_eq!(records(&mut ecu, 0xfecb), [190, 0, 2, 1, 0xff, 0xff]);
+    // It is gone, and it was never active.
+    for list in [PreviouslyActive, Active] {
+        let report = Bench::clear(one(list, 520_192, 3)).run(&mut ecu);
+        assert_eq!(report.result, Err(Failure::ClearRefused(2)));
+    }
+
+    let mut bench = Bench::clear(Clear::All(PreviouslyActive));
+    assert_eq!(bench.run(&mut ecu).result, Ok(Reply::Acknowledged));
+    assert_eq!(bench.sent, [vec![0xcc, 0xfe, 0]]);
+    assert_eq!(records(&mut ecu, 0xfecb), [0, 0, 0, 0, 0xff, 0xff]);
+    assert_eq!(records(&mut ecu, 0xfeca), [100, 0, 1, 5, 0xff, 0xff]);
+    let mut bench = Bench::clear(Clear::All(Active));
+    assert_eq!(bench.run(&mut ecu).result, Ok(Reply::Acknowledged));
+    assert_eq!(bench.sent, [vec![0xd3, 0xfe, 0]]);
+    assert_eq!(records(&mut ecu, 0xfeca), [0, 0, 0, 0, 0xff, 0xff]);
+}
+
+#[test]
+fn clearing_needs_one_ecu_and_a_real_fault() {
+    let begin = |request, clear| Exchange::begin_clear(ChannelId::new(0), request, clear).err();
+    let all = Clear::All(FaultList::Active);
+    assert!(matches!(
+        begin(request(0xfed3, GLOBAL_ADDRESS), all),
+        Some(BeginError::Request(_))
+    ));
+    // The other list, or a harmless group.
+    for pgn in [0xfecc, 0xfeca] {
+        assert!(matches!(
+            begin(request(pgn, 0), all),
+            Some(BeginError::NotReadOnly(_))
+        ));
+    }
+    for (spn, fmi) in [(0x8_0000, 0), (0, 32)] {
+        let list = FaultList::Active;
+        assert_eq!(
+            begin(request(0xc300, 0), Clear::Fault { list, spn, fmi }),
+            Some(BeginError::InvalidFault)
+        );
+    }
+}
+
+#[test]
+fn only_the_answer_to_this_fault_counts() {
+    let mut bench = Bench::clear(Clear::Fault {
+        list: FaultList::Active,
+        spn: 100,
+        fmi: 1,
+    });
+    bench.send();
+    let answer = [0x12, 0xff, 0xff, 0xff, 0xff, 100, 0, 1];
+    // Another SPN, FMI, list, tester and ECU.
+    for (index, value) in [(5, 101), (7, 2), (0, 0x02)] {
+        let mut other = answer;
+        other[index] = value;
+        bench.receive(0x18c3_f900, &other);
+    }
+    bench.receive(0x18c3_2100, &answer);
+    bench.receive(0x18c3_f903, &answer);
+    // A refusal of another group; a fault list is no answer either.
+    bench.receive(0x18e8_ff00, &[1, 0xff, 0xff, 0xff, OWN, 0xd3, 0xfe, 0]);
+    bench.receive(0x18fe_ca00, &[0, 0xff, 0, 0, 0, 0, 0xff, 0xff]);
+    assert!(bench.exchange.report().is_none());
+    bench.receive(0x18c3_f900, &answer);
+    assert_eq!(bench.result(), Ok(Reply::Acknowledged));
+
+    // An ECU without DM22 refuses the group.
+    let mut bench = Bench::clear(Clear::Fault {
+        list: FaultList::Active,
+        spn: 100,
+        fmi: 1,
+    });
+    bench.send();
+    bench.receive(0x18e8_ff00, &[1, 0xff, 0xff, 0xff, OWN, 0, 0xc3, 0]);
+    assert_eq!(bench.result(), Err(Failure::Refused(Answer::Negative)));
 }

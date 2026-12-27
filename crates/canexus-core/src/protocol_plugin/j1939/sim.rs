@@ -1,14 +1,16 @@
 //! Simulated J1939 ECU, frame by frame (REQ-SIM-003).
 //!
 //! It only answers requests: its address claim, fault lists, vehicle and
-//! component identification. It refuses other groups. The host supplies time,
+//! component identification. It clears its faults on DM3, DM11 and DM22 and
+//! refuses other groups. The host supplies time,
 //! delivers the frames of the bus and sends what [`SimulatedEcu::poll`]
 //! returns. It never opens a device.
 
 use super::{
-    control::{interpret, Control},
+    control::{interpret, Control, FaultList},
     request::GLOBAL_ADDRESS,
-    Header, Name, Pgn, ADDRESS_CLAIM, CONTROL_TIMEOUT, DM1, DM2, REQUEST, TP_CM, TP_DT,
+    Header, Name, Pgn, ADDRESS_CLAIM, CONTROL_TIMEOUT, DM1, DM11, DM2, DM22, DM3, REQUEST, TP_CM,
+    TP_DT,
 };
 use crate::can::{CanFrame, CanFrameFlags};
 use std::{collections::VecDeque, time::Duration};
@@ -31,10 +33,37 @@ struct Sending {
     last: Duration,
 }
 
+/// DM22 code for a fault that is not in the list.
+const UNKNOWN_FAULT: u8 = 2;
+
+struct Fault {
+    spn: u32,
+    fmi: u8,
+    occurrences: u8,
+}
+
+/// Lamps and records of DM1 or DM2, padded to a frame if they fit in one.
+fn fault_list(lamps: u8, faults: &[Fault]) -> Vec<u8> {
+    let mut data = vec![if faults.is_empty() { 0 } else { lamps }, 0xff];
+    for fault in faults {
+        let [low, middle, high, _] = fault.spn.to_le_bytes();
+        data.extend([low, middle, high << 5 | fault.fmi, fault.occurrences]);
+    }
+    if faults.is_empty() {
+        data.extend([0; 4]);
+    }
+    if data.len() < 8 {
+        data.resize(8, 0xff);
+    }
+    data
+}
+
 /// See the module documentation.
 pub struct SimulatedEcu {
     address: u8,
     name: Name,
+    active: Vec<Fault>,
+    previous: Vec<Fault>,
     queue: VecDeque<(Duration, CanFrame)>,
     /// Directed multi-frame answer.
     sending: Option<Sending>,
@@ -54,6 +83,23 @@ impl SimulatedEcu {
         Self {
             address,
             name,
+            active: vec![Fault {
+                spn: 100,
+                fmi: 1,
+                occurrences: 5,
+            }],
+            previous: vec![
+                Fault {
+                    spn: 190,
+                    fmi: 2,
+                    occurrences: 1,
+                },
+                Fault {
+                    spn: 520_192,
+                    fmi: 3,
+                    occurrences: 2,
+                },
+            ],
             queue: VecDeque::new(),
             sending: None,
         }
@@ -62,10 +108,9 @@ impl SimulatedEcu {
     fn answer(&self, pgn: Pgn) -> Option<Vec<u8>> {
         Some(match pgn.raw() {
             ADDRESS_CLAIM => self.name.0.to_le_bytes().to_vec(),
-            // Amber lamp, SPN 100, FMI 1, five occurrences.
-            DM1 => vec![0x04, 0xff, 100, 0, 1, 5, 0xff, 0xff],
-            // SPN 190, FMI 2 and SPN 520192, FMI 3.
-            DM2 => vec![0, 0xff, 190, 0, 2, 1, 0, 0xf0, 0xe3, 2],
+            // The amber lamp is on.
+            DM1 => fault_list(0x04, &self.active),
+            DM2 => fault_list(0, &self.previous),
             VEHICLE_IDENTIFICATION => b"WCNX0DEMO00000001*".to_vec(),
             COMPONENT_IDENTIFICATION => b"CNX*DEMO ECU*0001**".to_vec(),
             _ => return None,
@@ -105,6 +150,20 @@ impl SimulatedEcu {
             Some(Ok(Control::Request(pgn))) if header.pgn.raw() == REQUEST => {
                 self.request(pgn, header.source, directed, now);
             }
+            Some(Ok(Control::ClearFault { list, fault })) if directed => {
+                let faults = self.faults(list);
+                let before = faults.len();
+                faults.retain(|known| (known.spn, known.fmi) != (fault.spn, fault.fmi));
+                let found = faults.len() < before;
+                let mut answer = [0xff; 8];
+                answer.copy_from_slice(frame.data());
+                // The low half of the first byte tells the answer.
+                answer[0] = answer[0] & 0xf0 | if found { 2 } else { 3 };
+                if !found {
+                    answer[1] = UNKNOWN_FAULT;
+                }
+                self.push(now + LATENCY, DM22, header.source, answer);
+            }
             Some(Ok(Control::ClearToSend { pgn, packets, next })) if directed => {
                 self.send_block(header.source, pgn, packets, next, now);
             }
@@ -117,6 +176,13 @@ impl SimulatedEcu {
         }
     }
 
+    fn faults(&mut self, list: FaultList) -> &mut Vec<Fault> {
+        match list {
+            FaultList::Active => &mut self.active,
+            FaultList::PreviouslyActive => &mut self.previous,
+        }
+    }
+
     fn is_sending(&self, peer: u8, pgn: Pgn) -> bool {
         self.sending
             .as_ref()
@@ -126,6 +192,19 @@ impl SimulatedEcu {
     fn request(&mut self, pgn: Pgn, peer: u8, directed: bool, now: Duration) {
         let due = now + LATENCY;
         let [low, middle, high, _] = pgn.raw().to_le_bytes();
+        let cleared = match pgn.raw() {
+            DM11 => Some(FaultList::Active),
+            DM3 => Some(FaultList::PreviouslyActive),
+            _ => None,
+        };
+        if let Some(list) = cleared {
+            self.faults(list).clear();
+            if directed {
+                let accepted = [0, 0xff, 0xff, 0xff, peer, low, middle, high];
+                self.push(due, ACKNOWLEDGEMENT, GLOBAL_ADDRESS, accepted);
+            }
+            return;
+        }
         let Some(payload) = self.answer(pgn) else {
             // A request to all ECUs is never refused.
             if directed {

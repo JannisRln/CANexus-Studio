@@ -4,23 +4,25 @@
 //! transmits it (see [`crate::send_engine::j1939`]). Fault lists and address
 //! claims appear in the widgets because they were observed on the bus, not
 //! because an answer was reported here. Other answers are kept per widget
-//! until the next measurement.
+//! until the next measurement. Clearing faults needs a confirmation that names
+//! everything it affects; an accepted command changes no list that is shown.
 
-use super::{table_time, StatusKind};
+use super::{ecu_text, table_time, StatusKind};
 use crate::{
     capture::{Snapshot, TxLink},
     send_engine::{
         j1939::{Outcome, Request as BusRequest},
         TxCommand,
     },
+    toolbar_icons::ToolbarIcon,
 };
 use canexus_core::{
     event::ChannelId,
     protocol_plugin::j1939::{
-        control::Answer,
-        exchange::{Failure, Reply, Report, ANSWER_TIMEOUT},
+        control::{Answer, FaultList},
+        exchange::{Clear, Failure, Reply, Report, ANSWER_TIMEOUT},
         request::{Request, DEFAULT_PRIORITY, GLOBAL_ADDRESS},
-        Monitor, Pgn,
+        Claim, Monitor, Name, Pgn,
     },
     time::EventTimestamp,
 };
@@ -41,6 +43,7 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 struct Waiting {
     ticket: u64,
     request: Request,
+    clear: Option<Clear>,
     /// The measurement of the request; it can end first.
     link: TxLink,
 }
@@ -54,6 +57,15 @@ struct Stored {
     fields: Vec<(&'static str, String)>,
 }
 
+/// Clearing that the user has to confirm.
+#[derive(Clone, Copy)]
+struct Confirmation {
+    target: Target,
+    clear: Clear,
+    /// ECU behind the address when the dialog was opened.
+    name: Option<Name>,
+}
+
 /// Requests of one widget. Nothing of it is saved.
 #[derive(Clone)]
 pub(super) struct Requests {
@@ -61,6 +73,7 @@ pub(super) struct Requests {
     waiting: Option<Waiting>,
     notice: Option<(StatusKind, String)>,
     answers: Vec<Stored>,
+    confirmation: Option<Confirmation>,
     /// Group chosen for the selected ECU.
     group: Pgn,
 }
@@ -72,6 +85,7 @@ impl Default for Requests {
             waiting: None,
             notice: None,
             answers: Vec::new(),
+            confirmation: None,
             group: pgn(VEHICLE_IDENTIFICATION),
         }
     }
@@ -94,6 +108,16 @@ fn pgn(value: u32) -> Pgn {
 fn group_name(pgn: Pgn) -> String {
     pgn.standard_name()
         .map_or_else(|| format!("PGN 0x{:04X}", pgn.raw()), str::to_owned)
+}
+
+/// Last address claim of the ECU that `target` is for.
+fn claim(snapshot: &Snapshot, target: Target) -> Option<Claim> {
+    snapshot
+        .transfers
+        .with_nodes(ChannelId::new(target.channel), |monitor| {
+            monitor.claim(target.ecu)
+        })
+        .flatten()
 }
 
 fn address_text(address: u8) -> String {
@@ -132,8 +156,64 @@ fn fields(pgn: Pgn, payload: &[u8]) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// "all active faults" or "the active fault SPN 100, FMI 1".
+fn clear_text(clear: Clear) -> String {
+    let list_name = |list| match list {
+        FaultList::Active => "active",
+        FaultList::PreviouslyActive => "previous",
+    };
+    match clear {
+        Clear::All(list) => format!("all {} faults", list_name(list)),
+        Clear::Fault { list, spn, fmi } => {
+            format!("the {} fault SPN {spn}, FMI {fmi}", list_name(list))
+        }
+    }
+}
+
+/// Result line of clearing. It never says that a list is empty.
+fn describe_clear(report: &Report, clear: Clear) -> (StatusKind, String) {
+    let ecu = address_text(report.request.destination);
+    let faults = clear_text(clear);
+    let request = match clear {
+        Clear::All(FaultList::Active)
+        | Clear::Fault {
+            list: FaultList::Active,
+            ..
+        } => "DM1",
+        _ => "DM2",
+    };
+    let failure = match &report.result {
+        Ok(_) => {
+            return (
+                StatusKind::Success,
+                format!("{ecu} accepted clearing {faults}. Request {request} for the new list."),
+            )
+        }
+        Err(failure) => failure,
+    };
+    let refused = |reason: &str| format!("{ecu} did not clear {faults}: {reason}");
+    let text = match failure {
+        Failure::Refused(Answer::AccessDenied) => refused("access denied"),
+        Failure::Refused(Answer::CannotRespond) => refused("busy"),
+        Failure::Refused(_) => refused("not supported or not possible now"),
+        Failure::ClearRefused(code) => refused(&format!("refused with code {code}")),
+        Failure::NotOnBus | Failure::Send(_) => {
+            format!("The command to clear {faults} was not sent")
+        }
+        // The command was on its way; only a new list can tell.
+        _ => format!(
+            "No confirmation from {ecu} for clearing {faults}. It may have been done; \
+             request {request} for the current list."
+        ),
+    };
+    (StatusKind::Error, text)
+}
+
 /// Result line of a finished request.
 fn describe(report: &Report) -> (StatusKind, String) {
+    if let Some(clear) = report.clear {
+        return describe_clear(report, clear);
+    }
     let ecu = address_text(report.request.destination);
     let group = group_name(report.request.pgn);
     let failure = match &report.result {
@@ -167,6 +247,7 @@ fn describe(report: &Report) -> (StatusKind, String) {
         Failure::Incomplete { received, length } => {
             format!("The answer of {ecu} stopped after {received} of {length} bytes ({group})")
         }
+        Failure::ClearRefused(code) => format!("{ecu} refused with code {code}"),
         Failure::Aborted(code) => format!("{ecu} aborted its answer with code {code} ({group})"),
         Failure::AddressConflict => format!(
             "Another node sends with the own address {}. Choose another own address.",
@@ -185,6 +266,8 @@ impl Requests {
         if self.epoch != snapshot.epoch {
             self.epoch = snapshot.epoch;
             self.answers.clear();
+            // A confirmation is valid for one measurement only.
+            self.confirmation = None;
             if self.waiting.is_none() {
                 self.notice = None;
             }
@@ -305,6 +388,10 @@ impl Requests {
     }
 
     pub(super) fn send(&mut self, tx: &TxLink, target: Target, pgn: Pgn) {
+        self.transmit(tx, target, pgn, None);
+    }
+
+    fn transmit(&mut self, tx: &TxLink, target: Target, pgn: Pgn, clear: Option<Clear>) {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let request = Request {
             pgn,
@@ -316,6 +403,7 @@ impl Requests {
             ticket,
             channel: ChannelId::new(target.channel),
             request,
+            clear,
         }));
         match sent {
             Ok(()) => {
@@ -323,6 +411,7 @@ impl Requests {
                 self.waiting = Some(Waiting {
                     ticket,
                     request,
+                    clear,
                     link: tx.clone(),
                 });
             }
@@ -335,10 +424,122 @@ impl Requests {
         }
     }
 
+    /// A button that opens the confirmation for clearing faults of one ECU.
+    pub(super) fn clear_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        snapshot: &Snapshot,
+        tx: Option<&TxLink>,
+        target: Target,
+        clear: Clear,
+    ) {
+        let problem = self.problem(snapshot, tx, target);
+        let response = ds::icon_button(
+            ui,
+            ButtonKind::Quiet,
+            ToolbarIcon::Delete,
+            label,
+            problem.is_none(),
+        );
+        let clicked = response.clicked();
+        if let Some(reason) = problem {
+            response.on_disabled_hover_text(reason);
+            return;
+        }
+        response.on_hover_text(format!(
+            "Clear {} of {}. Asks before anything is sent.",
+            clear_text(clear),
+            address_text(target.ecu)
+        ));
+        if clicked {
+            self.ask_to_clear(snapshot, target, clear);
+        }
+    }
+
+    pub(super) fn ask_to_clear(&mut self, snapshot: &Snapshot, target: Target, clear: Clear) {
+        self.confirmation = Some(Confirmation {
+            target,
+            clear,
+            name: claim(snapshot, target).map(|claim| claim.name),
+        });
+    }
+
+    /// Draws the open confirmation and sends the command once it is given.
+    pub(super) fn confirm(&mut self, ui: &egui::Ui, snapshot: &Snapshot, tx: Option<&TxLink>) {
+        let Some(Confirmation {
+            target,
+            clear,
+            name,
+        }) = self.confirmation
+        else {
+            return;
+        };
+        let claim = claim(snapshot, target);
+        let problem = if claim.map(|claim| claim.name) == name {
+            self.problem(snapshot, tx, target)
+        } else {
+            Some("This address was claimed meanwhile. Check the ECU and ask again.".to_owned())
+        };
+        let ecu = match claim {
+            Some(claim) if claim.contested => "several ECUs claimed this address".to_owned(),
+            Some(claim) => ecu_text(claim.name),
+            None => "unknown, no address claim seen".to_owned(),
+        };
+        let faults = clear_text(clear);
+        let title = format!("Clear {faults}?");
+        let id = ui.scope_id().with("j1939-clear");
+        let response = ds::dialog(ui.ctx(), id, &title, |ui| {
+            ui.set_max_width(440.0);
+            ds::property_grid(ui, "j1939-clear-scope", |ui| {
+                for (label, value) in [
+                    ("ECU", format!("{} \u{b7} {ecu}", address_text(target.ecu))),
+                    ("Channel", format!("CAN {}", target.channel + 1)),
+                    ("Own address", address_text(target.own)),
+                    ("Message", group_name(clear.pgn())),
+                ] {
+                    ui.label(label);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+            ui.label("The ECU deletes this information and possibly related data. This cannot be undone.");
+            if let Some(problem) = &problem {
+                ds::status(ui, StatusKind::Error, problem);
+            }
+            ui.horizontal(|ui| {
+                let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                let kind = ButtonKind::Destructive;
+                let clear = ds::icon_button(
+                    ui,
+                    kind,
+                    ToolbarIcon::Delete,
+                    "Clear faults",
+                    problem.is_none(),
+                )
+                .clicked();
+                (cancel, clear)
+            })
+            .inner
+        });
+        let (cancel, confirmed) = response.inner;
+        if confirmed && problem.is_none() {
+            self.confirmation = None;
+            if let Some(tx) = tx {
+                self.transmit(tx, target, clear.pgn(), Some(clear));
+            }
+        } else if cancel || response.should_close() {
+            self.confirmation = None;
+        }
+    }
+
     /// State of the running request or the result of the last one.
     pub(super) fn status(&self, ui: &mut egui::Ui) {
         if let Some(waiting) = &self.waiting {
-            let group = group_name(waiting.request.pgn);
+            let group = match waiting.clear {
+                Some(clear) => format!("the answer to clear {}", clear_text(clear)),
+                None => group_name(waiting.request.pgn),
+            };
             let text = if waiting.request.destination == GLOBAL_ADDRESS {
                 format!("Waiting for {group} of all ECUs\u{2026}")
             } else {

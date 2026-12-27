@@ -6,11 +6,10 @@
 
 use super::{
     diagnostic_list, name_bytes, read_pgn, request_pgn, Dm1, Dtc, Error, Name, Pgn, ADDRESS_CLAIM,
-    DM1, DM2, REQUEST, TP_CM, TP_DT,
+    DM1, DM11, DM2, DM22, DM3, REQUEST, TP_CM, TP_DT,
 };
 
 const ACKNOWLEDGEMENT: u32 = 0xe800;
-const DM22: u32 = 0xc300;
 const COMMANDED_ADDRESS: u32 = 0xfed8;
 const NO_ADDRESS: u8 = 0xff;
 
@@ -28,8 +27,8 @@ impl Pgn {
             COMMANDED_ADDRESS => "Commanded address",
             DM1 => "DM1 active faults",
             DM2 => "DM2 previous faults",
-            0xfecc => "DM3 clear previous faults",
-            0xfed3 => "DM11 clear active faults",
+            DM3 => "DM3 clear previous faults",
+            DM11 => "DM11 clear active faults",
             DM22 => "DM22 clear single fault",
             0xfece => "DM5 diagnostic readiness",
             0xfecf => "DM6 pending faults",

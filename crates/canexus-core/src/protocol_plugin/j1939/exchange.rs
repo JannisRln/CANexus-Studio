@@ -1,4 +1,5 @@
-//! One request for a parameter group and its answer, without I/O.
+//! One request for a parameter group, or for clearing faults, and its answer,
+//! without I/O.
 //!
 //! [`Exchange`] proposes the request and, for an answer of several frames
 //! that is directed at the requester, the flow control (CTS), the
@@ -11,9 +12,9 @@
 //! also sends the group on its own cannot be told from one that answers.
 
 use super::{
-    control::{interpret, Answer, Control},
+    control::{interpret, Answer, Control, FaultList},
     request::{Request, RequestEffect, RequestError, GLOBAL_ADDRESS, NULL_ADDRESS},
-    Header, Pgn, MAX_PAYLOAD, TP_CM, TP_DT,
+    Header, Pgn, DM11, DM22, DM3, MAX_PAYLOAD, TP_CM, TP_DT,
 };
 use crate::{
     can::{CanFormat, CanFrame, CanFrameFlags},
@@ -35,12 +36,68 @@ const PACKET_BYTES: usize = 7;
 const ABORT_TIMEOUT: u8 = 3;
 const ABORT_BAD_SEQUENCE: u8 = 7;
 
+/// Faults that one ECU is told to clear.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Clear {
+    /// The whole list: a request for DM11 (active) or DM3 (previous).
+    All(FaultList),
+    /// One fault: DM22.
+    Fault { list: FaultList, spn: u32, fmi: u8 },
+}
+
+impl Clear {
+    /// The group that carries or triggers the operation.
+    #[must_use]
+    pub const fn pgn(self) -> Pgn {
+        Pgn(match self {
+            Self::All(FaultList::Active) => DM11,
+            Self::All(FaultList::PreviouslyActive) => DM3,
+            Self::Fault { .. } => DM22,
+        })
+    }
+
+    /// DM22 of `request.source` for one fault; `None` for a whole list.
+    fn frame(self, request: &Request) -> Result<Option<CanFrame>, BeginError> {
+        let Self::Fault { list, spn, fmi } = self else {
+            return Ok(None);
+        };
+        if spn > 0x7_ffff || fmi > 0x1f {
+            return Err(BeginError::InvalidFault);
+        }
+        let control = match list {
+            FaultList::PreviouslyActive => 0x01,
+            FaultList::Active => 0x11,
+        };
+        let [low, middle, high, _] = spn.to_le_bytes();
+        let data = [
+            control,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            low,
+            middle,
+            high << 5 | fmi,
+        ];
+        let id = Header {
+            priority: request.priority,
+            pgn: self.pgn(),
+            source: request.source,
+            destination: Some(request.destination),
+        }
+        .encode();
+        Ok(id.and_then(|id| CanFrame::new(id, CanFrameFlags::CLASSIC, 8, &data).ok()))
+    }
+}
+
 /// Answer of the bus to a request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     /// The group of the addressed ECU, reassembled if necessary.
     Payload(Vec<u8>),
-    /// The ECU acknowledged the request without sending the group.
+    /// The ECU acknowledged the request without sending the group. For
+    /// [`Clear`] it says that the command was accepted, not that the list is
+    /// empty.
     Acknowledged,
     /// Addresses that sent the group after a request to all ECUs, in the
     /// order of their answers. Multi-frame answers count with their start.
@@ -54,6 +111,8 @@ pub enum Failure {
     NoAnswer,
     /// The ECU refused the request.
     Refused(Answer),
+    /// The ECU refused to clear the single fault, with this DM22 code.
+    ClearRefused(u8),
     /// The multi-frame answer stopped after this many of its bytes.
     Incomplete { received: usize, length: usize },
     /// The ECU aborted its answer with this code.
@@ -75,6 +134,8 @@ pub enum BeginError {
     NotReadOnly(Pgn),
     /// The null address cannot receive an answer.
     NoAddress,
+    /// Not the SPN and FMI of a fault.
+    InvalidFault,
     Request(RequestError),
 }
 
@@ -83,6 +144,7 @@ pub enum BeginError {
 pub struct Report {
     pub channel: ChannelId,
     pub request: Request,
+    pub clear: Option<Clear>,
     pub result: Result<Reply, Failure>,
     /// Capture time of the last frame of the answer or refusal.
     pub at: Option<EventTimestamp>,
@@ -106,6 +168,7 @@ struct Reception {
 pub struct Exchange {
     channel: ChannelId,
     request: Request,
+    clear: Option<Clear>,
     request_frame: CanFrame,
     /// Next frame to transmit.
     proposal: Option<CanFrame>,
@@ -133,9 +196,39 @@ impl Exchange {
             return Err(BeginError::NoAddress);
         }
         let frame = request.frame().map_err(BeginError::Request)?;
-        Ok(Self {
+        Ok(Self::new(channel, request, None, frame))
+    }
+
+    /// Prepares the command to clear faults of one ECU. Sends nothing.
+    /// Asking the user is up to the host. Never use it for a repeated job.
+    ///
+    /// # Errors
+    ///
+    /// `request` is not for [`Clear::pgn`], goes to all ECUs or has an address
+    /// that is not usable, or the fault does not exist.
+    pub fn begin_clear(
+        channel: ChannelId,
+        request: Request,
+        clear: Clear,
+    ) -> Result<Self, BeginError> {
+        if request.pgn != clear.pgn() {
+            return Err(BeginError::NotReadOnly(request.pgn));
+        }
+        if request.destination == GLOBAL_ADDRESS {
+            return Err(BeginError::Request(RequestError::Destination(
+                GLOBAL_ADDRESS,
+            )));
+        }
+        let frame = request.frame().map_err(BeginError::Request)?;
+        let frame = clear.frame(&request)?.unwrap_or(frame);
+        Ok(Self::new(channel, request, Some(clear), frame))
+    }
+
+    fn new(channel: ChannelId, request: Request, clear: Option<Clear>, frame: CanFrame) -> Self {
+        Self {
             channel,
             request,
+            clear,
             request_frame: frame,
             proposal: Some(frame),
             sent: false,
@@ -144,7 +237,7 @@ impl Exchange {
             senders: Vec::new(),
             at: None,
             result: None,
-        })
+        }
     }
 
     #[must_use]
@@ -159,6 +252,7 @@ impl Exchange {
         Some(Report {
             channel: self.channel,
             request: self.request,
+            clear: self.clear,
             result,
             at: self.at,
         })
@@ -297,7 +391,7 @@ impl Exchange {
     fn answer(&mut self, header: Header, event: &Observed<CanFrame>, now: Duration) {
         let data = event.value.data();
         let to_us = header.destination == Some(self.request.source);
-        if header.pgn == self.request.pgn {
+        if header.pgn == self.request.pgn && self.clear.is_none() {
             self.at = Some(event.timestamp);
             self.result = Some(Ok(Reply::Payload(data.to_vec())));
             return;
@@ -323,12 +417,30 @@ impl Exchange {
                     refusal => Err(Failure::Refused(refusal)),
                 });
             }
+            Control::ClearFaultAnswer {
+                list,
+                fault,
+                reason,
+            } if to_us
+                && self.clear
+                    == Some(Clear::Fault {
+                        list,
+                        spn: fault.spn,
+                        fmi: fault.fmi,
+                    }) =>
+            {
+                self.at = Some(event.timestamp);
+                self.result = Some(match reason {
+                    None => Ok(Reply::Acknowledged),
+                    Some(code) => Err(Failure::ClearRefused(code)),
+                });
+            }
             Control::Announcement {
                 directed,
                 pgn,
                 length,
                 packets,
-            } if pgn == self.request.pgn && directed == to_us => {
+            } if pgn == self.request.pgn && directed == to_us && self.clear.is_none() => {
                 let length = usize::from(length);
                 if !(9..=MAX_PAYLOAD).contains(&length)
                     || usize::from(packets) != length.div_ceil(PACKET_BYTES)

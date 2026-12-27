@@ -173,15 +173,36 @@ A click sends one request on the bus of the running measurement and shows how it
 - An ECU sends a long answer to one requester only with permission (RTS/CTS). CANexus grants it in blocks of at most 16 packets, acknowledges the end and aborts after a wrong or missing packet. It does this only for the group it has just asked this ECU for, never for other transfers.
 - One request runs at a time in a measurement. It holds the same permission as a UDS request; Stop all, disarming, revocation and the end of the measurement withdraw it.
 - **Own address** (0xF9 at first) is saved per widget. If another node has sent with it in this measurement, nothing is sent; if this happens during a request, the request ends.
-- On the virtual bus a simulated ECU at 0x00 answers requests for its address claim, DM1, DM2, vehicle and component identification and refuses others. It sends nothing on its own.
+- On the virtual bus a simulated ECU at 0x00 answers requests for its address claim, DM1, DM2, vehicle and component identification and refuses others. It clears its faults as well. It sends nothing on its own.
 
 Limits:
 
 - CANexus does not claim its own address and does not answer requests of other nodes.
 - An ECU that also sends the group on its own cannot be told from one that answers.
 - Answers other than fault lists and claims stay in the widget that asked, until the next measurement. Only identification is shown as text, all other groups as bytes.
-- DM3, DM11 and DM22 (clearing faults) are not possible yet.
 - The waiting times contain 250 ms for the delivery to the program and were not checked against a real ECU.
+
+## Clearing faults (2026-12-27)
+
+**J1939 Diagnostics** can clear faults of the selected ECU ([DEV-DEC-098](DECISIONS.md)).
+
+| Button | Active list (DM1) | Previous list (DM2) |
+|---|---|---|
+| Clear all… | Request for DM11 | Request for DM3 |
+| Clear… beside a fault | DM22 for this active fault | DM22 for this previous fault |
+
+A question first names the faults, the ECU with its NAME, channel, own address and message. Only **Clear faults** sends the command, once. The question is void after a new measurement, and locked if the address was claimed by another ECU meanwhile.
+
+| Result | Meaning |
+|---|---|
+| Accepted | The ECU acknowledged the command. The list on screen stays until the ECU sends a new one |
+| Did not clear | Access denied, busy, not supported, or the code of a refused DM22 as a number |
+| No confirmation | No answer, or the request ended after it was sent: the faults may have been cleared |
+
+- Only the answer of this ECU to this command counts; for DM22 also list, SPN and FMI must match.
+- Clearing cannot be sent to all ECUs, cyclically or from the Interactive Generator.
+- An ECU may delete related data, too. Which data that is depends on the ECU.
+- The layout of DM22 follows public descriptions and was not checked against a real ECU.
 
 ## Acceptance and evidence matrix
 
@@ -192,7 +213,7 @@ Limits:
 | 004/007 | Both widgets on the common catalog and the shared monitor and their requests present, with tests; open: Open Diagnostics, native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
 | 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
 | 009 | Requests from the generator and a virtual ECU that answers present, with tests; open: address claim, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
-| 010 | Passive diagnostic inventory and requests for DM1 and DM2 with their refusals present, with tests; open: DM3, DM11, DM22 | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
+| 010 | Requests for DM1 and DM2 and clearing with DM3, DM11 and DM22 for one ECU present, with tests on a virtual ECU; open: real ECU | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
 | DEV-009 / NET-014 | Bounds present, multi-widget budgets/SDK qualification open | Same-route decoder count remains one per compatible authorization scope; compare 0/1/2/4/8 views, queues, CPU, RSS, GUI responsiveness and loss under accepted reference load. No public SDK freeze before NET-014. |
 

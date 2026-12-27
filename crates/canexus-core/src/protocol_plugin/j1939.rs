@@ -40,6 +40,9 @@ const ADDRESS_CLAIM: u32 = 0xee00;
 const REQUEST: u32 = 0xea00;
 const DM1: u32 = 0xfeca;
 const DM2: u32 = 0xfecb;
+const DM3: u32 = 0xfecc;
+const DM11: u32 = 0xfed3;
+const DM22: u32 = 0xc300;
 
 /// Canonical 18-bit parameter group number (PDU1 excludes destination).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

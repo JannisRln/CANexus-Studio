@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-046 / DEV-017 — Clearing J1939 faults (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`, on top of the requests below, same PR #582. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939`, `send_engine/j1939.rs`, `j1939_widgets.rs`, `j1939_widgets/requests.rs`. Rest of work package E; REQ-J1939-010; [DEV-DEC-098](DECISIONS.md).
+- Implemented: J1939 Diagnostics clears all active or previous faults of one ECU (DM11, DM3) or a single one (DM22) after a confirmation, and shows acknowledgement, refusal or a missing answer. The simulated ECU clears its faults ([rules and limits](DEV-046-j1939-integration.md#clearing-faults-2026-12-27)).
+- Limits: one ECU per command; refusal codes of DM22 as numbers.
+- Tests: three more in `canexus-core/tests/j1939_exchange.rs` (bytes and effect, refused addresses and faults, foreign answers), `faults_are_cleared_only_after_the_confirmation` (clicks in the widget, virtual ECU).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3227 passed, 0 failed, 71 ignored (benchmarks not run).
+- Looked at under Xvfb (virtual bus, light, compact): the question for one fault and the accepted command. Icon and wording of the buttons were changed afterwards and not looked at again.
+- Remaining: CI, native Windows check, a real ECU on an authorized bench.
+
 ## DEV-046 / DEV-012 / DEV-017 — Requests from the J1939 widgets (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939` (new), `send_engine/j1939.rs` (new), `j1939_widgets.rs`, `j1939_widgets/requests.rs` (new), the J1939 parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. Work packages D and E in part; REQ-J1939-007/010 (partial), REQ-SIM-003; [DEV-DEC-097](DECISIONS.md).

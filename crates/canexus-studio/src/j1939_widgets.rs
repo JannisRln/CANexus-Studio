@@ -8,7 +8,9 @@
 use canexus_core::{
     event::ChannelId,
     protocol_plugin::j1939::{
-        diagnostics::Snapshot as FaultList,
+        control::FaultList,
+        diagnostics::Snapshot as FaultSnapshot,
+        exchange::Clear,
         network::{Departure, Sender},
         request::GLOBAL_ADDRESS,
         sim::SimulatedEcu,
@@ -85,6 +87,7 @@ impl J1939Widget {
             } else {
                 self.view.diagnostics(ui, host);
             }
+            host.requests.confirm(ui, snapshot, tx);
         });
     }
 }
@@ -100,6 +103,11 @@ impl Host<'_> {
     fn button(&mut self, ui: &mut egui::Ui, label: &str, target: Target, group: u32) {
         self.requests
             .button(ui, label, self.snapshot, self.tx, target, group);
+    }
+
+    fn clear_button(&mut self, ui: &mut egui::Ui, label: &str, target: Target, clear: Clear) {
+        self.requests
+            .clear_button(ui, label, self.snapshot, self.tx, target, clear);
     }
 }
 
@@ -136,6 +144,15 @@ impl J1939View {
         self.ecu.is_none_or(|address| address < ADDRESSES)
             && self.own_address < ADDRESSES
             && self.search.chars().count() <= MAX_SEARCH
+    }
+
+    /// The list that Diagnostics shows for one ECU.
+    fn list(&self) -> FaultList {
+        if self.previous {
+            FaultList::PreviouslyActive
+        } else {
+            FaultList::Active
+        }
     }
 
     fn target(&self, ecu: u8) -> Target {
@@ -355,6 +372,9 @@ impl J1939View {
                     host.button(ui, label, target, group);
                 }
             }
+            if self.ecu.is_some() {
+                host.clear_button(ui, "Clear all\u{2026}", target, Clear::All(self.list()));
+            }
         });
         host.requests.status(ui);
         if rows.is_empty() {
@@ -365,7 +385,7 @@ impl J1939View {
             .id_salt("j1939-diagnostics")
             .auto_shrink([false, false])
             .show(ui, |ui| match self.ecu {
-                Some(address) => self.fault_list(ui, snapshot, address),
+                Some(address) => self.fault_list(ui, host, address),
                 None => self.fault_overview(ui, &rows),
             });
     }
@@ -407,7 +427,8 @@ impl J1939View {
         });
     }
 
-    fn fault_list(&self, ui: &mut egui::Ui, snapshot: &Snapshot, address: u8) {
+    fn fault_list(&self, ui: &mut egui::Ui, host: &mut Host<'_>, address: u8) {
+        let snapshot = host.snapshot;
         let faults = snapshot
             .transfers
             .with_nodes(ChannelId::new(self.channel), |monitor| {
@@ -480,7 +501,7 @@ impl J1939View {
         }
         ui.separator();
         ds::table(ui, "j1939-faults", true, |ui| {
-            for title in ["SPN", "FMI", "Occurrences"] {
+            for title in ["SPN", "FMI", "Occurrences", ""] {
                 ds::table_header(ui, title);
             }
             ui.end_row();
@@ -493,6 +514,14 @@ impl J1939View {
                         .occurrence_count
                         .map_or_else(|| "\u{2014}".to_owned(), |count| count.to_string()),
                 );
+                let clear = Clear::Fault {
+                    list: self.list(),
+                    spn: fault.spn,
+                    fmi: fault.fmi,
+                };
+                ui.push_id((fault.spn, fault.fmi), |ui| {
+                    host.clear_button(ui, "Clear\u{2026}", self.target(address), clear);
+                });
                 ui.end_row();
             }
         });
@@ -539,8 +568,8 @@ struct Faults {
     dtcs: Vec<Dtc>,
 }
 
-impl From<&FaultList> for Faults {
-    fn from(list: &FaultList) -> Self {
+impl From<&FaultSnapshot> for Faults {
+    fn from(list: &FaultSnapshot) -> Self {
         Self {
             received: list.last.timestamp,
             lamps: list.lamps,
@@ -565,7 +594,7 @@ struct Row {
 fn rows(monitor: &Monitor) -> Vec<Row> {
     (0..ADDRESSES)
         .filter_map(|address| {
-            let count = |list: &Option<FaultList>| {
+            let count = |list: &Option<FaultSnapshot>| {
                 list.as_ref().map(|list| FaultCount {
                     faults: list.dtcs().len(),
                     uncertain: list.uncertain,

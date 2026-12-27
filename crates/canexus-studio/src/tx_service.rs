@@ -2752,6 +2752,7 @@ pub(crate) mod tests {
                 destination: 0,
                 priority: 6,
             },
+            clear: None,
         };
         assert!(rig.gate.begin_j1939(&mut rig.service, 0).is_err());
         rig.arm().unwrap();

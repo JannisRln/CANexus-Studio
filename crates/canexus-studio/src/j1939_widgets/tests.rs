@@ -209,41 +209,186 @@ fn a_waiting_transfer_ends_without_further_extended_identifiers() {
     assert!(collector.log().j1939_channels().is_empty());
 }
 
+/// A measurement on the virtual bus whose ECU answers at 0x00.
+struct Virtual {
+    capture: crate::capture::Capture,
+    shared: std::sync::Arc<std::sync::Mutex<Snapshot>>,
+    tx: TxLink,
+}
+
+fn wait(what: &str, condition: &mut dyn FnMut() -> bool) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Virtual {
+    fn start() -> Self {
+        use crate::{
+            capture::{manual_profile, Capture, CaptureSource, PageRequests},
+            recording_ui::RecordingUi,
+        };
+        use canexus_core::ingest::ResourceManager;
+        use std::sync::{Arc, Mutex};
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start_with_source(
+            Arc::clone(&shared),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingUi::new().tap(),
+            None,
+            None,
+            CaptureSource::Virtual,
+        )
+        .unwrap();
+        let tx = capture.tx();
+        wait("the measurement", &mut || {
+            tx.j1939_status().0 && shared.lock().unwrap().epoch != 0
+        });
+        Self {
+            capture,
+            shared,
+            tx,
+        }
+    }
+
+    fn now(&self) -> Snapshot {
+        self.shared.lock().unwrap().clone()
+    }
+
+    fn drawn(&self, widget: &mut J1939Widget) -> String {
+        drawn(widget, DIAGNOSTICS_KIND, &self.now(), Some(&self.tx))
+    }
+
+    fn wait_for(&self, widget: &mut J1939Widget, text: &str) {
+        wait(text, &mut || self.drawn(widget).contains(text));
+    }
+
+    /// Clicks on the last text `label`, which is the topmost one.
+    fn click(&self, widget: &mut J1939Widget, label: &str) {
+        let context = egui::Context::default();
+        let snapshot = self.now();
+        let mut position = None;
+        for pass in 0..7 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(pos) = position.filter(|_| pass > 3) {
+                input.events.push(egui::Event::PointerMoved(pos));
+                if pass > 4 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: pass == 5,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let mut output = context.run_ui(input, |ui| {
+                widget.show(ui, DIAGNOSTICS_KIND, &snapshot, Some(&self.tx));
+            });
+            output.textures_delta.clear();
+            if pass <= 3 {
+                position = output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|clipped| find(&clipped.shape, label));
+            }
+        }
+        assert!(position.is_some(), "no {label}");
+    }
+}
+
+fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    match shape {
+        egui::Shape::Text(text) if text.galley.text() == label => {
+            Some(text.pos + text.galley.size() / 2.0)
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| find(shape, label)),
+        _ => None,
+    }
+}
+
+#[test]
+fn faults_are_cleared_only_after_the_confirmation() {
+    let mut bus = Virtual::start();
+    let mut widget = J1939Widget::default();
+    widget.view.ecu = Some(0x00);
+    bus.click(&mut widget, "Request DM1");
+    bus.wait_for(&mut widget, "1 active fault");
+    let sent = bus.tx.j1939_status().1.results.len();
+
+    // Opening and cancelling the question sends nothing.
+    bus.click(&mut widget, "Clear all\u{2026}");
+    let text = bus.drawn(&mut widget);
+    for expected in ["Clear all active faults?", "0x00", "DM11", "CAN 1"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    bus.click(&mut widget, "Cancel");
+    assert!(!bus.drawn(&mut widget).contains("Clear all active faults?"));
+    // Another ECU behind the address, or another measurement, ends it.
+    let target = widget.view.target(0x00);
+    let all = Clear::All(FaultList::Active);
+    widget.requests.ask_to_clear(&bus.now(), target, all);
+    let mut foreign = bus.now();
+    foreign.transfers = snapshot(&[claim(1, 0x00, NAME)]).1.transfers;
+    let text = drawn(&mut widget, DIAGNOSTICS_KIND, &foreign, Some(&bus.tx));
+    assert!(
+        text.contains("This address was claimed meanwhile"),
+        "{text}"
+    );
+    foreign.epoch += 1;
+    let text = drawn(&mut widget, DIAGNOSTICS_KIND, &foreign, Some(&bus.tx));
+    assert!(!text.contains("Clear all active faults?"), "{text}");
+    let status = bus.tx.j1939_status().1;
+    assert!(status.results.len() == sent && !status.busy());
+
+    // The acknowledgement does not change the list, a new list does.
+    bus.click(&mut widget, "Clear all\u{2026}");
+    bus.click(&mut widget, "Clear faults");
+    bus.wait_for(&mut widget, "0x00 accepted clearing all active faults");
+    assert!(bus.drawn(&mut widget).contains("1 active fault"));
+    bus.click(&mut widget, "Request DM1");
+    bus.wait_for(&mut widget, "No active faults");
+
+    // A single fault of the other list.
+    widget.view.previous = true;
+    bus.click(&mut widget, "Request DM2");
+    bus.wait_for(&mut widget, "2 previous faults");
+    bus.click(&mut widget, "Clear\u{2026}");
+    assert!(bus.drawn(&mut widget).contains("SPN 520192, FMI 3"));
+    bus.click(&mut widget, "Clear faults");
+    bus.wait_for(
+        &mut widget,
+        "accepted clearing the previous fault SPN 520192",
+    );
+    // It is still listed, but the ECU does not know it any more.
+    bus.click(&mut widget, "Clear\u{2026}");
+    bus.click(&mut widget, "Clear faults");
+    bus.wait_for(&mut widget, "refused with code 2");
+    bus.click(&mut widget, "Request DM2");
+    bus.wait_for(&mut widget, "1 previous fault");
+    bus.capture.stop();
+}
+
 /// Whole path on the virtual bus: the widgets ask, the worker authorizes and
 /// sends, the demo ECU answers and the observations show the result.
 #[test]
 fn a_virtual_measurement_answers_the_requests_of_both_widgets() {
-    use crate::{
-        capture::{manual_profile, Capture, CaptureSource, PageRequests},
-        recording_ui::RecordingUi,
-    };
-    use canexus_core::{ingest::ResourceManager, protocol_plugin::j1939::Pgn};
-    use std::{
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
-    };
-    let wait = |what: &str, condition: &mut dyn FnMut() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !condition() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    let shared = Arc::new(Mutex::new(Snapshot::default()));
-    let mut capture = Capture::start_with_source(
-        Arc::clone(&shared),
-        ResourceManager::new(manual_profile(16).unwrap()),
-        Arc::new(Mutex::new(PageRequests::default())),
-        RecordingUi::new().tap(),
-        None,
-        None,
-        CaptureSource::Virtual,
-    )
-    .unwrap();
-    let tx = capture.tx();
-    wait("the measurement", &mut || {
-        tx.j1939_status().0 && shared.lock().unwrap().epoch != 0
-    });
+    use canexus_core::protocol_plugin::j1939::Pgn;
+    let Virtual {
+        mut capture,
+        shared,
+        tx,
+    } = Virtual::start();
     let now = || shared.lock().unwrap().clone();
     let mut widget = J1939Widget::default();
     let text = drawn(&mut widget, NETWORK_KIND, &now(), Some(&tx));

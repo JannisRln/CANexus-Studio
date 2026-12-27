@@ -9,7 +9,7 @@ use canexus_core::{
     can::CanFrame,
     event::{ChannelId, Observed},
     protocol_plugin::j1939::{
-        exchange::{BeginError, Exchange, Report},
+        exchange::{BeginError, Clear, Exchange, Report},
         request,
     },
     transmit::{JobId, TxAuthorization, TxEvent, TxEventKind, TxJobSpec, TxScheduler},
@@ -28,6 +28,8 @@ pub(crate) struct Request {
     pub ticket: u64,
     pub channel: ChannelId,
     pub request: request::Request,
+    /// Set if the user confirmed clearing these faults.
+    pub clear: Option<Clear>,
 }
 
 /// How a request ended.
@@ -111,7 +113,11 @@ impl Controller {
         if self.active.is_some() {
             return self.refuse(request.ticket, "Another J1939 request is still running");
         }
-        match Exchange::begin(request.channel, request.request) {
+        let exchange = match request.clear {
+            Some(clear) => Exchange::begin_clear(request.channel, request.request, clear),
+            None => Exchange::begin(request.channel, request.request),
+        };
+        match exchange {
             Ok(exchange) => {
                 self.status.running = Some(request.ticket);
                 self.active = Some(Active {
@@ -124,6 +130,7 @@ impl Controller {
             Err(error) => {
                 let reason = match error {
                     BeginError::NotReadOnly(_) => "Only information can be requested here",
+                    BeginError::InvalidFault => "This is not a fault that can be cleared",
                     BeginError::NoAddress | BeginError::Request(_) => {
                         "Own address and ECU address do not fit"
                     }
@@ -244,6 +251,7 @@ mod tests {
                 destination: 0,
                 priority: 6,
             },
+            clear: None,
         }
     }
 
