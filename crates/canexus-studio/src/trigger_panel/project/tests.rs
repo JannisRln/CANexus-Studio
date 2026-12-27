@@ -190,6 +190,26 @@ fn an_applied_trigger_becomes_a_file_and_comes_back_when_the_project_opens() {
         .retain(|action| !format!("{action:?}").contains("Tx"));
     assert_eq!(before, after);
 
+    // Every bus event survives, too.
+    for (event, _) in crate::trigger_model::BUS_EVENTS {
+        for (channel, n) in [(None, 1), (Some(1), 4)] {
+            let bus = LeafDraft::Bus(BusDraft {
+                event,
+                channel,
+                n,
+                ..BusDraft::default()
+            });
+            let mut bench = Bench::new();
+            let draft = TriggerDraft {
+                leaves: vec![bus],
+                ..TriggerDraft::new("Bus")
+            };
+            bench.panel.add_definition(draft.clone()).unwrap();
+            assert_eq!(bench.frame(), 1);
+            assert_eq!(bench.reopened().panel.defs[0].draft.leaves, draft.leaves);
+        }
+    }
+
     // Every signal test survives, too.
     for test in SignalTestKind::ALL {
         for (op, _) in crate::trigger_model::COMPARE_OPS {

@@ -3,7 +3,10 @@
 use std::{collections::VecDeque, time::Duration};
 
 use super::TriggerId;
-use crate::{can::CanFrame, event::Observed};
+use crate::{
+    can::{bus_event::CanBusEvent, CanFrame},
+    event::Observed,
+};
 
 /// Pre/post-trigger capture configuration of one trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,8 +99,10 @@ pub struct TriggerSnapshot {
     pub firing_sequence: u64,
     /// Engine time of the firing.
     pub fired_at: Duration,
-    /// Frame that caused the firing; `None` for time-driven firings.
+    /// Frame that caused the firing; `None` if a bus event or time did.
     pub trigger_frame: Option<Observed<CanFrame>>,
+    /// Bus event that caused the firing.
+    pub trigger_bus_event: Option<Observed<CanBusEvent>>,
     /// Up to `pre_frames` frames observed before the trigger, oldest first.
     pub pre: Vec<Observed<CanFrame>>,
     /// Up to `post_frames` frames observed after the trigger, oldest first.
@@ -225,6 +230,7 @@ pub(crate) fn build_snapshot(
     firing_sequence: u64,
     fired_at: Duration,
     trigger_entry: Option<Entry>,
+    trigger_bus_event: Option<Observed<CanBusEvent>>,
 ) -> TriggerSnapshot {
     let (entries, short, byte_limited) = ring.history();
     let mut missing = entries
@@ -239,6 +245,7 @@ pub(crate) fn build_snapshot(
         firing_sequence,
         fired_at,
         trigger_frame: trigger_entry.map(|e| e.observed),
+        trigger_bus_event,
         pre: entries.into_iter().map(|e| e.observed).collect(),
         post: Vec::new(),
         pre_requested: config.pre_frames,

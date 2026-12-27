@@ -7,8 +7,8 @@ use canexus_project::{
     generator_sequence::SignalReference,
     objects::{ObjectEdit, ObjectId},
     trigger_definition::{
-        ActionConfig, Combine, ConditionConfig, Direction, FrameMatch, JobKind, JobReference,
-        Rearm, SignalTest, TriggerDefinition, MAX_TRIGGERS,
+        ActionConfig, BusEvent, Combine, ConditionConfig, Direction, FrameMatch, JobKind,
+        JobReference, Rearm, SignalTest, TriggerDefinition, MAX_TRIGGERS,
     },
 };
 
@@ -96,6 +96,45 @@ fn every_condition_and_action_is_saved_and_read_back() {
     let text = toml::to_string(&frame_trigger("a").table().unwrap()).unwrap();
     for absent in ["combine", "holdoff_ms", "channel", "extended", "actions"] {
         assert!(!text.contains(absent), "{absent} in {text}");
+    }
+}
+
+#[test]
+fn a_bus_event_stores_a_window_only_if_it_is_counted() {
+    let bus = |channel: Option<&str>, count, window_ms| ConditionConfig::Bus {
+        event: BusEvent::BusOff,
+        channel: channel.map(Into::into),
+        count,
+        window_ms,
+    };
+    let table = |condition| {
+        TriggerDefinition {
+            conditions: vec![condition],
+            ..TriggerDefinition::new("a", "Trigger")
+        }
+        .table()
+    };
+    let text = toml::to_string(&table(bus(None, 1, None)).unwrap()).unwrap();
+    assert!(text.contains("event = \"bus_off\""));
+    for absent in ["count", "window_ms", "channel"] {
+        assert!(!text.contains(absent), "{absent} in {text}");
+    }
+    for valid in [bus(None, 1, None), bus(Some("Drive"), 5, Some(100))] {
+        let text = toml::to_string(&table(valid.clone()).unwrap()).unwrap();
+        assert_eq!(
+            TriggerDefinition::decode("a", &text).unwrap().conditions,
+            [valid]
+        );
+    }
+    for invalid in [
+        bus(None, 0, None),
+        bus(None, 2, None),
+        bus(None, 1, Some(100)),
+        bus(None, 257, Some(100)),
+        bus(None, 2, Some(0)),
+        bus(Some(""), 1, None),
+    ] {
+        assert!(table(invalid).unwrap_err().contains("condition 1"));
     }
 }
 
