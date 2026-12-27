@@ -277,6 +277,10 @@ impl Virtual {
 
     /// Clicks on the last text `label`, which is the topmost one.
     fn click(&self, widget: &mut J1939Widget, label: &str) {
+        self.click_in(widget, DIAGNOSTICS_KIND, label);
+    }
+
+    fn click_in(&self, widget: &mut J1939Widget, kind: &str, label: &str) {
         let context = egui::Context::default();
         let snapshot = self.now();
         let mut position = None;
@@ -300,7 +304,7 @@ impl Virtual {
                 }
             }
             let mut output = context.run_ui(input, |ui| {
-                widget.show(ui, DIAGNOSTICS_KIND, &snapshot, Some(&self.tx));
+                widget.show(ui, kind, &snapshot, Some(&self.tx));
             });
             output.textures_delta.clear();
             if pass <= 3 {
@@ -323,6 +327,31 @@ fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
         egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| find(shape, label)),
         _ => None,
     }
+}
+
+#[test]
+fn the_explorer_asks_once_to_open_the_diagnostics_of_the_selected_ecu() {
+    let mut bus = Virtual::start();
+    let mut widget = J1939Widget::default();
+    bus.click(&mut widget, "Request DM1");
+    // A request to all ECUs collects answers until its time is over.
+    wait("the result", &mut || {
+        let status = bus.tx.j1939_status().1;
+        !status.busy() && !status.results.is_empty()
+    });
+    let sent = bus.tx.j1939_status().1.results.len();
+    let text = drawn(&mut widget, NETWORK_KIND, &bus.now(), Some(&bus.tx));
+    assert!(!text.contains("Open Diagnostics"), "no ECU selected");
+    widget.view.ecu = Some(0x00);
+    assert!(widget.take_open_diagnostics().is_none());
+    bus.click_in(&mut widget, NETWORK_KIND, "Open Diagnostics");
+    let open = widget.take_open_diagnostics().unwrap();
+    assert!(open.is_shown_by(&open.new_view()));
+    assert_eq!(open.new_view().ecu, Some(0x00));
+    assert!(widget.take_open_diagnostics().is_none());
+    let status = bus.tx.j1939_status().1;
+    assert!(status.results.len() == sent && !status.busy(), "sent");
+    bus.capture.stop();
 }
 
 #[test]

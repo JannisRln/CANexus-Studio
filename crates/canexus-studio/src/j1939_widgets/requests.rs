@@ -71,7 +71,7 @@ struct Confirmation {
 pub(super) struct Requests {
     epoch: u64,
     waiting: Option<Waiting>,
-    notice: Option<(StatusKind, String)>,
+    pub(super) notice: Option<(StatusKind, String)>,
     answers: Vec<Stored>,
     confirmation: Option<Confirmation>,
     /// Group chosen for the selected ECU.
