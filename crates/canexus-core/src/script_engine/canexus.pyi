@@ -164,6 +164,41 @@ def send_signals(can_id: int, signals: dict[str, float], *, channel: str | None 
     Bits of signals that are not named are zero.
     """
 
+class CyclicMessage:
+    """A message the application sends periodically for this script.
+
+    It ends with stop(), with the script, with Stop all and with the
+    measurement.
+    """
+    @property
+    def state(self) -> Literal["starting", "running", "finished", "stopped", "refused"]:
+        """finished: count reached. refused: see the transmit log."""
+    def update(self, content: bytes | bytearray | memoryview | Sequence[int]
+               | dict[str, float]) -> None:
+        """Change the content from the next frame on; the period continues.
+
+        Data must keep its length. Signals that are not named keep their
+        value.
+        """
+    def stop(self) -> None:
+        """End the message."""
+
+def send_cyclic(can_id: int, data: bytes | bytearray | memoryview | Sequence[int] = b"", *,
+                period_ms: int, count: int | None = None, delay_ms: int = 0,
+                channel: str | None = None, extended: bool = False, fd: bool = False,
+                brs: bool = False) -> CyclicMessage:
+    """Send one CAN frame periodically.
+
+    The application keeps the period, not the script; use this instead of
+    on_timer with send. A script can run 32 cyclic messages at the same time.
+    """
+
+def send_signals_cyclic(can_id: int, signals: dict[str, float], *, period_ms: int,
+                        count: int | None = None, delay_ms: int = 0,
+                        channel: str | None = None, extended: bool = False,
+                        fd: bool = False, brs: bool = False) -> CyclicMessage:
+    """Send one DBC message periodically from physical values."""
+
 def write(text: object, level: Literal["info", "warning", "error"] = "info") -> None:
     """Show a message in the Write Console."""
 

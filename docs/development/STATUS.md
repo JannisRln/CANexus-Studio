@@ -1,11 +1,21 @@
 # Implementation status
 
+## DEV-042 — Cyclic messages from Python scripts (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `10b1583e`; PR opened with this change. Owned scope: `script_ipc/cyclic.rs`, the script jobs in `send_engine.rs`, `script_tx.rs`, `worker.py`. REQ-SCR-006, REQ-SCR-029.
+- Implemented: `canexus.send_cyclic` and `canexus.send_signals_cyclic` hand a message to the transmit engine, which keeps the period; content can be changed and the message stopped while it runs ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22), [DEV-DEC-108](DECISIONS.md)). Before, a script needed a Python timer for every period.
+- `canexus.run()` without a handler keeps a script alive that only sends.
+- CAN FD frames of a script on a channel that runs as Classic CAN are refused with a reason before they reach the adapter.
+- Tests: period through content changes, count, stop, end of the approval with a frame waiting at the adapter, Stop all, disarm, end of the measurement, limits, validation; a real Python script in a virtual measurement.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3396 passed, 0 failed, 73 ignored; the Python script tests of the core and the desktop, which CI runs separately, and the capture tests with the mock adapter passed.
+- Remaining: sequences, triggers and deadlines from scripts; typed events for channel and recording state (REQ-SCR-003); resource use in the Script Manager (REQ-SCR-040/041); native Windows check, a real adapter.
+
 ## DEV-025 — Cache of the Windows layout recovery check (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bb4aa96e`; PR opened with this change. Owned scope: `.github/workflows/windows-layout-recovery.yml`.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bb4aa96e`; PR #607, merged as `ef3c438e` with 5 of 5 checks passed on `e5758fe9`. Owned scope: `.github/workflows/windows-layout-recovery.yml`.
 - Cause: the check on main after #604 (`a38aa101`) was cancelled after 30 minutes ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/52174184057)). Its build never found a cache, because the key contained its own job name, and took 28 minutes. Three of the recovery cases had passed by then.
 - Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
-- Remaining: CI, which shows whether the cache is found; the check on main.
+- Result: the PR run found the cache and built in 5 min 36 s with all four recovery cases passed; the check on main (`ef3c438e`) passed after 8 minutes.
 
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 

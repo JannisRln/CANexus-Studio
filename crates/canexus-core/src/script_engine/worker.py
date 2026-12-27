@@ -43,6 +43,8 @@ _ERROR_HINTS = {
     "receive_only_channel": "the channel is not opened with Receive + Transmit",
     "tx_stopped": "transmission was stopped; start the script again to send",
     "tx_queue_full": "frames are sent faster than they can be transmitted",
+    "too_many_cyclic": "a script can run at most 32 cyclic messages at the same time",
+    "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
 
@@ -422,13 +424,118 @@ def send_signals(can_id, signals, *, channel=None, extended=False, fd=False, brs
     "unknown_message", "unknown_signal" and "invalid_signal_value".
     """
     params = _send_params(can_id, channel, extended, fd, brs)
+    _call("send_signals", {**params, "signals": _signal_values(can_id, signals, extended)})
+
+
+def _signal_values(can_id, signals, extended):
     if not isinstance(signals, dict) or not 1 <= len(signals) <= 64:
         raise ValueError("signals must be a dict with 1..64 values")
     values = []
     for name, value in signals.items():
         signal_key(can_id, name, extended=extended)
         values.append((name, float(value)))
-    _call("send_signals", {**params, "signals": values})
+    return values
+
+
+class CyclicMessage:
+    """A message the application sends periodically for this script.
+
+    Returned by send_cyclic and send_signals_cyclic. The application keeps
+    the period; it does not depend on how busy the script is. The message ends
+    with stop(), with the script, with Stop all and with the measurement.
+    """
+
+    def __init__(self, params, content):
+        self._extended = params["extended"]
+        self._can_id = params["can_id"]
+        self._signals = dict(content) if isinstance(content, dict) else None
+        self._length = None if self._signals is not None else len(content)
+        self._ended = None
+        self._job = _call("send_cyclic", {**params, "content": self._encode(content)})["job"]
+
+    def _encode(self, content):
+        if self._signals is not None:
+            return {"signals": _signal_values(self._can_id, content, self._extended)}
+        return {"data": content}
+
+    def update(self, content):
+        """Change the content from the next frame on; the period continues.
+
+        For send_cyclic: new data of the same length. For send_signals_cyclic:
+        the signals that change; the others keep their value. Only the newest
+        content is sent if several updates arrive within one period.
+
+        Raises ScriptApiError: "cyclic_ended", or "tx_stopped" after Stop all.
+        """
+        if self._signals is not None:
+            if not isinstance(content, dict):
+                raise TypeError("update needs a dict of signals")
+            content = {**self._signals, **content}
+        else:
+            content = list(bytes(content))
+            if len(content) != self._length:
+                raise ValueError("the length of a cyclic message cannot change")
+        _call("cyclic_update", {"job": self._job, "content": self._encode(content)})
+        if self._signals is not None:
+            self._signals = content
+
+    def stop(self):
+        """End the message. Has no effect if it already ended."""
+        _call("cyclic_stop", {"job": self._job})
+
+    @property
+    def state(self):
+        """"starting", "running", "finished" (count reached), "stopped" or
+        "refused" (the transmit log names the reason)."""
+        if self._ended is None:
+            state = _call("cyclic_state", {"job": self._job})["state"]
+            if state in ("starting", "running"):
+                return state
+            self._ended = state
+        return self._ended
+
+
+def _start_cyclic(params, content, period_ms, count, delay_ms):
+    if type(period_ms) is not int or not 1 <= period_ms <= 3600000:
+        raise ValueError("period_ms must be 1..3600000")
+    if type(delay_ms) is not int or not 0 <= delay_ms <= 3600000:
+        raise ValueError("delay_ms must be 0..3600000")
+    if count is not None and (type(count) is not int or not 1 <= count <= 0xFFFFFFFF):
+        raise ValueError("count must be None or a positive integer")
+    message = CyclicMessage({**params, "period_ms": period_ms, "delay_ms": delay_ms,
+                             "count": count}, content)
+    _events.keep_alive = True
+    return message
+
+
+def send_cyclic(can_id, data=b"", *, period_ms, count=None, delay_ms=0, channel=None,
+                extended=False, fd=False, brs=False):
+    """Send one CAN frame periodically and return a CyclicMessage.
+
+    The application sends the frames; no Python code runs per period. count
+    limits the number of frames, delay_ms delays the first one. A script can
+    run 32 cyclic messages at the same time.
+
+    Raises ScriptApiError like send, plus "too_many_cyclic".
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    payload = list(bytes(data))
+    if len(payload) not in _FD_LENGTHS or (not fd and len(payload) > 8):
+        raise ValueError(f"invalid payload length {len(payload)}")
+    return _start_cyclic(params, payload, period_ms, count, delay_ms)
+
+
+def send_signals_cyclic(can_id, signals, *, period_ms, count=None, delay_ms=0,
+                        channel=None, extended=False, fd=False, brs=False):
+    """Send one DBC message periodically and return a CyclicMessage.
+
+    Like send_cyclic, with the content given as physical signal values.
+    update() changes single signals. Raises ScriptApiError like send_signals.
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    if not isinstance(signals, dict):
+        raise ValueError("signals must be a dict with 1..64 values")
+    return _start_cyclic(params, signals, period_ms, count, delay_ms)
 
 
 def trace(limit=64, *, after=None):
@@ -931,6 +1038,8 @@ class _EventRegistry:
     def __init__(self, list_channels=None, find_signal=None):
         self._handlers = []
         self._running = False
+        # Cyclic messages end with the script, so run() may only wait.
+        self.keep_alive = False
         # Host queries that let handlers without a channel observe all of them.
         self._list_channels = list_channels
         self._find_signal = find_signal
@@ -944,6 +1053,10 @@ class _EventRegistry:
 
     def _run_explicit(self, kwargs):
         """Explicit frame callbacks without a channel receive every channel."""
+        events = ("on_frame", "on_signal", "on_batch", "on_timer", "cache")
+        if self.keep_alive and all(kwargs.get(name) is None for name in events):
+            # Nothing to receive: only the cyclic messages need the script.
+            kwargs = {**kwargs, "on_timer": lambda: None, "interval_ms": 1000}
         single = ("signals", "cache", "on_signal", "on_signal_loss")
         live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
         names = None
@@ -1285,6 +1398,9 @@ sdk.project_info = project_info
 sdk.write = write
 sdk.send = send
 sdk.send_signals = send_signals
+sdk.send_cyclic = send_cyclic
+sdk.send_signals_cyclic = send_signals_cyclic
+sdk.CyclicMessage = CyclicMessage
 sdk.trace = trace
 sdk.channels = channels
 sdk.subscription_stats = subscription_stats

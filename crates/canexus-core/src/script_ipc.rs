@@ -2,6 +2,7 @@
 //! Stdout is protocol-only; stderr carries user output.
 
 mod can_buffer;
+mod cyclic;
 mod data_transport;
 mod transmit;
 
@@ -38,7 +39,10 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use transmit::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+pub use cyclic::{
+    cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
+};
+pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 
 /// Internal IPC revision; independent of the application service revision.
 pub const IPC_VERSION: u16 = 1;
@@ -313,6 +317,7 @@ pub(super) struct Binding {
     messages: Mutex<MessageQueue>,
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
+    cyclic: Mutex<cyclic::CyclicJobs>,
 }
 
 impl Binding {
@@ -438,6 +443,7 @@ impl Binding {
             messages: Mutex::new(MessageQueue::default()),
             queue_batches,
             transmit: access.transmit,
+            cyclic: Mutex::default(),
         })
     }
 
@@ -1073,6 +1079,28 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.send_signals(&params)?;
                 Ok(json!({}))
+            }
+            "send_cyclic" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"job": self.start_cyclic(&params)?}))
+            }
+            "cyclic_update" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.update_cyclic(&params)?;
+                Ok(json!({}))
+            }
+            "cyclic_stop" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.stop_cyclic(&params)?;
+                Ok(json!({}))
+            }
+            "cyclic_state" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"state": self.cyclic_state(&params)?}))
             }
             "project_info" => {
                 serde_json::from_value::<EmptyParams>(request.params.clone())

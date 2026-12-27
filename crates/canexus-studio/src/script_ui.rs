@@ -2310,7 +2310,7 @@ mod tests {
         assert!(python.status.success());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
-        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\", \"restbus.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
         std::fs::write(
             dir.path().join("node.py"),
             r#"import canexus
@@ -2334,6 +2334,22 @@ def cyclic():
             seen.add(error.code)
             canexus.write(error.code)
 
+canexus.run()
+"#,
+        )
+        .unwrap();
+        // The application sends for a script that only waits.
+        std::fs::write(
+            dir.path().join("restbus.py"),
+            r#"import time
+import canexus
+
+counted = canexus.send_cyclic(0x7A6, [7], period_ms=10, count=3, channel="Body")
+while counted.state in ("starting", "running"):
+    time.sleep(0.01)
+canexus.write("counted " + counted.state)
+message = canexus.send_cyclic(0x7A5, [1], period_ms=20, channel="Body")
+message.update([9])
 canexus.run()
 "#,
         )
@@ -2375,6 +2391,8 @@ canexus.run()
         let live = capture.live_service();
         wait_line(&mut ui, live.clone(), "channels Body,Chassis");
         wait_line(&mut ui, live.clone(), "sent on Chassis: 010203");
+        wait_line(&mut ui, live.clone(), "counted finished");
+        wait_line(&mut ui, live.clone(), "sent on Body: 09");
         capture.tx().request_stop_all();
         wait_line(&mut ui, live.clone(), "tx_stopped");
         // The end of the measurement ends the script.

@@ -542,9 +542,11 @@ import canexus
 def received(frame):
     canexus.send(0x321, frame["data"], channel=frame["logical_channel"])
 
-@canexus.on_timer(interval_ms=100)
-def cyclic():
-    canexus.send_signals(0x200, {"Speed": 50}, channel="CAN1")
+speed = canexus.send_signals_cyclic(0x200, {"Speed": 50}, period_ms=100, channel="CAN1")
+
+@canexus.on_signal_change("Pedal", can_id=0x100)
+def pedal(old, new):
+    speed.update({"Speed": new * 2})
 
 canexus.run()
 ```
@@ -568,8 +570,30 @@ CAN IDs disturbs them ([DEV-DEC-083](DECISIONS.md)). All scripts share a queue o
 of their own, so they cannot block the Send panel; the worker starts at most
 16 per pass. A frame refused by the engine is reported in the transmit log.
 
+**Cyclic messages** ([DEV-DEC-108](DECISIONS.md)). `send_cyclic(can_id, data,
+period_ms=...)` and `send_signals_cyclic(can_id, values, period_ms=...)` hand a
+message to the transmit engine once. The engine keeps the period, so a busy
+script neither delays nor drops frames, and no Python code runs per frame.
+`count` limits the number of frames, `delay_ms` delays the first one.
+
+- `update(...)` changes the content from the next frame on without moving the
+  period. Data keeps its length; signals that are not named keep their value.
+  Of several updates within one period only the newest is sent. An update
+  needs no place in the queue.
+- `stop()` ends the message. It also ends with its script, with Stop all, with
+  disarm and with the measurement; nothing restarts it.
+- `state` is `starting`, `running`, `finished` (count reached), `stopped` or
+  `refused`. A refusal by the engine has its reason in the transmit log, for
+  example CAN FD on a channel that runs as Classic CAN.
+- Limits: 32 messages per script and 64 for all scripts together. They do not
+  take jobs from the Transmit widget and are not listed there.
+- A script that only sends ends its messages when it ends. `canexus.run()`
+  without any handler keeps it running.
+
 | `ScriptApiError.code` | Meaning |
 |---|---|
+| `too_many_cyclic` | The script already runs 32 cyclic messages |
+| `cyclic_ended` | `update` of a message that has ended |
 | `no_measurement` | The script runs without a measurement |
 | `receive_only_channel` | The channel is not opened for transmission |
 | `channel_required` | Several channels can transmit; name one |
@@ -595,4 +619,5 @@ without the generated first line is the user's and is not touched.
 user and project, outside the project, half a second after a change.
 
 **Limits.** Scripts are ordinary Python with the rights of the user, not a
-sandbox. Timers are Python timers without a real-time guarantee.
+sandbox. `on_timer` is a Python timer without a real-time guarantee; the period
+of cyclic messages is as exact as that of the Transmit widget.

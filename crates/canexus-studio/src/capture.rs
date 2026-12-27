@@ -9,8 +9,8 @@ use crate::{
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     script_tx::ScriptTxQueue,
     send_engine::{
-        GeneratorDefinition, JobRegistry, JobTable, RowDefinition, RowId, TxCommand, TxEngine,
-        TxStatus, TxTarget,
+        GeneratorDefinition, JobRegistry, JobTable, RowDefinition, RowId, ScriptOwner, TxCommand,
+        TxEngine, TxStatus, TxTarget,
     },
     service_link::{
         service_channel, LiveService, ScriptPort, ServiceEnds, ServiceLink, ServiceWorker,
@@ -39,6 +39,7 @@ use canexus_core::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
     recording::pcapng::{PcapNgClock, PcapNgInterface},
+    script_ipc::ScriptTxAction,
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
         CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
@@ -2603,39 +2604,47 @@ impl CaptureRuntime {
         }
     }
 
-    /// Starts the frames approved scripts queued. Every frame is checked
-    /// against the approval of its own script, so nothing queued before a
-    /// Stop all, disarm or script end is sent afterwards.
+    /// Starts what approved scripts queued and keeps their cyclic messages in
+    /// step. Everything is checked against the approval of its own script, so
+    /// nothing is sent after a Stop all, disarm or script end.
     fn send_scripts(&self, queue: &ScriptTxQueue, engine: &mut TxEngine, now: Duration) {
+        queue.take_changed();
         let requests = queue.take(crate::send_engine::SCRIPT_JOBS);
-        if requests.is_empty() {
+        if requests.is_empty() && !engine.has_script_jobs() {
             return;
         }
-        let approved: Vec<_> = {
-            let service = self.service.lock();
-            requests
-                .into_iter()
-                .filter(|request| {
-                    request.session == self.handle
-                        && self.gate.endpoint_of(request.channel.get()) == Some(request.endpoint)
-                        && service
-                            .verify_approval(
-                                request.client,
-                                request.session,
-                                Permission::Transmit(request.endpoint),
-                            )
-                            .is_ok()
-                })
-                .collect()
+        let service = self.service.lock();
+        let approved = |owner: ScriptOwner| {
+            self.gate.endpoint_of(owner.channel.get()) == Some(owner.endpoint)
+                && service
+                    .verify_approval(
+                        owner.client,
+                        self.handle,
+                        Permission::Transmit(owner.endpoint),
+                    )
+                    .is_ok()
         };
-        for request in approved {
-            if let Err(reason) = engine.send_script(request.channel, request.frame, now) {
+        for request in requests {
+            let owner = ScriptOwner {
+                client: request.client,
+                endpoint: request.endpoint,
+                channel: request.channel,
+            };
+            if request.session != self.handle || !approved(owner) {
+                continue;
+            }
+            let started = match request.action {
+                ScriptTxAction::Frame(frame) => engine.send_script(owner.channel, frame, now),
+                ScriptTxAction::Cyclic(cyclic) => engine.start_script_cyclic(owner, cyclic, now),
+            };
+            if let Err(reason) = started {
                 engine.note(&format!(
                     "Script frame on CAN {} not sent: {reason}",
-                    request.channel.get() + 1
+                    owner.channel.get() + 1
                 ));
             }
         }
+        engine.reconcile_scripts(approved, now);
     }
 
     /// The service session entry points may share. Only a virtual capture
@@ -5094,7 +5103,9 @@ mod tests {
     #[test]
     fn script_frames_need_their_own_live_approval() {
         use canexus_core::app_service::{Origin, Scope};
-        use canexus_core::script_ipc::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+        use canexus_core::script_ipc::{
+            CyclicState, ScriptTransmit, ScriptTxRefusal, ScriptTxRequest,
+        };
 
         let mut harness = Harness::start();
         harness.wait_for("live service", |h| h.capture.live_service().is_some());
@@ -5122,13 +5133,15 @@ mod tests {
             session: live.session,
             endpoint,
             channel: ChannelId::new(channel),
-            frame: CanFrame::new(
-                CanId::standard(TEST_ID).unwrap(),
-                CanFrameFlags::CLASSIC,
-                1,
-                &[byte],
-            )
-            .unwrap(),
+            action: ScriptTxAction::Frame(
+                CanFrame::new(
+                    CanId::standard(TEST_ID).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[byte],
+                )
+                .unwrap(),
+            ),
         };
         let (stranger, script) = (connect(false), connect(true));
         port.transmit.submit(request(stranger, 1)).unwrap();
@@ -5150,6 +5163,34 @@ mod tests {
         harness.wait_for("drained queue", |_| port.transmit.is_empty());
         thread::sleep(Duration::from_millis(100));
         assert!(harness.test_frames().iter().all(|f| f.value.data() == [2]));
+        // A cyclic message needs the approval for as long as it runs.
+        let script = connect(true);
+        let (control, lease) = canexus_core::script_ipc::cyclic_link();
+        let ScriptTxAction::Frame(frame) = request(script, 5).action else {
+            unreachable!()
+        };
+        let mut cyclic = request(script, 5);
+        cyclic.action = ScriptTxAction::Cyclic(canexus_core::script_ipc::ScriptCyclic {
+            frame,
+            initial_delay: Duration::ZERO,
+            period: Duration::from_millis(20),
+            repetitions: None,
+            lease,
+        });
+        port.transmit.submit(cyclic).unwrap();
+        let count = |h: &Harness| {
+            let frames = h.test_frames();
+            frames.iter().filter(|f| f.value.data() == [5]).count()
+        };
+        harness.wait_for("cyclic frames", |h| count(h) >= 3);
+        service.lock().unwrap().disconnect(script);
+        harness.wait_for("end with the script", |_| {
+            control.state() == CyclicState::Stopped
+        });
+        thread::sleep(Duration::from_millis(100));
+        let sent = count(&harness);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count(&harness), sent);
         harness.finish();
         assert_eq!(
             port.transmit.submit(request(script, 4)),
