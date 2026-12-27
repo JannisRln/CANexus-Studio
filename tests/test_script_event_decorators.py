@@ -322,6 +322,45 @@ class EventDecoratorTests(unittest.TestCase):
         self.assertEqual(received, ["CAN1", 42])
         self.assertEqual(waiter.call_count, 2)
 
+    def test_status_handlers_get_changes_of_their_channel(self):
+        pages = {None: (5, []),
+                 5: (7, [{"channel": "CAN1", "old": "error_active", "new": "bus_off"},
+                         {"channel": "CAN2", "old": "error_active", "new": "error_passive"}]),
+                 7: (8, [{"recording": True}])}
+        reads = []
+
+        def read(position):
+            reads.append(position)
+            return pages.get(position, (position, []))
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            self.assertIsNone(options["on_frame"])
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry._read_status = read
+        seen = []
+        registry.on_channel_state()(lambda *change: seen.append(("all", *change)))
+        registry.on_channel_state(channel="CAN2")(lambda *change: seen.append(("CAN2", *change)))
+        registry.on_recording()(lambda active: seen.append(active))
+        registry.run()
+        self.assertEqual(seen, [
+            ("all", "CAN1", "error_active", "bus_off"),
+            ("all", "CAN2", "error_active", "error_passive"),
+            ("CAN2", "CAN2", "error_active", "error_passive"),
+            True,
+        ])
+        # One request per interval, however often the timer fires.
+        self.assertEqual(reads, [None, 5, 7, 8])
+        registry.on_channel_state(channel="CAN9")(lambda *change: None)
+        with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
+            registry.run()
+
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []
 

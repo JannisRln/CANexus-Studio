@@ -284,6 +284,7 @@ mod tests {
                     trace: false,
                     can_channels: Vec::new(),
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
                 None,

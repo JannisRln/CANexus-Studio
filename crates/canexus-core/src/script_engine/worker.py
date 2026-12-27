@@ -552,6 +552,14 @@ def channels():
     return _call("channels", {})
 
 
+def _status_changes(after):
+    """Next position and changes of the channel and recording state."""
+    page = _call("status_changes", {"after": after})
+    if page["lost"]:
+        write(f"{page['lost']} status changes were lost", "warning")
+    return page["next"], page["changes"]
+
+
 def _signal_channels(key):
     can_id, extended, name = key
     return _call("signal_channels", {"can_id": can_id, "extended": extended, "name": name})
@@ -1035,7 +1043,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
-    def __init__(self, list_channels=None, find_signal=None):
+    def __init__(self, list_channels=None, find_signal=None, read_status=None):
         self._handlers = []
         self._running = False
         # Cyclic messages end with the script, so run() may only wait.
@@ -1043,6 +1051,7 @@ class _EventRegistry:
         # Host queries that let handlers without a channel observe all of them.
         self._list_channels = list_channels
         self._find_signal = find_signal
+        self._read_status = read_status
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -1150,6 +1159,15 @@ class _EventRegistry:
         """Register a periodic worker-monotonic orchestration timer."""
         return self._register("timer", None, None, None, self._period(interval_ms))
 
+    def on_channel_state(self, *, channel=None):
+        """Register a handler for the error state of the CAN controllers."""
+        _channel_params(channel)
+        return self._register("state", None, channel, None, None)
+
+    def on_recording(self):
+        """Register a handler for the start and the end of a recording."""
+        return self._register("recording", None, None, None, None)
+
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
         """Notify once per absence of matching observed messages until rearmed."""
@@ -1198,12 +1216,15 @@ class _EventRegistry:
         if channel is not None and any(name != channel for name in channels):
             raise ValueError("run(channel=...) conflicts with registered channels")
         available = None
-        if channel is None and any(h[0] != "timer" and h[1] is None for h in handlers):
+        # Handlers that do not wait for frames of a channel.
+        detached = ("timer", "state", "recording")
+        watchers = tuple(h for h in handlers if h[0] in ("state", "recording"))
+        if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
 
         def route(handler):
             kind, name, key = handler[:3]
-            if kind == "timer":
+            if kind in detached:
                 return ()
             if name is not None or available is None:
                 return (name,)
@@ -1258,8 +1279,14 @@ class _EventRegistry:
             raise ValueError("on_loss requires a live handler")
         if omission_handler is not None and not signal_keys:
             raise ValueError("on_signal_loss requires a signal handler")
+        watched = {h[2] for h in watchers if h[2] is not None}
+        if watched and watched - {entry["name"] for entry in self._list_channels()}:
+            raise ScriptApiError("unknown_channel")
+        # Only changes from here on; channels() tells the state before.
+        position = self._read_status(None)[0] if watchers else None
         previous = {}
         now = time.monotonic()
+        status_due = now
         deadlines = {i: now + period for i, period in periods.items()}
 
         def stopped():
@@ -1301,7 +1328,26 @@ class _EventRegistry:
                 elif kind == "change" and old is not None and value is not None and old != value:
                     self._invoke(function, old, value)
 
+        def dispatch_status():
+            nonlocal position, status_due
+            now = time.monotonic()
+            if now < status_due:
+                return
+            status_due = now + 0.05
+            position, changes = self._read_status(position)
+            for change in changes:
+                for kind, _, name, _, _, function in watchers:
+                    if stopped():
+                        return
+                    if kind == "recording":
+                        if "recording" in change:
+                            self._invoke(function, change["recording"])
+                    elif "channel" in change and name in (None, change["channel"]):
+                        self._invoke(function, change["channel"], change["old"], change["new"])
+
         def dispatch_timer():
+            if watchers:
+                dispatch_status()
             for i, period in periods.items():
                 if stopped():
                     return
@@ -1350,7 +1396,8 @@ class _EventRegistry:
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
-        tick = max(10, gcd(*(h[4] for h in handlers if h[4] is not None))) if periods else 100
+        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * bool(watchers)
+        tick = max(10, gcd(*intervals)) if intervals else 100
         if stop is not None:
             kwargs["stop"] = stopped
         self._running = True
@@ -1364,7 +1411,7 @@ class _EventRegistry:
                     on_frame=dispatch_frame if frame_handlers else None,
                     on_signal=dispatch_signal if signal_keys else None,
                     signals_by_channel=signals_by_channel or None,
-                    on_timer=dispatch_timer if periods else None,
+                    on_timer=dispatch_timer if intervals else None,
                     interval_ms=tick,
                     on_loss=dispatch_channel_loss if frame_handlers or signal_keys else None,
                     on_signal_loss=dispatch_omission if signal_keys else None,
@@ -1376,7 +1423,7 @@ class _EventRegistry:
                 on_frame=dispatch_frame if frame_handlers else None,
                 on_signal=dispatch_signal if signal_keys else None,
                 signals=signal_keys or None,
-                on_timer=dispatch_timer if periods else None,
+                on_timer=dispatch_timer if intervals else None,
                 interval_ms=tick,
                 on_loss=dispatch_loss if frame_handlers or signal_keys else None,
                 on_signal_loss=dispatch_omission if signal_keys else None,
@@ -1386,7 +1433,7 @@ class _EventRegistry:
             self._running = False
 
 
-_events = _EventRegistry(channels, _signal_channels)
+_events = _EventRegistry(channels, _signal_channels, _status_changes)
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -1422,6 +1469,8 @@ sdk.on_message = _events.on_message
 sdk.on_signal = _events.on_signal
 sdk.on_signal_change = _events.on_signal_change
 sdk.on_timer = _events.on_timer
+sdk.on_channel_state = _events.on_channel_state
+sdk.on_recording = _events.on_recording
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _events.run
 if not _offline:

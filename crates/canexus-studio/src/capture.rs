@@ -2673,6 +2673,7 @@ impl CaptureRuntime {
                 .map(|channel| (channel, self.gate.endpoint_of(channel)))
                 .collect(),
             transmit: Arc::clone(scripts),
+            status: Arc::clone(&scripts.status),
         })
     }
 }
@@ -3143,6 +3144,7 @@ fn run(
                     capture_runtime.upstream_loss(&receiver),
                 ));
         }
+        tx.scripts.status.set_recording(tap.is_recording());
         capture_runtime.send_scripts(tx.scripts, &mut runtime.engine, now);
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
@@ -3253,7 +3255,10 @@ fn run(
             let receipt_boundary = history
                 .newest()
                 .map_or(0, |id| id.sequence.saturating_add(1));
-            let hold = |event| trigger_runtime.hold_bus(event);
+            let hold = |event| {
+                note_channel_state(tx.scripts, &event);
+                trigger_runtime.hold_bus(event);
+            };
             if bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
@@ -3575,7 +3580,10 @@ fn run(
                 let receipt_boundary = history
                     .newest()
                     .map_or(0, |id| id.sequence.saturating_add(1));
-                let hold = |event| trigger_runtime.hold_bus(event);
+                let hold = |event| {
+                    note_channel_state(tx.scripts, &event);
+                    trigger_runtime.hold_bus(event);
+                };
                 bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold);
                 *hardware_status
                     .lock()
@@ -3896,6 +3904,13 @@ fn publish(
 }
 
 type BusObservation = Observed<canexus_core::can::bus_event::CanBusEvent>;
+
+/// Tells scripts the error state a controller reported.
+fn note_channel_state(scripts: &ScriptTxQueue, event: &BusObservation) {
+    if let canexus_core::can::bus_event::CanBusEvent::StateChange { state, .. } = event.value {
+        scripts.status.set_channel(event.channel, state);
+    }
+}
 
 /// The session's bounded bus-event ring plus a cached immutable copy for the
 /// snapshot, rebuilt only when the ring changed.
@@ -4499,6 +4514,25 @@ mod tests {
                 kind: CanErrorKind::Crc,
             },
         }
+    }
+
+    #[test]
+    fn scripts_get_reported_controller_states_but_no_error_frames() {
+        use canexus_core::can::bus_event::{CanBusEvent, CanBusState};
+        let scripts = ScriptTxQueue::new(mpsc::sync_channel(1).0);
+        let mut event = bus_event(1, 0);
+        event.channel = ChannelId::new(2);
+        note_channel_state(&scripts, &event);
+        let state = |channel| scripts.status.channel(ChannelId::new(channel));
+        assert_eq!(state(2), CanBusState::ErrorActive);
+        event.value = CanBusEvent::StateChange {
+            state: CanBusState::BusOff,
+            tec: 0,
+            rec: 0,
+        };
+        note_channel_state(&scripts, &event);
+        assert_eq!(state(2), CanBusState::BusOff);
+        assert_eq!(state(1), CanBusState::ErrorActive);
     }
 
     #[test]
