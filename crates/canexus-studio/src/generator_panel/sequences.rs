@@ -34,7 +34,7 @@ const MAX_SIGNALS: usize = 100;
 const STOP_FAILED: &str = "Stop failed. Stop all requested.";
 
 /// Widget and sequence ID.
-type Key = (String, String);
+pub(super) type Key = (String, String);
 
 struct Run {
     id: SeqId,
@@ -109,6 +109,12 @@ impl SequenceRuns {
         let next = u32::try_from(self.numbers.len()).unwrap_or(u32::MAX);
         let key = (widget.to_owned(), sequence.to_owned());
         *self.numbers.entry(key).or_insert(next)
+    }
+
+    /// Widget and sequence with this number.
+    pub(super) fn identity(&self, number: u32) -> Option<&Key> {
+        let mut numbers = self.numbers.iter();
+        numbers.find(|(_, n)| **n == number).map(|(key, _)| key)
     }
 
     /// The active run of a sequence, else the one that started last.

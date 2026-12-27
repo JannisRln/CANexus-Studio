@@ -9,12 +9,15 @@
 //!
 //! # Lifecycle
 //!
-//! Definitions are session-only: they live in this panel, are not persisted
-//! and are not part of the saved workspace layout. Each capture session has a
+//! Definitions live in this panel. With an open project they are saved as its
+//! files (see [`project`]); otherwise they end with the application, and they
+//! are not part of the saved workspace layout. Each capture session has a
 //! fresh engine. When a new session starts the panel re-sends every
 //! definition, so engine state (counters, snapshots, bookmarks, history)
 //! starts from zero while definitions are kept. After a capture stops, the
 //! last status stays visible until the next session starts.
+
+pub(crate) mod project;
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
@@ -51,6 +54,8 @@ use crate::{
     },
 };
 
+use project::{Files, Origin};
+
 /// Maximum DBC messages offered in the picker at once.
 const PICKER_LIMIT: usize = 200;
 /// Payload bytes drawn per frame line of a snapshot detail.
@@ -73,6 +78,13 @@ struct Definition {
     pending: Option<(TriggerId, TriggerDraft)>,
     /// Why the last edit was rejected by the engine.
     error: Option<String>,
+    /// Why it is not in the engine: something it uses is missing.
+    problem: Option<String>,
+    /// Name of its project file without the extension.
+    file: Option<String>,
+    origin: Origin,
+    /// The saved definition as last resolved against the project.
+    resolved: Option<TriggerDraft>,
 }
 
 /// The open editor form.
@@ -97,6 +109,9 @@ pub struct TriggerPanel {
     message: Option<String>,
     /// A command was lost; the engine no longer matches the definitions.
     out_of_sync: bool,
+    files: Files,
+    /// Channels of the project in the order of their numbers.
+    channels: Vec<String>,
     /// Script references carried by InvokeScript actions.
     scripts: ScriptRegistry,
     /// Script expressions of the open project, offered by the editor.
@@ -128,6 +143,8 @@ impl TriggerPanel {
             selected_snapshot: None,
             message: None,
             out_of_sync: false,
+            files: Files::default(),
+            channels: Vec::new(),
             scripts: ScriptRegistry::default(),
             project_scripts: Vec::new(),
             replay_enabled: false,
@@ -224,7 +241,7 @@ impl TriggerPanel {
     fn budget(&self, exclude: Option<u64>) -> (usize, usize) {
         self.defs
             .iter()
-            .filter(|def| Some(def.key) != exclude)
+            .filter(|def| Some(def.key) != exclude && def.problem.is_none())
             .filter_map(|def| def.draft.build_with(def.engine_id, &self.scripts).ok())
             .fold((0, 0), |(slots, frames), config| {
                 (slots + 1, frames + buffer_bound(&config))
@@ -270,6 +287,10 @@ impl TriggerPanel {
             enabled: true,
             pending: None,
             error: None,
+            problem: None,
+            file: None,
+            origin: Origin::Edited,
+            resolved: None,
         });
         self.enqueue(TriggerCommand::Add {
             config,
@@ -299,6 +320,12 @@ impl TriggerPanel {
         let old_draft = std::mem::replace(&mut self.defs[index].draft, draft);
         self.defs[index].engine_id = new_id;
         self.defs[index].error = None;
+        self.defs[index].origin = Origin::Edited;
+        if self.defs[index].problem.take().is_some() {
+            // The engine did not have the previous version.
+            self.enqueue(TriggerCommand::Add { config, enabled });
+            return Ok(());
+        }
         if self.session.is_some() {
             self.defs[index].pending = Some((old_id, old_draft));
         }
@@ -315,17 +342,41 @@ impl TriggerPanel {
     /// Deletes a definition.
     pub fn remove_definition(&mut self, key: u64) {
         if let Some(index) = self.defs.iter().position(|def| def.key == key) {
-            let def = self.defs.remove(index);
+            if let Some(file) = self.defs[index].file.clone() {
+                self.delete_file(file);
+            }
+            self.drop_definition(index);
+        }
+    }
+
+    /// Removes a definition and its open form, not its file.
+    fn drop_definition(&mut self, index: usize) {
+        let def = self.defs.remove(index);
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.target == Some(def.key))
+        {
+            self.editor = None;
+        }
+        if def.problem.is_none() {
             self.enqueue(TriggerCommand::Remove(def.engine_id));
         }
     }
 
     /// Enables or disables a definition.
     pub fn set_enabled(&mut self, key: u64, enabled: bool) {
+        self.switch(key, enabled);
+        self.save_enabled(key);
+    }
+
+    fn switch(&mut self, key: u64, enabled: bool) {
         if let Some(def) = self.defs.iter_mut().find(|def| def.key == key) {
             def.enabled = enabled;
             let id = def.engine_id;
-            self.enqueue(TriggerCommand::SetEnabled(id, enabled));
+            if def.problem.is_none() {
+                self.enqueue(TriggerCommand::SetEnabled(id, enabled));
+            }
         }
     }
 
@@ -364,6 +415,7 @@ impl TriggerPanel {
             let commands: Vec<TriggerCommand> = self
                 .defs
                 .iter()
+                .filter(|def| def.problem.is_none())
                 .filter_map(|def| {
                     def.draft
                         .build_with(def.engine_id, &self.scripts)
@@ -478,8 +530,8 @@ impl TriggerPanel {
                             "No triggers yet",
                             "A trigger watches the measurement for a condition, such as a CAN ID \
                              or a signal value, and then acts: bookmark, notify, keep the frames \
-                             around it, send, record or run a script. Triggers are not saved \
-                             with the project.",
+                             around it, send, record or run a script. Triggers are saved with \
+                             the project.",
                         );
                     }
                 } else {
@@ -591,6 +643,10 @@ impl TriggerPanel {
                 }
             });
         }
+        if let Some(error) = &self.files.error {
+            let text = format!("Changes are not part of the project yet: {error}");
+            components::status(ui, StatusKind::Warning, &text);
+        }
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
             components::status(ui, StatusKind::Warning, message);
         }
@@ -599,8 +655,9 @@ impl TriggerPanel {
     /// Engine budget and the rules of the actions, on demand.
     fn rules_ui(&self, ui: &mut egui::Ui) {
         ui.label(
-            "Triggers apply per capture session and are not saved. Starting capture again \
-             keeps the definitions and resets counters, bookmarks and snapshots.",
+            "Triggers are saved with the project, one file each. Those that are on work \
+             from the next measurement start, also if they send or record. Starting \
+             a measurement again resets counters, bookmarks and snapshots.",
         );
         ui.label(
             "Start TX requires measurement TX readiness; a trigger never enables it. \
@@ -646,7 +703,10 @@ impl TriggerPanel {
                     if components::checkbox(ui, &mut enabled, "Enabled").changed() {
                         act = Some(Act::Enable(def.key, enabled));
                     }
-                    ui.strong(&def.draft.name);
+                    let name = ui.strong(&def.draft.name);
+                    if let (Some(file), Origin::Saved(_)) = (&def.file, &def.origin) {
+                        name.on_hover_text(format!("Project file {file}.toml"));
+                    }
                     if components::button(ui, ButtonKind::Secondary, "Edit", true).clicked() {
                         act = Some(Act::Edit(def.key));
                     }
@@ -673,7 +733,24 @@ impl TriggerPanel {
                     Some(row) if row.enabled && !row.disarmed => StatusKind::Success,
                     _ => StatusKind::Neutral,
                 };
-                components::status(ui, kind, &row_status_text(row));
+                match &def.problem {
+                    Some(problem) => {
+                        let text = format!("Off until this is fixed: {problem}");
+                        components::status(ui, StatusKind::Warning, &text);
+                    }
+                    None => {
+                        components::status(ui, kind, &row_status_text(row));
+                    }
+                }
+                if let Origin::Session(reason) = &def.origin {
+                    let kept = if def.file.is_some() {
+                        ". The project keeps the last version that could be saved"
+                    } else {
+                        ""
+                    };
+                    let text = format!("Not saved with the project: {reason}{kept}");
+                    components::status(ui, StatusKind::Warning, &text);
+                }
                 if let Some(error) = &def.error {
                     components::status(ui, StatusKind::Error, error);
                 }
@@ -684,9 +761,6 @@ impl TriggerPanel {
             Some(Act::Enable(key, enabled)) => self.set_enabled(key, enabled),
             Some(Act::Rearm(key)) => self.rearm(key),
             Some(Act::Delete(key)) => {
-                if self.editor.as_ref().is_some_and(|e| e.target == Some(key)) {
-                    self.editor = None;
-                }
                 self.remove_definition(key);
             }
             Some(Act::Edit(key)) => {
@@ -764,7 +838,7 @@ impl TriggerPanel {
                         remove = Some(index);
                     }
                 });
-                leaf_ui(ui, leaf, library, filter);
+                leaf_ui(ui, leaf, library, &self.channels, filter);
             });
         }
         if let Some(index) = remove {
@@ -1289,9 +1363,9 @@ fn frame_line(frame: &Observed<CanFrame>) -> String {
         .elapsed_ns()
         .map_or(f64::NAN, |ns| ns as f64 / 1e6);
     format!(
-        "{:>8} {ms:>10.3} ms ch {} {:?} 0x{:X}{} [{}] {}",
+        "{:>8} {ms:>10.3} ms CAN {} {:?} 0x{:X}{} [{}] {}",
         frame.id.sequence,
-        frame.channel.get(),
+        u64::from(frame.channel.get()) + 1,
         frame.direction,
         frame.value.id().raw(),
         if frame.value.id().is_extended() {
@@ -1309,11 +1383,12 @@ pub(crate) fn leaf_ui(
     ui: &mut egui::Ui,
     leaf: &mut LeafDraft,
     library: &DbcLibrary,
+    channels: &[String],
     filter: &mut String,
 ) {
     match leaf {
-        LeafDraft::Frame(frame) => frame_ui(ui, frame),
-        LeafDraft::Signal(signal) => signal_ui(ui, signal, library, filter),
+        LeafDraft::Frame(frame) => frame_ui(ui, frame, channels),
+        LeafDraft::Signal(signal) => signal_ui(ui, signal, library, channels, filter),
         LeafDraft::AfterStart { ms } => {
             ui.horizontal_wrapped(|ui| {
                 ui.label("After capture start");
@@ -1339,19 +1414,43 @@ pub(crate) fn leaf_ui(
                         .suffix(" ms"),
                 );
             });
-            frame_ui(ui, frame);
+            frame_ui(ui, frame, channels);
         }
     }
 }
 
-fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft) {
+/// Chooses a channel of the project by name, or by number without a project.
+fn channel_ui(ui: &mut egui::Ui, channel: &mut u32, names: &[String]) {
+    if names.is_empty() {
+        let mut number = channel.saturating_add(1);
+        let field = egui::DragValue::new(&mut number).range(1..=256);
+        if ui.add(field.prefix("CAN ")).changed() {
+            *channel = number - 1;
+        }
+        return;
+    }
+    let label = |(name, index): (&String, u32)| format!("{name} (CAN {})", index + 1);
+    let choices = || names.iter().zip(0_u32..);
+    let shown = choices().find(|(_, index)| index == channel).map(label);
+    egui::ComboBox::from_id_salt("channel")
+        .selected_text(shown.unwrap_or_else(|| "Choose channel".to_owned()))
+        .show_ui(ui, |ui| {
+            for choice in choices() {
+                ui.selectable_value(channel, choice.1, label(choice));
+            }
+        })
+        .response
+        .accessible_name("Channel");
+}
+
+fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft, channels: &[String]) {
     ui.horizontal_wrapped(|ui| {
         let mut any = frame.channel.is_none();
         if ui.checkbox(&mut any, "Any channel").changed() {
             frame.channel = if any { None } else { Some(0) };
         }
         if let Some(channel) = &mut frame.channel {
-            ui.add(egui::DragValue::new(channel).range(0..=255).prefix("ch "));
+            channel_ui(ui, channel, channels);
         }
         ui.label("CAN ID (hex)");
         ui.add(
@@ -1392,6 +1491,7 @@ fn signal_ui(
     ui: &mut egui::Ui,
     signal: &mut SignalDraft,
     library: &DbcLibrary,
+    channels: &[String],
     filter: &mut String,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -1447,11 +1547,7 @@ fn signal_ui(
                     }
                 });
         }
-        ui.add(
-            egui::DragValue::new(&mut signal.channel)
-                .range(0..=255)
-                .prefix("ch "),
-        );
+        channel_ui(ui, &mut signal.channel, channels);
     });
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("test")

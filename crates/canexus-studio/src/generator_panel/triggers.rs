@@ -11,7 +11,10 @@ use canexus_core::{
     event::ChannelId,
     transmit::{interactive::InteractiveSnapshot, sequence::SequenceDefinition},
 };
-use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig};
+use canexus_project::{
+    interactive_generator::{GeneratorConfig, MessageConfig},
+    trigger_definition::{JobKind, JobReference},
+};
 use canexus_studio::interactive_generator_host::MeasurementIdentities;
 
 use super::{sequences::SequenceRuns, Project};
@@ -74,6 +77,31 @@ impl TriggerRows {
         let next = FIRST_GENERATOR_ROW + self.rows.len() as RowId;
         let key = (widget.to_owned(), row.to_owned());
         *self.rows.entry(key).or_insert(next)
+    }
+
+    pub(super) fn number(&mut self, job: &JobReference, runs: &mut SequenceRuns) -> RowId {
+        match job.job {
+            JobKind::Message => self.row_number(&job.widget, &job.id),
+            JobKind::Sequence => sequence_number(runs, &job.widget, &job.id),
+        }
+    }
+
+    pub(super) fn job(&self, number: RowId, runs: &SequenceRuns) -> Option<JobReference> {
+        let (job, (widget, id)) = match number.checked_sub(FIRST_GENERATOR_SEQUENCE) {
+            Some(sequence) => (
+                JobKind::Sequence,
+                runs.identity(u32::try_from(sequence).ok()?)?,
+            ),
+            None => {
+                let mut rows = self.rows.iter();
+                (JobKind::Message, rows.find(|(_, n)| **n == number)?.0)
+            }
+        };
+        Some(JobReference {
+            widget: widget.clone(),
+            job,
+            id: id.clone(),
+        })
     }
 
     /// Decodes a saved configuration once; `None` if it is not readable.

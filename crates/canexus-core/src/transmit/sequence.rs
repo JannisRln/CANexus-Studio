@@ -180,6 +180,7 @@ pub enum SequenceError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SequenceDefinition {
     steps: Vec<SequenceStep>,
+    source_addresses: Vec<(ChannelId, u8)>,
 }
 
 impl SequenceDefinition {
@@ -258,7 +259,25 @@ impl SequenceDefinition {
         if let Some(step) = find_spin_cycle(&steps) {
             return Err(SequenceError::LoopWithoutWait { step });
         }
-        Ok(Self { steps })
+        Ok(Self {
+            steps,
+            source_addresses: Vec::new(),
+        })
+    }
+
+    /// Names the J1939 source addresses that frames of the sequence claim to
+    /// come from. The host must not start the sequence, and must stop it, when
+    /// another node uses one of them on the same channel.
+    #[must_use]
+    pub fn with_source_addresses(mut self, addresses: Vec<(ChannelId, u8)>) -> Self {
+        self.source_addresses = addresses;
+        self
+    }
+
+    /// The addresses given to [`Self::with_source_addresses`].
+    #[must_use]
+    pub fn source_addresses(&self) -> &[(ChannelId, u8)] {
+        &self.source_addresses
     }
 
     /// Returns the steps.
@@ -524,6 +543,12 @@ impl SequenceRunner {
             dropped: 0,
             now: Duration::ZERO,
         })
+    }
+
+    /// The sequence this runner executes.
+    #[must_use]
+    pub const fn definition(&self) -> &SequenceDefinition {
+        &self.def
     }
 
     /// Returns the current status.

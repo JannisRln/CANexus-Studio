@@ -32,7 +32,9 @@ use canexus_project::{
         MAX_MESSAGES,
     },
     interactive_generator_binding::{row_can_id, LiveValue, ResolvedDbc},
-    new_workspace_id, valid_channel_name, LoadedProject,
+    new_workspace_id,
+    trigger_definition::JobReference,
+    valid_channel_name, LoadedProject,
 };
 use canexus_studio::{
     design_system::{
@@ -98,6 +100,16 @@ impl GeneratorHost {
     /// form.
     pub(crate) fn trigger_rows(&mut self, sources: &[Source<'_>]) -> Vec<(RowId, String)> {
         self.triggers.names(sources, &mut self.sequences)
+    }
+
+    /// The number a trigger action has for a saved job, also a deleted one.
+    pub(crate) fn trigger_number(&mut self, job: &JobReference) -> RowId {
+        self.triggers.number(job, &mut self.sequences)
+    }
+
+    /// The saved form of a job; `None` for a row of the Transmit widget.
+    pub(crate) fn trigger_job(&self, number: RowId) -> Option<JobReference> {
+        self.triggers.job(number, &self.sequences)
     }
 
     /// Hands the rows and sequences that triggers use to the running
@@ -212,7 +224,7 @@ impl<'a> Project<'a> {
 }
 
 impl Project<'_> {
-    fn channel_id(&self, name: &str) -> Option<ChannelId> {
+    pub(crate) fn channel_id(&self, name: &str) -> Option<ChannelId> {
         let index = self.channels.iter().position(|channel| *channel == name)?;
         u32::try_from(index).ok().map(ChannelId::new)
     }
@@ -329,8 +341,26 @@ impl Project<'_> {
             .collect()
     }
 
-    /// The definition of a signal a sequence waits for.
+    /// Number of channels; no channel has this number.
+    pub(crate) fn channel_count(&self) -> u32 {
+        u32::try_from(self.channels.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn channel_name(&self, id: ChannelId) -> Option<&str> {
+        self.channels.get(usize::try_from(id.get()).ok()?).copied()
+    }
+
+    /// The definition of a signal a sequence or trigger waits for.
     fn signal_source(&self, signal: &SignalReference) -> Result<SignalSource, String> {
+        self.labelled_signal_source(signal)
+            .map(|(_, source)| source)
+    }
+
+    /// The same with the label of the DBC.
+    pub(crate) fn labelled_signal_source(
+        &self,
+        signal: &SignalReference,
+    ) -> Result<(String, SignalSource), String> {
         let found = self
             .channel_id(&signal.channel)
             .zip(signal.id())
@@ -346,14 +376,43 @@ impl Project<'_> {
         })?;
         if !fits_one_frame(message) {
             return Err(format!(
-                "{} is sent in several frames; a sequence cannot wait for it",
+                "{} is sent in several frames; its signals cannot be compared here",
                 signal.message
             ));
         }
-        Ok(SignalSource {
+        let source = SignalSource {
             id: entry.id_match(message),
             message: Arc::clone(&message.message),
-        })
+        };
+        Ok((entry.label.clone(), source))
+    }
+
+    /// The saved form of a signal of `message`, if a DBC of the project
+    /// assigned to `channel` has it.
+    pub(crate) fn signal_reference(
+        &self,
+        channel: &str,
+        message: &DbcMessage,
+        signal: &str,
+    ) -> Option<SignalReference> {
+        let id = self.channel_id(channel)?;
+        let slots = self.dbcs.iter().filter(|slot| slot.enabled);
+        slots
+            .filter(|slot| slot.scope.applies_to(id))
+            .find_map(|slot| {
+                let path = self.dbc_path(slot)?;
+                let mut messages = slot.entry.messages.iter();
+                let found = messages.find(|entry| *entry.message == *message)?;
+                let reference = SignalReference {
+                    channel: channel.to_owned(),
+                    path,
+                    message: message.name.clone(),
+                    can_id: found.can_id.raw(),
+                    extended: found.can_id.is_extended(),
+                    name: signal.to_owned(),
+                };
+                self.signal_source(&reference).ok().map(|_| reference)
+            })
     }
 
     /// What a start of the sequence runs now.
@@ -1114,7 +1173,7 @@ fn apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use canexus_core::{
@@ -1151,7 +1210,7 @@ BO_ 300 Offset: 1 E
         slots_of(channel, DBC)
     }
 
-    fn slots_of(channel: u32, text: &str) -> Vec<DbcSlot> {
+    pub(crate) fn slots_of(channel: u32, text: &str) -> Vec<DbcSlot> {
         let path = Path::new("/p/dbc/bus.dbc").to_path_buf();
         let id = DbcSourceId::new(1);
         let entry = import_text(id, "bus".into(), Some(path), text, false).unwrap();

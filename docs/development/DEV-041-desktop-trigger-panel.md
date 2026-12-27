@@ -57,9 +57,43 @@ The last 16 completed `TriggerSnapshot`s are kept (`Arc`-shared, oldest dropped,
 
 ## Lifecycle
 
-- Definitions are **session-only**: kept in the panel, not persisted, not part of the saved layout. Old saved layouts load without the Trigger tab (test `layouts_saved_before_trigger_load_without_it_and_the_trigger_panel_round_trips`).
+- Definitions are saved with the open project (next section). Without a project they end with the application. They are not part of the saved layout. Old saved layouts load without the Trigger tab (test `layouts_saved_before_trigger_load_without_it_and_the_trigger_panel_round_trips`).
 - Each capture session has its own engine (`TriggerLink::session()` differs per `Capture::start`). When the panel sees a new session it clears the previous status and re-sends every definition. **Restarting capture therefore keeps definitions and resets counters, bookmarks, notifications, snapshots and pre-trigger history.** After capture stops, the last status stays visible until the next session starts.
 - **Replay (opt-in, 2026-12-14, DEV-DEC-034).** "Evaluate triggers during replay" (off by default, session-only) lets the open offline recording's worker feed its replayed frames, in replay order, to its own `TriggerHost` behind a regular `TriggerLink` (`TriggerLink::hosted_elsewhere`); a live capture takes precedence. Bookmark, Notify and Run script run; StartTx/StopTx and StartLogging/StopLogging of a replay firing are never run and are counted as `replay_suppressed` with a notification (replay stays virtual, REQ-TX-017/027). The engine clock follows the recording timestamps only (no wall-clock ticks), so time conditions advance with replayed frames, independent of speed, and not while paused. A seek, range change, stop/rewind or loop wrap (a timeline step backwards) restarts evaluation with the same definitions (`TriggerHost::restart_evaluation`): pending snapshots complete as incomplete, Once triggers are armed again and engine counters start over; bookmarks, notifications, snapshots and action counters stay. Bookmarks carry the recording's sequence numbers; paging to them depends on the replay window.
+
+## Saved with the project (2026-12-27)
+
+One file per trigger, `canexus/triggers/<id>.toml` ([DEV-DEC-107](DECISIONS.md)). **Apply trigger**, **Enabled** and **Delete** are unsaved changes of the project; **Save Project** writes them, also during a measurement, and discarding project changes takes them back.
+
+```toml
+schema_version = 1
+id = "engine-hot"
+name = "Engine hot"
+enabled = true
+combine = "any"            # or "all"; only with several conditions
+rearm = "holdoff"          # "once", "every", "holdoff"
+holdoff_ms = 500           # only with "holdoff"
+pre_frames = 5
+post_frames = 5
+
+[[conditions]]             # 1 to 4: "frame", "signal", "after_start", "count"
+kind = "signal"
+test = "greater"
+value = 110.0
+signal = { channel = "powertrain", path = "dbc/truck.dbc", message = "ET1", can_id = 419360256, extended = true, name = "EngCoolantTemp" }
+
+[[actions]]                # "bookmark", "notify", "start_tx", "stop_tx",
+kind = "start_tx"          # "start_logging", "stop_logging", "run_script"
+widget = "generator-1"     # identity of the generator widget
+job = "sequence"           # or "message"
+id = "warning"
+```
+
+- The file name comes from the name of the trigger when it is created. Renaming the trigger keeps the file.
+- Channels, DBC signals, generator rows and sequences, and scripts are named as the project names them. If a channel, DBC message or signal is missing, only that trigger is off; the list says why, and it works again as soon as the name exists. A deleted row or sequence is refused at the start. Applying the form never turns a missing channel into another one.
+- **Enabled** is saved. Opening a project sends and records nothing. An enabled trigger works from the next measurement start, also with Start TX and Start logging. Scripts still need their approval in the Script Manager.
+- A trigger that sends a row of the Transmit widget, or uses a DBC that the project does not assign to the channel, works in this session only; the list says why. If it was saved before, the project keeps that version.
+- Changes from outside, for example a reload or a merge, reach the list. A project has at most 32 triggers. A file that is not a valid trigger is reported when the project opens, like every other project file.
 
 ## Review fixes
 

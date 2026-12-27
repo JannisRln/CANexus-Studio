@@ -211,7 +211,24 @@ fn a_sequence_that_cannot_run_says_which_step_and_why() {
     row.payload = Vec::new();
     row.requested_pgn = Some(0xFEEC);
     request.validate().unwrap();
-    assert!(problem(&request).contains("J1939 requests"));
+    // Component ID is plain information; the proprietary group may be anything.
+    let sources = compile(&request).unwrap().source_addresses().to_vec();
+    assert_eq!(sources, [(ChannelId::new(1), 0xF9)]);
+    let once = |request: &GeneratorConfig| {
+        let mut request = request.clone();
+        request.messages[0].requested_pgn = Some(0xEF00);
+        request
+    };
+    assert!(compile(&once(&request)).is_ok());
+    for repeat in [jump(1), wait_for(retry(1))] {
+        let steps = vec![send("a"), StepConfig::Wait { ms: 20 }, repeat];
+        request.sequences[0].steps = steps;
+        assert!(compile(&request).is_ok());
+        assert!(problem(&once(&request)).contains("not known to be read-only"));
+    }
+    // "No address" belongs to nobody.
+    request.messages[0].can_id = 0x18EA_FFFE;
+    assert!(compile(&request).unwrap().source_addresses().is_empty());
 
     let stale = config(vec![send("a")]);
     let channels = BTreeMap::from([("Drive".to_owned(), ChannelId::new(1))]);

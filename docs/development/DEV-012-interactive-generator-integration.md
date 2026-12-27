@@ -17,7 +17,8 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **DBC messages.** Only signals the multiplexor selects are encoded; values of the others stay saved. Messages over 8 bytes start with FD on. A row uses the DBC assigned to its own channel.
 - **Changed DBC.** A row saves a short fingerprint of its message definition (`DbcMessage::definition_id`: length, names, bits, types, scaling, units and multiplexing; not limits, value labels or start values). If the DBC defines the message differently, the row cannot be started and shows **Accept** in the place of **Stop**, so that a double click cannot reach **Start**; for several rows there is **Accept DBC selected**. Accepting removes the values of signals that no longer exist and sends nothing. A running row keeps sending the values accepted before, even if they are edited, and has to be stopped first. Rows saved without a fingerprint have to be accepted once.
 - **Sequences.** The view **Sequences** next to **Frames** holds up to 16 sequences with 64 steps each: send a frame of this generator once, wait, wait for a received frame or signal value with a time limit, go to a step a number of times, end. They are saved with the widget and start only with **Start**.
-  - A step names a row, so the rules of the row apply: **Use** must be on, a changed DBC blocks the start, and the row's channel is used. Cycle, delay and count of the row do not matter. J1939 requests and waveforms are refused.
+  - A step names a row, so the rules of the row apply: **Use** must be on, a changed DBC blocks the start, and the row's channel is used. Cycle, delay and count of the row do not matter. Waveforms are refused.
+  - A row with a J1939 request is sent as in **Frames**: requests that clear faults are refused. Groups not known to be read-only are refused in sequences with jumps, because those can repeat them. If another ECU on the channel uses the source address, the sequence does not start; if the ECU appears later, the sequence stops and says why. This also holds for starts by triggers.
   - A start takes the frames the rows have at that moment. Later edits do not reach a running sequence.
   - Clearing **Use** of a row it sends, or deleting that row or the widget, stops the sequence. So do **Stop all** and the end of the measurement. Stopping the row's own job does not.
   - A signal comes from a DBC assigned to its channel, and is compared with a physical value. Only values received after the step began count; the first one that passes ends the wait. If the DBC no longer has the message or signal, the sequence cannot start and says why.
@@ -26,7 +27,7 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Triggers.** **Start TX** and **Stop TX** of a trigger offer the rows and sequences of all generators in the project, also on pages that are not shown. The start runs in the capture worker through the same service as the **Start** button, with the same checks: **Use**, DBC, channel approval, free J1939 source address. The row then shows and stops it like a start of its own.
   - The measurement gets a changed row at the end of the frame in which it was edited. Until then a trigger start is refused, never sent with the old values.
   - A sequence starts with the frames its rows have at that moment, as from its **Start** button. A trigger and the widget control the same sequence: it runs once at a time, and both stop it whoever started it. While it runs, a further start is refused.
-  - Triggers themselves are not saved with the project.
+  - Triggers are saved with the project and find their rows and sequences again ([rules](DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27)).
   - After **Stop all**, triggers start nothing until **Resume Start TX** or the next measurement ([DEV-DEC-106](DECISIONS.md)).
 - **Files.** **Export…** saves all frames, groups and sequences of a generator, as they are saved with the project. **Import…** adds those of such a file, or of a send list of the Transmit widget, to the generator. Both work during a measurement; neither starts anything.
   - Imported rows have **Use** off. Existing rows and sequences stay, and imported sequences send the imported rows.
@@ -37,7 +38,7 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: triggers saved with the project, J1939 requests in its sequences, Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+Open: Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
 
 ## Package H checkpoint (2026-12-12)
 
