@@ -10,13 +10,13 @@
 use std::{sync::Arc, time::Duration};
 
 use canexus_core::{
-    can::CanId,
+    can::{bus_event::CanBusState, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection},
     trigger::{
-        CaptureConfig, CompareOp, Condition, DataMatch, EngineLimits, FrameCondition, IdMatch,
-        RearmPolicy, ScriptId, SignalCondition, SignalTest, TriggerAction, TriggerBuilder,
-        TriggerConfig, TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
+        BusCondition, BusEventMatch, CaptureConfig, CompareOp, Condition, DataMatch, EngineLimits,
+        FrameCondition, IdMatch, RearmPolicy, ScriptId, SignalCondition, SignalTest, TriggerAction,
+        TriggerBuilder, TriggerConfig, TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
     },
 };
 use canexus_project::trigger_definition;
@@ -220,11 +220,7 @@ impl FrameDraft {
     }
 
     fn summary(&self) -> String {
-        let mut text = String::from("Frame");
-        match self.channel {
-            Some(channel) => text.push_str(&format!(" CAN {}", u64::from(channel) + 1)),
-            None => text.push_str(" any channel"),
-        }
+        let mut text = format!("Frame {}", channel_text(self.channel));
         let id = self.id_text.trim();
         if !id.is_empty() {
             let digits = id.trim_start_matches("0x").trim_start_matches("0X");
@@ -374,6 +370,92 @@ impl SignalDraft {
     }
 }
 
+/// Bus events in form order, with their labels.
+pub const BUS_EVENTS: [(BusEventMatch, &str); 5] = [
+    (BusEventMatch::ErrorFrame, "Error frame"),
+    (
+        BusEventMatch::State(CanBusState::ErrorWarning),
+        "Error warning",
+    ),
+    (
+        BusEventMatch::State(CanBusState::ErrorPassive),
+        "Error passive",
+    ),
+    (BusEventMatch::State(CanBusState::BusOff), "Bus-off"),
+    (
+        BusEventMatch::State(CanBusState::ErrorActive),
+        "Error active again",
+    ),
+];
+
+/// Fields of a bus event condition (REQ-TX-011).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BusDraft {
+    /// The event.
+    pub event: BusEventMatch,
+    /// Channel to match, or any channel.
+    pub channel: Option<u32>,
+    /// Events needed.
+    pub n: usize,
+    /// Window for more than one event, in milliseconds.
+    pub window_ms: u64,
+}
+
+impl Default for BusDraft {
+    fn default() -> Self {
+        Self {
+            event: BusEventMatch::ErrorFrame,
+            channel: None,
+            n: 1,
+            window_ms: 1_000,
+        }
+    }
+}
+
+impl BusDraft {
+    fn condition(self) -> Result<Condition, String> {
+        let mut bus = BusCondition::new(self.event);
+        if let Some(channel) = self.channel {
+            bus = bus.on_channel(ChannelId::new(channel));
+        }
+        if self.n == 1 {
+            return Ok(Condition::bus(bus));
+        }
+        counted(Condition::bus(bus), self.n, self.window_ms)
+    }
+
+    fn summary(self) -> String {
+        let event = BUS_EVENTS
+            .iter()
+            .find(|(event, _)| *event == self.event)
+            .map_or("Bus event", |(_, label)| *label);
+        let text = format!("{event} {}", channel_text(self.channel));
+        if self.n == 1 {
+            text
+        } else {
+            format!("{} x [{text}] within {} ms", self.n, self.window_ms)
+        }
+    }
+}
+
+fn counted(condition: Condition, n: usize, window_ms: u64) -> Result<Condition, String> {
+    if !(1..=MAX_COUNT).contains(&n) {
+        return Err(format!("Count must be 1 to {MAX_COUNT}"));
+    }
+    if !(1..=MAX_WINDOW_MS).contains(&window_ms) {
+        return Err(format!("Window must be 1 to {MAX_WINDOW_MS} ms"));
+    }
+    let window = Duration::from_millis(window_ms);
+    Ok(Condition::count(condition, n, window))
+}
+
+fn channel_text(channel: Option<u32>) -> String {
+    channel.map_or_else(
+        || "any channel".to_owned(),
+        |channel| format!("CAN {}", u64::from(channel) + 1),
+    )
+}
+
 /// Kinds of conditions the form offers, used to switch a leaf.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeafKind {
@@ -385,11 +467,19 @@ pub enum LeafKind {
     AfterStart,
     /// N matching frames inside a window.
     Count,
+    /// An error frame or a controller state change.
+    Bus,
 }
 
 impl LeafKind {
     /// All kinds, in form order.
-    pub const ALL: [Self; 4] = [Self::Frame, Self::Signal, Self::AfterStart, Self::Count];
+    pub const ALL: [Self; 5] = [
+        Self::Frame,
+        Self::Signal,
+        Self::Bus,
+        Self::AfterStart,
+        Self::Count,
+    ];
 
     /// Form label.
     #[must_use]
@@ -399,6 +489,7 @@ impl LeafKind {
             Self::Signal => "Signal (DBC)",
             Self::AfterStart => "Time after start",
             Self::Count => "Count in window",
+            Self::Bus => "Bus error",
         }
     }
 }
@@ -424,6 +515,8 @@ pub enum LeafDraft {
         /// Window in milliseconds.
         window_ms: u64,
     },
+    /// Event: an error frame or a controller state change.
+    Bus(BusDraft),
 }
 
 impl LeafDraft {
@@ -439,6 +532,7 @@ impl LeafDraft {
                 n: 3,
                 window_ms: 1_000,
             },
+            LeafKind::Bus => Self::Bus(BusDraft::default()),
         }
     }
 
@@ -450,6 +544,7 @@ impl LeafDraft {
             Self::Signal(_) => LeafKind::Signal,
             Self::AfterStart { .. } => LeafKind::AfterStart,
             Self::Count { .. } => LeafKind::Count,
+            Self::Bus(_) => LeafKind::Bus,
         }
     }
 
@@ -458,7 +553,7 @@ impl LeafDraft {
     #[must_use]
     pub fn is_event(&self) -> bool {
         match self {
-            Self::Frame(_) | Self::Count { .. } => true,
+            Self::Frame(_) | Self::Count { .. } | Self::Bus(_) => true,
             Self::Signal(signal) => signal.test != SignalTestKind::Compare,
             Self::AfterStart { .. } => false,
         }
@@ -481,19 +576,8 @@ impl LeafDraft {
                 frame,
                 n,
                 window_ms,
-            } => {
-                if !(1..=MAX_COUNT).contains(n) {
-                    return Err(format!("Count must be 1 to {MAX_COUNT}"));
-                }
-                if !(1..=MAX_WINDOW_MS).contains(window_ms) {
-                    return Err(format!("Window must be 1 to {MAX_WINDOW_MS} ms"));
-                }
-                Ok(Condition::count(
-                    Condition::frame(frame.condition()?),
-                    *n,
-                    Duration::from_millis(*window_ms),
-                ))
-            }
+            } => counted(Condition::frame(frame.condition()?), *n, *window_ms),
+            Self::Bus(bus) => bus.condition(),
         }
     }
 
@@ -507,6 +591,7 @@ impl LeafDraft {
                 n,
                 window_ms,
             } => format!("{n} x [{}] within {window_ms} ms", frame.summary()),
+            Self::Bus(bus) => bus.summary(),
         }
     }
 }
@@ -885,6 +970,32 @@ mod tests {
         assert_eq!(config.capture.unwrap().pre_frames, 5);
         let mut engine = TriggerEngine::new(Default::default());
         engine.add(config).unwrap();
+    }
+
+    #[test]
+    fn bus_events_are_counted_only_if_asked_for() {
+        let bus = |n, window_ms| {
+            LeafDraft::Bus(BusDraft {
+                channel: Some(0),
+                n,
+                window_ms,
+                ..BusDraft::default()
+            })
+        };
+        let single = bus(1, 0);
+        assert!(matches!(single.condition(), Ok(Condition::Bus(_))));
+        assert_eq!(single.summary(), "Error frame CAN 1");
+        let burst = bus(5, 100);
+        assert!(matches!(burst.condition(), Ok(Condition::Count { .. })));
+        assert_eq!(burst.summary(), "5 x [Error frame CAN 1] within 100 ms");
+        assert!(bus(0, 100).condition().is_err() && bus(2, 0).condition().is_err());
+        // Two events never happen at once, so AND refuses them.
+        let mut draft = TriggerDraft::new("T");
+        draft.set_combine(Combine::And);
+        draft.leaves = vec![single, frame_leaf("123")];
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.set_combine(Combine::Or);
+        assert!(draft.build(TriggerId(1)).is_ok());
     }
 
     #[test]

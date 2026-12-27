@@ -7,8 +7,8 @@
 //! # Evaluation model
 //!
 //! Every node yields a *level* (boolean state) and a *pulse* (an event
-//! instance occurring in this evaluation). Frame matches, signal edges,
-//! periodic ticks and counts are pulses; time thresholds, signal comparisons
+//! instance occurring in this evaluation). Frame matches, bus events, signal
+//! edges, periodic ticks and counts are pulses; time thresholds, signal comparisons
 //! and `Within` are levels. A trigger fires on a pulse of the root, or on a
 //! false-to-true level transition of the root.
 
@@ -16,12 +16,15 @@ use std::{sync::Arc, time::Duration};
 
 use super::TriggerError;
 use crate::{
-    can::{CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
+    can::{
+        bus_event::{CanBusEvent, CanBusState},
+        CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID,
+    },
     dbc::{
         import::{DbcMessage, DbcSignal},
         signal::DbcValueType,
     },
-    event::{ChannelId, EventDirection},
+    event::{ChannelId, EventDirection, Observed},
 };
 
 /// Maximum data bytes a frame condition can match.
@@ -307,16 +310,51 @@ fn on_raw_step(test: SignalTest, signal: &DbcSignal) -> SignalTest {
     }
 }
 
-/// Bus-error condition: the observation model currently has no error frames
-/// or bus state events, so this is rejected as unsupported.
+/// Kind of bus event a condition matches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BusErrorKind {
-    /// Any error frame.
+pub enum BusEventMatch {
+    /// An error frame of any error class.
     ErrorFrame,
-    /// Bus-off state entry.
-    BusOff,
-    /// Error-passive state entry.
-    ErrorPassive,
+    /// The controller entered this error state.
+    State(CanBusState),
+}
+
+/// Pulse for a matching bus event ([`TriggerEngine::on_bus_event`]).
+///
+/// [`TriggerEngine::on_bus_event`]: super::TriggerEngine::on_bus_event
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BusCondition {
+    pub(crate) channel: Option<ChannelId>,
+    pub(crate) event: BusEventMatch,
+}
+
+impl BusCondition {
+    /// Matches `event` on every channel.
+    #[must_use]
+    pub const fn new(event: BusEventMatch) -> Self {
+        Self {
+            channel: None,
+            event,
+        }
+    }
+
+    /// Restricts the condition to one channel.
+    #[must_use]
+    pub const fn on_channel(mut self, channel: ChannelId) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    pub(crate) fn matches(&self, observed: &Observed<CanBusEvent>) -> bool {
+        self.channel.is_none_or(|c| c == observed.channel)
+            && match (self.event, observed.value) {
+                (BusEventMatch::ErrorFrame, CanBusEvent::ErrorFrame { .. }) => true,
+                (BusEventMatch::State(wanted), CanBusEvent::StateChange { state, .. }) => {
+                    wanted == state
+                }
+                _ => false,
+            }
+    }
 }
 
 /// Time condition.
@@ -341,8 +379,8 @@ pub enum Condition {
     Frame(FrameCondition),
     /// Signal condition.
     Signal(SignalCondition),
-    /// Bus error (rejected as unsupported).
-    BusError(BusErrorKind),
+    /// Error frame or controller state change.
+    Bus(BusCondition),
     /// All children (all evaluated, no short circuit).
     And(Vec<Condition>),
     /// Any child (all evaluated, no short circuit).
@@ -372,6 +410,12 @@ impl Condition {
     #[must_use]
     pub fn frame(frame: FrameCondition) -> Self {
         Self::Frame(frame)
+    }
+
+    /// Bus event condition.
+    #[must_use]
+    pub const fn bus(bus: BusCondition) -> Self {
+        Self::Bus(bus)
     }
 
     /// Signal condition.
@@ -467,9 +511,6 @@ impl Condition {
             c.validate_inner(depth + 1, max_depth, max_nodes, nodes)
         };
         match self {
-            Self::BusError(_) => Err(TriggerError::Unsupported(
-                "bus error conditions: the event model has no error frames or bus state events",
-            )),
             Self::Time(TimeCondition::Periodic(p)) => {
                 if p.is_zero() {
                     return Err(TriggerError::InvalidParameter("zero period"));
@@ -477,7 +518,7 @@ impl Condition {
                 Ok(false)
             }
             Self::Time(_) => Ok(true),
-            Self::Frame(_) => Ok(false),
+            Self::Frame(_) | Self::Bus(_) => Ok(false),
             Self::Signal(s) => Ok(matches!(s.test, SignalTest::Compare(..))),
             Self::And(c) | Self::Or(c) => {
                 if c.is_empty() {

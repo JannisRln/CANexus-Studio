@@ -40,7 +40,7 @@ use std::{
 };
 
 use canexus_core::{
-    can::CanFrame,
+    can::{bus_event::CanBusEvent, CanFrame},
     event::Observed,
     trigger::{
         EngineLimits, EngineStats, RearmPolicy, ScriptId, TriggerAction, TriggerConfig,
@@ -275,8 +275,10 @@ pub struct Bookmark {
     pub firing: u64,
     /// Engine time of the firing.
     pub at: Duration,
-    /// Capture sequence of the causing frame; `None` for time-driven firings.
+    /// Capture sequence of the causing frame, if one caused it.
     pub sequence: Option<u64>,
+    /// The causing bus event, if one caused it.
+    pub bus_event: Option<CanBusEvent>,
     /// Marker text.
     pub label: String,
 }
@@ -338,6 +340,8 @@ pub struct TriggerStatus {
     pub batches_shed: u64,
     /// Frames in those batches.
     pub frames_shed: u64,
+    /// Bus events never evaluated for the same reason.
+    pub bus_events_shed: u64,
     /// Host-level problem to show to the user.
     pub notice: Option<String>,
     /// StartTx actions are refused since a Stop all.
@@ -370,10 +374,12 @@ pub struct TriggerHost {
     notice: Option<String>,
     tx_paused: bool,
     dirty: bool,
-    /// Domain time of the newest frame and the worker wall time it was fed.
-    last_frame: Option<(Duration, Duration)>,
+    /// Engine time of the newest frame or bus event and the worker wall time
+    /// it was fed.
+    last_time: Option<(Duration, Duration)>,
     batches_shed: u64,
     frames_shed: u64,
+    bus_events_shed: u64,
 }
 
 impl Default for TriggerHost {
@@ -401,9 +407,10 @@ impl TriggerHost {
             notice: None,
             tx_paused: false,
             dirty: true,
-            last_frame: None,
+            last_time: None,
             batches_shed: 0,
             frames_shed: 0,
+            bus_events_shed: 0,
         }
     }
 
@@ -414,6 +421,12 @@ impl TriggerHost {
     pub fn shed(&mut self, frames: usize) {
         self.batches_shed += 1;
         self.frames_shed += frames as u64;
+        self.dirty = true;
+    }
+
+    /// Counts bus events that were never evaluated.
+    pub fn shed_bus(&mut self, events: usize) {
+        self.bus_events_shed += events as u64;
         self.dirty = true;
     }
 
@@ -595,7 +608,7 @@ impl TriggerHost {
         self.dirty = true;
         for frame in frames {
             if let Some(ns) = frame.timestamp.elapsed_ns() {
-                self.last_frame = Some((Duration::from_nanos(ns), wall));
+                self.last_time = Some((Duration::from_nanos(ns), wall));
             }
             for output in self.engine.on_frame(frame) {
                 self.handle(output);
@@ -603,15 +616,33 @@ impl TriggerHost {
         }
     }
 
-    /// Drives time conditions between frames: engine time is the newest
-    /// frame's domain time plus the wall time elapsed since it was fed (the
-    /// adapter's synthetic clock is never mixed with raw wall time). Time
-    /// triggers therefore wait for the first frame of the session.
+    /// Feeds error frames and controller state changes, in the order they
+    /// arrived. `wall` is the clock of [`Self::feed`].
+    pub fn feed_bus(&mut self, events: &[Observed<CanBusEvent>], wall: Duration) {
+        for event in events {
+            self.dirty = true;
+            let now = self.engine_time(wall).unwrap_or_default();
+            let outputs = self.engine.on_bus_event(event, now);
+            self.last_time = Some((self.engine.now(), wall));
+            for output in outputs {
+                self.handle(output);
+            }
+        }
+    }
+
+    /// The newest engine time plus the wall time elapsed since (the adapter's
+    /// synthetic clock is never mixed with raw wall time).
+    fn engine_time(&self, wall: Duration) -> Option<Duration> {
+        self.last_time
+            .map(|(time, fed)| time.saturating_add(wall.saturating_sub(fed)))
+    }
+
+    /// Drives time conditions between frames. They wait for the first frame
+    /// or bus event of the session.
     pub fn tick(&mut self, wall: Duration) {
-        let Some((domain, fed)) = self.last_frame else {
+        let Some(now) = self.engine_time(wall) else {
             return;
         };
-        let now = domain.saturating_add(wall.saturating_sub(fed));
         for output in self.engine.on_time(now) {
             self.dirty = true;
             self.handle(output);
@@ -642,7 +673,7 @@ impl TriggerHost {
             }
         }
         self.engine = engine;
-        self.last_frame = None;
+        self.last_time = None;
         self.dirty = true;
     }
 
@@ -697,6 +728,7 @@ impl TriggerHost {
                         firing: firing.sequence,
                         at: firing.at,
                         sequence,
+                        bus_event: firing.bus_event.map(|event| event.value),
                         label,
                     });
                 }
@@ -941,6 +973,7 @@ impl TriggerHost {
             actions: self.actions,
             batches_shed: self.batches_shed,
             frames_shed: self.frames_shed,
+            bus_events_shed: self.bus_events_shed,
             notice: self.notice.clone(),
             tx_paused: self.tx_paused,
         })

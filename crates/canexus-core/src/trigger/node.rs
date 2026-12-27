@@ -2,8 +2,13 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use super::condition::{Condition, FrameCondition, SignalCondition, SignalTest, TimeCondition};
-use crate::{can::CanFrame, event::Observed};
+use super::condition::{
+    BusCondition, Condition, FrameCondition, SignalCondition, SignalTest, TimeCondition,
+};
+use crate::{
+    can::{bus_event::CanBusEvent, CanFrame},
+    event::Observed,
+};
 
 /// Result of evaluating one node for one event.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,6 +22,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) now: Duration,
     pub(crate) epoch: Duration,
     pub(crate) frame: Option<&'a Observed<CanFrame>>,
+    pub(crate) bus: Option<&'a Observed<CanBusEvent>>,
     pub(crate) signal_decode_errors: u64,
     /// Per-frame decode cache keyed by message address; one decode per message.
     pub(crate) cache: &'a mut Vec<(usize, Vec<Sample>)>,
@@ -42,6 +48,7 @@ pub(crate) enum Node {
         next: Option<Duration>,
     },
     Frame(FrameCondition),
+    Bus(BusCondition),
     Signal {
         cond: Box<SignalCondition>,
         last: Option<f64>,
@@ -64,9 +71,9 @@ pub(crate) enum Node {
 }
 
 impl Node {
-    /// Compiles a validated condition. Bus-error nodes cannot reach here.
-    pub(crate) fn compile(condition: &Condition) -> Option<Self> {
-        Some(match condition {
+    /// Compiles a validated condition.
+    pub(crate) fn compile(condition: &Condition) -> Self {
+        match condition {
             Condition::Time(TimeCondition::Absolute(t)) => Self::Absolute(*t),
             Condition::Time(TimeCondition::AfterStart(t)) => Self::AfterStart(*t),
             Condition::Time(TimeCondition::Periodic(p)) => Self::Periodic {
@@ -78,23 +85,53 @@ impl Node {
                 cond: Box::new(s.clone()),
                 last: None,
             },
-            Condition::BusError(_) => return None,
-            Condition::And(c) => Self::And(c.iter().map(Self::compile).collect::<Option<_>>()?),
-            Condition::Or(c) => Self::Or(c.iter().map(Self::compile).collect::<Option<_>>()?),
-            Condition::Not(c) => Self::Not(Box::new(Self::compile(c)?)),
+            Condition::Bus(b) => Self::Bus(*b),
+            Condition::And(c) => Self::And(c.iter().map(Self::compile).collect()),
+            Condition::Or(c) => Self::Or(c.iter().map(Self::compile).collect()),
+            Condition::Not(c) => Self::Not(Box::new(Self::compile(c))),
             Condition::Count { child, n, window } => Self::Count {
-                child: Box::new(Self::compile(child)?),
+                child: Box::new(Self::compile(child)),
                 n: *n,
                 window: *window,
                 prev_level: false,
                 hits: VecDeque::new(),
             },
             Condition::Within { child, window } => Self::Within {
-                child: Box::new(Self::compile(child)?),
+                child: Box::new(Self::compile(child)),
                 window: *window,
                 last_true: None,
             },
-        })
+        }
+    }
+
+    /// Moves remembered times to another clock.
+    pub(crate) fn rebase(&mut self, shift: &impl Fn(Duration) -> Duration) {
+        match self {
+            Self::Absolute(_)
+            | Self::AfterStart(_)
+            | Self::Frame(_)
+            | Self::Bus(_)
+            | Self::Signal { .. } => {}
+            Self::Periodic { next, .. } => *next = next.map(shift),
+            Self::And(children) | Self::Or(children) => {
+                for child in children {
+                    child.rebase(shift);
+                }
+            }
+            Self::Not(child) => child.rebase(shift),
+            Self::Count { child, hits, .. } => {
+                child.rebase(shift);
+                for hit in hits {
+                    *hit = shift(*hit);
+                }
+            }
+            Self::Within {
+                child, last_true, ..
+            } => {
+                child.rebase(shift);
+                *last_true = last_true.map(shift);
+            }
+        }
     }
 
     pub(crate) fn eval(&mut self, ctx: &mut Ctx<'_>) -> Out {
@@ -117,6 +154,10 @@ impl Node {
             }
             Self::Frame(f) => match ctx.frame {
                 Some(obs) if frame_matches(f, obs) => pulse(),
+                _ => Out::default(),
+            },
+            Self::Bus(b) => match ctx.bus {
+                Some(event) if b.matches(event) => pulse(),
                 _ => Out::default(),
             },
             Self::Signal { cond, last } => eval_signal(cond, last, ctx),

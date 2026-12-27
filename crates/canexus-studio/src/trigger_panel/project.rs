@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use canexus_core::{
+    can::bus_event::CanBusState,
     event::ChannelId,
-    trigger::{CompareOp, TriggerId},
+    trigger::{BusEventMatch, CompareOp, TriggerId},
 };
 use canexus_project::{
     generator_sequence::SignalReference,
     trigger_definition::{
-        ActionConfig, Combine as SavedCombine, ConditionConfig, Direction, FrameMatch,
+        ActionConfig, BusEvent, Combine as SavedCombine, ConditionConfig, Direction, FrameMatch,
         JobReference, Rearm, SignalTest, TriggerDefinition,
     },
     valid_page_name,
@@ -26,8 +27,8 @@ use crate::{
     generator_panel::{GeneratorHost, Project},
     trigger_host::{TriggerCommand, MAX_DEFINITIONS},
     trigger_model::{
-        bounded_text, Combine, DirectionFilter, FrameDraft, LeafDraft, RearmKind, SignalDraft,
-        SignalSource, SignalTestKind, TriggerDraft, TxActionDraft,
+        bounded_text, BusDraft, Combine, DirectionFilter, FrameDraft, LeafDraft, RearmKind,
+        SignalDraft, SignalSource, SignalTestKind, TriggerDraft, TxActionDraft,
     },
 };
 
@@ -89,6 +90,26 @@ fn test_draft(test: SignalTest) -> (SignalTestKind, CompareOp) {
         SignalTest::Rising => (SignalTestKind::Rising, CompareOp::Gt),
         SignalTest::Falling => (SignalTestKind::Falling, CompareOp::Gt),
         SignalTest::Crossing => (SignalTestKind::Crossing, CompareOp::Gt),
+    }
+}
+
+const fn event_config(event: BusEventMatch) -> BusEvent {
+    match event {
+        BusEventMatch::ErrorFrame => BusEvent::ErrorFrame,
+        BusEventMatch::State(CanBusState::ErrorActive) => BusEvent::ErrorActive,
+        BusEventMatch::State(CanBusState::ErrorWarning) => BusEvent::ErrorWarning,
+        BusEventMatch::State(CanBusState::ErrorPassive) => BusEvent::ErrorPassive,
+        BusEventMatch::State(CanBusState::BusOff) => BusEvent::BusOff,
+    }
+}
+
+const fn event_draft(event: BusEvent) -> BusEventMatch {
+    match event {
+        BusEvent::ErrorFrame => BusEventMatch::ErrorFrame,
+        BusEvent::ErrorActive => BusEventMatch::State(CanBusState::ErrorActive),
+        BusEvent::ErrorWarning => BusEventMatch::State(CanBusState::ErrorWarning),
+        BusEvent::ErrorPassive => BusEventMatch::State(CanBusState::ErrorPassive),
+        BusEvent::BusOff => BusEventMatch::State(CanBusState::BusOff),
     }
 }
 
@@ -157,6 +178,12 @@ impl Names<'_> {
                     frame: self.save_frame(frame)?,
                     count: *n,
                     window_ms: *window_ms,
+                },
+                LeafDraft::Bus(bus) => ConditionConfig::Bus {
+                    event: event_config(bus.event),
+                    channel: bus.channel.map(|c| self.channel_name(c)).transpose()?,
+                    count: bus.n,
+                    window_ms: (bus.n > 1).then_some(bus.window_ms),
                 },
             });
         }
@@ -292,6 +319,19 @@ impl Names<'_> {
                     n: *count,
                     window_ms: *window_ms,
                 },
+                ConditionConfig::Bus {
+                    event,
+                    channel,
+                    count,
+                    window_ms,
+                } => LeafDraft::Bus(BusDraft {
+                    event: event_draft(*event),
+                    channel: channel
+                        .as_deref()
+                        .map(|name| self.channel(name, &mut problem)),
+                    n: *count,
+                    window_ms: window_ms.unwrap_or(BusDraft::default().window_ms),
+                }),
             });
         }
         let mut draft = TriggerDraft {

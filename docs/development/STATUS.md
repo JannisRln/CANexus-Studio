@@ -1,28 +1,44 @@
 # Implementation status
 
+## DEV-012 — Acceptance of the Interactive Generator on virtual channels (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8c84c21f`; PR #603. Owned scope: `generator_panel/acceptance.rs`, `GeneratorWidget::execute`, `widget_room` in `project_pages.rs`. REQ-TX-020 to 027.
+- Implemented: the acceptance cases IG-E2E-01 to 11 run as tests with project files, pages, a virtual measurement and a recording ([matrix with what is still open](DEV-012-interactive-generator-integration.md#end-to-end-acceptance-matrix)).
+- Corrected: the catalog refused a second Interactive Generator on a page, also as a duplicate. The same applied to J1939 Network Explorer and J1939 Diagnostics, which have their own settings as well.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3383 passed, 0 failed, 73 ignored; the acceptance tests also passed three times with all cores busy. Looked at under Xvfb: a second generator is added to a page from the catalog; a running frame goes on when its widget is maximized and restored.
+- Remaining: CI, native windows, a real adapter.
+
+## DEV-041 — Triggers on bus errors (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8c84c21f`; PR #603. Owned scope: `BusCondition` and `TriggerEngine::on_bus_event` in `canexus-core/src/trigger`, `ConditionConfig::Bus`, the backlog of `TriggerRuntime` in `capture.rs`, the form in `trigger_panel.rs`. REQ-TX-011.
+- Implemented: a trigger fires on error frames and on error warning, error passive, bus-off or the return to error active, also counted within a time ([rules](DEV-041-desktop-trigger-panel.md#bus-errors-2026-12-27)). Before, the engine refused these conditions, because there were no such events when it was written.
+- Tests: cause and snapshot, channel and state, counting, another clock, a bus without frames, saved form and refusals, order behind earlier frames, bounded queues; with the mock adapter an error frame of the adapter sets a bookmark without any frame. The mock answers identifier 0x7FC with an error frame for this.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3374 passed, 0 failed, 73 ignored; the 10 capture tests with the mock adapter passed. Looked at under Xvfb: the form is applied, saved and armed in a virtual measurement, which has no bus errors.
+- Remaining: CI, native Windows check, bus errors with a real adapter.
+
 ## DEV-041 — Trigger conditions name channels like the project (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: `channel_ui` in `trigger_panel.rs`. REQ-TX-011.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602, merged as `8c84c21f` with 11 of 11 checks passed on `b570c4fb`. Owned scope: `channel_ui` in `trigger_panel.rs`. REQ-TX-011.
 - Implemented: a condition offers the channels of the project by name, for example `Drive (CAN 1)`. Before, it asked for a number that counted from 0, while Trace counts from 1. Lists, snapshots and the sequence editor of the Transmit widget now count from 1 as well.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb.
-- Remaining: CI, native Windows check.
+- Remaining: native Windows check.
 
 ## DEV-012 — J1939 requests in generator sequences (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: J1939 requests in `canexus-project/src/generator_sequence.rs`, `SequenceDefinition::source_addresses`, the address check in `sequence_host.rs` and `send_engine.rs`. REQ-TX-001, REQ-TX-021, REQ-J1939-009.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602, merged as `8c84c21f` with 11 of 11 checks passed on `b570c4fb`. Owned scope: J1939 requests in `canexus-project/src/generator_sequence.rs`, `SequenceDefinition::source_addresses`, the address check in `sequence_host.rs` and `send_engine.rs`. REQ-TX-001, REQ-TX-021, REQ-J1939-009.
 - Implemented: a sequence sends the J1939 requests of its generator, with the rules of a single row ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). Before, they were refused.
 - Tests: conversion, groups not known to be read-only with and without jumps, a source address that is in use at the start or appears during the run, the same address on another channel, no measurement.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a sequence requests the Component ID repeatedly and the simulated ECU answers.
-- Remaining: CI, native Windows check, a real J1939 bus.
+- Remaining: native Windows check, a real J1939 bus.
 
 ## DEV-041 / DEV-012 — Triggers saved with the project (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: `canexus-project/src/trigger_definition.rs`, `canexus-studio/src/trigger_panel/project.rs`, their use in `trigger_panel.rs` and `project_ui.rs`. REQ-TX-012, REQ-GIT-004.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602, merged as `8c84c21f` with 11 of 11 checks passed on `b570c4fb`. Owned scope: `canexus-project/src/trigger_definition.rs`, `canexus-studio/src/trigger_panel/project.rs`, their use in `trigger_panel.rs` and `project_ui.rs`. REQ-TX-012, REQ-GIT-004.
 - Implemented: triggers are saved as one project file each and come back with the project ([format and rules](DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27), [DEV-DEC-107](DECISIONS.md)). Before, they were lost when the application was closed.
 - Tests: saved form and refusals; every condition and action saved and opened again; switch, rename, delete; busy project, discard, reload; missing channel or DBC; what cannot be saved.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger that starts a generator row is created and saved while measuring, is back after a restart, sends nothing before **Start** and fires after it.
 - The first CI run found that the check of new project folders did not know `triggers`; corrected, and `test_x11_workflow.py --project-start` passed locally.
-- Remaining: CI, native Windows check, hardware.
+- Remaining: native Windows check, hardware.
 
 ## DEV-012 / DEV-041 — Triggers start and stop generator sequences (2026-12-27)
 

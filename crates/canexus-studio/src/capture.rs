@@ -1109,7 +1109,24 @@ struct TriggerRuntime<'a> {
     last_status: Option<Duration>,
     /// Delivered batches not yet evaluated, in order. Evaluation is bounded
     /// per worker iteration so a busy trigger cannot delay transmit polling.
-    backlog: VecDeque<canexus_core::ingest::SharedBatch<CanFrame>>,
+    backlog: VecDeque<TriggerInput>,
+    /// Bus events that wait for the frames received before them.
+    bus_events: Vec<BusObservation>,
+}
+
+/// One item of the trigger backlog.
+enum TriggerInput {
+    Frames(canexus_core::ingest::SharedBatch<CanFrame>),
+    Bus(Vec<BusObservation>),
+}
+
+impl TriggerInput {
+    fn evaluate(&self, host: &mut TriggerHost, wall: Duration) {
+        match self {
+            Self::Frames(batch) => host.feed(batch.events(), wall),
+            Self::Bus(events) => host.feed_bus(events, wall),
+        }
+    }
 }
 
 impl TriggerRuntime<'_> {
@@ -1125,10 +1142,10 @@ impl TriggerRuntime<'_> {
         }
         let began = Instant::now();
         for _ in 0..TRIGGER_BATCHES_PER_PASS {
-            let Some(batch) = self.backlog.pop_front() else {
+            let Some(input) = self.backlog.pop_front() else {
                 break;
             };
-            self.host.feed(batch.events(), now);
+            input.evaluate(&mut self.host, now);
             if began.elapsed() >= TRIGGER_TIME_BUDGET {
                 break;
             }
@@ -1143,16 +1160,40 @@ impl TriggerRuntime<'_> {
     /// dropped; only a backlog beyond [`TRIGGER_BACKLOG_LIMIT`] sheds its
     /// oldest batches, which the engine then sees as sequence gaps.
     fn feed(&mut self, batch: &canexus_core::ingest::SharedBatch<CanFrame>) {
+        self.queue(TriggerInput::Frames(batch.clone()));
+    }
+
+    /// Takes a bus event from the hardware. Frames received before it may
+    /// not be delivered yet, so it waits for [`Self::queue_bus`].
+    fn hold_bus(&mut self, event: BusObservation) {
+        if self.bus_events.len() < BUS_EVENT_RING_CAPACITY {
+            self.bus_events.push(event);
+        } else {
+            self.host.shed_bus(1);
+        }
+    }
+
+    /// Queues the held bus events behind the frames delivered so far.
+    fn queue_bus(&mut self) {
+        if !self.bus_events.is_empty() {
+            let events = std::mem::take(&mut self.bus_events);
+            self.queue(TriggerInput::Bus(events));
+        }
+    }
+
+    fn queue(&mut self, input: TriggerInput) {
         if self.backlog.len() >= TRIGGER_BACKLOG_LIMIT {
-            if let Some(shed) = self.backlog.pop_front() {
-                self.host.shed(shed.len());
+            match self.backlog.pop_front() {
+                Some(TriggerInput::Frames(shed)) => self.host.shed(shed.len()),
+                Some(TriggerInput::Bus(shed)) => self.host.shed_bus(shed.len()),
+                None => {}
             }
             self.host.note(
                 "Trigger evaluation fell behind the capture; some frames were skipped \
                  (counted as missing events)",
             );
         }
-        self.backlog.push_back(batch.clone());
+        self.backlog.push_back(input);
     }
 
     fn publish(&mut self, now: Duration, force: bool) {
@@ -1178,9 +1219,10 @@ impl TriggerRuntime<'_> {
 impl Drop for TriggerRuntime<'_> {
     fn drop(&mut self) {
         // Shutdown: evaluate everything still queued before the final flush.
-        while let Some(batch) = self.backlog.pop_front() {
-            self.host.feed(batch.events(), Duration::ZERO);
+        while let Some(input) = self.backlog.pop_front() {
+            input.evaluate(&mut self.host, Duration::ZERO);
         }
+        self.host.feed_bus(&self.bus_events, Duration::ZERO);
         self.host.flush();
         *self
             .port
@@ -2824,6 +2866,7 @@ fn run(
         port: triggers,
         last_status: None,
         backlog: VecDeque::new(),
+        bus_events: Vec::new(),
     };
     trigger_runtime.publish(Duration::ZERO, true);
     // The virtual bus hosts one simulated XCP ECU; a hardware capture never.
@@ -3201,7 +3244,8 @@ fn run(
             let receipt_boundary = history
                 .newest()
                 .map_or(0, |id| id.sequence.saturating_add(1));
-            if bus_store.drain(hw, tap, input.generation(), receipt_boundary) {
+            let hold = |event| trigger_runtime.hold_bus(event);
+            if bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
             if hw.relays() {
@@ -3305,6 +3349,7 @@ fn run(
                 }
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
+            trigger_runtime.queue_bus();
             let loss = capture_runtime
                 .upstream_loss(&receiver)
                 .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
@@ -3521,7 +3566,8 @@ fn run(
                 let receipt_boundary = history
                     .newest()
                     .map_or(0, |id| id.sequence.saturating_add(1));
-                bus_store.drain(hw, tap, input.generation(), receipt_boundary);
+                let hold = |event| trigger_runtime.hold_bus(event);
+                bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold);
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -3869,6 +3915,7 @@ impl BusEventStore {
         tap: &RecordingTap,
         generation: Generation,
         receipt_boundary: u64,
+        mut seen: impl FnMut(BusObservation),
     ) -> bool {
         self.receipt_boundary = self.receipt_boundary.max(receipt_boundary);
         let before = self.ring.version();
@@ -3877,6 +3924,7 @@ impl BusEventStore {
             self.absorb(|max, sink| {
                 channel.worker.drain_bus_events(max, |event| {
                     tap.submit_bus(generation, event);
+                    seen(event);
                     sink(event);
                 });
             });
@@ -5444,6 +5492,61 @@ mod tests {
         .rearm(rearm)
     }
 
+    fn on_error(id: u32, rearm: RearmPolicy) -> TriggerBuilder {
+        use canexus_core::trigger::{BusCondition, BusEventMatch};
+        let error = Condition::bus(BusCondition::new(BusEventMatch::ErrorFrame));
+        TriggerBuilder::new(TriggerId(id), error)
+            .rearm(rearm)
+            .action(canexus_core::trigger::TriggerAction::bookmark("Error"))
+    }
+
+    #[test]
+    fn bus_events_wait_for_earlier_frames_and_are_counted_when_shed() {
+        let (_commands, receiver) = mpsc::sync_channel(1);
+        let status = Mutex::default();
+        let port = TriggerPort {
+            commands: &receiver,
+            status: &status,
+            logging: &LoggingQueue::default(),
+            scripts: &ScriptQueue::default(),
+        };
+        let mut runtime = TriggerRuntime {
+            host: TriggerHost::new(),
+            port: &port,
+            last_status: None,
+            backlog: VecDeque::new(),
+            bus_events: Vec::new(),
+        };
+        runtime.host.apply(TriggerCommand::Add {
+            config: on_error(1, RearmPolicy::Every).build(),
+            enabled: true,
+        });
+        let fires = |runtime: &TriggerRuntime| runtime.host.status().rows[0].stats.fires;
+        runtime.hold_bus(bus_event(1, 0));
+        runtime.pump(Duration::ZERO);
+        assert_eq!(fires(&runtime), 0, "frames before it may still arrive");
+        runtime.queue_bus();
+        runtime.pump(Duration::ZERO);
+        assert_eq!(fires(&runtime), 1);
+
+        // Neither the held events nor the backlog grow without a bound.
+        for tick in 0..=BUS_EVENT_RING_CAPACITY as u64 {
+            runtime.hold_bus(bus_event(2 + tick, tick));
+        }
+        assert_eq!(runtime.host.status().bus_events_shed, 1);
+        for tick in 0..=TRIGGER_BACKLOG_LIMIT as u64 {
+            runtime.queue_bus();
+            runtime.hold_bus(bus_event(10_000 + tick, tick));
+        }
+        assert_eq!(runtime.backlog.len(), TRIGGER_BACKLOG_LIMIT);
+        let shed = 1 + BUS_EVENT_RING_CAPACITY as u64;
+        assert_eq!(runtime.host.status().bus_events_shed, shed);
+        // The rest is evaluated when the capture ends.
+        drop(runtime);
+        let last = status.lock().unwrap().rows[0].stats.fires;
+        assert_eq!(last, 1 + TRIGGER_BACKLOG_LIMIT as u64 + 1);
+    }
+
     fn start_capture() -> (Capture, Arc<Mutex<Snapshot>>) {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let capture = Capture::start(
@@ -6693,6 +6796,39 @@ mod tests {
         let _ = send(3, route);
         stop_and_wait(&mut capture);
         assert_eq!(echoes(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn an_error_frame_of_the_adapter_fires_a_trigger_without_any_frame() {
+        use canexus_core::can::bus_event::{CanBusEvent, CanErrorKind};
+        /// The mock answers this identifier with an error frame.
+        const ERROR_ID: u16 = 0x7fc;
+        let (mut capture, snapshot) = start_hardware_capture(OpenMode::Transmit);
+        let tx = capture.tx();
+        let link = capture.triggers();
+        add_trigger(&link, on_error(1, RearmPolicy::Every).build());
+        wait_until("the trigger", || link.status().rows.len() == 1);
+        wait_until("ready after open", || tx.status().armed);
+        let id = CanId::standard(ERROR_ID).unwrap();
+        tx.send(TxCommand::Start {
+            row: 1,
+            job: RowJob::Frame {
+                channel: ChannelId::new(HARDWARE_CHANNEL),
+                frame: CanFrame::new(id, CanFrameFlags::CLASSIC, 0, &[]).unwrap(),
+                schedule: Schedule::OneShot,
+            },
+        })
+        .unwrap();
+        wait_until("the bookmark", || !link.status().bookmarks.is_empty());
+        let status = link.status();
+        assert_eq!((status.engine.frames, status.engine.bus_events), (0, 1));
+        assert_eq!(status.bookmarks[0].sequence, None);
+        let kind = CanErrorKind::Form;
+        let cause = Some(CanBusEvent::ErrorFrame { kind });
+        assert_eq!(status.bookmarks[0].bus_event, cause);
+        assert_eq!(tx_frames(&snapshot), 0);
+        stop_and_wait(&mut capture);
     }
 
     #[test]

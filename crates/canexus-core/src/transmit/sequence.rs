@@ -232,8 +232,12 @@ impl SequenceDefinition {
                     if timeout.is_zero() {
                         return Err(SequenceError::ZeroDuration { step: index });
                     }
-                    if has_time_condition(condition) {
+                    if contains(condition, |c| matches!(c, Condition::Time(_))) {
                         return Err(SequenceError::TimeConditionNotAllowed { step: index });
+                    }
+                    if contains(condition, |c| matches!(c, Condition::Bus(_))) {
+                        let error = TriggerError::Unsupported("sequences see no bus events");
+                        return Err(SequenceError::Condition { step: index, error });
                     }
                     let mut probe = new_engine();
                     add_condition(&mut probe, condition.clone())
@@ -338,16 +342,16 @@ fn find_spin_cycle(steps: &[SequenceStep]) -> Option<usize> {
     None
 }
 
-fn has_time_condition(condition: &Condition) -> bool {
-    match condition {
-        Condition::Time(_) => true,
-        Condition::And(c) | Condition::Or(c) => c.iter().any(has_time_condition),
-        Condition::Not(c) => has_time_condition(c),
-        Condition::Count { child, .. } | Condition::Within { child, .. } => {
-            has_time_condition(child)
+/// Whether `wanted` holds for the condition or a part of it.
+fn contains(condition: &Condition, wanted: fn(&Condition) -> bool) -> bool {
+    wanted(condition)
+        || match condition {
+            Condition::And(c) | Condition::Or(c) => c.iter().any(|c| contains(c, wanted)),
+            Condition::Not(child)
+            | Condition::Count { child, .. }
+            | Condition::Within { child, .. } => contains(child, wanted),
+            _ => false,
         }
-        _ => false,
-    }
 }
 
 fn new_engine() -> TriggerEngine {

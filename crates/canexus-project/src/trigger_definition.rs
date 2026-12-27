@@ -95,6 +95,39 @@ pub enum ConditionConfig {
         count: usize,
         window_ms: u64,
     },
+    /// Error frames or changes of the error state of a CAN controller.
+    Bus {
+        event: BusEvent,
+        /// Every channel if absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        /// Events needed.
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        count: usize,
+        /// Time in which they occur; only with more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+    },
+}
+
+const fn one() -> usize {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.
+const fn is_one(count: &usize) -> bool {
+    *count == 1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusEvent {
+    ErrorFrame,
+    /// The controller entered this state.
+    ErrorActive,
+    ErrorWarning,
+    ErrorPassive,
+    BusOff,
 }
 
 /// Frames a condition matches; an absent field matches every frame.
@@ -206,6 +239,21 @@ impl ConditionConfig {
                 frame.is_valid()
                     && (1..=canexus_core::trigger::MAX_COUNT).contains(count)
                     && (1..=MAX_WINDOW_MS).contains(window_ms)
+            }
+            Self::Bus {
+                channel,
+                count,
+                window_ms,
+                ..
+            } => {
+                channel.as_deref().is_none_or(valid_channel_name)
+                    && match window_ms {
+                        None => *count == 1,
+                        Some(ms) => {
+                            (2..=canexus_core::trigger::MAX_COUNT).contains(count)
+                                && (1..=MAX_WINDOW_MS).contains(ms)
+                        }
+                    }
             }
         }
     }

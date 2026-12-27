@@ -397,25 +397,6 @@ fn signal_condition_rejects_unknown_signal_and_non_finite_threshold() {
 }
 
 #[test]
-fn bus_error_conditions_are_unsupported() {
-    use canexus_core::trigger::BusErrorKind;
-    let mut e = TriggerEngine::new(EngineLimits::default());
-    let err = e
-        .add(TriggerBuilder::new(T1, Condition::BusError(BusErrorKind::BusOff)).build())
-        .unwrap_err();
-    assert!(matches!(err, TriggerError::Unsupported(msg) if msg.contains("bus error")));
-    // Also when nested.
-    let nested = Condition::and(vec![
-        id_cond(1),
-        Condition::BusError(BusErrorKind::ErrorFrame),
-    ]);
-    assert!(matches!(
-        e.add(TriggerBuilder::new(T1, nested).build()),
-        Err(TriggerError::Unsupported(_))
-    ));
-}
-
-#[test]
 fn condition_bounds_are_enforced() {
     let limits = EngineLimits {
         max_depth: 3,

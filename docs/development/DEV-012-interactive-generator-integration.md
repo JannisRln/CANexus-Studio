@@ -38,7 +38,9 @@ Branch `claude/eager-hawking-n4qttj` continues draft [#513](https://github.com/J
 - **Channels.** Each channel names why it cannot send, for example listen-only. The label includes the desktop channel (`can1_powertrain (CAN 1)`), because a manual hardware setup assigns devices to desktop channels.
 - **XCP, SDO and NMT.** They use the same TX queue and run next to the generator (DEV-DEC-083). A generator frame on the request ID of a running XCP session or on the SDO channel of a running transfer is sent and ends that session or transfer.
 
-Open: Save and Restore evidence, Windows and hardware checks. The matrix below stays open.
+- **Several per page.** A page takes any number of generators. Until 2026-12-27 the catalog refused a second one on the same page.
+
+Open: Windows and hardware checks; the [matrix](#end-to-end-acceptance-matrix) names them per case.
 
 ## Package H checkpoint (2026-12-12)
 
@@ -98,20 +100,22 @@ These are work boundaries, not claims that separate agents have been started. Cr
 
 ## End-to-end acceptance matrix
 
-Run with a temporary portable project, fixed DBC golden vectors (including signed, multiplexed and CAN FD values), at least two unique manual frame IDs, two distinct IG IDs, virtual measurement and independent recording destination. Record exact checked-out SHA, OS/backend, source data/fixture hashes, observed counts, timestamps and any gaps. These are required tests, **not executed results**.
+Run with a temporary portable project, fixed DBC golden vectors (including signed, multiplexed and CAN FD values), at least two unique manual frame IDs, two distinct IG IDs, virtual measurement and independent recording destination. Record exact checked-out SHA, OS/backend, source data/fixture hashes, observed counts, timestamps and any gaps.
+
+The tests in `canexus-studio/src/generator_panel/acceptance.rs` run these cases with project files, project pages, a virtual measurement and a PCAPNG recording (2026-12-27). A click is replaced by the action it causes. "Automated" names what they prove on virtual channels; the rest of the line is still open. Hardware is open for every case.
 
 | Case | Action and acceptance oracle | Current evidence |
 |---|---|---|
-| IG-E2E-01 | Open root-only project; no measurement, frames, jobs or driver operations; create named pages explicitly | Open |
-| IG-E2E-02 | Add two IGs via same catalog; distinct instance/row identities, independent edits and no second Transmit entry | Open |
-| IG-E2E-03 | Configure manual Classic/FD and DBC messages; compare known encoded bytes; invalid raw/physical/mux input blocked | Open |
-| IG-E2E-04 | Start virtual measurement; readiness only; no IG frame until explicit send; listen-only refused | Open |
-| IG-E2E-05 | Send one-shot and cyclic jobs in both widgets; verify per-owner counts, deterministic period policy and sequence/trigger preservation | Open |
-| IG-E2E-06 | Edit active DBC signal; assert last validated old revision before boundary and complete new bytes after it, unchanged job identity/phase and other IG; invalid edit visible | Open |
-| IG-E2E-07 | Compare confirmed TX observations against Trace, recording independently reopened, decoded signals and per-channel TX counters; replay passive or explicitly virtual; no duplicate observations | Open |
-| IG-E2E-08 | Move between pages and native windows; float/maximize/redock and hide while cycling; no missing or extra job starts due to workspace action. Duplicate idle. Remove one IG and assert only its jobs stop | Open |
-| IG-E2E-09 | Global Stop all with hidden widgets, saturated normal queue and a pending trigger/sequence/protocol start; no later new dispatch until explicit intent. Then Measurement Stop revokes readiness, acknowledges shutdown and rejects stale generation; distinguish already driver-accepted requests | Open |
-| IG-E2E-10 | Save project, close and reopen; compare stable IDs/definitions/DBC refs, dock intent and no-op bytes; zero automatic IG TX at restore and at new measurement until explicit intent; missing/changed DBC is recoverable, blocked | Open |
-| IG-E2E-11 | Saturate commands/outbox, reject invalid edit, disconnect/bus-off mid-cycle and race pending start with remove/stop; bounded queues, visible loss/error, no stale dispatch or auto-resume; other eligible consumers unaffected per service policy | Open |
+| IG-E2E-01 | Open root-only project; no measurement, frames, jobs or driver operations; create named pages explicitly | Automated: a project without pages, a measurement without frames or jobs, pages added by command. Open: count of driver operations |
+| IG-E2E-02 | Add two IGs via same catalog; distinct instance/row identities, independent edits and no second Transmit entry | Automated: two widgets from the catalog, own identities and edits. Transmit stays a separate widget ([DEV-DEC-082](DECISIONS.md)) |
+| IG-E2E-03 | Configure manual Classic/FD and DBC messages; compare known encoded bytes; invalid raw/physical/mux input blocked | Automated: Classic and FD frame, signed, big-endian and multiplexed signals with fixed bytes; a value that cannot be encoded is named and not sent |
+| IG-E2E-04 | Start virtual measurement; readiness only; no IG frame until explicit send; listen-only refused | Automated: no frame before Start. Listen-only is refused by `channels_name_why_they_cannot_send` and `a_listen_only_capture_cannot_be_armed` |
+| IG-E2E-05 | Send one-shot and cyclic jobs in both widgets; verify per-owner counts, deterministic period policy and sequence/trigger preservation | Automated: one-shot and counted cyclic frames in both widgets with their own counts. Period and catch-up policy: tests of the scheduler. Sequences and triggers: tests of `generator_panel` |
+| IG-E2E-06 | Edit active DBC signal; assert last validated old revision before boundary and complete new bytes after it, unchanged job identity/phase and other IG; invalid edit visible | Automated: 20 values while sending every 5 ms; no frame mixes two values, same job, other widget unchanged, an invalid value is named |
+| IG-E2E-07 | Compare confirmed TX observations against Trace, recording independently reopened, decoded signals and per-channel TX counters; replay passive or explicitly virtual; no duplicate observations | Automated: row counters, Trace, statistics and the reopened recording agree frame by frame; the values decode as entered. Open: MDF4, replay view |
+| IG-E2E-08 | Move between pages and native windows; float/maximize/redock and hide while cycling; no missing or extra job starts due to workspace action. Duplicate idle. Remove one IG and assert only its jobs stop | Automated: other page, minimize, restore, duplicate and remove. Looked at under Xvfb: maximize and restore. Open: native windows, float and redock; all of it on Windows |
+| IG-E2E-09 | Global Stop all with hidden widgets, saturated normal queue and a pending trigger/sequence/protocol start; no later new dispatch until explicit intent. Then Measurement Stop revokes readiness, acknowledges shutdown and rejects stale generation; distinguish already driver-accepted requests | Automated: Stop all from another page with a row that still waits for its first frame; no start is carried into the next measurement. Triggers and sequences: tests of `capture`. Open: requests a driver has accepted already |
+| IG-E2E-10 | Save project, close and reopen; compare stable IDs/definitions/DBC refs, dock intent and no-op bytes; zero automatic IG TX at restore and at new measurement until explicit intent; missing/changed DBC is recoverable, blocked | Automated: same rows after reopening, a second save changes nothing, no frame at opening or measurement start, missing and changed DBC block the row until repaired. Open: dock placement in native windows |
+| IG-E2E-11 | Saturate commands/outbox, reject invalid edit, disconnect/bus-off mid-cycle and race pending start with remove/stop; bounded queues, visible loss/error, no stale dispatch or auto-resume; other eligible consumers unaffected per service policy | Automated: full command queue, withdrawn permission, no restart. Bus-off and disconnect: tests of `hardware_source` with a mock adapter. Open: a real adapter |
 
 Run headless deterministic scheduler/registry tests and native Windows HWND/UIA and Linux X11/Wayland tests where supported; record unsupported native operations as capability limits, not passes. Native cross-window drag, monitor topology and accessibility require actual native evidence. Use existing CI with formatting, Clippy -D warnings, workspace build/test, native desktop and project-state checks. Require independent code review if agents are available, exact PR revision and merge-base reconciliation, then exact main verification. Virtual and mock fixtures do not qualify physical hardware; track physical disconnect, bus-off and timing qualification separately.

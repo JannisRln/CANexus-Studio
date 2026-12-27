@@ -6,6 +6,7 @@
 //   0x7ff  driver queue full (status 1)
 //   0x7fe  vendor error 77
 //   0x7fd  bus-off (CX_ERR_BUS_OFF)
+//   0x7fc  an error frame (form error) instead of the echo
 // Listen-only bitrate 222222 selects a passive UDS exchange.
 // Timing bitrate 111111 selects the "channel owned by another application"
 // case: listen-only opens shared (CX_CAP_NO_INIT), transmit opens fail.
@@ -66,7 +67,12 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         if (context->echo.empty()) return 0;
         *out = context->echo.front();
         context->echo.pop_front();
-        return 1;
+        if (out->id != 0x7fc) return 1;
+        const auto ticks = out->ticks;
+        *out = {};
+        out->ticks = ticks;
+        out->id = 2;
+        return 5;
     }
     if (context->diagnostics) {
         constexpr uint8_t frames[][8] = {

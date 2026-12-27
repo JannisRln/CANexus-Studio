@@ -95,6 +95,24 @@ id = "warning"
 - A trigger that sends a row of the Transmit widget, or uses a DBC that the project does not assign to the channel, works in this session only; the list says why. If it was saved before, the project keeps that version.
 - Changes from outside, for example a reload or a merge, reach the list. A project has at most 32 triggers. A file that is not a valid trigger is reported when the project opens, like every other project file.
 
+## Bus errors (2026-12-27)
+
+The condition **Bus error** fires on an error frame or when a CAN controller enters a state: error warning, error passive, bus-off, or error active again. It applies to one channel or to every channel, and can require a number of events within a time, for example 100 error frames in one second. In the project file:
+
+```toml
+[[conditions]]
+kind = "bus"
+event = "error_frame"   # error_active, error_warning, error_passive, bus_off
+channel = "Drive"       # every channel if absent
+count = 100             # 1 if absent
+window_ms = 1000        # only with a count above 1
+```
+
+- It works on a bus where no frame arrives at all, for example if no other node acknowledges.
+- Bookmarks and snapshots name the event, for example `Error frame (ACK error)`. A bookmark of a bus error does not jump into Trace, because it belongs to no frame.
+- Vector adapters report error frames and states. PCAN adapters report error frames only. The virtual channels have no bus errors.
+- The worker evaluates a bus event after the frames that arrived before it. At most 4096 events wait; events beyond that, and those shed with the backlog, are counted and shown.
+
 ## Review fixes
 
 - **Final status:** the App keeps the last capture's `TriggerLink` (a read-only status handle) after the capture ends, so the status published by the worker's final flush (`post_incomplete` snapshots, last counters) reaches the panel. Test: `the_final_status_reaches_the_panel_after_the_capture_ended`.
@@ -112,7 +130,7 @@ id = "warning"
 - Time conditions use the capture clock domain (virtual-capture ticks); there is no wall-clock `on_time` call, so time-only triggers evaluate when frames arrive.
 - Missing-event counts remain the sequence-gap heuristic of the engine.
 - Bookmarks page the Trace to the bookmarked sequence; the vertical scroll position inside the page is not repositioned (same as the Older/Newer page buttons).
-- Bus-error conditions stay unsupported (no error events in the event model).
+- A replay has no bus errors: recorded bus events are not synchronized with the replayed frames, so a **Bus error** condition does not fire there.
 
 ## Verification
 
@@ -120,7 +138,7 @@ Headless tests: `trigger_model` (form validation, bounds, AND rule), `trigger_ho
 
 | Requirement | Status |
 |---|---|
-| REQ-TX-011 | partial: UI for frame, signal, time, count, AND/OR; no text syntax, no bus error |
+| REQ-TX-011 | UI for frame, signal, bus error, time, count, AND/OR; no text syntax; bus errors not yet checked with a real adapter |
 | REQ-TX-012 | partial: Bookmark, Notify, StartTx/StopTx (armed sessions only), StartLogging/StopLogging and Run script (Script Manager gates) dispatched; opt-in replay evaluation (TX/logging suppressed). No native GUI evidence for the script and replay increments yet |
 | REQ-TX-013 | partial: snapshots with flags shown, bounded |
 

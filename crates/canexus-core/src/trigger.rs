@@ -1,8 +1,9 @@
 //! Headless, sans-IO trigger engine with pre/post-trigger capture
 //! (REQ-TX-011, REQ-TX-012, REQ-TX-013).
 //!
-//! The host feeds observed CAN frames ([`TriggerEngine::on_frame`]) and time
-//! ([`TriggerEngine::on_time`]). The engine evaluates configured triggers in
+//! The host feeds observed CAN frames ([`TriggerEngine::on_frame`]), error
+//! frames and controller state changes ([`TriggerEngine::on_bus_event`]) and
+//! time ([`TriggerEngine::on_time`]). The engine evaluates configured triggers in
 //! insertion order and returns [`TriggerOutput`]s: firings with typed
 //! [`TriggerAction`]s and completed [`TriggerSnapshot`]s. It never performs a
 //! side effect; actions that need authorization carry that requirement and
@@ -16,6 +17,11 @@
 //! are skipped entirely (not evaluated, no history, no time/epoch effect) and
 //! counted in [`EngineStats::foreign_clock_frames`]. `on_time` must use the same domain.
 //! Time moving backwards is clamped and counted.
+//!
+//! Bus events are never skipped because of their clock: one of another domain
+//! is evaluated at the host's current engine time. Before the first frame
+//! they run on a provisional clock, and what triggers remember is moved to
+//! the frame clock once a frame locks another domain.
 //!
 //! # Loss information
 //!
@@ -46,11 +52,16 @@ use std::{collections::HashMap, time::Duration};
 pub use action::{LoggingTargetId, RequiredAuthorization, ScriptId, TriggerAction, TxJobRef};
 pub use capture::{CaptureConfig, SnapshotFlags, TriggerSnapshot};
 pub use condition::{
-    BusErrorKind, CompareOp, Condition, DataMatch, FrameCondition, IdMatch, SignalCondition,
-    SignalTest, TimeCondition, MAX_COUNT, MAX_DATA_MATCH_BYTES,
+    BusCondition, BusEventMatch, CompareOp, Condition, DataMatch, FrameCondition, IdMatch,
+    SignalCondition, SignalTest, TimeCondition, MAX_COUNT, MAX_DATA_MATCH_BYTES,
 };
 
-use crate::{can::CanFrame, event::Observed, time::ClockDomainId, SourceId};
+use crate::{
+    can::{bus_event::CanBusEvent, CanFrame},
+    event::Observed,
+    time::ClockDomainId,
+    SourceId,
+};
 use capture::{build_snapshot, Entry, Pending, Ring};
 use node::{Ctx, Node};
 
@@ -236,6 +247,8 @@ pub struct TriggerFiring {
     pub at: Duration,
     /// Causing frame, if any.
     pub event: Option<crate::event::RawEventId>,
+    /// Causing bus event, if any.
+    pub bus_event: Option<Observed<CanBusEvent>>,
     /// Actions to dispatch, in configured order.
     pub actions: Vec<TriggerAction>,
     /// Snapshot status.
@@ -255,7 +268,7 @@ pub enum TriggerOutput {
 /// Per-trigger counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TriggerStats {
-    /// Evaluations (frames and time ticks).
+    /// Evaluations (frames, bus events and time ticks).
     pub evaluations: u64,
     /// Firings.
     pub fires: u64,
@@ -276,6 +289,8 @@ pub struct TriggerStats {
 pub struct EngineStats {
     /// Frames fed.
     pub frames: u64,
+    /// Bus events fed.
+    pub bus_events: u64,
     /// Time moved backwards and was clamped.
     pub time_regressions: u64,
     /// Frames from another clock domain or without elapsed time.
@@ -306,6 +321,8 @@ pub struct TriggerEngine {
     now: Duration,
     epoch: Option<Duration>,
     domain: Option<ClockDomainId>,
+    /// Domain of the first bus event if it came before the first frame.
+    provisional: Option<ClockDomainId>,
     last_seq: HashMap<SourceId, u64>,
     stats: EngineStats,
 }
@@ -330,6 +347,7 @@ impl TriggerEngine {
             now: Duration::ZERO,
             epoch: None,
             domain: None,
+            provisional: None,
             last_seq: HashMap::new(),
             stats: EngineStats::default(),
         }
@@ -431,8 +449,7 @@ impl TriggerEngine {
         if used.saturating_add(buffered) > lim.max_total_buffered_frames {
             return Err(TriggerError::BufferLimit);
         }
-        let root = Node::compile(&config.condition)
-            .ok_or(TriggerError::Unsupported("bus error conditions"))?;
+        let root = Node::compile(&config.condition);
         let ring = config.capture.map_or_else(
             || Ring::new(0, None),
             |c| Ring::new(c.pre_frames, c.pre_bytes),
@@ -549,7 +566,7 @@ impl TriggerEngine {
             return Vec::new();
         };
         if self.domain.is_none() {
-            self.domain = Some(ts.domain);
+            self.lock_clock(ts.domain, Duration::from_nanos(ns));
         }
         if self.domain != Some(ts.domain) {
             // Foreign clock domain: not evaluated, no effect on time or epoch.
@@ -562,14 +579,67 @@ impl TriggerEngine {
             observed: *observed,
             missing_before: missing,
         };
-        self.run(Some(entry))
+        self.run(Some(entry), None)
+    }
+
+    /// Feeds one observed bus event. `now` is the current engine time by the
+    /// host's estimate, used if the event has another clock than the frames.
+    ///
+    /// Bus events reach the host beside the frames, so one may be older than
+    /// the last frame; it is then evaluated at the current engine time.
+    pub fn on_bus_event(
+        &mut self,
+        observed: &Observed<CanBusEvent>,
+        now: Duration,
+    ) -> Vec<TriggerOutput> {
+        self.stats.bus_events += 1;
+        let ts = observed.timestamp;
+        if self.domain.is_none() && self.epoch.is_none() {
+            self.provisional = Some(ts.domain);
+        }
+        let own_clock = self.domain.or(self.provisional) == Some(ts.domain);
+        let at = ts
+            .elapsed_ns()
+            .filter(|_| own_clock)
+            .map_or(now, Duration::from_nanos);
+        self.advance(self.now.max(at));
+        self.run(None, Some(observed))
+    }
+
+    /// Current engine time.
+    #[must_use]
+    pub const fn now(&self) -> Duration {
+        self.now
+    }
+
+    /// Adopts the clock of the first frame. If bus events came earlier on
+    /// another clock, remembered times keep their distance to now.
+    fn lock_clock(&mut self, domain: ClockDomainId, first: Duration) {
+        self.domain = Some(domain);
+        if self.provisional.take().is_none_or(|p| p == domain) {
+            return;
+        }
+        let old = self.now;
+        let shift = |t: Duration| match t.checked_sub(old) {
+            Some(ahead) => first.saturating_add(ahead),
+            None => first.saturating_sub(old.saturating_sub(t)),
+        };
+        for t in &mut self.triggers {
+            t.root.rebase(&shift);
+            t.last_fire = t.last_fire.map(shift);
+            for p in &mut t.pending {
+                p.deadline = p.deadline.map(shift);
+            }
+        }
+        self.epoch = self.epoch.map(shift);
+        self.now = first;
     }
 
     /// Advances time without a frame (periodic/time conditions, snapshot
     /// timeouts).
     pub fn on_time(&mut self, now: Duration) -> Vec<TriggerOutput> {
         self.advance(now);
-        self.run(None)
+        self.run(None, None)
     }
 
     /// Completes all pending snapshots as incomplete (for example at
@@ -601,7 +671,11 @@ impl TriggerEngine {
         }
     }
 
-    fn run(&mut self, entry: Option<Entry>) -> Vec<TriggerOutput> {
+    fn run(
+        &mut self,
+        entry: Option<Entry>,
+        bus: Option<&Observed<CanBusEvent>>,
+    ) -> Vec<TriggerOutput> {
         let now = self.now;
         let epoch = self.epoch.unwrap_or(now);
         let mut out = Vec::new();
@@ -633,6 +707,7 @@ impl TriggerEngine {
                 now,
                 epoch,
                 frame: entry.as_ref().map(|e| &e.observed),
+                bus,
                 signal_decode_errors: 0,
                 cache: &mut cache,
             };
@@ -642,7 +717,7 @@ impl TriggerEngine {
             let edge = o.pulse || (o.level && !t.prev_level);
             t.prev_level = o.level;
             if edge {
-                fire(t, now, entry.as_ref(), &mut out);
+                fire(t, now, entry.as_ref(), bus, &mut out);
             }
             if let Some(e) = entry {
                 t.ring.push(e);
@@ -671,7 +746,13 @@ fn buffer_bound(c: CaptureConfig) -> usize {
         .saturating_add(c.post_frames.saturating_mul(c.max_pending))
 }
 
-fn fire(t: &mut Trigger, now: Duration, entry: Option<&Entry>, out: &mut Vec<TriggerOutput>) {
+fn fire(
+    t: &mut Trigger,
+    now: Duration,
+    entry: Option<&Entry>,
+    bus: Option<&Observed<CanBusEvent>>,
+    out: &mut Vec<TriggerOutput>,
+) {
     if t.disarmed {
         t.stats.suppressed_once += 1;
         return;
@@ -696,7 +777,15 @@ fn fire(t: &mut Trigger, now: Duration, entry: Option<&Entry>, out: &mut Vec<Tri
             t.stats.snapshots_suppressed += 1;
         } else {
             disposition = SnapshotDisposition::Pending;
-            let snapshot = build_snapshot(&t.ring, &cfg, t.id, sequence, now, entry.copied());
+            let snapshot = build_snapshot(
+                &t.ring,
+                &cfg,
+                t.id,
+                sequence,
+                now,
+                entry.copied(),
+                bus.copied(),
+            );
             let pending = Pending {
                 snapshot,
                 deadline: cfg.post_timeout.map(|d| now.saturating_add(d)),
@@ -713,6 +802,7 @@ fn fire(t: &mut Trigger, now: Duration, entry: Option<&Entry>, out: &mut Vec<Tri
         sequence,
         at: now,
         event: entry.map(|e| e.observed.id),
+        bus_event: bus.copied(),
         actions: t.actions.clone(),
         snapshot: disposition,
     }));

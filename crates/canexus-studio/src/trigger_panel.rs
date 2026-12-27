@@ -47,10 +47,10 @@ use crate::{
         MAX_SNAPSHOTS,
     },
     trigger_model::{
-        buffer_bound, engine_buffer_limit, engine_slot_limit, Combine, DirectionFilter, FrameDraft,
-        LeafDraft, LeafKind, RearmKind, ScriptRegistry, SignalDraft, SignalSource, SignalTestKind,
-        TriggerDraft, TxActionDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES,
-        MAX_TX_ACTIONS, MAX_WINDOW_MS,
+        buffer_bound, engine_buffer_limit, engine_slot_limit, BusDraft, Combine, DirectionFilter,
+        FrameDraft, LeafDraft, LeafKind, RearmKind, ScriptRegistry, SignalDraft, SignalSource,
+        SignalTestKind, TriggerDraft, TxActionDraft, BUS_EVENTS, COMPARE_OPS, MAX_CAPTURE_FRAMES,
+        MAX_GROUP_LEAVES, MAX_TX_ACTIONS, MAX_WINDOW_MS,
     },
 };
 
@@ -609,16 +609,16 @@ impl TriggerPanel {
                      frames to the triggers (live capture takes precedence). Bookmark, Notify \
                      and Run script run; Start/Stop TX and logging never run in a replay. A \
                      seek, stop or loop restarts evaluation; time conditions follow the \
-                     recording's timestamps.",
+                     recording's timestamps. A replay has no bus errors.",
             );
         });
-        if self.status.batches_shed > 0 {
+        if self.status.batches_shed > 0 || self.status.bus_events_shed > 0 {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "Trigger evaluation fell behind: {} batch(es), {} frame(s) were never \
-                     evaluated in this session",
-                    self.status.batches_shed, self.status.frames_shed
+                    "Trigger evaluation fell behind: {} batch(es), {} frame(s) and {} bus \
+                     event(s) were never evaluated in this session",
+                    self.status.batches_shed, self.status.frames_shed, self.status.bus_events_shed
                 ),
             );
         }
@@ -976,7 +976,9 @@ impl TriggerPanel {
                         bookmark.label,
                         bookmark
                             .sequence
-                            .map_or(String::new(), |seq| format!(" · sequence {seq}")),
+                            .map(|seq| format!(" · sequence {seq}"))
+                            .or(bookmark.bus_event.map(|e| format!(" · {}", e.describe())))
+                            .unwrap_or_default(),
                     );
                     ui.push_id(("bookmark", index), |ui| match bookmark.sequence {
                         Some(sequence) => {
@@ -1324,12 +1326,19 @@ fn snapshot_detail(ui: &mut egui::Ui, snapshot: &TriggerSnapshot) {
                 format!("Flags: {}", flags.join(", ")),
             );
         }
-        match &snapshot.trigger_frame {
-            Some(frame) => {
+        match (&snapshot.trigger_frame, &snapshot.trigger_bus_event) {
+            (Some(frame), _) => {
                 ui.label("Trigger frame");
                 ui.monospace(frame_line(frame));
             }
-            None => {
+            (None, Some(event)) => {
+                ui.label(format!(
+                    "Trigger event: CAN {} {}",
+                    u64::from(event.channel.get()) + 1,
+                    event.value.describe()
+                ));
+            }
+            (None, None) => {
                 ui.label("Trigger frame: none (time-driven firing)");
             }
         }
@@ -1416,7 +1425,38 @@ pub(crate) fn leaf_ui(
             });
             frame_ui(ui, frame, channels);
         }
+        LeafDraft::Bus(bus) => bus_ui(ui, bus, channels),
     }
+}
+
+fn bus_ui(ui: &mut egui::Ui, bus: &mut BusDraft, channels: &[String]) {
+    ui.horizontal_wrapped(|ui| {
+        any_channel_ui(ui, &mut bus.channel, channels);
+        let shown = BUS_EVENTS.iter().find(|(event, _)| *event == bus.event);
+        egui::ComboBox::from_id_salt("bus-event")
+            .selected_text(shown.map_or("", |(_, label)| label))
+            .show_ui(ui, |ui| {
+                for (event, label) in BUS_EVENTS {
+                    ui.selectable_value(&mut bus.event, event, label);
+                }
+            })
+            .response
+            .accessible_name("Bus event")
+            .on_hover_text(
+                "Vector adapters report error frames and states, PCAN adapters only error \
+                 frames. The virtual channels have no bus errors.",
+            );
+        ui.label("Times");
+        ui.add(egui::DragValue::new(&mut bus.n).range(1..=canexus_core::trigger::MAX_COUNT));
+        if bus.n > 1 {
+            ui.label("within");
+            ui.add(
+                egui::DragValue::new(&mut bus.window_ms)
+                    .range(1..=MAX_WINDOW_MS)
+                    .suffix(" ms"),
+            );
+        }
+    });
 }
 
 /// Chooses a channel of the project by name, or by number without a project.
@@ -1443,15 +1483,19 @@ fn channel_ui(ui: &mut egui::Ui, channel: &mut u32, names: &[String]) {
         .accessible_name("Channel");
 }
 
+fn any_channel_ui(ui: &mut egui::Ui, channel: &mut Option<u32>, channels: &[String]) {
+    let mut any = channel.is_none();
+    if ui.checkbox(&mut any, "Any channel").changed() {
+        *channel = if any { None } else { Some(0) };
+    }
+    if let Some(channel) = channel {
+        channel_ui(ui, channel, channels);
+    }
+}
+
 fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft, channels: &[String]) {
     ui.horizontal_wrapped(|ui| {
-        let mut any = frame.channel.is_none();
-        if ui.checkbox(&mut any, "Any channel").changed() {
-            frame.channel = if any { None } else { Some(0) };
-        }
-        if let Some(channel) = &mut frame.channel {
-            channel_ui(ui, channel, channels);
-        }
+        any_channel_ui(ui, &mut frame.channel, channels);
         ui.label("CAN ID (hex)");
         ui.add(
             egui::TextEdit::singleline(&mut frame.id_text)
