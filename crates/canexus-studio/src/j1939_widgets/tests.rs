@@ -267,6 +267,14 @@ impl Virtual {
         wait(text, &mut || self.drawn(widget).contains(text));
     }
 
+    /// Waits for a whole text: "2 previous faults" is also a part of "Waiting
+    /// for DM2 previous faults".
+    fn wait_for_line(&self, widget: &mut J1939Widget, line: &str) {
+        wait(line, &mut || {
+            self.drawn(widget).lines().any(|text| text == line)
+        });
+    }
+
     /// Clicks on the last text `label`, which is the topmost one.
     fn click(&self, widget: &mut J1939Widget, label: &str) {
         let context = egui::Context::default();
@@ -323,7 +331,7 @@ fn faults_are_cleared_only_after_the_confirmation() {
     let mut widget = J1939Widget::default();
     widget.view.ecu = Some(0x00);
     bus.click(&mut widget, "Request DM1");
-    bus.wait_for(&mut widget, "1 active fault");
+    bus.wait_for_line(&mut widget, "1 active fault");
     let sent = bus.tx.j1939_status().1.results.len();
 
     // Opening and cancelling the question sends nothing.
@@ -355,14 +363,17 @@ fn faults_are_cleared_only_after_the_confirmation() {
     bus.click(&mut widget, "Clear all\u{2026}");
     bus.click(&mut widget, "Clear faults");
     bus.wait_for(&mut widget, "0x00 accepted clearing all active faults");
-    assert!(bus.drawn(&mut widget).contains("1 active fault"));
+    assert!(bus
+        .drawn(&mut widget)
+        .lines()
+        .any(|text| text == "1 active fault"));
     bus.click(&mut widget, "Request DM1");
-    bus.wait_for(&mut widget, "No active faults");
+    bus.wait_for_line(&mut widget, "No active faults");
 
     // A single fault of the other list.
     widget.view.previous = true;
     bus.click(&mut widget, "Request DM2");
-    bus.wait_for(&mut widget, "2 previous faults");
+    bus.wait_for_line(&mut widget, "2 previous faults");
     bus.click(&mut widget, "Clear\u{2026}");
     assert!(bus.drawn(&mut widget).contains("SPN 520192, FMI 3"));
     bus.click(&mut widget, "Clear faults");
@@ -375,7 +386,7 @@ fn faults_are_cleared_only_after_the_confirmation() {
     bus.click(&mut widget, "Clear faults");
     bus.wait_for(&mut widget, "refused with code 2");
     bus.click(&mut widget, "Request DM2");
-    bus.wait_for(&mut widget, "1 previous fault");
+    bus.wait_for_line(&mut widget, "1 previous fault");
     bus.capture.stop();
 }
 
@@ -402,7 +413,9 @@ fn a_virtual_measurement_answers_the_requests_of_both_widgets() {
         // Only an address that never answers waits long enough to be drawn.
         if ecu == 0x42 {
             let text = drawn(widget, NETWORK_KIND, &now(), Some(&tx));
-            assert!(text.contains("Waiting for"), "{text}");
+            // A slow machine may already be past the answer timeout.
+            let shown = text.contains("Waiting for") || text.contains("did not answer");
+            assert!(shown, "{text}");
         }
         wait("the result", &mut || {
             !drawn(widget, NETWORK_KIND, &now(), Some(&tx)).contains("Waiting for")

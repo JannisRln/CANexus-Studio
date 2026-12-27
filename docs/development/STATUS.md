@@ -7,6 +7,7 @@
 - Limits: one ECU per command; refusal codes of DM22 as numbers.
 - Tests: three more in `canexus-core/tests/j1939_exchange.rs` (bytes and effect, refused addresses and faults, foreign answers), `faults_are_cleared_only_after_the_confirmation` (clicks in the widget, virtual ECU).
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3227 passed, 0 failed, 71 ignored (benchmarks not run).
+- First CI run (`bfd9746a`): `rust` failed on Linux and Windows in `faults_are_cleared_only_after_the_confirmation`. The test took the waiting text "DM2 previous faults" for the list "2 previous faults" and clicked too early; no product fault. It now waits for the whole line: 32 of 32 local runs passed with the process stopped for 1 s at random moments, which failed often before.
 - Looked at under Xvfb (virtual bus, light, compact): the question for one fault and the accepted command. Icon and wording of the buttons were changed afterwards and not looked at again.
 - Remaining: CI, native Windows check, a real ECU on an authorized bench.
 
