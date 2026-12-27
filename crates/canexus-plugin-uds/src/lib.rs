@@ -2,6 +2,7 @@
 pub mod capture;
 pub mod conversation;
 pub mod names;
+pub mod observer;
 pub mod session;
 pub mod sim;
 mod transaction;

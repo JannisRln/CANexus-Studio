@@ -5,8 +5,16 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2d744db3`. Owned scope: `DbcMessage::definition_id`, `DbcReference::definition`, `LiveValue::of`, **Accept** in the generator. REQ-TX-023, REQ-TX-025; IG-E2E-06 and IG-E2E-10 in part.
 - Implemented: a changed DBC message is not sent before the user accepts it ([rules](DEV-012-interactive-generator-integration.md#current-implementation-checkpoint-2026-12-24)). This also fixes a wrong display: after a change a running row showed new bytes as sent while the job still encoded with the old definition.
 - Tests: what changes the fingerprint and its pinned value, lock, save, accept, removed signals, a running job, and the button.
-- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3286 passed, 0 failed, 71 ignored; the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
 - Remaining: CI, native Windows check.
+
+## DEV-025 / DEV-026 — One observer contract for the DBC and all protocols in the Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner requests: plugins can color a frame in the Trace, UDS and J1939 use the same interface, observers can be switched off in a side view, an observer can set name and symbol, the DBC uses the interface too); branch `claude/charming-dijkstra-xjhjuw`; PR #594. Owned scope: `canexus-core/src/observer.rs`, `canexus-plugin-uds/src/observer.rs`, `trace_observers.rs`, `dbc_observer.rs`, names and row kinds in `trace_format.rs`, `trace_style.rs`, `trace_profile.rs`, `xcp_names.rs`, `j1939_frames.rs`, the Trace toolbar in `main.rs`. REQ-TRACE-074 partial, DEV-DEC-103.
+- Implemented: the DBC, UDS, J1939 and XCP describe frames through `canexus_core::observer`: name, role, status, symbol and text. The topmost observer names a frame, the topmost protocol gives color and symbol. Side view **Observers** per Trace with on/off and order, saved with the view ([rules](DEV-025-semantic-trace.md#observers-2026-12-27)).
+- Tests: `observer::tests` in Core and UDS, `trace_observers::tests`, `an_observer_chooses_the_symbol_and_the_status_stays_visible`, `without_the_observer_only_the_dbc_describes_a_transfer`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings` and project state passed; workspace tests 3287 passed, 0 failed, 71 ignored (before merging `336e3774`). Looked at under Xvfb with an ASC file of UDS frames and a DBC (dark): UDS below and above the DBC, UDS off. Measured before the DBC became an observer: `observe` of a UDS frame takes about 60 ns instead of 11 ns for the label alone, of another ID 7 ns instead of 6 ns (release build, one million calls, cloud VM); a query needs it only for a name filter or a sort by name.
+- Remaining: external plugins as observers with an example, CANopen, native Windows check.
 
 ## DEV-039 — UDS requests to all ECUs (2026-12-27)
 

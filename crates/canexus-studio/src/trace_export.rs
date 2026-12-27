@@ -154,6 +154,7 @@ impl ExportFilter {
             origins: Some(&self.origins),
             dbc: &self.dbc,
             xcp: &self.filters.xcp,
+            observers: &self.filters.observers,
             transfers: Some(&self.transfers),
             ..ViewContext::default()
         };

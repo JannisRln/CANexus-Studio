@@ -222,6 +222,8 @@ struct SpecKey {
     /// XCP routes, under the same condition or while their frames are hidden.
     xcp: crate::xcp_names::XcpNames,
     hide_xcp: bool,
+    /// Observers, while a Name filter or sort depends on them.
+    observers: crate::trace_observers::Settings,
     max_results: usize,
     first_visible: u64,
 }
@@ -414,6 +416,11 @@ impl ViewQuery {
                 Vec::new()
             },
             hide_xcp,
+            observers: if name_used {
+                input.controls.observers.clone()
+            } else {
+                Default::default()
+            },
             xcp: if name_used || hide_xcp {
                 input.controls.xcp.clone()
             } else {

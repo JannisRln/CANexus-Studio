@@ -614,45 +614,29 @@ pub(crate) fn interpretation(
     bounded(signals_text(decoded, limit).unwrap_or_else(|| fallback(event.value.data())))
 }
 
-/// [`interpretation`] of a frame whose meaning comes from its protocol: UDS
-/// exchanges, finished J1939 multi-frame messages (the signals on the last
-/// frame, otherwise what the frame belongs to) and the messages that J1939
-/// defines itself.
-pub(crate) fn transfer_interpretation(
-    view: &crate::trace_format::ViewContext<'_>,
+/// Signals of the message that a DBC defines for `event`: on the last frame of
+/// a message of several frames those of that message, otherwise its own.
+pub(crate) fn dbc_text(
+    slots: &[DbcSlot],
+    transfers: Option<&crate::j1939_transport::TransferLog>,
     event: &Observed<CanFrame>,
+    policy: SummaryPolicy,
+    choices: &[SummaryChoice],
 ) -> Option<String> {
-    let undefined =
-        view.message_name(event).is_none() && crate::xcp_names::name(view.xcp, event).is_none();
-    if undefined {
-        if let Some(canexus_plugin_uds::capture::TraceValue::Interpretation(x)) = view
-            .transfers
-            .and_then(|log| log.uds.field(Field::Interpretation, event))
-        {
-            return Some(bounded(crate::uds_live::summary(&x)));
-        }
-    }
-    let Some(transfer) = crate::j1939_transport::shown_transfer(view.dbc, view.transfers, event)
-    else {
-        return undefined
-            .then(|| crate::j1939_frames::text(view.dbc, event))
-            .flatten()
-            .map(bounded);
-    };
-    let text = match transfer.completed_by(event) {
-        Some(payload) => {
-            let limit = view.summary.limit();
-            let decoded = decode_transfer(view.dbc, &transfer, payload, limit.max(1));
-            // The row names the message, so its content comes first.
-            signals_text(decoded, limit)
-                .or_else(|| crate::j1939_frames::transferred_text(view.dbc, &transfer, payload))
-                .unwrap_or_else(|| {
-                    format!("{}: {}", transfer.note(view.dbc, event), fallback(payload))
-                })
-        }
-        None => transfer.note(view.dbc, event),
-    };
-    Some(bounded(text))
+    let transfer = crate::j1939_transport::shown_transfer(slots, transfers, event);
+    let signals = transfer.and_then(|transfer| {
+        let payload = transfer.completed_by(event)?;
+        // The row names the message, so its content comes first.
+        let limit = policy.limit();
+        signals_text(
+            decode_transfer(slots, &transfer, payload, limit.max(1)),
+            limit,
+        )
+    });
+    signals.or_else(|| {
+        crate::trace_signals::find_message(slots, event.channel, event.value.id())
+            .map(|_| interpretation(slots, event, policy, choices))
+    })
 }
 
 /// The first `limit` signals as text; `None` without a message.
@@ -688,7 +672,8 @@ fn signals_text(decoded: FrameSignals, limit: usize) -> Option<String> {
     })
 }
 
-fn fallback(data: &[u8]) -> String {
+/// The first payload bytes.
+pub(crate) fn fallback(data: &[u8]) -> String {
     let mut bytes = data
         .iter()
         .take(FALLBACK_BYTES)
@@ -701,7 +686,7 @@ fn fallback(data: &[u8]) -> String {
     bytes
 }
 
-fn bounded(text: String) -> String {
+pub(crate) fn bounded(text: String) -> String {
     if text.chars().count() <= MAX_SUMMARY_CHARS {
         return text;
     }
