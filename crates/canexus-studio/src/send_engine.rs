@@ -386,6 +386,8 @@ pub enum TxCommand {
     XcpWrite(xcp::Probe, xcp::WriteRequest),
     /// Read or write an array or data block in exactly this session.
     XcpBlock(xcp::Probe, xcp::BlockRequest),
+    /// Read a pointer or what it refers to in exactly this session.
+    XcpPointer(xcp::Probe, xcp::PointerRequest),
     /// Clear the shown result of a finished XCP session. Sends nothing.
     XcpForget(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
@@ -967,6 +969,7 @@ impl TxEngine {
             TxCommand::XcpForget(probe) => self.xcp.forget(probe),
             TxCommand::XcpWrite(probe, request) => self.write_xcp(probe, request),
             TxCommand::XcpBlock(probe, request) => self.transfer_xcp(probe, request),
+            TxCommand::XcpPointer(probe, request) => self.read_xcp_pointer(probe, request),
             TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }

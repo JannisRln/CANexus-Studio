@@ -27,7 +27,7 @@ const MAX_QUEUED: usize = 16;
 /// Largest response of a Classic CAN session.
 const MAX_CTO: usize = 8;
 /// Most "busy" answers in a row before a read gives up.
-const MAX_BUSY: u8 = 50;
+pub(super) const MAX_BUSY: u8 = 50;
 
 /// Elements to write with their values, in ascending order.
 pub(crate) type Changes = Arc<[(u32, RawValue)]>;
@@ -100,7 +100,8 @@ pub(super) struct Transfers {
     job: Option<Job>,
     /// A command of `job` is on its way.
     outstanding: bool,
-    /// The last command belonged to a block, so a due poll goes first.
+    /// The last command belonged to a block or pointer, so a due poll goes
+    /// first.
     turn_used: bool,
 }
 
@@ -261,6 +262,10 @@ impl Pending {
     /// Whether a block may send before the next due poll.
     pub(super) fn block_turn(&self) -> bool {
         !self.transfers.turn_used
+    }
+
+    pub(super) fn take_turn(&mut self) {
+        self.transfers.turn_used = true;
     }
 
     pub(super) fn give_turn(&mut self) {

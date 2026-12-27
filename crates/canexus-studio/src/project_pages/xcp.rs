@@ -15,6 +15,9 @@ mod link;
 mod link_check;
 mod measure;
 pub(crate) mod parameter_sets;
+mod picker;
+mod pointer;
+mod pointers;
 mod resolution;
 mod routes;
 mod signal_list;
@@ -59,8 +62,9 @@ use crate::{capture::Snapshot, project_ui::ProjectUi};
 pub(crate) use array::ArrayView;
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{
-    EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray,
+    EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray, ShownPointer,
 };
+pub(crate) use pointer::PointerView;
 pub(crate) use routes::Routes;
 pub(crate) use signal_list::{
     is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,

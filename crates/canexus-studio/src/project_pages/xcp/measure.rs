@@ -24,7 +24,7 @@ use canexus_core::{
     event::ChannelId,
     measurement::xcp::XcpSignalKey,
     xcp::{
-        calibration::{WriteBlock, MAX_BLOCKS},
+        calibration::{WriteBlock, MAX_BLOCKS, MAX_POINTERS},
         daq::ListSpec,
         scalar::ElementMap,
     },
@@ -39,7 +39,7 @@ use eframe::egui;
 use super::{
     artifact_index, blocks, calibration,
     dynamic::{self, Build},
-    limits, parameter_sets, routes, signal_list, Selection, MAX_SELECTIONS,
+    limits, parameter_sets, pointers, routes, signal_list, Selection, MAX_SELECTIONS,
 };
 use crate::{
     capture::TxLink,
@@ -77,6 +77,8 @@ struct Sent {
     access: calibration::Access,
     /// Arrays of the plan and what the firmware says about them.
     blocks: blocks::Facts,
+    /// Pointers of the plan and what the firmware says about them.
+    pointers: pointers::Facts,
 }
 
 impl Sent {
@@ -85,6 +87,7 @@ impl Sent {
             signals: self.signals.clone(),
             events: self.events.clone(),
             blocks: self.blocks.iter().map(|(key, _)| key.clone()).collect(),
+            pointers: self.pointers.iter().map(|(key, _)| key.clone()).collect(),
         }
     }
 }
@@ -104,12 +107,51 @@ fn settled<T: PartialEq>(pending: &mut Option<(T, Instant)>, wanted: T, now: Ins
     }
 }
 
-/// Signals, event channels and arrays a restart would use.
+/// Signals, event channels, arrays and pointers a restart would use.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Wanted {
     signals: Vec<XcpSignalKey>,
     events: Vec<Option<u16>>,
     blocks: Vec<Selection>,
+    pointers: Vec<Selection>,
+}
+
+impl Wanted {
+    fn counts(&self) -> Counts {
+        Counts {
+            signals: self.signals.len(),
+            arrays: self.blocks.len(),
+            pointers: self.pointers.len(),
+        }
+    }
+}
+
+/// How much of one ECU is measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    signals: usize,
+    arrays: usize,
+    pointers: usize,
+}
+
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts = [
+            (self.signals, "signal"),
+            (self.arrays, "array"),
+            (self.pointers, "pointer"),
+        ];
+        let named: Vec<_> = parts
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, noun)| format!("{count} {noun}{}", if count == 1 { "" } else { "s" }))
+            .collect();
+        if named.is_empty() {
+            f.write_str("0 signals")
+        } else {
+            f.write_str(&named.join(", "))
+        }
+    }
 }
 
 /// Why an ECU cannot measure yet; shown with a pointer to the setup.
@@ -234,8 +276,7 @@ enum View {
     Preparing,
     Connecting(&'static str),
     Measuring {
-        signals: usize,
-        arrays: usize,
+        counts: Counts,
         packets: u64,
         changed: bool,
         /// No identity check is configured for this ECU.
@@ -264,6 +305,10 @@ pub(crate) struct EcuMeasurements {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ShownArray(pub(super) Selection);
 
+/// A pointer shown in an XCP Pointer widget.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShownPointer(pub(super) Selection);
+
 /// Inputs of one update.
 pub(crate) struct Inputs<'a> {
     pub(crate) project: &'a ProjectUi,
@@ -271,6 +316,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) shown: Vec<XcpSignalKey>,
     /// Arrays shown in the project's XCP Array widgets.
     pub(crate) blocks: Vec<ShownArray>,
+    /// Pointers shown in the project's XCP Pointer widgets.
+    pub(crate) pointers: Vec<ShownPointer>,
     pub(crate) tx: Option<&'a TxLink>,
     /// Capture generation (snapshot epoch); 0 when not capturing.
     pub(crate) generation: u64,
@@ -312,12 +359,10 @@ fn use_staged_rates(definitions: &mut [EcuDefinition], staged: Vec<EcuDefinition
 /// Checks the ECU definition and collects its shown signals.
 fn assess(
     definition: &EcuDefinition,
-    project: &ProjectUi,
-    shown: &[XcpSignalKey],
-    arrays: &[ShownArray],
-    generation: u64,
+    inputs: &Inputs<'_>,
     unreadable: &mut Unreadable,
 ) -> Result<Ready, Blocker> {
+    let (project, shown) = (inputs.project, &inputs.shown);
     let setup = |text: &str| Blocker::Setup(text.to_owned());
     let opened = project
         .open_project()
@@ -347,16 +392,25 @@ fn assess(
         keys.dedup();
         keys
     };
-    let mut blocks: Vec<Selection> = Vec::new();
-    for ShownArray(array) in arrays {
-        if array.ecu.as_deref() == Some(definition.id.as_str())
-            && blocks.len() < MAX_BLOCKS
-            && !blocks.contains(array)
-        {
-            blocks.push(array.clone());
+    let of_ecu = |shown: &mut dyn Iterator<Item = &Selection>, most: usize| {
+        let mut found: Vec<Selection> = Vec::new();
+        for selection in shown {
+            if selection.ecu.as_deref() == Some(definition.id.as_str())
+                && found.len() < most
+                && !found.contains(selection)
+            {
+                found.push(selection.clone());
+            }
         }
-    }
-    if signals.is_empty() && blocks.is_empty() {
+        found
+    };
+    let blocks = of_ecu(&mut inputs.blocks.iter().map(|shown| &shown.0), MAX_BLOCKS);
+    let pointers = of_ecu(
+        &mut inputs.pointers.iter().map(|shown| &shown.0),
+        MAX_POINTERS,
+    );
+    let on_request = !blocks.is_empty() || !pointers.is_empty();
+    if signals.is_empty() && !on_request {
         let other = shown
             .iter()
             .any(|key| key.ecu().map(|ecu| ecu.as_str()) == Some(definition.id.as_str()));
@@ -380,7 +434,7 @@ fn assess(
     let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
     unreadable.check(revision, &mapping);
     signals.retain(|key| !unreadable.contains(key));
-    if signals.is_empty() && blocks.is_empty() {
+    if signals.is_empty() && !on_request {
         return Err(setup(
             "The shown variables are outside the readable address ranges. Add their range in the ECU setup.",
         ));
@@ -427,7 +481,7 @@ fn assess(
     let route = Probe {
         mode,
         identity: Some(identity),
-        generation,
+        generation: inputs.generation,
         source: crate::capture::SOURCE,
         channel,
         master,
@@ -453,6 +507,7 @@ fn assess(
             ieee: definition.daq.ieee754,
             events,
             blocks,
+            pointers,
         },
         channel,
         signals,
@@ -486,6 +541,7 @@ impl EcuMeasurements {
             };
             calibration::reset();
             blocks::reset();
+            pointers::reset();
         }
         let read = |catalog: &canexus_project::objects::Catalog| -> Vec<EcuDefinition> {
             xcp_ecu::ecu_definitions(catalog)
@@ -557,7 +613,7 @@ impl EcuMeasurements {
     }
 
     /// Publishes which variables can be written now and exchanges the writes
-    /// of the Calibration Table and the arrays with the capture worker.
+    /// of the Calibration Table, the arrays and the pointers with the capture worker.
     fn sync_writes(&self, ctx: &egui::Context, link: Option<&TxLink>) {
         let sessions = self
             .measuring()
@@ -587,7 +643,21 @@ impl EcuMeasurements {
                 .send(TxCommand::XcpBlock(probe, request))
                 .map_err(|_| "The capture worker is busy")
         });
-        if waiting || transferring {
+        let sessions: Vec<_> = self
+            .measuring()
+            .map(|(ecu, sent)| pointers::Session {
+                ecu: ecu.clone(),
+                probe: sent.probe,
+                plan: sent.plan,
+                pointers: Arc::clone(&sent.pointers),
+            })
+            .collect();
+        let reading = pointers::sync(&sessions, status.as_ref(), |probe, request| {
+            link.ok_or("The measurement is not running")?
+                .send(TxCommand::XcpPointer(probe, request))
+                .map_err(|_| "The capture worker is busy")
+        });
+        if waiting || transferring || reading {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -729,10 +799,7 @@ impl EcuMeasurements {
     ) -> View {
         let ready = assess(
             definition,
-            inputs.project,
-            &inputs.shown,
-            &inputs.blocks,
-            inputs.generation,
+            inputs,
             &mut ecu.unreadable,
         )
         .map_err(
@@ -780,6 +847,7 @@ impl EcuMeasurements {
                             signals: ready.signals,
                             events: ready.key.events,
                             blocks: ready.key.blocks,
+                            pointers: ready.key.pointers,
                         })
                         .unwrap_or_default();
                     let changed = wanted != running;
@@ -790,8 +858,7 @@ impl EcuMeasurements {
                         Self::end(ecu, link);
                     }
                     View::Measuring {
-                        signals: running.signals.len(),
-                        arrays: running.blocks.len(),
+                        counts: running.counts(),
                         packets: *packets,
                         changed,
                         unverified: definition.identity == xcp_ecu::IdentityContract::None,
@@ -853,7 +920,14 @@ impl EcuMeasurements {
         if !wanted {
             return match &ecu.note {
                 Some(note) => View::Failed(note.clone()),
-                None => View::Startable(content(ready.signals.len(), ready.key.blocks.len())),
+                None => View::Startable(
+                    Counts {
+                        signals: ready.signals.len(),
+                        arrays: ready.key.blocks.len(),
+                        pointers: ready.key.pointers.len(),
+                    }
+                    .to_string(),
+                ),
             };
         }
         let channel = ready.channel.get();
@@ -928,6 +1002,13 @@ impl EcuMeasurements {
             .zip(plan.blocks())
             .map(|(key, block)| (key, block.clone().map_err(|error| error.to_string())))
             .collect();
+        let pointers = ready
+            .key
+            .pointers
+            .into_iter()
+            .zip(plan.pointers())
+            .map(|(key, pointer)| (key, pointer.clone().map_err(|error| error.to_string())))
+            .collect();
         match link.send(TxCommand::XcpDynamic(probe, plan)) {
             Ok(()) => {
                 ecu.sent = Some(Sent {
@@ -937,6 +1018,7 @@ impl EcuMeasurements {
                     plan: id,
                     access,
                     blocks,
+                    pointers,
                 });
                 ecu.note = None;
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1035,26 +1117,6 @@ enum Action {
     Setup(String),
 }
 
-/// What a session serves, in words.
-fn content(signals: usize, arrays: usize) -> String {
-    let signals = match signals {
-        0 if arrays > 0 => return format!("{arrays} {}", plural(arrays, "array")),
-        n => format!("{n} {}", plural(n, "signal")),
-    };
-    match arrays {
-        0 => signals,
-        n => format!("{signals}, {n} {}", plural(n, "array")),
-    }
-}
-
-fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        noun.to_owned()
-    } else {
-        format!("{noun}s")
-    }
-}
-
 /// Short status bar text of one ECU.
 fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
     match view {
@@ -1090,50 +1152,36 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
             format!("{id} · {step}"),
         ),
         View::Measuring {
-            signals,
-            arrays,
+            counts,
             changed: true,
             ..
         } => (
             StatusKind::Warning,
             ToolbarIcon::Pulse,
-            format!(
-                "{id} · DAQ {} · changes pending",
-                content(*signals, *arrays)
-            ),
+            format!("{id} · DAQ {} · changes pending", counts),
         ),
         View::Measuring {
-            signals,
-            arrays,
+            counts,
             unverified: true,
             ..
         } => (
             StatusKind::Warning,
             ToolbarIcon::Pulse,
-            format!(
-                "{id} · DAQ {} · identity unchecked",
-                content(*signals, *arrays)
-            ),
+            format!("{id} · DAQ {} · identity unchecked", counts),
         ),
         View::Measuring {
-            signals,
-            arrays,
+            counts,
             unreadable: 1..,
             ..
         } => (
             StatusKind::Warning,
             ToolbarIcon::Pulse,
-            format!(
-                "{id} · DAQ {} · some not readable",
-                content(*signals, *arrays)
-            ),
+            format!("{id} · DAQ {} · some not readable", counts),
         ),
-        View::Measuring {
-            signals, arrays, ..
-        } => (
+        View::Measuring { counts, .. } => (
             StatusKind::Success,
             ToolbarIcon::Pulse,
-            format!("{id} · DAQ {}", content(*signals, *arrays)),
+            format!("{id} · DAQ {}", counts),
         ),
         View::Waiting(text) => (
             StatusKind::Warning,
@@ -1162,17 +1210,13 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
         View::Preparing => "Checking the ELF and the address map…".to_owned(),
         View::Connecting(step) => format!("{step}…"),
         View::Measuring {
-            signals,
-            arrays,
+            counts,
             packets,
             changed,
             unverified,
             unreadable: _,
         } => {
-            let mut text = format!(
-                "Measuring {} · {packets} packets.",
-                content(*signals, *arrays)
-            );
+            let mut text = format!("Measuring {} · {packets} packets.", counts);
             if *changed {
                 text.push_str(match definition.daq.start {
                     DaqStart::WithMeasurement => {
@@ -1396,11 +1440,14 @@ mod tests {
             assert_ne!(kind, StatusKind::Success, "{text}");
             assert!(text.starts_with("motor"));
         }
+        let signals = Counts {
+            signals: 3,
+            ..Counts::default()
+        };
         let (kind, _, text) = summary(
             "motor",
             &View::Measuring {
-                signals: 3,
-                arrays: 0,
+                counts: signals,
                 packets: 1,
                 changed: false,
                 unverified: false,
@@ -1412,8 +1459,7 @@ mod tests {
         let (kind, _, text) = summary(
             "motor",
             &View::Measuring {
-                signals: 3,
-                arrays: 0,
+                counts: signals,
                 packets: 1,
                 changed: false,
                 unverified: true,
@@ -1426,7 +1472,16 @@ mod tests {
             "unchecked identity is never plain success"
         );
         assert!(text.ends_with("identity unchecked"));
-        assert_eq!(content(1, 2), "1 signal, 2 arrays");
-        assert_eq!(content(0, 1), "1 array");
+        let text = |signals, arrays, pointers| {
+            Counts {
+                signals,
+                arrays,
+                pointers,
+            }
+            .to_string()
+        };
+        assert_eq!(text(1, 2, 1), "1 signal, 2 arrays, 1 pointer");
+        assert_eq!(text(0, 1, 0), "1 array");
+        assert_eq!(text(0, 0, 0), "0 signals");
     }
 }

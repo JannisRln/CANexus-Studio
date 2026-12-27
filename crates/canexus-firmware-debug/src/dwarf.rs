@@ -125,6 +125,11 @@ pub enum Kind {
     Other(u16),
 }
 
+impl Kind {
+    /// Type of a function, as a pointer to it refers to.
+    pub const SUBROUTINE: Self = Self::Other(gimli::DW_TAG_subroutine_type.0);
+}
+
 fn kind(tag: gimli::DwTag) -> Kind {
     match tag {
         gimli::DW_TAG_compile_unit => Kind::CompilationUnit,
@@ -856,6 +861,50 @@ impl<'a> Catalog<'a> {
             }
         }
         Err(ResolveError::ReferenceCycleOrLimit)
+    }
+
+    /// Readable name of a type, for example `Node *` or `unnamed struct`.
+    /// Qualifiers are left out and a missing type is `void`. It is only for
+    /// display and never identifies a type.
+    #[must_use]
+    pub fn type_label(&self, reference: Fact<DieId>) -> String {
+        let mut reference = reference;
+        let mut signs = String::new();
+        let label = |name: &str, signs: &str| {
+            if signs.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} {}", signs.chars().rev().collect::<String>())
+            }
+        };
+        for _ in 0..16 {
+            let id = match reference {
+                Fact::Value(id) => id,
+                Fact::Missing => return label("void", &signs),
+                Fact::Unsupported => break,
+            };
+            let Some(node) = self.get(id) else { break };
+            match node.kind {
+                Kind::Const | Kind::Volatile | Kind::Restrict => {}
+                Kind::Pointer => signs.push('*'),
+                Kind::Reference => signs.push('&'),
+                kind => {
+                    let name = match (node.name, kind) {
+                        (Some(name), _) => String::from_utf8_lossy(name),
+                        (None, Kind::Structure) => "unnamed struct".into(),
+                        (None, Kind::Class) => "unnamed class".into(),
+                        (None, Kind::Union) => "unnamed union".into(),
+                        (None, Kind::Enumeration) => "unnamed enum".into(),
+                        (None, Kind::Array) => "array".into(),
+                        (None, Kind::SUBROUTINE) => "function".into(),
+                        _ => break,
+                    };
+                    return label(&name, &signs);
+                }
+            }
+            reference = node.type_ref;
+        }
+        label("unknown", &signs)
     }
 
     /// Returns a supported type's target byte size, including packed arrays

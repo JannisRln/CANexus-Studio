@@ -17,7 +17,12 @@ use super::{
 };
 
 mod block;
+mod pointer;
 pub use block::{BlockError, PreparedBlock, MAX_BLOCKS, MAX_BLOCK_ELEMENTS};
+pub use pointer::{
+    Content, Field, ObjectType, Opaque, Pointee, PointerError, PointerFault, PointerRead,
+    PointerResult, PreparedPointer, MAX_FIELDS, MAX_HOPS, MAX_POINTERS,
+};
 
 const MAX_MAPS: usize = 256;
 
@@ -203,6 +208,8 @@ pub struct PreparedDaq {
     polled: Vec<u64>,
     /// Arrays and data blocks read and written next to the targets.
     blocks: Vec<Result<PreparedBlock, BlockError>>,
+    /// Pointers read on request next to the targets.
+    pointers: Vec<Result<std::sync::Arc<PreparedPointer>, PointerError>>,
     token: std::sync::Arc<()>,
 }
 
@@ -828,6 +835,7 @@ impl<'a> CalibrationSession<'a> {
             targets: self.daq_targets(signals, None)?,
             polled: Vec::new(),
             blocks: Vec::new(),
+            pointers: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -835,7 +843,7 @@ impl<'a> CalibrationSession<'a> {
     /// Like [`Self::prepare_daq`] with an explicit identity mode. `artifact`
     /// must be the exact bytes this session was created from; an EPK is
     /// captured from its read-only loadable segments. Without signals the plan
-    /// serves only its blocks ([`PreparedDaq::with_blocks`]).
+    /// serves only its blocks and pointers ([`PreparedDaq::with_blocks`]).
     pub fn prepare_daq_with(
         &self,
         signals: &[super::dynamic_daq::Signal<'_>],
@@ -901,6 +909,7 @@ impl<'a> CalibrationSession<'a> {
             writes,
             polled: Vec::new(),
             blocks: Vec::new(),
+            pointers: Vec::new(),
             token: std::sync::Arc::new(()),
         })
     }
@@ -1331,6 +1340,7 @@ mod prepared_tests {
             })],
             polled: Vec::new(),
             blocks: Vec::new(),
+            pointers: Vec::new(),
             token: std::sync::Arc::new(()),
         }
     }

@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-044 / DEV-025 / DEV-029 — Read and resolve pointers over XCP (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: read and resolve pointers over XCP); branch `claude/amazing-goodall-pdsv69`; base `26036d30`. Owned scope: `canexus-core/src/xcp/calibration/pointer.rs`, `send_engine/xcp/pointer.rs`, `project_pages/xcp/{pointer,pointers,picker}.rs` (all new), pointer search in `canexus-signal-engine`, demo firmware. REQ-ELF-006/007, REQ-XCP-ELF-009; [DEV-DEC-099](DECISIONS.md).
+- Implemented: the widget [XCP Pointer](xcp-daq-workspace-ui.md#xcp-pointer) shows the types behind a pointer from the firmware, reads its value or the object behind it on request, and follows one pointer per click. Every address is checked before it is used, and the pointers are read again after the object.
+- Changed: the symbol index calls a pointer by its type, for example `fault_entry_t *`, and finds pointers (cache format 5, older caches are rebuilt). The demo firmware has pointers behind its arrays; the addresses of the other variables are the same (demo project version 9). XCP Array and XCP Pointer share one window to choose a variable.
+- Limits: one element of a pointed-to array, no 64-bit pointers and 8-byte values on Classic CAN, no live reading, types only declared in the unit of the variable are not followed ([all limits](xcp-daq-workspace-ui.md#xcp-pointer)).
+- Tests: 13 in `canexus-core/tests/xcp_pointer.rs` against the demo ELF and the simulated ECU (separate reads, whole values, null, misaligned, outside the ranges, function, changed during the read, cyclic list, moved ranges, identity, limits), one for big-endian targets, `pointers_are_read_on_request` through the capture worker, five for the state, three for the widget, one for the search. The search tests compare the pointer filter with the reference.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3232 passed, 0 failed, 71 ignored (benchmarks not completed). The widget was used in the app under Xvfb with the simulated ECU: choose, read, follow to the end of the list, go back, function pointer, stop.
+- Open: CI, Windows, a real ECU, big-endian and 64-bit targets in the app.
+
 ## DEV-046 / DEV-025 — J1939 Network Explorer and Diagnostics widgets (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4f5df633`. Owned scope: `canexus-core/src/protocol_plugin/j1939/network.rs` (new) and the address changes in `j1939.rs`, `j1939_widgets.rs` (new), `j1939_transport.rs`, the catalog entries in `project_pages.rs`. Work package B and the shared monitor of A; REQ-J1939-007 (partial); [DEV-DEC-096](DECISIONS.md).

@@ -36,7 +36,8 @@ use super::{
     limits,
     measure::ShownArray,
     parameter_sets::Cells,
-    variable_search::{searchable_ecus, VariableSearch},
+    picker::{Picker, What},
+    symbol_index::Access,
     Selection,
 };
 use crate::{
@@ -53,6 +54,15 @@ use values::Operation;
 const MAX_CHART_WIDTH: f32 = 800.0;
 /// Height that leaves room for some rows below the chart.
 const MIN_CHART_ROOM: f32 = 270.0;
+
+/// What the picker of this widget offers.
+const ARRAYS: What = What {
+    access: Access::Aggregate,
+    title: "Choose array",
+    hint: "Name or path of an array or structure",
+    search: "Search arrays",
+    none: "No arrays or structures match.",
+};
 
 /// Period of the live view.
 const LIVE: Duration = Duration::from_secs(1);
@@ -136,7 +146,7 @@ impl ArrayView {
             );
             ui.vertical_centered(|ui| {
                 if ds::button(ui, ButtonKind::Primary, "Choose array…", true).clicked() {
-                    runtime.picker = Some(Picker::new(project, None));
+                    runtime.picker = Some(Picker::new(project, &ARRAYS, None));
                 }
             });
             return;
@@ -258,7 +268,7 @@ impl ArrayView {
                 .on_hover_text("Choose another array")
                 .clicked()
             {
-                runtime.picker = Some(Picker::new(project, key.ecu.clone()));
+                runtime.picker = Some(Picker::new(project, &ARRAYS, key.ecu.clone()));
             }
             ui.separator();
             let idle = block.online && !block.busy();
@@ -860,146 +870,6 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
     let clicked = response.clicked();
     response.on_hover_text_at_pointer(text);
     clicked.then_some(index)
-}
-
-/// Search for the array to show.
-#[derive(Debug)]
-struct Picker {
-    query: String,
-    search: VariableSearch,
-    focus: bool,
-}
-
-impl Picker {
-    fn new(project: &ProjectUi, ecu: Option<String>) -> Self {
-        let ecus = searchable_ecus(project);
-        let mut search = VariableSearch::for_aggregates();
-        search.set_ecu(
-            ecu.filter(|id| ecus.iter().any(|known| known.id == *id))
-                .or_else(|| Some(ecus.first()?.id.clone())),
-        );
-        Self {
-            query: String::new(),
-            search,
-            focus: true,
-        }
-    }
-
-    /// Whether the window stays open, and the chosen array.
-    fn show(
-        &mut self,
-        ctx: &egui::Context,
-        id: egui::Id,
-        project: &ProjectUi,
-    ) -> (bool, Option<Selection>) {
-        self.search.update(project, ctx, &self.query);
-        let mut open = true;
-        let mut close = false;
-        let mut chosen = None;
-        egui::Window::new("Choose array")
-            .id(id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .default_size([520.0, 440.0])
-            .min_height(280.0)
-            .show(ctx, |ui| {
-                design_system::native_scope(ui, |ui| {
-                    chosen = self.contents(ui, project);
-                    ui.separator();
-                    close = ds::button(ui, ButtonKind::Secondary, "Close", true).clicked()
-                        || ui.input(|input| input.key_pressed(egui::Key::Escape));
-                });
-            });
-        (open && !close, chosen)
-    }
-
-    fn contents(&mut self, ui: &mut egui::Ui, project: &ProjectUi) -> Option<Selection> {
-        let ecus = searchable_ecus(project);
-        if ecus.is_empty() {
-            ds::empty_state(
-                ui,
-                "Add an ECU with an ELF file in Measurement setup › ECUs first.",
-            );
-            return None;
-        }
-        if ecus.len() > 1 {
-            let mut chosen = self.search.ecu().map(str::to_owned);
-            let current = ecus
-                .iter()
-                .find(|ecu| Some(&ecu.id) == chosen.as_ref())
-                .map(|ecu| ecu.label.clone())
-                .unwrap_or_default();
-            ds::combo(ui, "array-ecu", "ECU", &current, |ui| {
-                for ecu in &ecus {
-                    ui.selectable_value(&mut chosen, Some(ecu.id.clone()), &ecu.label);
-                }
-            });
-            self.search.set_ecu(chosen);
-        }
-        let response = ui.add(
-            ds::line_edit(&mut self.query)
-                .hint_text("Name or path of an array or structure")
-                .desired_width(f32::INFINITY),
-        );
-        response.clone().accessible_name("Search arrays");
-        if std::mem::take(&mut self.focus) {
-            response.request_focus();
-        }
-        if let Some(message) = &self.search.message {
-            ds::status(ui, StatusKind::Error, message);
-        }
-        if self.search.busy() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Searching the firmware…");
-            });
-        }
-        let found = self.search.aggregates();
-        if found.is_empty() {
-            if !self.search.busy() && self.search.message.is_none() {
-                ds::empty_state(ui, "No arrays or structures match.");
-            }
-            return None;
-        }
-        if self.search.total() > found.len() {
-            ui.weak(format!(
-                "Showing {} of {} matches. Refine the search for more.",
-                found.len(),
-                self.search.total()
-            ));
-        }
-        let mut chosen = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height((ui.available_height() - 44.0).max(80.0))
-            .show(ui, |ui| {
-                for (path, ty, selection) in found {
-                    ui.horizontal(|ui| {
-                        let button =
-                            ds::button(ui, ButtonKind::Secondary, "Show", selection.is_ok());
-                        button.clone().accessible_name(format!("Show {path}"));
-                        match selection {
-                            Ok(selection) => {
-                                if button.clicked() {
-                                    chosen = Some(selection);
-                                }
-                            }
-                            Err(reason) => {
-                                button.on_disabled_hover_text(reason);
-                            }
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(&path);
-                            ui.small(&ty);
-                        });
-                    });
-                }
-            });
-        chosen
-    }
 }
 
 #[cfg(test)]

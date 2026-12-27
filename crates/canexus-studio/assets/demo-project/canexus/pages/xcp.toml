@@ -42,6 +42,13 @@ title = "Ignition Map"
 configuration_version = 1
 configuration = "{\"array\":{\"root\":\"cal_ignition_map_ddeg\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"ecu\":\"demo_ecu\"},\"heat\":true}"
 
+[[page.widgets]]
+id = "8d1b5e07-4c92-4f3a-b6e8-0a7f2c9d3e15"
+type = "builtin.xcp.pointer"
+title = "Fault List"
+configuration_version = 1
+configuration = "{\"pointer\":{\"root\":\"fault_list\",\"unit\":\"demo_ecu.c\",\"scope\":[],\"ecu\":\"demo_ecu\"}}"
+
 [[page.nodes]]
 id = "root"
 kind = "split"
@@ -84,4 +91,4 @@ widgets = ["7c3e9a15-2f84-4d6b-a0e7-58b1c4d29f63"]
 [[page.nodes]]
 id = "calibration"
 kind = "tabs"
-widgets = ["e2a47c58-91d3-4b0f-8c6a-1f7d5b3e9a24", "3f61c8d2-7b05-4e9a-9d14-6a2c0e8b57f1"]
+widgets = ["e2a47c58-91d3-4b0f-8c6a-1f7d5b3e9a24", "3f61c8d2-7b05-4e9a-9d14-6a2c0e8b57f1", "8d1b5e07-4c92-4f3a-b6e8-0a7f2c9d3e15"]

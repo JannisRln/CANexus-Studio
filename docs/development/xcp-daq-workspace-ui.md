@@ -162,6 +162,40 @@ up to 16,384 elements each are supported. Rows and columns are the dimensions
 in the firmware; axes and units are not known. Choosing another array restarts
 the XCP session of the ECU, which leaves a short gap in its signals.
 
+## XCP Pointer
+
+Widgets > XCP > XCP Pointer (kind `builtin.xcp.pointer`, DEV-DEC-099). It shows
+where a pointer of an ECU points to and what is there. The demo project
+contains one for `fault_list`, next to the Ignition Map; `active_gear` changes
+while the vehicle drives, `knock_map` is null and `idle_hook` points to a
+function.
+
+1. **Choose pointer** searches the pointers in the ECU's firmware.
+2. Start the measurement (F9). The type and its fields come from the firmware
+   and are shown before anything is read. A pointer needs no measured signal.
+3. **Read pointer** reads only the address and names the variable or function
+   that is there. **Read target** also reads the object behind it.
+4. **Follow** on a pointer inside the object goes one step further and reads
+   that object. The line above the values shows the way; a click goes back.
+
+Nothing is read by itself, and nothing behind a pointer is written or measured
+with DAQ. Every request starts at the variable again. Before an address is used,
+it must be not null, aligned for its type, and completely inside the ECU's
+address ranges. After the object, the pointers are read again; if one changed
+meanwhile, no values are shown. Values are therefore from one moment, with
+their age, and not live.
+
+An address in a pointer is one of the program, as in the ELF. The address ranges
+of the ECU setup translate it, so they must also cover what is pointed to.
+
+Limits: up to 16 pointers per ECU, 16 steps, and the first 256 values of an
+object. C does not say how many elements a pointer to an array has, so one is
+shown. On Classic CAN, 64-bit pointers cannot be read and 8-byte values are
+listed without a value, because they need two reads. A type that is only
+declared in the unit of the variable, `void *` and functions are not followed.
+Members of C++ base classes are not listed. Choosing another pointer restarts
+the running measurement, as for arrays.
+
 ## Remaining production gates
 
 Concurrent multi-ECU sessions, automatic event enumeration, multiple

@@ -38,8 +38,8 @@ pub(crate) struct Variable {
 #[derive(Debug, Default)]
 pub(crate) struct VariableSearch {
     ecu: Option<String>,
-    /// Search arrays and structures instead of single values.
-    aggregates: bool,
+    /// Search variables of this kind as a whole instead of single values.
+    whole: Option<Access>,
     /// Query of the shown results (or of the running job).
     searched: Option<(String, String)>,
     job: Option<Job>,
@@ -73,11 +73,11 @@ pub(crate) fn searchable_ecus(project: &ProjectUi) -> Vec<SearchableEcu> {
 }
 
 impl VariableSearch {
-    /// A search for arrays and structures. Unlike single values, they are
-    /// listed without a query too.
-    pub(super) fn for_aggregates() -> Self {
+    /// A search for arrays and structures or for pointers. Unlike single
+    /// values, they are listed without a query too.
+    pub(super) fn for_whole(access: Access) -> Self {
         Self {
-            aggregates: true,
+            whole: Some(access),
             ..Self::default()
         }
     }
@@ -92,7 +92,7 @@ impl VariableSearch {
         if self.ecu != ecu {
             *self = Self {
                 ecu,
-                aggregates: self.aggregates,
+                whole: self.whole,
                 ..Self::default()
             };
         }
@@ -116,7 +116,7 @@ impl VariableSearch {
             return;
         };
         let query = query.trim();
-        if query.is_empty() && !self.aggregates {
+        if query.is_empty() && self.whole.is_none() {
             self.page = None;
             self.searched = None;
             self.message = None;
@@ -155,11 +155,7 @@ impl VariableSearch {
             filter: query.to_owned(),
             view: View {
                 tree: Some(false),
-                access: if self.aggregates {
-                    Access::Aggregate
-                } else {
-                    Access::Scalar
-                },
+                access: self.whole.unwrap_or(Access::Scalar),
                 ecu: Some(ecu.id.clone()),
                 ..View::default()
             },
@@ -217,9 +213,9 @@ impl VariableSearch {
         self.page.as_ref().map_or(0, |page| page.total)
     }
 
-    /// The shown arrays and structures: path, type and what to show, or why
+    /// The shown variables of [`Self::for_whole`]: path, type and what to show, or why
     /// that is not possible.
-    pub(super) fn aggregates(&self) -> Vec<(String, String, Result<Selection, &'static str>)> {
+    pub(super) fn whole(&self) -> Vec<(String, String, Result<Selection, &'static str>)> {
         let Some(page) = &self.page else {
             return Vec::new();
         };
@@ -373,5 +369,31 @@ mod tests {
         variables.update(&project, &egui::Context::default(), "lambda");
         assert!(variables.results(&project).is_empty());
         assert!(!variables.busy());
+    }
+
+    #[test]
+    fn pointers_are_listed_with_what_they_point_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = open_demo(dir.path());
+        let mut pointers = VariableSearch::for_whole(Access::Pointer);
+        pointers.set_ecu(Some("demo_ecu".into()));
+        search(&mut pointers, &project, "");
+        let mut found: Vec<_> = pointers
+            .whole()
+            .into_iter()
+            .filter(|(path, ..)| !path.contains('['))
+            .map(|(path, ty, selection)| (path, ty, selection.is_ok()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("active_gear", "gear_data_t *"),
+                ("fault_list", "fault_entry_t *"),
+                ("idle_hook", "function *"),
+                ("knock_map", "uint16_t *"),
+            ]
+            .map(|(path, ty)| (path.to_owned(), ty.to_owned(), true))
+        );
     }
 }

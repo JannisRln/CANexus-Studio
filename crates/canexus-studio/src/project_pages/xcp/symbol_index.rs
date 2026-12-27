@@ -57,6 +57,8 @@ pub(super) enum Access {
     Mutable,
     /// Arrays and structures, for the XCP Array widget.
     Aggregate,
+    /// Pointers, for the XCP Pointer widget.
+    Pointer,
 }
 
 impl From<Access> for engine::Access {
@@ -67,6 +69,7 @@ impl From<Access> for engine::Access {
             Access::Scalar => Self::Scalar,
             Access::Mutable => Self::Mutable,
             Access::Aggregate => Self::Aggregate,
+            Access::Pointer => Self::Pointer,
         }
     }
 }

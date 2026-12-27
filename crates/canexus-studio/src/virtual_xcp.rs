@@ -45,9 +45,10 @@ pub(crate) const EVENT_PERIODS_MS: &[u8] = &[10, 100, 1];
 /// Most DAQ event periods served per worker pass after a stall.
 const MAX_EVENTS_PER_PASS: usize = 4;
 
-/// Data scratchpad RAM (DSPR0) of the demo firmware (`.data` and `.bss`).
+/// Data scratchpad RAM (DSPR0) of the demo firmware (`.data`, `.bss`,
+/// calibration arrays and pointers).
 pub(crate) const RAM_BASE: u32 = 0x7000_0000;
-pub(crate) const RAM_LEN: usize = 0xA0;
+pub(crate) const RAM_LEN: usize = 0x104;
 /// Program flash with code, `cal_idle_rpm` and the EPK.
 const FLASH_BASE: u32 = 0x8000_0000;
 const FLASH_LEN: usize = 0x34;
@@ -79,6 +80,26 @@ const IGNITION_MAP_DDEG: [[i16; 8]; 6] = [
 ];
 const CAL_INJECTOR_TRIM: u32 = 0x7000_0090;
 const INJECTOR_TRIM: [f32; 4] = [1.0, 0.98, 1.015, 1.0];
+/// Linked list of faults and the pointer to its first entry.
+const FAULT_MEMORY: u32 = 0x7000_00a0;
+const FAULT_ENTRY_LEN: u32 = 12;
+const FAULT_LIST: u32 = 0x7000_00c4;
+/// Data of every gear and the pointer to that of the engaged one.
+const GEAR_TABLE: u32 = 0x7000_00c8;
+const GEAR_DATA_LEN: u32 = 8;
+const GEARS: [(f32, u16, u16); 6] = [
+    (0.0, 0, 0),
+    (3.82, 3200, 0),
+    (2.20, 3000, 1400),
+    (1.52, 2900, 1500),
+    (1.22, 2800, 1600),
+    (1.02, 0, 1700),
+];
+const ACTIVE_GEAR: u32 = 0x7000_00f8;
+/// A pointer this variant leaves null, and one to a function.
+const KNOCK_MAP: u32 = 0x7000_00fc;
+const IDLE_HOOK: u32 = 0x7000_0100;
+const START: u32 = 0x8000_0001;
 const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
 /// One simulated ECU and its CAN route.
@@ -130,7 +151,7 @@ impl VirtualXcpEcu {
             slave: CanId::standard(SLAVE_ID).ok_or("Invalid XCP slave ID")?,
         };
         ecu.sim.write(0, CAL_FAN_ON_TEMP_C, &95.0_f32.to_le_bytes());
-        for (address, bytes) in calibration_arrays() {
+        for (address, bytes) in calibration_arrays().into_iter().chain(pointer_data()) {
             ecu.sim.write(0, address, &bytes);
         }
         ecu.update(Duration::ZERO);
@@ -206,6 +227,8 @@ impl VirtualXcpEcu {
         sim.write(0, VEHICLE_SPEED_KMH, &state.speed.to_le_bytes());
         sim.write(0, TASK_COUNTER_10MS, &state.counter.to_le_bytes());
         sim.write(0, FAN_ACTIVE, &[u8::from(state.fan)]);
+        let gear = GEAR_TABLE + GEAR_DATA_LEN * u32::from(state.gear);
+        sim.write(0, ACTIVE_GEAR, &gear.to_le_bytes());
     }
 }
 
@@ -312,6 +335,43 @@ fn calibration_arrays() -> [(u32, Vec<u8>); 3] {
     ]
 }
 
+/// Address and initial content of the pointers and what they refer to.
+fn pointer_data() -> [(u32, Vec<u8>); 5] {
+    // Code, count, flags (active in bit 0, severity in bits 1 to 3), value.
+    let faults: [(u16, u8, u8, f32); 3] = [
+        (0x0117, 2, 1 | 3 << 1, 98.5),
+        (0x0562, 1, 1 << 1, 10.9),
+        (0x0300, 7, 5 << 1, 2250.0),
+    ];
+    let mut memory = Vec::new();
+    for (index, (code, count, flags, value)) in (1..).zip(faults) {
+        let next = if index == 3 {
+            0
+        } else {
+            FAULT_MEMORY + FAULT_ENTRY_LEN * index
+        };
+        memory.extend(code.to_le_bytes());
+        memory.extend([count, flags]);
+        memory.extend(value.to_le_bytes());
+        memory.extend(next.to_le_bytes());
+    }
+    let gears = GEARS
+        .iter()
+        .flat_map(|(ratio, up, down)| {
+            let [a, b, c, d] = ratio.to_le_bytes();
+            let ([e, f], [g, h]) = (up.to_le_bytes(), down.to_le_bytes());
+            [a, b, c, d, e, f, g, h]
+        })
+        .collect();
+    [
+        (FAULT_MEMORY, memory),
+        (FAULT_LIST, FAULT_MEMORY.to_le_bytes().into()),
+        (GEAR_TABLE, gears),
+        (KNOCK_MAP, vec![0; 4]),
+        (IDLE_HOOK, START.to_le_bytes().into()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,13 +392,20 @@ mod tests {
             (b"cal_boost_curve_hpa", CAL_BOOST_CURVE_HPA),
             (b"cal_ignition_map_ddeg", CAL_IGNITION_MAP_DDEG),
             (b"cal_injector_trim", CAL_INJECTOR_TRIM),
+            (b"fault_memory", FAULT_MEMORY),
+            (b"fault_list", FAULT_LIST),
+            (b"gear_table", GEAR_TABLE),
+            (b"active_gear", ACTIVE_GEAR),
+            (b"knock_map", KNOCK_MAP),
+            (b"idle_hook", IDLE_HOOK),
+            (b"_start", START),
         ] {
             let symbol = catalog.resolve(name).expect("demo symbol");
             assert_eq!(symbol.value, u64::from(address), "{name:?}");
         }
         assert!(u64::from(RAM_BASE) + RAM_LEN as u64 > u64::from(FAN_ACTIVE));
-        // The arrays start with the values the firmware has in its image.
-        for (address, bytes) in calibration_arrays() {
+        // They start with the values the firmware has in its image.
+        for (address, bytes) in calibration_arrays().into_iter().chain(pointer_data()) {
             assert!(address as usize + bytes.len() <= RAM_BASE as usize + RAM_LEN);
             assert!(
                 DEMO_ELF.windows(bytes.len()).any(|window| window == bytes),
@@ -804,6 +871,15 @@ mod tests {
                     })
                     .into(),
                 )
+                .with_pointers(session.prepare_pointers(
+                    &["fault_list", "active_gear", "idle_hook", "engine"].map(|name| SymbolKey {
+                        root: name.into(),
+                        unit: Some("demo_ecu.c".into()),
+                        scope: Some(vec![]),
+                        steps: vec![],
+                    }),
+                    artifact.bytes(),
+                ))
                 .with_polled(vec![], 8)
                 .unwrap(),
             _ => prepared,
@@ -875,6 +951,7 @@ mod tests {
             epk.then_some(canexus_core::xcp::identity::Compatibility::Match)
         );
         if layout == Layout::Arrays {
+            pointers_are_read_on_request(&link, target, &plan);
             arrays_are_read_and_written(&link, target, &plan, epk);
             link.send(TxCommand::XcpEnd(target)).unwrap();
             wait(
@@ -1029,6 +1106,84 @@ mod tests {
         );
         capture.stop();
         wait("capture end", Box::new(|| capture.is_finished()));
+    }
+
+    /// Reads pointers and what they refer to in a running session.
+    fn pointers_are_read_on_request(
+        link: &crate::capture::TxLink,
+        target: crate::send_engine::xcp::Probe,
+        plan: &crate::send_engine::xcp::DynamicPlan,
+    ) {
+        use crate::send_engine::{
+            xcp::{PointerRequest, PointerState},
+            TxCommand,
+        };
+        use canexus_core::xcp::{
+            calibration::{Opaque, PointerFault, PointerResult},
+            scalar::RawValue,
+        };
+        let request = |pointer, token, plan, path: &[u32], object| {
+            link.send(TxCommand::XcpPointer(
+                target,
+                PointerRequest {
+                    plan,
+                    pointer,
+                    token,
+                    path: path.to_vec(),
+                    object,
+                },
+            ))
+            .unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let (_, status) = link.probe_status();
+                assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
+                match status.pointers.get(&pointer) {
+                    Some((known, state)) if *known == token && state.finished() => {
+                        return state.clone()
+                    }
+                    _ => {}
+                }
+                assert!(std::time::Instant::now() < end, "read {token} hangs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let read = |pointer, token, path: &[u32], object| -> PointerResult {
+            match request(pointer, token, plan.id, path, object) {
+                PointerState::Read(result) => result.as_ref().clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Nothing is read before the first request.
+        assert!(link.probe_status().1.pointers.is_empty());
+        let first = u64::from(FAULT_MEMORY);
+        let value = read(0, 1, &[], false);
+        assert_eq!((value.values, value.object), (vec![first], None));
+        let next = 5;
+        let second = read(0, 2, &[next], true);
+        assert_eq!(second.values, [first, first + u64::from(FAULT_ENTRY_LEN)]);
+        assert_eq!(second.object.unwrap()[0], Some(RawValue::Unsigned(0x0562)));
+        let end = read(0, 3, &[next, next, next], true);
+        assert_eq!(end.fault, Some(PointerFault::Null));
+        // The pointer follows the gear: it can change during the read.
+        let gear = read(1, 4, &[], true);
+        if gear.fault != Some(PointerFault::Changed) {
+            let engaged = (gear.values[0] - u64::from(GEAR_TABLE)) / u64::from(GEAR_DATA_LEN);
+            let ratio = GEARS[engaged as usize].0.to_bits();
+            let object = gear.object.unwrap();
+            assert_eq!(object[0], Some(RawValue::Float32Bits(ratio)));
+        }
+        let hook = read(2, 5, &[], true);
+        assert_eq!(hook.fault, Some(PointerFault::Opaque(Opaque::Function)));
+        // Another plan, a variable that is no pointer and an invalid path.
+        for (pointer, token, plan, path) in [
+            (0, 6, plan.id + 1000, &[][..]),
+            (3, 7, plan.id, &[]),
+            (0, 8, plan.id, &[0]),
+        ] {
+            let state = request(pointer, token, plan, path, false);
+            assert!(matches!(state, PointerState::NotRead(_)), "{state:?}");
+        }
     }
 
     /// Reads, writes and refuses arrays in a running session without signals.
