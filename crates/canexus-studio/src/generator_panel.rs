@@ -4,13 +4,16 @@
 //! capture worker. The worker sends on its own thread: drawing, hiding or
 //! stalling this view neither sends a frame nor stops one.
 
+mod sequences;
+
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
 use canexus_core::{
-    can::CanId,
+    can::{CanFrame, CanId},
     dbc::import::{DbcMessage, DbcSignal},
     event::ChannelId,
     protocol_plugin::j1939::{
@@ -20,15 +23,19 @@ use canexus_core::{
     transmit::interactive::InteractiveSnapshot,
 };
 use canexus_project::{
+    generator_sequence::SequenceConfig,
     interactive_generator::{
         DbcReference, GeneratorConfig, MessageConfig, MessageGroup, SendMode, MAX_GROUPS,
         MAX_MESSAGES,
     },
-    interactive_generator_binding::{row_can_id, ResolvedDbc},
+    interactive_generator_binding::{row_can_id, LiveValue, ResolvedDbc},
     new_workspace_id, valid_channel_name,
 };
 use canexus_studio::{
-    design_system::components::{self as ds, StatusKind},
+    design_system::{
+        self,
+        components::{self as ds, StatusKind},
+    },
     interactive_generator_host::{self as host, MeasurementIdentities},
     interactive_generator_ui::{
         Action, Channel, DbcChoice, DbcKey, GeneratorUi, Group, Mode, RequestChoice, View,
@@ -40,34 +47,40 @@ use crate::{
     capture::TxLink, dbc_library::DbcSlot, j1939_transport, send_engine::TxCommand,
     send_model::default_physical,
 };
+use sequences::{SequenceRuns, SequencesUi};
 
 /// Active transmit jobs by project widget; widgets without any are absent.
 pub(crate) type ActiveJobs = BTreeMap<String, usize>;
 
 /// Command tracking of the live measurement, shared by all generator widgets.
 #[derive(Default)]
-pub(crate) struct GeneratorHost(Option<MeasurementIdentities>);
+pub(crate) struct GeneratorHost {
+    ids: Option<MeasurementIdentities>,
+    sequences: SequenceRuns,
+}
 
 impl GeneratorHost {
     /// Follows the live measurement and takes over its newest results.
     fn attach(
         &mut self,
         snapshot: Option<&InteractiveSnapshot>,
-    ) -> Option<&mut MeasurementIdentities> {
-        let Some(snapshot) = snapshot else {
-            self.0 = None;
-            return None;
-        };
-        if self
-            .0
-            .as_ref()
-            .is_none_or(|ids| ids.generation() != snapshot.generation)
-        {
-            self.0 = Some(MeasurementIdentities::new(snapshot.generation));
+    ) -> (Option<&mut MeasurementIdentities>, &mut SequenceRuns) {
+        let generation = snapshot.map(|snapshot| snapshot.generation);
+        if self.ids.as_ref().map(MeasurementIdentities::generation) != generation {
+            self.ids = generation.map(MeasurementIdentities::new);
+            self.sequences.clear();
         }
-        let ids = self.0.as_mut()?;
-        ids.reconcile(snapshot);
-        Some(ids)
+        if let (Some(ids), Some(snapshot)) = (&mut self.ids, snapshot) {
+            ids.reconcile(snapshot);
+        }
+        (self.ids.as_mut(), &mut self.sequences)
+    }
+
+    /// Whether no widget was shown in this measurement yet.
+    fn is_idle(&self) -> bool {
+        self.ids
+            .as_ref()
+            .is_none_or(MeasurementIdentities::is_empty)
     }
 
     /// Adds the number of active jobs of each of these widgets that has any.
@@ -78,16 +91,18 @@ impl GeneratorHost {
         counts: &mut ActiveJobs,
     ) {
         let mut widgets = widgets.peekable();
-        if widgets.peek().is_none() || self.0.as_ref().is_none_or(MeasurementIdentities::is_empty) {
+        if widgets.peek().is_none() || self.is_idle() {
             return;
         }
         let (_, snapshot) = tx.interactive_status();
-        let (Some(ids), Some(snapshot)) = (self.attach(snapshot.as_ref()), snapshot.as_ref())
+        let ((Some(ids), sequences), Some(snapshot)) =
+            (self.attach(snapshot.as_ref()), snapshot.as_ref())
         else {
             return;
         };
+        let published = sequences.published(tx);
         for widget in widgets {
-            let jobs = ids.active_jobs(snapshot, widget);
+            let jobs = ids.active_jobs(snapshot, widget) + sequences.active(widget, &published);
             if jobs > 0 {
                 counts.insert(widget.to_owned(), jobs);
             }
@@ -98,17 +113,21 @@ impl GeneratorHost {
     /// their page or alone (REQ-TX-024). `exists` must cover every page.
     pub(crate) fn stop_removed(&mut self, tx: Option<&TxLink>, exists: impl Fn(&str) -> bool) {
         let Some(tx) = tx else {
-            self.0 = None;
+            self.attach(None);
             return;
         };
-        if self.0.as_ref().is_none_or(MeasurementIdentities::is_empty) {
+        if self.is_idle() {
             return;
         }
         let (_, snapshot) = tx.interactive_status();
-        let (Some(ids), Some(snapshot)) = (self.attach(snapshot.as_ref()), snapshot.as_ref())
+        let ((Some(ids), sequences), Some(snapshot)) =
+            (self.attach(snapshot.as_ref()), snapshot.as_ref())
         else {
             return;
         };
+        let published = sequences.published(tx);
+        // A failed stop has requested Stop all already.
+        let _ = sequences.stop_removed(&exists, &published, tx);
         if ids
             .stop_removed(snapshot, exists, |request| send(tx, request))
             .is_err()
@@ -234,6 +253,18 @@ impl Project<'_> {
             })
     }
 
+    fn channel_ids(&self) -> BTreeMap<String, ChannelId> {
+        self.channels
+            .iter()
+            .filter_map(|name| Some(((*name).to_owned(), self.channel_id(name)?)))
+            .collect()
+    }
+
+    /// The frame a row sends now.
+    fn frame(&self, row: &MessageConfig) -> Result<CanFrame, String> {
+        LiveValue::of(row, self.resolve(row).as_ref()).map(|value| value.frame)
+    }
+
     fn view_channels(&self, tx: Option<&TxLink>, ready: bool) -> Vec<Channel> {
         self.channels
             .iter()
@@ -257,6 +288,7 @@ impl Project<'_> {
 pub(crate) struct GeneratorWidget {
     config: GeneratorConfig,
     ui: GeneratorUi,
+    sequences: SequencesUi,
     /// Last problem; stays visible until another action succeeds.
     message: Option<String>,
 }
@@ -282,21 +314,30 @@ impl GeneratorWidget {
         tx: Option<&TxLink>,
     ) {
         let (ready, snapshot) = tx.map_or((false, None), TxLink::interactive_status);
-        let mut ids = host.attach(snapshot.as_ref());
+        let (mut ids, runs) = host.attach(snapshot.as_ref());
+        let published = tx.map(|tx| runs.published(tx)).unwrap_or_default();
+        let channels = project.view_channels(tx, ready);
         if let Some(Err(error)) = ids.as_mut().map(|ids| ids.register(widget, &self.config)) {
             self.message = Some(error);
         }
         if let Some(message) = &self.message {
             ds::status(ui, StatusKind::Warning, message);
         }
-        let actions = self.table(
-            ui,
-            widget,
-            project,
-            ids.as_deref(),
-            snapshot.as_ref(),
-            || project.view_channels(tx, ready),
-        );
+        let sending = ids.as_ref().zip(snapshot.as_ref());
+        let sending = sending.map_or(0, |(ids, snapshot)| ids.active_jobs(snapshot, widget));
+        let running = (sending, runs.active(widget, &published));
+        self.sequences.tabs(ui, &self.config, running);
+        let mut actions = Vec::new();
+        let mut sequence_actions = Vec::new();
+        if self.sequences.is_open() {
+            sequence_actions = design_system::native_scope(ui, |ui| {
+                self.sequence_list(ui, widget, project, &channels, runs, &published)
+            })
+            .inner;
+        } else {
+            let snapshot = snapshot.as_ref();
+            actions = self.table(ui, widget, project, ids.as_deref(), snapshot, &channels);
+        }
         let mut starts = Vec::new();
         let mut stops = Vec::new();
         let mut failed = false;
@@ -311,16 +352,43 @@ impl GeneratorWidget {
                 }
             }
         }
+        let mut sequence_starts = Vec::new();
+        let mut sequence_stops = Vec::new();
+        for action in sequence_actions {
+            match action {
+                sequences::Action::Start(id) => sequence_starts.push(id),
+                sequences::Action::Stop(id) => sequence_stops.push(id),
+                action => {
+                    let result = self.change(|config| apply_sequence(config, action));
+                    failed |= result.is_err();
+                    self.message = result.err();
+                }
+            }
+        }
         let (Some(ids), Some(snapshot), Some(tx)) = (ids, snapshot.as_ref(), tx) else {
             return;
         };
-        // A rejected edit must not start the row with its old definition.
+        let channels = project.channel_ids();
+        // A rejected edit must not start the sequence with its old definition.
+        for id in sequence_starts.iter().filter(|_| !failed) {
+            let sequence = self.config.sequences.iter().find(|s| s.id == *id);
+            let Some(sequence) = sequence else { continue };
+            self.message = sequence
+                .compile(&self.config, &channels, |row| project.frame(row))
+                .map_err(|problem| problem.to_string())
+                .and_then(|definition| runs.start(widget, sequence, definition, &published, tx))
+                .err();
+        }
+        for id in &sequence_stops {
+            if let Err(error) = runs.stop(widget, id, &published, tx) {
+                self.message = Some(error);
+            }
+        }
+        if let Err(error) = runs.stop_withdrawn(widget, &self.config, &published, tx) {
+            self.message = Some(error);
+        }
+        // Nor may it start the row.
         for rows in starts.iter().filter(|_| !failed) {
-            let channels: BTreeMap<_, _> = project
-                .channels
-                .iter()
-                .filter_map(|name| Some(((*name).to_owned(), project.channel_id(name)?)))
-                .collect();
             self.message = ids
                 .start(
                     snapshot,
@@ -359,7 +427,7 @@ impl GeneratorWidget {
         project: &Project<'_>,
         ids: Option<&MeasurementIdentities>,
         snapshot: Option<&InteractiveSnapshot>,
-        channels: impl FnOnce() -> Vec<Channel>,
+        channels: &[Channel],
     ) -> Vec<Action> {
         let rows: Vec<_> = self
             .config
@@ -400,7 +468,7 @@ impl GeneratorWidget {
             View {
                 widget_key: widget,
                 rows: &rows,
-                channels: &channels(),
+                channels,
                 groups: &groups,
                 dbc: &project.choices(),
                 requests: &project.request_choices(),
@@ -413,15 +481,68 @@ impl GeneratorWidget {
         )
     }
 
-    /// Applies one edit to a copy, so an invalid result changes nothing.
+    fn sequence_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        widget: &str,
+        project: &Project<'_>,
+        channels: &[Channel],
+        runs: &SequenceRuns,
+        published: &sequences::Published,
+    ) -> Vec<sequences::Action> {
+        let config = &self.config;
+        // Several steps and sequences may send the same row; encode it once.
+        let frames = RefCell::new(BTreeMap::new());
+        let ids = project.channel_ids();
+        let view = |sequence: &SequenceConfig| {
+            let problem = sequence.compile(config, &ids, |row| {
+                let mut frames = frames.borrow_mut();
+                let frame = frames.entry(row.id.clone());
+                frame.or_insert_with(|| project.frame(row)).clone()
+            });
+            let rows = sequence.messages();
+            let mut used = config
+                .messages
+                .iter()
+                .filter(|row| rows.contains(row.id.as_str()));
+            let unavailable = used.find_map(|row| {
+                let mut channels = channels.iter();
+                channels.find(|c| c.key == row.channel)?.problem.clone()
+            });
+            // Without a frame to send, any channel shows the measurement state.
+            let measurement = || {
+                let mut problems = channels.iter().map(|channel| channel.problem.clone());
+                problems.next().filter(|_| rows.is_empty()).flatten()
+            };
+            (
+                problem.err().map(|problem| problem.to_string()),
+                unavailable.or_else(measurement),
+            )
+        };
+        let choices = sequences::Choices {
+            config,
+            channels: &project.channels,
+        };
+        self.sequences
+            .show(ui, widget, &choices, runs, published, view)
+    }
+
     fn edit(
         &mut self,
         action: &Action,
         project: &Project<'_>,
         copy: impl FnOnce(String),
     ) -> Result<(), String> {
+        self.change(|config| apply(config, action, project, copy))
+    }
+
+    /// Applies one edit to a copy, so an invalid result changes nothing.
+    fn change(
+        &mut self,
+        edit: impl FnOnce(&mut GeneratorConfig) -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut config = self.config.clone();
-        apply(&mut config, action, project, copy)?;
+        edit(&mut config)?;
         // Includes the size limit of the saved page.
         config.encode()?;
         self.config = config;
@@ -633,6 +754,31 @@ fn dbc_row(key: &DbcKey, project: &Project<'_>) -> Result<MessageConfig, String>
     Ok(row)
 }
 
+fn apply_sequence(config: &mut GeneratorConfig, action: sequences::Action) -> Result<(), String> {
+    use sequences::Action;
+    match action {
+        Action::Add => {
+            let taken = |name: &String| config.sequences.iter().any(|s| s.name == *name);
+            let name = (1..)
+                .map(|number| format!("Sequence {number}"))
+                .find(|name| !taken(name));
+            config.sequences.push(SequenceConfig {
+                id: new_workspace_id()?,
+                name: name.unwrap_or_default(),
+                steps: Vec::new(),
+            });
+        }
+        Action::Change(sequence) => {
+            let mut saved = config.sequences.iter_mut();
+            let saved = saved.find(|saved| saved.id == sequence.id);
+            *saved.ok_or("sequence no longer exists")? = sequence;
+        }
+        Action::Delete(id) => config.sequences.retain(|sequence| sequence.id != id),
+        Action::Start(_) | Action::Stop(_) => {}
+    }
+    Ok(())
+}
+
 fn apply(
     config: &mut GeneratorConfig,
     action: &Action,
@@ -773,7 +919,6 @@ mod tests {
     use std::sync::Arc;
 
     use canexus_core::dbc::DbcSourceId;
-    use canexus_project::interactive_generator_binding::LiveValue;
     use canexus_studio::interactive_generator_ui::Message;
 
     use super::*;

@@ -17,7 +17,7 @@ use crate::{
     dbc_library::DbcLibrary,
     send_engine::{TxCommand, TxStatus, VIRTUAL_CHANNELS},
     send_model::{FrameFormat, SendRow},
-    sequence_host::{SeqId, SeqLogEntry, SeqState, SeqStatus},
+    sequence_host::{SeqId, SeqLogEntry, SeqState, SeqStatus, FIRST_GENERATOR_SEQUENCE},
     sequence_model::{
         wait_leaf, FrameSource, SequenceDraft, StepDraft, StepKind, TimeoutDraft, Validation,
         MAX_DURATION_MS, MAX_SEQUENCES, MAX_STEPS,
@@ -75,8 +75,11 @@ impl SequencePanel {
 
     /// Adopts the sequence part of a published transmit status.
     pub fn set_status(&mut self, status: &TxStatus) {
+        let own = |id: &SeqId| *id < FIRST_GENERATOR_SEQUENCE;
         self.status.clone_from(&status.sequences);
+        self.status.retain(|id, _| own(id));
         self.log.clone_from(&status.sequence_log);
+        self.log.retain(|entry| own(&entry.seq));
     }
 
     /// The sequence drafts, for saving a send list file.

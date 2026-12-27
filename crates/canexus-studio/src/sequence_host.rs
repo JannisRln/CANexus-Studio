@@ -31,6 +31,9 @@ use crate::send_engine::VIRTUAL_CHANNELS;
 
 /// Identifier of one sequence, chosen by the UI.
 pub type SeqId = u64;
+/// Sequences of generator widgets count from here, those of the Transmit
+/// widget from 1.
+pub const FIRST_GENERATOR_SEQUENCE: SeqId = 1 << 63;
 
 /// Sequences that may run at the same time.
 pub const MAX_RUNNING_SEQUENCES: usize = 16;
