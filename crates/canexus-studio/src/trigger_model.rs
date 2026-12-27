@@ -222,8 +222,8 @@ impl FrameDraft {
     fn summary(&self) -> String {
         let mut text = String::from("Frame");
         match self.channel {
-            Some(channel) => text.push_str(&format!(" ch {channel}")),
-            None => text.push_str(" any ch"),
+            Some(channel) => text.push_str(&format!(" CAN {}", u64::from(channel) + 1)),
+            None => text.push_str(" any channel"),
         }
         let id = self.id_text.trim();
         if !id.is_empty() {
@@ -1046,12 +1046,16 @@ mod tests {
     fn summary_describes_the_condition() {
         let mut draft = TriggerDraft::new("T");
         draft.leaves = vec![frame_leaf("0x123")];
-        assert_eq!(draft.condition_summary(), "Frame any ch ID 0x123");
+        assert_eq!(draft.condition_summary(), "Frame any channel ID 0x123");
+        if let LeafDraft::Frame(frame) = &mut draft.leaves[0] {
+            frame.channel = Some(0);
+        }
+        assert_eq!(draft.condition_summary(), "Frame CAN 1 ID 0x123");
         draft.set_combine(Combine::Or);
         draft.leaves = vec![frame_leaf("1"), LeafDraft::AfterStart { ms: 50 }];
         assert_eq!(
             draft.condition_summary(),
-            "ANY OF (Frame any ch ID 0x1 OR 50 ms after start)"
+            "ANY OF (Frame any channel ID 0x1 OR 50 ms after start)"
         );
     }
 

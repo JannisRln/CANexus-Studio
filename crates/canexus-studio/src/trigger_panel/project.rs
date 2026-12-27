@@ -379,6 +379,10 @@ impl TriggerPanel {
         files: impl Iterator<Item = (&'a str, &'a str)>,
         names: &mut Names<'_>,
     ) -> Vec<Change> {
+        let channels = names.project.channels.iter();
+        if !channels.clone().eq(self.channels.iter()) {
+            self.channels = channels.map(|name| (*name).to_owned()).collect();
+        }
         self.take_over(&files.collect());
         self.hand_back(names);
         for index in 0..self.defs.len() {

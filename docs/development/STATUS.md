@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-041 — Trigger conditions name channels like the project (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: `channel_ui` in `trigger_panel.rs`. REQ-TX-011.
+- Implemented: a condition offers the channels of the project by name, for example `Drive (CAN 1)`. Before, it asked for a number that counted from 0, while Trace counts from 1. Lists, snapshots and the sequence editor of the Transmit widget now count from 1 as well.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb.
+- Remaining: CI, native Windows check.
+
 ## DEV-012 — J1939 requests in generator sequences (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `40f41c9d`; PR #602. Owned scope: J1939 requests in `canexus-project/src/generator_sequence.rs`, `SequenceDefinition::source_addresses`, the address check in `sequence_host.rs` and `send_engine.rs`. REQ-TX-001, REQ-TX-021, REQ-J1939-009.
@@ -15,7 +22,7 @@
 - Tests: saved form and refusals; every condition and action saved and opened again; switch, rename, delete; busy project, discard, reload; missing channel or DBC; what cannot be saved.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3365 passed, 0 failed, 72 ignored. Looked at under Xvfb on the virtual bus: a trigger that starts a generator row is created and saved while measuring, is back after a restart, sends nothing before **Start** and fires after it.
 - The first CI run found that the check of new project folders did not know `triggers`; corrected, and `test_x11_workflow.py --project-start` passed locally.
-- Remaining: CI, native Windows check, hardware. The form shows channels by number, not by their project name.
+- Remaining: CI, native Windows check, hardware.
 
 ## DEV-012 / DEV-041 — Triggers start and stop generator sequences (2026-12-27)
 

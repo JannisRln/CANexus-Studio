@@ -110,6 +110,8 @@ pub struct TriggerPanel {
     /// A command was lost; the engine no longer matches the definitions.
     out_of_sync: bool,
     files: Files,
+    /// Channels of the project in the order of their numbers.
+    channels: Vec<String>,
     /// Script references carried by InvokeScript actions.
     scripts: ScriptRegistry,
     /// Script expressions of the open project, offered by the editor.
@@ -142,6 +144,7 @@ impl TriggerPanel {
             message: None,
             out_of_sync: false,
             files: Files::default(),
+            channels: Vec::new(),
             scripts: ScriptRegistry::default(),
             project_scripts: Vec::new(),
             replay_enabled: false,
@@ -835,7 +838,7 @@ impl TriggerPanel {
                         remove = Some(index);
                     }
                 });
-                leaf_ui(ui, leaf, library, filter);
+                leaf_ui(ui, leaf, library, &self.channels, filter);
             });
         }
         if let Some(index) = remove {
@@ -1360,9 +1363,9 @@ fn frame_line(frame: &Observed<CanFrame>) -> String {
         .elapsed_ns()
         .map_or(f64::NAN, |ns| ns as f64 / 1e6);
     format!(
-        "{:>8} {ms:>10.3} ms ch {} {:?} 0x{:X}{} [{}] {}",
+        "{:>8} {ms:>10.3} ms CAN {} {:?} 0x{:X}{} [{}] {}",
         frame.id.sequence,
-        frame.channel.get(),
+        u64::from(frame.channel.get()) + 1,
         frame.direction,
         frame.value.id().raw(),
         if frame.value.id().is_extended() {
@@ -1380,11 +1383,12 @@ pub(crate) fn leaf_ui(
     ui: &mut egui::Ui,
     leaf: &mut LeafDraft,
     library: &DbcLibrary,
+    channels: &[String],
     filter: &mut String,
 ) {
     match leaf {
-        LeafDraft::Frame(frame) => frame_ui(ui, frame),
-        LeafDraft::Signal(signal) => signal_ui(ui, signal, library, filter),
+        LeafDraft::Frame(frame) => frame_ui(ui, frame, channels),
+        LeafDraft::Signal(signal) => signal_ui(ui, signal, library, channels, filter),
         LeafDraft::AfterStart { ms } => {
             ui.horizontal_wrapped(|ui| {
                 ui.label("After capture start");
@@ -1410,19 +1414,43 @@ pub(crate) fn leaf_ui(
                         .suffix(" ms"),
                 );
             });
-            frame_ui(ui, frame);
+            frame_ui(ui, frame, channels);
         }
     }
 }
 
-fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft) {
+/// Chooses a channel of the project by name, or by number without a project.
+fn channel_ui(ui: &mut egui::Ui, channel: &mut u32, names: &[String]) {
+    if names.is_empty() {
+        let mut number = channel.saturating_add(1);
+        let field = egui::DragValue::new(&mut number).range(1..=256);
+        if ui.add(field.prefix("CAN ")).changed() {
+            *channel = number - 1;
+        }
+        return;
+    }
+    let label = |(name, index): (&String, u32)| format!("{name} (CAN {})", index + 1);
+    let choices = || names.iter().zip(0_u32..);
+    let shown = choices().find(|(_, index)| index == channel).map(label);
+    egui::ComboBox::from_id_salt("channel")
+        .selected_text(shown.unwrap_or_else(|| "Choose channel".to_owned()))
+        .show_ui(ui, |ui| {
+            for choice in choices() {
+                ui.selectable_value(channel, choice.1, label(choice));
+            }
+        })
+        .response
+        .accessible_name("Channel");
+}
+
+fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft, channels: &[String]) {
     ui.horizontal_wrapped(|ui| {
         let mut any = frame.channel.is_none();
         if ui.checkbox(&mut any, "Any channel").changed() {
             frame.channel = if any { None } else { Some(0) };
         }
         if let Some(channel) = &mut frame.channel {
-            ui.add(egui::DragValue::new(channel).range(0..=255).prefix("ch "));
+            channel_ui(ui, channel, channels);
         }
         ui.label("CAN ID (hex)");
         ui.add(
@@ -1463,6 +1491,7 @@ fn signal_ui(
     ui: &mut egui::Ui,
     signal: &mut SignalDraft,
     library: &DbcLibrary,
+    channels: &[String],
     filter: &mut String,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -1518,11 +1547,7 @@ fn signal_ui(
                     }
                 });
         }
-        ui.add(
-            egui::DragValue::new(&mut signal.channel)
-                .range(0..=255)
-                .prefix("ch "),
-        );
+        channel_ui(ui, &mut signal.channel, channels);
     });
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("test")
