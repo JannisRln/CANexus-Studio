@@ -202,6 +202,7 @@ pub struct TxGate {
     /// The running UDS request, and the session kept active meanwhile.
     uds: Option<(ClientHandle, OperationId, Permission)>,
     uds_session: Option<(ClientHandle, OperationId, Permission)>,
+    j1939: Option<(ClientHandle, OperationId, Permission)>,
     xcp: Option<(
         ClientHandle,
         OperationId,
@@ -256,6 +257,7 @@ impl TxGate {
             nmt: None,
             uds: None,
             uds_session: None,
+            j1939: None,
             xcp: None,
         }
     }
@@ -522,8 +524,8 @@ impl TxGate {
         Ok(())
     }
 
-    /// Ends the grant of one finished operation. SDO, NMT, UDS and XCP can share
-    /// the permission of one endpoint; it lasts until the last of them ends.
+    /// Ends the grant of one finished operation. SDO, NMT, UDS, J1939 and XCP can
+    /// share the permission of one endpoint; it lasts until the last of them ends.
     fn release_grant(
         &self,
         service: &mut AppService,
@@ -533,10 +535,17 @@ impl TxGate {
         let xcp = self
             .xcp
             .map(|(client, id, permission, _)| (client, id, permission));
-        let shared = [self.canopen, self.nmt, self.uds, self.uds_session, xcp]
-            .into_iter()
-            .flatten()
-            .any(|(other, _, held)| other == client && held == permission);
+        let shared = [
+            self.canopen,
+            self.nmt,
+            self.uds,
+            self.uds_session,
+            self.j1939,
+            xcp,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|(other, _, held)| other == client && held == permission);
         if !shared {
             service.revoke(client, Scope::Session(self.session), permission);
         }
@@ -652,11 +661,11 @@ impl TxGate {
     ) -> Result<(), String> {
         let next = self.begin_diagnostic(service, channel, true)?;
         let previous = self.uds_session.replace(next);
-        self.end_uds(service, previous, true);
+        self.end_diagnostic(service, previous, true);
         Ok(())
     }
 
-    fn end_uds(
+    fn end_diagnostic(
         &self,
         service: &mut AppService,
         operation: Option<(ClientHandle, OperationId, Permission)>,
@@ -699,13 +708,54 @@ impl TxGate {
                 &engine.uds_status().phase,
                 crate::send_engine::uds::Phase::Done(report) if report.result.is_ok()
             );
-            self.end_uds(service, operation, completed);
+            self.end_diagnostic(service, operation, completed);
         }
         if engine.uds_status().keep_alive.is_none() {
             let operation = self.uds_session.take();
             let completed = engine.uds_status().keep_alive_ended.is_none();
-            self.end_uds(service, operation, completed);
+            self.end_diagnostic(service, operation, completed);
         }
+    }
+
+    /// Admits one J1939 request with the flow control of its answer.
+    pub(crate) fn begin_j1939(
+        &mut self,
+        service: &mut AppService,
+        channel: u32,
+    ) -> Result<(), String> {
+        if self.j1939.is_some() {
+            return Err("Another J1939 request is still running".into());
+        }
+        self.j1939 = Some(self.begin_diagnostic(service, channel, true)?);
+        Ok(())
+    }
+
+    /// Rechecks the operation before every scheduler pass and ends it with
+    /// its request.
+    pub(crate) fn reconcile_j1939(&mut self, service: &mut AppService, engine: &mut TxEngine) {
+        let approved = self.j1939.is_some_and(|(client, _, permission)| {
+            service
+                .verify_approval(client, self.session, permission)
+                .is_ok()
+        });
+        if engine.j1939_status().busy() && !approved {
+            engine.cancel_j1939("Diagnostic permission revoked");
+        }
+        if !engine.j1939_status().busy() {
+            let operation = self.j1939.take();
+            let completed = matches!(
+                engine.j1939_status().results.back(),
+                Some((_, crate::send_engine::j1939::Outcome::Done(report)))
+                    if report.result.is_ok()
+            );
+            self.end_diagnostic(service, operation, completed);
+        }
+    }
+
+    /// Rechecks the UDS and J1939 requests.
+    pub(crate) fn reconcile_requests(&mut self, service: &mut AppService, engine: &mut TxEngine) {
+        self.reconcile_uds(service, engine);
+        self.reconcile_j1939(service, engine);
     }
 
     /// Recheck the operation-specific grant before every scheduler pass.
@@ -2685,6 +2735,55 @@ pub(crate) mod tests {
             .service
             .verify_approval(client, rig.session, permission)
             .is_err());
+    }
+
+    #[test]
+    fn a_j1939_request_holds_its_grant_and_revocation_withdraws_it() {
+        use crate::send_engine::j1939::{Outcome, Request};
+        use canexus_core::protocol_plugin::j1939::{exchange::Failure, request, Pgn};
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.engine = TxEngine::with_target(&physical_request(&[OpenMode::Transmit]).target());
+        let request = Request {
+            ticket: 1,
+            channel: ChannelId::new(0),
+            request: request::Request {
+                pgn: Pgn::new(0xfeec).unwrap(),
+                source: 0xf9,
+                destination: 0,
+                priority: 6,
+            },
+            clear: None,
+        };
+        assert!(rig.gate.begin_j1939(&mut rig.service, 0).is_err());
+        rig.arm().unwrap();
+        assert!(rig.gate.begin_j1939(&mut rig.service, 7).is_err());
+        let client = rig.gate.client().unwrap();
+        let permission = Permission::DiagnosticRequest(rig.gate.endpoints[0]);
+        let granted = |rig: &Rig| {
+            rig.service
+                .verify_approval(client, rig.session, permission)
+                .is_ok()
+        };
+        rig.gate.begin_j1939(&mut rig.service, 0).unwrap();
+        assert!(rig.gate.begin_j1939(&mut rig.service, 0).is_err());
+        rig.engine.begin_j1939(request, Duration::ZERO);
+        rig.gate
+            .reconcile_requests(&mut rig.service, &mut rig.engine);
+        assert!(rig.gate.j1939.is_some() && granted(&rig));
+
+        // Revocation withdraws the frame that was not handed over yet.
+        let frames = rig.engine.step(Duration::ZERO, 1);
+        assert_eq!(frames.len(), 1);
+        rig.service
+            .revoke(client, Scope::Session(rig.session), permission);
+        rig.gate
+            .reconcile_requests(&mut rig.service, &mut rig.engine);
+        assert!(!rig.engine.may_dispatch(frames[0].request));
+        assert!(matches!(
+            rig.engine.j1939_status().result(1),
+            Some(Outcome::Done(report)) if matches!(report.result, Err(Failure::Cancelled(_)))
+        ));
+        assert!(rig.gate.j1939.is_none() && !granted(&rig));
     }
 
     #[test]
