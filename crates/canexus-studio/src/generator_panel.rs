@@ -534,6 +534,13 @@ fn initial_value(signal: &DbcSignal) -> f64 {
     }
 }
 
+/// Whether a row must save this value. A signal without a saved value is sent
+/// as raw zero, but a multiplexor without one selects nothing. Leaving out
+/// zeros keeps messages with many signals within the size limit of a page.
+fn must_save(signal: &DbcSignal, value: f64) -> bool {
+    signal.is_multiplexor || value != default_physical(signal)
+}
+
 /// Start values of the signals the initial multiplexor values select. Others
 /// get theirs when the multiplexor selects them ([`select_start_values`]).
 fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
@@ -544,7 +551,9 @@ fn initial_values(message: &DbcMessage) -> BTreeMap<String, f64> {
         .iter()
         .zip(values)
         .zip(active)
-        .filter(|((_, value), active)| *active && value.is_finite())
+        .filter(|((signal, value), active)| {
+            *active && value.is_finite() && must_save(signal, *value)
+        })
         .map(|((signal, value), _)| (signal.name.clone(), value))
         .collect()
 }
@@ -562,7 +571,8 @@ fn select_start_values(message: &DbcMessage, values: &mut BTreeMap<String, f64>)
             values.get(&signal.name).copied()
         });
         for (signal, active) in message.signals.iter().zip(active) {
-            let Some(start) = signal.start_value else {
+            let start = signal.start_value;
+            let Some(start) = start.filter(|value| must_save(signal, *value)) else {
                 continue;
             };
             if active {
@@ -944,6 +954,44 @@ BA_ "GenSigStartValue" SG_ 100 Leaf 9;
         values.insert("Outer".into(), 0.0);
         select_start_values(message, &mut values);
         assert_eq!(values, outer(0.0));
+    }
+
+    #[test]
+    fn a_message_with_hundreds_of_selected_signals_can_be_added() {
+        use std::fmt::Write;
+        let mut text = String::from("VERSION \"\"\nBU_: E\nBO_ 100 Wide: 64 E\n");
+        for bit in 0..512 {
+            let name = format!("Signal_with_a_long_name_{bit:08}");
+            writeln!(text, " SG_ {name} : {bit}|1@1+ (1,0) [0|1] \"\" E").unwrap();
+        }
+        text.push_str("BA_DEF_ SG_ \"GenSigStartValue\" INT 0 0;\n");
+        // The first 100 bits start with 1, more than the former limit of 64.
+        for bit in 0..100 {
+            let name = format!("Signal_with_a_long_name_{bit:08}");
+            writeln!(text, "BA_ \"GenSigStartValue\" SG_ 100 {name} 1;").unwrap();
+        }
+        let mut dbcs = slots(1);
+        let path = Path::new("/p/dbc/bus.dbc").to_path_buf();
+        let id = DbcSourceId::new(1);
+        let entry = import_text(id, "bus".into(), Some(path), &text, false).unwrap();
+        dbcs[0].entry = Arc::new(entry);
+        let project = project(&dbcs);
+        let mut widget = GeneratorWidget::default();
+        let add = Action::AddDbc(project.choices()[0].key.clone());
+        act(&mut widget, &project, &add);
+        let id = widget.config.messages[0].id.clone();
+        let last = "Signal_with_a_long_name_00000511".to_owned();
+        act(&mut widget, &project, &Action::SignalValue(id, last, 1.0));
+        let shown = draft(&widget, &project, 0);
+        assert_eq!((shown.problem, shown.signals.len()), (None, 512));
+        let row = &widget.config.messages[0];
+        assert_eq!(row.dbc.as_ref().unwrap().signals.len(), 101);
+        let value = LiveValue::of(row, project.resolve(row).as_ref()).unwrap();
+        let mut expected = [0; 64];
+        expected[..12].fill(0xFF);
+        expected[12] = 0x0F;
+        expected[63] = 0x80;
+        assert_eq!(value.frame.data(), expected);
     }
 
     #[test]
