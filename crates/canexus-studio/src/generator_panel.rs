@@ -437,7 +437,7 @@ fn new_row(name: String, channel: &str) -> Result<MessageConfig, String> {
 }
 
 /// Address that J1939 reserves for the first external diagnostic tool.
-const TOOL_ADDRESS: u8 = 0xF9;
+pub(crate) const TOOL_ADDRESS: u8 = 0xF9;
 
 /// A request to all ECUs, sent once per Start. It is off, like every new row.
 fn request_row(pgn: Pgn, project: &Project<'_>) -> Result<MessageConfig, String> {

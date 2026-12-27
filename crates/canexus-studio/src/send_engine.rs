@@ -25,6 +25,7 @@ use std::{
 use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
 
 pub(crate) mod canopen;
+pub(crate) mod j1939;
 pub(crate) mod nmt;
 pub(crate) mod uds;
 pub(crate) mod xcp;
@@ -374,6 +375,8 @@ pub enum TxCommand {
     Uds(Box<uds::Request>),
     /// Keeps the session of one ECU active, or ends that with `None`.
     UdsKeepAlive(Option<canexus_plugin_uds::Route>),
+    /// One explicit J1939 request of a widget. Requires worker admission.
+    J1939(j1939::Request),
     /// Explicit physical Classic CAN link check. Requires worker admission.
     XcpProbe(xcp::Probe),
     /// Explicit exclusive DAQ allocation with a revision-bound symbol plan.
@@ -531,6 +534,7 @@ pub struct TxStatus {
     pub(crate) canopen: canopen::SdoStatus,
     pub(crate) nmt: nmt::Status,
     pub(crate) uds: uds::Status,
+    pub(crate) j1939: j1939::Status,
     pub(crate) xcp: xcp::Status,
     /// Independent Interactive Generator message state in this measurement.
     pub interactive: Option<InteractiveSnapshot>,
@@ -566,6 +570,7 @@ pub struct TxEngine {
     canopen: canopen::Controller,
     nmt: nmt::Controller,
     uds: uds::Controller,
+    j1939: j1939::Controller,
     xcp: xcp::Controller,
     /// Whether the registered channels are physical.
     physical: bool,
@@ -647,6 +652,7 @@ impl TxEngine {
             canopen: canopen::Controller::default(),
             nmt: nmt::Controller::default(),
             uds: uds::Controller::default(),
+            j1939: j1939::Controller::default(),
             xcp: xcp::Controller::default(),
             physical,
             target: target.clone(),
@@ -851,7 +857,7 @@ impl TxEngine {
         self.collect_events();
     }
 
-    fn uds_problem(&self, channel: ChannelId) -> Option<String> {
+    fn diagnostic_problem(&self, channel: ChannelId) -> Option<String> {
         if self.is_armed() {
             self.target.channel_problem(channel.get())
         } else {
@@ -862,7 +868,7 @@ impl TxEngine {
     /// Called only by the capture worker after service authorization.
     pub(crate) fn begin_uds(&mut self, request: uds::Request, now: Duration) {
         self.now = self.now.max(now);
-        match self.uds_problem(request.route.channel) {
+        match self.diagnostic_problem(request.route.channel) {
             Some(reason) => self.uds.refuse(request.ticket, &reason),
             None => self.uds.begin(request, self.now),
         }
@@ -871,11 +877,42 @@ impl TxEngine {
     /// Called only by the capture worker after service authorization.
     pub(crate) fn keep_uds_session(&mut self, route: canexus_plugin_uds::Route, now: Duration) {
         self.now = self.now.max(now);
-        let problem = self.uds_problem(route.channel);
+        let problem = self.diagnostic_problem(route.channel);
         self.uds
             .keep_alive(Some(route), &mut self.scheduler, self.now);
         if let Some(reason) = problem {
             self.end_uds_keep_alive(&reason);
+        }
+    }
+
+    pub(crate) fn j1939_status(&self) -> &j1939::Status {
+        self.j1939.status()
+    }
+
+    pub(crate) fn refuse_j1939(&mut self, ticket: u64, reason: &str) {
+        self.j1939.refuse(ticket, reason);
+    }
+
+    pub(crate) fn cancel_j1939(&mut self, reason: &str) {
+        self.j1939.cancel(&mut self.scheduler, reason);
+        self.purge_cancelled();
+        self.collect_events();
+    }
+
+    /// Called only by the capture worker after service authorization.
+    pub(crate) fn begin_j1939(&mut self, request: j1939::Request, now: Duration) {
+        self.now = self.now.max(now);
+        let source = request.request.source;
+        let used = self
+            .interactive
+            .as_ref()
+            .is_some_and(|runtime| runtime.address_in_use(request.channel, source));
+        let problem = self
+            .diagnostic_problem(request.channel)
+            .or_else(|| used.then(|| format!("Another node uses the own address 0x{source:02X}")));
+        match problem {
+            Some(reason) => self.j1939.refuse(request.ticket, &reason),
+            None => self.j1939.begin(request),
         }
     }
 
@@ -914,7 +951,8 @@ impl TxEngine {
         let sequences = self.sequences.take_dirty();
         let canopen = self.canopen.take_dirty();
         let uds = self.uds.take_dirty();
-        engine || sequences || canopen || uds
+        let j1939 = self.j1939.take_dirty();
+        engine || sequences || canopen || uds || j1939
     }
 
     /// Whether the sequence currently executes.
@@ -949,6 +987,7 @@ impl TxEngine {
             }
         }
         self.uds.observe(frames, &mut self.scheduler, self.now);
+        self.j1939.observe(frames, self.now);
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
         self.collect_events();
@@ -1020,6 +1059,12 @@ impl TxEngine {
             TxCommand::Uds(request) => {
                 self.refuse_uds(request.ticket, "UDS requires capture-worker authorization");
             }
+            TxCommand::J1939(request) => {
+                self.refuse_j1939(
+                    request.ticket,
+                    "J1939 requests require capture-worker authorization",
+                );
+            }
             TxCommand::UdsKeepAlive(_) => {
                 self.uds.keep_alive(None, &mut self.scheduler, self.now);
             }
@@ -1047,6 +1092,8 @@ impl TxEngine {
         self.tick_probe();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
         self.uds.tick(&mut self.scheduler, self.physical, self.now);
+        self.j1939
+            .tick(&mut self.scheduler, self.physical, self.now);
         if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
             self.notice = Some(format!("Scheduler: {error:?}"));
         }
@@ -1160,12 +1207,13 @@ impl TxEngine {
             None
         } else if self.outbox.is_empty() {
             let uds = self.uds.next_wake(self.now);
+            let j1939 = self.j1939.next_wake(self.now);
             // Runners expose no deadline, so active sequences are polled.
             let poll = self
                 .sequences
                 .has_active()
                 .then(|| self.now + SEQUENCE_POLL);
-            [self.scheduler.next_due(), poll, uds]
+            [self.scheduler.next_due(), poll, uds, j1939]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1184,6 +1232,8 @@ impl TxEngine {
         self.canopen.cancel(&mut self.scheduler);
         self.uds
             .cancel(&mut self.scheduler, "Measurement stopped", self.now);
+        self.j1939
+            .cancel(&mut self.scheduler, "Measurement stopped");
         self.sequences.stop_all(self.now, &mut self.scheduler);
         if let Some(runtime) = &mut self.interactive {
             runtime.close(&mut self.scheduler);
@@ -1254,6 +1304,7 @@ impl TxEngine {
             xcp: self.xcp.snapshot(),
             nmt: self.nmt.status().clone(),
             uds: self.uds.status().clone(),
+            j1939: self.j1939.status().clone(),
             interactive: self
                 .interactive
                 .as_ref()
@@ -1468,6 +1519,8 @@ impl TxEngine {
         self.canopen.cancel(&mut self.scheduler);
         self.uds
             .cancel(&mut self.scheduler, "Stopped by the user", self.now);
+        self.j1939
+            .cancel(&mut self.scheduler, "Stopped by the user");
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
         let affected: Vec<RowId> = self
@@ -1569,6 +1622,7 @@ impl TxEngine {
             for event in events {
                 self.nmt.event(&event);
                 self.uds.event(&event, &mut self.scheduler, self.now);
+                self.j1939.event(&event);
                 if let Some(runtime) = &mut self.interactive {
                     runtime.observe(&event, LATE_TOLERANCE);
                 }
@@ -1577,6 +1631,7 @@ impl TxEngine {
         }
         self.nmt.reconcile(&self.scheduler);
         self.uds.reconcile(&mut self.scheduler, self.now);
+        self.j1939.reconcile(&self.scheduler);
         if let Some(runtime) = &mut self.interactive {
             runtime.reconcile(&self.scheduler);
         }
@@ -2595,7 +2650,7 @@ mod tests {
     }
 
     /// Generation of a virtual measurement, which only the service can create.
-    fn generation() -> Generation {
+    pub(in crate::send_engine) fn generation() -> Generation {
         use std::time::{Duration, Instant};
 
         use canexus_core::{

@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-046 / DEV-012 / DEV-017 — Requests from the J1939 widgets (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `26036d30`. Owned scope: `exchange.rs` and `sim.rs` in `canexus-core/src/protocol_plugin/j1939` (new), `send_engine/j1939.rs` (new), `j1939_widgets.rs`, `j1939_widgets/requests.rs` (new), the J1939 parts of `send_engine.rs`, `tx_service.rs` and `capture.rs`. Work packages D and E in part; REQ-J1939-007/010 (partial), REQ-SIM-003; [DEV-DEC-097](DECISIONS.md).
+- Implemented: the Network Explorer asks for address claims and for information of one ECU, Diagnostics for DM1 and DM2 of one or all ECUs. The answer, a refusal, silence and an incomplete answer are told apart. Long answers to CANexus alone are received with own flow control (CTS, acknowledgement, abort). A simulated J1939 ECU answers on the virtual bus ([rules and limits](DEV-046-j1939-integration.md#requests-from-the-widgets-2026-12-27)).
+- Limits: no clearing of faults, no address claim, no Open Diagnostics from the Explorer.
+- Tests: `canexus-core/tests/j1939_exchange.rs` (8: answers, blocks, refusals, foreign and early frames, interruption, conflict), three in `send_engine/j1939.rs`, `a_j1939_request_holds_its_grant_and_revocation_withdraws_it`, `a_virtual_measurement_answers_the_requests_of_both_widgets` (widget to worker and back), `identification_is_split_into_its_named_fields`.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3223 passed, 0 failed, 71 ignored (benchmarks not run).
+- Looked at under Xvfb (virtual bus, light, compact): address claims, DM2 of all ECUs, vehicle and component identification, a refused request, the DM2 list of one ECU, locked buttons without a measurement. Not seen on screen: silence, an address conflict, dark theme. Three texts were corrected afterwards and not looked at again.
+- Remaining: CI, native Windows check, a real ECU on an authorized bench.
+
 ## DEV-046 / DEV-025 — J1939 Network Explorer and Diagnostics widgets (2026-12-26)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4f5df633`. Owned scope: `canexus-core/src/protocol_plugin/j1939/network.rs` (new) and the address changes in `j1939.rs`, `j1939_widgets.rs` (new), `j1939_transport.rs`, the catalog entries in `project_pages.rs`. Work package B and the shared monitor of A; REQ-J1939-007 (partial); [DEV-DEC-096](DECISIONS.md).
@@ -9,7 +19,8 @@
 - Tests: `senders_and_address_changes_are_listed_without_a_name` in `j1939_plugin.rs`, four in `j1939_widgets/tests.rs` (status and filter, independent and outdated lists, empty channel, timeout without further 29-bit frames), `j1939_widgets_keep_their_own_settings_across_save_and_reopen`.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3209 passed, 0 failed, 71 ignored (benchmarks not run). Noting the sender of an ordinary 29-bit frame took about 22 ns (release build of the Core, 1 million synthetic frames, 50 senders, in the container; without the lock and the rest of the capture).
 - Looked at under Xvfb with an imported ASC file made for this test, compact: conflict, move, ECU without address, details of a NAME, active faults of a multi-frame DM1 with lamps, dark and light. Not seen on screen: a live measurement, outdated lists, two instances.
-- Remaining: CI, native Windows check, a recording of a real J1939 network, load measurement with many 29-bit frames.
+- Integrated with [PR #581](https://github.com/JannisRln/CANexus-Studio/pull/581) as `26036d30` after all checks had passed on its head `dcf50529` (Windows and Linux); all workflows passed on `main` afterwards.
+- Remaining: native Windows check, a recording of a real J1939 network, load measurement with many 29-bit frames.
 
 ## DEV-046 / DEV-012 — J1939 requests from the Interactive Generator (2026-12-26)
 
@@ -21,8 +32,8 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3192 passed, 0 failed, 71 ignored (benchmarks not run). Repeated after merging `main` with #578: 3212 passed, 0 failed, 71 ignored.
 - Looked at under Xvfb (dark, compact) with a project on the virtual bus: refused rows with their reason, search by number, new row, cyclic request with its frames in the Trace, stop. Not seen on screen: an address conflict, light theme.
 - CI evidence (Windows and Linux): all checks passed on `7ba2875f`, before `main` with #578 was merged into the branch ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593248), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51945593397)).
-- Integrated with [PR #580](https://github.com/JannisRln/CANexus-Studio/pull/580) as `4f5df633` after all checks had passed on its head `43e0a50e` (Windows and Linux); on `main` [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215215) passed, [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215327) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215300) were still running at the time of this entry.
-- Remaining: native Windows check, a virtual ECU that answers, real hardware.
+- Integrated with [PR #580](https://github.com/JannisRln/CANexus-Studio/pull/580) as `4f5df633` after all checks had passed on its head `43e0a50e` (Windows and Linux); on `main` [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215215) passed, [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215327) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/51952215300) passed as well.
+- Remaining: native Windows check, real hardware.
 
 ## DEV-039 — UDS requests on the measurement bus (2026-12-26)
 

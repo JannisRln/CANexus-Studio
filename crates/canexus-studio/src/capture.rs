@@ -106,9 +106,9 @@ pub const BUS_EVENT_RING_CAPACITY: usize = 4096;
 const BUS_EVENT_DRAIN: usize = 256;
 /// Transmit frames emitted per worker iteration.
 const TX_BATCH: usize = 16;
-/// Most frames of the simulated UDS ECU in one worker pass, so that a long
+/// Most frames of the simulated ECUs in one worker pass, so that a long
 /// response never crowds out the other senders of the virtual bus.
-const UDS_FRAMES_PER_PASS: usize = 16;
+const ECU_FRAMES_PER_PASS: usize = 16;
 /// Minimum spacing of published transmit status snapshots.
 const STATUS_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for waiting on the previous archive before reporting an error.
@@ -596,6 +596,12 @@ impl TxLink {
     pub(crate) fn uds_status(&self) -> (bool, crate::send_engine::uds::Status) {
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         (status.armed && !status.disposed, status.uds.clone())
+    }
+
+    /// Running and latest J1939 requests, without cloning Send rows.
+    pub(crate) fn j1939_status(&self) -> (bool, crate::send_engine::j1939::Status) {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        (status.armed && !status.disposed, status.j1939.clone())
     }
 
     /// Unbound route selection. The capture worker assigns the generation.
@@ -2351,6 +2357,15 @@ impl CaptureRuntime {
                 }
                 self.gate.reconcile_uds(&mut service, engine);
             }
+            TxCommand::J1939(request) => {
+                let mut service = self.service.lock();
+                self.gate.reconcile_j1939(&mut service, engine);
+                match self.gate.begin_j1939(&mut service, request.channel.get()) {
+                    Ok(()) => engine.begin_j1939(request, now),
+                    Err(reason) => engine.refuse_j1939(request.ticket, &reason),
+                }
+                self.gate.reconcile_j1939(&mut service, engine);
+            }
             TxCommand::UdsKeepAlive(Some(route)) => {
                 let mut service = self.service.lock();
                 match self
@@ -2469,7 +2484,7 @@ impl CaptureRuntime {
         let mut service = self.service.lock();
         self.gate.finish_canopen(&mut service, engine);
         self.gate.finish_nmt(&mut service, engine);
-        self.gate.reconcile_uds(&mut service, engine);
+        self.gate.reconcile_requests(&mut service, engine);
         service.stop_measurement_tx_jobs(self.handle);
         // A free-running script would simply send its next frame.
         service.revoke_script_transmit(self.handle);
@@ -2492,7 +2507,7 @@ impl CaptureRuntime {
         self.gate.reconcile(&mut service, engine, now);
         self.gate.reconcile_canopen(&mut service, engine, now);
         self.gate.reconcile_nmt(&mut service, engine);
-        self.gate.reconcile_uds(&mut service, engine);
+        self.gate.reconcile_requests(&mut service, engine);
         self.gate.reconcile_probe(&mut service, engine, now);
     }
 
@@ -2797,6 +2812,8 @@ fn run(
         true => crate::diagnostics::virtual_bus_ecu(),
         false => None,
     };
+    // It also answers J1939 requests at address 0x00 and is silent otherwise.
+    let mut virtual_j1939 = hw.is_none().then(crate::j1939_widgets::virtual_ecu);
     // The demo vehicle replaces the fixed fixture traffic.
     let mut vehicle = match (source, hw.is_none()) {
         (CaptureSource::VirtualVehicle, true) => Some(crate::vehicle_sim::VehicleBus::new()),
@@ -3087,6 +3104,12 @@ fn run(
                     {
                         ecu.on_frame(&emission.frame, now);
                     }
+                    if let Some(ecu) = virtual_j1939
+                        .as_mut()
+                        .filter(|_| emission.channel == crate::virtual_xcp::CHANNEL)
+                    {
+                        ecu.on_frame(&emission.frame, now);
+                    }
                     let reply = virtual_xcp
                         .as_mut()
                         .and_then(|ecu| ecu.on_tx(emission.channel, &emission.frame, now));
@@ -3107,9 +3130,11 @@ fn run(
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
             }
         }
-        if let Some(ecu) = virtual_uds.as_mut() {
-            for _ in 0..UDS_FRAMES_PER_PASS {
-                let Some(frame) = ecu.poll(now) else { break };
+        if hw.is_none() {
+            for _ in 0..ECU_FRAMES_PER_PASS {
+                let frame = virtual_uds.as_mut().and_then(|ecu| ecu.poll(now));
+                let frame = frame.or_else(|| virtual_j1939.as_mut()?.poll(now));
+                let Some(frame) = frame else { break };
                 last_tick = last_tick.max(millis(now));
                 submit_virtual_rx(
                     &input,
@@ -3198,7 +3223,7 @@ fn run(
             .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
         capture_runtime
             .gate
-            .reconcile_uds(&mut capture_runtime.service.lock(), &mut runtime.engine);
+            .reconcile_requests(&mut capture_runtime.service.lock(), &mut runtime.engine);
         capture_runtime.gate.reconcile_probe(
             &mut capture_runtime.service.lock(),
             &mut runtime.engine,
@@ -3310,7 +3335,9 @@ fn run(
         if let Some(due) = virtual_xcp.as_ref().and_then(|ecu| ecu.next_wake()) {
             wake = wake.min(due);
         }
-        if virtual_uds.as_ref().is_some_and(|ecu| ecu.busy()) {
+        if virtual_uds.as_ref().is_some_and(|ecu| ecu.busy())
+            || virtual_j1939.as_ref().is_some_and(|ecu| ecu.busy())
+        {
             wake = wake.min(now + HARDWARE_WAIT);
         }
         if !tx.scripts.is_empty() {
@@ -3407,9 +3434,10 @@ fn run(
         .gate
         .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
     runtime.engine.cancel_uds("Measurement stopped");
+    runtime.engine.cancel_j1939("Measurement stopped");
     capture_runtime
         .gate
-        .reconcile_uds(&mut capture_runtime.service.lock(), &mut runtime.engine);
+        .reconcile_requests(&mut capture_runtime.service.lock(), &mut runtime.engine);
     drop(runtime);
     // Entry points sharing the service lose it before the session stops.
     service_worker.close(&capture_runtime.service);
@@ -3588,6 +3616,7 @@ fn apply_safety_flags(
                 | TxCommand::XcpDynamic(..)
                 | TxCommand::CanopenNmt(_)
                 | TxCommand::Uds(_)
+                | TxCommand::J1939(_)
                 | TxCommand::UdsKeepAlive(Some(_))
                 | TxCommand::Interactive(_)
                 | TxCommand::Arm(true)
@@ -3598,6 +3627,8 @@ fn apply_safety_flags(
             }
         } else if let TxCommand::Uds(request) = request {
             engine.refuse_uds(request.ticket, "Stopped by the user");
+        } else if let TxCommand::J1939(request) = request {
+            engine.refuse_j1939(request.ticket, "Stopped by the user");
         } else if let TxCommand::Interactive(request) = request {
             // Report the discarded command, or its widget waits forever.
             engine.refuse_interactive(

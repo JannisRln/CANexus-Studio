@@ -47,6 +47,13 @@ fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
 }
 
 fn shown(view: &mut J1939View, kind: &str, snapshot: &Snapshot) -> String {
+    let mut widget = J1939Widget::from(view.clone());
+    let text = drawn(&mut widget, kind, snapshot, None);
+    *view = widget.view;
+    text
+}
+
+fn drawn(widget: &mut J1939Widget, kind: &str, snapshot: &Snapshot, tx: Option<&TxLink>) -> String {
     let context = egui::Context::default();
     let mut texts = Vec::new();
     // The first passes load fonts and measure the table.
@@ -58,7 +65,7 @@ fn shown(view: &mut J1939View, kind: &str, snapshot: &Snapshot) -> String {
             )),
             ..Default::default()
         };
-        let mut output = context.run_ui(input, |ui| view.show(ui, kind, snapshot));
+        let mut output = context.run_ui(input, |ui| widget.show(ui, kind, snapshot, tx));
         output.textures_delta.clear();
         texts.clear();
         for clipped in &output.shapes {
@@ -200,4 +207,98 @@ fn a_waiting_transfer_ends_without_further_extended_identifiers() {
     assert_eq!(collector.log().j1939_channels().len(), 1);
     collector.restart();
     assert!(collector.log().j1939_channels().is_empty());
+}
+
+/// Whole path on the virtual bus: the widgets ask, the worker authorizes and
+/// sends, the demo ECU answers and the observations show the result.
+#[test]
+fn a_virtual_measurement_answers_the_requests_of_both_widgets() {
+    use crate::{
+        capture::{manual_profile, Capture, CaptureSource, PageRequests},
+        recording_ui::RecordingUi,
+    };
+    use canexus_core::{ingest::ResourceManager, protocol_plugin::j1939::Pgn};
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+    let wait = |what: &str, condition: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let shared = Arc::new(Mutex::new(Snapshot::default()));
+    let mut capture = Capture::start_with_source(
+        Arc::clone(&shared),
+        ResourceManager::new(manual_profile(16).unwrap()),
+        Arc::new(Mutex::new(PageRequests::default())),
+        RecordingUi::new().tap(),
+        None,
+        None,
+        CaptureSource::Virtual,
+    )
+    .unwrap();
+    let tx = capture.tx();
+    wait("the measurement", &mut || {
+        tx.j1939_status().0 && shared.lock().unwrap().epoch != 0
+    });
+    let now = || shared.lock().unwrap().clone();
+    let mut widget = J1939Widget::default();
+    let text = drawn(&mut widget, NETWORK_KIND, &now(), Some(&tx));
+    assert!(text.contains("No J1939 messages"), "{text}");
+    assert!(!text.contains("Start the measurement"), "{text}");
+    assert_eq!(tx.j1939_status().1.results.len(), 0, "nothing on its own");
+
+    let ask = |widget: &mut J1939Widget, ecu: u8, group: u32| {
+        let target = widget.view.target(ecu);
+        widget.requests.send(&tx, target, Pgn::new(group).unwrap());
+        // Only an address that never answers waits long enough to be drawn.
+        if ecu == 0x42 {
+            let text = drawn(widget, NETWORK_KIND, &now(), Some(&tx));
+            assert!(text.contains("Waiting for"), "{text}");
+        }
+        wait("the result", &mut || {
+            !drawn(widget, NETWORK_KIND, &now(), Some(&tx)).contains("Waiting for")
+        });
+    };
+    ask(&mut widget, GLOBAL_ADDRESS, requests::ADDRESS_CLAIM);
+    let text = drawn(&mut widget, NETWORK_KIND, &now(), Some(&tx));
+    assert!(text.contains("answer from 0x00"), "{text}");
+    assert_eq!(status(&now(), 0x00), "Claimed");
+    assert_eq!(status(&now(), 0xF9), "Sent by CANexus");
+
+    widget.view.ecu = Some(0x00);
+    ask(&mut widget, 0x00, 0xFEEC);
+    let text = drawn(&mut widget, NETWORK_KIND, &now(), Some(&tx));
+    assert!(text.contains("WCNX0DEMO00000001"), "{text}");
+    ask(&mut widget, 0x00, 0xFEE5);
+    let text = drawn(&mut widget, NETWORK_KIND, &now(), Some(&tx));
+    assert!(text.contains("does not support Engine hours"), "{text}");
+
+    // The previous faults come as a transfer directed at CANexus.
+    ask(&mut widget, 0x00, requests::DM2);
+    widget.view.previous = true;
+    // The list appears with the captured acknowledgement of CANexus.
+    wait("the previous faults", &mut || {
+        drawn(&mut widget, DIAGNOSTICS_KIND, &now(), Some(&tx)).contains("2 previous faults")
+    });
+    widget.view.previous = false;
+    let text = drawn(&mut widget, DIAGNOSTICS_KIND, &now(), Some(&tx));
+    assert!(text.contains("has not sent active faults"), "{text}");
+    ask(&mut widget, 0x42, requests::DM1);
+    let text = drawn(&mut widget, DIAGNOSTICS_KIND, &now(), Some(&tx));
+    assert!(text.contains("0x42 did not answer"), "{text}");
+
+    // A request does not outlive its measurement.
+    let target = widget.view.target(0x42);
+    widget
+        .requests
+        .send(&tx, target, Pgn::new(requests::DM1).unwrap());
+    capture.stop();
+    wait("the end", &mut || {
+        let text = drawn(&mut widget, DIAGNOSTICS_KIND, &now(), Some(&tx));
+        !text.contains("Waiting for")
+    });
 }

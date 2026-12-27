@@ -6,9 +6,11 @@
 pub mod control;
 pub mod dbc;
 pub mod diagnostics;
+pub mod exchange;
 pub mod live;
 pub mod network;
 pub mod request;
+pub mod sim;
 
 use self::{
     network::{Departure, Sender, Senders},

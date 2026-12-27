@@ -1,16 +1,18 @@
 //! J1939 Network Explorer and J1939 Diagnostics (DEV-046, REQ-J1939-007).
 //!
-//! Both widgets only read what the capture or replay worker has observed (see
-//! [`crate::j1939_transport`]). They send nothing, so opening, selecting and
-//! restoring them has no effect on the bus. Each instance has its own channel,
-//! ECU and filter.
+//! Both widgets show what the capture or replay worker has observed (see
+//! [`crate::j1939_transport`]). Only a click on a request button sends
+//! something; opening, selecting and restoring them has no effect on the bus.
+//! Each instance has its own channel, ECU and filter.
 
 use canexus_core::{
     event::ChannelId,
     protocol_plugin::j1939::{
         diagnostics::Snapshot as FaultList,
         network::{Departure, Sender},
-        Claim, Dtc, Monitor,
+        request::GLOBAL_ADDRESS,
+        sim::SimulatedEcu,
+        Claim, Dtc, Monitor, Name,
     },
     time::EventTimestamp,
 };
@@ -22,11 +24,16 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    capture::Snapshot,
+    capture::{Snapshot, TxLink},
+    generator_panel::TOOL_ADDRESS,
     j1939_frames::{ecu_text, lamp_fields, name_fields, LAMPS},
     msg_timing::channel_text,
     trace_format::{format_seconds, ViewContext},
 };
+
+mod requests;
+
+use requests::{Requests, Target};
 
 pub(crate) const NETWORK_KIND: &str = "builtin.j1939.network";
 pub(crate) const DIAGNOSTICS_KIND: &str = "builtin.j1939.diagnostics";
@@ -37,8 +44,67 @@ const MAX_SEARCH: usize = 128;
 /// Channels that can be chosen before anything was received.
 const CHANNELS: u32 = 8;
 
+/// ECU that answers requests on the virtual bus.
+pub(crate) fn virtual_ecu() -> SimulatedEcu {
+    SimulatedEcu::new(0x00, Name(0x8000_0A00_1230_0005))
+}
+
+/// One widget with its saved settings and its requests.
+#[derive(Clone, Default)]
+pub(crate) struct J1939Widget {
+    pub(crate) view: J1939View,
+    requests: Requests,
+}
+
+impl From<J1939View> for J1939Widget {
+    fn from(view: J1939View) -> Self {
+        Self {
+            view,
+            requests: Requests::default(),
+        }
+    }
+}
+
+impl J1939Widget {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        kind: &str,
+        snapshot: &Snapshot,
+        tx: Option<&TxLink>,
+    ) {
+        self.requests.sync(snapshot);
+        let host = &mut Host {
+            snapshot,
+            tx,
+            requests: &mut self.requests,
+        };
+        design_system::native_scope(ui, |ui| {
+            if kind == NETWORK_KIND {
+                self.view.network(ui, host);
+            } else {
+                self.view.diagnostics(ui, host);
+            }
+        });
+    }
+}
+
+/// What a widget reads and sends through while it is drawn.
+struct Host<'a> {
+    snapshot: &'a Snapshot,
+    tx: Option<&'a TxLink>,
+    requests: &'a mut Requests,
+}
+
+impl Host<'_> {
+    fn button(&mut self, ui: &mut egui::Ui, label: &str, target: Target, group: u32) {
+        self.requests
+            .button(ui, label, self.snapshot, self.tx, target, group);
+    }
+}
+
 /// Saved settings of one widget. They hold no received data.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct J1939View {
     /// Zero-based channel number, as in the Trace.
@@ -48,22 +114,48 @@ pub(crate) struct J1939View {
     previous: bool,
     search: String,
     conflicts: bool,
+    /// Source address of the requests.
+    own_address: u8,
+}
+
+impl Default for J1939View {
+    fn default() -> Self {
+        Self {
+            channel: 0,
+            ecu: None,
+            previous: false,
+            search: String::new(),
+            conflicts: false,
+            own_address: TOOL_ADDRESS,
+        }
+    }
 }
 
 impl J1939View {
     pub(crate) fn valid(&self) -> bool {
         self.ecu.is_none_or(|address| address < ADDRESSES)
+            && self.own_address < ADDRESSES
             && self.search.chars().count() <= MAX_SEARCH
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, kind: &str, snapshot: &Snapshot) {
-        design_system::native_scope(ui, |ui| {
-            if kind == NETWORK_KIND {
-                self.network(ui, snapshot);
-            } else {
-                self.diagnostics(ui, snapshot);
-            }
-        });
+    fn target(&self, ecu: u8) -> Target {
+        Target {
+            channel: self.channel,
+            own: self.own_address,
+            ecu,
+        }
+    }
+
+    fn own_address_field(&mut self, ui: &mut egui::Ui) {
+        ds::numeric_field(
+            ui,
+            "Own address",
+            egui::DragValue::new(&mut self.own_address)
+                .range(0..=ADDRESSES - 1)
+                .hexadecimal(2, false, true)
+                .prefix("0x"),
+        )
+        .on_hover_text("Address that CANexus sends requests from. No ECU may use it.");
     }
 
     /// Copies the rows of the chosen channel.
@@ -102,15 +194,18 @@ impl J1939View {
     }
 
     /// Explains why there are no rows.
-    fn nothing_seen(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        let others: Vec<_> = snapshot
+    fn nothing_seen(&self, ui: &mut egui::Ui, host: &Host<'_>) {
+        let others: Vec<_> = host
+            .snapshot
             .transfers
             .j1939_channels()
             .into_iter()
             .map(|channel| channel_text(channel.get()))
             .collect();
         let channel = channel_text(self.channel);
-        let text = if others.is_empty() {
+        let text = if others.is_empty() && host.tx.is_some_and(|tx| tx.j1939_status().0) {
+            format!("No J1939 messages on {channel} yet. ECUs that are silent answer a request.")
+        } else if others.is_empty() {
             format!(
                 "No J1939 messages on {channel} yet. Start the measurement or play a recording."
             )
@@ -123,7 +218,8 @@ impl J1939View {
         ds::empty_state(ui, &text);
     }
 
-    fn network(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+    fn network(&mut self, ui: &mut egui::Ui, host: &mut Host<'_>) {
+        let snapshot = host.snapshot;
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             self.channel_combo(ui, snapshot);
             ds::search_field_with_limit(
@@ -135,10 +231,14 @@ impl J1939View {
                 MAX_SEARCH,
             );
             ds::checkbox(ui, &mut self.conflicts, "Conflicts only");
+            self.own_address_field(ui);
+            let all = self.target(GLOBAL_ADDRESS);
+            host.button(ui, "Request address claims", all, requests::ADDRESS_CLAIM);
         });
+        host.requests.status(ui);
         let rows = self.rows(snapshot);
         if rows.is_empty() {
-            self.nothing_seen(ui, snapshot);
+            self.nothing_seen(ui, host);
             return;
         }
         let homeless = snapshot
@@ -181,9 +281,9 @@ impl J1939View {
                         ds::status(ui, kind, &status);
                         ds::table_number(
                             ui,
-                            row.sender.map_or_else(
-                                || "\u{2014}".to_owned(),
-                                |sender| time(&sender.last.timestamp),
+                            table_time(
+                                snapshot,
+                                row.sender.map(|sender| sender.last.timestamp).as_ref(),
                             ),
                         );
                         ds::table_number(
@@ -197,6 +297,9 @@ impl J1939View {
                 if let Some(row) = shown.iter().find(|row| self.ecu == Some(row.address)) {
                     ui.separator();
                     row.details(ui, &time);
+                    ui.separator();
+                    let target = self.target(row.address);
+                    host.requests.ecu(ui, snapshot, host.tx, target);
                 }
             });
     }
@@ -209,7 +312,8 @@ impl J1939View {
         }
     }
 
-    fn diagnostics(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+    fn diagnostics(&mut self, ui: &mut egui::Ui, host: &mut Host<'_>) {
+        let snapshot = host.snapshot;
         let rows = self.rows(snapshot);
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             self.channel_combo(ui, snapshot);
@@ -240,9 +344,21 @@ impl J1939View {
                     }
                 }
             }
+            self.own_address_field(ui);
+            let target = self.target(self.ecu.unwrap_or(GLOBAL_ADDRESS));
+            for (previous, label, group) in [
+                (false, "Request DM1", requests::DM1),
+                (true, "Request DM2", requests::DM2),
+            ] {
+                // One ECU: the list that is shown. All: both columns.
+                if self.ecu.is_none() || self.previous == previous {
+                    host.button(ui, label, target, group);
+                }
+            }
         });
+        host.requests.status(ui);
         if rows.is_empty() {
-            self.nothing_seen(ui, snapshot);
+            self.nothing_seen(ui, host);
             return;
         }
         egui::ScrollArea::both()
@@ -308,7 +424,7 @@ impl J1939View {
             let text = if self.previous {
                 format!(
                     "0x{address:02X} has not sent its previous faults (DM2). ECUs send them \
-                     only on request; the Interactive Generator can ask for them."
+                     only on request."
                 )
             } else {
                 format!("0x{address:02X} has not sent active faults (DM1) yet.")
@@ -397,6 +513,14 @@ fn time_text(snapshot: &Snapshot, timestamp: &EventTimestamp) -> String {
     } else {
         format!("~{text}")
     }
+}
+
+/// [`time_text`] of a table cell that can be empty.
+fn table_time(snapshot: &Snapshot, timestamp: Option<&EventTimestamp>) -> String {
+    timestamp.map_or_else(
+        || "\u{2014}".to_owned(),
+        |timestamp| time_text(snapshot, timestamp),
+    )
 }
 
 /// Size and quality of one fault list.

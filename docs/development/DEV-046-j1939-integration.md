@@ -122,14 +122,14 @@ The request uses the shared scheduler, so TX authorization, Use, Stop and Stop a
 
 Limits:
 
-- CANexus does not claim its source address and does not answer other nodes. An ECU that answers with a directed multi-frame message (RTS/CTS) therefore gets no CTS and gives up; an answer as broadcast (BAM) is received.
+- CANexus does not claim its source address and does not answer other nodes. An ECU that answers a request of the generator with a directed multi-frame message (RTS/CTS) therefore gets no CTS and gives up; an answer as broadcast (BAM) is received. [Requests from the widgets](#requests-from-the-widgets-2026-12-27) receive both.
 - An address counts as used until the measurement ends, even if the ECU is switched off. Every 29-bit identifier without the extended data page counts, also of other protocols.
 - The answer is an ordinary Trace line and is not linked to the request.
 - The list of read-only groups follows public descriptions, not the current SAE text.
 
 ## J1939 widgets (2026-12-26)
 
-**J1939 Network Explorer** and **J1939 Diagnostics** are ordinary widgets of the catalog ([DEV-DEC-096](DECISIONS.md)). They work during a measurement, after it and in replay, and send nothing. Each instance saves its own channel, ECU and filter in the project.
+**J1939 Network Explorer** and **J1939 Diagnostics** are ordinary widgets of the catalog ([DEV-DEC-096](DECISIONS.md)). They work during a measurement, after it and in replay. They send only on a click, see [Requests from the widgets](#requests-from-the-widgets-2026-12-27). Each instance saves its own channel, ECU and filter in the project.
 
 | Network Explorer: status of an address | Meaning |
 |---|---|
@@ -149,7 +149,39 @@ Limits:
 - An entry says that the address was seen, not that the ECU is still there. A jump in a replay starts again.
 - Every 29-bit identifier without the extended data page counts as J1939, also of other protocols on the channel.
 - SPN, FMI and manufacturer are numbers, and ECUs have no names, because the DBC import has no such definitions.
-- Requests from the widgets are open: address claims, VIN and component identification, DM1, DM2 and clearing faults (REQ-J1939-007 and 010). Until then the Interactive Generator sends requests. Opening Diagnostics from the Network Explorer is open too.
+- Opening Diagnostics from the Network Explorer is open.
+
+## Requests from the widgets (2026-12-27)
+
+A click sends one request on the bus of the running measurement and shows how it ended ([DEV-DEC-097](DECISIONS.md)).
+
+| Widget | Request | To |
+|---|---|---|
+| Network Explorer | Address claims | All ECUs |
+| Network Explorer, selected ECU | One of the groups that J1939 defines as information, for example vehicle or component identification | This ECU |
+| Diagnostics, "All" | DM1 or DM2 | All ECUs |
+| Diagnostics, one ECU | The list that is shown, DM1 or DM2 | This ECU |
+
+| Result | Meaning |
+|---|---|
+| Answer | The group arrived from this ECU after the request was seen on the bus. Fault lists and claims are shown from the observed messages, other answers in a table under the ECU |
+| Answer from 0x…, 0x… | Addresses that sent the group within 1.5 s after a request to all; a multi-frame answer counts with its start |
+| Does not support, denied access, is busy | Refusal of the ECU (acknowledgement message) |
+| Did not answer | Nothing within 1.5 s |
+| Stopped after … bytes, aborted | The multi-frame answer is incomplete; no part of it is shown |
+
+- An ECU sends a long answer to one requester only with permission (RTS/CTS). CANexus grants it in blocks of at most 16 packets, acknowledges the end and aborts after a wrong or missing packet. It does this only for the group it has just asked this ECU for, never for other transfers.
+- One request runs at a time in a measurement. It holds the same permission as a UDS request; Stop all, disarming, revocation and the end of the measurement withdraw it.
+- **Own address** (0xF9 at first) is saved per widget. If another node has sent with it in this measurement, nothing is sent; if this happens during a request, the request ends.
+- On the virtual bus a simulated ECU at 0x00 answers requests for its address claim, DM1, DM2, vehicle and component identification and refuses others. It sends nothing on its own.
+
+Limits:
+
+- CANexus does not claim its own address and does not answer requests of other nodes.
+- An ECU that also sends the group on its own cannot be told from one that answers.
+- Answers other than fault lists and claims stay in the widget that asked, until the next measurement. Only identification is shown as text, all other groups as bytes.
+- DM3, DM11 and DM22 (clearing faults) are not possible yet.
+- The waiting times contain 250 ms for the delivery to the program and were not checked against a real ECU.
 
 ## Acceptance and evidence matrix
 
@@ -157,10 +189,10 @@ Limits:
 |---|---|---|
 | 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
 | 002/006 | Passive BAM/directed TP present; exact source frames and the reason of incomplete transfers present, with tests | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
-| 004/007 | Both widgets on the common catalog and the shared monitor present, with tests; open: requests from the widgets, native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
+| 004/007 | Both widgets on the common catalog and the shared monitor and their requests present, with tests; open: Open Diagnostics, native check | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
 | 005/008 | PGN-aware Core DBC catalog; PGN matching, reassembled transport payloads and control and diagnostic PGNs in the normal Trace present, with tests | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
-| 009 | Requests from the generator present, with tests; open: address claim, virtual ECU that answers, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
-| 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
+| 009 | Requests from the generator and a virtual ECU that answers present, with tests; open: address claim, hardware | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
+| 010 | Passive diagnostic inventory and requests for DM1 and DM2 with their refusals present, with tests; open: DM3, DM11, DM22 | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
 | UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
 | DEV-009 / NET-014 | Bounds present, multi-widget budgets/SDK qualification open | Same-route decoder count remains one per compatible authorization scope; compare 0/1/2/4/8 views, queues, CPU, RSS, GUI responsiveness and loss under accepted reference load. No public SDK freeze before NET-014. |
 
