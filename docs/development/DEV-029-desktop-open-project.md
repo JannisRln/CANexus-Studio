@@ -16,6 +16,14 @@ The egui/Craft desktop (`canexus-studio`, `crates/canexus-studio`) gets a "Proje
 - Read-only: nothing is written into the project directory, and the project path is not persisted (neither in the project nor in app preferences).
 - Accessible names: field "Project file" (label-linked), button "Open project"; existing control names are unchanged.
 
+## Problems with a remedy (2026-12-27)
+
+**Setup → Project** lists each problem of the open project with the full path of the file and what to do about it (REQ-PROJ-007). The status bar shows their number; its tooltip names the first five.
+
+- A DBC file that is missing or unusable can be replaced (**Choose file…**) or taken out of the project (**Remove reference**) right there. A replacement keeps the channels and the priority. It may be a file that was found in the project folder, for example the renamed one. **Save Project** applies the change. No other place is searched for the file.
+- An ELF or A2L file of an ECU is changed under **ECUs**, a script in Script Manager. Other paths are changed in `canexus.toml`.
+- Files outside the project folder stay allowed (DEV-DEC-052). They are marked "outside the project folder, not portable" (REQ-PROJ-008) in the project details, in Databases and by `canexus-cli project check`. The path decides: a link inside the folder is not marked.
+
 ## Tests
 
 `cargo test -p canexus-studio project_ui` (headless): one present plus one missing DBC (one loaded, one diagnostic, project dir holds only its own files); reopen replaces project DBCs and keeps a manual one; malformed and missing project files change no state; overlong path rejected. No panel was added, so no layout compat test.

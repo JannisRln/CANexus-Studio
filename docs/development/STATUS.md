@@ -1,12 +1,21 @@
 # Implementation status
 
+## DEV-029 — Project problems with a remedy (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR opened with this change. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.
+- Implemented: the project setup names each problem with its full path and a remedy; a missing DBC file is replaced or removed there. Files outside the project folder are marked as not portable ([rules](DEV-029-desktop-open-project.md#problems-with-a-remedy-2026-12-27)). Before, the app showed a technical text without the path.
+- Corrected: a missing DBC file could not be replaced by one that was already found in the project folder, such as the renamed file.
+- Checked: relocation, copies, worktrees, missing resources and an unchanged project folder already have tests in `canexus-project` (`loader.rs`, `modular.rs`, `resource_revisions.rs`).
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3390 passed, 0 failed, 73 ignored. Looked at under Xvfb: list with a missing DBC and ELF file; the missing DBC replaced by a renamed file and saved.
+- Remaining: CI, native Windows check.
+
 ## DEV-032 — Channel statistics of a recording (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `25b841e5`; PR opened with this change. Owned scope: `ReplayStatistics` in `bus_stats.rs`, its use in `offline_source.rs`, `bus_stats_panel.rs`. REQ-CAN-013.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `25b841e5`; PR #604, merged as `a38aa101` with 7 of 7 checks passed on `65e646d3`. Owned scope: `ReplayStatistics` in `bus_stats.rs`, its use in `offline_source.rs`, `bus_stats_panel.rs`. REQ-CAN-013.
 - Implemented: Bus Statistics shows frames and rates per channel of the replayed recording ([rules](DEV-032-desktop-record-replay.md#channel-statistics-while-replaying-2026-12-27)). Before, it went on showing the last measurement.
 - Tests: rates at two speeds and without a limit, silence, pause, jump, unsorted times; what the widget shows for a recording and for a measurement.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3386 passed, 0 failed, 73 ignored. Looked at under Xvfb: 91 of 91 recorded frames counted, before the capture sections were hidden for a recording.
-- Remaining: CI, native Windows check, bus load of a recording.
+- Remaining: native Windows check, bus load of a recording.
 
 ## DEV-012 — Acceptance of the Interactive Generator on virtual channels (2026-12-27)
 

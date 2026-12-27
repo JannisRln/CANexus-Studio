@@ -219,7 +219,7 @@ fn parent_resource_outside_the_project_is_resolved() {
     let output = check(&file);
     assert_eq!(output.status.code(), Some(0), "{}", out(&output));
     assert!(
-        out(&output).contains("shared.dbc [present]"),
+        out(&output).contains("shared.dbc [present] (outside the project folder, not portable)"),
         "{}",
         out(&output)
     );

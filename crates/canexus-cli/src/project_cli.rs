@@ -15,7 +15,7 @@ use std::{
 };
 
 use canexus_project::{
-    load, Diagnostic, DiagnosticCode, ResolvedResource, ResourceStatus, Severity,
+    load, Diagnostic, DiagnosticCode, ProjectInstance, ResolvedResource, ResourceStatus, Severity,
 };
 
 /// Runs `project <subcommand> ...`; `arguments` excludes the leading `project`.
@@ -118,7 +118,7 @@ fn check(path: &Path) -> ExitCode {
         );
     }
     for resource in &project.resources {
-        let _ = writeln!(report, "{}", resource_line(resource));
+        let _ = writeln!(report, "{}", resource_line(resource, &project.instance));
     }
     let errors = diagnostics
         .iter()
@@ -194,9 +194,9 @@ fn channels(path: &Path, store: &Path) -> ExitCode {
     }
 }
 
-fn resource_line(resource: &ResolvedResource) -> String {
+fn resource_line(resource: &ResolvedResource, instance: &ProjectInstance) -> String {
     format!(
-        "{} {} -> {} [{}]",
+        "{} {} -> {} [{}]{}",
         resource.kind.key(),
         resource.expression,
         resource.path.display(),
@@ -205,6 +205,11 @@ fn resource_line(resource: &ResolvedResource) -> String {
             ResourceStatus::Missing => "missing",
             ResourceStatus::NotAFile => "not-a-file",
             ResourceStatus::Unreadable => "unreadable",
+        },
+        if resource.is_outside(instance) {
+            " (outside the project folder, not portable)"
+        } else {
+            ""
         }
     )
 }

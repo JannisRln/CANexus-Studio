@@ -21,9 +21,9 @@ use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    FileRevision, LoadedProject, ManifestWatch, ProjectDbcConfiguration, ProjectFileOutcome,
-    ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind,
-    ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    DiagnosticCode, FileRevision, LoadedProject, ManifestWatch, ProjectDbcConfiguration,
+    ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange,
+    ResourceKind, ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
     WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
@@ -40,6 +40,7 @@ use canexus_project::load;
 
 mod channels;
 mod database;
+mod problems;
 pub(crate) use channels::ChannelSetupContext;
 pub(crate) use database::DatabaseViewState;
 
@@ -2309,7 +2310,10 @@ impl ProjectUi {
         let mut close = false;
         let mut recent = None;
         let can_change_project = can_change_project && !self.recent.is_editing();
+        let editable = !self.workspace_busy() && !self.navigation_busy();
         if let Some(project) = &self.open {
+            let problems = problems::problems(project);
+            let mut action = None;
             let errors = project
                 .diagnostics
                 .iter()
@@ -2342,6 +2346,16 @@ impl ProjectUi {
                                 .on_hover_text(&value);
                         });
                     }
+                    if !problems.is_empty() || !dbc_notes.is_empty() {
+                        section_label(ui, "Problems");
+                        action = problems::show(ui, &problems, &self.dbc_draft.library, editable);
+                        for note in dbc_notes {
+                            ds::status(ui, StatusKind::Error, &format!("DBC import: {note}"));
+                        }
+                        if let Some(message) = &self.dbc_message {
+                            ui.label(message);
+                        }
+                    }
                     ui.add_enabled_ui(can_change_project, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             reload = ds::button(ui, ButtonKind::Secondary, "Reload project", true)
@@ -2353,9 +2367,10 @@ impl ProjectUi {
                     });
                     egui::CollapsingHeader::new("Project details")
                         .id_salt("project-details")
-                        .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
+                        .show(ui, |ui| details(ui, project, &self.changes));
                 },
             );
+            self.correct_problem(ui, action);
             ui.add_space(gap);
         }
         ui.add_enabled_ui(can_change_project, |ui| {
@@ -2516,18 +2531,28 @@ impl ProjectUi {
             ui.label(format!("Opening {}", job.label));
         } else if let Some(project) = &self.open {
             // Compact status: zero counts are omitted; the hover shows all details.
-            let diagnostics = project.diagnostics.len();
+            let problems = problems::problems(project);
             let mut text = format!("Project: {}", project.definition.name);
-            if diagnostics > 0 {
-                text.push_str(&format!(" · {diagnostics} diagnostics"));
+            match problems.len() {
+                0 => {}
+                1 => text.push_str(" · 1 problem"),
+                count => text.push_str(&format!(" · {count} problems")),
             }
             if project_dbcs > 0 && !narrow {
                 text.push_str(&format!(" · {project_dbcs} DBC"));
             }
-            ui.label(text).on_hover_text(format!(
-                "{}\n{diagnostics} diagnostics, {project_dbcs} DBC loaded",
+            let mut details = format!(
+                "{}\n{project_dbcs} DBC loaded",
                 project.instance.context().project_dir().display()
-            ));
+            );
+            for problem in problems.iter().take(5) {
+                details.push('\n');
+                details.push_str(&problem.line());
+            }
+            if !problems.is_empty() {
+                details.push_str("\nWhat to do: Setup → Project");
+            }
+            ui.label(text).on_hover_text(details);
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
@@ -2715,13 +2740,6 @@ fn present_dbcs(project: &LoadedProject) -> Vec<ProjectDbcInput> {
     inputs
 }
 
-fn severity_label(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Warning => "warning",
-        Severity::Error => "error",
-    }
-}
-
 fn status_label(status: ResourceStatus) -> &'static str {
     match status {
         ResourceStatus::Present => "present",
@@ -2731,26 +2749,20 @@ fn status_label(status: ResourceStatus) -> &'static str {
     }
 }
 
-/// One-line description of a diagnostic.
-fn diagnostic_line(diagnostic: &Diagnostic) -> String {
-    format!(
-        "{} {:?} {}: {}",
-        severity_label(diagnostic.severity),
-        diagnostic.code,
-        diagnostic.key_path,
-        diagnostic.message
-    )
-}
-
 fn resource_line(
     resource: &ResolvedResource,
-    project_dir: &Path,
+    instance: &canexus_project::ProjectInstance,
     change: Option<&ResourceChange>,
 ) -> String {
     let shown = resource
         .path
-        .strip_prefix(project_dir)
+        .strip_prefix(instance.context().project_dir())
         .unwrap_or(&resource.path);
+    let outside = if resource.is_outside(instance) {
+        " (outside the project folder, not portable)"
+    } else {
+        ""
+    };
     let applied = if resource.kind == ResourceKind::Dbc {
         ""
     } else {
@@ -2763,7 +2775,7 @@ fn resource_line(
         ""
     };
     format!(
-        "{} {}: {} [{}]{changed}{applied}",
+        "{} {}: {} [{}]{outside}{changed}{applied}",
         resource.kind.key(),
         resource.index,
         shown.display(),
@@ -2774,34 +2786,12 @@ fn resource_line(
 fn details(
     ui: &mut egui::Ui,
     project: &LoadedProject,
-    dbc_notes: &[String],
     changes: &BTreeMap<(ResourceKind, usize), ResourceChange>,
 ) {
-    let dir = project.instance.context().project_dir();
     ui.label(format!(
         "Project file: {}",
         project.instance.project_file().display()
     ));
-    ui.strong(format!("Diagnostics ({})", project.diagnostics.len()));
-    if project.diagnostics.is_empty() {
-        ui.label("None");
-    }
-    egui::ScrollArea::vertical()
-        .id_salt("project-diagnostics")
-        .max_height(120.0)
-        .show(ui, |ui| {
-            for diagnostic in &project.diagnostics {
-                let text = diagnostic_line(diagnostic);
-                if diagnostic.severity == Severity::Error {
-                    ui.colored_label(ui.visuals().error_fg_color, text);
-                } else {
-                    ui.label(text);
-                }
-            }
-            for note in dbc_notes {
-                ui.colored_label(ui.visuals().error_fg_color, format!("DBC import: {note}"));
-            }
-        });
     ui.strong(format!("Resources ({})", project.resources.len()));
     egui::ScrollArea::vertical()
         .id_salt("project-resources")
@@ -2810,7 +2800,7 @@ fn details(
             for resource in &project.resources {
                 ui.label(resource_line(
                     resource,
-                    dir,
+                    &project.instance,
                     changes.get(&(resource.kind, resource.index)),
                 ));
             }
@@ -3960,6 +3950,137 @@ mod tests {
         assert!(ui.error().is_none());
         // Nothing but the files we created exists in the project directory.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// REQ-PROJ-007: each problem names the file and what to do about it.
+    #[test]
+    fn problems_name_the_full_path_and_a_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        fs::write(
+            &file,
+            "schema_version = 1\n[project]\nname = \"ecu\"\nowner = \"me\"\n[resources]\n\
+             dbc = [\"net/gone.dbc\"]\nscripts = [\"test\"]\nelf = [\"build/a.elf\"]\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("test")).unwrap();
+        let project = load(&file).unwrap();
+        let problems = problems::problems(&project);
+        let find = |title: &str| problems.iter().find(|p| p.title == title).unwrap();
+
+        let dbc = find("DBC file not found");
+        assert_eq!(dbc.path, Some(dir.path().join("net").join("gone.dbc")));
+        assert_eq!(
+            dbc.advice,
+            "Put the file there and reload the project, or choose another one."
+        );
+        assert_eq!(dbc.dbc.as_deref(), Some("net/gone.dbc"));
+        assert!(dbc.line().contains("gone.dbc"));
+
+        let script = find("Script is a folder or a device");
+        assert_eq!(script.path, Some(dir.path().join("test")));
+        assert!(script.advice.contains("Script Manager"));
+        let elf = find("ELF file not found");
+        assert_eq!(
+            elf.advice,
+            "Build the firmware and reload the project, or change its path in canexus.toml."
+        );
+        assert!(script.dbc.is_none() && elf.dbc.is_none());
+
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let other = problems.iter().find(|p| p.path.is_none()).unwrap();
+        assert!(other.title.contains("owner"), "{}", other.title);
+        assert_eq!(other.severity, Severity::Warning);
+    }
+
+    /// A missing DBC file is replaced or removed where it is reported.
+    #[test]
+    fn a_missing_dbc_is_corrected_in_the_problem_list() {
+        let run = |ui: &mut ProjectUi, action: Option<problems::ProblemAction>| {
+            let context = egui::Context::default();
+            let mut texts = Vec::new();
+            let mut output = context.run_ui(egui::RawInput::default(), |view| {
+                ui.setup(view, &[], false, false);
+                ui.correct_problem(view, action.clone());
+            });
+            output.textures_delta.clear();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    texts.push(text.galley.text().to_owned());
+                }
+            }
+            texts
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|shown| shown.contains(text));
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &assigned_toml("ecu", &["gone.dbc"]), &[]);
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let shown = run(&mut ui, None);
+        assert!(has(&shown, "DBC file not found"), "{shown:?}");
+        assert!(has(&shown, "gone.dbc") && has(&shown, "Choose file"));
+        assert!(!ui.configuration_dirty());
+
+        let remove = problems::ProblemAction::Remove("${workspaceFolder}/gone.dbc".into());
+        run(&mut ui, Some(remove));
+        assert!(ui.configuration_dirty(), "waits for Save Project");
+        let shown = run(&mut ui, None);
+        assert!(has(&shown, "Corrected. Save the project"), "{shown:?}");
+        assert!(!has(&shown, "Choose file"));
+        assert!(fs::read_to_string(&file).unwrap().contains("gone.dbc"));
+        ui.discard_configuration_drafts();
+        assert!(has(&run(&mut ui, None), "Choose file"));
+    }
+
+    /// A renamed file is found in the project folder by itself and still takes
+    /// the place of the missing one, with its channel and priority.
+    #[test]
+    fn a_renamed_dbc_takes_the_place_of_the_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &assigned_toml("ecu", &["gone.dbc", "a.dbc"]),
+            &["a.dbc", "new.dbc"],
+        );
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let (gone, kept) = ("${workspaceFolder}/gone.dbc", "${workspaceFolder}/a.dbc");
+        assert!(ui.dbc_draft.library.contains(&"new.dbc".to_owned()));
+        assert!(ui.take_database("new.dbc".into(), None).is_err(), "known");
+        ui.take_database("new.dbc".into(), Some(gone)).unwrap();
+        assert_eq!(ui.dbc_draft.assignments["CAN1"], ["new.dbc", kept]);
+        assert!(!ui.dbc_draft.library.contains(&gone.to_owned()));
+        assert!(ui.take_database("b.dbc".into(), Some(gone)).is_err());
+
+        // A replacement the channel already has is not listed twice.
+        ui.take_database(kept.into(), Some("new.dbc")).unwrap();
+        assert_eq!(ui.dbc_draft.assignments["CAN1"], [kept]);
+        assert_eq!(ui.dbc_draft.library, [kept]);
+    }
+
+    /// REQ-PROJ-008: a file outside the project folder is marked.
+    #[test]
+    fn files_outside_the_project_folder_are_marked_as_not_portable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("ecu")).unwrap();
+        fs::write(dir.path().join("shared.dbc"), "").unwrap();
+        let file = write_project(
+            &dir.path().join("ecu"),
+            &assigned_toml("ecu", &["own.dbc", "../shared.dbc"]),
+            &["own.dbc"],
+        );
+        let project = load(&file).unwrap();
+        let lines: Vec<_> = project
+            .resources
+            .iter()
+            .map(|resource| resource_line(resource, &project.instance, None))
+            .collect();
+        assert_eq!(lines[0], "dbc 0: own.dbc [present]");
+        assert!(
+            lines[1].ends_with("shared.dbc [present] (outside the project folder, not portable)"),
+            "{lines:?}"
+        );
+        assert!(project.diagnostics.is_empty(), "allowed (DEV-DEC-052)");
     }
 
     #[test]

@@ -406,7 +406,7 @@ impl ProjectUi {
         self.dbc_activation_dirty = true;
     }
 
-    fn database_picker(&mut self, ui: &mut egui::Ui, replace: Option<String>) {
+    pub(super) fn database_picker(&mut self, ui: &mut egui::Ui, replace: Option<String>) {
         let Some(project) = &self.open else { return };
         let directory = project.instance.context().project_dir().to_path_buf();
         self.dbc_replace = replace;
@@ -419,38 +419,56 @@ impl ProjectUi {
         );
     }
 
-    fn apply_database_picker(&mut self, ui: &mut egui::Ui, view: &mut DatabaseViewState) {
-        let Some(file) = self.dbc_picker.ui(ui) else {
-            return;
-        };
-        let Some(project) = &self.open else { return };
+    /// Takes the chosen file into the draft; returns its path in the project.
+    pub(super) fn apply_database_picker(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let file = self.dbc_picker.ui(ui)?;
+        let project = self.open.as_ref()?;
         let directory = project.instance.context().project_dir();
         let replace = self.dbc_replace.take();
-        self.dbc_message = match project_relative(directory, &file) {
-            Err(error) => Some(error),
-            Ok(path) if self.dbc_draft.library.contains(&path) => {
-                Some(format!("{path} is already in the project"))
+        let path = project_relative(directory, &file).and_then(|path| {
+            self.take_database(path.clone(), replace.as_deref())?;
+            Ok(path)
+        });
+        self.dbc_message = path.as_ref().err().cloned();
+        path.ok()
+    }
+
+    /// Adds `path` to the draft, or puts it in the place of `replace`. The
+    /// replacement may already be in the project: a renamed file is found in
+    /// the project folder by itself.
+    pub(super) fn take_database(
+        &mut self,
+        path: String,
+        replace: Option<&str>,
+    ) -> Result<(), String> {
+        let draft = &mut self.dbc_draft;
+        let known = draft.library.contains(&path);
+        let Some(old) = replace.filter(|old| *old != path) else {
+            if known {
+                return Err(format!("{path} is already in the project"));
             }
-            Ok(path) => {
-                if let Some(old) = replace {
-                    if let Some(existing) = self.dbc_draft.library.iter_mut().find(|p| **p == old) {
-                        *existing = path.clone();
-                        for entries in self.dbc_draft.assignments.values_mut() {
-                            for entry in entries.iter_mut().filter(|entry| **entry == old) {
-                                *entry = path.clone();
-                            }
-                        }
-                    } else {
-                        return;
-                    }
-                } else {
-                    self.dbc_draft.library.push(path.clone());
-                }
-                view.selected = Some(path);
-                view.message = None;
-                None
-            }
+            draft.library.push(path);
+            return Ok(());
         };
+        let index = draft
+            .library
+            .iter()
+            .position(|entry| entry == old)
+            .ok_or_else(|| format!("{old} is no longer in the project"))?;
+        for entries in draft.assignments.values_mut() {
+            if entries.contains(&path) {
+                entries.retain(|entry| entry != old);
+            }
+            for entry in entries.iter_mut().filter(|entry| **entry == old) {
+                entry.clone_from(&path);
+            }
+        }
+        if known {
+            draft.library.remove(index);
+        } else {
+            draft.library[index] = path;
+        }
+        Ok(())
     }
 
     fn assign_database_menu(&mut self, ui: &mut egui::Ui, channel: &str) {
@@ -751,6 +769,17 @@ impl ProjectUi {
             .filter_map(|(channel, entries)| entries.contains(path).then_some(channel.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
+        let resource = project
+            .resources
+            .iter()
+            .find(|resource| resource.kind == ResourceKind::Dbc && resource.expression == *path);
+        let location = match resource {
+            Some(resource) if resource.is_outside(&project.instance) => {
+                "Outside the project folder, not portable".into()
+            }
+            Some(_) => "Project folder".into(),
+            None => "Unknown until saved".into(),
+        };
         section_label(ui, "Database properties");
         ui.label(
             egui::RichText::new(name(path))
@@ -762,6 +791,7 @@ impl ProjectUi {
             ui,
             &[
                 ("Path", path.clone()),
+                ("Location", location),
                 (
                     "Source",
                     if is_discovered_dbc(project, path) {
@@ -1127,7 +1157,10 @@ impl ProjectUi {
             }
         });
         if editable {
-            self.apply_database_picker(ui, view);
+            if let Some(path) = self.apply_database_picker(ui) {
+                view.selected = Some(path);
+                view.message = None;
+            }
             if let Some(path) = view.confirm_remove.clone() {
                 let mut close = false;
                 let modal = ds::dialog(
