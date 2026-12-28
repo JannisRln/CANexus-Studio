@@ -4,7 +4,7 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
     time::EventTimestamp,
-    uds::codec::sid,
+    uds::codec::{sid, SUPPRESS_POSITIVE_RESPONSE},
 };
 use std::{collections::HashMap, time::Duration};
 
@@ -39,6 +39,16 @@ impl Route {
             channel,
             request: id,
             response: id,
+        })
+    }
+
+    /// The route of a functional request to the ECU of this usual route.
+    fn functional(self) -> Option<Self> {
+        let everyone = Self::all_ecus(self.channel, false)?;
+        let usual = !self.response.is_extended() && (0x7e8..=0x7ef).contains(&self.response.raw());
+        usual.then_some(Self {
+            request: everyone.request,
+            ..self
         })
     }
 
@@ -99,6 +109,7 @@ pub(crate) fn elapsed(start: EventTimestamp, end: EventTimestamp) -> Option<u64>
     end.elapsed_ns()?.checked_sub(start.elapsed_ns()?)
 }
 
+#[derive(Clone)]
 struct Outstanding {
     request: Label,
     start: EventTimestamp,
@@ -112,7 +123,40 @@ struct Outstanding {
     group: Group,
     last: EventTimestamp,
 }
-#[derive(Default)]
+impl Outstanding {
+    /// `None` for a request whose answer could not be recognized.
+    fn new(event: &Observed<CanFrame>, data: &[u8], now: Duration, group: Group) -> Option<Self> {
+        Some(Self {
+            request: payload(data, false, Stage::Complete)?,
+            start: event.timestamp,
+            first: None,
+            since: now,
+            sid: data[0],
+            data: (!matches!(data[0], sid::SECURITY_ACCESS | sid::AUTHENTICATION))
+                .then(|| data.to_vec()),
+            echo: echo(data)?,
+            pending: 0,
+            group,
+            last: event.timestamp,
+        })
+    }
+
+    /// Whether an answer that starts now comes too late or from the past.
+    fn expired(&self, first: EventTimestamp, now: Duration) -> bool {
+        now.saturating_sub(self.since) >= Duration::from_secs(5)
+            || elapsed(self.last, first).is_some_and(|ns| ns >= 5_000_000_000)
+            || first.delta_ticks(self.last).is_some_and(|ticks| ticks < 0)
+    }
+
+    fn answered_by(&self, data: &[u8]) -> bool {
+        if data[0] == sid::NEGATIVE {
+            data[1] == self.sid
+        } else {
+            data[0] == self.sid + sid::POSITIVE_OFFSET && data[1..].starts_with(&self.echo)
+        }
+    }
+}
+#[derive(Clone, Default)]
 struct Group {
     ids: Vec<RawEventId>,
     omitted: usize,
@@ -137,9 +181,38 @@ impl Tracker {
         self.outstanding.clear();
         self.fragments.clear();
     }
+    /// Forgets the exchanges of an ECU whose frames cannot be followed.
     pub fn drop_route(&mut self, route: Route) {
+        self.restart(route);
+        if let Some(functional) = route.functional() {
+            self.outstanding.remove(&functional);
+        }
+    }
+    /// A new request to one ECU replaces the one before.
+    pub fn restart(&mut self, route: Route) {
         self.outstanding.remove(&route);
         self.fragments.remove(&route);
+    }
+    /// A request to all ECUs of a channel (`7DF`). Each one that answers
+    /// completes an exchange of its own.
+    pub fn functional(&mut self, event: &Observed<CanFrame>, data: &[u8], now: Duration) {
+        // Testers keep sessions alive with this while they wait for answers.
+        // It asks for none itself, so the request before stays open.
+        if data == [sid::TESTER_PRESENT, SUPPRESS_POSITIVE_RESPONSE] {
+            return;
+        }
+        let mut group = Group::default();
+        group.push(event.id);
+        let item = Outstanding::new(event, data, now, group);
+        for route in (0..8)
+            .filter_map(|index| Route::conventional(event.channel, index))
+            .filter_map(Route::functional)
+        {
+            match &item {
+                Some(item) => self.outstanding.insert(route, item.clone()),
+                None => self.outstanding.remove(&route),
+            };
+        }
     }
     pub fn frame(&mut self, route: Route, id: RawEventId, first: Option<RawEventId>) {
         if first == Some(id) {
@@ -162,45 +235,29 @@ impl Tracker {
         let group = self.fragments.remove(&route)?;
         let response = event.value.id() == route.response;
         if !response {
-            self.drop_route(route);
-        }
-        let label = payload(data, response, Stage::Complete)?;
-        if !response {
-            let echo = echo(data)?;
-            self.outstanding.insert(
-                route,
-                Outstanding {
-                    request: label,
-                    start: event.timestamp,
-                    first: None,
-                    since: now,
-                    sid: data[0],
-                    data: (!matches!(data[0], sid::SECURITY_ACCESS | sid::AUTHENTICATION))
-                        .then(|| data.to_vec()),
-                    echo,
-                    pending: 0,
-                    group,
-                    last: event.timestamp,
-                },
-            );
-            return None;
-        }
-        let item = self.outstanding.get_mut(&route)?;
-        if now.saturating_sub(item.since) >= Duration::from_secs(5)
-            || elapsed(item.last, first).is_some_and(|ns| ns >= 5_000_000_000)
-            || first.delta_ticks(item.last).is_some_and(|ticks| ticks < 0)
-        {
-            self.drop_route(route);
-            return None;
-        }
-        let negative = data[0] == sid::NEGATIVE;
-        if negative {
-            if data[1] != item.sid {
-                return None;
+            self.restart(route);
+            if let Some(item) = Outstanding::new(event, data, now, group) {
+                self.outstanding.insert(route, item);
             }
-        } else if data[0] != item.sid + sid::POSITIVE_OFFSET || !data[1..].starts_with(&item.echo) {
             return None;
         }
+        let label = payload(data, true, Stage::Complete)?;
+        // An answer belongs to a request to this ECU before one to all.
+        let route = [Some(route), route.functional()]
+            .into_iter()
+            .flatten()
+            .find(|route| {
+                let Some(item) = self.outstanding.get(route) else {
+                    return false;
+                };
+                if item.expired(first, now) {
+                    self.outstanding.remove(route);
+                    return false;
+                }
+                item.answered_by(data)
+            })?;
+        let item = self.outstanding.get_mut(&route)?;
+        let negative = data[0] == sid::NEGATIVE;
         for id in group.ids {
             item.group.push(id);
         }
