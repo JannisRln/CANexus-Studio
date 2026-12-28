@@ -106,11 +106,17 @@ pub(super) struct Values {
     /// A script was bound to this measurement; until then nothing is kept.
     used: AtomicBool,
     inner: Mutex<Inner>,
+    pub(super) readers: super::backlog::Readers,
 }
 
 impl Values {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Number of the next sample.
+    pub(super) fn next(&self) -> u64 {
+        self.lock().next
     }
 
     pub(super) fn enable(&self) {
@@ -407,7 +413,9 @@ impl Binding {
             }
             watched.selectors.push(params.value);
         }
-        Ok(json!({"next": values.lock().next}))
+        let next = values.next();
+        values.readers.note(self.client, next);
+        Ok(json!({"next": next}))
     }
 
     /// Samples of the watched values from a position on.
@@ -420,6 +428,7 @@ impl Binding {
         if params.after > end {
             return Err("invalid_params");
         }
+        values.readers.note(self.client, params.after);
         let mut page = Page::default();
         let mut next = params.after;
         let mut lost = 0;

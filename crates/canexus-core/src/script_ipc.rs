@@ -1,6 +1,7 @@
 //! Internal, versioned JSON-line IPC for trusted Python workers.
 //! Stdout is protocol-only; stderr carries user output.
 
+mod backlog;
 mod can_buffer;
 mod cyclic;
 mod data_transport;
@@ -47,6 +48,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub use backlog::{ScriptBacklog, ScriptList};
 pub use cyclic::{
     cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
 };
@@ -495,6 +497,9 @@ impl Binding {
         }
         if let Ok(mut events) = self.events.lock() {
             events.clear();
+        }
+        if let Some(status) = &self.status {
+            status.forget_reader(self.client);
         }
     }
 

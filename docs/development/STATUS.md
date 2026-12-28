@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — Protocol events and values during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6d4104cb`; PR opened with this change. Owned scope: `replay_scripts.rs`, `script_ipc/backlog.rs`. REQ-SCR-005, REQ-SCR-014, DEV-DEC-118.
+- Implemented: scripts of a replay also get UDS and CANopen events and the XCP values of the recording. The replay waits for scripts that are behind with them, as it does for messages.
+- Tests: how far a script is behind; a real script gets 3000 UDS exchanges, a node state change and 2999 values from a replay at full speed (without the waiting it loses events).
+- Evidence (Linux, local): Clippy; 3468 workspace tests passed, 0 failed, 78 ignored; script tests with a real Python included. Not checked: a recording of a real ECU, native Windows use.
+- Remaining: channel states of a replay; timers on the time of the recording; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
 ## DEV-042 — Scripts during a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `77dcee73`; PR opened with this change. Owned scope: `replay_scripts.rs`, the switch in the Script Manager. REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `77dcee73`; PR #626, merged as `6d4104cb` with 15 of 15 checks passed on `93998ced`, including both native desktop jobs. Owned scope: `replay_scripts.rs`, the switch in the Script Manager. REQ-SCR-014, DEV-DEC-118.
 - Implemented: with "Run scripts during replay" (off by default) the enabled scripts receive the messages, signals and PDO values of an open recording with their recorded times. They cannot send. The replay waits for a script that is behind, at most 1 s without progress.
 - Also fixed (DEV-025): the Symbol Explorer stayed empty when both firmware readers were busy during its first request; it now asks again. Found by a failed Windows CI run on `93fa7b36`.
 - Tests: switch, end and missing transmit endpoint; 20 480 frames at full speed to a slow reader without loss; a stuck reader; a real script gets every message of 20 000 at full speed and cannot send (without the waiting this test fails with losses).

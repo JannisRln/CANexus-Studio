@@ -9,10 +9,13 @@
 //! Replay is virtual: no channel has a transmit endpoint and the transmit
 //! queue is closed, so a script cannot send.
 //!
+//! The events of protocol modules come from collectors of their own, which see
+//! the same frames. Recorded XCP measurements are handed over decoded.
+//!
 //! A replay can be much faster than a script. [`ReplayScripts::ready`] holds
-//! the next frames back until every script that reads frames has nearly
-//! emptied its queue, so a run gives the same events at every speed. A script
-//! that takes nothing for [`HOLD_LIMIT`] no longer holds the replay; its loss
+//! the next frames back until every script has nearly read what it asks
+//! for, so a run gives the same events at every speed. A script
+//! that reads nothing for [`HOLD_LIMIT`] no longer holds the replay; its loss
 //! is then counted as in a measurement.
 
 use std::{
@@ -26,24 +29,29 @@ use std::{
 
 use canexus_core::{
     app_service::{
-        AppService, Command, Origin, Permission, Reply, Scope, SessionHandle, SERVICE_VERSION,
+        AppService, ClientHandle, Command, Origin, Permission, Reply, Scope, SessionHandle,
+        SERVICE_VERSION,
     },
     can::CanFrame,
-    event::Observed,
+    event::{ChannelId, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    measurement::xcp::XcpBatch,
     recording::reader::RecordedFrame,
     script_engine::MAX_SCRIPT_SESSIONS,
-    script_ipc::MAX_SCRIPT_CAN_CHANNELS,
+    script_ipc::{ScriptList, ScriptStatus, MAX_SCRIPT_CAN_CHANNELS},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider},
-        FlushClock, SessionConfig, SubscriptionId,
+        FlushClock, Generation, SessionConfig, SubscriptionId,
     },
 };
+use canexus_plugin_canopen::observer::{Networks, Recognizer};
 
 use crate::{
     capture::SOURCE,
+    script_modules::{uds_listener, CanopenEvents},
     script_tx::ScriptTxQueue,
     service_link::{LiveService, ScriptPort, SharedService},
+    uds_capture::{Collector, Completions},
 };
 
 /// Frames per published batch.
@@ -51,6 +59,11 @@ const BATCH_EVENTS: usize = 64;
 /// Frames that may wait for a script when the next ones are submitted. Each
 /// waiting batch holds at least one, so the queue has room for one more poll.
 const WAITING_FRAMES: usize = 32;
+/// Protocol events that may wait for a script. The host keeps 1024, and one
+/// frame seldom ends more than one exchange.
+const WAITING_EVENTS: u64 = 256;
+/// Measured values that may wait for a script; the host keeps 65 536.
+const WAITING_VALUES: u64 = 16 * 1024;
 /// Batches one script channel may have waiting.
 const QUEUE_BATCHES: usize =
     WAITING_FRAMES + crate::offline_source::POLL_BATCH.div_ceil(BATCH_EVENTS) + 2;
@@ -74,9 +87,70 @@ pub(crate) struct ReplayScripts {
 struct Runtime {
     service: SharedService,
     session: SessionHandle,
-    /// Per subscription: frames taken so far and since when it holds the
-    /// replay without taking more.
-    holds: HashMap<SubscriptionId, (u64, Instant)>,
+    status: Arc<ScriptStatus>,
+    protocols: Protocols,
+    /// What holds the replay: how far it was read and since when no further.
+    holds: HashMap<Reader, (u64, Instant)>,
+}
+
+/// One queue or list a script reads.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Reader {
+    Frames(SubscriptionId),
+    List(ClientHandle, ScriptList),
+}
+
+/// Recognizes exchanges and node states for `canexus.on_uds` and
+/// `canexus.on_canopen_…` in the replayed frames.
+struct Protocols {
+    networks: Networks,
+    recognizer: Recognizer,
+    canopen: CanopenEvents,
+    uds: Option<Collector>,
+    /// Gap-free number of the next frame; a loss skips one.
+    next: u64,
+    losses: u64,
+    last_ns: u64,
+}
+
+impl Protocols {
+    fn new(generation: Generation, channels: &[u32], status: &Arc<ScriptStatus>) -> Self {
+        let channels = channels.iter().copied().map(ChannelId::new);
+        Self {
+            networks: Networks::default(),
+            recognizer: Recognizer::default(),
+            canopen: CanopenEvents::new(status),
+            uds: Collector::new(generation, SOURCE, channels, Completions::default())
+                .map(|collector| collector.with_listener(uds_listener(status))),
+            next: 0,
+            losses: 0,
+            last_ns: 0,
+        }
+    }
+
+    /// Frames are missing before the next one.
+    fn note_gap(&mut self) {
+        self.next += 1;
+        self.losses += 1;
+        self.recognizer.interrupt(&self.networks);
+        if let Some(uds) = &mut self.uds {
+            uds.note_loss(self.losses);
+        }
+    }
+
+    fn observe(&mut self, mut event: Observed<CanFrame>, timeline_ns: u64) {
+        event.id.sequence = self.next;
+        self.next += 1;
+        self.last_ns = timeline_ns;
+        let events = std::slice::from_ref(&event);
+        self.recognizer.observe(&self.networks, events);
+        self.canopen.observe(&self.networks, events);
+        if let Some(uds) = &mut self.uds {
+            let now = Duration::from_nanos(timeline_ns);
+            uds.tick(now);
+            uds.observe(events, now);
+        }
+    }
 }
 
 impl ReplayScripts {
@@ -136,10 +210,26 @@ impl ReplayScripts {
             .is_none_or(|runtime| runtime.ready(now))
     }
 
-    /// Submits replayed frames in replay order.
-    pub(crate) fn feed(&self, frames: &[RecordedFrame]) {
+    /// Submits replayed frames in replay order. Frames are missing before each
+    /// index in `gaps`.
+    pub(crate) fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize]) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.feed(frames, gaps, &self.channels);
+        }
+    }
+
+    /// Hands over measured values decoded from the replayed frames.
+    pub(crate) fn values(&self, batch: &XcpBatch) {
         if let Some(runtime) = &self.runtime {
-            runtime.feed(frames);
+            runtime.status.push_values(batch);
+        }
+    }
+
+    /// The position of the replay moved: unfinished exchanges and node states
+    /// are forgotten.
+    pub(crate) fn jumped(&mut self) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.restart_protocols(&self.channels);
         }
     }
 }
@@ -203,6 +293,7 @@ impl Runtime {
         // Nothing takes requests from this queue, so it is closed at once.
         let transmit = Arc::new(ScriptTxQueue::new(mpsc::sync_channel(1).0));
         transmit.close();
+        let status = Arc::clone(&transmit.status);
         let live = LiveService::new(&service, project, session, None)
             .with_scripts(ScriptPort {
                 channels: channels.iter().map(|&channel| (channel, None)).collect(),
@@ -214,6 +305,8 @@ impl Runtime {
         let runtime = Self {
             service,
             session,
+            protocols: Protocols::new(session.generation(), channels, &status),
+            status,
             holds: HashMap::new(),
         };
         Ok((runtime, live))
@@ -224,38 +317,61 @@ impl Runtime {
             Some(StartedProvider::Can(session)) => session.status(),
             _ => return true,
         };
+        // A channel the script never reads holds nothing back.
+        let frames = status
+            .subscriptions
+            .iter()
+            .filter(|entry| entry.asked && entry.pending_events > WAITING_FRAMES as u64)
+            .map(|entry| (Reader::Frames(entry.id), entry.received_events));
+        let lists = self.status.backlogs().into_iter().filter(|entry| {
+            entry.waiting
+                > match entry.list {
+                    ScriptList::Events => WAITING_EVENTS,
+                    ScriptList::Values => WAITING_VALUES,
+                }
+        });
+        let behind: HashMap<Reader, u64> = frames
+            .chain(lists.map(|entry| (Reader::List(entry.client, entry.list), entry.position)))
+            .collect();
+        self.holds.retain(|reader, _| behind.contains_key(reader));
         let mut ready = true;
-        self.holds
-            .retain(|id, _| status.subscriptions.iter().any(|entry| entry.id == *id));
-        for entry in &status.subscriptions {
-            // A channel the script never reads holds nothing back.
-            if !entry.asked || entry.pending_events <= WAITING_FRAMES as u64 {
-                self.holds.remove(&entry.id);
-                continue;
-            }
-            let (taken, since) = self
-                .holds
-                .entry(entry.id)
-                .or_insert((entry.received_events, now));
-            if *taken != entry.received_events {
-                (*taken, *since) = (entry.received_events, now);
+        for (reader, read) in behind {
+            let (known, since) = self.holds.entry(reader).or_insert((read, now));
+            if *known != read {
+                (*known, *since) = (read, now);
             }
             ready &= now.duration_since(*since) >= HOLD_LIMIT;
         }
         ready
     }
 
-    fn feed(&self, frames: &[RecordedFrame]) {
+    fn restart_protocols(&mut self, channels: &[u32]) {
+        self.protocols = Protocols::new(self.session.generation(), channels, &self.status);
+    }
+
+    fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize], channels: &[u32]) {
         let input = match self.service.lock().capture(self.session) {
             Some(StartedProvider::Can(session)) => session.input(),
             _ => return,
         };
-        for frame in frames {
+        let mut gaps = gaps.iter().copied().peekable();
+        for (index, frame) in frames.iter().enumerate() {
+            // A loop started again.
+            if frame.timeline_ns < self.protocols.last_ns {
+                self.restart_protocols(channels);
+            }
+            if gaps.next_if_eq(&index).is_some() {
+                self.protocols.note_gap();
+            }
             let mut event: Observed<CanFrame> = frame.observed;
             // Channels are numbered across all sources of a recording.
             event.id.source = SOURCE;
             // A full budget is counted as a rejection by the session.
             let _ = input.submit(self.session.generation(), event);
+            // Without a script nothing listens.
+            if self.status.has_listeners() {
+                self.protocols.observe(event, frame.timeline_ns);
+            }
         }
     }
 }
@@ -310,7 +426,7 @@ mod tests {
     fn the_session_exists_only_while_switched_on_and_cannot_send() {
         let (mut scripts, live, switch) = ReplayScripts::new(vec![0, 1]);
         scripts.sync().unwrap();
-        scripts.feed(&frames(0, 3));
+        scripts.feed(&frames(0, 3), &[]);
         assert!(live.lock().unwrap().is_none());
         assert!(scripts.ready(Instant::now()));
         switch.store(true, Ordering::Release);
@@ -363,7 +479,7 @@ mod tests {
             while !scripts.ready(Instant::now()) {
                 thread::sleep(Duration::from_millis(1));
             }
-            scripts.feed(&frames(poll * batch, batch));
+            scripts.feed(&frames(poll * batch, batch), &[]);
         }
         let (sequences, lost) = reader.join().unwrap();
         assert_eq!(lost, 0);
@@ -378,7 +494,7 @@ mod tests {
         assert!(stuck.recv_timeout(Duration::ZERO).is_err());
         let now = Instant::now();
         assert!(scripts.ready(now));
-        scripts.feed(&frames(0, 512));
+        scripts.feed(&frames(0, 512), &[]);
         assert!(!scripts.ready(now));
         assert!(!scripts.ready(now + HOLD_LIMIT / 2));
         assert!(scripts.ready(now + HOLD_LIMIT));
