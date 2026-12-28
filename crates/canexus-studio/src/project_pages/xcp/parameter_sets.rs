@@ -90,8 +90,26 @@ pub(crate) enum Request {
         ecu: String,
         values: Values,
     },
+    /// Changes values of the set and removes others.
+    Edit {
+        id: String,
+        ecu: String,
+        values: Values,
+        removed: BTreeSet<String>,
+    },
     Delete {
         id: String,
+    },
+    Duplicate {
+        id: String,
+        new_id: String,
+        name: String,
+    },
+    /// Takes parameters and cells of another set.
+    Copy {
+        from: String,
+        to: String,
+        paths: BTreeSet<String>,
     },
 }
 
@@ -180,7 +198,24 @@ fn carry_out(project: &mut ProjectUi, request: Request) -> Result<(), String> {
             let (id, table) = xcp_dataset::update(catalog, &id, &ecu, &stored(&values)?)?;
             (id, Some(table))
         }
+        Request::Edit {
+            id,
+            ecu,
+            values,
+            removed,
+        } => {
+            let (id, table) = xcp_dataset::edit(catalog, &id, &ecu, &stored(&values)?, &removed)?;
+            (id, Some(table))
+        }
         Request::Delete { id } => (ObjectId(Kind::Calibration, id), None),
+        Request::Duplicate { id, new_id, name } => {
+            let (id, table) = xcp_dataset::duplicate(catalog, &id, &new_id, &name)?;
+            (id, Some(table))
+        }
+        Request::Copy { from, to, paths } => {
+            let (id, table) = xcp_dataset::copy(catalog, &from, &to, &paths)?;
+            (id, Some(table))
+        }
     };
     project.stage_parameter_set(id, table)
 }
@@ -247,6 +282,22 @@ fn type_name(kind: ScalarType) -> &'static str {
     }
 }
 
+/// The type a stored value can be edited in, or why it cannot be.
+pub(crate) fn editable(entry: &Entry) -> Result<ScalarType, String> {
+    if entry.converted {
+        return Err("The set holds a converted value, not the raw one".into());
+    }
+    let kinds = [Width::One, Width::Two, Width::Four, Width::Eight]
+        .into_iter()
+        .flat_map(|width| [ScalarType::Unsigned(width), ScalarType::Signed(width)])
+        .chain([ScalarType::Float32, ScalarType::Float64, ScalarType::Bool]);
+    let saved = entry.expected_type.as_deref();
+    kinds
+        .into_iter()
+        .find(|kind| Some(type_name(*kind)) == saved)
+        .ok_or_else(|| "The set does not say which type the value has".into())
+}
+
 /// Integers, floats and booleans never stand for each other: 800 as a scaled
 /// integer is another quantity than 800.0.
 fn family(type_name: &str) -> Option<u8> {
@@ -279,12 +330,15 @@ fn check_type(converted: bool, saved: Option<&str>, kind: ScalarType) -> Result<
 }
 
 fn in_type(number: Number, kind: ScalarType) -> Result<RawValue, String> {
+    parse(&number.to_string(), kind)
+}
+
+pub(crate) fn parse(text: &str, kind: ScalarType) -> Result<RawValue, String> {
     let now = type_name(kind);
-    kind.parse(&number.to_string())
-        .map_err(|error| match error {
-            ParseError::OutOfRange => format!("Does not fit into {now}"),
-            _ => format!("Is no {now} value"),
-        })
+    kind.parse(text).map_err(|error| match error {
+        ParseError::OutOfRange => format!("Does not fit into {now}"),
+        _ => format!("Is no {now} value"),
+    })
 }
 
 /// The cells of an array as a set has them.
@@ -375,6 +429,20 @@ pub(crate) struct Line {
     /// Stored values; empty where a set has none.
     pub(crate) values: [String; 2],
     pub(crate) relation: Relation,
+}
+
+impl Line {
+    /// Whether this value can be copied from the set `from` (0 or 1) into the
+    /// other one. An array that cannot be read has no value.
+    pub(crate) fn copyable(&self, from: usize) -> bool {
+        let has = match self.relation {
+            Relation::Same => false,
+            Relation::Differs => true,
+            Relation::OnlyFirst => from == 0,
+            Relation::OnlySecond => from == 1,
+        };
+        has && self.values[from].starts_with(|c: char| c.is_ascii_digit() || c == '-')
+    }
 }
 
 /// Compares two sets of one ECU, cell by cell. Values of different kinds of
@@ -586,6 +654,20 @@ mod tests {
         let place = |path: &str| lines.iter().position(|line| line.path == path);
         assert!(place("map[2]") < place("map[10]"));
         assert_eq!(lines.len(), 4 + 12);
+        assert_eq!(
+            ["a", "b", "kind", "wide"].map(|path| of(path).copyable(0)),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            ["a", "b", "kind", "wide"].map(|path| of(path).copyable(1)),
+            [false, true, true, false]
+        );
+        let unreadable = Line {
+            path: "map".into(),
+            values: ["not readable".into(), "-1".into()],
+            relation: Relation::Differs,
+        };
+        assert_eq!([0, 1].map(|from| unreadable.copyable(from)), [false, true]);
     }
 
     #[test]

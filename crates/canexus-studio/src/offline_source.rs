@@ -2334,11 +2334,14 @@ mod tests {
         session.set_speed(Speed::Unbounded);
         session.play();
         wait([2, 1]);
-        // Only what comes after the new position.
+        // Only what comes after the new position. Without the pause the jump
+        // plays on at once, and `play` starts again if that already ended.
+        session.pause();
         session.seek(8_000_000);
         session.play();
         wait([1, 1]);
         // The end of a range is not the end of the recording.
+        session.pause();
         session.set_range(Some((0, 15_000_000)));
         session.seek(0);
         session.play();

@@ -13,7 +13,9 @@ column was checked in the code or in the running demo project.
 | Chronological and fixed order | Yes, per view | Yes |
 | Decoded names and signals in the row | Yes, by DBC | Yes |
 | Protocol names for calibration traffic | New: XCP frames of project ECUs show the ECU and the packet, for example `demo_ecu SHORT_UPLOAD` | Yes, with a description file |
-| Address, length and data of an XCP command | No. The byte order is known only after CONNECT, which a page may not contain | Partly |
+| Address, length and data of an XCP command | New: for example `4 bytes from 0x70001234`, with the byte order from the answer to CONNECT | Partly |
+| Command and data of an XCP answer | New: for example `For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04` | Partly |
+| Symbol at the address | No | Partly |
 | Compare two frames, statistics | Comparison reference, Bus Statistics | Detail, difference and statistics views |
 | Several independent views, filter groups | Yes | Yes |
 
@@ -30,15 +32,15 @@ column was checked in the code or in the running demo project.
 | Undo of new values | Yes | Yes |
 | Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
 | Compare two sets | New: list of the differences, without the ECU | Yes |
-| Edit or copy parts of a set offline | No | Yes |
+| Copy parts of a set into another one offline | New: marked parameters and cells, also into a duplicate | Yes |
+| Edit a value of a set offline | New: change or remove, checked against type and limits | Yes |
 | Calibration pages, flash | No | Yes |
 
 ## Largest remaining gaps, in suggested order
 
 1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
-2. Parameter sets: editing and merging offline (REQ-CAL-007, REQ-XCP-UX-009).
-3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
-4. Decoded XCP command parameters in the Trace, bound to the session.
+2. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
+3. Symbols for the addresses of XCP commands in the Trace.
 
 ## Public sources for the Vector tools
 

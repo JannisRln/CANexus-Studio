@@ -19,13 +19,53 @@
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
 - Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) solves this with stage 3. Native Windows check.
 
+## DEV-025 — Editing parameter sets without the ECU (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR opened with this change. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
+- Implemented: "Edit…" in the menu of the parameter sets changes single values, also cells of arrays, and leaves values out. Nothing is sent to the ECU.
+- A new value must fit the type it was saved as and the limits of the project. A converted value or one without a type cannot be edited; the dialog says why.
+- Evidence (Linux, local): Clippy; 3495 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme): wrong value, change, take back, remove and save, then the file compared. Not checked: native Windows use, light theme.
+- Remaining: a cell of a stored array cannot be left out alone; new parameters come from the ECU or another set.
+
+## DEV-025 — Merging parameter sets without the ECU (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c2625a9e`; PR #636, merged as `88854111` with 8 of 8 checks passed on `d387de2a`. Owned scope: `xcp_dataset.rs`, `parameter_set_menu.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-CAL-007, REQ-XCP-UX-009 (both partial).
+- Implemented: "Compare or merge two sets…" copies marked parameters and cells from one set of an ECU to the other. "Duplicate…" makes a second set with the same content. Nothing is sent to the ECU.
+- A copied value keeps its type and, if it has one, its conversion. Single cells go into an array only if it has the same type and size; otherwise the change is refused with a reason.
+- Evidence (Linux, local): Clippy; 3492 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with two sets of the demo ECU: mark, copy, duplicate and save, then the files compared. Not checked: native Windows use, light theme, sets of other tools.
+- Remaining: editing single values of a set without the ECU.
+
+## DEV-025 — XCP answers in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `09875b57`; PR #635, merged as `c2625a9e` with 6 of 6 checks passed on `13a7b1d9`. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: an XCP answer shows its command and its data in the column Interpretation, for example `For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04`. An error shows the command that failed.
+- An answer belongs to the last command, because an ECU works on one at a time. Without CONNECT, or if frames are missing in between, the answer stays without a command. The last 32768 answers are kept.
+- Evidence (Linux, local): Clippy; 3489 workspace tests passed, 81 ignored; in a virtual measurement every answer of the simulated ECU names the command before it. Not checked: a real ECU, native Windows use.
+- Remaining: symbols for addresses.
+
+## DEV-025 — XCP command parameters in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3df49964`; PR #634, merged as `09875b57` with 7 of 7 checks passed on `d4b88569`. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: the column Interpretation shows what an XCP command of a project ECU asks for, for example `4 bytes from 0x70001234` or `DAQ list 1, event 2`. Events of the ECU have names, such as `Event: DAQ overload`. This also works in a replay.
+- The byte order comes from the answer to CONNECT, which the capture or replay worker keeps. Without it, for example after a seek behind CONNECT, address and number bytes stay in brackets as they were sent.
+- Evidence (Linux, local): Clippy; 3486 workspace tests passed, 81 ignored; a virtual measurement with the simulated ECU shows the address of its EPK. Not checked: a real ECU, native Windows use.
+- Remaining: answers bound to their command, symbols for addresses.
+
+## DEV-011, DEV-046 — Signals beyond 64 bytes (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ba00d116`; PR #633, merged as `3df49964` with 10 of 10 checks passed on `d08ad5c0`. Owned scope: `dbc/signal.rs`, transport reception in `protocol_plugin/j1939.rs`. REQ-DBC-002, REQ-J1939-002, REQ-J1939-006; DEV-DEC-119.
+- Implemented: signals anywhere in a message of up to 1785 bytes, for example in long J1939 messages, are decoded in Trace, Graphics and Numeric.
+- Fixed: a J1939 multi-frame message was lost if its fill bytes or reserved bytes were not 0xFF.
+- Evidence (Linux, local): Clippy; 3481 workspace tests passed, 81 ignored; a broadcast of 100 bytes gives samples of a signal in bytes 96 and 97. Not checked: a real ECU, native Windows use.
+- Remaining: signals wider than 64 bits; strings that end with a backslash.
+
 ## DEV-011 — Unusual DBC files (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `75aa07b5`; PR opened with this change. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `75aa07b5`; PR #632, merged as `ba00d116` with 10 of 10 checks passed on `56ef3d12`. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
 - Fixed: one declaration that cannot be used rejected the whole DBC file. It is now reported with its line and left out: a message with an invalid identifier, an invalid length or a repeated identifier, a malformed signal, a signal wider than 64 bits, malformed value labels. A signal with an unreadable value type or multiplexing is left out, because its value would be wrong.
 - Implemented: messages up to 1785 bytes (J1939 transport protocol); the generator does not offer messages that do not fit one CAN frame. `SIG_VALTYPE_` without a colon, whole numbers such as `1.0` in value labels, a byte order mark.
 - Evidence (Linux, local): Clippy; 3477 workspace tests passed, 81 ignored. Not checked: DBC files of other tools beyond the constructed cases, native Windows use.
-- Remaining: signals beyond the first 64 bytes of a transport message and signals wider than 64 bits; strings that end with a backslash.
+- Remaining: signals beyond the first 64 bytes of a transport message (done in the next entry); signals wider than 64 bits; strings that end with a backslash.
 
 ## DEV-041, DEV-042 — Bus errors during a replay (2026-12-28)
 

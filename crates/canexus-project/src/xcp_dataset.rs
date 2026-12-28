@@ -9,7 +9,7 @@
 //! array is one entry of `[arrays]`, nested like its dimensions. A cell has
 //! one place only: in its array if the set has that, else in `[values]`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use toml::{Table, Value};
 
@@ -309,6 +309,19 @@ pub fn create(
     ecu: &str,
     values: &NewValues,
 ) -> Result<(ObjectId, Table), &'static str> {
+    let (key, name) = new_key(catalog, id, name)?;
+    let mut table = Table::new();
+    table.insert("schema_version".into(), Value::Integer(1));
+    table.insert("id".into(), Value::String(id.to_owned()));
+    table.insert("name".into(), Value::String(name));
+    table.insert("ecu".into(), Value::String(ecu.to_owned()));
+    table.insert("values".into(), Value::Table(Table::new()));
+    put(&mut table, values)?;
+    Ok((key, table))
+}
+
+/// Key and trimmed name of a set that does not exist yet.
+fn new_key(catalog: &Catalog, id: &str, name: &str) -> Result<(ObjectId, String), &'static str> {
     let name = name.trim();
     if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
         return Err("Enter a name of at most 128 characters");
@@ -320,14 +333,155 @@ pub fn create(
     if catalog.files().contains_key(&key) {
         return Err("A parameter set with this name already exists");
     }
-    let mut table = Table::new();
-    table.insert("schema_version".into(), Value::Integer(1));
-    table.insert("id".into(), Value::String(id.to_owned()));
-    table.insert("name".into(), Value::String(name.to_owned()));
-    table.insert("ecu".into(), Value::String(ecu.to_owned()));
-    table.insert("values".into(), Value::Table(Table::new()));
-    put(&mut table, values)?;
+    Ok((key, name.to_owned()))
+}
+
+fn stored(catalog: &Catalog, id: &str) -> Result<(ObjectId, Table), &'static str> {
+    let key = ObjectId(Kind::Calibration, id.to_owned());
+    let table = catalog.files().get(&key).and_then(|file| parse(&file.text));
+    Ok((
+        key,
+        table.ok_or("The parameter set does not exist any more")?,
+    ))
+}
+
+/// A second set with the content of `id`, also the fields of other tools.
+pub fn duplicate(
+    catalog: &Catalog,
+    id: &str,
+    new_id: &str,
+    name: &str,
+) -> Result<(ObjectId, Table), &'static str> {
+    let (key, name) = new_key(catalog, new_id, name)?;
+    let (_, mut table) = stored(catalog, id)?;
+    table.insert("id".into(), Value::String(new_id.to_owned()));
+    table.insert("name".into(), Value::String(name));
     Ok((key, table))
+}
+
+/// Content of the set `to` after it took the parameters and cells `paths` of
+/// `from` with their meaning. Everything else in it stays.
+pub fn copy(
+    catalog: &Catalog,
+    from: &str,
+    to: &str,
+    paths: &BTreeSet<String>,
+) -> Result<(ObjectId, Table), &'static str> {
+    const GONE: &str = "The other set does not have this value any more";
+    let (_, source) = stored(catalog, from)?;
+    let (key, mut target) = stored(catalog, to)?;
+    if source.get("ecu").and_then(Value::as_str) != target.get("ecu").and_then(Value::as_str) {
+        return Err("The parameter sets belong to different ECUs");
+    }
+    let within = |section: &str, path: &str| source.get(section).and_then(|table| table.get(path));
+    let mut cells: BTreeMap<&str, Vec<Vec<u32>>> = BTreeMap::new();
+    for path in paths {
+        let part = split(path);
+        if let Some((array, position)) = part.filter(|(array, _)| within("arrays", array).is_some())
+        {
+            cells.entry(array).or_default().push(position);
+            continue;
+        }
+        let value = within("values", path).ok_or(GONE)?;
+        let contract = within("contracts", path);
+        copy_value(&mut target, path, value, contract)?;
+    }
+    for (path, positions) in cells {
+        let entry = within("arrays", path).ok_or(GONE)?;
+        copy_cells(&mut target, path, entry, &positions)?;
+    }
+    Ok((key, target))
+}
+
+const UNREADABLE: &str = "The parameter set is unreadable";
+const DIFFERENT: &str =
+    "The set has the whole array in another form. Update it in the XCP Array widget";
+
+fn copy_value(
+    target: &mut Table,
+    path: &str,
+    value: &Value,
+    contract: Option<&Value>,
+) -> Result<(), &'static str> {
+    if let Some((array, position)) = split(path).filter(|(array, _)| has_array(target, array)) {
+        let facts = entry(value, contract).filter(|facts| !facts.converted);
+        let facts = facts.ok_or(DIFFERENT)?;
+        let cells = [(position, facts.number)];
+        return set_cells(target, array, &cells, facts.expected_type.as_deref());
+    }
+    section(target, "values")?.insert(path.to_owned(), value.clone());
+    let contracts = section(target, "contracts")?;
+    match contract {
+        Some(contract) => contracts.insert(path.to_owned(), contract.clone()),
+        None => contracts.remove(path),
+    };
+    Ok(())
+}
+
+fn copy_cells(
+    target: &mut Table,
+    path: &str,
+    entry: &Value,
+    positions: &[Vec<u32>],
+) -> Result<(), &'static str> {
+    let known = array(entry);
+    let whole = !known.numbers.is_empty() && positions.len() == known.numbers.len();
+    let present = target.get("arrays").and_then(|arrays| arrays.get(path));
+    let same_size = present.is_none_or(|present| array(present).dimensions == known.dimensions);
+    if whole && same_size {
+        remove_cells(target, path);
+        section(target, "arrays")?.insert(path.to_owned(), entry.clone());
+        return Ok(());
+    }
+    if known.converted {
+        return Err("Single values of an array with converted values cannot be copied");
+    }
+    let cells = positions
+        .iter()
+        .map(|position| {
+            let number = offset(position, &known.dimensions).and_then(|at| known.numbers.get(at));
+            Some((position.clone(), *number?))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or("The other set does not have this value any more")?;
+    let kind = known.expected_type.as_deref();
+    if present.is_some() {
+        return set_cells(target, path, &cells, kind);
+    }
+    let mut contract = Table::new();
+    contract.insert("representation".into(), Value::String("raw".into()));
+    if let Some(kind) = kind {
+        contract.insert("expected_type".into(), Value::String(kind.to_owned()));
+    }
+    let contract = Value::Table(contract);
+    for (position, number) in cells {
+        let subscript: String = position.iter().map(|at| format!("[{at}]")).collect();
+        let path = format!("{path}{subscript}");
+        copy_value(target, &path, &toml_number(number), Some(&contract))?;
+    }
+    Ok(())
+}
+
+fn has_array(table: &Table, path: &str) -> bool {
+    let arrays = table.get("arrays");
+    arrays.is_some_and(|arrays| arrays.get(path).is_some())
+}
+
+/// Removes the single cells of an array that gets one entry.
+fn remove_cells(table: &mut Table, path: &str) {
+    for section in ["values", "contracts"] {
+        if let Some(entries) = table.get_mut(section).and_then(Value::as_table_mut) {
+            entries.retain(|key, _| split(key).is_none_or(|(array, _)| array != path));
+        }
+    }
+}
+
+fn section<'a>(table: &'a mut Table, name: &str) -> Result<&'a mut Table, &'static str> {
+    table
+        .entry(name)
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .ok_or(UNREADABLE)
 }
 
 /// Content of a set after `values` were replaced or added. Its other
@@ -338,12 +492,7 @@ pub fn update(
     ecu: &str,
     values: &NewValues,
 ) -> Result<(ObjectId, Table), &'static str> {
-    let key = ObjectId(Kind::Calibration, id.to_owned());
-    let mut table = catalog
-        .files()
-        .get(&key)
-        .and_then(|file| parse(&file.text))
-        .ok_or("The parameter set does not exist any more")?;
+    let (key, mut table) = stored(catalog, id)?;
     if table.get("ecu").and_then(Value::as_str) != Some(ecu) {
         return Err("The parameter set belongs to another ECU");
     }
@@ -351,8 +500,33 @@ pub fn update(
     Ok((key, table))
 }
 
+/// Content of a set after `values` were changed and the single values
+/// `removed` were left out. Everything else in it stays.
+pub fn edit(
+    catalog: &Catalog,
+    id: &str,
+    ecu: &str,
+    values: &NewValues,
+    removed: &BTreeSet<String>,
+) -> Result<(ObjectId, Table), &'static str> {
+    let (key, mut table) = stored(catalog, id)?;
+    if table.get("ecu").and_then(Value::as_str) != Some(ecu) {
+        return Err("The parameter set belongs to another ECU");
+    }
+    if *values != NewValues::default() {
+        put(&mut table, values)?;
+    }
+    for path in removed {
+        for section in ["values", "contracts"] {
+            if let Some(entries) = table.get_mut(section).and_then(Value::as_table_mut) {
+                entries.remove(path);
+            }
+        }
+    }
+    Ok((key, table))
+}
+
 fn put(table: &mut Table, new: &NewValues) -> Result<(), &'static str> {
-    const UNREADABLE: &str = "The parameter set is unreadable";
     if new.values.is_empty() && new.arrays.is_empty() {
         return Err("There is no current ECU value to save");
     }
@@ -373,22 +547,15 @@ fn put(table: &mut Table, new: &NewValues) -> Result<(), &'static str> {
             return Err("The array has another size than its values");
         }
         // Its cells have no second place in the set.
-        for section in ["values", "contracts"] {
-            if let Some(entries) = table.get_mut(section).and_then(Value::as_table_mut) {
-                entries.retain(|key, _| split(key).is_none_or(|(array, _)| array != path));
-            }
-        }
+        remove_cells(table, path);
         let contract = subtable(table, "arrays", path).ok_or(UNREADABLE)?;
         describe(contract, array.type_name);
         contract.insert("values".into(), nested(&array.numbers, &array.dimensions));
     }
     for (path, value) in &new.values {
-        if let Some((array, position)) = split(path).filter(|(array, _)| {
-            table
-                .get("arrays")
-                .is_some_and(|arrays| arrays.get(array).is_some())
-        }) {
-            set_cell(table, array, &position, *value)?;
+        if let Some((array, position)) = split(path).filter(|(array, _)| has_array(table, array)) {
+            let cells = [(position, value.number)];
+            set_cells(table, array, &cells, Some(value.type_name))?;
             continue;
         }
         table
@@ -419,32 +586,30 @@ fn describe(contract: &mut Table, type_name: &str) {
     contract.insert("representation".into(), Value::String("raw".into()));
 }
 
-/// Changes one cell of a stored array. The other cells keep their meaning, so
+/// Changes cells of a stored array. The other cells keep their meaning, so
 /// the type must be the same.
-fn set_cell(
+fn set_cells(
     table: &mut Table,
     path: &str,
-    position: &[u32],
-    value: NewValue,
+    cells: &[(Vec<u32>, Number)],
+    expected_type: Option<&str>,
 ) -> Result<(), &'static str> {
-    const DIFFERENT: &str =
-        "The set has the whole array in another form. Update it in the XCP Array widget";
     let stored = table
         .get_mut("arrays")
         .and_then(|arrays| arrays.get_mut(path))
         .ok_or(DIFFERENT)?;
     let known = array(stored);
-    if known.converted
-        || known.expected_type.as_deref() != Some(value.type_name)
-        || offset(position, &known.dimensions).is_none()
-    {
+    if known.converted || known.expected_type.as_deref() != expected_type {
         return Err(DIFFERENT);
     }
-    let mut cell = stored.get_mut("values").ok_or(DIFFERENT)?;
-    for &at in position {
-        cell = cell.get_mut(at as usize).ok_or(DIFFERENT)?;
+    for (position, number) in cells {
+        offset(position, &known.dimensions).ok_or(DIFFERENT)?;
+        let mut cell = stored.get_mut("values").ok_or(DIFFERENT)?;
+        for &at in position {
+            cell = cell.get_mut(at as usize).ok_or(DIFFERENT)?;
+        }
+        *cell = toml_number(*number);
     }
-    *cell = toml_number(value.number);
     Ok(())
 }
 
@@ -583,6 +748,97 @@ mod tests {
         }
         assert!(update(&files, "base", "motor", &grid(&[2, 3], &[1])).is_err());
         assert!(update(&files, "base", "motor", &grid(&[], &[1])).is_err());
+    }
+
+    fn copied(from: &str, to: &str, paths: &[&str]) -> Result<ParameterSet, &'static str> {
+        let files = catalog(&[("from", from), ("to", to)]);
+        let paths = paths.iter().map(|path| (*path).to_owned()).collect();
+        let (id, table) = copy(&files, "from", "to", &paths)?;
+        assert_eq!(id.1, "to");
+        let text = toml::to_string(&table).unwrap();
+        Ok(read(&catalog(&[("to", &text)])).remove(0))
+    }
+
+    #[test]
+    fn copied_values_keep_their_meaning_and_the_rest_stays() {
+        let to = "ecu = \"motor\"\n[values]\nlimit = 9\nown = 5\n\
+            [contracts.\"pid.kp\"]\nconversion = \"c\"\n";
+        let set = copied(BASE, to, &["limit", "scaled", "pid.kp"]).unwrap();
+        assert_eq!(set.values["limit"].number, Number::Integer(3));
+        assert_eq!(set.values["limit"].expected_type.as_deref(), Some("uint16"));
+        assert!(set.values["scaled"].converted, "still a converted value");
+        assert!(!set.values["pid.kp"].converted, "no old conversion");
+        assert_eq!(set.values["own"].number, Number::Integer(5));
+        assert!(!set.values.contains_key("on"));
+        assert!(copied(BASE, to, &["gone"]).is_err());
+        assert!(copied(BASE, "ecu = \"other\"\n[values]\n", &["limit"]).is_err());
+    }
+
+    #[test]
+    fn cells_are_copied_into_the_form_the_other_set_has() {
+        let all = ["map[0][0]", "map[0][1]", "map[1][0]", "map[1][1]"];
+        let with = |kind: &str, values: &str| {
+            format!("{BASE}[arrays.map]\nexpected_type = \"{kind}\"\nvalues = {values}\n")
+        };
+        let numbers = |set: &ParameterSet| set.arrays["map"].numbers.clone();
+        let from = with("int16", "[[1, 2], [3, 4]]");
+        // One cell into an array, into a set without it, and all of them.
+        let set = copied(&from, &with("int16", "[[5, 6], [7, 8]]"), &all[1..2]).unwrap();
+        assert_eq!(numbers(&set), [5, 2, 7, 8].map(Number::Integer));
+        let set = copied(&from, BASE, &all[1..3]).unwrap();
+        assert!(set.arrays.is_empty());
+        let cell = &set.values["map[1][0]"];
+        assert_eq!(cell.number, Number::Integer(3));
+        assert_eq!(cell.expected_type.as_deref(), Some("int16"));
+        let cells = format!("{BASE}[contracts]\n\"map[0][1]\" = {{}}\n");
+        let cells = cells.replace("[values]\n", "[values]\n\"map[0][1]\" = 9\n");
+        let cells = cells.replace("[contracts]\n\"map", "[contracts.\"map");
+        let cells = cells.replace("\" = {}\n", "\"]\nexpected_type = \"int16\"\n");
+        let set = copied(&from, &cells, &all).unwrap();
+        assert_eq!(numbers(&set), [1, 2, 3, 4].map(Number::Integer));
+        assert!(!set.values.contains_key("map[0][1]"), "one place only");
+        // A single cell into an array.
+        let set = copied(&cells, &from, &all[1..2]).unwrap();
+        assert_eq!(numbers(&set), [1, 9, 3, 4].map(Number::Integer));
+        // Another type only as a whole, another size not at all.
+        let other = with("uint8", "[[5, 6], [7, 8]]");
+        assert!(copied(&from, &other, &all[..1]).is_err());
+        let set = copied(&from, &other, &all).unwrap();
+        assert_eq!(set.arrays["map"].expected_type.as_deref(), Some("int16"));
+        assert!(copied(&from, &with("int16", "[[1, 2]]"), &all).is_err());
+    }
+
+    #[test]
+    fn values_are_changed_and_left_out_together() {
+        let files = catalog(&[("base", BASE)]);
+        let values = scalars(&[("limit".to_owned(), new(Number::Integer(7), "uint16"))]);
+        let removed = BTreeSet::from(["scaled".to_owned(), "gone".to_owned()]);
+        let (_, table) = edit(&files, "base", "motor", &values, &removed).unwrap();
+        assert_eq!(table["contracts"]["limit"]["note"].as_str(), Some("n"));
+        assert!(table["contracts"].get("scaled").is_none());
+        let set = &read(&catalog(&[("base", &toml::to_string(&table).unwrap())]))[0];
+        assert_eq!(set.values["limit"].number, Number::Integer(7));
+        assert_eq!(
+            set.values.keys().collect::<Vec<_>>(),
+            ["limit", "on", "pid.kp"]
+        );
+        let none = NewValues::default();
+        assert!(edit(&files, "base", "motor", &none, &removed).is_ok());
+        assert!(edit(&files, "base", "other", &none, &removed).is_err());
+    }
+
+    #[test]
+    fn a_duplicate_has_its_own_name_and_the_same_content() {
+        let files = catalog(&[("base", BASE)]);
+        let (id, table) = duplicate(&files, "base", "winter", " Winter ").unwrap();
+        assert_eq!(id.1, "winter");
+        assert_eq!(table["author"].as_str(), Some("x"));
+        assert_eq!(table["id"].as_str(), Some("winter"));
+        let copy = &read(&catalog(&[("winter", &toml::to_string(&table).unwrap())]))[0];
+        assert_eq!(copy.name, "Winter");
+        assert_eq!(copy.values, read(&files)[0].values);
+        assert!(duplicate(&files, "base", "base", "Base").is_err());
+        assert!(duplicate(&files, "gone", "winter", "Winter").is_err());
     }
 
     #[test]

@@ -305,6 +305,27 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_beyond_64_bytes_gives_samples() {
+        let text = DBC
+            .replace("Config: 12", "Config: 100")
+            .replace("80|16", "768|16");
+        let slot = dbc(1, &text, true);
+        let mut state = StoreState::new(64);
+        state.set_dbc(Arc::new(vec![slot.clone()]));
+        select(&mut state, &slot, DEFINED);
+        let mut payload = [0; 105];
+        payload[96] = 200;
+        payload[100..].fill(0xff);
+        let mut bus = bus();
+        let mut frames = vec![bus.frame(0x1CEC_FF00, &[0x20, 100, 0, 15, 0xff, 0xe3, 0xfe, 0])];
+        for (sequence, bytes) in (1..).zip(payload.chunks(7)) {
+            frames.push(bus.frame(0x1CEB_FF00, &[&[sequence], bytes].concat()));
+        }
+        Decoder::default().process(&mut state, &frames);
+        assert_eq!(values(&state, DEFINED, "Torque"), [Some(100.0)]);
+    }
+
+    #[test]
     fn senders_are_separate_and_unselected_ones_ignored() {
         let other = 0x0CFE_E321;
         let mut state = state(&[DEFINED, other]);

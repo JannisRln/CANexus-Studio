@@ -283,10 +283,43 @@ fn transport_faults_discard_state_without_partial_output() {
         Ok(Outcome::Pending)
     );
     assert_eq!(
-        monitor.observe(&packet(10, 1, 2, &[0; 7]), ms(190)),
-        Err(Error::InvalidPayload)
+        monitor.observe(&packet(10, 1, 1, &[0; 7]), ms(190)),
+        Err(Error::InvalidSequence)
     );
     assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn fill_and_reserved_bytes_do_not_lose_a_message() {
+    let payload = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let mut monitor = Monitor::new(config()).unwrap();
+    let mut announce = [0x20, 10, 0, 2, 0, 0xca, 0xfe, 0];
+    let broadcast = [
+        frame(1, 0x18ec_ff01, &announce),
+        packet(2, 1, 1, &payload[..7]),
+        packet(3, 1, 2, &[8, 9, 10, 0, 0, 0, 0]),
+    ];
+    announce[0] = 0x10;
+    announce[4] = 2;
+    let directed = [
+        frame(4, 0x18ec_0201, &announce),
+        directed(5, 2, 1, [0x11, 2, 1, 0, 0]),
+        directed_packet(6, 1, &payload[..7]),
+        directed_packet(7, 2, &[8, 9, 10, 0, 0, 0, 0]),
+        directed(8, 2, 1, [0x13, 10, 0, 2, 0]),
+    ];
+    for events in [&broadcast[..], &directed[..]] {
+        let (last, first) = events.split_last().unwrap();
+        for event in first {
+            let now = ms(event.id.sequence * 10);
+            assert_eq!(monitor.observe(event, now), Ok(Outcome::Pending));
+        }
+        let outcome = monitor.observe(last, ms(last.id.sequence * 10)).unwrap();
+        let Outcome::Message(message) = outcome else {
+            panic!("expected a complete message");
+        };
+        assert_eq!(message.payload.as_ref(), payload);
+    }
 }
 
 #[test]
