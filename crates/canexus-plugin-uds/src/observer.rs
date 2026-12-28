@@ -78,7 +78,14 @@ fn symbol(label: Label) -> Option<Symbol> {
         return None;
     };
     match name {
-        "SecurityAccess" => Some(Symbol::Key),
+        "SecurityAccess" | "Authentication" => Some(Symbol::Key),
+        "RequestDownload"
+        | "RequestUpload"
+        | "TransferData"
+        | "RequestTransferExit"
+        | "RequestFileTransfer"
+        | "ReadMemoryByAddress"
+        | "WriteMemoryByAddress" => Some(Symbol::Memory),
         "TesterPresent" => Some(Symbol::Pulse),
         "ECUReset" => Some(Symbol::Power),
         _ => None,
@@ -127,17 +134,7 @@ mod tests {
     /// The longest texts must reach the Trace uncut.
     #[test]
     fn every_label_fits_a_name() {
-        for service in [
-            sid::SESSION_CONTROL,
-            sid::ECU_RESET,
-            sid::CLEAR_DTC,
-            sid::READ_DTC,
-            sid::READ_DID,
-            sid::WRITE_DID,
-            sid::SECURITY_ACCESS,
-            sid::ROUTINE_CONTROL,
-            sid::TESTER_PRESENT,
-        ] {
+        for service in 0..=u8::MAX {
             for code in 0..=u8::MAX {
                 let answer = [0x7f, service, code];
                 if let Some(label) = names::payload(&answer, true, names::Stage::Single) {
@@ -147,7 +144,7 @@ mod tests {
             }
         }
         let long = Label::Service {
-            name: "ClearDiagnosticInformation",
+            name: "DynamicallyDefineDataIdentifier",
             response: true,
             stage: names::Stage::Complete,
             did: Some(0xffff),
@@ -164,6 +161,7 @@ mod tests {
             (sid::SECURITY_ACCESS, &[1][..], Some(Symbol::Key)),
             (sid::TESTER_PRESENT, &[0], Some(Symbol::Pulse)),
             (sid::ECU_RESET, &[1], Some(Symbol::Power)),
+            (sid::TRANSFER_DATA, &[1], Some(Symbol::Memory)),
             (sid::SESSION_CONTROL, &[3], None),
         ] {
             let message = |first| [&[first], params].concat();

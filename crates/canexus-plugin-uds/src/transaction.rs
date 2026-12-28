@@ -1,5 +1,5 @@
 //! Correlation is source-local and happens before view filtering or sorting.
-use crate::names::{payload, Label, Stage};
+use crate::names::{echo, payload, Label, Stage};
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
@@ -105,7 +105,7 @@ struct Outstanding {
     first: Option<EventTimestamp>,
     since: Duration,
     sid: u8,
-    /// The request itself, except for SecurityAccess.
+    /// The request itself, except for services that prove an identity.
     data: Option<Vec<u8>>,
     echo: Vec<u8>,
     pending: u32,
@@ -166,14 +166,7 @@ impl Tracker {
         }
         let label = payload(data, response, Stage::Complete)?;
         if !response {
-            let echo = match data {
-                [sid::READ_DID, hi, lo] | [sid::WRITE_DID, hi, lo, ..] => vec![*hi, *lo],
-                [sid::READ_DID, ..] => return None,
-                [sid::ROUTINE_CONTROL, sub, a, b, ..] => vec![sub & 0x7f, *a, *b],
-                [sid::CLEAR_DTC, ..] => vec![],
-                [_, sub, ..] => vec![sub & 0x7f],
-                _ => return None,
-            };
+            let echo = echo(data)?;
             self.outstanding.insert(
                 route,
                 Outstanding {
@@ -182,7 +175,8 @@ impl Tracker {
                     first: None,
                     since: now,
                     sid: data[0],
-                    data: (data[0] != sid::SECURITY_ACCESS).then(|| data.to_vec()),
+                    data: (!matches!(data[0], sid::SECURITY_ACCESS | sid::AUTHENTICATION))
+                        .then(|| data.to_vec()),
                     echo,
                     pending: 0,
                     group,

@@ -677,10 +677,11 @@ def vin(exchange):
   Requests of a script are ordinary `canexus.send` frames and need Receive +
   Transmit.
 - `request` and `response` are bytes from the service identifier on. For
-  SecurityAccess both are `None`; seeds and keys stay out of the events.
-- Recognised are the identifiers 7E0–7EF and the route chosen for a request in the
-  Diagnostics panel, with the services the Trace names. A request without an answer, a functional
-  request (7DF) and exchanges with lost frames give no event.
+  SecurityAccess and Authentication both are `None`; seeds, keys and proofs stay
+  out of the events.
+- Recognized are all services of ISO 14229-1 on the identifiers 7E0–7EF and on the
+  route chosen for a request in the Diagnostics panel. A request without an
+  answer, a functional request (7DF) and exchanges with lost frames give no event.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number
   it missed. Events of a replay are not delivered.
