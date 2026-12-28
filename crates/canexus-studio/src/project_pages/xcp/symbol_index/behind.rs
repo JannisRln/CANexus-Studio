@@ -589,6 +589,30 @@ mod tests {
         assert!(!demo.page().rows[hook].expandable);
     }
 
+    #[test]
+    fn the_compiler_of_the_firmware_is_named() {
+        let mut demo = Browser::new(DEMO);
+        let voltage = demo.id("battery_voltage_v");
+        let index = std::sync::Arc::clone(&demo.page().index);
+        assert_eq!(
+            index.toolchain,
+            [
+                "TriCore · 32 bit · little endian",
+                "Clang 18.1.3 · DWARF 2 · 1 unit"
+            ]
+        );
+        assert!(index.findings.is_empty());
+        let row = index.row(voltage).unwrap();
+        assert_eq!(
+            index.compiler_of(&row.selection.unwrap()).as_deref(),
+            Some("Clang 18.1.3")
+        );
+        let long = format!("Example compiler {} · DWARF 4 · 7 units", "é".repeat(900));
+        let short = super::super::shortened(long);
+        assert!(short.starts_with("Example compiler é") && short.ends_with("· 7 units"));
+        assert_eq!(short.chars().count(), 143);
+    }
+
     /// `root` points to `base`; `derived` begins with a `base`.
     fn derived() -> Vec<u8> {
         let mut f = Fixture::default();

@@ -49,6 +49,18 @@ Enums and bitfields are read through the same prepared codec as other scalars (R
 - **Union members** without an offset start at the union. **DWARF 5 variables of Clang** take their address from `.debug_addr`.
 - **Limits:** an ECU with word granularity may refuse the narrow read. No big endian compiler output and no real ECU was tested.
 
+## Compiler and target evidence (2026-12-28)
+
+`toolchain::Toolchain` collects what an artifact says about its build (REQ-FW-002).
+
+- **Per unit:** compiler family, version, language, recorded options that change the data layout (for example `-fshort-enums`), DWARF version and address width. Units that agree in all of them form one group.
+- **Families:** the texts of GCC, the GNU assembler and Clang are understood, also from vendor toolchains built on them. Every other text is shown unchanged and nothing is concluded from it.
+- **Target:** machine, address width and byte order from the ELF header. An unknown machine is shown with its number.
+- **States:** a unit without a compiler name is *missing*, a text that is not UTF-8 is *unreadable*. Different compilers, layout options or address widths are notes. Wider addresses than the ELF file can have are a conflict.
+- **No influence on layouts:** a type is always read as the DWARF of its own unit describes it. Neither a compiler name nor an option changes a size, a sign or an address.
+- **Where:** Symbol Explorer, Options (target, compilers with most units, notes) and details of the selected variable (compiler of the unit that defines its type); `canexus-cli project elf-info <PROJECT> <ELF_INDEX>`.
+- **Limit:** options are only known if the compiler records them. GCC does by default, Clang only with `-grecord-command-line`.
+
 ## Definition of done
 
 All applicable F01–F12 scenarios have traceability from requirement through implementation and reproducible test at the integrated revision; a third party can install a provider after host build, unsupported variants fail explicitly, generic parsing and unrelated capture/save remain available, and no existing identity/authorization gate is weakened. Claims are limited to the tested compiler/target/options/capability matrix. Release placement and external SDK freeze remain governed by existing decisions.
