@@ -116,6 +116,29 @@ fn parameters(id: u8, response: bool) -> Option<(usize, usize)> {
     Some(if response { answer } else { request })
 }
 
+/// Whether `request` asks for no answer if it succeeds.
+pub(crate) fn suppressed(request: &[u8]) -> bool {
+    let [service, sub, ..] = request else {
+        return false;
+    };
+    let sub_function = matches!(
+        *service,
+        sid::SESSION_CONTROL
+            | sid::ECU_RESET
+            | sid::READ_DTC
+            | sid::SECURITY_ACCESS
+            | sid::COMMUNICATION_CONTROL
+            | sid::AUTHENTICATION
+            | sid::DEFINE_DID
+            | sid::ROUTINE_CONTROL
+            | sid::TESTER_PRESENT
+            | sid::DTC_SETTING
+            | sid::RESPONSE_ON_EVENT
+            | sid::LINK_CONTROL
+    );
+    sub_function && sub & canexus_core::uds::codec::SUPPRESS_POSITIVE_RESPONSE != 0
+}
+
 /// What a positive answer repeats of `request` after its service identifier.
 /// `None` if the request says too little to recognize its answer.
 pub(crate) fn echo(request: &[u8]) -> Option<Vec<u8>> {

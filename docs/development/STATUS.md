@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-039 — UDS requests without an answer (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0a07c5bb`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `uds_live.rs`, `script_modules.rs`, script SDK. REQ-DIAG-004, REQ-SCR-005, DEV-DEC-113.
+- Implemented: a request nobody answers appears as "No answer" under "Seen on CAN", in the Interpretation of its Trace row and in `canexus.on_uds_unanswered`, after 5 s or with the next request. The same holds for "response pending" without a final answer.
+- Fixed on the way: `3E 80` to the same ECU discarded an answer in progress; an answer of several frames that took longer than 5 s was lost.
+- Tests: superseded and timed-out requests, pending, suppressed answers, unknown answers, requests to all ECUs, slow transfers; a real script in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3433 passed, 0 failed, 75 ignored; script tests with real Python. Virtual session under Xvfb (light): a script sends five requests; "Seen on CAN 1" and the Write Console show the four without a final answer.
+- Remaining: SecurityAccess UI; real ECU; native Windows check.
+
 ## DEV-039 — UDS on the usual 29-bit identifiers (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0330a0b3`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `canexus-plugin-isotp/src/monitor.rs`. REQ-DIAG-004, REQ-SCR-005.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0330a0b3`; PR #619, merged as `0a07c5bb` with 6 of 6 checks passed on `24125250`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `canexus-plugin-isotp/src/monitor.rs`. REQ-DIAG-004, REQ-SCR-005.
 - Implemented: requests on 18DAxxF1 are matched with the answers on 18DAF1xx for every ECU of the channel, also in several frames. Before, one such pair had to be entered by hand. Requests to all ECUs on 18DB33F1 are matched with the answer of each ECU. `Monitor::add` lets the ISO-TP monitor follow an identifier from its first frame on.
 - Limit: 128 streams for these identifiers, one per channel, direction and identifier; about 60 ECUs on one channel. Further ones keep the names of single frames.
 - Tests: long answer with another ECU in between, functional requests of both sizes at a time, another tester address, 256 ECUs at once, limits of the monitor.

@@ -223,6 +223,14 @@ def on_uds(*, service: int | None = None, did: int | None = None,
     Without service, did or channel it gets every answered request.
     """
 
+def on_uds_unanswered(*, service: int | None = None, did: int | None = None,
+                      channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a diagnostic request got no final answer: handler(request).
+
+    That is known 5 s after the request or with the next one to the same ECU.
+    Requests that ask for no answer are left out.
+    """
+
 def on_canopen_state(*, node: int | None = None,
                      channel: str | None = None) -> Callable[[_F], _F]:
     """Call the function when a CANopen node boots or changes its state: handler(change).

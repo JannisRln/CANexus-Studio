@@ -1,7 +1,7 @@
 //! Events of protocol modules for scripts (DEV-042, DEV-DEC-110).
 //!
 //! The passive collectors recognize them; this only describes them for
-//! `canexus.on_uds`, `canexus.on_canopen_state` and
+//! `canexus.on_uds`, `canexus.on_uds_unanswered`, `canexus.on_canopen_state` and
 //! `canexus.on_canopen_emergency`.
 
 use crate::uds_capture::{Completed, Listener};
@@ -16,13 +16,17 @@ use canexus_plugin_uds::names::Label;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-/// Hands completed UDS exchanges to the scripts of a measurement.
+/// Hands UDS exchanges that are over to the scripts of a measurement.
 pub fn uds_listener(status: &Arc<ScriptStatus>) -> Listener {
     let status = Arc::clone(status);
     Box::new(move |completed| {
         if status.has_listeners() {
             let channel = completed.exchange.route.channel;
-            let fits = status.push_module_event(channel, "uds", exchange(completed));
+            let kind = match completed.exchange.result {
+                Some(_) => "uds",
+                None => "uds_unanswered",
+            };
+            let fits = status.push_module_event(channel, kind, exchange(completed));
             debug_assert!(fits, "ISO-TP limits the payloads");
         }
     })
@@ -35,18 +39,18 @@ fn exchange(completed: &Completed<'_>) -> Map<String, Value> {
         _ => (None, None),
     };
     let nrc = match exchange.result {
-        Label::Negative(_, code) => Some(code),
+        Some(Label::Negative(_, code)) => Some(code),
         _ => None,
     };
     let value = json!({
         "request_id": exchange.route.request.raw(),
-        "response_id": exchange.route.response.raw(),
+        "response_id": (!exchange.route.is_functional()).then(|| exchange.route.response.raw()),
         "extended": exchange.route.request.is_extended(),
         "service": completed.service,
         "name": name,
         "did": did,
-        "request": completed.payloads.map(|(request, _)| hex(request)),
-        "response": completed.payloads.map(|(_, response)| hex(response)),
+        "request": completed.request.map(hex),
+        "response": completed.response.map(hex),
         "nrc": nrc,
         "error": nrc.map(|code| format!("{:?}", Nrc::from_code(code))),
         "pending": exchange.pending,
