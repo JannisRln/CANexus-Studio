@@ -4,9 +4,11 @@
 //! control shows and merges independent settings separately. The spelling of
 //! numbers and strings and the order of the fields are never changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
+
+use crate::contract::Contract;
 
 /// Encodes a widget configuration for storage in a page file.
 ///
@@ -162,7 +164,7 @@ fn write_lines(out: &mut String, node: &Node<'_>, level: usize) {
             out.push('{');
             for (index, (name, value)) in fields.iter().enumerate() {
                 line(out, index, level + 1);
-                out.push_str(name);
+                write_name(out, name);
                 out.push_str(": ");
                 write_lines(out, value, level + 1);
             }
@@ -179,6 +181,17 @@ fn write_lines(out: &mut String, node: &Node<'_>, level: usize) {
             out.push(']');
         }
         _ => write_inline(out, node),
+    }
+}
+
+/// Names keep their quotes when they are read; those from a path have none.
+fn write_name(out: &mut String, name: &str) {
+    if name.starts_with('"') {
+        out.push_str(name);
+    } else {
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
     }
 }
 
@@ -201,7 +214,7 @@ fn write_inline(out: &mut String, node: &Node<'_>) {
                 if index != 0 {
                     out.push_str(", ");
                 }
-                out.push_str(name);
+                write_name(out, name);
                 out.push_str(": ");
                 write_inline(out, value);
             }
@@ -265,6 +278,223 @@ fn merge_node<'a>(
     Ok(Some(Node::Object(fields)))
 }
 
+/// Personal settings that differ from the default, by path. A value is JSON;
+/// `None` means that the setting is absent.
+pub(crate) type Differences = BTreeMap<String, Option<String>>;
+
+/// Divides a shown configuration into the part of the project and the
+/// personal differences. `None` if a text is not a JSON object.
+pub(crate) fn divide(
+    default: &str,
+    shown: &str,
+    contract: &Contract<'_>,
+) -> Option<(String, Differences)> {
+    let (default, shown) = (object(default)?, object(shown)?);
+    let mut personal = Differences::new();
+    differences(Some(&default), Some(&shown), "", contract, &mut personal);
+    let project = project_part(Some(&default), Some(&shown), "", contract)
+        .unwrap_or(Node::Object(Vec::new()));
+    Some((write(&project), personal))
+}
+
+/// Applies personal differences to a default. What the contract does not
+/// declare as personal is ignored: the file with the differences may come
+/// from someone else.
+pub(crate) fn overlay(
+    default: &str,
+    personal: &Differences,
+    contract: &Contract<'_>,
+) -> Option<String> {
+    let mut node = object(default)?;
+    for (path, value) in personal {
+        if !contract.personal(path) {
+            continue;
+        }
+        let value = match value {
+            Some(text) => Some(Node::parse(text).ok()?),
+            None => None,
+        };
+        set(&mut node, path, value);
+    }
+    Some(write(&node))
+}
+
+/// Whether both configurations have the same settings, whatever their order.
+pub(crate) fn same(a: &str, b: &str) -> bool {
+    fn equal(a: &Node<'_>, b: &Node<'_>) -> bool {
+        match (a, b) {
+            (Node::Object(a), Node::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter().all(|(name, value)| {
+                        b.iter()
+                            .any(|(other, node)| other == name && equal(value, node))
+                    })
+            }
+            _ => a == b,
+        }
+    }
+    a == b || object(a).zip(object(b)).is_some_and(|(a, b)| equal(&a, &b))
+}
+
+pub(crate) fn undeclared(text: &str, contract: &Contract<'_>) -> Result<Vec<String>, String> {
+    fn visit(node: &Node<'_>, path: &str, contract: &Contract<'_>, found: &mut Vec<String>) {
+        match node {
+            Node::Object(fields) if path.is_empty() || contract.setting(path).is_none() => {
+                for (name, value) in fields {
+                    visit(value, &join(path, name), contract, found);
+                }
+            }
+            _ if contract.setting(path).is_none() => found.push(path.to_owned()),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    if !text.is_empty() {
+        visit(&Node::parse(text)?, "", contract, &mut found);
+    }
+    Ok(found)
+}
+
+/// Reads a configuration; an empty one has no settings.
+fn object(text: &str) -> Option<Node<'_>> {
+    if text.is_empty() {
+        return Some(Node::Object(Vec::new()));
+    }
+    Node::parse(text)
+        .ok()
+        .filter(|node| matches!(node, Node::Object(_)))
+}
+
+fn join(path: &str, name: &str) -> String {
+    let name = name.trim_matches('"');
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+fn field<'n, 'a>(node: Option<&'n Node<'a>>, name: &str) -> Option<&'n Node<'a>> {
+    let Some(Node::Object(fields)) = node else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+/// Names of both sides: those of `shown` in their order, then the others.
+fn names<'a>(shown: Option<&Node<'a>>, default: Option<&Node<'a>>) -> Vec<&'a str> {
+    let mut names: Vec<&str> = Vec::new();
+    for node in [shown, default].into_iter().flatten() {
+        if let Node::Object(fields) = node {
+            for (name, _) in fields {
+                if !names.contains(name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn differences<'a>(
+    default: Option<&Node<'a>>,
+    shown: Option<&Node<'a>>,
+    path: &str,
+    contract: &Contract<'_>,
+    found: &mut Differences,
+) {
+    if default == shown {
+        return;
+    }
+    let object = |node: Option<&Node<'a>>| matches!(node, Some(Node::Object(_)));
+    let names = names(shown, default);
+    // A name with a dot cannot be written as a path; its parent is one value.
+    let plain = names.iter().all(|name| !name.contains(['.', '\\']));
+    if (object(default) && object(shown) || contract.divided(path)) && plain {
+        for name in names {
+            differences(
+                field(default, name),
+                field(shown, name),
+                &join(path, name),
+                contract,
+                found,
+            );
+        }
+    } else if contract.personal(path) {
+        let text = shown.map(|node| {
+            let mut out = String::new();
+            write_inline(&mut out, node);
+            out
+        });
+        found.insert(path.to_owned(), text);
+    }
+}
+
+fn project_part<'a>(
+    default: Option<&Node<'a>>,
+    shown: Option<&Node<'a>>,
+    path: &str,
+    contract: &Contract<'_>,
+) -> Option<Node<'a>> {
+    if contract.personal(path) {
+        return default.cloned();
+    }
+    if !contract.divided(path) {
+        return shown.cloned();
+    }
+    if !matches!(shown, None | Some(Node::Object(_))) {
+        return shown.cloned();
+    }
+    let fields: Vec<_> = names(shown, default)
+        .into_iter()
+        .filter_map(|name| {
+            project_part(
+                field(default, name),
+                field(shown, name),
+                &join(path, name),
+                contract,
+            )
+            .map(|node| (name, node))
+        })
+        .collect();
+    (shown.is_some() || !fields.is_empty()).then_some(Node::Object(fields))
+}
+
+fn set<'a>(node: &mut Node<'a>, path: &'a str, value: Option<Node<'a>>) {
+    let (name, rest) = path
+        .split_once('.')
+        .map_or((path, None), |(name, rest)| (name, Some(rest)));
+    if !matches!(node, Node::Object(_)) {
+        *node = Node::Object(Vec::new());
+    }
+    let Node::Object(fields) = node else {
+        return;
+    };
+    let index = fields
+        .iter()
+        .position(|(key, _)| key.trim_matches('"') == name);
+    match (rest, value, index) {
+        (Some(rest), value, Some(index)) => set(&mut fields[index].1, rest, value),
+        (None, Some(value), Some(index)) => fields[index].1 = value,
+        (None, None, Some(index)) => {
+            fields.remove(index);
+        }
+        (_, None, None) => {}
+        (rest, Some(value), None) => {
+            let mut added = value;
+            if let Some(rest) = rest {
+                let mut parent = Node::Object(Vec::new());
+                set(&mut parent, rest, Some(added));
+                added = parent;
+            }
+            fields.push((name, added));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +552,48 @@ mod tests {
             Ok(lines(r#"{"b":2,"a":1}"#))
         );
         assert_eq!(merge("schema = 1", "{}", "{}"), None);
+    }
+
+    #[test]
+    fn personal_settings_are_divided_from_the_project_and_applied_again() {
+        use crate::contract::{Setting, Shape};
+        let settings = [
+            Setting::project("signals", Shape::Sequence, "Signals"),
+            Setting::project("view", Shape::Value, "View"),
+            Setting::personal("view.sort", "Sorting"),
+            Setting::personal("columns", "Columns"),
+            Setting::personal("side", "Side"),
+        ];
+        let contract = Contract::new(&settings);
+        let default =
+            r#"{"signals":[1],"view":{"unit":"V"},"columns":{"w":90.0,"on":true},"side":true}"#;
+        let shown =
+            r#"{"signals":[1,2],"view":{"unit":"A","sort":"id"},"columns":{"w":120.50,"on":true}}"#;
+        let (project, personal) = divide(default, shown, &contract).unwrap();
+        assert!(same(
+            &project,
+            r#"{"signals":[1,2],"view":{"unit":"A"},"columns":{"w":90.0,"on":true},"side":true}"#
+        ));
+        let expected = [
+            ("columns.w", Some("120.50")),
+            ("side", None),
+            ("view.sort", Some("\"id\"")),
+        ];
+        assert_eq!(
+            personal,
+            expected
+                .map(|(path, value)| (path.to_owned(), value.map(str::to_owned)))
+                .into()
+        );
+        assert!(same(
+            &overlay(&project, &personal, &contract).unwrap(),
+            shown
+        ));
+        // Only declared personal settings are taken from the file.
+        let foreign = Differences::from([("signals".to_owned(), Some("[]".to_owned()))]);
+        assert!(same(
+            &overlay(default, &foreign, &contract).unwrap(),
+            default
+        ));
     }
 }

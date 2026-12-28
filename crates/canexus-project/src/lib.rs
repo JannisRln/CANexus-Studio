@@ -8,6 +8,7 @@
 //! components at discovery and again immediately before opening.
 
 mod channel_map;
+pub mod contract;
 mod dbc_folder;
 mod definition;
 mod diagnostic;
@@ -24,6 +25,9 @@ pub mod objects;
 mod page_order;
 mod page_storage;
 mod parse;
+mod personal;
+mod personal_files;
+mod places;
 mod plugin_requirements;
 mod project_folders;
 mod revision;
@@ -65,6 +69,7 @@ pub use parse::{
     parse_definition, valid_channel_name, validate_channel_definitions, DATA_BITRATE_RANGE,
     NOMINAL_BITRATE_RANGE,
 };
+pub use personal::{PersonalChange, PersonalView, Provider};
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,
