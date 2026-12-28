@@ -74,6 +74,19 @@ pub enum ToolbarIcon {
     Grip,
     FixedMode,
     Minimize,
+    /// Kinds of variables: a box with its members below.
+    Structure,
+    /// Two boxes on the same place.
+    Union,
+    Array,
+    Pointer,
+    /// Four bits, one of them chosen.
+    Bitfield,
+    Enumeration,
+    /// Values as they look in a plot: in steps, smooth or on and off.
+    Integer,
+    Float,
+    Boolean,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -773,6 +786,93 @@ pub fn paint_icon(
             ]);
             painter.circle_stroke(center, 2.5 * icon_scale, stroke);
         }
+        ToolbarIcon::Structure => {
+            painter.rect_filled(
+                egui::Rect::from_two_pos(point((-7.0, -7.0)), point((-1.0, -3.0))),
+                0.0,
+                stroke.color,
+            );
+            line(&[(-4.0, -3.0), (-4.0, 5.5), (0.0, 5.5)]);
+            line(&[(-4.0, 0.5), (0.0, 0.5)]);
+            line(&[(2.0, 0.5), (7.0, 0.5)]);
+            line(&[(2.0, 5.5), (7.0, 5.5)]);
+        }
+        ToolbarIcon::Union => {
+            line(&[
+                (-7.0, -6.0),
+                (3.0, -6.0),
+                (3.0, 2.0),
+                (-7.0, 2.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[
+                (-3.0, -2.0),
+                (7.0, -2.0),
+                (7.0, 6.0),
+                (-3.0, 6.0),
+                (-3.0, -2.0),
+            ]);
+        }
+        ToolbarIcon::Array => {
+            for at in [-6.0, -2.0, 2.0, 6.0] {
+                line(&[(-6.0, at), (6.0, at)]);
+                line(&[(at, -6.0), (at, 6.0)]);
+            }
+        }
+        ToolbarIcon::Pointer => {
+            painter.circle_filled(point((-5.0, 0.0)), 2.0 * icon_scale, stroke.color);
+            line(&[(-5.0, 0.0), (7.0, 0.0)]);
+            line(&[(3.0, -4.0), (7.0, 0.0), (3.0, 4.0)]);
+        }
+        ToolbarIcon::Bitfield => {
+            line(&[
+                (-7.0, -3.5),
+                (7.0, -3.5),
+                (7.0, 3.5),
+                (-7.0, 3.5),
+                (-7.0, -3.5),
+            ]);
+            line(&[(-3.5, -3.5), (-3.5, 3.5)]);
+            line(&[(3.5, -3.5), (3.5, 3.5)]);
+            painter.rect_filled(
+                egui::Rect::from_two_pos(point((0.0, -3.5)), point((3.5, 3.5))),
+                0.0,
+                stroke.color,
+            );
+        }
+        ToolbarIcon::Enumeration => {
+            for y in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(point((-5.5, y)), 1.5 * icon_scale, stroke.color);
+                line(&[(-2.0, y), (7.0, y)]);
+            }
+        }
+        ToolbarIcon::Integer => line(&[
+            (-7.0, 5.0),
+            (-3.0, 5.0),
+            (-3.0, 0.0),
+            (1.0, 0.0),
+            (1.0, -5.0),
+            (7.0, -5.0),
+        ]),
+        ToolbarIcon::Float => line(&[
+            (-7.0, 1.0),
+            (-5.5, -3.0),
+            (-4.0, -4.5),
+            (-2.5, -3.5),
+            (0.0, 0.0),
+            (2.5, 3.5),
+            (4.0, 4.5),
+            (5.5, 3.0),
+            (7.0, -1.0),
+        ]),
+        ToolbarIcon::Boolean => line(&[
+            (-7.0, 5.0),
+            (-3.5, 5.0),
+            (-3.5, -5.0),
+            (3.5, -5.0),
+            (3.5, 5.0),
+            (7.0, 5.0),
+        ]),
         ToolbarIcon::Conceal => {
             // The lower lid with lashes.
             line(&[(-8.0, -1.0), (-4.0, 3.0), (4.0, 3.0), (8.0, -1.0)]);

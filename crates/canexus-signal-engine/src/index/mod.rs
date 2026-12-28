@@ -16,7 +16,7 @@ mod build;
 pub(crate) mod nav;
 
 pub use build::{BuildOptions, IndexLimits, TemplateClass, TemplateFacts};
-pub use nav::{Children, SignalKind, SignalMetadata};
+pub use nav::{Children, SignalKind, SignalMetadata, TypeCategory};
 
 use crate::strings::{StringPool, Sym};
 use crate::sync::{IndexGeneration, SignalId};
@@ -260,6 +260,18 @@ impl SignalIndex {
             out.push_str("::");
         }
         out.push_str(self.strings.get(self.name[root_template as usize]));
+    }
+
+    /// What kind of type a template has.
+    pub(crate) fn category(&self, template: u32) -> TypeCategory {
+        let ty = &self.types[self.ty[template as usize] as usize];
+        TypeCategory::from_code(ty.kind, ty.encoding)
+    }
+
+    /// Size of a template in bytes, if the firmware describes it.
+    pub(crate) fn byte_size(&self, template: u32) -> Option<u64> {
+        let size = self.types[self.ty[template as usize] as usize].byte_size;
+        (size > 0).then_some(size)
     }
 
     /// True if a template is a pointer.

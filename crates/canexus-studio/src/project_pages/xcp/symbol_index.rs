@@ -21,7 +21,7 @@ use canexus_project::PreparedElfCatalog;
 use canexus_signal_engine::{
     self as engine, Annotation, Annotations, AnnotationsBuilder, BuildOptions, CancellationToken,
     EngineError, ScoreInput, SearchEngine, SearchOptions, SearchQuery, SignalId, SignalIndex,
-    TemplateClass, TemplateFacts, TreeRequest,
+    TemplateClass, TemplateFacts, TreeRequest, TypeCategory,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -118,6 +118,10 @@ pub(super) struct Row {
     pub concrete_path: Option<String>,
     pub leaf: String,
     pub ty: String,
+    /// `None` for an A2L entry without a variable.
+    pub category: Option<TypeCategory>,
+    /// Size of the whole value, also of an array or structure.
+    pub bytes: Option<u64>,
     pub address: String,
     pub selection: Option<Selection>,
     pub facts: Result<ScalarFacts, String>,
@@ -598,6 +602,8 @@ impl Index {
                 concrete_path: None,
                 leaf: entry.name.clone(),
                 ty: "A2L".into(),
+                category: None,
+                bytes: None,
                 address: String::new(),
                 selection: None,
                 facts: Err("Description only · no verified DWARF selector".into()),
@@ -617,6 +623,8 @@ impl Index {
                     facts: Err(format!("Search for one element, for example {}", meta.path)),
                     concrete_path: Some(meta.path),
                     ty: meta.type_name,
+                    category: Some(meta.category),
+                    bytes: meta.byte_size,
                     address: String::new(),
                     selection: None,
                     depth: meta.depth,
@@ -660,6 +668,8 @@ impl Index {
                 Ok(facts) => facts.typed(meta.type_name),
                 Err(_) => meta.type_name,
             },
+            category: Some(meta.category),
+            bytes: meta.byte_size,
             address,
             selection,
             facts,
@@ -946,6 +956,8 @@ pub(super) fn inspect(
                 concrete_path: None,
                 leaf: input.leaf.to_owned(),
                 ty: input.type_name.to_owned(),
+                category: None,
+                bytes: None,
                 address: String::new(),
                 selection: None,
                 facts: Err(String::new()),

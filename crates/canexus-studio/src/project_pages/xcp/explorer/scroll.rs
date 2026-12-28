@@ -399,8 +399,10 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_pages::xcp::symbol_index::{inspect, Request, View};
     use crate::project_pages::xcp::{ProjectUi, Tab, XcpView, WORKERS_BUSY};
-    use canexus_signal_engine::fixture::{encoding, Fixture};
+    use crate::toolbar_icons::ToolbarIcon;
+    use canexus_signal_engine::fixture::{encoding, Fixture, Member, Ty};
     use std::time::{Duration, Instant};
 
     /// 1000 variables and a structure in the middle, shown in a widget.
@@ -429,6 +431,10 @@ mod tests {
                 let name = format!("sig_{i:03}");
                 firmware.variable(unit, &name, word, Some(0x1000 + i * 2));
             }
+            Self::with(&firmware)
+        }
+
+        fn with(firmware: &Fixture) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let manifest = dir.path().join("canexus.toml");
             std::fs::write(
@@ -514,7 +520,12 @@ mod tests {
         }
 
         fn wheel(&mut self, points: f32) {
-            self.events = vec![
+            self.events = Self::wheel_events(points);
+            self.settle();
+        }
+
+        fn wheel_events(points: f32) -> Vec<egui::Event> {
+            vec![
                 egui::Event::PointerMoved(egui::pos2(120.0, 300.0)),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
@@ -523,8 +534,7 @@ mod tests {
                     source: egui::MouseWheelSource::Unknown,
                     modifiers: Default::default(),
                 },
-            ];
-            self.settle();
+            ]
         }
 
         fn search(&mut self, text: &str) {
@@ -752,5 +762,148 @@ mod tests {
         switch(&mut demo, true);
         assert!(demo.chosen().is_some());
         assert!(demo.shows("load") && demo.shows("inner"));
+    }
+
+    #[test]
+    fn rows_show_the_kind_and_size_of_a_variable() {
+        let mut firmware = Fixture::default();
+        let word = firmware.base("uint16_t", 2, encoding::UNSIGNED);
+        let member = |name: &str, ty, offset, bits| Member {
+            name: Some(name.into()),
+            ty,
+            offset,
+            bits,
+        };
+        let values = firmware.array(word, &[4]);
+        let state = firmware.add(Ty::Struct {
+            name: Some("State".into()),
+            size: 10,
+            members: vec![
+                member("ready", word, 0, Some((3, 2))),
+                member("values", values, 2, None),
+            ],
+        });
+        let pointer = firmware.add(Ty::Pointer(state));
+        let unit = firmware.unit("car.c");
+        firmware.variable(unit, "state", state, Some(0x1000));
+        firmware.variable(unit, "active", pointer, Some(0x2000));
+        let mut demo = Demo::with(&firmware);
+        // The same members, also behind the pointer.
+        let open = demo.explorer(|_, page| {
+            let ids: Vec<_> = page.candidates.iter().map(|c| c.id).collect();
+            assert_eq!(ids.len(), 2);
+            ids
+        });
+        demo.view
+            .runtime
+            .borrow_mut()
+            .explorer
+            .view
+            .expanded
+            .extend(open);
+        demo.view.runtime.borrow_mut().explorer.pending = Some((0.0, Go::Keep));
+        demo.settle();
+        let rows = demo.explorer(|_, page| {
+            page.candidates
+                .iter()
+                .map(|c| {
+                    let row = &page.rows[c.id];
+                    let (icon, name) = super::super::symbol(row);
+                    (row.leaf.clone(), icon, name, super::super::size_label(row))
+                })
+                .collect::<Vec<_>>()
+        });
+        let row = |leaf: &str, icon, name, size: &str| (leaf.to_owned(), icon, name, size.into());
+        let members = [
+            row("ready", ToolbarIcon::Bitfield, "Bitfield", "2 bit"),
+            row("values", ToolbarIcon::Array, "Array", "8 B"),
+        ];
+        let mut expected = vec![row("state", ToolbarIcon::Structure, "Structure", "10 B")];
+        expected.extend(members.clone());
+        let size = format!("{} B", firmware.size_of(pointer));
+        expected.push(row("active", ToolbarIcon::Pointer, "Pointer", &size));
+        expected.extend(members);
+        assert_eq!(rows, expected);
+        assert!(demo.texts.iter().any(|text| text == "uint16_t[4]"));
+    }
+
+    /// Times with a large firmware, for DEV-045. Run it in release mode.
+    #[test]
+    #[ignore = "measurement; run in release mode with --nocapture"]
+    fn times_with_a_large_firmware() {
+        let mut firmware = Fixture::default();
+        let word = firmware.base("uint16_t", 2, encoding::UNSIGNED);
+        let names: Vec<String> = (0..20).map(|i| format!("member_{i:02}")).collect();
+        let members: Vec<_> = names.iter().map(|name| (name.as_str(), word)).collect();
+        let record = firmware.record("State", &members);
+        let unit = firmware.unit("car.c");
+        for i in 0..200_000 {
+            firmware.variable(unit, &format!("sig_{i:06}"), word, Some(0x1000 + i * 2));
+        }
+        for i in 0..10_000 {
+            let address = 0x100_0000 + i * 64;
+            firmware.variable(unit, &format!("state_{i:05}"), record, Some(address));
+        }
+        let mut demo = Demo::with(&firmware);
+        let index = demo.explorer(|_, page| page.index.clone());
+        let request = |filter: &str, tree, offset, limit, around: Option<usize>| {
+            let request = Request {
+                artifact: "firmware.elf".into(),
+                filter: filter.into(),
+                view: View {
+                    tree: Some(tree),
+                    ..Default::default()
+                },
+                offset,
+                limit,
+                around,
+                selected: Vec::new(),
+            };
+            inspect(None, request, Some(index.clone()), &Default::default()).unwrap()
+        };
+        let time = |name: &str, run: &mut dyn FnMut(usize)| {
+            let mut times: Vec<_> = (0..20)
+                .map(|i| {
+                    let start = Instant::now();
+                    run(i);
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name}: median {:.2} ms, worst {:.2} ms",
+                times[10], times[19]
+            );
+        };
+        println!("{} entries in the index", index.scanned);
+        let middle = index.find("sig_100000")[0];
+        // Every offset differs, so that no page comes from the cache.
+        time("tree, 64 rows", &mut |i| {
+            drop(request("", true, 90_000 + i, 64, None))
+        });
+        time("tree, window", &mut |i| {
+            drop(request("", true, 90_000 + i, WINDOW, None))
+        });
+        time("tree, around a row", &mut |i| {
+            drop(request("", true, 0, WINDOW, Some(middle + i)));
+        });
+        time("list, first window", &mut |i| {
+            drop(request("", false, i, WINDOW, None))
+        });
+        time("list, entry 100,000", &mut |i| {
+            drop(request("", false, 100_000 + i, WINDOW, None));
+        });
+        time("list, around a row", &mut |i| {
+            drop(request("", false, 0, WINDOW, Some(middle + i)));
+        });
+        time("search, first window", &mut |i| {
+            drop(request(&format!("member {i}"), false, 0, WINDOW, None));
+        });
+        time("frame at rest", &mut |_| demo.frame());
+        demo.wheel(2_000_000.0);
+        time("frame while scrolling", &mut |_| {
+            demo.events = Demo::wheel_events(300.0);
+            demo.frame();
+        });
     }
 }

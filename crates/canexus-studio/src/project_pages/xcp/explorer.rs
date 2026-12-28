@@ -4,15 +4,16 @@ use super::{
     resolution::{Binding, Evidence},
     signal_list::{self, Measured},
     symbol_index::{is_behind, Access, Candidate, Page, Row, Values, View, MAX_ENTRIES},
-    Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS,
+    Ordering, ProjectUi, Runtime, ScalarFacts, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS,
     WORKERS_BUSY,
 };
 use canexus_core::xcp::metadata::Opaque;
+use canexus_signal_engine::TypeCategory;
 use std::time::{Duration, Instant};
 
 use crate::{
     signals::DisplayKind,
-    toolbar_icons::{icon_button, ToolbarIcon},
+    toolbar_icons::{icon_button, paint_icon, ToolbarIcon, BUTTON_ICON_SIZE},
 };
 
 mod scroll;
@@ -1190,16 +1191,86 @@ fn pane(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-/// Widths of the name, type and rate columns. A narrow list drops the type
-/// (0) for readable names; the hover text and the details still show it.
-fn columns(ui: &egui::Ui) -> [f32; 3] {
-    let gap = ui.spacing().item_spacing.x;
-    let names = ui.available_width() - signal_list::RATE_WIDTH - gap;
+/// Widths of the name, address, type, size and rate columns. A narrow list
+/// drops columns (0) for readable names, first the address, then the size and
+/// the type; the hover text and the details still show them.
+fn columns(width: f32, gap: f32) -> [f32; 5] {
+    const ADDRESS: f32 = 84.0;
+    const SIZE: f32 = 56.0;
+    let rate = signal_list::RATE_WIDTH;
+    let mut names = width - rate - gap;
     if names < 300.0 {
-        return [names.max(80.0), 0.0, signal_list::RATE_WIDTH];
+        return [names.max(80.0), 0.0, 0.0, 0.0, rate];
     }
+    let mut column = |width: f32, from: f32| {
+        if names < from {
+            return 0.0;
+        }
+        names -= width + gap;
+        width
+    };
+    let address = column(ADDRESS, 500.0);
+    let size = column(SIZE, 420.0);
     let ty = (names * 0.32).clamp(60.0, 170.0);
-    [names - ty - gap, ty, signal_list::RATE_WIDTH]
+    [names - ty - gap, address, ty, size, rate]
+}
+
+/// Symbol of a variable and its name.
+fn symbol(row: &Row) -> (ToolbarIcon, &'static str) {
+    if row.facts.as_ref().is_ok_and(|facts| facts.bits.is_some()) {
+        return (ToolbarIcon::Bitfield, "Bitfield");
+    }
+    match row.category {
+        None => (ToolbarIcon::Info, "A2L description"),
+        Some(TypeCategory::Structure) => (ToolbarIcon::Structure, "Structure"),
+        Some(TypeCategory::Union) => (ToolbarIcon::Union, "Union"),
+        Some(TypeCategory::Array) => (ToolbarIcon::Array, "Array"),
+        Some(TypeCategory::Pointer) => (ToolbarIcon::Pointer, "Pointer"),
+        Some(TypeCategory::Enumeration) => (ToolbarIcon::Enumeration, "Enumeration"),
+        Some(TypeCategory::Integer) => (ToolbarIcon::Integer, "Integer"),
+        Some(TypeCategory::Float) => (ToolbarIcon::Float, "Floating point"),
+        Some(TypeCategory::Boolean) => (ToolbarIcon::Boolean, "Boolean"),
+        Some(TypeCategory::Unknown) => (ToolbarIcon::Target, "Other type"),
+    }
+}
+
+/// The symbol in front of a name. What contains other variables has the
+/// accent colour; the chosen row has the colour of its text.
+fn symbol_atom(ui: &egui::Ui, row: &Row, chosen: bool) -> egui::Atom<'static> {
+    let (icon, _) = symbol(row);
+    let palette = design_system::theme_for(ui.visuals());
+    let color = match row.category {
+        _ if chosen => None,
+        Some(TypeCategory::Structure | TypeCategory::Union | TypeCategory::Array) => {
+            Some(palette.primary)
+        }
+        Some(TypeCategory::Pointer) => Some(palette.tertiary),
+        _ => Some(palette.on_surface_variant),
+    };
+    egui::Atom::paint(egui::Vec2::splat(BUTTON_ICON_SIZE), move |ui, args| {
+        paint_icon(
+            ui.painter(),
+            icon,
+            args.rect.center(),
+            BUTTON_ICON_SIZE / 16.0,
+            egui::Stroke::new(1.25, color.unwrap_or(args.fallback_text_color)),
+        );
+    })
+}
+
+/// Size of a variable, for example `104 B` or `3 bit`.
+fn size_label(row: &Row) -> String {
+    match (&row.facts, row.bytes) {
+        (
+            Ok(ScalarFacts {
+                bits: Some((_, width)),
+                ..
+            }),
+            _,
+        ) => format!("{width} bit"),
+        (_, Some(bytes)) => format!("{bytes} B"),
+        _ => String::new(),
+    }
 }
 
 impl Explorer {
@@ -1231,8 +1302,9 @@ impl Explorer {
             pane(ui, title, |ui| {
                 let row = ui.spacing().interact_size.y;
                 ui.horizontal(|ui| {
-                    let labels = ["Variable", "Type · unit", "Rate"];
-                    for (width, label) in columns(ui).into_iter().zip(labels) {
+                    let labels = ["Variable", "Address", "Type · unit", "Size", "Rate"];
+                    let widths = columns(ui.available_width(), ui.spacing().item_spacing.x);
+                    for (width, label) in widths.into_iter().zip(labels) {
                         if width == 0.0 {
                             continue;
                         }
@@ -1331,7 +1403,8 @@ impl Explorer {
         let row = &page.rows[id];
         ui.add_space((depth as f32 * 15.).min(ui.available_width() * 0.4));
         if !row.expandable {
-            ui.add_space(19.);
+            // As wide as the toggle and the gap after it.
+            ui.add_space(19. + ui.spacing().item_spacing.x);
             return;
         }
         let filtered = !row.opens_by_hand()
@@ -1378,27 +1451,36 @@ impl Explorer {
         let description = page.index.is_description(id);
         ui.horizontal(|ui| {
             let height = ui.spacing().interact_size.y;
-            let [names, types, rates] = columns(ui);
+            let [names, addresses, types, sizes, rates] =
+                columns(ui.available_width(), ui.spacing().item_spacing.x);
             signal_list::cell(ui, names, height, |ui| {
                 if tree {
                     self.expander(ui, page, id, row.depth, actions);
                 } else if row.opens_by_hand() {
                     self.expander(ui, page, id, 0, actions);
                 }
-                let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+                let room = ui.available_width()
+                    - 2.0 * ui.spacing().button_padding.x
+                    - BUTTON_ICON_SIZE
+                    - ui.spacing().icon_spacing;
+                let chosen = self.focus == Some(id);
                 let child = tree && (row.depth > 0 || row.level > 0);
                 let response = ui
                     .add(
                         egui::Button::selectable(
-                            self.focus == Some(id),
-                            highlighted(ui, c, &row.leaf, child, room),
+                            chosen,
+                            (
+                                symbol_atom(ui, row, chosen),
+                                highlighted(ui, c, &row.leaf, child, room),
+                            ),
                         )
                         .truncate()
                         .sense(egui::Sense::click_and_drag()),
                     )
                     .on_hover_text(format!(
-                        "{}\n{} · {}\n{}{}",
+                        "{}\n{} · {} · {}\n{}{}",
                         row.name,
+                        symbol(row).1,
                         row.ty,
                         address(row),
                         c.hit.evidence,
@@ -1427,6 +1509,14 @@ impl Explorer {
                     self.row_menu(ui, page, id, actions);
                 });
             });
+            if addresses > 0.0 {
+                signal_list::cell(ui, addresses, height, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&row.address).monospace().weak())
+                            .truncate(),
+                    );
+                });
+            }
             if types > 0.0 {
                 signal_list::cell(ui, types, height, |ui| {
                     let ty = if extra.unit.is_empty() {
@@ -1439,6 +1529,12 @@ impl Explorer {
                             Ok(f) => f.layout_label(),
                             Err(e) => e.clone(),
                         });
+                });
+            }
+            if sizes > 0.0 {
+                signal_list::cell(ui, sizes, height, |ui| {
+                    let size = egui::RichText::new(size_label(row)).weak();
+                    ui.add(egui::Label::new(size).truncate());
                 });
             }
             signal_list::cell(ui, rates, height, |ui| {
@@ -1743,7 +1839,11 @@ impl Explorer {
                 fact(ui, "Measured", &rate);
                 fact(ui, "Shown in", &signal.places_label());
             }
+            fact(ui, "Kind", symbol(row).1);
             fact(ui, "Type", &row.ty);
+            if row.facts.is_err() {
+                fact(ui, "Size", &size_label(row));
+            }
             fact(ui, "Unit", &extra.unit);
             if let Some(s) = &row.selection {
                 fact(ui, "Source", &s.unit);
@@ -1818,7 +1918,23 @@ mod rail_tests {
 
 #[cfg(test)]
 mod name_tests {
-    use super::hidden_start;
+    use super::{columns, hidden_start};
+
+    #[test]
+    fn a_narrow_list_drops_columns_for_readable_names() {
+        let shown = |width| columns(width, 8.0).map(|width| width > 0.0);
+        assert_eq!(shown(300.0), [true, false, false, false, true]);
+        assert_eq!(shown(420.0), [true, false, true, false, true]);
+        assert_eq!(shown(520.0), [true, false, true, true, true]);
+        assert_eq!(shown(700.0), [true; 5]);
+        for width in 300..1200 {
+            let widths = columns(width as f32, 8.0);
+            let gaps = widths.iter().filter(|width| **width > 0.0).count() - 1;
+            let total: f32 = widths.iter().sum::<f32>() + gaps as f32 * 8.0;
+            assert!((total - width as f32).abs() < 0.01, "{width}: {widths:?}");
+            assert!(widths[0] >= 160.0, "{width}: {widths:?}");
+        }
+    }
 
     #[test]
     fn a_long_name_loses_its_start_but_not_its_last_part() {

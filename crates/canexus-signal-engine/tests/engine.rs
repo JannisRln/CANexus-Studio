@@ -4,12 +4,14 @@
 
 mod common;
 
-use canexus_signal_engine::fixture::{count_signals, dataset, Item, Shape};
+use canexus_signal_engine::fixture::{
+    count_signals, dataset, encoding, Fixture, Item, Member, Shape, Ty,
+};
 use canexus_signal_engine::oracle::{exhaustive, Reference};
 use canexus_signal_engine::{
     persist, Access, Annotation, AnnotationsBuilder, CancellationToken, CandidateSource,
     EngineError, SearchEngine, SearchFields, SearchMode, SearchOptions, SearchQuery, SignalIndex,
-    TreeRequest,
+    TreeRequest, TypeCategory,
 };
 use common::{build, rich_fixture};
 use std::collections::BTreeSet;
@@ -914,4 +916,88 @@ fn billion_element_array_search_and_explicit_indices_remain_bounded() {
     assert!(index.instantiate(template, &[0, 2]).is_err());
     assert!(index.instantiate(template, &[0]).is_err());
     assert!(index.instantiate(template, &[0, 0, 0]).is_err());
+}
+
+#[test]
+fn signals_know_the_kind_name_and_size_of_their_type() {
+    let mut f = Fixture::default();
+    let boolean = f.base("_Bool", 1, 2);
+    let word = f.base("uint16_t", 2, encoding::UNSIGNED);
+    let float = f.base("float", 4, encoding::FLOAT);
+    let member = |name: &str, ty, offset| Member {
+        name: Some(name.into()),
+        ty,
+        offset,
+        bits: None,
+    };
+    let unnamed = f.add(Ty::Struct {
+        name: None,
+        size: 6,
+        members: vec![member("a", word, 0), member("b", float, 2)],
+    });
+    let typedef = f.add(Ty::Typedef {
+        name: "Engine_t".into(),
+        target: unnamed,
+    });
+    let raw = f.add(Ty::Union {
+        name: Some("Raw".into()),
+        size: 4,
+        members: vec![member("word", word, 0), member("real", float, 0)],
+    });
+    let mode = f.add(Ty::Enum {
+        size: 1,
+        variants: vec![("OFF".into(), 0)],
+    });
+    let mode_t = f.add(Ty::Typedef {
+        name: "Mode_t".into(),
+        target: mode,
+    });
+    let pointer = f.add(Ty::Pointer(word));
+    let grid = f.array(word, &[2, 3]);
+    let row = f.array(word, &[3]);
+    let rows = f.array(row, &[2]);
+    let pointers = f.array(pointer, &[4]);
+    let to_grid = f.add(Ty::Pointer(grid));
+    let engines = f.array(typedef, &[5]);
+    let address_size = f.size_of(pointer);
+    let unit = f.unit("types.c");
+    use TypeCategory as C;
+    let expected = [
+        ("flag", boolean, C::Boolean, "_Bool", 1),
+        ("count", word, C::Integer, "uint16_t", 2),
+        ("real", float, C::Float, "float", 4),
+        ("engine", typedef, C::Structure, "Engine_t", 6),
+        ("bare", unnamed, C::Structure, "unnamed struct", 6),
+        ("raw", raw, C::Union, "Raw", 4),
+        ("mode", mode_t, C::Enumeration, "Mode_t", 1),
+        ("pointer", pointer, C::Pointer, "uint16_t *", address_size),
+        ("grid", grid, C::Array, "uint16_t[2][3]", 12),
+        ("rows", rows, C::Array, "uint16_t[2][3]", 12),
+        (
+            "pointers",
+            pointers,
+            C::Array,
+            "uint16_t *[4]",
+            4 * address_size,
+        ),
+        (
+            "to_grid",
+            to_grid,
+            C::Pointer,
+            "uint16_t[2][3] *",
+            address_size,
+        ),
+        ("engines", engines, C::Array, "Engine_t[5]", 30),
+    ];
+    for (i, (name, ty, ..)) in expected.iter().enumerate() {
+        f.variable(unit, name, *ty, Some(0x1000 + i as u64 * 64));
+    }
+    let index = build(&f);
+    for (name, _, category, type_name, size) in expected {
+        let id = index.find_path(name)[0];
+        let meta = index.metadata(id).unwrap();
+        assert_eq!(meta.category, category, "{name}");
+        assert_eq!(meta.type_name, type_name, "{name}");
+        assert_eq!(meta.byte_size, Some(size), "{name}");
+    }
 }
