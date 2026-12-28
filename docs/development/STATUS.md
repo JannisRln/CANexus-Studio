@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — Merging parameter sets without the ECU (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c2625a9e`; PR opened with this change. Owned scope: `xcp_dataset.rs`, `parameter_set_menu.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-CAL-007, REQ-XCP-UX-009 (both partial).
+- Implemented: "Compare or merge two sets…" copies marked parameters and cells from one set of an ECU to the other. "Duplicate…" makes a second set with the same content. Nothing is sent to the ECU.
+- A copied value keeps its type and, if it has one, its conversion. Single cells go into an array only if it has the same type and size; otherwise the change is refused with a reason.
+- Evidence (Linux, local): Clippy; 3492 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with two sets of the demo ECU: mark, copy, duplicate and save, then the files compared. Not checked: native Windows use, light theme, sets of other tools.
+- Remaining: editing single values of a set without the ECU.
+
 ## DEV-025 — XCP answers in the Trace (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `09875b57`; PR opened with this change. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `09875b57`; PR #635, merged as `c2625a9e` with 6 of 6 checks passed on `13a7b1d9`. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
 - Implemented: an XCP answer shows its command and its data in the column Interpretation, for example `For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04`. An error shows the command that failed.
 - An answer belongs to the last command, because an ECU works on one at a time. Without CONNECT, or if frames are missing in between, the answer stays without a command. The last 32768 answers are kept.
 - Evidence (Linux, local): Clippy; 3489 workspace tests passed, 81 ignored; in a virtual measurement every answer of the simulated ECU names the command before it. Not checked: a real ECU, native Windows use.

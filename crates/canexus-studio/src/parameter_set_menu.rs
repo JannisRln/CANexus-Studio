@@ -1,12 +1,16 @@
 //! Menu and dialogs for parameter sets, shared by the Calibration Table and
 //! the XCP Array: choose a set to compare with the ECU, save the ECU values as
-//! a set, update or delete one, and compare two sets with each other.
+//! a set, update, duplicate or delete one, compare two sets with each other
+//! and copy values between them.
 //!
 //! The widgets decide what the current ECU values are and what is done with
 //! the values of the chosen set. Changes go to
 //! [`crate::project_pages::parameter_sets`].
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use canexus_project::xcp_dataset::{ParameterSet, MAX_NAME_BYTES};
 use canexus_studio::design_system::{
@@ -44,6 +48,8 @@ type Compared = ([Arc<ParameterSet>; 2], Arc<[Line]>);
 struct Comparison {
     ids: [String; 2],
     everything: bool,
+    /// Parameters and cells to copy.
+    marked: BTreeSet<String>,
     result: Option<Compared>,
 }
 
@@ -51,6 +57,7 @@ struct Comparison {
 enum Dialog {
     Save(Form),
     Update(String),
+    Duplicate(String, Form),
     Delete(String),
     Compare(Comparison),
 }
@@ -151,6 +158,22 @@ impl Chooser {
                 }
                 if ui
                     .add(icon_button(
+                        ToolbarIcon::Copy,
+                        format!("Duplicate “{}”…", shortened(&set.name)),
+                    ))
+                    .on_hover_text("A second set with the same values. This needs no ECU")
+                    .clicked()
+                {
+                    let form = Form {
+                        name: format!("{} copy", set.name),
+                        ecu: set.ecu.clone(),
+                        focused: false,
+                    };
+                    self.memory.dialog = Some(Dialog::Duplicate(set.id.clone(), form));
+                    ui.close();
+                }
+                if ui
+                    .add(icon_button(
                         ToolbarIcon::Delete,
                         format!("Delete “{}”…", shortened(&set.name)),
                     ))
@@ -164,7 +187,7 @@ impl Chooser {
             if ui
                 .add_enabled(
                     pair.is_some(),
-                    icon_button(ToolbarIcon::Table, "Compare two sets…"),
+                    icon_button(ToolbarIcon::Table, "Compare or merge two sets…"),
                 )
                 .on_disabled_hover_text("This needs two parameter sets of the same ECU")
                 .clicked()
@@ -252,6 +275,7 @@ impl Chooser {
         let id = self.id.with("dialog");
         match dialog {
             Dialog::Save(form) => self.save_dialog(ui, id, form),
+            Dialog::Duplicate(set, form) => self.duplicate_dialog(ui, id, set, form),
             Dialog::Compare(comparison) => {
                 compare_dialog(ui, id, &self.all, comparison).map(Dialog::Compare)
             }
@@ -310,18 +334,7 @@ impl Chooser {
         let mut open = true;
         let modal = ds::dialog(ui.ctx(), id, "Save ECU values as parameter set", |ui| {
             ui.set_max_width(420.0);
-            let field = ds::text_field(
-                ui,
-                "Name",
-                egui::TextEdit::singleline(&mut form.name)
-                    .char_limit(MAX_NAME_BYTES / 2)
-                    .hint_text("Winter test"),
-                false,
-            );
-            if !form.focused {
-                field.request_focus();
-                form.focused = true;
-            }
+            let field = form.name_field(ui);
             if self.current.values.len() > 1 {
                 ds::combo(ui, "ecu", "ECU", &form.ecu.clone(), |ui| {
                     for ecu in self.current.values.keys() {
@@ -329,16 +342,7 @@ impl Chooser {
                     }
                 });
             }
-            let file = page_file_name(&form.name);
-            let problem = if form.name.trim().is_empty() {
-                None
-            } else if !canexus_project::valid_page_name(&file) {
-                Some("The name needs at least one letter from A to Z")
-            } else if parameter_sets::all().iter().any(|set| set.id == file) {
-                Some("A parameter set with this name already exists")
-            } else {
-                None
-            };
+            let (file, problem) = form.file();
             let values = self.current.values.get(&form.ecu);
             match values {
                 Some(values) => ui.weak(format!(
@@ -352,8 +356,7 @@ impl Chooser {
                 ds::status(ui, StatusKind::Error, problem);
             }
             let ready = problem.is_none() && !form.name.trim().is_empty() && values.is_some();
-            let entered =
-                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let entered = entered(ui, &field);
             ui.horizontal(|ui| {
                 if safe_button(ui, "Cancel") {
                     open = false;
@@ -373,9 +376,84 @@ impl Chooser {
         });
         (open && !modal.should_close()).then_some(Dialog::Save(form))
     }
+
+    fn duplicate_dialog(
+        &mut self,
+        ui: &egui::Ui,
+        id: egui::Id,
+        set: String,
+        mut form: Form,
+    ) -> Option<Dialog> {
+        let mut open = true;
+        let modal = ds::dialog(ui.ctx(), id, "Duplicate parameter set", |ui| {
+            ui.set_max_width(420.0);
+            let field = form.name_field(ui);
+            let (file, problem) = form.file();
+            ui.weak("Save Project writes the new set to the project folder.");
+            if let Some(problem) = problem {
+                ds::status(ui, StatusKind::Error, problem);
+            }
+            let ready = problem.is_none() && !form.name.trim().is_empty();
+            let entered = entered(ui, &field);
+            ui.horizontal(|ui| {
+                if safe_button(ui, "Cancel") {
+                    open = false;
+                }
+                let create = ds::button(ui, ButtonKind::Primary, "Duplicate", ready).clicked();
+                if ready && (create || entered) {
+                    parameter_sets::request(Request::Duplicate {
+                        id: set.clone(),
+                        new_id: file.clone(),
+                        name: form.name.trim().to_owned(),
+                    });
+                    self.memory.chosen = Some(file);
+                    open = false;
+                }
+            });
+        });
+        (open && !modal.should_close()).then_some(Dialog::Duplicate(set, form))
+    }
 }
 
-/// Lists the differences of two sets. It needs no ECU.
+impl Form {
+    fn name_field(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let field = ds::text_field(
+            ui,
+            "Name",
+            egui::TextEdit::singleline(&mut self.name)
+                .char_limit(MAX_NAME_BYTES / 2)
+                .hint_text("Winter test"),
+            false,
+        );
+        if !self.focused {
+            field.request_focus();
+            self.focused = true;
+        }
+        field
+    }
+
+    /// The file for the name, and why it cannot be used.
+    fn file(&self) -> (String, Option<&'static str>) {
+        let file = page_file_name(&self.name);
+        let problem = if self.name.trim().is_empty() {
+            None
+        } else if !canexus_project::valid_page_name(&file) {
+            Some("The name needs at least one letter from A to Z")
+        } else if parameter_sets::all().iter().any(|set| set.id == file) {
+            Some("A parameter set with this name already exists")
+        } else {
+            None
+        };
+        (file, problem)
+    }
+}
+
+fn entered(ui: &egui::Ui, field: &egui::Response) -> bool {
+    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+/// Lists the differences of two sets and copies marked values from one to the
+/// other. It needs no ECU.
 fn compare_dialog(
     ui: &egui::Ui,
     id: egui::Id,
@@ -419,7 +497,9 @@ fn compare_dialog(
                 } else {
                     let names = [&first, &second].map(|set| shortened(&set.name));
                     let lines = comparison.lines(first, second);
-                    differences(ui, &names, &lines, comparison.everything);
+                    let everything = comparison.everything;
+                    differences(ui, &names, &lines, everything, &mut comparison.marked);
+                    comparison.copy_buttons(ui, &names, &lines);
                 }
             } else {
                 ds::empty_state(ui, "A set was deleted. Choose another one.");
@@ -446,11 +526,60 @@ impl Comparison {
         }
         let lines: Arc<[Line]> = parameter_sets::compare(&first, &second).into();
         self.result = Some(([first, second], Arc::clone(&lines)));
+        self.marked.clear();
         lines
+    }
+
+    fn copy_buttons(&self, ui: &mut egui::Ui, names: &[String; 2], lines: &[Line]) {
+        if let Some(problem) = parameter_sets::problem() {
+            ds::status(ui, StatusKind::Error, &problem);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for from in [0, 1] {
+                let paths: BTreeSet<String> = lines
+                    .iter()
+                    .filter(|line| line.copyable(from) && self.marked.contains(&line.path))
+                    .map(|line| line.path.clone())
+                    .collect();
+                let [source, target] = [&names[from], &names[1 - from]];
+                let label = match paths.len() {
+                    0 => format!("Copy to “{target}”"),
+                    count => format!("Copy {count} to “{target}”"),
+                };
+                let hover = if paths.is_empty() {
+                    format!("Mark values of “{source}” first")
+                } else {
+                    format!("“{target}” takes the marked values of “{source}”")
+                };
+                let ready = !paths.is_empty();
+                if ds::button(ui, ButtonKind::Secondary, &label, ready)
+                    .on_hover_text(&hover)
+                    .on_disabled_hover_text(&hover)
+                    .clicked()
+                {
+                    let [from, to] = [from, 1 - from].map(|index| self.ids[index].clone());
+                    parameter_sets::request(Request::Copy { from, to, paths });
+                }
+            }
+        });
+        ui.weak("Save Project applies the change to the project folder. The ECU keeps its values.");
     }
 }
 
-fn differences(ui: &mut egui::Ui, names: &[String; 2], lines: &[Line], everything: bool) {
+/// Check box without a visible text; `name` is for screen readers.
+fn mark(ui: &mut egui::Ui, mut on: bool, name: &str) -> bool {
+    let response = ds::checkbox(ui, &mut on, "");
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name));
+    on
+}
+
+fn differences(
+    ui: &mut egui::Ui,
+    names: &[String; 2],
+    lines: &[Line],
+    everything: bool,
+    marked: &mut BTreeSet<String>,
+) {
     let count = |relation| lines.iter().filter(|l| l.relation == relation).count();
     let differ = count(Relation::Differs);
     let only = names.each_ref().map(|name| format!("only in {name}"));
@@ -477,8 +606,13 @@ fn differences(ui: &mut egui::Ui, names: &[String; 2], lines: &[Line], everythin
         .filter(|line| everything || line.relation != Relation::Same)
         .collect();
     let gap = 12.0;
+    let tick = ui.spacing().icon_width;
     let value = ((ui.available_width() - 2.0 * gap) * 0.24).floor();
-    let name = ui.available_width() - 2.0 * (value + gap) - ui.spacing().scroll.bar_width - gap;
+    let name = ui.available_width()
+        - 2.0 * (value + gap)
+        - (tick + gap)
+        - ui.spacing().scroll.bar_width
+        - gap;
     let height = ds::table_row_content_height(ui);
     let cell = |ui: &mut egui::Ui, width: f32, right: bool, text: egui::RichText, hover: &str| {
         let layout = if right {
@@ -501,7 +635,31 @@ fn differences(ui: &mut egui::Ui, names: &[String; 2], lines: &[Line], everythin
                 .font(TypographyRole::LabelSm.font())
                 .weak()
         };
+        let copyable = |line: &Line| line.copyable(0) || line.copyable(1);
+        // Room for a check box, also where a line has none.
+        let place = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
+            let size = egui::vec2(tick, height);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_size(size);
+                content(ui);
+            });
+        };
         ui.horizontal(|ui| {
+            place(ui, &mut |ui| {
+                let mut possible = shown.iter().filter(|line| copyable(line)).peekable();
+                if possible.peek().is_none() {
+                    return;
+                }
+                let all = possible.all(|line| marked.contains(&line.path));
+                if mark(ui, all, "Mark all differences") != all {
+                    marked.clear();
+                    if !all {
+                        let paths = lines.iter().filter(|line| copyable(line));
+                        marked.extend(paths.map(|line| line.path.clone()));
+                    }
+                }
+            });
             cell(ui, name, false, small("Parameter"), "");
             cell(ui, value, true, small(&names[0]), "");
             cell(ui, value, true, small(&names[1]), "");
@@ -519,6 +677,21 @@ fn differences(ui: &mut egui::Ui, names: &[String; 2], lines: &[Line], everythin
             area.show_rows(ui, height, shown.len(), |ui, range| {
                 for line in &shown[range] {
                     ui.horizontal(|ui| {
+                        place(ui, &mut |ui| {
+                            if !copyable(line) {
+                                return;
+                            }
+                            let on = marked.contains(&line.path);
+                            match (on, mark(ui, on, &format!("Mark {}", line.path))) {
+                                (false, true) => {
+                                    marked.insert(line.path.clone());
+                                }
+                                (true, false) => {
+                                    marked.remove(&line.path);
+                                }
+                                _ => {}
+                            }
+                        });
                         cell(ui, name, false, egui::RichText::new(&line.path), &line.path);
                         let color = match line.relation {
                             Relation::Differs => StatusKind::Info.foreground(ui.visuals()),
