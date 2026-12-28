@@ -191,6 +191,41 @@ fn a_transport_message_is_decoded_but_never_sent_as_one_frame() {
     }
 }
 
+/// Comment of message 1.
+fn comment_of(import: &DbcImport) -> Option<String> {
+    import.metadata[&CanId::standard(1).unwrap()]
+        .description
+        .clone()
+}
+
+#[test]
+fn a_backslash_is_a_character_unless_it_escapes() {
+    let description = |comment: &str, next: &str| {
+        let text = format!("{GOOD}CM_ BO_ 1 {comment}\n{next}BO_ 2 Next: 8 ECU\n");
+        let import = import(&text);
+        assert_eq!(findings(&import), [], "{comment}");
+        assert!(import.source.message(CanId::standard(2).unwrap()).is_some());
+        comment_of(&import).unwrap()
+    };
+    for (comment, expected) in [
+        (r#""C:\";"#, r"C:\"),
+        (r#""C:\" ; "#, r"C:\"),
+        (r#""C:\temp\new";"#, r"C:\temp\new"),
+        (r#""C:\\temp\\";"#, r"C:\temp\"),
+        (r#""say \"hi\"";"#, r#"say "hi""#),
+        (r#""say \"hi\"; ok";"#, r#"say "hi"; ok"#),
+        // The text goes on in the next line.
+        ("\"first \\\";\nsecond\";", "first \";\nsecond"),
+    ] {
+        assert_eq!(description(comment, ""), expected, "{comment}");
+        let more = "// \"note\n\nBA_DEF_ BO_ \"A\" STRING ;\n";
+        assert_eq!(description(comment, more), expected, "{comment}");
+    }
+    // At the end of the file.
+    let import = import(&format!("{GOOD}CM_ BO_ 1 \"D:\\\";"));
+    assert_eq!(comment_of(&import).as_deref(), Some("D:\\"));
+}
+
 #[test]
 fn what_makes_the_rest_unreadable_still_aborts() {
     // Nothing is left of this file.

@@ -2,15 +2,22 @@
 
 ## DEV-042 — Script timers started again during a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (repair of a failure in CI); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; part of PR #640. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers.poll` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (repair of a failure in CI); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; part of PR #640, merged as `a1600c5f`; all Windows jobs passed on `da54967e`. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers.poll` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
 - Failure: `real_python_timers_follow_the_time_of_a_fast_replay` failed in the Windows desktop job of #640 ([job](https://github.com/JannisRln/CANexus-Studio/actions/jobs/162006740746)): 39 timer calls instead of 19.
 - Cause: the replay tells its position after it has handed over a message. A script that had read the message in between saw an earlier position, took it for a jump back and started all timers and timeouts again. The error was there since the timers of a replay were added (`b3ab6924`, PR #628); #640 does not touch this code.
 - Fixed: the host also tells that it is handing over a message. The script then waits for the new position.
 - Evidence (Linux, local): with a pause of 60 ms at this place the test failed in the same way, and passed with the fix; a Python test of this order, which fails without the fix. Clippy; 3504 workspace tests passed, 81 ignored.
+## DEV-011 — Backslashes in DBC texts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a1600c5f`; PR opened with this change. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
+- Fixed: a text that ends with a backslash, such as the comment `"C:\"`, made the whole DBC file unreadable. Its quote now ends the text if only `;` follows on the line and the next line starts a statement.
+- Fixed: single backslashes were lost, `"C:\temp"` became `C:temp`. Only `\"` and `\\` are escapes now.
+- Evidence (Linux, local): Clippy; 3545 workspace tests passed, 81 ignored. Not checked: DBC files of other tools beyond the constructed cases, native Windows use.
+- Remaining: signals wider than 64 bits; a value label or unit that ends with a backslash before the end of its statement.
 
 ## DEV-025 — Limits from A2L (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; PR opened with this change. Owned scope: `symbol_search/a2l.rs`, `project_pages/xcp/a2l_limits.rs` (new), its use in `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-120.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; PR #640, merged as `a1600c5f` with 15 of 15 checks passed on `da54967e`. Owned scope: `symbol_search/a2l.rs`, `project_pages/xcp/a2l_limits.rs` (new), its use in `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-120.
 - Implemented: "Limits from A2L" in the Calibration Table fills the empty limits of the shown parameters from the A2L file of their ECU. Own limits stay. The limits are converted to the stored value the table shows.
 - Not used, with the reason in the hint: conversions that are not linear, text, single bits, curves and maps stored together with their axes, and different limits for one variable.
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
