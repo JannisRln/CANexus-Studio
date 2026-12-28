@@ -1807,6 +1807,8 @@ def verify_widget_lifecycle_keyboard(title, tab_present):
 
 def verify_widget_lifecycle(page):
     """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
+    # Where a widget is belongs to the person and is kept without a save.
+    personal = page.parents[1] / "local" / "pages" / page.name
 
     def tab_present(name, present):
         poll(lambda nodes: True if any(
@@ -1814,22 +1816,24 @@ def verify_widget_lifecycle(page):
              f"{name!r} page tab presence is not {present}")
 
     title = "Measurement Configuration"
+    saved = page.read_bytes()
     click(f"Minimize widget {title}")
     tab_present(title, False)
     find("Minimized", "label")
     find("Engine | 2 widgets", "label")
-    click("Save Project")
-    poll(lambda _: True if "minimized = [" in page.read_text(encoding="utf-8") else None,
-         "minimized widget was not saved in the page file")
-    saved = page.read_text(encoding="utf-8")
-    assert "builtin.measurement_configuration" in saved, saved
-    assert "[[page.anchors]]" in saved, saved
+    poll(lambda _: True if personal.is_file()
+         and "minimized = true" in personal.read_text(encoding="utf-8") else None,
+         "minimized widget was not saved in the personal view")
+    assert page.read_bytes() == saved, "a personal change was written to the project"
+    assert (personal.parents[1] / ".gitignore").read_text(encoding="utf-8").endswith("*\n")
 
     # The toolbar entry restores the same instance next to its former neighbour.
     click(title, "button")
     tab_present(title, True)
     poll(lambda nodes: True if not any(n == "Minimized" for _, n, _ in nodes) else None,
          "minimized toolbar stayed visible after restoring the last widget")
+    poll(lambda _: True if not personal.exists() else None,
+         "the personal view was kept although the page shows the default")
 
     verify_widget_lifecycle_keyboard(title, tab_present)
 
