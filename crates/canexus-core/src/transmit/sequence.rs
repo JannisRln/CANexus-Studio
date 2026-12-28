@@ -561,6 +561,28 @@ impl SequenceRunner {
         &self.status
     }
 
+    /// Whether frames of the sequence still wait for the adapter. A host that
+    /// lets a runner continue only without such frames paces it by the bus.
+    #[must_use]
+    pub fn has_open_frames(&self, scheduler: &TxScheduler) -> bool {
+        self.jobs.iter().any(|job| scheduler.has_job_work(*job))
+    }
+
+    /// When the runner continues without a frame: the end of its current
+    /// wait, or at once while steps are left over from the last call. `None`
+    /// before the start and after the end.
+    #[must_use]
+    pub fn next_due(&self) -> Option<Duration> {
+        match (&self.status, &self.block) {
+            (SequenceStatus::Waiting { .. }, Block::Timer { deadline })
+            | (SequenceStatus::Waiting { .. }, Block::Condition { deadline, .. }) => {
+                Some(*deadline)
+            }
+            (SequenceStatus::Running { .. }, _) => Some(self.now),
+            _ => None,
+        }
+    }
+
     /// Returns the number of events dropped because the queue was full.
     #[must_use]
     pub const fn events_dropped(&self) -> u64 {

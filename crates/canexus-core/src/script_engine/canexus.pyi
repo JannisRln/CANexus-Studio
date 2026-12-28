@@ -292,6 +292,49 @@ def on_canopen_sdo(*, node: int | None = None, index: int | None = None,
     transfer has the abort code in transfer["abort"].
     """
 
+class SendSequence:
+    """Messages and waits the application runs on its own.
+
+    The steps are added in their order and start together with start(). The
+    application keeps the times; they do not depend on how busy the script is.
+    A running sequence ends with stop(), with the script, with Stop all and
+    with the measurement. Every adding method returns the sequence.
+    """
+    def __init__(self, *, channel: str | None = None) -> None: ...
+    def send(self, can_id: int, data: bytes | bytearray | memoryview | Sequence[int] = b"", *,
+             extended: bool = False, fd: bool = False, brs: bool = False) -> SendSequence:
+        """Send a CAN frame, then continue at once."""
+    def send_signals(self, can_id: int, signals: dict[str, float], *, extended: bool = False,
+                     fd: bool = False, brs: bool = False) -> SendSequence:
+        """Send a DBC message with physical values, then continue at once.
+
+        The values are encoded now. Signals that are not named are 0.
+        """
+    def wait(self, milliseconds: int) -> SendSequence:
+        """Wait before the next step."""
+    def expect(self, can_id: int, data: bytes | bytearray | memoryview | Sequence[int] = b"", *,
+               mask: bytes | bytearray | memoryview | Sequence[int] | None = None,
+               extended: bool = False, timeout_ms: int = 1000) -> SendSequence:
+        """Wait until a message is received, else fail after timeout_ms.
+
+        With data, the message must start with these bytes; only the bits set
+        in mask are compared. Messages before this step do not count.
+        """
+    def start(self, *, repeat: int = 1) -> SendSequence:
+        """Run the steps repeat times. Can be called again after the end."""
+    def stop(self) -> None:
+        """End the sequence. Has no effect if it does not run."""
+    def join(self) -> bool:
+        """Wait for the end; True if every step ran.
+
+        Handlers of the script run afterwards.
+        """
+    @property
+    def state(self) -> Literal["new", "running", "finished", "failed", "stopped"]: ...
+    @property
+    def error(self) -> str | None:
+        """Why the sequence failed, such as "step 3: wait timed out", or None."""
+
 def read_did(did: int, *, request_id: int = 0x7E0, response_id: int | None = None,
              channel: str | None = None, fd: bool = False, timeout_ms: int = 1000) -> bytes:
     """Read a data identifier of an ECU and return its data.

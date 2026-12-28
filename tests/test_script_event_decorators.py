@@ -35,6 +35,54 @@ def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
 
 
+class SendSequenceTests(unittest.TestCase):
+    """Steps of a sequence as the worker hands them to the host."""
+
+    def setUp(self):
+        names = {"signal_key", "_channel_params", "_send_params", "_signal_values",
+                 "SendSequence", "_milliseconds", "_payload"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names
+                 or isinstance(node, ast.Assign) and any(
+                     getattr(target, "id", None) == "_FD_LENGTHS" for target in node.targets)]
+        self.calls = []
+        self.states = ["running", "finished"]
+
+        def call(method, params):
+            self.calls.append((method, params))
+            if method == "sequence_wait":
+                return {"state": self.states.pop(0), "error": None}
+            return {"job": 4} if method == "sequence_new" else {}
+
+        self.sdk = {"_call": call}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), self.sdk)
+
+    def test_steps_keep_their_order_and_join_waits_for_the_end(self):
+        sequence = self.sdk["SendSequence"](channel="CAN1")
+        sequence.send(0x100, b"\x01").wait(20).expect(0x200, [2, 0xF0], mask=[0xFF, 0xF0])
+        self.assertTrue(sequence.start(repeat=3).join())
+        steps = [params["step"] for method, params in self.calls if method == "sequence_step"]
+        self.assertEqual(steps, [
+            {"send": {"can_id": 0x100, "extended": False, "fd": False, "brs": False,
+                      "data": [1]}},
+            {"wait_ms": 20},
+            {"expect": {"can_id": 0x200, "extended": False, "data": [2, 0xF0],
+                        "mask": [0xFF, 0xF0], "timeout_ms": 1000}}])
+        self.assertEqual(self.calls[0], ("sequence_new", {"channel": "CAN1"}))
+        self.assertEqual(self.calls[4], ("sequence_start", {"job": 4, "repeat": 3}))
+        self.assertEqual(len(self.calls), 7)
+
+    def test_wrong_steps_are_not_handed_over(self):
+        sequence = self.sdk["SendSequence"]()
+        for wrong in (lambda: sequence.wait(0), lambda: sequence.send(0x800),
+                      lambda: sequence.send(1, bytes(9)), lambda: sequence.send(1, bytes(9), fd=True),
+                      lambda: sequence.expect(1, [1], mask=[1, 2]),
+                      lambda: sequence.expect(1, timeout_ms=0), lambda: sequence.start(repeat=0)):
+            with self.assertRaises(ValueError):
+                wrong()
+        self.assertEqual(len(self.calls), 1)
+
+
 class UdsReadTests(unittest.TestCase):
     """Reading requests as the worker hands them to the host."""
 

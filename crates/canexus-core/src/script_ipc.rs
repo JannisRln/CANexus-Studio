@@ -7,6 +7,7 @@ mod data_transport;
 mod load;
 mod modules;
 mod pdo;
+mod sequence;
 mod status;
 mod transmit;
 mod uds;
@@ -50,6 +51,7 @@ pub use cyclic::{
     cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
 };
 pub use load::{ScriptCallbacks, ScriptLoad, ScriptQueue};
+pub use sequence::{sequence_link, ScriptSequence, SequenceControl, SequenceEnd, SequenceLease};
 pub use status::ScriptStatus;
 pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 pub use uds::{uds_link, ScriptUds, UdsAnswer, UdsReply, UdsWait};
@@ -330,6 +332,8 @@ pub(super) struct Binding {
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
     cyclic: Mutex<cyclic::CyclicJobs>,
+    /// Send sequences the script defined.
+    sequences: Mutex<sequence::Sequences>,
     /// Diagnostic request the script waits for.
     uds: Mutex<uds::Waiting>,
     status: Option<Arc<ScriptStatus>>,
@@ -467,6 +471,7 @@ impl Binding {
             queue_batches,
             transmit: access.transmit,
             cyclic: Mutex::default(),
+            sequences: Mutex::default(),
             uds: Mutex::default(),
             status: access.status,
             load: load::LoadMeter::default(),
@@ -1131,6 +1136,34 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.stop_cyclic(&params)?;
                 Ok(json!({}))
+            }
+            "sequence_new" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"job": self.new_sequence(&params)?}))
+            }
+            "sequence_step" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.add_sequence_step(params)?;
+                Ok(json!({}))
+            }
+            "sequence_start" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.start_sequence(&params)?;
+                Ok(json!({}))
+            }
+            "sequence_stop" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.stop_sequence(&params)?;
+                Ok(json!({}))
+            }
+            method @ ("sequence_state" | "sequence_wait") => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.sequence_state(&params, method == "sequence_wait")
             }
             "uds_read" => {
                 let params =
