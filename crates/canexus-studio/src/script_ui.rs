@@ -2939,6 +2939,80 @@ canexus.run()
 
     #[test]
     #[ignore = "requires a local CPython"]
+    fn real_python_timer_of_run_fits_the_signals_of_a_fast_replay() {
+        use crate::dbc_library::{import_text, ChannelScope, DbcSlot};
+        let frames: Vec<_> = (0..20_000).map(crate::recording_fixtures::frame).collect();
+        // 0x110 comes every 256 ms, first after 16 ms.
+        let dbc = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\
+                   BO_ 272 Ticker: 3 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n";
+        let slot = DbcSlot {
+            entry: Arc::new(
+                import_text(
+                    canexus_core::dbc::DbcSourceId::new(1),
+                    "ticker".into(),
+                    None,
+                    dbc,
+                    false,
+                )
+                .unwrap(),
+            ),
+            enabled: true,
+            scope: ChannelScope::Channel(0),
+        };
+        let head = r#"import canexus
+
+key = canexus.signal_key(0x110, "A")
+time = ticks = 0
+
+def check(slack):
+    global ticks
+    ticks += 1
+    if not ticks * 100 - 256 <= time <= ticks * 100 + slack:
+        canexus.write(f"tick {ticks} after {time}", level="error")
+    if ticks == 199:
+        canexus.write("199 ticks")
+    elif ticks > 199:
+        canexus.write("too many ticks", level="error")
+"#;
+        for tail in [
+            r#"
+def signal(value, frame):
+    global time
+    time = frame["timestamp_ns"] // 1_000_000
+
+canexus.write("ready")
+canexus.run(on_signal=signal, signals=[key], on_timer=lambda: check(0), channel="Body")
+"#,
+            // The cache already holds the whole page of up to four messages.
+            r#"
+cache = canexus.SignalCache([key], channel="Body")
+
+def tick():
+    global time
+    sample = cache.get(key)
+    time = sample["frame"]["timestamp_ns"] // 1_000_000 if sample else 0
+    check(4 * 256)
+
+canexus.write("ready")
+canexus.run(cache=cache, on_timer=tick)
+"#,
+        ] {
+            let mut rig = ReplayRig::new(&format!("{head}{tail}"), &frames, |_| {});
+            rig.ui.set_channels(ScriptChannels {
+                logical: vec!["Body".into(), "Chassis".into()],
+                dbcs: Arc::new(vec![slot.clone()]),
+                ..ScriptChannels::default()
+            });
+            rig.play("ready");
+            rig.wait_line("199 ticks");
+            thread::sleep(Duration::from_millis(300));
+            rig.wait_line("199 ticks");
+            rig.close();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
     fn real_python_timers_follow_the_time_of_a_fast_replay() {
         // 20 s; 0x110 comes every 256 ms on Body. Chassis is silent after 5 s.
         let frames: Vec<_> = (0..20_000)
@@ -2995,6 +3069,30 @@ canexus.write("ready")
 canexus.run()
 "#,
                 "all ticks",
+            ),
+            (
+                r#"import canexus
+
+time = ticks = 0
+
+def message(frame):
+    global time
+    time = frame["timestamp_ns"] // 1_000_000
+
+def tick():
+    global ticks
+    ticks += 1
+    if not ticks * 100 - 2 <= time <= ticks * 100:
+        canexus.write(f"tick {ticks} after {time}", level="error")
+    if ticks == 199:
+        canexus.write("199 ticks")
+    elif ticks > 199:
+        canexus.write("too many ticks", level="error")
+
+canexus.write("ready")
+canexus.run(on_frame=message, on_timer=tick, channel="Body")
+"#,
+                "199 ticks",
             ),
         ] {
             let mut rig = ReplayRig::new(script, &frames, |_| {});

@@ -1524,13 +1524,14 @@ class _EventRegistry:
                 pass
 
             idle.canexus_dispatch = True
-            kwargs = {**kwargs, "on_timer": idle, "interval_ms": 1000}
+            return run(**{**kwargs, "on_timer": idle, "interval_ms": 1000})
         single = ("signals", "cache", "on_signal", "on_signal_loss")
         live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
         names = None
         if (live and kwargs.get("channel") is None
                 and all(kwargs.get(name) is None for name in single)):
             names = self._available()
+        kwargs = self._explicit_replay(kwargs, names)
         if names is None:
             return run(**kwargs)
         options = {key: value for key, value in kwargs.items()
@@ -1547,6 +1548,63 @@ class _EventRegistry:
             total_loss.__name__ = getattr(on_loss, "__name__", type(on_loss).__name__)
             options["on_loss"] = total_loss
         return run_can_channels(names, **options)
+
+    def _explicit_replay(self, kwargs, names):
+        """The callbacks of run() with a timer on the timeline of a replay."""
+        timer, interval = kwargs.get("on_timer"), kwargs.get("interval_ms", 100)
+        if timer is None or type(interval) is not int or not 10 <= interval <= 3600000:
+            return kwargs  # Nothing to do, or run() reports the mistake.
+        given = {name: kwargs.get(name) for name in ("on_frame", "on_signal", "on_batch")}
+        stop = kwargs.get("stop")
+        for function in (timer, stop, *given.values()):
+            if function is not None:
+                self._validate_handler(function)
+
+        def stopped():
+            return stop is not None and self._invoke(stop)
+
+        replay = self._replay_timers(
+            {0: interval * 1_000_000}, {}, lambda _: self._invoke(timer), stopped)
+        if replay is None:
+            return kwargs
+        cache = kwargs.get("cache")
+        channel = kwargs.get("channel") if cache is None else getattr(cache, "_channel", None)
+        live = cache is not None or any(fn is not None for fn in given.values())
+        waited = names if names is not None else (channel,) * live
+
+        def before(frame):
+            replay.message(channel if names is None else frame["logical_channel"],
+                           frame["timestamp_ns"])
+
+        def on_timer():
+            if not stopped():
+                replay.poll(waited)
+
+        def on_batch(page):
+            if page["frames"]:
+                before(page["frames"][0])
+            if not stopped():
+                self._invoke(given["on_batch"], page)
+
+        def on_signal(signal, frame):
+            before(frame)
+            if not stopped():
+                self._invoke(given["on_signal"], signal, frame)
+
+        def on_frame(frame):
+            before(frame)
+            if given["on_frame"] is not None and not stopped():
+                self._invoke(given["on_frame"], frame)
+
+        for function in (on_timer, on_batch, on_signal, on_frame):
+            function.canexus_dispatch = True
+        kwargs = {**kwargs, "on_timer": on_timer, "interval_ms": 50}
+        if live:
+            kwargs["on_frame"] = on_frame
+        for name, function in (("on_batch", on_batch), ("on_signal", on_signal)):
+            if given[name] is not None:
+                kwargs[name] = function
+        return kwargs
 
     @staticmethod
     def _validate_handler(function):

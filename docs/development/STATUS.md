@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — Timer of `run()` on the time of a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3628b04a`; PR opened with this change. Owned scope: `_explicit_replay` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Implemented: `run(on_timer=...)` follows the time of the recording like `@canexus.on_timer`, with frame, signal and batch callbacks, a signal cache or alone.
+- Tests: order with a batch and its frames, without messages, unchanged in a measurement; real scripts with a message callback, a signal callback and a cache get 199 calls of a 100 ms timer between the right messages at full speed.
+- Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 81 ignored; script tests with a real Python. Not checked: a recording of a real bus, native Windows use.
+- Remaining: triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
 ## DEV-042 — Controller states during a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `1a83f41a`; PR opened with this change. Owned scope: `replay_states.rs`. REQ-SCR-003, REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `1a83f41a`; PR #629, merged as `3628b04a` with 11 of 11 checks passed on `2f40629b`, including both native desktop jobs. Owned scope: `replay_states.rs`. REQ-SCR-003, REQ-SCR-014, DEV-DEC-118.
 - Implemented: `on_channel_state` and `channels()` follow the recorded controller states of an open recording. A state whose time cannot be compared with the messages is not reported.
 - Tests: states by device clock, another clock and a jump; without a calibration an MDF4 recording places nothing; a real script gets 1200 changes at full speed in order (without the waiting it loses changes).
 - Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 80 ignored; script tests with a real Python. Not checked: a recording of a real adapter, an MDF4 recording with calibrated states, native Windows use.
