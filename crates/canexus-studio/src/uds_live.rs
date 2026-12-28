@@ -279,7 +279,7 @@ impl Bus {
 
     fn known(&self, snapshot: &Snapshot) -> bool {
         self.route().is_some_and(|route| {
-            (0..8).any(|i| Route::conventional(route.channel, i) == Some(route))
+            Route::usual(route.channel, route.request) == Some(route)
                 || snapshot.transfers.uds.custom() == Some(route)
         })
     }
@@ -349,7 +349,7 @@ impl Bus {
                 self.notice = if self.decode_in_trace(snapshot) {
                     String::new()
                 } else {
-                    "The Trace decodes 7E0 to 7EF only in the standard pairs".into()
+                    "The Trace decodes 7E0 to 7EF and 18DAxxF1 only in the standard pairs".into()
                 };
             }
         });

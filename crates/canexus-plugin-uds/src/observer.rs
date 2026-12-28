@@ -3,7 +3,7 @@
 use crate::{
     capture::Completions,
     names::{self, Label},
-    Exchange, Uds,
+    Exchange, Route, Uds,
 };
 use canexus_core::{
     can::CanFrame,
@@ -93,8 +93,7 @@ fn symbol(label: Label) -> Option<Symbol> {
 }
 
 fn physical(event: &Observed<CanFrame>) -> bool {
-    let id = event.value.id();
-    !id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw())
+    Route::usual(event.channel, event.value.id()).is_some()
 }
 
 /// One line on an exchange: ECU, result, value and timing.

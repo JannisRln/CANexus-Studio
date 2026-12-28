@@ -11,7 +11,7 @@ use canexus_core::{
     SourceId,
 };
 use canexus_plugin_isotp::{
-    monitor::{Error, Monitor, Notice, ResetReason, StreamConfig, StreamId},
+    monitor::{Error, Monitor, Notice, ResetReason, StreamConfig, StreamId, MAX_STREAMS},
     Addressing, Outcome, ReceiveError,
 };
 
@@ -511,4 +511,61 @@ fn authorized_host_delivery_resets_on_queue_loss_and_revokes_feed() {
     assert_eq!(*results.lock().unwrap(), [1, 2, 3, 4]);
     assert!(service.capture(session).is_some());
     service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn a_stream_added_later_follows_from_the_next_frame_within_the_limits() {
+    let capture = session();
+    let generation = capture.input().generation();
+    let cfg = config();
+    let other = StreamConfig {
+        id: CanId::standard(0x701).unwrap(),
+        ..cfg
+    };
+    let mut monitor = Monitor::new(generation, SOURCE, &[cfg], 128).unwrap();
+    let mut complete = Vec::new();
+    let mut observe = |monitor: &mut Monitor, event| {
+        monitor
+            .observe(generation, &event, ms(1), |notice| {
+                if let Notice::Frame {
+                    stream,
+                    result: Ok(Outcome::Complete { data, .. }),
+                    ..
+                } = notice
+                {
+                    assert_eq!(data.len(), 9);
+                    complete.push(stream);
+                }
+            })
+            .unwrap();
+    };
+    observe(&mut monitor, event(cfg, 0, FF));
+    observe(&mut monitor, event(other, 1, FF));
+    assert!(!monitor.follows(other.channel, other.direction, other.id));
+    assert_eq!(monitor.add(other), Ok(StreamId(1)));
+    assert!(monitor.follows(other.channel, other.direction, other.id));
+    // The start of this message was before; the open one goes on.
+    observe(&mut monitor, event(other, 2, CF));
+    observe(&mut monitor, event(cfg, 3, CF));
+    observe(&mut monitor, event(other, 4, FF));
+
+    assert_eq!(monitor.add(other), Err(Error::PayloadBudget));
+    let third = StreamConfig {
+        id: CanId::standard(0x702).unwrap(),
+        ..cfg
+    };
+    assert_eq!(monitor.add(third), Err(Error::PayloadBudget));
+    assert!(!monitor.follows(third.channel, third.direction, third.id));
+    observe(&mut monitor, event(other, 5, CF));
+    assert_eq!(complete, [StreamId(0), StreamId(1)]);
+
+    let mut roomy = Monitor::new(generation, SOURCE, &[cfg], 1 << 20).unwrap();
+    assert_eq!(roomy.add(cfg), Err(Error::AmbiguousStream));
+    for id in 1..MAX_STREAMS as u16 {
+        let id = CanId::standard(id).unwrap();
+        roomy.add(StreamConfig { id, ..cfg }).unwrap();
+    }
+    assert_eq!(roomy.add(third), Err(Error::InvalidLimits));
+    roomy.close(|_| {}).unwrap();
+    assert_eq!(roomy.add(third), Err(Error::Closed));
 }

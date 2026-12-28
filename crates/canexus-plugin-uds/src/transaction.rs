@@ -6,7 +6,10 @@ use canexus_core::{
     time::EventTimestamp,
     uds::codec::{sid, SUPPRESS_POSITIVE_RESPONSE},
 };
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Route {
@@ -42,11 +45,27 @@ impl Route {
         })
     }
 
+    /// The usual route an identifier belongs to: `7E0` to `7EF` or, with
+    /// 29-bit identifiers, `18DAxxF1` and `18DAF1xx` for the ECU `xx`.
+    #[must_use]
+    pub fn usual(channel: ChannelId, id: CanId) -> Option<Self> {
+        let raw = id.raw();
+        let response = match id.is_extended() {
+            false if (0x7e0..=0x7ef).contains(&raw) => CanId::standard(raw as u16 | 8)?,
+            true if raw & 0x1fff_ff00 == 0x18da_f100 => id,
+            true if raw & 0x1fff_00ff == 0x18da_00f1 => {
+                CanId::extended(0x18da_f100 | (raw >> 8 & 0xff))?
+            }
+            _ => return None,
+        };
+        // The address F1 is that of the tester itself.
+        Self::answering(channel, response).filter(|route| route.request != route.response)
+    }
+
     /// The route of a functional request to the ECU of this usual route.
     fn functional(self) -> Option<Self> {
-        let everyone = Self::all_ecus(self.channel, false)?;
-        let usual = !self.response.is_extended() && (0x7e8..=0x7ef).contains(&self.response.raw());
-        usual.then_some(Self {
+        let everyone = Self::all_ecus(self.channel, self.response.is_extended())?;
+        (Self::usual(self.channel, self.response) == Some(self)).then_some(Self {
             request: everyone.request,
             ..self
         })
@@ -175,16 +194,21 @@ impl Group {
 pub(crate) struct Tracker {
     outstanding: HashMap<Route, Outstanding>,
     fragments: HashMap<Route, Group>,
+    /// The last request to all ECUs per functional identifier, with the
+    /// identifiers of those it was already opened for.
+    everyone: HashMap<(ChannelId, CanId), (Outstanding, HashSet<CanId>)>,
 }
 impl Tracker {
     pub fn clear(&mut self) {
         self.outstanding.clear();
         self.fragments.clear();
+        self.everyone.clear();
     }
     /// Forgets the exchanges of an ECU whose frames cannot be followed.
     pub fn drop_route(&mut self, route: Route) {
         self.restart(route);
         if let Some(functional) = route.functional() {
+            self.join(functional);
             self.outstanding.remove(&functional);
         }
     }
@@ -193,25 +217,31 @@ impl Tracker {
         self.outstanding.remove(&route);
         self.fragments.remove(&route);
     }
-    /// A request to all ECUs of a channel (`7DF`). Each one that answers
-    /// completes an exchange of its own.
+    /// A request to all ECUs of a channel (`7DF` or `18DB33F1`). Each one
+    /// that answers completes an exchange of its own.
     pub fn functional(&mut self, event: &Observed<CanFrame>, data: &[u8], now: Duration) {
         // Testers keep sessions alive with this while they wait for answers.
         // It asks for none itself, so the request before stays open.
         if data == [sid::TESTER_PRESENT, SUPPRESS_POSITIVE_RESPONSE] {
             return;
         }
+        let key = (event.channel, event.value.id());
+        self.outstanding
+            .retain(|route, _| (route.channel, route.request) != key);
         let mut group = Group::default();
         group.push(event.id);
-        let item = Outstanding::new(event, data, now, group);
-        for route in (0..8)
-            .filter_map(|index| Route::conventional(event.channel, index))
-            .filter_map(Route::functional)
-        {
-            match &item {
-                Some(item) => self.outstanding.insert(route, item.clone()),
-                None => self.outstanding.remove(&route),
-            };
+        match Outstanding::new(event, data, now, group) {
+            Some(item) => self.everyone.insert(key, (item, HashSet::new())),
+            None => self.everyone.remove(&key),
+        };
+    }
+    /// Opens the last request to all ECUs for the one of this route, once.
+    fn join(&mut self, functional: Route) {
+        let key = (functional.channel, functional.request);
+        if let Some((item, joined)) = self.everyone.get_mut(&key) {
+            if joined.insert(functional.response) {
+                self.outstanding.insert(functional, item.clone());
+            }
         }
     }
     pub fn frame(&mut self, route: Route, id: RawEventId, first: Option<RawEventId>) {
@@ -243,7 +273,11 @@ impl Tracker {
         }
         let label = payload(data, true, Stage::Complete)?;
         // An answer belongs to a request to this ECU before one to all.
-        let route = [Some(route), route.functional()]
+        let functional = route.functional();
+        if let Some(functional) = functional {
+            self.join(functional);
+        }
+        let route = [Some(route), functional]
             .into_iter()
             .flatten()
             .find(|route| {
