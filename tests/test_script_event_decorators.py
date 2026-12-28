@@ -1,6 +1,7 @@
 """Deterministic tests of the embedded worker's actual event registry."""
 import ast
 import functools
+import gc
 import inspect
 import unittest
 from pathlib import Path
@@ -31,6 +32,110 @@ def registry_with(run):
 
 def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
+
+
+class LoadObserverTests(unittest.TestCase):
+    """Times of the handlers that the worker reports to the host."""
+
+    def setUp(self):
+        names = {"_EventRegistry", "_LoadObserver", "ScriptApiError"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        self.clock = Mock()
+        self.clock.perf_counter_ns = lambda: self.now
+        self.now = 0
+        namespace = {"_ERROR_HINTS": {}, "time": self.clock}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
+        self.registry = namespace["_EventRegistry"]
+        self.error = namespace["ScriptApiError"]
+        self.sent = []
+        self.observer = namespace["_LoadObserver"](
+            lambda method, report: self.sent.append((method, report)))
+
+    def handler(self, name, milliseconds):
+        def handler():
+            self.now += milliseconds * 1_000_000
+
+        handler.__name__ = name
+        return handler
+
+    def test_reports_the_longest_handler_not_the_dispatch_around_it(self):
+        def dispatch():
+            self.registry._invoke(self.handler("short", 2))
+            self.registry._invoke(self.handler("long", 7))
+            self.now += 50_000_000
+
+        dispatch.canexus_dispatch = True
+
+        def outer():
+            # A handler with its own loop: only the inner calls count.
+            self.registry._invoke(self.handler("inner", 9))
+            self.registry.report()
+
+        @self.observer.watch
+        def loop():
+            self.registry._invoke(dispatch)
+            self.registry.report()
+            self.now += 1_000_000_000
+            self.registry._invoke(outer)
+            self.registry.report()
+
+        self.registry._invoke(self.handler("before the loop", 500))
+        loop()
+        self.assertEqual(self.sent, [
+            ("report_load", {"callback_us": 7000, "callback": "long", "collection_us": 0}),
+            ("report_load", {"callback_us": 9000, "callback": "inner", "collection_us": 0}),
+        ])
+        self.assertIsNone(self.registry.observer)
+
+    def test_reports_once_per_second_and_long_calls_at_once(self):
+        @self.observer.watch
+        def loop():
+            for _ in range(250):
+                self.registry._invoke(self.handler("tick", 10))
+                self.registry.report()
+            self.assertEqual(len(self.sent), 3)
+            self.registry._invoke(self.handler("stuck", 100))
+            self.registry.report()
+            self.assertEqual(self.sent[-1][1]["callback"], "stuck")
+            self.registry.report()
+            self.assertEqual(len(self.sent), 4)
+
+        loop()
+        self.assertEqual(len(self.sent), 4)
+
+    def test_measures_garbage_collection_and_errors_and_cleans_up(self):
+        def broken():
+            gc.collect()
+            self.now += 1_000_000
+            raise ValueError("handler")
+
+        def collected(phase, _info):
+            if phase == "start":
+                self.now += 3_000_000
+
+        def refuse(*_):
+            raise self.error("connection_closed")
+
+        before = list(gc.callbacks)
+
+        @self.observer.watch
+        def loop():
+            gc.callbacks.append(collected)
+            try:
+                self.registry._invoke(broken)
+            finally:
+                gc.callbacks.remove(collected)
+
+        with self.assertRaisesRegex(ValueError, "handler"):
+            loop()
+        self.assertEqual(self.sent, [("report_load", {
+            "callback_us": 4000, "callback": "broken", "collection_us": 3000})])
+        self.observer._send = refuse
+        with self.assertRaisesRegex(ValueError, "handler"):
+            loop()
+        self.assertEqual(gc.callbacks, before)
+        self.assertIsNone(self.registry.observer)
 
 
 class EventDecoratorTests(unittest.TestCase):

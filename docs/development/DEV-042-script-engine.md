@@ -628,6 +628,24 @@ script, read every two seconds. A script is its Python process with the
 programs it started. 100 % is one processor core. Nothing is read while no
 script runs.
 
+**Keeping up.** For the selected script the Script Manager also shows, read
+every two seconds:
+
+- the longest call of a handler in this run with its name, and the longest
+  garbage collection of Python. A call that has not returned yet is not in it;
+- how many events wait for the script, and how full its queue ever was;
+- how long the script has not fetched data, from one second on. This also
+  covers a handler that never returns;
+- the events lost because the queue was full. A script that loses events is
+  marked in the list as well.
+
+Only channels the script receives count. Loss concerns this script alone, never
+the measurement or a recording. The worker measures handlers of `canexus.run()`,
+`run_can_channels()` and `run_can_batches()`, and reports at most once per
+second, after a call of 100 ms or more, and at the end. The times stay visible
+after the run. Loops of a script's own around `poll_can()` have no handlers;
+for them only the queue is shown.
+
 **Stopping.** Stop all and disarm discard queued frames and withdraw the
 transmit approval of running scripts; receiving continues. `canexus.run()`
 returns normally when the measurement ends.

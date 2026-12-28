@@ -4,6 +4,7 @@
 mod can_buffer;
 mod cyclic;
 mod data_transport;
+mod load;
 mod status;
 mod transmit;
 
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 pub use cyclic::{
     cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
 };
+pub use load::{ScriptCallbacks, ScriptLoad, ScriptQueue};
 pub use status::ScriptStatus;
 pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 
@@ -323,6 +325,7 @@ pub(super) struct Binding {
     transmit: Option<Arc<dyn ScriptTransmit>>,
     cyclic: Mutex<cyclic::CyclicJobs>,
     status: Option<Arc<ScriptStatus>>,
+    load: load::LoadMeter,
 }
 
 impl Binding {
@@ -427,6 +430,7 @@ impl Binding {
                     batch: None,
                     offset: 0,
                     last_poll: None,
+                    wanted: false,
                 }),
                 Err(_) => {
                     service.disconnect(client);
@@ -450,6 +454,7 @@ impl Binding {
             transmit: access.transmit,
             cyclic: Mutex::default(),
             status: access.status,
+            load: load::LoadMeter::default(),
         })
     }
 
@@ -714,6 +719,7 @@ impl Binding {
                 return Err(error_name(error.kind()));
             }
             let state = &mut events[index];
+            state.wanted = true;
             let dbc = if query.decode {
                 Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
             } else {
@@ -862,6 +868,7 @@ impl Binding {
                     events.retain(|state| state.channel.source != source);
                     return Err(error_name(error.kind()));
                 }
+                events[index].wanted = true;
             }
 
             // Validate every requested DBC selector before any channel dequeues.
@@ -1296,6 +1303,8 @@ struct CanEvents {
     batch: Option<CaptureBatch>,
     offset: usize,
     last_poll: Option<Instant>,
+    // The script asked for this channel at least once.
+    wanted: bool,
 }
 
 // A waiting bridge may hold an Arc temporarily; detach explicitly so close
@@ -1791,6 +1800,12 @@ impl Bridge {
                         let port = thread_data.open(&thread_binding, &params.token)?;
                         return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT, "event_wait": "lease_v1"})));
                     }
+                    if request.method == "report_load" {
+                        return thread_binding
+                            .load
+                            .report(&request.params)
+                            .map(WireReply::Json);
+                    }
                     thread_binding.execute(request).map(WireReply::Json)
                 });
                 if result.is_err() {
@@ -1821,6 +1836,10 @@ impl Bridge {
             .lock()
             .map(|queue| queue.status())
             .unwrap_or_default()
+    }
+
+    pub(super) fn load(&self) -> ScriptLoad {
+        self.binding.load()
     }
 
     pub(super) fn close(&self) {
