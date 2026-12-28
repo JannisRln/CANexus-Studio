@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — UDS events for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ef67657a`; PR opened with this change. Owned scope: `script_ipc/modules.rs`, `script_uds.rs`, `on_uds` in `worker.py`, listener in `canexus-plugin-uds/src/capture.rs`. REQ-SCR-005 (UDS), DEV-DEC-110.
+- Implemented: scripts get every answered diagnostic request with service, data identifier, payloads, negative response code and duration ([rules](DEV-042-script-engine.md), "Diagnostic requests"). They only listen.
+- Tests: payloads of segmented messages, response pending, SecurityAccess without payloads; bounds of the list in number and bytes; selection in the worker; events over several answers and a channel without approval with real Python; a real script that asks the simulated ECU in a running measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3421 passed, 0 failed, 75 ignored; script tests with real Python in Core and desktop, including a segmented VIN answer, a refused identifier and SecurityAccess at the simulated ECU. No GUI change, so no session in the application.
+- Remaining: CANopen events; requests without an answer; further services (upload/download, communication control); writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real ECU; native Windows check.
+
 ## DEV-042 — Measured XCP values in scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5194e47`; PR opened with this change. Owned scope: `script_ipc/values.rs`, `on_value`/`values`/`value` in `worker.py`. REQ-SCR-003, REQ-SCR-005 (XCP values), DEV-DEC-109.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5194e47`; PR #613, merged as `ef67657a` with 14 of 14 checks passed on `e86a8a99`. Owned scope: `script_ipc/values.rs`, `on_value`/`values`/`value` in `worker.py`. REQ-SCR-003, REQ-SCR-005 (XCP values), DEV-DEC-109.
 - Implemented: scripts get every sample of a running XCP measurement by name and can list what is measured ([rules](DEV-042-script-engine.md), "Measured values"). They start nothing and cause no traffic.
 - Tests: bounded store, gaps, change of the acquisition, names with several meanings, channels without approval; handler dispatch in the worker; a real Python script with 6000 samples over several answers.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3418 passed, 0 failed, 75 ignored; script tests with real Python. Virtual session under Xvfb with the simulated demo ECU: ten measured values listed, about 1000 samples per second in a handler, a wrong name gets a warning with the right one.

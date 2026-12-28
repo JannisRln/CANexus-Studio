@@ -2404,7 +2404,7 @@ mod tests {
         assert!(python.status.success());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
-        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\", \"restbus.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\", \"restbus.py\", \"diagnosis.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
         std::fs::write(
             dir.path().join("node.py"),
             r#"import canexus
@@ -2427,6 +2427,48 @@ def cyclic():
         if error.code == "tx_stopped" and error.code not in seen:
             seen.add(error.code)
             canexus.write(error.code)
+
+canexus.run()
+"#,
+        )
+        .unwrap();
+        // The simulated ECU answers in several frames; the script gets the
+        // whole exchange.
+        std::fs::write(
+            dir.path().join("diagnosis.py"),
+            r#"import canexus
+
+requests = [[3, 0x22, 0xF1, 0x90], [2, 0x27, 0x01], [3, 0x22, 0x12, 0x34]]
+
+@canexus.on_timer(interval_ms=200)
+def ask():
+    if requests:
+        canexus.send(0x7E0, requests.pop(0), channel="Body")
+
+@canexus.on_message(can_id=0x7E8, channel="Body")
+def flow_control(frame):
+    if frame["data"][0] >> 4 == 1:
+        canexus.send(0x7E0, [0x30, 0, 0], channel="Body")
+
+@canexus.on_uds(did=0xF190)
+def vin(exchange):
+    assert exchange["request"] == bytes([0x22, 0xF1, 0x90]), exchange
+    assert exchange["request_id"] == 0x7E0 and exchange["response_id"] == 0x7E8
+    assert exchange["nrc"] is None and exchange["duration_ns"] >= 0
+    canexus.write(f"VIN of {len(exchange['response']) - 3} on {exchange['channel']}")
+
+@canexus.on_uds(channel="Body")
+def every(exchange):
+    secret = exchange["request"] is None and exchange["response"] is None
+    canexus.write(f"{exchange['name']} {exchange['nrc'] is None} {secret}")
+
+@canexus.on_uds(did=0x1234)
+def refused(exchange):
+    canexus.write(f"{exchange['nrc']:02X} {exchange['error']}")
+
+@canexus.on_uds(channel="Chassis")
+def other(exchange):
+    raise AssertionError(exchange)
 
 canexus.run()
 "#,
@@ -2502,6 +2544,14 @@ canexus.run()
         wait_line(&mut ui, live.clone(), "sent on Chassis: 010203");
         wait_line(&mut ui, live.clone(), "counted finished");
         wait_line(&mut ui, live.clone(), "sent on Body: 09");
+        for line in [
+            "VIN of 17 on Body",
+            "ReadDataByIdentifier True False",
+            "SecurityAccess False True",
+            "31 RequestOutOfRange",
+        ] {
+            wait_line(&mut ui, live.clone(), line);
+        }
         // Channel and recording state reach the script as events.
         wait_line(&mut ui, live.clone(), "waiting");
         let mut recording = crate::recording_controller::RecordingController::new(tap);

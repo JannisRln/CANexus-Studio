@@ -2838,7 +2838,8 @@ fn run(
         SOURCE,
         uds_channels.into_iter().map(ChannelId::new),
         transfers.log().uds.clone(),
-    );
+    )
+    .map(|collector| collector.with_listener(crate::script_uds::listener(&tx.scripts.status)));
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
