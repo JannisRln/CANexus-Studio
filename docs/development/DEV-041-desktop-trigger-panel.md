@@ -112,6 +112,7 @@ window_ms = 1000        # only with a count above 1
 - Bookmarks and snapshots name the event, for example `Error frame (ACK error)`. A bookmark of a bus error does not jump into Trace, because it belongs to no frame.
 - Vector adapters report error frames and states. PCAN adapters report error frames only. The virtual channels have no bus errors.
 - The worker evaluates a bus event after the frames that arrived before it. At most 4096 events wait; events beyond that, and those shed with the backlog, are counted and shown.
+- In a replay (2026-12-28) the condition fires on the recorded error frames and states, also after the last message. Their time must be comparable with the messages: by the clock of the device or the saved calibration of an MDF4 recording; other events are left out. An open recording keeps its last 4096 bus events, earlier ones do not fire. After a seek only later events count.
 
 ## Review fixes
 
@@ -130,7 +131,7 @@ window_ms = 1000        # only with a count above 1
 - Time conditions use the capture clock domain (virtual-capture ticks); there is no wall-clock `on_time` call, so time-only triggers evaluate when frames arrive.
 - Missing-event counts remain the sequence-gap heuristic of the engine.
 - Bookmarks page the Trace to the bookmarked sequence; the vertical scroll position inside the page is not repositioned (same as the Older/Newer page buttons).
-- A replay has no bus errors: recorded bus events are not synchronized with the replayed frames, so a **Bus error** condition does not fire there.
+- Bus errors during a replay: see [Bus errors](#bus-errors-2026-12-27).
 
 ## Verification
 

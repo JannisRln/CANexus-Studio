@@ -25,10 +25,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use canexus_core::{can::CanFrame, event::Observed, recording::reader::RecordedFrame};
+use canexus_core::{
+    can::{bus_event::CanBusEvent, CanFrame},
+    event::Observed,
+    recording::reader::RecordedFrame,
+};
 
 use crate::{
     capture::{TriggerEnds, TriggerLink},
+    replay_bus::ReplayBus,
     trigger_actions::SCRIPT_QUEUE_LIMIT,
     trigger_host::{EffectKind, ScriptRequest, TriggerHost},
 };
@@ -47,6 +52,8 @@ pub(crate) struct ReplayTriggers {
     last_timeline: Option<u64>,
     restart_pending: bool,
     scratch: Vec<Observed<CanFrame>>,
+    bus: ReplayBus,
+    bus_events: Vec<Observed<CanBusEvent>>,
     last_publish: Option<Instant>,
 }
 
@@ -64,9 +71,32 @@ impl ReplayTriggers {
             last_timeline: None,
             restart_pending: false,
             scratch: Vec::new(),
+            bus: ReplayBus::default(),
+            bus_events: Vec::new(),
             last_publish: None,
         };
         (runtime, link, enabled)
+    }
+
+    /// Sets the error frames and controller states the recording contains.
+    pub(crate) fn set_bus(&mut self, bus: ReplayBus) {
+        self.bus = bus;
+    }
+
+    /// Everything the replay will play has been fed.
+    pub(crate) fn finish(&mut self) {
+        if !self.was_enabled || self.restart_pending {
+            return;
+        }
+        if let Some(last) = self.last_timeline {
+            self.bus.finish(last, |event| self.bus_events.push(event));
+            self.feed_bus();
+        }
+    }
+
+    fn feed_bus(&mut self) {
+        self.host.feed_bus(&self.bus_events, Duration::ZERO);
+        self.bus_events.clear();
     }
 
     /// Marks an explicit position jump; evaluation restarts before the next
@@ -90,8 +120,12 @@ impl ReplayTriggers {
             .last_timeline
             .is_some_and(|last| frames[0].timeline_ns < last);
         if self.restart_pending || backwards {
+            if !self.restart_pending {
+                self.finish();
+            }
             self.restart_pending = false;
             self.host.restart_evaluation();
+            self.bus.restart();
         }
         self.scratch.clear();
         for frame in frames {
@@ -104,9 +138,22 @@ impl ReplayTriggers {
                 // then restart for the part after it.
                 self.host.feed(&self.scratch, Duration::ZERO);
                 self.scratch.clear();
+                self.finish();
                 self.host.restart_evaluation();
+                self.bus.restart();
             }
             self.last_timeline = Some(frame.timeline_ns);
+            self.bus.observe(
+                frame.observed.timestamp,
+                frame.timeline_ns,
+                |_, _| {},
+                |event| self.bus_events.push(event),
+            );
+            if !self.bus_events.is_empty() {
+                self.host.feed(&self.scratch, Duration::ZERO);
+                self.scratch.clear();
+                self.feed_bus();
+            }
             self.scratch.push(frame.observed);
         }
         self.host.feed(&self.scratch, Duration::ZERO);

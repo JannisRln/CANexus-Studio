@@ -32,7 +32,7 @@ use canexus_core::{
         AppService, ClientHandle, Command, Origin, Permission, Reply, Scope, SessionHandle,
         SERVICE_VERSION,
     },
-    can::CanFrame,
+    can::{bus_event::CanBusEvent, CanFrame},
     event::{ChannelId, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
     measurement::xcp::XcpBatch,
@@ -48,7 +48,7 @@ use canexus_plugin_canopen::observer::{Networks, Recognizer};
 
 use crate::{
     capture::SOURCE,
-    replay_states::ReplayStates,
+    replay_bus::ReplayBus,
     script_modules::{uds_listener, CanopenEvents},
     script_tx::ScriptTxQueue,
     service_link::{LiveService, ScriptPort, SharedService},
@@ -82,7 +82,7 @@ pub(crate) struct ReplayScripts {
     live: ReplayLive,
     /// Channels of the recording, as numbered in the Trace.
     channels: Vec<u32>,
-    states: ReplayStates,
+    bus: ReplayBus,
     runtime: Option<Runtime>,
     /// The session could not be started; tried again after switching off.
     failed: bool,
@@ -166,7 +166,7 @@ impl ReplayScripts {
             enabled: Arc::clone(&enabled),
             live: Arc::clone(&live),
             channels,
-            states: ReplayStates::default(),
+            bus: ReplayBus::default(),
             runtime: None,
             failed: false,
         };
@@ -197,7 +197,7 @@ impl ReplayScripts {
         match Runtime::start(&self.channels) {
             Ok((runtime, live)) => {
                 self.runtime = Some(runtime);
-                self.states.restart();
+                self.bus.restart();
                 self.publish(Some(live));
                 Ok(())
             }
@@ -209,8 +209,15 @@ impl ReplayScripts {
     }
 
     /// Sets the controller states the recording contains.
-    pub(crate) fn set_states(&mut self, states: ReplayStates) {
-        self.states = states;
+    pub(crate) fn set_bus(&mut self, bus: ReplayBus) {
+        self.bus = bus;
+    }
+
+    /// Everything the replay will play has been fed.
+    pub(crate) fn finish(&mut self) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.finish(&mut self.bus);
+        }
     }
 
     /// Whether the scripts have room for the frames of one more poll.
@@ -224,7 +231,7 @@ impl ReplayScripts {
     /// index in `gaps`.
     pub(crate) fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize]) {
         if let Some(runtime) = &mut self.runtime {
-            runtime.feed(frames, gaps, &self.channels, &mut self.states);
+            runtime.feed(frames, gaps, &self.channels, &mut self.bus);
         }
     }
 
@@ -241,13 +248,20 @@ impl ReplayScripts {
         if let Some(runtime) = &mut self.runtime {
             runtime.restart_protocols(&self.channels);
         }
-        self.states.restart();
+        self.bus.restart();
     }
 }
 
 impl Drop for ReplayScripts {
     fn drop(&mut self) {
         self.publish(None);
+    }
+}
+
+/// Tells scripts the error state a controller reported.
+fn note_state(status: &ScriptStatus, event: &Observed<CanBusEvent>) {
+    if let CanBusEvent::StateChange { state, .. } = event.value {
+        status.set_channel(event.channel, state);
     }
 }
 
@@ -365,12 +379,16 @@ impl Runtime {
         self.status.restart_replay();
     }
 
+    fn finish(&self, bus: &mut ReplayBus) {
+        bus.finish(self.last_ns, |event| note_state(&self.status, &event));
+    }
+
     fn feed(
         &mut self,
         frames: &[RecordedFrame],
         gaps: &[usize],
         channels: &[u32],
-        states: &mut ReplayStates,
+        bus: &mut ReplayBus,
     ) {
         let input = match self.service.lock().capture(self.session) {
             Some(StartedProvider::Can(session)) => session.input(),
@@ -380,8 +398,9 @@ impl Runtime {
         for (index, frame) in frames.iter().enumerate() {
             // A loop started again.
             if frame.timeline_ns < self.last_ns {
+                self.finish(bus);
                 self.restart_protocols(channels);
-                states.restart();
+                bus.restart();
             }
             self.last_ns = frame.timeline_ns;
             if gaps.next_if_eq(&index).is_some() {
@@ -390,9 +409,12 @@ impl Runtime {
             let mut event: Observed<CanFrame> = frame.observed;
             // Channels are numbered across all sources of a recording.
             event.id.source = SOURCE;
-            states.observe(event.timestamp, |channel, state| {
-                self.status.set_channel(channel, state);
-            });
+            bus.observe(
+                event.timestamp,
+                frame.timeline_ns,
+                |channel, state| self.status.set_channel(channel, state),
+                |event| note_state(&self.status, &event),
+            );
             self.status.announce_replay_frame(
                 event.channel,
                 frame.timeline_ns,
