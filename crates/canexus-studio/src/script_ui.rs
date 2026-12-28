@@ -2460,7 +2460,19 @@ def ask():
         if not node:
             read()
 
+def sequences():
+    ask = canexus.SendSequence(channel="Body")
+    ask.wait(5).send(0x7E0, [2, 0x3E, 0, 0, 0, 0, 0, 0]).expect(0x7E8, [2, 0x7E])
+    canexus.write(f"sequence {ask.state} {ask.start(repeat=3).join()} {ask.state}")
+    ask.expect(0x7E9, timeout_ms=20).start().join()
+    canexus.write(f"sequence {ask.state}: {ask.error}")
+    try:
+        canexus.SendSequence(channel="Body").send(1).start(repeat=2)
+    except canexus.ScriptApiError as error:
+        canexus.write(error.code)
+
 def read():
+    sequences()
     canexus.write(f"read {canexus.read_did(0xF190, channel='Body')}")
     canexus.write(f"codes {canexus.read_dtcs(channel='Body')}")
     for arguments in ({"did": 0x1234}, {"did": 0xF190, "request_id": 0x7E5, "timeout_ms": 50}):
@@ -2619,6 +2631,9 @@ canexus.run()
             "7E3 ReadDataByIdentifier 22f190 stays open",
             "read vendor 14F",
             "read b'WCNX0DEMO00000001'",
+            "sequence new True finished",
+            "sequence failed: step 4: wait timed out",
+            "invalid_sequence",
             "codes [(74565, 9), (196608, 8), (12648488, 47)]",
             "49 the ECU refused: 31 RequestOutOfRange",
             "None The ECU did not answer in time",

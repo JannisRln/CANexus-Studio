@@ -7,6 +7,7 @@
 //! request that is already queued.
 
 use super::cyclic::{data_frame, ScriptCyclic};
+use super::sequence::ScriptSequence;
 use super::uds::ScriptUds;
 use super::{channel_index, error_name, Binding, CanEvents};
 use crate::app_service::{
@@ -30,6 +31,8 @@ pub enum ScriptTxAction {
     Frame(CanFrame),
     /// One message with a period kept by the host.
     Cyclic(ScriptCyclic),
+    /// Steps the host sends and waits for on its own.
+    Sequence(ScriptSequence),
     /// A reading diagnostic request with its answer.
     Uds(ScriptUds),
 }
@@ -322,7 +325,7 @@ mod tests {
             match &self.0.lock().unwrap()[index].action {
                 ScriptTxAction::Frame(frame) => *frame,
                 ScriptTxAction::Cyclic(cyclic) => cyclic.frame,
-                ScriptTxAction::Uds(_) => panic!("expected a frame"),
+                _ => panic!("expected a frame"),
             }
         }
 

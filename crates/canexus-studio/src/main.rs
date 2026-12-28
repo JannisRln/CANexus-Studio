@@ -11962,6 +11962,18 @@ mod tests {
             entry.action
         };
 
+        // Widgets are found by the terms of their protocol, too.
+        for (query, kind) in [
+            ("uds", "builtin.diagnostics"),
+            ("iso-tp", "builtin.diagnostics"),
+            ("sdo", "builtin.canopen"),
+            ("dm1", "builtin.j1939.diagnostics"),
+            ("oscilloscope", "builtin.graphics"),
+            ("python", "builtin.scripts"),
+        ] {
+            assert_eq!(best(&app, query), Entry::AddWidget(kind), "{query}");
+        }
+
         // Bus Statistics is added once and then brought to the front.
         let show = best(&app, "bus statistics");
         assert_eq!(show, Entry::Command(CommandId::ShowBusStatistics));

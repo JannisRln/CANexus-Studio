@@ -51,6 +51,11 @@ _ERROR_HINTS = {
                       "such an object to a PDO",
     "too_many_objects": "too many objects match; add node=..., index=... or subindex=...",
     "uds_busy": "the script already waits for the answer of an ECU",
+    "too_many_sequences": "a script can define at most 64 sequences",
+    "too_many_steps": "a sequence can have at most 255 steps",
+    "sequence_running": "the sequence still runs; wait for it or stop it first",
+    "invalid_sequence": "the sequence has no steps, repeats too often, or repeats "
+                        "without a wait or an expected message",
     "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
@@ -544,6 +549,104 @@ def send_signals_cyclic(can_id, signals, *, period_ms, count=None, delay_ms=0,
     if not isinstance(signals, dict):
         raise ValueError("signals must be a dict with 1..64 values")
     return _start_cyclic(params, signals, period_ms, count, delay_ms)
+
+
+class SendSequence:
+    """Messages and waits the application runs on its own.
+
+    The steps are added in their order and start together with start(). The
+    application keeps the times; they do not depend on how busy the script is.
+    A running sequence ends with stop(), with the script, with Stop all and
+    with the measurement.
+    """
+
+    def __init__(self, *, channel=None):
+        self._job = _call("sequence_new",
+                          {"channel": _channel_params(channel).get("channel")})["job"]
+
+    def _step(self, **step):
+        _call("sequence_step", {"job": self._job, "step": step})
+        return self
+
+    def send(self, can_id, data=b"", *, extended=False, fd=False, brs=False):
+        """Send a CAN frame, then continue at once."""
+        params = _send_params(can_id, None, extended, fd, brs)
+        data = _payload(data, fd)
+        if len(data) not in _FD_LENGTHS:
+            raise ValueError(f"invalid payload length {len(data)}")
+        return self._step(send={**params, "data": data})
+
+    def send_signals(self, can_id, signals, *, extended=False, fd=False, brs=False):
+        """Send a DBC message with physical values, then continue at once.
+
+        The values are encoded now. Signals that are not named are 0.
+        """
+        params = _send_params(can_id, None, extended, fd, brs)
+        return self._step(send_signals={
+            **params, "signals": _signal_values(can_id, signals, extended)})
+
+    def wait(self, milliseconds):
+        """Wait before the next step."""
+        return self._step(wait_ms=_milliseconds(milliseconds))
+
+    def expect(self, can_id, data=b"", *, mask=None, extended=False, timeout_ms=1000):
+        """Wait until a message is received, else fail after timeout_ms.
+
+        With data, the message must start with these bytes; only the bits set
+        in mask are compared. Messages before this step do not count.
+        """
+        signal_key(can_id, "_", extended=extended)
+        data = _payload(data, True)
+        mask = [0xFF] * len(data) if mask is None else _payload(mask, True)
+        if len(mask) != len(data):
+            raise ValueError("mask must be as long as data")
+        return self._step(expect={"can_id": can_id, "extended": extended, "data": data,
+                                  "mask": mask, "timeout_ms": _milliseconds(timeout_ms)})
+
+    def start(self, *, repeat=1):
+        """Run the steps repeat times. Can be called again after the end."""
+        if type(repeat) is not int or not 1 <= repeat <= 10001:
+            raise ValueError("repeat must be 1..10001")
+        _call("sequence_start", {"job": self._job, "repeat": repeat})
+        return self
+
+    def stop(self):
+        """End the sequence. Has no effect if it does not run."""
+        _call("sequence_stop", {"job": self._job})
+
+    def join(self):
+        """Wait for the end; True if every step ran.
+
+        Handlers of the script run afterwards.
+        """
+        while (state := _call("sequence_wait", {"job": self._job})["state"]) == "running":
+            pass
+        return state == "finished"
+
+    @property
+    def state(self):
+        """"new", "running", "finished", "failed" (see error) or "stopped"."""
+        return _call("sequence_state", {"job": self._job})["state"]
+
+    @property
+    def error(self):
+        """Why the sequence failed, such as "step 3: wait timed out", or None."""
+        return _call("sequence_state", {"job": self._job})["error"]
+
+
+def _milliseconds(value):
+    if type(value) is not int or not 1 <= value <= 3600000:
+        raise ValueError("the time must be 1..3600000 ms")
+    return value
+
+
+def _payload(data, fd):
+    if isinstance(data, (str, int)):
+        raise TypeError("data must be bytes or a list of integers")
+    payload = list(bytes(data))
+    if len(payload) > (64 if fd else 8):
+        raise ValueError(f"invalid payload length {len(payload)}")
+    return payload
 
 
 class UdsError(ScriptApiError):
@@ -1898,6 +2001,7 @@ sdk.send_signals = send_signals
 sdk.send_cyclic = send_cyclic
 sdk.send_signals_cyclic = send_signals_cyclic
 sdk.CyclicMessage = CyclicMessage
+sdk.SendSequence = SendSequence
 sdk.UdsError = UdsError
 sdk.read_did = read_did
 sdk.read_dtcs = read_dtcs
