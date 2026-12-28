@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — SDO transfers for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4474d8c5`; PR opened with this change. Owned scope: `canexus-plugin-canopen/src/monitor` (`transactions.rs`, `changes.rs`), `script_modules.rs`, script SDK. REQ-SCR-005, DEV-DEC-114.
+- Implemented: `canexus.on_canopen_sdo` reports every read and write through the default SDO connection of a node, of any client on the bus: object, contents, size, duration, or the abort with its reason and who sent it. Short, segmented and block transfers are followed.
+- Tests: all kinds of transfers, both operations, aborts by both sides, missing frames, block data that look like commands, long contents; a real script in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3450 passed, 0 failed, 76 ignored; script tests with real Python.
+- Remaining: PDO values as events; writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes; native Windows check.
+
 ## DEV-039 — UDS requests without an answer (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0a07c5bb`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `uds_live.rs`, `script_modules.rs`, script SDK. REQ-DIAG-004, REQ-SCR-005, DEV-DEC-113.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0a07c5bb`; PR #620, merged as `4474d8c5` with 14 of 14 checks passed on `947a4955`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `uds_live.rs`, `script_modules.rs`, script SDK. REQ-DIAG-004, REQ-SCR-005, DEV-DEC-113.
 - Implemented: a request nobody answers appears as "No answer" under "Seen on CAN", in the Interpretation of its Trace row and in `canexus.on_uds_unanswered`, after 5 s or with the next request. The same holds for "response pending" without a final answer.
 - Fixed on the way: `3E 80` to the same ECU discarded an answer in progress; an answer of several frames that took longer than 5 s was lost.
 - Tests: superseded and timed-out requests, pending, suppressed answers, unknown answers, requests to all ECUs, slow transfers; a real script in a virtual measurement.

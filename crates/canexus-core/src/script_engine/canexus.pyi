@@ -242,6 +242,15 @@ def on_canopen_emergency(*, node: int | None = None,
                          channel: str | None = None) -> Callable[[_F], _F]:
     """Call the function for each CANopen emergency message: handler(emergency)."""
 
+def on_canopen_sdo(*, node: int | None = None, index: int | None = None,
+                   subindex: int | None = None,
+                   channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when an object of a node was read or written: handler(transfer).
+
+    It observes every SDO client on the bus and sends nothing. A refused
+    transfer has the abort code in transfer["abort"].
+    """
+
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,
                        direction: _Direction | None = "rx") -> Callable[[_F], _F]:
