@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use canexus_project::contract::Scope;
 use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig};
 use canexus_project::merge_test::{self, json, Change, Report};
 use serde_json::{json, Value};
@@ -324,6 +325,50 @@ fn every_setting_of_the_built_in_widgets_is_declared() {
                 setting.path == path || setting.path.starts_with(&format!("{path}."))
             };
             assert!(paths.iter().any(known), "{} {}", entry.kind, setting.path);
+        }
+    }
+}
+
+/// What is sent, read from an ECU or measured never comes from a personal
+/// file (REQ-GIT-016).
+#[test]
+fn routes_and_messages_are_never_personal() {
+    let folder = folder();
+    let contracts = Contracts { directory: &folder };
+    for (kinds, settings) in [
+        (&["builtin.xcp.array"][..], &["array", "live"][..]),
+        (&["builtin.canopen"], &["bindings", "timeout_ms"]),
+        (
+            &[NETWORK_KIND, DIAGNOSTICS_KIND],
+            &["channel", "ecu", "own_address"],
+        ),
+        (&[GENERATOR_KIND], &["groups", "messages", "sequences"]),
+        (
+            &["builtin.graphics", "builtin.xcp.calibration"],
+            &["bindings"],
+        ),
+        (
+            &[
+                "builtin.xcp.session",
+                "builtin.xcp.daq",
+                "builtin.xcp.virtual_ecu",
+            ],
+            &[
+                "channel",
+                "request_id",
+                "response_id",
+                "extended",
+                "selected",
+                "event",
+            ],
+        ),
+    ] {
+        for kind in kinds {
+            let contract = contracts.contract(kind);
+            for name in settings {
+                let setting = contract.setting(name).unwrap();
+                assert_eq!(setting.scope, Scope::Project, "{kind} {name}");
+            }
         }
     }
 }

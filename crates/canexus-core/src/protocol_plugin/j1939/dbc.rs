@@ -18,7 +18,7 @@ pub enum Error {
     DuplicateResource(DbcSourceId),
     UnknownResource(DbcSourceId),
     InvalidPriority(usize),
-    PayloadLength { expected: u8, actual: usize },
+    PayloadLength { expected: u16, actual: usize },
 }
 
 struct Source {

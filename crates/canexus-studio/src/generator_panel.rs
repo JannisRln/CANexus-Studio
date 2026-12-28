@@ -452,10 +452,10 @@ impl Project<'_> {
     }
 }
 
-/// Whether the message arrives in one CAN frame. Longer J1939 messages are
-/// split by the transport protocol.
+/// Whether the message arrives in one CAN frame. Longer messages, usually of
+/// J1939, are split by a transport protocol.
 fn fits_one_frame(message: &DbcMessageRef) -> bool {
-    message.pgn.is_none() || message.message.length <= 8
+    message.message.length <= if message.pgn.is_some() { 8 } else { 64 }
 }
 
 impl sequences::Signals for Project<'_> {

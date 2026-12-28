@@ -222,7 +222,7 @@ mod tests {
             DbcSourceId::new(1),
             "x".into(),
             None,
-            "BO_ 1 X: 99 Y\n SG_ broken",
+            "BO_ 1 X: many Y\n SG_ broken",
             false,
         )
         .unwrap_err();

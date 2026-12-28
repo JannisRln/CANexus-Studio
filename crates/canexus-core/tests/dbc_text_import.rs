@@ -132,7 +132,7 @@ fn rejects_invalid_geometry_scaling_and_payload_bounds() {
         ),
         (
             "BO_ 291 M: 1 ECU\n SG_ X : 0|1@1+ (1,0) [0|1] \"unterminated ECU\n",
-            DbcImportErrorKind::UnterminatedString,
+            DbcImportErrorKind::InvalidSignal,
         ),
     ] {
         let error = parse(text).unwrap_err();

@@ -15885,7 +15885,7 @@ mod tests {
         }
         assert!(!settle(&mut app), "a personal view is no unsaved change");
         let changed = view(&app);
-        assert_eq!(changed.1, [hidden.clone()]);
+        assert_eq!(changed.1, std::slice::from_ref(&hidden));
         assert_ne!(changed, default);
         assert!(std::fs::read_to_string(&own).unwrap().contains("time_mode"));
 
