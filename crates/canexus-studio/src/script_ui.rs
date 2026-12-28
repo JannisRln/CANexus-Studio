@@ -1585,9 +1585,9 @@ impl ScriptUi {
         components::checkbox(ui, &mut self.replay_enabled, "Run scripts during replay")
             .on_hover_text(
             "Off by default. When on, an open recording runs the enabled scripts and gives them \
-             its messages with their recorded times; a measurement takes precedence. Scripts \
-             cannot send in a replay. A fast replay waits for slow scripts, up to one second. \
-             Protocol events, measured values and channel states are not replayed.",
+             its messages, protocol events and measured values with their recorded times; a \
+             measurement takes precedence. Scripts cannot send in a replay. A fast replay waits \
+             for slow scripts, up to one second. Channel states are not replayed.",
         );
         ui.small(match &self.live {
             Some(live) if live.replay => {
@@ -1967,6 +1967,7 @@ fn show_empty_scripts(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canexus_core::{can::CanFrame, event::Observed};
 
     fn running(name: &str) -> Running {
         Running {
@@ -2742,19 +2743,109 @@ canexus.run()
         ui.set_project(None);
     }
 
+    /// A project with one script and an open recording of `frames`.
+    struct ReplayRig {
+        ui: ScriptUi,
+        replay: Option<crate::offline_source::OfflineSession>,
+        seen: Vec<(Severity, String, String)>,
+        _hub: crate::signal_store::SignalHub,
+        _dir: tempfile::TempDir,
+    }
+
+    impl ReplayRig {
+        fn new(script: &str, frames: &[Observed<CanFrame>], xcp: bool) -> Self {
+            let python = std::process::Command::new("python")
+                .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+                .output()
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("canexus.toml");
+            std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"check.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+            std::fs::write(dir.path().join("check.py"), script).unwrap();
+            let project = canexus_project::load(&file).unwrap();
+            let mut ui = ScriptUi::default();
+            ui.set_project(Some(&project));
+            ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+            ui.set_channels(ScriptChannels {
+                logical: project.definition.channels.keys().cloned().collect(),
+                ..ScriptChannels::default()
+            });
+            let set = crate::recording_fixtures::record_frames(dir.path(), frames, 1 << 26);
+            if xcp {
+                let context = crate::recording_fixtures::xcp_context(0);
+                canexus_core::measurement::xcp_replay::append_context(&set, &context).unwrap();
+            }
+            let opened = crate::offline_source::open_recording(
+                &set,
+                &Default::default(),
+                &Default::default(),
+            )
+            .unwrap();
+            let hub = crate::signal_store::SignalHub::with_capacity(64).unwrap();
+            let replay = crate::offline_source::OfflineSession::start_with_signals(
+                opened,
+                Some(hub.feed(crate::signal_store::FeedOrigin::Replay)),
+            )
+            .unwrap();
+            assert!(replay.scripts(false).is_none());
+            Self {
+                ui,
+                replay: Some(replay),
+                seen: Vec::new(),
+                _hub: hub,
+                _dir: dir,
+            }
+        }
+
+        fn wait_line(&mut self, line: &str) {
+            let ctx = egui::Context::default();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.seen.iter().any(|entry| entry.2 == line) {
+                let seen = &self.seen;
+                assert!(Instant::now() < deadline, "missing {line}: {seen:?}");
+                self.ui
+                    .set_live(self.replay.as_ref().unwrap().scripts(true));
+                self.ui.poll(&ctx);
+                self.seen.extend(drained(&self.ui.console));
+                thread::sleep(Duration::from_millis(10));
+            }
+            let seen = &self.seen;
+            assert!(
+                seen.iter()
+                    .all(|entry| entry.0 == Severity::Info || !entry.1.contains("check.py")),
+                "{seen:?}"
+            );
+        }
+
+        /// Plays everything at full speed once the script reads.
+        fn play(&mut self, ready: &str) {
+            self.wait_line(ready);
+            // The script reads its channel shortly after this line.
+            thread::sleep(Duration::from_millis(500));
+            let replay = self.replay.as_ref().unwrap();
+            replay.set_speed(canexus_core::recording::replay::Speed::Unbounded);
+            replay.play();
+        }
+
+        fn close(mut self) {
+            let run = self.ui.rows[0].run.as_ref().unwrap().clone();
+            assert!(run.busy(), "the script stays with the open recording");
+            drop(self.replay.take());
+            self.ui.set_live(None);
+            let view = wait_for(&run, |view| !view.busy);
+            assert!(
+                view.state == "Finished" || view.state.starts_with("Stopped"),
+                "{view:?}"
+            );
+            self.ui.set_project(None);
+        }
+    }
+
     #[test]
     #[ignore = "requires a local CPython"]
     fn real_python_script_gets_every_message_of_a_fast_replay_and_cannot_send() {
-        const FRAMES: u64 = 20_000;
-        let python = std::process::Command::new("python")
-            .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
-            .output()
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("canexus.toml");
-        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"check.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
-        std::fs::write(
-            dir.path().join("check.py"),
+        let frames: Vec<_> = (0..20_000).map(crate::recording_fixtures::frame).collect();
+        let mut rig = ReplayRig::new(
             r#"import canexus
 
 seen = 0
@@ -2777,58 +2868,90 @@ def message(frame):
 canexus.write(f"channels {[c['name'] for c in canexus.channels()]}")
 canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
 "#,
-        )
-        .unwrap();
-        let project = canexus_project::load(&file).unwrap();
-        let mut ui = ScriptUi::default();
-        ui.set_project(Some(&project));
-        ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
-        ui.set_channels(ScriptChannels {
-            logical: project.definition.channels.keys().cloned().collect(),
-            ..ScriptChannels::default()
-        });
-        let set = crate::recording_fixtures::record(dir.path(), FRAMES, 1 << 26);
-        let opened =
-            crate::offline_source::open_recording(&set, &Default::default(), &Default::default())
-                .unwrap();
-        let replay = crate::offline_source::OfflineSession::start(opened).unwrap();
-        assert!(replay.scripts(false).is_none());
-        let ctx = egui::Context::default();
-        let mut seen = Vec::new();
-        let mut wait_line = |ui: &mut ScriptUi, line: &str| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !seen
-                .iter()
-                .any(|entry: &(Severity, String, String)| entry.2 == line)
-            {
-                assert!(Instant::now() < deadline, "missing {line}: {seen:?}");
-                ui.set_live(replay.scripts(true));
-                ui.poll(&ctx);
-                seen.extend(drained(&ui.console));
-                thread::sleep(Duration::from_millis(10));
-            }
-            assert!(
-                seen.iter().all(|entry| entry.0 != Severity::Error),
-                "{seen:?}"
-            );
-        };
-        wait_line(&mut ui, "channels ['Body', 'Chassis']");
-        // The script reads its channel shortly after this line.
-        thread::sleep(Duration::from_millis(500));
-        replay.set_speed(canexus_core::recording::replay::Speed::Unbounded);
-        replay.play();
-        wait_line(&mut ui, "send: receive_only_channel");
-        wait_line(&mut ui, "all messages");
-        let run = ui.rows[0].run.as_ref().unwrap().clone();
-        assert!(run.busy(), "the script stays with the open recording");
-        drop(replay);
-        ui.set_live(None);
-        let view = wait_for(&run, |view| !view.busy);
-        assert!(
-            view.state == "Finished" || view.state.starts_with("Stopped"),
-            "{view:?}"
+            &frames,
+            false,
         );
-        ui.set_project(None);
+        rig.play("channels ['Body', 'Chassis']");
+        rig.wait_line("send: receive_only_channel");
+        rig.wait_line("all messages");
+        rig.close();
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
+    fn real_python_script_gets_the_protocol_events_and_values_of_a_replay() {
+        use canexus_core::can::{CanFrameFlags, CanId};
+        // Every four milliseconds a request, its answer, one XCP packet and
+        // one heartbeat. The requests alone exceed the list of the host.
+        const ROUNDS: u64 = 3_000;
+        let frames: Vec<_> = (0..4 * ROUNDS)
+            .map(|index| {
+                let round = index / 4;
+                let state = if round < ROUNDS / 2 { 0x7f } else { 0x05 };
+                let (channel, id, data) = match index {
+                    // The start of the XCP measurement.
+                    2 => (1, 0x601, vec![0xff, 4]),
+                    _ => match index % 4 {
+                        0 => (0, 0x7e0, vec![3, 0x22, 0xf1, 0x90]),
+                        1 => {
+                            let [high, low] = (round as u16).to_be_bytes();
+                            (0, 0x7e8, vec![5, 0x62, 0xf1, 0x90, high, low])
+                        }
+                        2 => (1, 0x601, vec![4, round as u8, 0]),
+                        _ => (0, 0x705, vec![state]),
+                    },
+                };
+                let mut event = crate::recording_fixtures::frame(index);
+                event.channel = canexus_core::event::ChannelId::new(channel);
+                event.value = CanFrame::new(
+                    CanId::standard(id).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    data.len() as u8,
+                    &data,
+                )
+                .unwrap();
+                event
+            })
+            .collect();
+        let mut rig = ReplayRig::new(
+            r#"import canexus
+
+exchanges = values = 0
+
+@canexus.on_uds(service=0x22, did=0xF190, channel="Body")
+def answered(event):
+    global exchanges
+    if int.from_bytes(event["response"][3:], "big") != exchanges:
+        canexus.write(f"unexpected answer {event} after {exchanges}", level="error")
+    if event["timestamp_ns"] != (4 * exchanges + 1) * 1_000_000:
+        canexus.write(f"unexpected time {event}", level="error")
+    exchanges += 1
+    if exchanges == 3000:
+        canexus.write("all exchanges")
+
+@canexus.on_canopen_state(node=5)
+def state(event):
+    canexus.write(f"{event['old']} to {event['new']} at {event['timestamp_ns'] // 1_000_000}")
+
+@canexus.on_value("speed")
+def value(sample):
+    global values
+    values += 1
+    if values == 2999:
+        canexus.write(f"all values, last {sample['value']}")
+
+canexus.write("ready")
+canexus.run()
+"#,
+            &frames,
+            true,
+        );
+        rig.play("ready");
+        rig.wait_line("all exchanges");
+        rig.wait_line("pre_operational to operational at 6003");
+        // Raw 2999 & 0xff = 183, 0.5 x + 10.
+        rig.wait_line("all values, last 101.5");
+        rig.close();
     }
 
     #[test]

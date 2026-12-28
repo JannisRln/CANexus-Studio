@@ -1249,6 +1249,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(triggers) = &mut self.triggers {
             triggers.jumped();
         }
+        if let Some(scripts) = &mut self.scripts {
+            scripts.jumped();
+        }
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -1270,6 +1273,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.restart_measurements();
                 if let Some(triggers) = &mut self.triggers {
                     triggers.jumped();
+                }
+                if let Some(scripts) = &mut self.scripts {
+                    scripts.jumped();
                 }
             }
             Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
@@ -1343,6 +1349,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
                         decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
                     }
                     for (batch, timeline) in decoder.take_batches() {
+                        if let Some(scripts) = &self.scripts {
+                            scripts.values(&batch);
+                        }
                         feed.submit_xcp_timeline(batch, timeline);
                     }
                 }
@@ -1350,8 +1359,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             if let Some(triggers) = &mut self.triggers {
                 triggers.feed(&self.scratch);
             }
-            if let Some(scripts) = &self.scripts {
-                scripts.feed(&self.scratch);
+            if let Some(scripts) = &mut self.scripts {
+                scripts.feed(&self.scratch, self.engine.last_poll_gaps());
             }
             // A configuration offered since the last batch applies first.
             self.timing.refresh();

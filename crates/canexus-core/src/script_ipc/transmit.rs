@@ -618,6 +618,35 @@ mod tests {
     }
 
     #[test]
+    fn the_host_sees_how_far_a_script_is_behind() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let push = || {
+            let channel = ChannelId::new(0);
+            assert!(rig
+                .status
+                .push_module_event(channel, "uds", Default::default()));
+        };
+        let read = |after: Value| {
+            call(&binding, "module_events", json!({"after": after})).unwrap();
+            let backlogs = rig.status.backlogs();
+            assert_eq!(backlogs.len(), 1);
+            (backlogs[0].position, backlogs[0].waiting)
+        };
+        push();
+        // Nobody listens yet, so nothing waits.
+        assert!(rig.status.backlogs().is_empty());
+        assert_eq!(read(Value::Null), (1, 0));
+        push();
+        push();
+        // The answer counts once the script comes back for more.
+        assert_eq!(read(json!(1)), (1, 2));
+        assert_eq!(read(json!(3)), (3, 0));
+        binding.close();
+        assert!(rig.status.backlogs().is_empty());
+    }
+
+    #[test]
     fn status_changes_follow_the_position_and_the_channels_of_the_script() {
         use crate::can::bus_event::CanBusState;
         let rig = Rig::new();

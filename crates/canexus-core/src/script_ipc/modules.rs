@@ -45,11 +45,19 @@ impl Inner {
 
 /// Module events of one measurement session.
 #[derive(Debug, Default)]
-pub(super) struct ModuleEvents(Mutex<Inner>);
+pub(super) struct ModuleEvents {
+    inner: Mutex<Inner>,
+    pub(super) readers: super::backlog::Readers,
+}
 
 impl ModuleEvents {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Number of the next event.
+    pub(super) fn next(&self) -> u64 {
+        self.lock().next
     }
 
     fn push(&self, channel: ChannelId, kind: &'static str, data: Map<String, Value>) -> bool {
@@ -112,6 +120,8 @@ impl Binding {
         let names = self.readable_channels()?;
         let inner = status.modules.lock();
         let end = inner.next;
+        let read = params.after.unwrap_or(end);
+        status.modules.readers.note(self.client, read);
         let Some(after) = params.after else {
             return Ok(json!({"next": end, "lost": 0, "more": false, "events": []}));
         };

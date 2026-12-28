@@ -657,7 +657,7 @@ def report():
   `ambiguous_value` instead of mixing them up; `ecu="..."` and `file="..."`
   (last parts of the path suffice) name one.
 - One script listens to at most 64 values, and only to those of channels it may
-  receive. Values of a replay are not delivered.
+  receive.
 
 **Diagnostic requests.** A script can follow the UDS traffic of a measurement:
 
@@ -692,7 +692,7 @@ def vin(exchange):
   ECUs. Requests that ask for no answer are left out.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number
-  it missed. Events of a replay are not delivered.
+  it missed.
 
 **Sequences.** A script can hand over messages, waits and expected messages as one unit.
 The application runs them and keeps the times, however busy the script is:
@@ -814,18 +814,22 @@ is off at every start of the application, and a measurement takes precedence.
 
 - Scripts start when the recording is open and the switch is on, and end when
   one of the two ends. Wait for them to start before pressing Play.
-- Handlers get the same messages, signals and PDO values as in a measurement,
-  with the times of the recording. Channels have their project names and DBCs.
+- Handlers get the same messages, signals, PDO values, UDS and CANopen events as
+  in a measurement, with the times of the recording. Channels have their project
+  names and DBCs. UDS requests are recognized on the usual identifiers only.
+- `on_value` gets the XCP values of a recording made by CANexus Studio, which
+  contains the layout of the measurement.
 - Nothing is sent: `send`, `send_cyclic`, sequences and requests to ECUs fail
   with `receive_only_channel`.
-- At every speed a script gets every message in order. The replay waits for a
-  script that is behind; one that takes no message for 1 s no longer holds it
-  and then loses messages, which `on_loss` reports.
+- At every speed a script gets everything in order. The replay waits for a
+  script that is behind; one that reads nothing for 1 s no longer holds it and
+  then loses messages or events, which is reported as in a measurement.
 - After a seek or in a loop scripts keep running and the times jump back.
+  Unfinished requests and the known node states are forgotten.
   `on_timer` and `on_message_timeout` follow the clock of the computer, not the
   recording.
-- Channel states, recording state, measured values and protocol events
-  (`on_uds`, `on_canopen_…`) are not replayed yet.
+- Channel states and the state of a recording are not replayed. A request that
+  is still open at the end of the recording is not reported as unanswered.
 - A script can read the first eight channels of a recording.
 
 **Resource use.** The Script Manager shows CPU and memory of every running
