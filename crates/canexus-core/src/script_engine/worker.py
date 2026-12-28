@@ -739,7 +739,12 @@ def channels():
 
 def _status_changes(after):
     """Next position and changes of the channel and recording state."""
-    page = _call("status_changes", {"after": after})
+    try:
+        page = _call("status_changes", {"after": after})
+    except ScriptApiError as error:
+        if error.code != "unavailable" or after is None:
+            raise
+        return after, []  # The host is busy; the changes wait.
     if page["lost"]:
         write(f"{page['lost']} status changes were lost", "warning")
     return page["next"], page["changes"]

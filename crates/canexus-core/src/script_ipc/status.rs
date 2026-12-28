@@ -119,7 +119,7 @@ impl Binding {
     /// Names of the channels this script may still receive.
     pub(super) fn readable_channels(&self) -> Result<HashMap<ChannelId, String>, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         let service = super::transmit::lock_service(&service)?;
         let events = self.events.lock().map_err(|_| "unavailable")?;
         let readable = |source| {

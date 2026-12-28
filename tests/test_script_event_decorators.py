@@ -24,7 +24,7 @@ class Clock:
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
     names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
-             "ScriptApiError"}
+             "ScriptApiError", "_status_changes"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -810,6 +810,23 @@ class EventDecoratorTests(unittest.TestCase):
         failure["error"] = namespace["ScriptApiError"]("unknown_client")
         with self.assertRaises(namespace["ScriptApiError"]):
             registry.run()
+
+    def test_a_busy_host_delays_status_changes_and_never_ends_the_script(self):
+        _, _, namespace = registry_with(Mock())
+        busy = namespace["ScriptApiError"]("unavailable")
+        change = {"recording": True}
+        namespace["_call"] = Mock(side_effect=[
+            {"next": 4, "lost": 0, "changes": []}, busy,
+            {"next": 5, "lost": 0, "changes": [change]},
+            namespace["ScriptApiError"]("stale_handle")])
+        read = namespace["_status_changes"]
+        self.assertEqual(read(None), (4, []))
+        self.assertEqual(read(4), (4, []))
+        self.assertEqual(read(4), (5, [change]))
+        with self.assertRaises(namespace["ScriptApiError"]):
+            read(5)
+        self.assertEqual(namespace["_call"].call_args_list[2].args,
+                         ("status_changes", {"after": 4}))
 
     def test_loss_without_a_channel_is_one_total(self):
         def consume(_channels, **options):

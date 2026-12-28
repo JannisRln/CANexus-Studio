@@ -2712,9 +2712,16 @@ canexus.run()
             "{view:?}"
         );
         let errors = drained(&ui.console);
+        let texts: Vec<_> = ui
+            .rows
+            .iter()
+            .filter_map(|row| row.run.as_ref()?.snapshot())
+            .map(|view| String::from_utf8_lossy(&view.stderr).into_owned())
+            .collect();
         assert!(
             errors.iter().all(|entry| entry.0 != Severity::Error),
-            "{errors:?}"
+            "{errors:?}\n{}",
+            texts.concat()
         );
         ui.set_project(None);
     }
