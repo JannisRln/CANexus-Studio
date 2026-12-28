@@ -73,7 +73,10 @@ fn visit_all<'a, R>(
         summary: view.summary,
         choices: view.choices,
     };
-    let xcp = XcpObserver(view.xcp);
+    let xcp = XcpObserver {
+        routes: view.xcp,
+        connections: view.transfers.map(|log| &log.xcp),
+    };
     let uds = UdsObserver(view.transfers.map(|log| &log.uds));
     let canopen = CanopenObserver(view.transfers.map(|log| &log.canopen));
     let j1939 = J1939Observer {

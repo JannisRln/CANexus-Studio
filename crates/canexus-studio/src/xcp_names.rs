@@ -2,8 +2,9 @@
 //!
 //! The project's ECU definitions say which CAN IDs carry XCP. The packet
 //! identifier, the first payload byte, then names the command or the kind of
-//! answer. Nothing is decoded beyond that: the meaning of DAQ data and of a
-//! response depends on earlier frames that a Trace page may not contain.
+//! answer. Commands also show their parameters ([`xcp_commands`]). The meaning
+//! of DAQ data and of a response depends on earlier frames that a Trace page
+//! may not contain, so they are not decoded.
 
 use std::{ops::Deref, sync::Arc};
 
@@ -13,6 +14,8 @@ use canexus_core::{
     observer::{Info, Meaning, Name, Observer, Role, Status},
     protocol_plugin::{builtin::Xcp, ProtocolPlugin},
 };
+
+use crate::xcp_commands::{self, Connections};
 
 /// XCP on CAN route of one project ECU.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,7 +53,10 @@ pub(crate) fn carries_xcp(routes: &[Route], event: &Observed<CanFrame>) -> bool 
 }
 
 /// Recognizes the frames of these XCP routes.
-pub(crate) struct XcpObserver<'a>(pub(crate) &'a [Route]);
+pub(crate) struct XcpObserver<'a> {
+    pub(crate) routes: &'a [Route],
+    pub(crate) connections: Option<&'a Connections>,
+}
 
 impl<'a> Observer<'a> for XcpObserver<'a> {
     fn info(&self) -> Info<'a> {
@@ -63,23 +69,39 @@ impl<'a> Observer<'a> for XcpObserver<'a> {
     }
 
     fn observe(&self, event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
-        meaning(self.0, event)
+        meaning(self.routes, event)
+    }
+
+    fn detail(&self, event: &Observed<CanFrame>) -> Option<String> {
+        let (route, command) = find_route(self.routes, event)?;
+        let layout = self
+            .connections
+            .and_then(|connections| connections.layout(route, event));
+        command
+            .then(|| xcp_commands::parameters(event.value.data(), layout))
+            .flatten()
     }
 }
 
-fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
+/// The route of a frame and whether the master sent it.
+fn find_route<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<(&'a Route, bool)> {
     let id = event.value.id();
-    let (route, command) = routes
+    routes
         .iter()
         .filter(|route| route.channel == event.channel)
         .find_map(|route| {
             let command = id == route.master;
             (command || id == route.slave).then_some((route, command))
-        })?;
+        })
+}
+
+fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meaning<'a>> {
+    let (route, command) = find_route(routes, event)?;
     let packet = match (event.value.data(), command) {
         ([], _) => return None,
         ([pid, ..], true) => command_name(*pid),
         ([0xfe, code, ..], false) => error_name(*code),
+        ([0xfd, code, ..], false) => event_name(*code),
         ([pid, ..], false) => match pid {
             0xff => "Response",
             0xfe => "Error",
@@ -92,6 +114,7 @@ fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meanin
         // Code 0 answers SYNCH and reports no failure.
         ([0xfe, code, ..], false) if *code != 0 => (Role::Control, Status::Bad),
         ([0xfe], false) => (Role::Control, Status::Bad),
+        ([0xfd, 0x06 | 0x07, ..], false) => (Role::Control, Status::Caution),
         ([0..=0xbf, ..], true) | ([0..=0xfb, ..], false) => (Role::Data, Status::Neutral),
         _ => (Role::Control, Status::Neutral),
     };
@@ -192,6 +215,23 @@ const fn error_name(code: u8) -> &'static str {
     }
 }
 
+const fn event_name(code: u8) -> &'static str {
+    match code {
+        0x00 => "Event: resume mode",
+        0x01 => "Event: DAQ lists cleared",
+        0x02 => "Event: DAQ lists stored",
+        0x03 => "Event: calibration stored",
+        0x05 => "Event: command pending",
+        0x06 => "Event: DAQ overload",
+        0x07 => "Event: session terminated",
+        0x08 => "Event: time sync",
+        0x09 => "Event: stimulation timeout",
+        0x0a => "Event: sleep",
+        0x0b => "Event: wake up",
+        _ => "Event",
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -238,6 +278,10 @@ pub(crate) mod tests {
         assert_eq!(
             text(0x7f1, &[0xfe, 0x24]).as_deref(),
             Some("demo_ecu Error: access denied")
+        );
+        assert_eq!(
+            text(0x7f1, &[0xfd, 6]).as_deref(),
+            Some("demo_ecu Event: DAQ overload")
         );
         assert_eq!(text(0x7f1, &[0, 1, 2]).as_deref(), Some("demo_ecu DAQ"));
         assert_eq!(text(0x7f1, &[]), None, "an empty frame is no XCP packet");
