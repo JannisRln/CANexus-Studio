@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-042 — Script timers on the time of a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `456a67e8`; PR opened with this change. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Implemented: during a replay `on_timer` and `on_message_timeout` follow the time of the recording, also at full speed, for scripts without messages and on silent channels.
+- Also fixed: tests of the Symbol Explorer no longer share the two firmware readers. A test added with #626 took both for a moment, and another test failed in 2 of 60 local runs; 0 of 260 since.
+- Tests: order of timers, timeouts and messages with another time base, a loop; the position read by a script; with a real Python 19 timer calls between the right messages, 74 timeouts and 1999 calls of a timer without messages in 20 s replayed at full speed.
+- Evidence (Linux, local): Clippy; 3469 workspace tests passed, 0 failed, 79 ignored; Python tests and script tests with a real Python. Not checked: a recording of a real bus, native Windows use.
+- Remaining: channel states of a replay; explicit `run(on_timer=...)` callbacks; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
 ## DEV-042 — Protocol events and values during a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6d4104cb`; PR opened with this change. Owned scope: `replay_scripts.rs`, `script_ipc/backlog.rs`. REQ-SCR-005, REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6d4104cb`; PR #627, merged as `456a67e8` with 10 of 10 checks passed on `d383c4b3`, including both native desktop jobs. Owned scope: `replay_scripts.rs`, `script_ipc/backlog.rs`. REQ-SCR-005, REQ-SCR-014, DEV-DEC-118.
 - Implemented: scripts of a replay also get UDS and CANopen events and the XCP values of the recording. The replay waits for scripts that are behind with them, as it does for messages.
 - Tests: how far a script is behind; a real script gets 3000 UDS exchanges, a node state change and 2999 values from a replay at full speed (without the waiting it loses events).
 - Evidence (Linux, local): Clippy; 3468 workspace tests passed, 0 failed, 78 ignored; script tests with a real Python included. Not checked: a recording of a real ECU, native Windows use.

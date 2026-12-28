@@ -2879,6 +2879,75 @@ canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
 
     #[test]
     #[ignore = "requires a local CPython"]
+    fn real_python_timers_follow_the_time_of_a_fast_replay() {
+        // 20 s; 0x110 comes every 256 ms on Body. Chassis is silent after 5 s.
+        let frames: Vec<_> = (0..20_000)
+            .map(crate::recording_fixtures::frame)
+            .filter(|event| event.channel.get() == 0 || event.id.sequence < 5_000)
+            .collect();
+        for (script, line) in [
+            (
+                r#"import canexus
+
+time = ticks = silent = 0
+
+@canexus.on_message(can_id=0x110, channel="Body")
+def message(frame):
+    global time
+    time = frame["timestamp_ns"] // 1_000_000
+
+@canexus.on_timer(interval_ms=1000)
+def tick():
+    global ticks
+    ticks += 1
+    if not ticks * 1000 - 256 <= time <= ticks * 1000:
+        canexus.write(f"tick {ticks} after {time}", level="error")
+    if ticks == 19:
+        canexus.write(f"19 ticks, silent {silent}")
+    elif ticks > 19:
+        canexus.write("too many ticks", level="error")
+
+@canexus.on_message_timeout(can_id=0x110, channel="Body", timeout_ms=200)
+def absent():
+    global silent
+    silent += 1
+
+canexus.write("ready")
+canexus.run()
+"#,
+                "19 ticks, silent 74",
+            ),
+            (
+                r#"import canexus
+
+ticks = 0
+
+@canexus.on_timer(interval_ms=10)
+def tick():
+    global ticks
+    ticks += 1
+    if ticks == 1999:
+        canexus.write("all ticks")
+    elif ticks > 1999:
+        canexus.write("too many ticks", level="error")
+
+canexus.write("ready")
+canexus.run()
+"#,
+                "all ticks",
+            ),
+        ] {
+            let mut rig = ReplayRig::new(script, &frames, false);
+            rig.play("ready");
+            rig.wait_line(line);
+            thread::sleep(Duration::from_millis(300));
+            rig.wait_line(line);
+            rig.close();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
     fn real_python_script_gets_the_protocol_events_and_values_of_a_replay() {
         use canexus_core::can::{CanFrameFlags, CanId};
         // Every four milliseconds a request, its answer, one XCP packet and

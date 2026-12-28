@@ -8,6 +8,7 @@ mod data_transport;
 mod load;
 mod modules;
 mod pdo;
+mod replay;
 mod sequence;
 mod status;
 mod transmit;
@@ -1250,6 +1251,11 @@ impl Binding {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.status_changes(&params)
+            }
+            "replay_clock" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.replay_clock(&params)
             }
             "module_events" => {
                 let params =

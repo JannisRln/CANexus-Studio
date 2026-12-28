@@ -501,7 +501,7 @@ mod tests {
             while quiet < 4 {
                 self.frame();
                 let state = self.view.runtime.borrow();
-                // Tests share the limit of workers.
+                // Cancelled searches may still run.
                 let message = state.message.as_deref();
                 assert!(message.is_none_or(|m| m == WORKERS_BUSY), "{message:?}");
                 let scroll = state.explorer.position.seen.scroll;

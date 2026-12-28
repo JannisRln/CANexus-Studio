@@ -74,7 +74,22 @@ const MAX_SELECTIONS: usize = 32;
 const MAX_CONFIG_BYTES: usize = 12_000;
 const MAX_SEARCH_BYTES: usize = 512;
 const MAX_WORKERS: usize = 2;
-static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Running ELF workers of the application.
+#[cfg(not(test))]
+fn workers() -> &'static AtomicUsize {
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    &WORKERS
+}
+
+/// Every test has its own workers, so none takes them away from another.
+#[cfg(test)]
+fn workers() -> &'static AtomicUsize {
+    thread_local! {
+        static WORKERS: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    }
+    WORKERS.with(|workers| *workers)
+}
 
 /// Exact logical selector, never an address or artifact-local DIE ID.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -305,7 +320,7 @@ fn artifact_index(project: &LoadedProject, expression: &str) -> Option<usize> {
         .then_some(resource.index)
 }
 
-struct WorkerPermit;
+struct WorkerPermit(&'static AtomicUsize);
 
 const WORKERS_BUSY: &str = "ELF workers busy. Retry when an inspection finishes.";
 
@@ -317,18 +332,19 @@ impl Drop for Job {
 
 impl WorkerPermit {
     fn acquire() -> Result<Self, String> {
-        WORKERS
+        let workers = workers();
+        workers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_WORKERS).then_some(current + 1)
             })
             .map_err(|_| WORKERS_BUSY.to_owned())?;
-        Ok(Self)
+        Ok(Self(workers))
     }
 }
 
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
-        WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
