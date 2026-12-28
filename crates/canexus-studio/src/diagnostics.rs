@@ -773,7 +773,19 @@ fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
              Read it on its own once, then repeat this request."
         ));
     }
-    Outcome::Failed(match failure {
+    if let (Failure::EarlyResponse(_), [0x7f, _, nrc]) = (failure, response) {
+        let nrc = Nrc::from_code(*nrc);
+        return Outcome::Negative {
+            code: nrc.code(),
+            name: nrc_name(nrc),
+        };
+    }
+    Outcome::Failed(failure_text(failure))
+}
+
+/// Why a request has no usable answer, as one sentence.
+pub(crate) fn failure_text(failure: &Failure) -> String {
+    match failure {
         Failure::Uds(UdsError::P2Timeout) => "The ECU did not answer in time".into(),
         Failure::Uds(error) => describe_error(error),
         Failure::NotSingleFrame => NOT_SINGLE_FRAME.into(),
@@ -796,20 +808,11 @@ fn describe_failure(failure: &Failure, response: &[u8]) -> Outcome {
             "The response stopped before its end".into()
         }
         Failure::Response(error) => format!("The response is damaged: {error:?}"),
-        Failure::EarlyResponse(_) => {
-            if let [0x7f, _, nrc] = response {
-                let nrc = Nrc::from_code(*nrc);
-                return Outcome::Negative {
-                    code: nrc.code(),
-                    name: nrc_name(nrc),
-                };
-            }
-            "The ECU answered before the request was complete".into()
-        }
+        Failure::EarlyResponse(_) => "The ECU answered before the request was complete".into(),
         Failure::Overflow => "Too many frames arrived at once".into(),
         Failure::Send(reason) => format!("The adapter did not send the request: {reason}"),
         Failure::Cancelled(reason) => reason.clone(),
-    })
+    }
 }
 
 /// The diagnostics controller: UDS client, virtual ECU and history.

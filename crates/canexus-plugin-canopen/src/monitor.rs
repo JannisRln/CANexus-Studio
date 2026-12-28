@@ -10,6 +10,9 @@ use std::time::Duration;
 /// State changes and emergencies for listeners.
 pub mod changes;
 
+/// SDO transfers for listeners.
+pub mod transactions;
+
 /// Bounded diagnostic frame history.
 pub mod history;
 

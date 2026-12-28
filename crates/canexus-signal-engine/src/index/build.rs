@@ -199,7 +199,7 @@ fn bounded_layout<'a, 'b>(catalog: &'a Catalog<'b>, mut ty: Option<&'a Node<'b>>
     false
 }
 
-fn kind_code(kind: Kind) -> u8 {
+pub(super) const fn kind_code(kind: Kind) -> u8 {
     match kind {
         Kind::BaseType => 1,
         Kind::Structure => 2,
@@ -251,14 +251,18 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
             .map_err(|_| EngineError::LimitExceeded("string pool"))
     }
 
-    fn intern_type(&mut self, ty: Option<&Node<'_>>) -> Result<u32> {
+    /// `reference` is the declared type that leads to `ty`.
+    fn intern_type(&mut self, ty: Option<&Node<'_>>, reference: Fact<DieId>) -> Result<u32> {
         let (label, kind, encoding, byte_size) = match ty {
             None => ("Unknown".to_owned(), 0, 0, 0),
             Some(node) => (
                 utf8(node).map_or_else(
                     || match node.kind {
-                        Kind::Pointer => self.catalog.type_label(Fact::Value(node.id)),
-                        kind => format!("{kind:?}"),
+                        Kind::Pointer | Kind::Reference | Kind::Array => {
+                            self.catalog.type_label(Fact::Value(node.id))
+                        }
+                        // A structure can have its name from a typedef only.
+                        _ => self.catalog.type_label(reference),
                     },
                     str::to_owned,
                 ),
@@ -269,7 +273,8 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
                 },
                 match node.byte_size {
                     Fact::Value(value) => value.nonnegative().unwrap_or(0),
-                    _ => 0,
+                    // Arrays have dimensions instead.
+                    _ => self.catalog.type_byte_size(node.id).unwrap_or(0),
                 },
             ),
         };
@@ -383,7 +388,7 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
             expandable,
             item.few_root_duplicates,
         );
-        let type_id = self.intern_type(ty)?;
+        let type_id = self.intern_type(ty, item.reference)?;
         let template = self.ix.parent.len() as u32;
         if let Some((scope, unit, parts)) = item.scope.take() {
             let parts_start = u32::try_from(self.ix.scope_parts.len())

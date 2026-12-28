@@ -28,6 +28,7 @@ use canexus_core::{
     can::CanFrame,
     dbc::{import::DbcMessage, DbcCatalog, DbcChannel, DbcSource},
     event::ChannelId,
+    measurement::frame_source::FrameSources,
     plugin_host::ServiceAccess,
     script_ipc::{
         ScriptAccess, ScriptCanChannel, ScriptStatus, ScriptTransmit, MAX_SCRIPT_CAN_CHANNELS,
@@ -160,6 +161,10 @@ pub(crate) struct ScriptChannels {
     pub logical: Vec<String>,
     /// Loaded DBCs in priority order.
     pub dbcs: Arc<DbcSet>,
+    /// PDO layouts of the assigned device descriptions.
+    pub pdos: FrameSources,
+    /// The device descriptions are still being read.
+    pub loading: bool,
 }
 
 impl ScriptChannels {
@@ -253,6 +258,7 @@ impl LiveService {
         let state = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
         let numbers: Vec<u32> = port.channels.iter().map(|(channel, _)| *channel).collect();
         let names = project.names(&numbers);
+        port.status.set_frame_sources(Arc::clone(&project.pdos));
         Ok(ScriptAccess {
             service: Arc::clone(&state.service),
             project: self.project,

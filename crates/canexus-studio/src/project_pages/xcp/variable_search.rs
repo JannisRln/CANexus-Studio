@@ -10,7 +10,7 @@ use eframe::egui;
 use super::{
     artifact_index, plot_binding, share_index, shared_index,
     symbol_index::{Access, Page, Request, View},
-    Job, Selection, MAX_SEARCH_BYTES,
+    Job, Selection, WorkerPermit, MAX_SEARCH_BYTES,
 };
 use crate::project_ui::ProjectUi;
 
@@ -164,9 +164,13 @@ impl VariableSearch {
                 ..View::default()
             },
             offset: 0,
+            limit: MAX_RESULTS,
+            around: None,
             selected: Vec::new(),
         };
-        match Job::start(snapshot, request, ctx.clone(), cache) {
+        match WorkerPermit::acquire()
+            .and_then(|permit| Job::start(snapshot, request, ctx.clone(), cache, permit))
+        {
             Ok(job) => {
                 self.job = Some(job);
                 self.waiting = false;

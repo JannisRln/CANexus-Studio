@@ -166,10 +166,51 @@ class Sample(TypedDict):
     pending_events: int | None
     last_poll_error: str | None
 
+class CanopenTransfer(TypedDict):
+    """An SDO transfer that ended, seen from the client.
+
+    data is None for an aborted or block transfer and beyond 8 KiB. abort is
+    the abort code, None for a completed transfer. direction is that of the
+    request.
+    """
+    channel: str
+    node: int
+    index: int
+    subindex: int
+    operation: Literal["read", "write"]
+    data: bytes | None
+    size: int | None
+    abort: int | None
+    error: str | None
+    aborted_by: Literal["client", "node"] | None
+    duration_ns: int | None
+    direction: _Direction
+    timestamp_ns: int | None
+
+class CanopenSample(TypedDict):
+    """A value of an object in a PDO; pdo names it, such as "TPDO1"."""
+    channel: str
+    node: int
+    index: int
+    subindex: int
+    name: str
+    pdo: str
+    value: int | float | bool | None
+    direction: _Direction
+    timestamp_ns: int | None
+
 class ScriptApiError(RuntimeError):
     """A refused request; code is a stable machine-readable name."""
     code: str
     def __init__(self, code: str) -> None: ...
+
+class UdsError(ScriptApiError):
+    """An ECU refused a diagnostic request or gave no usable answer.
+
+    nrc is the negative response code, or None without an answer.
+    """
+    nrc: int | None
+    def __init__(self, text: str, nrc: int | None = None) -> None: ...
 
 # Events
 
@@ -223,6 +264,14 @@ def on_uds(*, service: int | None = None, did: int | None = None,
     Without service, did or channel it gets every answered request.
     """
 
+def on_uds_unanswered(*, service: int | None = None, did: int | None = None,
+                      channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a diagnostic request got no final answer: handler(request).
+
+    That is known 5 s after the request or with the next one to the same ECU.
+    Requests that ask for no answer are left out.
+    """
+
 def on_canopen_state(*, node: int | None = None,
                      channel: str | None = None) -> Callable[[_F], _F]:
     """Call the function when a CANopen node boots or changes its state: handler(change).
@@ -233,6 +282,43 @@ def on_canopen_state(*, node: int | None = None,
 def on_canopen_emergency(*, node: int | None = None,
                          channel: str | None = None) -> Callable[[_F], _F]:
     """Call the function for each CANopen emergency message: handler(emergency)."""
+
+def on_canopen_sdo(*, node: int | None = None, index: int | None = None,
+                   subindex: int | None = None,
+                   channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when an object of a node was read or written: handler(transfer).
+
+    It observes every SDO client on the bus and sends nothing. A refused
+    transfer has the abort code in transfer["abort"].
+    """
+
+def read_did(did: int, *, request_id: int = 0x7E0, response_id: int | None = None,
+             channel: str | None = None, fd: bool = False, timeout_ms: int = 1000) -> bytes:
+    """Read a data identifier of an ECU and return its data.
+
+    Waits for the answer; handlers of the script run afterwards. response_id is
+    only needed for identifiers other than 7E0..7E7 and 18DAxxF1. The channel
+    must be able to transmit. Raises UdsError if the ECU refuses or does not
+    answer within timeout_ms ("response pending" extends the wait).
+    """
+
+def read_dtcs(status_mask: int = 0xFF, *, request_id: int = 0x7E0,
+              response_id: int | None = None, channel: str | None = None,
+              fd: bool = False, timeout_ms: int = 1000) -> list[tuple[int, int]]:
+    """Read the trouble codes of an ECU as a list of (code, status).
+
+    Only codes with one of the bits of status_mask in their status. The code
+    has 24 bits. See read_did for the other parameters and errors.
+    """
+
+def on_canopen_pdo(*, node: int | None = None, index: int | None = None,
+                   subindex: int | None = None,
+                   channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function for each value of an object in a PDO: handler(sample).
+
+    The EDS or DCF assigned to the node in the CANopen Network Explorer gives
+    the layout. sample["value"] is None if a frame does not fit it.
+    """
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,

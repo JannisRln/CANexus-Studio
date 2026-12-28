@@ -91,6 +91,14 @@ fn parse_id(text: &str) -> Option<CanId> {
     }
 }
 
+fn unanswered(pending: u32) -> &'static str {
+    if pending == 0 {
+        "No answer"
+    } else {
+        "No final answer"
+    }
+}
+
 pub(crate) fn inspect(ui: &mut egui::Ui, x: &Exchange) -> Option<u64> {
     let mut jump = None;
     ds::tree_branch(
@@ -99,18 +107,23 @@ pub(crate) fn inspect(ui: &mut egui::Ui, x: &Exchange) -> Option<u64> {
         "UDS transaction",
         |ui| {
             ui.strong(summary(x));
-            ui.label(format!(
-                "CAN {} · 0x{:X} → 0x{:X}",
+            let mut route = format!(
+                "CAN {} · 0x{:X}",
                 x.route.channel.get() + 1,
-                x.route.request.raw(),
-                x.route.response.raw()
-            ));
+                x.route.request.raw()
+            );
+            if !x.route.is_functional() {
+                route.push_str(&format!(" → 0x{:X}", x.route.response.raw()));
+            }
+            ui.label(route);
             ui.label(x.request.to_string());
-            ui.label(format!(
-                "First reply {} · Total {}",
-                time(x.first_response_ns),
-                time(x.elapsed_ns)
-            ));
+            if x.result.is_some() {
+                ui.label(format!(
+                    "First reply {} · Total {}",
+                    time(x.first_response_ns),
+                    time(x.elapsed_ns)
+                ));
+            }
             ui.label("ISO-TP frames · select a sequence to jump");
             ui.horizontal_wrapped(|ui| {
                 for id in &x.frames {
@@ -279,7 +292,7 @@ impl Bus {
 
     fn known(&self, snapshot: &Snapshot) -> bool {
         self.route().is_some_and(|route| {
-            (0..8).any(|i| Route::conventional(route.channel, i) == Some(route))
+            Route::usual(route.channel, route.request) == Some(route)
                 || snapshot.transfers.uds.custom() == Some(route)
         })
     }
@@ -349,7 +362,7 @@ impl Bus {
                 self.notice = if self.decode_in_trace(snapshot) {
                     String::new()
                 } else {
-                    "The Trace decodes 7E0 to 7EF only in the standard pairs".into()
+                    "The Trace decodes 7E0 to 7EF and 18DAxxF1 only in the standard pairs".into()
                 };
             }
         });
@@ -439,7 +452,7 @@ impl Bus {
             &format!("Seen on CAN {} ({})", channel + 1, rows.len()),
             |ui| {
                 if rows.is_empty() {
-                    ds::empty_state(ui, "No complete request and response yet.");
+                    ds::empty_state(ui, "No requests yet. One without an answer appears after 5 s or with the next request.");
                     return;
                 }
                 egui::ScrollArea::both()
@@ -460,12 +473,23 @@ impl Bus {
                             }
                             ui.end_row();
                             for x in rows {
-                                ui.monospace(format!("0x{:X}", x.route.response.raw()));
+                                if x.route.is_functional() {
+                                    ui.label("All ECUs");
+                                } else {
+                                    ui.monospace(format!("0x{:X}", x.route.response.raw()));
+                                }
                                 ui.label(x.request.to_string());
-                                ui.label(x.result.to_string());
+                                match x.result {
+                                    Some(result) => ui.label(result.to_string()),
+                                    None => {
+                                        ds::status(ui, StatusKind::Warning, unanswered(x.pending))
+                                    }
+                                };
                                 ui.label(x.value.as_deref().unwrap_or("—"));
-                                ui.label(time(x.first_response_ns));
-                                ui.label(time(x.elapsed_ns));
+                                for ns in [x.first_response_ns, x.elapsed_ns] {
+                                    let missing = x.result.is_none() && ns.is_none();
+                                    ui.label(if missing { "—".into() } else { time(ns) });
+                                }
                                 ui.label(x.pending.to_string());
                                 ui.end_row();
                             }

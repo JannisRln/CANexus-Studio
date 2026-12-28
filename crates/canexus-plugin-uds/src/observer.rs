@@ -3,7 +3,7 @@
 use crate::{
     capture::Completions,
     names::{self, Label},
-    Exchange, Uds,
+    Exchange, Route, Uds,
 };
 use canexus_core::{
     can::CanFrame,
@@ -65,9 +65,14 @@ impl<'a> Observer<'a> for UdsObserver<'_> {
 
     fn detail(&self, event: &Observed<CanFrame>) -> Option<String> {
         let completions = self.0?;
-        (physical(event) || completions.routed())
+        let id = event.value.id();
+        let everyone =
+            Route::all_ecus(event.channel, id.is_extended()).is_some_and(|all| all.request == id);
+        (physical(event) || everyone || completions.routed())
             .then(|| completions.exchange(event))
             .flatten()
+            // Each ECU that answered shows its own on the frames it sent.
+            .filter(|exchange| !everyone || exchange.route.is_functional())
             .map(|exchange| summary(&exchange))
     }
 }
@@ -93,18 +98,33 @@ fn symbol(label: Label) -> Option<Symbol> {
 }
 
 fn physical(event: &Observed<CanFrame>) -> bool {
-    let id = event.value.id();
-    !id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw())
+    Route::usual(event.channel, event.value.id()).is_some()
+}
+
+/// Who a request went to: one ECU by the identifier it answers on, or all.
+#[must_use]
+pub fn ecu(route: Route) -> String {
+    if route.is_functional() {
+        "All ECUs".into()
+    } else {
+        format!("ECU 0x{:X}", route.response.raw())
+    }
 }
 
 /// One line on an exchange: ECU, result, value and timing.
 #[must_use]
 pub fn summary(exchange: &Exchange) -> String {
-    let mut text = format!(
-        "ECU 0x{:X} · {}",
-        exchange.route.response.raw(),
-        exchange.result
-    );
+    let mut text = match exchange.result {
+        Some(result) => format!("{} · {result}", ecu(exchange.route)),
+        None if exchange.pending == 0 => return format!("{} · No answer", ecu(exchange.route)),
+        None => {
+            return format!(
+                "{} · No final answer · {} pending",
+                ecu(exchange.route),
+                exchange.pending
+            )
+        }
+    };
     if let Some(value) = &exchange.value {
         text.push_str(" · ");
         text.push_str(value);

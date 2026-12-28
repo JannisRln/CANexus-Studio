@@ -681,11 +681,43 @@ def vin(exchange):
   out of the events.
 - Recognized are all services of ISO 14229-1 on the identifiers 7E0–7EF and on the
   route chosen for a request in the Diagnostics panel. A request to all
-  ECUs (7DF) gives one event for each ECU that answers, with `request_id` 0x7DF. A
-  request without an answer and exchanges with lost frames give no event.
+  ECUs gives one event for each ECU that answers, with `request_id` 0x7DF or
+  0x18DB33F1. The 29-bit identifiers 18DAxxF1 and 18DAF1xx need no setup. Exchanges
+  with lost frames give no event.
+- `canexus.on_uds_unanswered` takes the same selection and is called for a request
+  without a final answer, 5 s after it or with the next one to the same ECU. The
+  event has the same fields; `response`, `nrc` and `duration_ns` are `None`,
+  `pending` tells whether the ECU asked for more time, and `timestamp_ns` is that
+  of the request. `response_id` is `None` if nobody reacted to a request to all
+  ECUs. Requests that ask for no answer are left out.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number
   it missed. Events of a replay are not delivered.
+
+**Reading an ECU.** A script can ask an ECU itself, without building ISO-TP frames:
+
+```python
+try:
+    vin = canexus.read_did(0xF190, channel="powertrain")
+    codes = canexus.read_dtcs(channel="powertrain")
+except canexus.UdsError as error:
+    canexus.write(f"not read: {error}", level="warning")
+```
+
+- `read_did` returns the data of one identifier as bytes, `read_dtcs` a list of
+  `(code, status)`, optionally only codes with a bit of `status_mask`.
+- The application runs the request with the protocol of the Diagnostics panel. The
+  channel needs Receive + Transmit, as for `canexus.send`; Stop all, disarm and the
+  end of the measurement end the request with `tx_stopped`.
+- Only these two reading services exist. Sessions, writing, routines, resets and
+  SecurityAccess need the consent of a user and are not offered to scripts.
+- `request_id` defaults to 7E0. The answer identifier follows for 7E0–7E7 and
+  18DAxxF1; other pairs need `response_id`.
+- `UdsError.nrc` is the code of a refusal, or `None` without a usable answer.
+  `timeout_ms` limits the wait for the first answer; "response pending" extends it.
+- The call waits, so the handlers of the script run afterwards. A script asks one ECU
+  at a time. While the Diagnostics panel or another script asks the same ECU, the
+  request is refused.
 
 **CANopen nodes.** Boot-ups, state changes and emergencies of a node:
 
@@ -698,6 +730,13 @@ def node_state(change):
 def emergency(event):
     canexus.write(f"node {event['node']}: {event['code']:04X} {event['name']}",
                   level="warning" if event["code"] else "info")
+
+@canexus.on_canopen_sdo(node=5, index=0x1017)
+def heartbeat_time(transfer):
+    if transfer["abort"] is None:
+        canexus.write(f"{transfer['operation']}: {transfer['data'].hex()}")
+    else:
+        canexus.write(f"refused: {transfer['error']}", level="warning")
 ```
 
 - States are `boot_up`, `pre_operational`, `operational` and `stopped`. Equal
@@ -709,8 +748,42 @@ def emergency(event):
   reports only once it showed CANopen, by the same rule as the Trace
   (DEV-DEC-105). The last 64 events before that are held back and then delivered
   first, with their own times.
-- Frames CANexus sends itself count too and have `direction` `tx`. SDO transfers
-  and PDO values give no events yet.
+- `on_canopen_sdo` is called for each SDO transfer that ended, of any client on
+  the bus; `node`, `index`, `subindex` and `channel` select. `operation` is `read`
+  or `write`, seen from the client. `data` holds the contents as bytes in the order
+  of the bus and `size` their length. For a block transfer and for more than 8 KiB
+  `data` is `None`. If a short transfer does not state its length, `size` is `None`
+  and `data` has all four bytes.
+- An aborted transfer has its code in `abort`, a text in `error` and `client` or
+  `node` in `aborted_by`. A node that does not answer gives no event, unless the
+  client aborts. Transfers with lost frames give none.
+- Only the default SDO connection (580h and 600h plus node) is observed.
+- Frames CANexus sends itself count too and have `direction` `tx`; for an SDO
+  transfer that is the direction of the request.
+
+**Values of a PDO.** The EDS or DCF assigned to a node in the CANopen Network
+Explorer gives the layout:
+
+```python
+@canexus.on_canopen_pdo(node=5, index=0x6041)
+def statusword(sample):
+    canexus.write(f"{sample['name']}: {sample['value']}")
+```
+
+- The handler is called for each frame that carries the object, received or sent.
+  `node`, `index`, `subindex` and `channel` select; what is left out matches
+  everything. `pdo` names the PDO, such as `TPDO1`; an object in two PDOs gives
+  events for both.
+- `value` is a number or a truth value as the description declares it. It is
+  `None` if the length of the frame or its contents do not fit the description.
+- The values come with the CAN frames of the script and are lost only together
+  with them; `run(on_loss=...)` reports that, as for `on_message`.
+- Without an assigned description of such an object the script stops with
+  `unknown_object`. A script that starts with the measurement waits until the
+  descriptions are read; a description assigned later counts from the next start of
+  the script. Objects a PDO is mapped to at run time are not followed.
+- All objects of one CAN identifier together are limited to 64 values and 16 PDOs
+  (`too_many_objects`).
 
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the

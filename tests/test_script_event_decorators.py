@@ -35,6 +35,63 @@ def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
 
 
+class UdsReadTests(unittest.TestCase):
+    """Reading requests as the worker hands them to the host."""
+
+    def setUp(self):
+        names = {"_channel_params", "ScriptApiError", "UdsError", "_uds_read", "read_did",
+                 "read_dtcs"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        self.calls = []
+        self.answers = []
+
+        def call(method, params):
+            self.calls.append((method, params))
+            return self.answers.pop(0) if method == "uds_answer" else {}
+
+        self.sdk = {"_ERROR_HINTS": {}, "_call": call}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), self.sdk)
+
+    def positive(self, *response):
+        return {"done": True, "response": list(response), "nrc": None, "error": None}
+
+    def test_waits_for_the_answer_and_returns_the_data(self):
+        self.answers = [{"done": False}, self.positive(0x62, 0xF1, 0x90, 1, 2)]
+        self.assertEqual(self.sdk["read_did"](0xF190), b"\x01\x02")
+        self.assertEqual(self.calls[0], ("uds_read", {
+            "channel": None, "request_id": 0x7E0, "response_id": 0x7E8, "extended": False,
+            "fd": False, "read": {"did": 0xF190}, "timeout_ms": 1000}))
+        self.answers = [self.positive(0x59, 2, 0xFF, 1, 2, 3, 9, 0, 0, 4, 8)]
+        self.assertEqual(self.sdk["read_dtcs"](8), [(0x010203, 9), (4, 8)])
+        self.assertEqual(self.calls[-2][1]["read"], {"dtcs": 8})
+        self.answers = [self.positive(0x59, 2, 0xFF)]
+        self.assertEqual(self.sdk["read_dtcs"](), [])
+
+    def test_answer_identifier_follows_the_usual_pairs(self):
+        self.answers = [self.positive(0x62, 0, 1)] * 2
+        self.sdk["read_did"](1, request_id=0x18DA10F1, channel="CAN1")
+        sent = self.calls[0][1]
+        self.assertEqual((sent["response_id"], sent["extended"], sent["channel"]),
+                         (0x18DAF110, True, "CAN1"))
+        self.sdk["read_did"](1, request_id=0x700, response_id=0x708)
+        self.assertEqual(self.calls[2][1]["response_id"], 0x708)
+        for wrong in ({"request_id": 0x700}, {"did": 0x10000}, {"timeout_ms": 0},
+                      {"response_id": -1}, {"request_id": 0x20000000}):
+            with self.assertRaises(ValueError):
+                self.sdk["read_did"](**{"did": 1, **wrong})
+
+    def test_a_refusal_and_a_missing_answer_are_errors(self):
+        self.answers = [{"done": True, "response": [0x7F, 0x22, 0x31], "nrc": 0x31,
+                         "error": "RequestOutOfRange"},
+                        {"done": True, "failed": "The ECU did not answer in time"}]
+        for nrc, code in ((0x31, "uds_refused"), (None, "uds_failed")):
+            with self.assertRaises(self.sdk["ScriptApiError"]) as raised:
+                self.sdk["read_did"](1)
+            self.assertIsInstance(raised.exception, self.sdk["UdsError"])
+            self.assertEqual((raised.exception.nrc, raised.exception.code), (nrc, code))
+
+
 class LoadObserverTests(unittest.TestCase):
     """Times of the handlers that the worker reports to the host."""
 
@@ -575,6 +632,67 @@ class EventDecoratorTests(unittest.TestCase):
         for wrong in (0, 128, "5", True):
             with self.assertRaises(ValueError):
                 registry.on_canopen_state(node=wrong)
+
+    def test_pdo_handlers_get_the_values_of_their_objects(self):
+        def described(node, index, channel):
+            return {"node": node, "index": index, "pdo": "TPDO1", "channel": channel}
+
+        # Two objects of node 5 share a frame; node 6 has the same identifier
+        # on the other channel.
+        layout = [["CAN1", 0x185, False, 0, 0, described(5, 0x2000, "CAN1")],
+                  ["CAN1", 0x185, False, 0, 1, described(5, 0x2001, "CAN1")],
+                  ["CAN2", 0x185, False, 0, 0, described(6, 0x2000, "CAN2")]]
+        asked = []
+
+        def watch(selection, channel, first):
+            asked.append((selection["node"], channel, first))
+            return [entry for entry in layout if channel in (None, entry[0])
+                    and all(value in (None, entry[5].get(name))
+                            for name, value in selection.items())]
+
+        def carrier(channel, **values):
+            return {**frame(0x185), "logical_channel": channel, "timestamp_ns": 7, **values}
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            self.assertIsNone(options["on_signal"])
+            options["on_frame"](carrier("CAN1", pdo=[[0, [-2, None]]]))
+            options["on_frame"](carrier("CAN2", pdo=[[0, [9]]]))
+            # Not in the format of a PDO: no value and no event.
+            options["on_frame"](carrier("CAN2"))
+
+        registry, _, namespace = registry_with(None)
+        namespace["run_can_channels"] = consume
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry._watch_objects = watch
+        seen = []
+        registry.on_canopen_pdo(index=0x2000)(
+            lambda sample: seen.append((sample["node"], sample["value"], sample["direction"])))
+        registry.on_canopen_pdo(node=5, channel="CAN1")(
+            lambda sample: seen.append((hex(sample["index"]), sample["value"])))
+        registry.on_message(can_id=0x185, channel="CAN2")(
+            lambda received: seen.append("pdo" in received))
+        registry.run()
+        self.assertEqual(asked, [(None, None, True), (5, "CAN1", False)])
+        self.assertEqual(seen, [(5, -2, "rx"), ("0x2000", -2), ("0x2001", None),
+                                (6, 9, "rx"), False, False])
+        for wrong in ({"node": 128}, {"index": -1}, {"subindex": 256}, {"channel": ""}):
+            with self.assertRaises(ValueError):
+                registry.on_canopen_pdo(**wrong)
+
+    def test_a_pdo_handler_on_a_single_channel_needs_no_names(self):
+        entry = ["CAN1", 0x185, False, 3, 0, {"node": 5}]
+        seen = []
+
+        def consume(**options):
+            self.assertIsNone(options["channel"])
+            options["on_frame"]({**frame(0x185), "timestamp_ns": 1, "pdo": [[3, [4]]]})
+
+        registry, _, _ = registry_with(consume)
+        registry._watch_objects = lambda selection, channel, first: [entry]
+        registry.on_canopen_pdo()(seen.append)
+        registry.run()
+        self.assertEqual(seen, [{"node": 5, "value": 4, "direction": "rx", "timestamp_ns": 1}])
 
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []

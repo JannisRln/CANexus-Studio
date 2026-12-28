@@ -11,7 +11,7 @@ use super::{Access, Prepared, SearchOptions};
 use crate::index::{nav::ordinals, nav::push_decimal, SignalIndex, FLAG_EXPANDABLE};
 use crate::sync::SignalId;
 use crate::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Tree view state. Ordinals belong to the searched generation.
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +20,8 @@ pub struct TreeRequest<'a> {
     pub collapsed: &'a BTreeSet<u64>,
     pub offset: usize,
     pub page_size: usize,
-    /// Move the page so that this ordinal is visible, if it is shown.
+    /// Move the page so that this ordinal is in its middle. `offset` applies
+    /// if the ordinal is not shown.
     pub reveal: Option<u64>,
 }
 
@@ -52,6 +53,9 @@ struct Tree<'a, 'w, 'q> {
     rows: Vec<TreeRow>,
     total: u64,
     offset: usize,
+    /// Rows before the one to reveal; `None` once it is found or if there is
+    /// none to reveal.
+    before: Option<VecDeque<TreeRow>>,
     last: Option<u64>,
     stack: Vec<(u64, u8, bool)>,
     cut: Option<usize>,
@@ -66,27 +70,32 @@ impl Tree<'_, '_, '_> {
         expandable: bool,
         descriptive: bool,
     ) {
-        let page = self.request.page_size.max(1) as u64;
-        if self.total.is_multiple_of(page)
-            && self
-                .request
-                .reveal
-                .is_some_and(|r| !self.rows.iter().any(|row| row.id.ordinal == r))
-        {
-            self.rows.clear();
-            self.offset = usize::try_from(self.total).unwrap_or(usize::MAX);
+        let row = TreeRow {
+            id: SignalId {
+                generation: self.ix.generation(),
+                ordinal,
+            },
+            depth,
+            rank,
+            expandable,
+            descriptive,
+        };
+        if let Some(mut before) = self.before.take() {
+            if self.request.reveal == Some(ordinal) {
+                self.offset = usize::try_from(self.total)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(before.len());
+                self.rows = before.into();
+            } else {
+                before.push_back(row);
+                if before.len() > self.request.page_size / 2 {
+                    before.pop_front();
+                }
+                self.before = Some(before);
+            }
         }
         if self.total >= self.offset as u64 && self.rows.len() < self.request.page_size {
-            self.rows.push(TreeRow {
-                id: SignalId {
-                    generation: self.ix.generation(),
-                    ordinal,
-                },
-                depth,
-                rank,
-                expandable,
-                descriptive,
-            });
+            self.rows.push(row);
         }
         self.total += 1;
     }
@@ -241,6 +250,7 @@ pub(crate) fn page(
         rows: Vec::new(),
         total: 0,
         offset: request.offset,
+        before: request.reveal.map(|_| VecDeque::new()),
         last: None,
         stack: Vec::new(),
         cut: None,

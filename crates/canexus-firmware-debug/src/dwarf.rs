@@ -909,31 +909,48 @@ impl<'a> Catalog<'a> {
         Err(ResolveError::ReferenceCycleOrLimit)
     }
 
-    /// Readable name of a type, for example `Node *` or `unnamed struct`.
+    /// Readable name of a type, for example `Node *`, `uint16_t[3]` or
+    /// `unnamed struct`. A dimension that is not known is `[]`.
     /// Qualifiers are left out and a missing type is `void`. It is only for
     /// display and never identifies a type.
     #[must_use]
     pub fn type_label(&self, reference: Fact<DieId>) -> String {
         let mut reference = reference;
-        let mut signs = String::new();
-        let label = |name: &str, signs: &str| {
-            if signs.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{name} {}", signs.chars().rev().collect::<String>())
+        // Pointers and dimensions around the named type, outermost first.
+        let mut parts: Vec<String> = Vec::new();
+        let label = |name: &str, parts: &[String]| {
+            let mut label = name.to_owned();
+            for part in parts.iter().rev() {
+                if !part.starts_with('[') && !label.ends_with(['*', '&']) {
+                    label.push(' ');
+                }
+                label.push_str(part);
             }
+            label
         };
         for _ in 0..16 {
             let id = match reference {
                 Fact::Value(id) => id,
-                Fact::Missing => return label("void", &signs),
+                Fact::Missing => return label("void", &parts),
                 Fact::Unsupported => break,
             };
             let Some(node) = self.get(id) else { break };
             match node.kind {
                 Kind::Const | Kind::Volatile | Kind::Restrict => {}
-                Kind::Pointer => signs.push('*'),
-                Kind::Reference => signs.push('&'),
+                Kind::Pointer => parts.push("*".into()),
+                Kind::Reference => parts.push("&".into()),
+                Kind::Array if node.name.is_none() => {
+                    let extents = self.array_extents(id).unwrap_or_default();
+                    let mut dimensions: String =
+                        extents.iter().map(|extent| format!("[{extent}]")).collect();
+                    if dimensions.is_empty() {
+                        dimensions.push_str("[]");
+                    }
+                    match parts.last_mut() {
+                        Some(outer) if outer.starts_with('[') => outer.push_str(&dimensions),
+                        _ => parts.push(dimensions),
+                    }
+                }
                 kind => {
                     let name = match (node.name, kind) {
                         (Some(name), _) => String::from_utf8_lossy(name),
@@ -941,16 +958,15 @@ impl<'a> Catalog<'a> {
                         (None, Kind::Class) => "unnamed class".into(),
                         (None, Kind::Union) => "unnamed union".into(),
                         (None, Kind::Enumeration) => "unnamed enum".into(),
-                        (None, Kind::Array) => "array".into(),
                         (None, Kind::SUBROUTINE) => "function".into(),
                         _ => break,
                     };
-                    return label(&name, &signs);
+                    return label(&name, &parts);
                 }
             }
             reference = node.type_ref;
         }
-        label("unknown", &signs)
+        label("unknown", &parts)
     }
 
     /// Returns a supported type's target byte size, including packed arrays

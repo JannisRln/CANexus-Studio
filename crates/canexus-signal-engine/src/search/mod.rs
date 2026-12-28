@@ -29,6 +29,9 @@ pub use crate::matcher::Mode as SearchMode;
 /// Largest supported `offset + limit` window of one ranked page.
 pub const MAX_WINDOW: usize = 1 << 20;
 
+/// Best results among which [`SearchOptions::around`] finds a signal.
+pub const LOCATE_WINDOW: usize = 200_000;
+
 /// Access restriction applied before ranking.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Access {
@@ -126,6 +129,9 @@ impl std::fmt::Debug for SearchQuery<'_> {
 pub struct SearchOptions {
     pub offset: usize,
     pub limit: usize,
+    /// Return the page with this ordinal in its middle. `offset` applies if
+    /// the ordinal is not among the first [`LOCATE_WINDOW`] results.
+    pub around: Option<u64>,
     /// Worker threads; 0 selects the available parallelism.
     pub threads: usize,
     /// Minimum signal count before workers are started.
@@ -144,6 +150,7 @@ impl Default for SearchOptions {
         Self {
             offset: 0,
             limit: 100,
+            around: None,
             threads: 0,
             parallel_threshold: 50_000,
             cancel: None,
@@ -323,6 +330,10 @@ impl SearchEngine {
             .checked_add(options.limit)
             .filter(|&w| w <= MAX_WINDOW)
             .ok_or(EngineError::LimitExceeded("result window"))?;
+        let window = match options.around {
+            Some(_) => window.max(LOCATE_WINDOW),
+            None => window,
+        };
         // A cached page implies that the identical query compiled before, so
         // the lookup precedes query compilation.
         let cache_key = cache::CacheKey::new(&self.index, request, options);
@@ -364,17 +375,22 @@ impl SearchEngine {
         } else {
             CandidateSource::Full
         };
+        let offset = options
+            .around
+            .and_then(|ordinal| outcome.keys.iter().position(|key| key.ordinal == ordinal))
+            .map_or(options.offset, |at| at.saturating_sub(options.limit / 2));
         let results = outcome
             .keys
             .into_iter()
-            .skip(options.offset)
+            .skip(offset)
+            .take(options.limit)
             .map(|key| self.result(&prepared, key, options.highlight))
             .collect::<Result<Vec<_>>>()?;
         stats.elapsed = started.elapsed();
         let page = SearchPage {
             generation: self.index.generation(),
             total: outcome.total,
-            offset: options.offset,
+            offset,
             results,
             complete: self.index.is_complete(),
             stats,

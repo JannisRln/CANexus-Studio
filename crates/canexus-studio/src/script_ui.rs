@@ -1065,7 +1065,8 @@ impl ScriptUi {
             .iter()
             .filter_map(|row| row.run.as_ref())
             .any(|run| run.stopped() && run.busy());
-        if loading || ending || self.saving_references {
+        // Handlers for PDO values need the device descriptions.
+        if loading || ending || self.channels.loading || self.saving_references {
             ctx.request_repaint_after(TICK);
             return;
         }
@@ -2440,7 +2441,10 @@ canexus.run()
 
 requests = [[3, 0x22, 0xF1, 0x90], [2, 0x27, 0x01], [3, 0x22, 0x12, 0x34]]
 # A CANopen node; its emergency comes before the bus is known as CANopen.
-node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x705, [5])]
+node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x705, [5]),
+        (0x605, [0x40, 0x18, 0x10, 1, 0, 0, 0, 0]), (0x585, [0x43, 0x18, 0x10, 1, 0x4F, 1, 0, 0]),
+        (0x185, [0xFE, 0xFF]), (0x185, [1]),
+        (0x605, [0x2B, 0x17, 0x10, 0, 0xF4, 1, 0, 0]), (0x585, [0x80, 0x17, 0x10, 0, 2, 0, 1, 6])]
 
 @canexus.on_timer(interval_ms=200)
 def ask():
@@ -2448,8 +2452,22 @@ def ask():
         canexus.send(0x7E0, requests.pop(0), channel="Body")
         if not requests:
             canexus.send(0x7DF, [2, 0x3E, 0], channel="Body")
+            canexus.send(0x7E3, [3, 0x22, 0xF1, 0x90], channel="Body")
+            canexus.send(0x7E3, [2, 0x3E, 0x80], channel="Body")
+            canexus.send(0x7E3, [2, 0x10, 0x83], channel="Body")
     if node:
         canexus.send(*node.pop(0), channel="Chassis")
+        if not node:
+            read()
+
+def read():
+    canexus.write(f"read {canexus.read_did(0xF190, channel='Body')}")
+    canexus.write(f"codes {canexus.read_dtcs(channel='Body')}")
+    for arguments in ({"did": 0x1234}, {"did": 0xF190, "request_id": 0x7E5, "timeout_ms": 50}):
+        try:
+            canexus.read_did(**arguments, channel="Body")
+        except canexus.UdsError as error:
+            canexus.write(f"{error.nrc} {error}")
 
 @canexus.on_canopen_state(node=5, channel="Chassis")
 def node_state(change):
@@ -2458,6 +2476,21 @@ def node_state(change):
 @canexus.on_canopen_emergency()
 def emergency(event):
     canexus.write(f"{event['code']:04X} {event['name']} {event['data'].hex()} {event['channel']}")
+
+@canexus.on_canopen_sdo(node=5, index=0x1018, subindex=1)
+def vendor(transfer):
+    assert transfer["abort"] is None and transfer["duration_ns"] >= 0, transfer
+    canexus.write(f"{transfer['operation']} vendor {int.from_bytes(transfer['data'], 'little'):X}")
+
+@canexus.on_canopen_pdo(node=5, index=0x2000)
+def speed(sample):
+    assert sample["subindex"] == 0 and sample["direction"] == "tx", sample
+    canexus.write(f"{sample['pdo']} {sample['name']} {sample['value']} on {sample['channel']}")
+
+@canexus.on_canopen_sdo(channel="Chassis")
+def refused_transfer(transfer):
+    if transfer["abort"] is not None:
+        canexus.write(f"{transfer['operation']} {transfer['index']:04X}: {transfer['error']} ({transfer['aborted_by']})")
 
 @canexus.on_message(can_id=0x7E8, channel="Body")
 def flow_control(frame):
@@ -2479,6 +2512,11 @@ def every(exchange):
 @canexus.on_uds(service=0x3E)
 def alive(exchange):
     canexus.write(f"{exchange['request_id']:03X} answered by {exchange['response_id']:03X}")
+
+@canexus.on_uds_unanswered(channel="Body")
+def silent(request):
+    assert request["response"] is None and request["duration_ns"] is None, request
+    canexus.write(f"{request['request_id']:03X} {request['name']} {request['request'].hex()} stays open")
 
 @canexus.on_uds(did=0x1234)
 def refused(exchange):
@@ -2523,8 +2561,18 @@ canexus.run()
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
         ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        // TPDO1 of node 5 on Chassis carries the object 2000h, `Speed`.
+        let devices = crate::canopen_sources::tests::project();
+        let device = crate::canopen_description::binding::DeviceBinding {
+            channel: 1,
+            node: 5,
+            path: "drive.eds".into(),
+        };
+        let mut loader = crate::canopen_sources::CanopenSources::default();
+        crate::canopen_sources::tests::finish(&mut loader, devices.path(), &[device]);
         ui.set_channels(ScriptChannels {
             logical: project.definition.channels.keys().cloned().collect(),
+            pdos: loader.loaded(),
             ..ScriptChannels::default()
         });
         let manager =
@@ -2568,6 +2616,15 @@ canexus.run()
             "SecurityAccess False True",
             "31 RequestOutOfRange",
             "7DF answered by 7E8",
+            "7E3 ReadDataByIdentifier 22f190 stays open",
+            "read vendor 14F",
+            "read b'WCNX0DEMO00000001'",
+            "codes [(74565, 9), (196608, 8), (12648488, 47)]",
+            "49 the ECU refused: 31 RequestOutOfRange",
+            "None The ECU did not answer in time",
+            "TPDO1 Speed -2 on Chassis",
+            "TPDO1 Speed None on Chassis",
+            "write 1017: Write of read-only object (node)",
             "node 5: None to boot_up",
             "4210 Device temperature 0102030405 Chassis",
             "node 5: boot_up to operational",

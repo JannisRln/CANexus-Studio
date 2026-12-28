@@ -881,6 +881,7 @@ impl ProjectUi {
         live: Option<crate::service_link::LiveService>,
         measurement_active: bool,
         dbcs: &crate::dbc_library::DbcLibrary,
+        canopen: &crate::canopen_sources::CanopenSources,
         ctx: &egui::Context,
     ) {
         let mut scripts = self.scripts.borrow_mut();
@@ -891,6 +892,8 @@ impl ProjectUi {
                     project.definition.channels.keys().cloned().collect()
                 }),
                 dbcs: dbcs.snapshot(),
+                pdos: canopen.loaded(),
+                loading: canopen.is_loading(),
             });
         }
         scripts.set_live(live);

@@ -8,10 +8,51 @@
 - Tests: real Git branches with independent settings of one widget, added DBC files, one-line differences, Windows line endings, comments; a removed signal does not move the display settings of another one.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
 - Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) proposes the architecture for this and awaits owner approval; no further storage change before that. The GUI was not looked at; native Windows check.
+## DEV-042 — Scripts read ECUs (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f1ecb61c`; PR opened with this change. Owned scope: `script_ipc/uds.rs`, `send_engine/script_uds.rs`, script SDK. REQ-SCR-005, REQ-DIAG-006, DEV-DEC-116.
+- Implemented: `canexus.read_did` and `canexus.read_dtcs` ask an ECU over ISO-TP and return the data; `canexus.UdsError` tells a refusal from a missing answer. Only reading services, under the transmit approval of the script. The editor stub describes the SDO and PDO events.
+- Tests: positive, negative and missing answer; a state-changing request is not sent; script and panel on one ECU; end of the approval and Stop all; a real script against the simulated ECU in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3459 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.
+- Remaining: state-changing services with their own consent (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real ECUs; native Windows check.
+
+## DEV-042 — PDO values for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `21f4c945`; PR #622, merged as `f1ecb61c` with 15 of 15 checks passed on `2ab05036`, including both native desktop jobs. Owned scope: `script_ipc/pdo.rs`, script SDK, `ScriptChannels` and `CanopenSources::loaded` in Studio. REQ-SCR-005, DEV-DEC-115.
+- Implemented: `canexus.on_canopen_pdo` calls a handler with each value of an object in a PDO, by the EDS or DCF assigned in the CANopen Network Explorer. The values come with the CAN frames of the script. Scripts that start with the measurement wait for the descriptions.
+- Tests: selection by node and object, several channels, a frame that does not fit, two PDOs with one identifier, limits; a real script in a virtual measurement with a loaded EDS.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3453 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.
+- Remaining: writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes; native Windows check.
+
+## DEV-042 — SDO transfers for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4474d8c5`; PR #621, merged as `21f4c945` with 15 of 15 checks passed on `d10780b3`, including both native desktop jobs. Owned scope: `canexus-plugin-canopen/src/monitor` (`transactions.rs`, `changes.rs`), `script_modules.rs`, script SDK. REQ-SCR-005, DEV-DEC-114.
+- Implemented: `canexus.on_canopen_sdo` reports every read and write through the default SDO connection of a node, of any client on the bus: object, contents, size, duration, or the abort with its reason and who sent it. Short, segmented and block transfers are followed.
+- Tests: all kinds of transfers, both operations, aborts by both sides, missing frames, block data that look like commands, long contents; a real script in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3450 passed, 0 failed, 76 ignored; script tests with real Python.
+- Remaining: PDO values as events; writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes; native Windows check.
+
+## DEV-039 — UDS requests without an answer (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0a07c5bb`; PR #620, merged as `4474d8c5` with 14 of 14 checks passed on `947a4955`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `uds_live.rs`, `script_modules.rs`, script SDK. REQ-DIAG-004, REQ-SCR-005, DEV-DEC-113.
+- Implemented: a request nobody answers appears as "No answer" under "Seen on CAN", in the Interpretation of its Trace row and in `canexus.on_uds_unanswered`, after 5 s or with the next request. The same holds for "response pending" without a final answer.
+- Fixed on the way: `3E 80` to the same ECU discarded an answer in progress; an answer of several frames that took longer than 5 s was lost.
+- Tests: superseded and timed-out requests, pending, suppressed answers, unknown answers, requests to all ECUs, slow transfers; a real script in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3433 passed, 0 failed, 75 ignored; script tests with real Python. Virtual session under Xvfb (light): a script sends five requests; "Seen on CAN 1" and the Write Console show the four without a final answer.
+- Remaining: SecurityAccess UI; real ECU; native Windows check.
+
+## DEV-039 — UDS on the usual 29-bit identifiers (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0330a0b3`; PR #619, merged as `0a07c5bb` with 6 of 6 checks passed on `24125250`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `canexus-plugin-isotp/src/monitor.rs`. REQ-DIAG-004, REQ-SCR-005.
+- Implemented: requests on 18DAxxF1 are matched with the answers on 18DAF1xx for every ECU of the channel, also in several frames. Before, one such pair had to be entered by hand. Requests to all ECUs on 18DB33F1 are matched with the answer of each ECU. `Monitor::add` lets the ISO-TP monitor follow an identifier from its first frame on.
+- Limit: 128 streams for these identifiers, one per channel, direction and identifier; about 60 ECUs on one channel. Further ones keep the names of single frames.
+- Tests: long answer with another ECU in between, functional requests of both sizes at a time, another tester address, 256 ECUs at once, limits of the monitor.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3428 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays two ECUs; Trace, "Seen on CAN 1" with the VIN of a segmented answer and the script events show all four exchanges.
+- Remaining: requests without an answer; SecurityAccess UI; real ECU; native Windows check.
 
 ## DEV-039 — Answers to functional UDS requests (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR #617, merged as `0330a0b3` with 6 of 6 checks passed on `06386821`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
 - Implemented: a request to all ECUs of a channel (7DF) is matched with the answer of every ECU. Each one is an exchange of its own in the Trace, under "Seen on CAN" in the Diagnostics panel and in `canexus.on_uds`. A request to one ECU goes first if both are open; TesterPresent without an answer leaves open requests alone.
 - Tests: two requests for the same service at a time, response pending, keep-alive in between, a segmented frame on 7DF; a real script that asks the simulated ECU.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3425 passed, 0 failed, 75 ignored; script tests with real Python. The Diagnostics panel was not looked at.
@@ -101,6 +142,16 @@
 - Cause: the check on main after #604 (`a38aa101`) was cancelled after 30 minutes ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/52174184057)). Its build never found a cache, because the key contained its own job name, and took 28 minutes. Three of the recovery cases had passed by then.
 - Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
 - Result: the PR run found the cache and built in 5 min 36 s with all four recovery cases passed; the check on main (`ef3c438e`) passed after 8 minutes.
+
+## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `0a07c5bb`; PR #618, merged as `0ca50ae1` with 6 of 6 checks passed on `ea93a157`. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
+- Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
+- Also (owner request on 2026-12-28): a symbol in front of every variable for the kind of its type, and columns for address and size where there is room. Arrays are named by element type and dimensions, unnamed structures, unions and enums by their typedef. The cache format of the symbol index is now 7; an older cache is built again.
+- Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
+- Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing; kind, name and size of 13 types; symbols and sizes also behind a pointer; columns of a narrow list.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3437 passed, 0 failed, 76 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard; the symbols with a compiled C firmware of all kinds of types, light and dark. With 410,000 entries a page loads in 13 to 77 ms (median) in the worker ([times](DEV-045-signal-engine.md#times-of-the-symbol-explorer-2026-12-28)).
+- Remaining: CI, native Windows check, very large owner firmware.
 
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 

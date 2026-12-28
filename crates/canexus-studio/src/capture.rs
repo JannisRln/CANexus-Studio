@@ -2636,6 +2636,10 @@ impl CaptureRuntime {
             let started = match request.action {
                 ScriptTxAction::Frame(frame) => engine.send_script(owner.channel, frame, now),
                 ScriptTxAction::Cyclic(cyclic) => engine.start_script_cyclic(owner, cyclic, now),
+                ScriptTxAction::Uds(request) => {
+                    engine.begin_script_uds(owner, request, now);
+                    Ok(())
+                }
             };
             if let Err(reason) = started {
                 engine.note(&format!(
@@ -3402,6 +3406,10 @@ fn run(
                 &probe,
                 transfers.log(),
             )?;
+        }
+        // No frames wait for delivery, so silence is silence of the ECU.
+        if let Some(collector) = uds.as_mut().filter(|_| publish_at.is_none()) {
+            collector.tick(clock.elapsed());
         }
         let canopen_now = clock.elapsed();
         if canopen.due(canopen_now) {

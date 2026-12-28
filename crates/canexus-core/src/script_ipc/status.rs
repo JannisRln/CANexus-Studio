@@ -60,6 +60,7 @@ pub struct ScriptStatus {
     inner: Mutex<Inner>,
     pub(super) values: super::values::Values,
     pub(super) modules: super::modules::ModuleEvents,
+    pub(super) layouts: super::pdo::Layouts,
 }
 
 impl ScriptStatus {
