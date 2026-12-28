@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — XCP command parameters in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3df49964`; PR opened with this change. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: the column Interpretation shows what an XCP command of a project ECU asks for, for example `4 bytes from 0x70001234` or `DAQ list 1, event 2`. Events of the ECU have names, such as `Event: DAQ overload`. This also works in a replay.
+- The byte order comes from the answer to CONNECT, which the capture or replay worker keeps. Without it, for example after a seek behind CONNECT, address and number bytes stay in brackets as they were sent.
+- Evidence (Linux, local): Clippy; 3486 workspace tests passed, 81 ignored; a virtual measurement with the simulated ECU shows the address of its EPK. Not checked: a real ECU, native Windows use.
+- Remaining: answers bound to their command, symbols for addresses.
+
 ## DEV-011, DEV-046 — Signals beyond 64 bytes (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ba00d116`; PR opened with this change. Owned scope: `dbc/signal.rs`, transport reception in `protocol_plugin/j1939.rs`. REQ-DBC-002, REQ-J1939-002, REQ-J1939-006; DEV-DEC-119.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ba00d116`; PR #633, merged as `3df49964` with 10 of 10 checks passed on `d08ad5c0`. Owned scope: `dbc/signal.rs`, transport reception in `protocol_plugin/j1939.rs`. REQ-DBC-002, REQ-J1939-002, REQ-J1939-006; DEV-DEC-119.
 - Implemented: signals anywhere in a message of up to 1785 bytes, for example in long J1939 messages, are decoded in Trace, Graphics and Numeric.
 - Fixed: a J1939 multi-frame message was lost if its fill bytes or reserved bytes were not 0xFF.
 - Evidence (Linux, local): Clippy; 3481 workspace tests passed, 81 ignored; a broadcast of 100 bytes gives samples of a signal in bytes 96 and 97. Not checked: a real ECU, native Windows use.

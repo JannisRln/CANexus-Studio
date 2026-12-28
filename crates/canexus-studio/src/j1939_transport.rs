@@ -244,6 +244,8 @@ pub(crate) struct TransferLog {
     pub(crate) uds: crate::uds_capture::Completions,
     /// The channels that carry CANopen.
     pub(crate) canopen: Networks,
+    /// Answers of XCP ECUs to CONNECT.
+    pub(crate) xcp: crate::xcp_commands::Connections,
     /// What the observers of plugins say about the frames.
     pub(crate) external: crate::external_observers::Externals,
 }
@@ -373,6 +375,7 @@ fn log_interrupted(route: &Route, log: &TransferLog) {
 pub(crate) struct TransferCollector {
     log: TransferLog,
     canopen: Recognizer,
+    xcp: crate::xcp_commands::Collector,
     /// A route had an unfinished transfer after the last call.
     pending: bool,
     loss: u64,
@@ -388,6 +391,7 @@ impl TransferCollector {
     pub(crate) fn observe(&mut self, events: &[Observed<CanFrame>]) {
         self.log.external.push(events);
         self.canopen.observe(&self.log.canopen, events);
+        self.xcp.observe(&self.log.xcp, events);
         // 11-bit identifiers alone take the lock only while a transfer waits.
         if !self.pending && !events.iter().any(|event| event.value.id().is_extended()) {
             return;
@@ -435,6 +439,7 @@ impl TransferCollector {
     pub(crate) fn note_gap(&mut self) {
         self.log.external.interrupt();
         self.canopen.interrupt(&self.log.canopen);
+        self.xcp.interrupt();
         for route in self.log.nodes.lock().iter_mut() {
             if route.note_loss() {
                 log_interrupted(route, &self.log);
@@ -446,6 +451,7 @@ impl TransferCollector {
     pub(crate) fn restart(&mut self) {
         self.log.external.interrupt();
         self.canopen.interrupt(&self.log.canopen);
+        self.xcp.interrupt();
         self.log.nodes.lock().clear();
     }
 }

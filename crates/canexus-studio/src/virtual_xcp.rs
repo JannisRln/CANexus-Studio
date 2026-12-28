@@ -998,6 +998,32 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.channel == CHANNEL && row.value.id().raw() == u32::from(SLAVE_ID)));
+        if layout == Layout::Single && epk {
+            // The answer to CONNECT gave the byte order of the addresses.
+            let routes = [crate::xcp_names::Route {
+                ecu: "demo_ecu".into(),
+                channel: CHANNEL,
+                master: route.master,
+                slave: route.slave,
+            }];
+            let transfers = snapshot.lock().unwrap().transfers.clone();
+            let view = crate::trace_format::ViewContext {
+                xcp: &routes,
+                transfers: Some(&transfers),
+                ..Default::default()
+            };
+            let mut uploads = rows.iter().filter(|row| {
+                row.value.id() == route.master && row.value.data().first() == Some(&0xf4)
+            });
+            let text = uploads
+                .next()
+                .and_then(|row| crate::trace_observers::detail(&view, row));
+            assert!(
+                text.as_deref()
+                    .is_some_and(|text| text.ends_with(&format!("from 0x{EPK_ADDRESS:08X}"))),
+                "{text:?}"
+            );
+        }
         if layout == Layout::Split {
             // List 1 follows the single ODT of list 0 with absolute PID 1.
             assert!(rows

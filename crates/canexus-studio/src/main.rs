@@ -100,6 +100,7 @@ mod vehicle_sim;
 mod virtual_xcp;
 mod workspace_layout;
 mod write_console;
+mod xcp_commands;
 #[cfg(test)]
 #[path = "project_pages/xcp/tests/fixture.rs"]
 mod xcp_fixture;
