@@ -30,7 +30,8 @@ class StubTests(unittest.TestCase):
 
     def test_names_match_the_injected_module(self):
         types = {"Signal", "Frame", "BufferFrame", "Page", "AnyPage", "Channel", "Sample", "Value",
-                 "UdsExchange", "CanopenState", "CanopenEmergency"}
+                 "UdsExchange", "CanopenState", "CanopenEmergency", "CanopenTransfer",
+                 "CanopenSample"}
         described = set(self.functions) | {
             name for name in self.classes if not name.startswith("_")}
         # skip only exists in test runs.

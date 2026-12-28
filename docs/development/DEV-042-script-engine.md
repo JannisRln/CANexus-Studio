@@ -694,6 +694,31 @@ def vin(exchange):
   that was blocked for longer gets a warning in the Write Console with the number
   it missed. Events of a replay are not delivered.
 
+**Reading an ECU.** A script can ask an ECU itself, without building ISO-TP frames:
+
+```python
+try:
+    vin = canexus.read_did(0xF190, channel="powertrain")
+    codes = canexus.read_dtcs(channel="powertrain")
+except canexus.UdsError as error:
+    canexus.write(f"not read: {error}", level="warning")
+```
+
+- `read_did` returns the data of one identifier as bytes, `read_dtcs` a list of
+  `(code, status)`, optionally only codes with a bit of `status_mask`.
+- The application runs the request with the protocol of the Diagnostics panel. The
+  channel needs Receive + Transmit, as for `canexus.send`; Stop all, disarm and the
+  end of the measurement end the request with `tx_stopped`.
+- Only these two reading services exist. Sessions, writing, routines, resets and
+  SecurityAccess need the consent of a user and are not offered to scripts.
+- `request_id` defaults to 7E0. The answer identifier follows for 7E0–7E7 and
+  18DAxxF1; other pairs need `response_id`.
+- `UdsError.nrc` is the code of a refusal, or `None` without a usable answer.
+  `timeout_ms` limits the wait for the first answer; "response pending" extends it.
+- The call waits, so the handlers of the script run afterwards. A script asks one ECU
+  at a time. While the Diagnostics panel or another script asks the same ECU, the
+  request is refused.
+
 **CANopen nodes.** Boot-ups, state changes and emergencies of a node:
 
 ```python

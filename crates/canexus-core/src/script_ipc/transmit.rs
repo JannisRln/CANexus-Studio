@@ -7,6 +7,7 @@
 //! request that is already queued.
 
 use super::cyclic::{data_frame, ScriptCyclic};
+use super::uds::ScriptUds;
 use super::{channel_index, error_name, Binding, CanEvents};
 use crate::app_service::{
     AppService, ClientHandle, ErrorKind, Permission, SessionHandle, TxEndpoint,
@@ -29,6 +30,8 @@ pub enum ScriptTxAction {
     Frame(CanFrame),
     /// One message with a period kept by the host.
     Cyclic(ScriptCyclic),
+    /// A reading diagnostic request with its answer.
+    Uds(ScriptUds),
 }
 
 /// One validated transmission of one approved worker.
@@ -319,13 +322,14 @@ mod tests {
             match &self.0.lock().unwrap()[index].action {
                 ScriptTxAction::Frame(frame) => *frame,
                 ScriptTxAction::Cyclic(cyclic) => cyclic.frame,
+                ScriptTxAction::Uds(_) => panic!("expected a frame"),
             }
         }
 
         fn take_cyclic(&self) -> ScriptCyclic {
             match self.0.lock().unwrap().remove(0).action {
                 ScriptTxAction::Cyclic(cyclic) => cyclic,
-                ScriptTxAction::Frame(_) => panic!("expected a cyclic message"),
+                _ => panic!("expected a cyclic message"),
             }
         }
     }

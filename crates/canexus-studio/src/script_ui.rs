@@ -2457,6 +2457,17 @@ def ask():
             canexus.send(0x7E3, [2, 0x10, 0x83], channel="Body")
     if node:
         canexus.send(*node.pop(0), channel="Chassis")
+        if not node:
+            read()
+
+def read():
+    canexus.write(f"read {canexus.read_did(0xF190, channel='Body')}")
+    canexus.write(f"codes {canexus.read_dtcs(channel='Body')}")
+    for arguments in ({"did": 0x1234}, {"did": 0xF190, "request_id": 0x7E5, "timeout_ms": 50}):
+        try:
+            canexus.read_did(**arguments, channel="Body")
+        except canexus.UdsError as error:
+            canexus.write(f"{error.nrc} {error}")
 
 @canexus.on_canopen_state(node=5, channel="Chassis")
 def node_state(change):
@@ -2607,6 +2618,10 @@ canexus.run()
             "7DF answered by 7E8",
             "7E3 ReadDataByIdentifier 22f190 stays open",
             "read vendor 14F",
+            "read b'WCNX0DEMO00000001'",
+            "codes [(74565, 9), (196608, 8), (12648488, 47)]",
+            "49 the ECU refused: 31 RequestOutOfRange",
+            "None The ECU did not answer in time",
             "TPDO1 Speed -2 on Chassis",
             "TPDO1 Speed None on Chassis",
             "write 1017: Write of read-only object (node)",

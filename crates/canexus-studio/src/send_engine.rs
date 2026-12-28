@@ -33,6 +33,7 @@ use crate::sequence_host::{
 pub(crate) mod canopen;
 pub(crate) mod j1939;
 pub(crate) mod nmt;
+mod script_uds;
 pub(crate) mod uds;
 pub(crate) mod xcp;
 
@@ -41,7 +42,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection, Observed},
-    script_ipc::{CyclicLease, ScriptCyclic},
+    script_ipc::{CyclicLease, ScriptCyclic, ScriptUds},
     session::Generation,
     time::TimestampOrigin,
     transmit::{
@@ -697,6 +698,8 @@ pub struct TxEngine {
     target: TxTarget,
     /// Cyclic messages of scripts; they have no row of the Transmit widget.
     script_jobs: BTreeMap<JobId, ScriptJob>,
+    /// Diagnostic requests of scripts.
+    script_uds: script_uds::Controller,
     forced_disarms: u32,
     refused_arms: u32,
 }
@@ -744,7 +747,10 @@ impl TxEngine {
         let config = TxConfig {
             late_tolerance: LATE_TOLERANCE,
             // Script frames never compete with the rows for the last job.
-            max_jobs: TxConfig::default().max_jobs + SCRIPT_JOBS + SCRIPT_CYCLIC_JOBS,
+            max_jobs: TxConfig::default().max_jobs
+                + SCRIPT_JOBS
+                + SCRIPT_CYCLIC_JOBS
+                + script_uds::MAX_REQUESTS,
             ..TxConfig::default()
         };
         let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
@@ -779,6 +785,7 @@ impl TxEngine {
             physical,
             target: target.clone(),
             script_jobs: BTreeMap::new(),
+            script_uds: script_uds::Controller::default(),
             forced_disarms: 0,
             refused_arms: 0,
         }
@@ -1054,6 +1061,9 @@ impl TxEngine {
         self.now = self.now.max(now);
         match self.diagnostic_problem(request.route.channel, request.format.is_fd()) {
             Some(reason) => self.uds.refuse(request.ticket, &reason),
+            None if self.script_uds.uses(request.route) => self
+                .uds
+                .refuse(request.ticket, "A script waits for an answer of this ECU"),
             None => self.uds.begin(request, self.now),
         }
     }
@@ -1182,6 +1192,8 @@ impl TxEngine {
             }
         }
         self.uds.observe(frames, &mut self.scheduler, self.now);
+        self.script_uds
+            .observe(frames, &mut self.scheduler, self.now);
         self.j1939.observe(frames, self.now);
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
@@ -1298,6 +1310,8 @@ impl TxEngine {
         self.tick_probe();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
         self.uds.tick(&mut self.scheduler, self.physical, self.now);
+        self.script_uds
+            .tick(&mut self.scheduler, self.physical, self.now);
         self.j1939
             .tick(&mut self.scheduler, self.physical, self.now);
         if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
@@ -1413,13 +1427,14 @@ impl TxEngine {
             None
         } else if self.outbox.is_empty() {
             let uds = self.uds.next_wake(self.now);
+            let script_uds = (!self.script_uds.is_empty()).then(|| self.now + uds::PASS);
             let j1939 = self.j1939.next_wake(self.now);
             // Runners expose no deadline, so active sequences are polled.
             let poll = self
                 .sequences
                 .has_active()
                 .then(|| self.now + SEQUENCE_POLL);
-            [self.scheduler.next_due(), poll, uds, j1939]
+            [self.scheduler.next_due(), poll, uds, script_uds, j1939]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1446,6 +1461,7 @@ impl TxEngine {
         }
         self.scheduler.dispose(reason);
         self.script_jobs.clear();
+        self.script_uds.withdraw(&mut self.scheduler, |_| false);
         self.armed = false;
         self.disposed = true;
         self.dirty = true;
@@ -1622,6 +1638,32 @@ impl TxEngine {
         }
     }
 
+    /// Begins a reading diagnostic request of an approved script. The script
+    /// gets every result, also a refusal, through the request itself.
+    pub(crate) fn begin_script_uds(
+        &mut self,
+        owner: ScriptOwner,
+        request: ScriptUds,
+        now: Duration,
+    ) {
+        self.now = self.now.max(now);
+        let route = canexus_plugin_uds::Route {
+            channel: owner.channel,
+            request: request.request_id,
+            response: request.response_id,
+        };
+        let problem = self
+            .diagnostic_problem(owner.channel, request.fd)
+            .or_else(|| {
+                (self.uds.uses(route) || self.script_uds.uses(route))
+                    .then(|| "Another request to this ECU is still running".into())
+            });
+        match problem {
+            Some(reason) => request.reply.fail(reason),
+            None => self.script_uds.begin(owner, route, request, self.now),
+        }
+    }
+
     fn start_script(
         &mut self,
         channel: ChannelId,
@@ -1653,7 +1695,7 @@ impl TxEngine {
     /// Whether scripts have cyclic messages here.
     #[must_use]
     pub fn has_script_jobs(&self) -> bool {
-        !self.script_jobs.is_empty()
+        !self.script_jobs.is_empty() || !self.script_uds.is_empty()
     }
 
     /// Applies new payloads and stop requests of scripts, and withdraws every
@@ -1661,7 +1703,7 @@ impl TxEngine {
     /// worker pass before frames are taken from the scheduler.
     pub fn reconcile_scripts(&mut self, approved: impl Fn(ScriptOwner) -> bool, now: Duration) {
         self.now = self.now.max(now);
-        let mut withdrawn = false;
+        let mut withdrawn = self.script_uds.withdraw(&mut self.scheduler, &approved);
         for (job, entry) in std::mem::take(&mut self.script_jobs) {
             if !self.scheduler.has_job_work(job) {
                 entry.lease.finished();
@@ -1820,6 +1862,7 @@ impl TxEngine {
         self.canopen.cancel(&mut self.scheduler);
         self.uds
             .cancel(&mut self.scheduler, "Stopped by the user", self.now);
+        self.script_uds.withdraw(&mut self.scheduler, |_| false);
         self.j1939
             .cancel(&mut self.scheduler, "Stopped by the user");
         // Sequences first, so none can start another send after the stop.
@@ -1924,6 +1967,7 @@ impl TxEngine {
             for event in events {
                 self.nmt.event(&event);
                 self.uds.event(&event, &mut self.scheduler, self.now);
+                self.script_uds.event(&event, self.now);
                 self.j1939.event(&event);
                 if let Some(runtime) = &mut self.interactive {
                     runtime.observe(&event, LATE_TOLERANCE);
@@ -1933,6 +1977,7 @@ impl TxEngine {
         }
         self.nmt.reconcile(&self.scheduler);
         self.uds.reconcile(&mut self.scheduler, self.now);
+        self.script_uds.reconcile(&mut self.scheduler);
         self.j1939.reconcile(&self.scheduler);
         if let Some(runtime) = &mut self.interactive {
             runtime.reconcile(&self.scheduler);
@@ -2312,7 +2357,7 @@ pub(crate) mod tests {
         assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
     }
 
-    fn script_owner(channel: u32) -> ScriptOwner {
+    pub(super) fn script_owner(channel: u32) -> ScriptOwner {
         use canexus_core::{
             app_service::{AppService, Origin},
             ingest::{BatchBudget, IngestConfig},
