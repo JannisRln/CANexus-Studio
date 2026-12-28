@@ -709,7 +709,8 @@ if not wake.start(repeat=3).join():
 - Nothing is sent before `start()`. The same sequence can be started again after its end.
 - `expect` counts received messages from its own step on. Without one within `timeout_ms`
   the sequence fails; `error` names the step.
-- `join()` waits for the end; `stop()`, Stop all, disarm, the end of the script and the
+- A sequence needs its script: `join()` waits for the end, `canexus.run()` without handlers
+  keeps the script running. `stop()`, Stop all, disarm, the end of the script and the
   end of the measurement end a sequence. "finished" means that every frame was handed to
   the adapter.
 - A repeated sequence needs a wait or an expected message. A long burst continues when the

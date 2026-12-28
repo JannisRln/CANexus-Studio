@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-039 — Parameters of UDS services in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b9f120ff`; PR opened with this change. Owned scope: `canexus-plugin-uds/src/names.rs`. REQ-DIAG-004.
+- Implemented: the names in the Trace say what a service does: session and reset type, seed or key, start, stop or results of a routine with its identifier, block counter, address and size of memory requests, longest block of a download, communication and DTC settings, kind of input/output control and file transfer. Unknown sub-functions appear as numbers; incomplete ranges in a first frame are left out. `canexus.run()` without handlers now also keeps a script with a started `SendSequence` running, as for `send_cyclic` (DEV-042, REQ-SCR-029).
+- Tests: requests and answers of each kind, missing and impossible parts, every name fits the Trace column.
+- Test repair: `results_stay_visible_while_the_next_ones_load` failed when other tests used both search workers; holding them reproduced it. The test now waits for a free worker and checks the list in every frame until then.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3462 passed, 0 failed, 76 ignored; Python tests; script tests with real Python. Virtual session under Xvfb (light): a script repeats a sequence of eleven requests, the Trace shows their parameters; two long names are cut at the default column width.
+- Remaining: SecurityAccess UI (owner decision); real ECU; native Windows check.
+
 ## DEV-042 — Send sequences for scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `79edbdf3`; PR opened with this change. Owned scope: `script_ipc/sequence.rs`, `send_engine/script_sequences.rs`, script SDK, search words of the command palette. REQ-SCR-006, REQ-SCR-029, REQ-UX-024, DEV-DEC-117.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `79edbdf3`; PR #624, merged as `b9f120ff` with 15 of 15 checks passed on `ac0988cc`, including both native desktop jobs. Owned scope: `script_ipc/sequence.rs`, `send_engine/script_sequences.rs`, script SDK, search words of the command palette. REQ-SCR-006, REQ-SCR-029, REQ-UX-024, DEV-DEC-117.
 - Implemented: `canexus.SendSequence` runs sending, waiting and expecting messages on the transmit engine. Waits of all sequences, also those of the panels, end on time instead of on a 10 ms grid. The command palette finds panels by terms such as "uds", "sdo", "dm1" or "python".
 - Tests: times, end, failure and refusal; stop by the script, lost approval and Stop all; 16 bursts at once; a real script against the simulated ECU; palette search.
 - Test repair: the Windows workspace job of main at `f1ecb61c` failed in `script_frames_need_their_own_live_approval` (4 frames instead of 3). The frame was sent before the stop and shown after it, because the capture thread was held up; an added pause of 150 ms reproduced it every time. The test now waits for a marker frame instead of a fixed time and passes with the same pause.

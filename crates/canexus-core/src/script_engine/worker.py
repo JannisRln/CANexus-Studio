@@ -608,6 +608,7 @@ class SendSequence:
         if type(repeat) is not int or not 1 <= repeat <= 10001:
             raise ValueError("repeat must be 1..10001")
         _call("sequence_start", {"job": self._job, "repeat": repeat})
+        _events.keep_alive = True
         return self
 
     def stop(self):
@@ -1337,7 +1338,7 @@ class _EventRegistry:
                  watch_objects=None):
         self._handlers = []
         self._running = False
-        # Cyclic messages end with the script, so run() may only wait.
+        # Cyclic messages and sequences end with the script, so run() may only wait.
         self.keep_alive = False
         # Host queries that let handlers without a channel observe all of them.
         self._list_channels = list_channels
@@ -1359,7 +1360,7 @@ class _EventRegistry:
         """Explicit frame callbacks without a channel receive every channel."""
         events = ("on_frame", "on_signal", "on_batch", "on_timer", "cache")
         if self.keep_alive and all(kwargs.get(name) is None for name in events):
-            # Nothing to receive: only the cyclic messages need the script.
+            # Nothing to receive: only what the host sends needs the script.
             def idle():
                 pass
 
