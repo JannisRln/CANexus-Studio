@@ -104,7 +104,9 @@ const XCP: &[Setting<'static>] = &[
 
 /// `live` reads from the ECU again and again.
 const XCP_ARRAY: &[Setting<'static>] = &[
+    Setting::project("column_axis", Shape::Atomic, "Axes"),
     Setting::project("array", Shape::Atomic, "Array"),
+    Setting::project("row_axis", Shape::Atomic, "Axes"),
     Setting::project("live", Shape::Value, "Periodic reading"),
     Setting::personal("columns", "Values per row"),
     Setting::personal("hex", "Number format"),

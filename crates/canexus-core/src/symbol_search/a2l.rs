@@ -1,16 +1,17 @@
 //! A2L (ASAM MCD-2 MC) display text and ECU identity, parsed with `a2lfile`.
 //!
 //! Only long identifiers, the `MOD_PAR` EPK, the XCP event channels
-//! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) and the limits of
-//! parameters are extracted.
+//! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) and the limits,
+//! conversions and axes of parameters are extracted.
 //! A2L addresses are never a binding source: symbols are always resolved
 //! from the ELF.
 
 use std::path::Path;
 
 use a2lfile::{
-    A2lObjectName, AxisDescrAttribute, Characteristic, CharacteristicType, CompuMethod,
-    ConversionType, GenericIfData, Module,
+    A2lObjectName, AxisDescr, AxisDescrAttribute, AxisPts, Characteristic, CharacteristicType,
+    CompuMethod, ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Module, PhysUnit,
+    SymbolLink,
 };
 
 /// Largest accepted A2L file (including resolved `/include` files are not
@@ -78,7 +79,7 @@ pub struct Scale {
     pub unit: String,
 }
 
-/// Limits and conversion of one CHARACTERISTIC.
+/// Limits, conversion and axes of one CHARACTERISTIC or AXIS_PTS.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
     pub name: String,
@@ -88,6 +89,10 @@ pub struct Parameter {
     pub limits: Result<(f64, f64), NoLimits>,
     /// `None` if the whole stored value has no linear conversion.
     pub scale: Option<Scale>,
+    /// Variables with the points of the columns and of the rows, for a curve
+    /// or map with common axes. Columns and rows are those of the declaration
+    /// `map[rows][columns]`.
+    pub axes: [Option<String>; 2],
 }
 
 /// Facts the Studio takes from one A2L file.
@@ -100,7 +105,8 @@ pub struct A2l {
     pub epk: Option<Epk>,
     /// XCP event channels of every module, unique by number, in file order.
     pub events: Vec<Event>,
-    /// Limits and conversion of every CHARACTERISTIC, in module order.
+    /// Limits, conversion and axes of every CHARACTERISTIC and AXIS_PTS, in
+    /// module order.
     pub parameters: Vec<Parameter>,
 }
 
@@ -161,17 +167,22 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
         result
             .parameters
             .extend(module.characteristic.iter().map(|item| {
-                Parameter {
-                    name: item.get_name().to_owned(),
-                    symbol: item
-                        .symbol_link
-                        .as_ref()
-                        .filter(|link| link.offset == 0 && link.symbol_name.len() <= MAX_NAME)
-                        .map(|link| link.symbol_name.clone()),
-                    limits: stored_limits(module, item),
-                    scale: scale(module, item),
-                }
+                parameter(
+                    module,
+                    item.get_name(),
+                    item.symbol_link.as_ref(),
+                    item.into(),
+                )
+                .with_axes(axes(module, item))
             }));
+        result.parameters.extend(module.axis_pts.iter().map(|item| {
+            parameter(
+                module,
+                item.get_name(),
+                item.symbol_link.as_ref(),
+                item.into(),
+            )
+        }));
         for if_data in &module.if_data {
             if let Some(items) = &if_data.ifdata_items {
                 collect_events(items, &mut result.events)?;
@@ -190,36 +201,129 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
     Ok(result)
 }
 
-/// Whether the variable holds only values that have the limits and the
-/// conversion of the parameter.
-fn values_alone(item: &Characteristic) -> bool {
-    let alone = match item.characteristic_type {
-        CharacteristicType::Value | CharacteristicType::ValBlk => true,
-        CharacteristicType::Ascii => false,
-        // Other axes lie between the values.
-        _ => item.axis_descr.iter().all(|axis| {
-            matches!(
-                axis.attribute,
-                AxisDescrAttribute::ComAxis | AxisDescrAttribute::FixAxis
-            )
-        }),
+/// What the file says about the values of a variable.
+struct Values<'a> {
+    /// It holds only values that have these limits and this conversion.
+    alone: bool,
+    conversion: &'a str,
+    unit: Option<&'a PhysUnit>,
+    limits: (f64, f64),
+}
+
+impl<'a> From<&'a Characteristic> for Values<'a> {
+    fn from(item: &'a Characteristic) -> Self {
+        let alone = match item.characteristic_type {
+            CharacteristicType::Value | CharacteristicType::ValBlk => true,
+            CharacteristicType::Ascii => false,
+            // Other axes lie between the values.
+            _ => item.axis_descr.iter().all(|axis| {
+                matches!(
+                    axis.attribute,
+                    AxisDescrAttribute::ComAxis | AxisDescrAttribute::FixAxis
+                )
+            }),
+        };
+        Self {
+            alone: alone && item.bit_mask.is_none(),
+            conversion: &item.conversion,
+            unit: item.phys_unit.as_ref(),
+            limits: (item.lower_limit, item.upper_limit),
+        }
+    }
+}
+
+impl<'a> From<&'a AxisPts> for Values<'a> {
+    fn from(item: &'a AxisPts) -> Self {
+        Self {
+            alone: !differences(item.deposit.as_ref()),
+            conversion: &item.conversion,
+            unit: item.phys_unit.as_ref(),
+            limits: (item.lower_limit, item.upper_limit),
+        }
+    }
+}
+
+/// Whether an axis holds the distances of its points.
+fn differences(deposit: Option<&Deposit>) -> bool {
+    deposit.is_some_and(|deposit| deposit.mode == DepositMode::Difference)
+}
+
+/// The variable a link names, if the object starts there.
+fn start_of(link: Option<&SymbolLink>) -> Option<&str> {
+    link.filter(|link| link.offset == 0 && link.symbol_name.len() <= MAX_NAME)
+        .map(|link| link.symbol_name.as_str())
+}
+
+fn parameter(
+    module: &Module,
+    name: &str,
+    link: Option<&SymbolLink>,
+    values: Values<'_>,
+) -> Parameter {
+    Parameter {
+        name: name.to_owned(),
+        symbol: start_of(link).map(str::to_owned),
+        limits: stored_limits(module, &values),
+        scale: scale(module, &values),
+        axes: [None, None],
+    }
+}
+
+impl Parameter {
+    fn with_axes(self, axes: [Option<String>; 2]) -> Self {
+        Self { axes, ..self }
+    }
+}
+
+/// The variables of the common axes, for the columns and rows of the array.
+fn axes(module: &Module, item: &Characteristic) -> [Option<String>; 2] {
+    let variable = |axis: Option<&AxisDescr>| {
+        let axis = axis.filter(|axis| axis.attribute == AxisDescrAttribute::ComAxis)?;
+        let points = module
+            .axis_pts
+            .get(&axis.axis_pts_ref.as_ref()?.axis_points)?;
+        let absolute = !differences(axis.deposit.as_ref()) && !differences(points.deposit.as_ref());
+        absolute.then(|| {
+            start_of(points.symbol_link.as_ref())
+                .unwrap_or(points.get_name())
+                .to_owned()
+        })
     };
-    alone && item.bit_mask.is_none()
+    let x = || variable(item.axis_descr.first());
+    let y = || variable(item.axis_descr.get(1));
+    match item.characteristic_type {
+        CharacteristicType::Curve => [x(), None],
+        CharacteristicType::Map => {
+            let order = module
+                .record_layout
+                .get(&item.deposit)
+                .and_then(|layout| layout.fnc_values.as_ref())
+                .map(|values| values.index_mode);
+            match order {
+                // The next value is that of the next x.
+                Some(IndexMode::RowDir) => [x(), y()],
+                // The next value is that of the next y.
+                Some(IndexMode::ColumnDir) => [y(), x()],
+                _ => [None, None],
+            }
+        }
+        _ => [None, None],
+    }
 }
 
 /// Factor and offset from the physical to the stored value.
-fn conversion(module: &Module, item: &Characteristic) -> Option<(f64, f64)> {
-    if item.conversion == "NO_COMPU_METHOD" {
+fn conversion(module: &Module, name: &str) -> Option<(f64, f64)> {
+    if name == "NO_COMPU_METHOD" {
         return Some((1.0, 0.0));
     }
-    to_stored(module.compu_method.get(&item.conversion)?)
+    to_stored(module.compu_method.get(name)?)
 }
 
-fn scale(module: &Module, item: &Characteristic) -> Option<Scale> {
-    if !values_alone(item) {
+fn scale(module: &Module, values: &Values<'_>) -> Option<Scale> {
+    if !values.alone {
         return None;
     }
-    let method = module.compu_method.get(&item.conversion);
+    let method = module.compu_method.get(values.conversion);
     let (factor, offset) = match method {
         // The numbers of the file, not twice the reciprocal of them.
         Some(method) if method.conversion_type == ConversionType::Linear => {
@@ -228,14 +332,13 @@ fn scale(module: &Module, item: &Characteristic) -> Option<Scale> {
             (coeffs.a, coeffs.b)
         }
         _ => {
-            let (scale, offset) = conversion(module, item)?;
+            let (scale, offset) = conversion(module, values.conversion)?;
             // No negative zero.
             (1.0 / scale, 0.0 - offset / scale)
         }
     };
-    let unit = item
-        .phys_unit
-        .as_ref()
+    let unit = values
+        .unit
         .map(|own| own.unit.as_str())
         .or(method.map(|method| method.unit.as_str()))
         .unwrap_or_default()
@@ -249,15 +352,15 @@ fn scale(module: &Module, item: &Characteristic) -> Option<Scale> {
 
 /// The limits of a parameter as stored values. The file gives them for the
 /// physical value.
-fn stored_limits(module: &Module, item: &Characteristic) -> Result<(f64, f64), NoLimits> {
-    if !values_alone(item) {
+fn stored_limits(module: &Module, values: &Values<'_>) -> Result<(f64, f64), NoLimits> {
+    if !values.alone {
         return Err(NoLimits::Meaning);
     }
-    let (lower, upper) = (item.lower_limit, item.upper_limit);
+    let (lower, upper) = values.limits;
     if !(lower.is_finite() && upper.is_finite() && lower <= upper) || (lower, upper) == (0.0, 0.0) {
         return Err(NoLimits::None);
     }
-    let (scale, offset) = conversion(module, item).ok_or(NoLimits::Conversion)?;
+    let (scale, offset) = conversion(module, values.conversion).ok_or(NoLimits::Conversion)?;
     let stored = |value: f64| {
         let value = value * scale + offset;
         // 100 with a factor of 0.1 is 1000, not 999.999...
@@ -558,6 +661,89 @@ mod tests {
         );
         assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
         assert_eq!(parameters[2].symbol, None, "somewhere inside the variable");
+    }
+
+    #[test]
+    fn axes_belong_to_the_declared_columns_and_rows() {
+        let text = r#"ASAP2_VERSION 1 71
+/begin PROJECT p ""
+  /begin MODULE m ""
+    /begin COMPU_METHOD speed "" LINEAR "%5.1" "rpm" COEFFS_LINEAR 0.25 0 /end COMPU_METHOD
+    /begin RECORD_LAYOUT rows FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin RECORD_LAYOUT columns FNC_VALUES 1 UWORD COLUMN_DIR DIRECT /end RECORD_LAYOUT
+    /begin RECORD_LAYOUT mixed FNC_VALUES 1 UWORD ALTERNATE_WITH_X DIRECT /end RECORD_LAYOUT
+    /begin AXIS_PTS n "" 0 NO_INPUT_QUANTITY a 0 speed 8 0 8000
+      SYMBOL_LINK "cal.speed_axis" 0 /end AXIS_PTS
+    /begin AXIS_PTS load "" 0 NO_INPUT_QUANTITY a 0 NO_COMPU_METHOD 6 0 100 /end AXIS_PTS
+    /begin AXIS_PTS steps "" 0 NO_INPUT_QUANTITY a 0 NO_COMPU_METHOD 6 0 100
+      DEPOSIT DIFFERENCE /end AXIS_PTS
+    MAPS
+  /end MODULE
+/end PROJECT
+"#;
+        let item = |name: &str, kind: &str, layout: &str, axes: &[&str]| {
+            let axes: String = axes
+                .iter()
+                .map(|axis| match *axis {
+                    "fixed" => "/begin AXIS_DESCR FIX_AXIS q NO_COMPU_METHOD 6 0 9 \
+                         FIX_AXIS_PAR 0 1 6 /end AXIS_DESCR\n"
+                        .to_owned(),
+                    name => format!(
+                        "/begin AXIS_DESCR COM_AXIS q NO_COMPU_METHOD 6 0 9 \
+                         AXIS_PTS_REF {name} /end AXIS_DESCR\n"
+                    ),
+                })
+                .collect();
+            format!(
+                "/begin CHARACTERISTIC {name} \"\" {kind} 0 {layout} 0 NO_COMPU_METHOD 0 9\n\
+                 {axes}/end CHARACTERISTIC\n"
+            )
+        };
+        let maps = [
+            item("by_row", "MAP", "rows", &["n", "load"]),
+            item("by_column", "MAP", "columns", &["n", "load"]),
+            item("between", "MAP", "mixed", &["n", "load"]),
+            item("unknown", "MAP", "missing", &["n", "load"]),
+            item("curve", "CURVE", "columns", &["load"]),
+            item("half", "MAP", "rows", &["fixed", "load"]),
+            item("lost", "CURVE", "rows", &["missing"]),
+            item("distances", "CURVE", "rows", &["steps"]),
+            item("block", "VAL_BLK", "rows", &[]),
+        ]
+        .concat();
+        let parameters = parse(&text.replace("MAPS", &maps)).unwrap().parameters;
+        let found: Vec<_> = parameters
+            .iter()
+            .map(|item| {
+                let [columns, rows] = &item.axes;
+                (item.name.as_str(), columns.as_deref(), rows.as_deref())
+            })
+            .collect();
+        let speed = Some("cal.speed_axis");
+        let load = Some("load");
+        assert_eq!(
+            found,
+            [
+                ("by_row", speed, load),
+                ("by_column", load, speed),
+                ("between", None, None),
+                ("unknown", None, None),
+                ("curve", load, None),
+                ("half", None, load),
+                ("lost", None, None),
+                ("distances", None, None),
+                ("block", None, None),
+                ("n", None, None),
+                ("load", None, None),
+                ("steps", None, None),
+            ]
+        );
+        // An axis has limits and a conversion like a parameter.
+        assert_eq!(parameters[9].limits, Ok((0.0, 32_000.0)));
+        assert_eq!(parameters[9].symbol.as_deref(), speed);
+        let scale = parameters[9].scale.as_ref().unwrap();
+        assert_eq!((scale.factor, scale.unit.as_str()), (0.25, "rpm"));
+        assert_eq!(parameters[11].limits, Err(NoLimits::Meaning));
     }
 
     #[test]

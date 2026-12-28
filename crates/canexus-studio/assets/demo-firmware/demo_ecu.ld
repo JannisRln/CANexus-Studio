@@ -9,5 +9,6 @@ SECTIONS {
   .bss : { *(.bss*) *(COMMON) } > DSPR
   .cal : { *(.cal*) } > DSPR AT > PFLASH
   .ptr : { *(.ptr*) } > DSPR AT > PFLASH
+  .axis : { *(.axis*) } > DSPR AT > PFLASH
   /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.comment) }
 }

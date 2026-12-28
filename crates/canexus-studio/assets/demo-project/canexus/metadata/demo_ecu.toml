@@ -10,3 +10,10 @@ max = 120.0
 [metadata."cal_ignition_map_ddeg"]
 min = -100.0
 max = 450.0
+
+# Axes of the calibration arrays.
+[metadata."cal_speed_axis_rpm"]
+unit = "rpm"
+
+[metadata."cal_load_axis_pct"]
+unit = "%"

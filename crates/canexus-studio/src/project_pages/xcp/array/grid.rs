@@ -11,7 +11,10 @@ use canexus_studio::design_system::{
 use eframe::egui;
 
 use super::super::blocks::{self, Block, ElementLimits};
-use super::values;
+use super::{
+    axes::{self, Axis},
+    values,
+};
 
 /// Most columns of the automatic layout.
 pub(super) const MAX_COLUMNS: u32 = 1024;
@@ -161,6 +164,27 @@ pub(super) struct Content<'a> {
     pub(super) limits: &'a ElementLimits,
     /// Values of the chosen parameter set.
     pub(super) reference: Option<&'a super::Cells>,
+    /// Axis of the columns and of the rows.
+    pub(super) columns: Option<&'a Axis>,
+    pub(super) rows: Option<&'a Axis>,
+}
+
+impl Content<'_> {
+    /// The points of an element, for example `speed 2000 rpm, load 40 %`.
+    pub(super) fn at_axes(&self, index: u32) -> Option<String> {
+        let (row, column) = self.shape.place(index);
+        let points: Vec<_> = [(self.columns, column), (self.rows, row)]
+            .into_iter()
+            .filter_map(|(axis, at)| axis?.describe(at))
+            .collect();
+        (!points.is_empty()).then(|| points.join(", "))
+    }
+
+    fn row_header(&self, row: u32) -> String {
+        self.rows
+            .and_then(|axis| axis.point(row, axes::POINT))
+            .unwrap_or_else(|| self.shape.row_label(row, self.dimensions))
+    }
 }
 
 const ARROWS: egui::EventFilter = egui::EventFilter {
@@ -187,7 +211,10 @@ impl Grid {
             .size()
             .x;
         let characters = values::width(content.kind, content.hex);
-        let header = shape.row_label(shape.rows().saturating_sub(1), content.dimensions);
+        let header = content
+            .rows
+            .map_or(0, Axis::width)
+            .max(content.row_header(shape.rows().saturating_sub(1)).len());
         // Whole points keep the lines between the cells equally sharp.
         let metrics = Metrics {
             cell: egui::vec2(
@@ -195,7 +222,7 @@ impl Grid {
                 ui.spacing().interact_size.y.max(22.0),
             ),
             header: egui::vec2(
-                (digit * header.len().max(4) as f32 + 14.0).ceil(),
+                (digit * header.max(4) as f32 + 14.0).ceil(),
                 ui.spacing().interact_size.y.max(20.0),
             ),
             characters,
@@ -338,6 +365,9 @@ impl Grid {
                         blocks::subscript(index, content.dimensions),
                         shown.map_or_else(|| "not read".to_owned(), |value| value.to_string()),
                     );
+                    if let Some(at) = content.at_axes(index) {
+                        name.push_str(&format!(" at {at}"));
+                    }
                     if draft.is_some() {
                         name.push_str(", new value");
                     }
@@ -442,11 +472,7 @@ impl Grid {
                 egui::vec2(metrics.header.x, metrics.cell.y),
             );
             let marked = (marked_rows[0]..=marked_rows[1]).contains(&row);
-            paint(
-                rect,
-                &content.shape.row_label(row, content.dimensions),
-                marked,
-            );
+            paint(rect, &content.row_header(row), marked);
         }
         for column in columns {
             let cell = metrics.cell_rect(origin, 0, column);
@@ -456,7 +482,14 @@ impl Grid {
             );
             let marked = (marked_columns[0]..=marked_columns[1]).contains(&column);
             let sign = if content.shape.natural { "" } else { "+" };
-            paint(rect, &format!("{sign}{column}"), marked);
+            let point = content
+                .columns
+                .and_then(|axis| axis.point(column, metrics.characters.max(5)));
+            paint(
+                rect,
+                &point.unwrap_or_else(|| format!("{sign}{column}")),
+                marked,
+            );
         }
         paint(
             egui::Rect::from_min_size(visible.min, metrics.header),
@@ -913,6 +946,8 @@ mod tests {
                 heat: true,
                 limits: &limits,
                 reference: None,
+                columns: None,
+                rows: None,
             };
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

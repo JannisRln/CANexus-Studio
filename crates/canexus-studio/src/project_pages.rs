@@ -2918,13 +2918,15 @@ impl ProjectPages {
         shown
             .into_iter()
             .chain(hidden)
-            .filter_map(|widget| match open.get(widget.id.as_str()) {
+            .flat_map(|widget| match open.get(widget.id.as_str()) {
                 Some(Binding {
                     view: View::XcpArray(view),
                     ..
                 }) => view.shown(),
-                Some(_) => None,
-                None => decode::<ArrayView>(&widget.configuration).ok()?.shown(),
+                Some(_) => Vec::new(),
+                None => decode::<ArrayView>(&widget.configuration)
+                    .map(|view| view.shown())
+                    .unwrap_or_default(),
             })
             .collect()
     }
