@@ -105,6 +105,7 @@ mod xcp_commands;
 #[path = "project_pages/xcp/tests/fixture.rs"]
 mod xcp_fixture;
 mod xcp_names;
+mod xcp_symbols;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{
@@ -7034,7 +7035,7 @@ impl App {
             }
         }
         // Shown signals follow a changed XCP route of their ECU.
-        let routes = project_pages::Routes::load(self.project.open_project());
+        let routes = project_pages::Routes::load(&self.project, ctx);
         self.signals.follow_routes(&routes);
         // The Trace names the XCP frames of these ECUs.
         for trace in [&mut self.trace, &mut self.comparison_trace]

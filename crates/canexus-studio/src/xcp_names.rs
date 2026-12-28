@@ -15,7 +15,10 @@ use canexus_core::{
     protocol_plugin::{builtin::Xcp, ProtocolPlugin},
 };
 
-use crate::xcp_commands::{self, Connections};
+use crate::{
+    xcp_commands::{self, Connections},
+    xcp_symbols::Symbols,
+};
 
 /// XCP on CAN route of one project ECU.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,6 +27,8 @@ pub(crate) struct Route {
     pub(crate) channel: ChannelId,
     pub(crate) master: CanId,
     pub(crate) slave: CanId,
+    /// Variables behind the addresses in its commands.
+    pub(crate) symbols: Symbols,
 }
 
 /// Routes of all project ECUs, shared by views and background queries.
@@ -41,6 +46,19 @@ impl Deref for XcpNames {
 impl FromIterator<Route> for XcpNames {
     fn from_iter<T: IntoIterator<Item = Route>>(routes: T) -> Self {
         Self(routes.into_iter().collect())
+    }
+}
+
+impl XcpNames {
+    /// The routes alone, for queries that do not depend on the variables.
+    pub(crate) fn without_symbols(&self) -> Self {
+        self.iter()
+            .cloned()
+            .map(|route| Route {
+                symbols: Symbols::default(),
+                ..route
+            })
+            .collect()
     }
 }
 
@@ -78,9 +96,9 @@ impl<'a> Observer<'a> for XcpObserver<'a> {
             .connections
             .and_then(|connections| connections.layout(route, event));
         if command {
-            xcp_commands::parameters(event.value.data(), layout)
+            xcp_commands::parameters(event.value.data(), layout, &route.symbols)
         } else {
-            xcp_commands::answer(self.connections?, event, layout)
+            xcp_commands::answer(self.connections?, event, layout, &route.symbols)
         }
     }
 }
@@ -250,6 +268,7 @@ pub(crate) mod tests {
             channel: ChannelId::new(0),
             master: CanId::standard(0x7f0).unwrap(),
             slave: CanId::standard(0x7f1).unwrap(),
+            symbols: Symbols::default(),
         }]
         .into_iter()
         .collect()

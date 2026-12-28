@@ -9,9 +9,9 @@ use canexus_signal_engine::fixture::{
 };
 use canexus_signal_engine::oracle::{exhaustive, Reference};
 use canexus_signal_engine::{
-    persist, Access, Annotation, AnnotationsBuilder, CancellationToken, CandidateSource,
-    EngineError, SearchEngine, SearchFields, SearchMode, SearchOptions, SearchQuery, SignalIndex,
-    TreeRequest, TypeCategory,
+    persist, Access, AddressMap, Annotation, AnnotationsBuilder, CancellationToken,
+    CandidateSource, EngineError, SearchEngine, SearchFields, SearchMode, SearchOptions,
+    SearchQuery, SignalIndex, TreeRequest, TypeCategory,
 };
 use common::{build, rich_fixture};
 use std::collections::BTreeSet;
@@ -100,6 +100,57 @@ fn ordinals_paths_children_and_lookup_round_trip() {
     let stats = index.statistics();
     assert!(stats.templates < 60, "{stats:?}");
     assert!(stats.materialized_path_bytes_estimate > stats.string_bytes as u128);
+}
+
+#[test]
+fn addresses_lead_to_the_innermost_signal() {
+    let mut fixture = rich_fixture();
+    let word = fixture.base("uint32_t", 4, encoding::UNSIGNED);
+    let late = fixture.unit("late.c");
+    // Removed by the linker, two names for one place, and one variable that
+    // two units describe.
+    fixture.variable(late, "removed", word, Some(0));
+    fixture.variable(late, "left", word, Some(0x5000));
+    fixture.variable(late, "right", word, Some(0x5000));
+    fixture.variable(late, "shared", word, Some(0x5100));
+    let other = fixture.unit("other.c");
+    fixture.variable(other, "shared", word, Some(0x5100));
+    let index = Arc::new(build(&fixture));
+    let map = AddressMap::new(index.clone());
+    let found = |address: u64, length: u64| {
+        map.find(address, length).map(|found| {
+            let path = index.path(found.id).unwrap();
+            (path, found.offset, found.beyond)
+        })
+    };
+    let at = |path: &str, offset, beyond| Some((path.to_owned(), offset, beyond));
+    // Every value with a place of its own is found by its first byte.
+    for path in [
+        "engineRpm",
+        "ctrl::engineRpm",
+        "car.wheels[2].speed",
+        "car.grid[1][2]",
+        "car.nested[1][2]",
+        "car.rpm",
+        "fleet[299].pressure",
+    ] {
+        let meta = index.metadata(index.find_path(path)[0]).unwrap();
+        let (address, size) = (meta.address.unwrap(), meta.byte_size.unwrap());
+        assert_eq!(found(address, size), at(path, 0, false));
+        assert_eq!(found(address + size - 1, 1), at(path, size - 1, false));
+    }
+    assert_eq!(found(0x1014, 10), at("car.wheels[2]", 0, false));
+    assert_eq!(found(0x1014, 11), at("car.wheels", 20, false));
+    // Parts of a union share their bytes.
+    let raw = index.metadata(index.find_path("car.raw")[0]).unwrap();
+    assert_eq!(found(raw.address.unwrap(), 2), at("car.raw", 0, false));
+    // More than the variable, between variables, and unclear places.
+    assert_eq!(found(0x2000, 8), at("engineRpm", 0, true));
+    assert_eq!(found(0x2002, 1), None);
+    assert_eq!(found(u64::MAX, 4), None);
+    assert_eq!(found(0, 4), None);
+    assert_eq!(found(0x5000, 4), None);
+    assert_eq!(found(0x5100, 4), at("shared", 0, false));
 }
 
 fn queries() -> Vec<(&'static str, SearchMode)> {

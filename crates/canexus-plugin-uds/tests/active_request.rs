@@ -275,8 +275,28 @@ fn silence_is_a_timeout_and_a_missing_echo_is_named() {
     let mut active = bench.begin(read(&[0xf190]), &Authorization::read_only());
     active.poll(bench.now).unwrap();
     active.confirm(bench.now);
-    active.poll(bench.now + ms(500));
+    active.poll(bench.now + ms(999));
+    assert!(active.report().is_none());
+    active.poll(bench.now + ms(1000));
     assert_eq!(active.into_report().unwrap().result, Err(Failure::NotOnBus));
+}
+
+#[test]
+fn the_response_time_starts_with_a_late_echo() {
+    let mut bench = Bench::new(config());
+    let mut active = bench.begin(read(&[0x0100]), &Authorization::read_only());
+    let frame = active.poll(bench.now).unwrap();
+    active.confirm(bench.now);
+    // The capture delivers the request 700 ms later; the timeout is 500 ms.
+    bench.now += ms(700);
+    assert_eq!(active.poll(bench.now), None);
+    let echo = bench.event(EventDirection::Tx, frame);
+    active.observe(&echo, bench.now);
+    active.poll(bench.now + ms(499));
+    assert!(active.report().is_none());
+    active.poll(bench.now + ms(500));
+    let result = active.into_report().unwrap().result;
+    assert_eq!(result, Err(Failure::Uds(UdsError::P2Timeout)));
 }
 
 #[test]

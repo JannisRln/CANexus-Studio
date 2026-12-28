@@ -2,7 +2,7 @@
 
 ## DEV-029 / DEV-025 — Personal view and declared settings, ADR-015 stages 1 and 2 (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner approval of ADR-015: start with stages 1 and 2); branch `claude/friendly-brahmagupta-b227f5`; no PR yet. Owned scope: `canexus-project` (`contract.rs`, `places.rs`, `personal.rs`, `personal_files.rs`, `merge_test.rs`, `widget_payload.rs`), Studio `project_pages/contracts.rs`, `project_pages/personal.rs`, personal store in `project_ui.rs`. REQ-GIT-016, REQ-GIT-018, REQ-GIT-020 and REQ-GIT-021 (built-in widgets), DEV-DEC-129.
+- In Progress; owner/session: Claude Code session (owner approval of ADR-015: start with stages 1 and 2); branch `claude/friendly-brahmagupta-b227f5`; PR #639. Owned scope: `canexus-project` (`contract.rs`, `places.rs`, `personal.rs`, `personal_files.rs`, `merge_test.rs`, `widget_payload.rs`), Studio `project_pages/contracts.rs`, `project_pages/personal.rs`, personal store in `project_ui.rs`. REQ-GIT-016, REQ-GIT-018, REQ-GIT-020 and REQ-GIT-021 (built-in widgets), DEV-DEC-129.
 - Implemented: own layout, columns, sorting and filters are kept in `canexus/local` and never change a project file; **Save view as project default** with a list of the changes; reset for a page and a widget ([rules](DEV-029-modular-page-storage.md#personal-view-2026-12-28)).
 - Corrected: settings of an open Trace or plot were not replaced when edits of someone else were merged into the page.
 - Tests: 1500 random layouts divide into project and personal part and show the same again; 1000 personal views on a default changed meanwhile; foreign and unreadable files; read-only project; all 26 built-in widget kinds declare every setting and pass the merge test; a complete run in the application (change, restart, save, publish, reset).
@@ -12,16 +12,33 @@
 
 ## DEV-029 / DEV-025 — Project files that merge well (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; no PR yet. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-127, DEV-DEC-128.
+- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; PR #639. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-127, DEV-DEC-128.
 - Implemented: lasting names of dock nodes and insertion by name; one line per widget setting and per list entry, display settings saved with their signal, one line per DBC file and script ([rules](DEV-029-modular-page-storage.md#text-form-for-version-control-2026-12-28)). Two sessions on one checkout combine independent settings of a widget.
 - Corrected: saving `canexus.toml` changed Windows line endings, so that the whole file was shown as changed.
 - Tests: real Git branches with independent settings of one widget, added DBC files, one-line differences, Windows line endings, comments; a removed signal does not move the display settings of another one.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
 - Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) solves this with stage 3. Native Windows check.
 
+## DEV-039 — Response time of UDS requests on a busy host (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
+- Failure: the desktop job on Windows failed on main at `6f106d19` ([job](https://github.com/JannisRln/CANexus-Studio/actions/runs/52368367922/job/161977817395)). A script request with a timeout of 50 ms ended with "The request was not seen on the bus" instead of "The ECU did not answer in time".
+- Cause: the timeout started when the adapter had taken the request. If the capture delivered the sent frame later than that, the request counted as not on the bus.
+- Fixed: the timeout starts when the sent request is captured. The wait for it is the timeout of the request, but at least one second.
+- Evidence (Linux, local): Clippy; 3501 workspace tests passed, 81 ignored; a new test with an echo after 700 ms and a timeout of 500 ms. The Windows failure itself was not reproduced locally; the cause is derived from the log and the code.
+
+## DEV-025 — Variables in XCP commands of the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: the column Interpretation names the variable behind the address of an XCP command, for example `2 bytes from 0x70000000 (engine.engine_speed_rpm)`. The name comes from the ELF file of the ECU in the project.
+- The firmware is read in the background and only when a view shows such an address. It is released one minute after the last use. It starts only while no other firmware is read.
+- There is no name if several variables share the address, if the ECU has the address elsewhere (`[[daq.ranges]]`), or if the ECU does not count its addresses in bytes. A recording is named after the firmware the project has now, also if the ECU had another one then.
+- Evidence (Linux, local): Clippy; 3500 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with the demo ECU: `SHORT_UPLOAD` of the EPK and `WRITE_DAQ` of a measured variable. Not checked: a real ECU, a large firmware, native Windows use.
+- Remaining: names in DAQ data (the lists of the ECU are not followed); names from an A2L file alone.
+
 ## DEV-025 — Editing parameter sets without the ECU (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR opened with this change. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR #637, merged as `6f106d19` with 8 of 8 checks passed on `b69b558f`. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
 - Implemented: "Edit…" in the menu of the parameter sets changes single values, also cells of arrays, and leaves values out. Nothing is sent to the ECU.
 - A new value must fit the type it was saved as and the limits of the project. A converted value or one without a type cannot be edited; the dialog says why.
 - Evidence (Linux, local): Clippy; 3495 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme): wrong value, change, take back, remove and save, then the file compared. Not checked: native Windows use, light theme.

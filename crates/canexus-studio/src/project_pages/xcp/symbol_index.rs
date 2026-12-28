@@ -391,6 +391,11 @@ impl Index {
         self.engine.index()
     }
 
+    /// The signals without the debug information, which needs more memory.
+    pub(super) fn shared_signals(&self) -> Arc<SignalIndex> {
+        self.engine.index().clone()
+    }
+
     fn id(&self, ordinal: usize) -> SignalId {
         SignalId {
             generation: self.signals().generation(),
@@ -681,7 +686,11 @@ impl Index {
         })
     }
 
-    fn build(project: &LoadedProject, path: &str, progress: &Progress) -> Result<Self, String> {
+    pub(super) fn build(
+        project: &LoadedProject,
+        path: &str,
+        progress: &Progress,
+    ) -> Result<Self, String> {
         let resource = artifact_index(project, path)
             .ok_or("ELF resource is missing or ambiguous. Reload the project.")?;
         let artifact = ElfArtifact::load(project, resource, MAX_ELF_BYTES)

@@ -33,6 +33,9 @@ const PADDING: Padding = Padding::Eight(0xcc);
 /// (N_Cr) plus the delivery latency of a capture host.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(1);
 const CONSECUTIVE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Shortest wait for the first own frame to be captured. A busy host can
+/// deliver it later than a short response timeout.
+const ECHO_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest transfer of one segmented request or response.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 /// P2* of ISO 14229-2; the response timeout is added for host latency.
@@ -231,6 +234,9 @@ pub struct ActiveRequest {
     proposal: Option<Proposal>,
     deferred: VecDeque<Observed<CanFrame>>,
     echoes: VecDeque<CanFrame>,
+    timeout: Duration,
+    /// Deadline for the first echo, once the whole request is handed over.
+    echo_deadline: Option<Duration>,
     start: Option<EventTimestamp>,
     request_end: Option<EventTimestamp>,
     first: Option<EventTimestamp>,
@@ -244,8 +250,8 @@ pub struct ActiveRequest {
 impl ActiveRequest {
     /// Checks the authorization and prepares the first frame. Sends nothing.
     ///
-    /// `timeout` is the longest wait for the first response frame. It has to
-    /// cover P2 of the ECU and the delivery latency of the host. A read of
+    /// `timeout` is the longest wait for the first response frame. It starts
+    /// when the request is known to be on the bus and has to cover P2 of the ECU and the delivery latency of the host. A read of
     /// several DIDs needs `did_lengths` for all but the last one.
     ///
     /// # Errors
@@ -337,6 +343,8 @@ impl ActiveRequest {
             proposal: None,
             deferred: VecDeque::new(),
             echoes: VecDeque::new(),
+            timeout,
+            echo_deadline: None,
             start: None,
             request_end: None,
             first: None,
@@ -485,11 +493,14 @@ impl ActiveRequest {
             self.echoes.push_back(frame);
             return Some(frame);
         }
-        if self.sender.is_none() {
+        if let Some(deadline) = self.echo_deadline {
+            if now >= deadline {
+                self.fail(Failure::NotOnBus);
+            }
+        } else if self.sender.is_none() {
             match self.client.tick(now) {
                 Ok(Tick::Done(done)) => self.finish(Ok(done.response), done.response_bytes),
                 Ok(_) => {}
-                Err(UdsError::P2Timeout) if self.start.is_none() => self.fail(Failure::NotOnBus),
                 Err(error) => self.fail(Failure::Uds(error)),
             }
         }
@@ -509,7 +520,9 @@ impl ActiveRequest {
                 }
                 if sender.status() == SendStatus::Complete {
                     self.sender = None;
-                    if let Err(error) = self.client.confirm_sent(now) {
+                    if self.start.is_none() {
+                        self.echo_deadline = Some(now + self.timeout.max(ECHO_TIMEOUT));
+                    } else if let Err(error) = self.client.confirm_sent(now) {
                         return self.fail(Failure::Uds(error));
                     }
                 }
@@ -546,6 +559,11 @@ impl ActiveRequest {
                         self.request_end = Some(event.timestamp);
                     }
                     self.keep(event);
+                    if self.echo_deadline.take().is_some() {
+                        if let Err(error) = self.client.confirm_sent(now) {
+                            self.fail(Failure::Uds(error));
+                        }
+                    }
                     return;
                 }
             }
