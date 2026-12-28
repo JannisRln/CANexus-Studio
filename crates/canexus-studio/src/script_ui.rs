@@ -2446,6 +2446,8 @@ node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x
 def ask():
     if requests:
         canexus.send(0x7E0, requests.pop(0), channel="Body")
+        if not requests:
+            canexus.send(0x7DF, [2, 0x3E, 0], channel="Body")
     if node:
         canexus.send(*node.pop(0), channel="Chassis")
 
@@ -2473,6 +2475,10 @@ def vin(exchange):
 def every(exchange):
     secret = exchange["request"] is None and exchange["response"] is None
     canexus.write(f"{exchange['name']} {exchange['nrc'] is None} {secret}")
+
+@canexus.on_uds(service=0x3E)
+def alive(exchange):
+    canexus.write(f"{exchange['request_id']:03X} answered by {exchange['response_id']:03X}")
 
 @canexus.on_uds(did=0x1234)
 def refused(exchange):
@@ -2561,6 +2567,7 @@ canexus.run()
             "ReadDataByIdentifier True False",
             "SecurityAccess False True",
             "31 RequestOutOfRange",
+            "7DF answered by 7E8",
             "node 5: None to boot_up",
             "4210 Device temperature 0102030405 Chassis",
             "node 5: boot_up to operational",

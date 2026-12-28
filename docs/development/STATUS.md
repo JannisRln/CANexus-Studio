@@ -2,7 +2,7 @@
 
 ## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `ed55709e`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `0330a0b8`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
 - Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
 - Also (owner request on 2026-12-28): a symbol in front of every variable for the kind of its type, and columns for address and size where there is room. Arrays are named by element type and dimensions, unnamed structures, unions and enums by their typedef. The cache format of the symbol index is now 7; an older cache is built again.
 - Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
@@ -10,9 +10,17 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3437 passed, 0 failed, 76 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard; the symbols with a compiled C firmware of all kinds of types, light and dark. With 410,000 entries a page loads in 13 to 77 ms (median) in the worker ([times](DEV-045-signal-engine.md#times-of-the-symbol-explorer-2026-12-28)).
 - Remaining: CI, native Windows check, very large owner firmware.
 
+## DEV-039 — Answers to functional UDS requests (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
+- Implemented: a request to all ECUs of a channel (7DF) is matched with the answer of every ECU. Each one is an exchange of its own in the Trace, under "Seen on CAN" in the Diagnostics panel and in `canexus.on_uds`. A request to one ECU goes first if both are open; TesterPresent without an answer leaves open requests alone.
+- Tests: two requests for the same service at a time, response pending, keep-alive in between, a segmented frame on 7DF; a real script that asks the simulated ECU.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3425 passed, 0 failed, 75 ignored; script tests with real Python. The Diagnostics panel was not looked at.
+- Remaining: functional requests with 29-bit identifiers; requests without an answer; SecurityAccess UI; real ECU; native Windows check.
+
 ## DEV-039 — All UDS services in Trace and scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ddb050ce`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`names.rs`, `transaction.rs`, `observer.rs`). REQ-DIAG-004, REQ-SCR-005.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ddb050ce`; PR #616, merged as `ed55709e` with 14 of 14 checks passed on `113b4cfd`, the native desktop run by manual dispatch. Owned scope: `canexus-plugin-uds` (`names.rs`, `transaction.rs`, `observer.rs`). REQ-DIAG-004, REQ-SCR-005.
 - Implemented: the passive observer names all services of ISO 14229-1, not only those the Diagnostics panel can send: memory access, download, upload, block transfer and file transfer, communication control, DTC setting, input/output control, authentication and others. Requests are matched with their answers, so timing appears in the Trace and events reach scripts. Memory services and Authentication have a symbol. Nothing new can be sent.
 - Tests: names, too short and too long messages, first frames, negative answers; matching by block counter with all eight bits; Authentication without payloads; every name fits the Trace column.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3424 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays a programming sequence, the Trace shows names, symbols and a red refused block, and the script gets seven exchanges.
