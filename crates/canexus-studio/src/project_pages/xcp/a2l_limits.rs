@@ -368,8 +368,8 @@ mod tests {
         };
         edit(
             "canexus.toml",
-            "[resources]\n",
-            "[resources]\na2l = [\"firmware/demo.a2l\"]\n",
+            "[resources]",
+            "[resources]\na2l = [\"firmware/demo.a2l\"]",
         );
         edit(
             "canexus/ecus/demo_ecu.toml",
