@@ -1143,6 +1143,8 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
+    # Handlers for events that protocol modules of the host report.
+    _MODULES = ("uds", "canopen_state", "canopen_emergency")
     # Measures the handlers while a loop runs; None outside of a loop.
     observer = None
 
@@ -1301,8 +1303,25 @@ class _EventRegistry:
                 raise ValueError("service must be 0..0xFF and did 0..0xFFFF")
         _channel_params(channel)
         wanted = {"service": service, "did": did, "channel": channel}
-        return self._register("uds", None, tuple(
+        return self._register_module("uds", wanted)
+
+    def _register_module(self, kind, wanted):
+        return self._register(kind, None, tuple(
             (name, value) for name, value in wanted.items() if value is not None), None, None)
+
+    def _on_canopen(self, kind, node, channel):
+        if node is not None and (type(node) is not int or not 1 <= node <= 127):
+            raise ValueError("node must be 1..127")
+        _channel_params(channel)
+        return self._register_module(kind, {"node": node, "channel": channel})
+
+    def on_canopen_state(self, *, node=None, channel=None):
+        """Register a handler for boot-ups and state changes of CANopen nodes."""
+        return self._on_canopen("canopen_state", node, channel)
+
+    def on_canopen_emergency(self, *, node=None, channel=None):
+        """Register a handler for the emergency messages of CANopen nodes."""
+        return self._on_canopen("canopen_emergency", node, channel)
 
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
@@ -1353,7 +1372,7 @@ class _EventRegistry:
             raise ValueError("run(channel=...) conflicts with registered channels")
         available = None
         # Handlers that do not wait for frames of a channel.
-        detached = ("timer", "state", "recording", "value", "uds")
+        detached = ("timer", "state", "recording", "value", *self._MODULES)
         watchers = tuple(h for h in handlers if h[0] in ("state", "recording"))
         if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
@@ -1415,7 +1434,7 @@ class _EventRegistry:
             raise ValueError("on_loss requires a live handler")
         if omission_handler is not None and not signal_keys:
             raise ValueError("on_signal_loss requires a signal handler")
-        modules = tuple(h for h in handlers if h[0] == "uds")
+        modules = tuple(h for h in handlers if h[0] in self._MODULES)
         watched = {h[2] for h in watchers if h[2] is not None}
         watched.update(dict(h[2])["channel"] for h in modules if "channel" in dict(h[2]))
         if watched and watched - {entry["name"] for entry in self._list_channels()}:
@@ -1516,7 +1535,7 @@ class _EventRegistry:
                         # Payloads travel as text; every handler owns its dict.
                         self._invoke(function, {
                             name: bytes.fromhex(value)
-                            if name in ("request", "response") and value is not None
+                            if name in ("request", "response", "data") and value is not None
                             else value for name, value in event.items()})
 
         def dispatch_values():
@@ -1773,6 +1792,8 @@ sdk.on_channel_state = _events.on_channel_state
 sdk.on_recording = _events.on_recording
 sdk.on_value = _events.on_value
 sdk.on_uds = _events.on_uds
+sdk.on_canopen_state = _events.on_canopen_state
+sdk.on_canopen_emergency = _events.on_canopen_emergency
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _load.watch(_events.run)
 if not _offline:

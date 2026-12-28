@@ -7,6 +7,9 @@ use canexus_core::{
 };
 use std::time::Duration;
 
+/// State changes and emergencies for listeners.
+pub mod changes;
+
 /// Bounded diagnostic frame history.
 pub mod history;
 

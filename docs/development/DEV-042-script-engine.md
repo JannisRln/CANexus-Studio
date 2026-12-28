@@ -681,9 +681,34 @@ def vin(exchange):
 - Recognised are the identifiers 7E0–7EF and the route chosen for a request in the
   Diagnostics panel, with the services the Trace names. A request without an answer, a functional
   request (7DF) and exchanges with lost frames give no event.
-- The host keeps the last 1024 events, at most 4 MiB. A script that was blocked
-  for longer gets a warning in the Write Console with the number it missed.
-  Events of a replay are not delivered.
+- The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
+  that was blocked for longer gets a warning in the Write Console with the number
+  it missed. Events of a replay are not delivered.
+
+**CANopen nodes.** Boot-ups, state changes and emergencies of a node:
+
+```python
+@canexus.on_canopen_state(node=5)
+def node_state(change):
+    canexus.write(f"node 5: {change['old']} to {change['new']}")
+
+@canexus.on_canopen_emergency()
+def emergency(event):
+    canexus.write(f"node {event['node']}: {event['code']:04X} {event['name']}",
+                  level="warning" if event["code"] else "info")
+```
+
+- States are `boot_up`, `pre_operational`, `operational` and `stopped`. Equal
+  heartbeats in a row are no change, a repeated boot-up is one. For a heartbeat
+  that stays away use `on_message_timeout(can_id=0x700 + node, ...)`.
+- `code` 0 ends an error. `name` is the class of the code from CiA 301, not the
+  cause; `data` holds the five manufacturer-specific bytes.
+- The identifiers of CANopen are used by other buses too. A channel therefore
+  reports only once it showed CANopen, by the same rule as the Trace
+  (DEV-DEC-105). The last 64 events before that are held back and then delivered
+  first, with their own times.
+- Frames CANexus sends itself count too and have `direction` `tx`. SDO transfers
+  and PDO values give no events yet.
 
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the

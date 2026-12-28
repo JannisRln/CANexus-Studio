@@ -552,6 +552,30 @@ class EventDecoratorTests(unittest.TestCase):
         with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
             registry.run()
 
+    def test_canopen_handlers_select_kind_and_node(self):
+        def event(kind, node, **data):
+            return [kind, {"channel": "Drive", "node": node, **data}]
+
+        events = [event("canopen_state", 5, new="operational"),
+                  event("canopen_emergency", 5, data="0102030405"),
+                  event("canopen_emergency", 6, data="0000000000")]
+
+        def consume(**options):
+            clock.now += 0.05
+            options["on_timer"]()
+
+        registry, clock, _ = registry_with(consume)
+        registry._read_modules = lambda position: (
+            (0, False, []) if position is None else (3, False, events))
+        seen = []
+        registry.on_canopen_state()(lambda e: seen.append(e["new"]))
+        registry.on_canopen_emergency(node=5)(lambda e: seen.append(e["data"]))
+        registry.run()
+        self.assertEqual(seen, ["operational", bytes([1, 2, 3, 4, 5])])
+        for wrong in (0, 128, "5", True):
+            with self.assertRaises(ValueError):
+                registry.on_canopen_state(node=wrong)
+
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []
 

@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — CANopen events for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4ffe6bfe`; PR opened with this change. Owned scope: `canexus-plugin-canopen/src/monitor/changes.rs`, `script_modules.rs` (was `script_uds.rs`), `on_canopen_*` in `worker.py`. REQ-SCR-005 (CANopen), DEV-DEC-111.
+- Implemented: scripts get boot-ups, state changes and emergencies of CANopen nodes, only on channels that showed CANopen ([rules](DEV-042-script-engine.md), "CANopen nodes"). They only listen.
+- Tests: repeated states and boot-ups, events held back until the channel is recognized by heartbeat or SDO answer, another bus with emergency identifiers, bound of what is held back; selection in the worker; a real script in a running virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3423 passed, 0 failed, 75 ignored; script tests with real Python. No GUI change, so no session in the application.
+- Remaining: SDO and PDO events; UDS requests without an answer and further services; writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes and ECU; native Windows check.
+
 ## DEV-042 — UDS events for scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ef67657a`; PR opened with this change. Owned scope: `script_ipc/modules.rs`, `script_uds.rs`, `on_uds` in `worker.py`, listener in `canexus-plugin-uds/src/capture.rs`. REQ-SCR-005 (UDS), DEV-DEC-110.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ef67657a`; PR #614, merged as `4ffe6bfe` with 15 of 15 checks passed on `8cfbbf8b`. Owned scope: `script_ipc/modules.rs`, `script_uds.rs`, `on_uds` in `worker.py`, listener in `canexus-plugin-uds/src/capture.rs`. REQ-SCR-005 (UDS), DEV-DEC-110.
 - Implemented: scripts get every answered diagnostic request with service, data identifier, payloads, negative response code and duration ([rules](DEV-042-script-engine.md), "Diagnostic requests"). They only listen.
 - Tests: payloads of segmented messages, response pending, SecurityAccess without payloads; bounds of the list in number and bytes; selection in the worker; events over several answers and a channel without approval with real Python; a real script that asks the simulated ECU in a running measurement.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3421 passed, 0 failed, 75 ignored; script tests with real Python in Core and desktop, including a segmented VIN answer, a refused identifier and SecurityAccess at the simulated ECU. No GUI change, so no session in the application.

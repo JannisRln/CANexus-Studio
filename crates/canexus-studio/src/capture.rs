@@ -2839,7 +2839,10 @@ fn run(
         uds_channels.into_iter().map(ChannelId::new),
         transfers.log().uds.clone(),
     )
-    .map(|collector| collector.with_listener(crate::script_uds::listener(&tx.scripts.status)));
+    .map(|collector| {
+        collector.with_listener(crate::script_modules::uds_listener(&tx.scripts.status))
+    });
+    let mut script_canopen = crate::script_modules::CanopenEvents::new(&tx.scripts.status);
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
@@ -3349,6 +3352,7 @@ fn run(
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 transfers.observe(delivery.batch.events());
+                script_canopen.observe(&transfers.log().canopen, delivery.batch.events());
                 if let Some(collector) = &mut uds {
                     collector.observe(delivery.batch.events(), clock.elapsed());
                 }
@@ -3551,6 +3555,7 @@ fn run(
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             transfers.observe(delivery.batch.events());
+            script_canopen.observe(&transfers.log().canopen, delivery.batch.events());
             if let Some(collector) = &mut uds {
                 collector.observe(delivery.batch.events(), clock.elapsed());
             }
