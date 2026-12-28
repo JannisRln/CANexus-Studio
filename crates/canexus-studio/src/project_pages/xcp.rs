@@ -74,7 +74,22 @@ const MAX_SELECTIONS: usize = 32;
 const MAX_CONFIG_BYTES: usize = 12_000;
 const MAX_SEARCH_BYTES: usize = 512;
 const MAX_WORKERS: usize = 2;
-static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Running ELF workers of the application.
+#[cfg(not(test))]
+fn workers() -> &'static AtomicUsize {
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    &WORKERS
+}
+
+/// Every test has its own workers, so none takes them away from another.
+#[cfg(test)]
+fn workers() -> &'static AtomicUsize {
+    thread_local! {
+        static WORKERS: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    }
+    WORKERS.with(|workers| *workers)
+}
 
 /// Exact logical selector, never an address or artifact-local DIE ID.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -305,7 +320,7 @@ fn artifact_index(project: &LoadedProject, expression: &str) -> Option<usize> {
         .then_some(resource.index)
 }
 
-struct WorkerPermit;
+struct WorkerPermit(&'static AtomicUsize);
 
 const WORKERS_BUSY: &str = "ELF workers busy. Retry when an inspection finishes.";
 
@@ -317,18 +332,19 @@ impl Drop for Job {
 
 impl WorkerPermit {
     fn acquire() -> Result<Self, String> {
-        WORKERS
+        let workers = workers();
+        workers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_WORKERS).then_some(current + 1)
             })
             .map_err(|_| WORKERS_BUSY.to_owned())?;
-        Ok(Self)
+        Ok(Self(workers))
     }
 }
 
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
-        WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1719,6 +1735,8 @@ impl XcpView {
             Ok(permit) => permit,
             Err(message) => {
                 state.message = Some(message);
+                // The first request of a firmware is repeated in every frame.
+                ctx.request_repaint_after(Duration::from_millis(30));
                 return;
             }
         };
@@ -3078,50 +3096,81 @@ mod tests {
         )]);
         let ctx = egui::Context::default();
         let snapshot = Snapshot::default();
-        let mut view = XcpView::default();
-        view.runtime.borrow_mut().tab = Tab::Symbols;
-        let mut render = |project: &mut ProjectUi, measured: bool| {
+        let new_view = || {
+            let view = XcpView::default();
+            view.runtime.borrow_mut().tab = Tab::Symbols;
+            view
+        };
+        let frame = |view: &mut XcpView, project: &mut ProjectUi, measured: bool| {
             view.runtime.borrow_mut().explorer.measured = measured;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(440.0, 700.0));
+                view.show(ui, "page", &snapshot, project, None);
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter();
+            let texts = texts.filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let render = |view: &mut XcpView, project: &mut ProjectUi, measured: bool| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    ui.set_min_size(egui::vec2(440.0, 700.0));
-                    view.show(ui, "page", &snapshot, project, None);
-                });
-                output.textures_delta.clear();
+                let texts = frame(view, project, measured);
                 let state = view.runtime.borrow();
-                if state.page.is_some() && state.job.is_none() {
-                    let texts: Vec<_> = output
-                        .shapes
-                        .iter()
-                        .filter_map(|clipped| match &clipped.shape {
-                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                            _ => None,
-                        })
-                        .collect();
-                    if texts.iter().any(|text| text == "10 ms" || text == "100 ms") {
-                        return texts;
-                    }
+                if state.page.is_some()
+                    && state.job.is_none()
+                    && texts.iter().any(|text| text == "10 ms" || text == "100 ms")
+                {
+                    return texts;
                 }
+                let message = state.message.clone();
                 drop(state);
-                assert!(Instant::now() < deadline, "no rate shown");
+                assert!(Instant::now() < deadline, "no rate shown: {message:?}");
                 thread::sleep(Duration::from_millis(2));
             }
         };
         let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
-        let browse = render(&mut project, false);
+        let mut view = new_view();
+        let browse = render(&mut view, &mut project, false);
         assert!(has(&browse, "Measured (1)"), "{browse:?}");
         assert!(has(&browse, "10 ms"), "{browse:?}");
-        let list = render(&mut project, true);
+        let list = render(&mut view, &mut project, true);
         assert!(has(&list, "1 of 32 signals · 1 of 8 rates"), "{list:?}");
         assert!(has(&list, "Plot"), "{list:?}");
+
+        // Other views read their firmware just when the list asks again for
+        // its ECU: the request is repeated.
+        for measured in [false, true] {
+            let mut view = new_view();
+            render(&mut view, &mut project, measured);
+            {
+                let mut state = view.runtime.borrow_mut();
+                state.page = None;
+                state.explorer.view.ecu = None;
+            }
+            let others: Vec<_> = (0..MAX_WORKERS)
+                .map(|_| loop {
+                    match WorkerPermit::acquire() {
+                        Ok(permit) => break permit,
+                        Err(_) => thread::sleep(Duration::from_millis(1)),
+                    }
+                })
+                .collect();
+            frame(&mut view, &mut project, measured);
+            assert!(view.runtime.borrow().job.is_none());
+            drop(others);
+            render(&mut view, &mut project, measured);
+        }
 
         // A new rate is staged for saving and keeps the loaded symbols.
         let generation = project.symbol_generation();
         signal_list::stage_rate(&mut project, "motor", &["speed".into()], Some(1)).unwrap();
         assert_eq!(project.symbol_generation(), generation);
         assert!(project.configuration_dirty());
-        let list = render(&mut project, true);
+        let list = render(&mut view, &mut project, true);
         assert!(has(&list, "100 ms"), "{list:?}");
         assert!(
             list.iter()

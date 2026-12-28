@@ -901,6 +901,11 @@ impl ProjectUi {
         scripts.poll(ctx);
     }
 
+    /// Whether scripts run with the replay of a recording.
+    pub(crate) fn scripts_during_replay(&self) -> bool {
+        self.scripts.borrow().replay_enabled()
+    }
+
     /// Script expressions of the open project (for the trigger editor).
     pub(crate) fn script_expressions(&self) -> Vec<String> {
         self.scripts.borrow().expressions()

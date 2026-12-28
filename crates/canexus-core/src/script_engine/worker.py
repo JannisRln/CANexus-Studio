@@ -40,7 +40,8 @@ _ERROR_HINTS = {
     "missing_dbc": "no DBC is assigned to this channel",
     "unknown_signal": "no assigned DBC defines this message and signal",
     "unknown_message": "the assigned DBC does not define this message",
-    "receive_only_channel": "the channel is not opened with Receive + Transmit",
+    "receive_only_channel": "the channel is not opened with Receive + Transmit "
+                            "(a replay never sends)",
     "tx_stopped": "transmission was stopped; start the script again to send",
     "tx_queue_full": "frames are sent faster than they can be transmitted",
     "too_many_cyclic": "a script can run at most 32 cyclic messages at the same time",
@@ -51,6 +52,11 @@ _ERROR_HINTS = {
                       "such an object to a PDO",
     "too_many_objects": "too many objects match; add node=..., index=... or subindex=...",
     "uds_busy": "the script already waits for the answer of an ECU",
+    "too_many_sequences": "a script can define at most 64 sequences",
+    "too_many_steps": "a sequence can have at most 255 steps",
+    "sequence_running": "the sequence still runs; wait for it or stop it first",
+    "invalid_sequence": "the sequence has no steps, repeats too often, or repeats "
+                        "without a wait or an expected message",
     "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
@@ -546,6 +552,105 @@ def send_signals_cyclic(can_id, signals, *, period_ms, count=None, delay_ms=0,
     return _start_cyclic(params, signals, period_ms, count, delay_ms)
 
 
+class SendSequence:
+    """Messages and waits the application runs on its own.
+
+    The steps are added in their order and start together with start(). The
+    application keeps the times; they do not depend on how busy the script is.
+    A running sequence ends with stop(), with the script, with Stop all and
+    with the measurement.
+    """
+
+    def __init__(self, *, channel=None):
+        self._job = _call("sequence_new",
+                          {"channel": _channel_params(channel).get("channel")})["job"]
+
+    def _step(self, **step):
+        _call("sequence_step", {"job": self._job, "step": step})
+        return self
+
+    def send(self, can_id, data=b"", *, extended=False, fd=False, brs=False):
+        """Send a CAN frame, then continue at once."""
+        params = _send_params(can_id, None, extended, fd, brs)
+        data = _payload(data, fd)
+        if len(data) not in _FD_LENGTHS:
+            raise ValueError(f"invalid payload length {len(data)}")
+        return self._step(send={**params, "data": data})
+
+    def send_signals(self, can_id, signals, *, extended=False, fd=False, brs=False):
+        """Send a DBC message with physical values, then continue at once.
+
+        The values are encoded now. Signals that are not named are 0.
+        """
+        params = _send_params(can_id, None, extended, fd, brs)
+        return self._step(send_signals={
+            **params, "signals": _signal_values(can_id, signals, extended)})
+
+    def wait(self, milliseconds):
+        """Wait before the next step."""
+        return self._step(wait_ms=_milliseconds(milliseconds))
+
+    def expect(self, can_id, data=b"", *, mask=None, extended=False, timeout_ms=1000):
+        """Wait until a message is received, else fail after timeout_ms.
+
+        With data, the message must start with these bytes; only the bits set
+        in mask are compared. Messages before this step do not count.
+        """
+        signal_key(can_id, "_", extended=extended)
+        data = _payload(data, True)
+        mask = [0xFF] * len(data) if mask is None else _payload(mask, True)
+        if len(mask) != len(data):
+            raise ValueError("mask must be as long as data")
+        return self._step(expect={"can_id": can_id, "extended": extended, "data": data,
+                                  "mask": mask, "timeout_ms": _milliseconds(timeout_ms)})
+
+    def start(self, *, repeat=1):
+        """Run the steps repeat times. Can be called again after the end."""
+        if type(repeat) is not int or not 1 <= repeat <= 10001:
+            raise ValueError("repeat must be 1..10001")
+        _call("sequence_start", {"job": self._job, "repeat": repeat})
+        _events.keep_alive = True
+        return self
+
+    def stop(self):
+        """End the sequence. Has no effect if it does not run."""
+        _call("sequence_stop", {"job": self._job})
+
+    def join(self):
+        """Wait for the end; True if every step ran.
+
+        Handlers of the script run afterwards.
+        """
+        while (state := _call("sequence_wait", {"job": self._job})["state"]) == "running":
+            pass
+        return state == "finished"
+
+    @property
+    def state(self):
+        """"new", "running", "finished", "failed" (see error) or "stopped"."""
+        return _call("sequence_state", {"job": self._job})["state"]
+
+    @property
+    def error(self):
+        """Why the sequence failed, such as "step 3: wait timed out", or None."""
+        return _call("sequence_state", {"job": self._job})["error"]
+
+
+def _milliseconds(value):
+    if type(value) is not int or not 1 <= value <= 3600000:
+        raise ValueError("the time must be 1..3600000 ms")
+    return value
+
+
+def _payload(data, fd):
+    if isinstance(data, (str, int)):
+        raise TypeError("data must be bytes or a list of integers")
+    payload = list(bytes(data))
+    if len(payload) > (64 if fd else 8):
+        raise ValueError(f"invalid payload length {len(payload)}")
+    return payload
+
+
 class UdsError(ScriptApiError):
     """An ECU refused a diagnostic request or gave no usable answer.
 
@@ -635,10 +740,25 @@ def channels():
 
 def _status_changes(after):
     """Next position and changes of the channel and recording state."""
-    page = _call("status_changes", {"after": after})
+    try:
+        page = _call("status_changes", {"after": after})
+    except ScriptApiError as error:
+        if error.code != "unavailable" or after is None:
+            raise
+        return after, []  # The host is busy; the changes wait.
     if page["lost"]:
         write(f"{page['lost']} status changes were lost", "warning")
     return page["next"], page["changes"]
+
+
+def _replay_clock():
+    """Position of the replay, None in a measurement, False if the host is busy."""
+    try:
+        return _call("replay_clock", {})
+    except ScriptApiError as error:
+        if error.code != "unavailable":
+            raise
+        return False
 
 
 def _module_events(after):
@@ -1221,6 +1341,148 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
                 invoke(on_frame, frame)
 
 
+class _ReplayTimers:
+    """Timers and message timeouts on the timeline of a replay.
+
+    Each message first runs what was due before it. The position of the replay
+    does the same for channels without messages, once the script has read
+    everything up to there. Nothing depends on the speed of the replay.
+    """
+
+    def __init__(self, read, first, periods, routes, fire, stopped):
+        self._read = read
+        self._periods = periods  # nanoseconds by handler
+        self._routes = routes  # channels by timeout handler; timers have none
+        self._fire = fire
+        self._stopped = stopped
+        self._timers = tuple(i for i in periods if i not in routes)
+        self._deadlines = {}
+        self._begun = set()
+        self._now = None
+        self._seen = {}
+        # Channels that still deliver messages from before a jump back.
+        self._stale = set()
+        self._clock = first
+        # A script that starts later has no timers for what it missed.
+        self._floor = (first["pass"], first["time_ns"])
+
+    def _start(self, time_ns):
+        """Where timers begin that are first needed at `time_ns`."""
+        number, floor = self._floor
+        start = self._clock["start_ns"]
+        if self._clock["pass"] == number and floor is not None:
+            start = floor
+        return time_ns if start is None else min(start, time_ns)
+
+    def _begin(self, handlers, time_ns):
+        start = self._start(time_ns)
+        for i in handlers:
+            self._begun.add(i)
+            self._deadlines[i] = start + self._periods[i]
+
+    def _run(self, handlers, time_ns):
+        new = [i for i in handlers if i not in self._begun]
+        if new:
+            self._begin(new, time_ns)
+        while True:
+            due = min(((self._deadlines[i], i) for i in handlers
+                       if self._deadlines.get(i, time_ns + 1) <= time_ns), default=None)
+            if due is None or self._stopped():
+                return
+            at, i = due
+            if i in self._routes:
+                del self._deadlines[i]  # Once, until the message is back.
+            else:
+                self._deadlines[i] = at + self._periods[i]
+            self._fire(i)
+
+    def _timeouts(self, name):
+        return [i for i, names in self._routes.items() if name in names]
+
+    def _refresh(self):
+        clock = self._read()
+        if clock:
+            self._clock = clock
+        return bool(clock)
+
+    def _move(self, name, time_ns):
+        """The channel has reached this time; False if it jumped back."""
+        last = self._seen.get(name)
+        self._seen[name] = time_ns
+        if last is None or time_ns >= last:
+            return True
+        self._begin(self._timeouts(name), time_ns)
+        return False
+
+    def message(self, name, timestamp_ns):
+        """Runs what is due before a message; returns its time."""
+        if timestamp_ns is None:
+            return None
+        channels = self._clock["channels"]
+        entry = channels.get(name) if name is not None else next(iter(channels.values()), None)
+        last = self._seen.get(name)
+        offset = entry and entry["offset_ns"]
+        if last is None or offset is None or timestamp_ns + offset < last:
+            while not self._refresh():
+                time.sleep(0.01)
+            channels = self._clock["channels"]
+            entry = channels.get(name) if name is not None else next(
+                iter(channels.values()), None)
+            offset = entry and entry["offset_ns"]
+            if offset is None:
+                return None
+        time_ns = timestamp_ns + offset
+        if not self._move(name, time_ns):
+            if name in self._stale:
+                self._stale.discard(name)
+            else:
+                self._stale = set(self._seen) - {name}
+                self._now = time_ns
+                self._begin(self._timers, time_ns)
+        handlers = self._timeouts(name)
+        if name not in self._stale and (self._now is None or time_ns >= self._now):
+            self._now = time_ns
+            handlers.extend(self._timers)
+        self._run(handlers, time_ns)
+        return time_ns
+
+    def rearm(self, i, time_ns):
+        if time_ns is not None:
+            self._begun.add(i)
+            self._deadlines[i] = time_ns + self._periods[i]
+
+    def lost(self, name):
+        """Messages are missing, perhaps the awaited one."""
+        for i in self._timeouts(name):
+            if i in self._deadlines and name in self._seen:
+                self.rearm(i, self._seen[name])
+
+    def poll(self, names):
+        """Runs what is due where no message is waiting."""
+        if not self._refresh() or self._clock["time_ns"] is None:
+            return
+        time_ns = self._clock["time_ns"]
+        channels = self._clock["channels"]
+
+        def behind(name):
+            if name is None:
+                return any(entry["behind"] for entry in channels.values())
+            return name not in channels or channels[name]["behind"]
+
+        ready = [name for name in names if not behind(name)]
+        for name in ready:
+            self._move(name, time_ns)
+        handlers = [i for i, wanted in self._routes.items()
+                    if all(name in ready for name in wanted)]
+        if len(ready) == len(names):
+            self._stale.clear()
+            if self._now is not None and time_ns < self._now:
+                self._begin(self._timers, time_ns)
+            self._now = time_ns
+            handlers.extend(self._timers)
+        self._run(handlers, time_ns)
+
+
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
@@ -1231,10 +1493,10 @@ class _EventRegistry:
 
     def __init__(self, list_channels=None, find_signal=None, read_status=None,
                  watch_values=None, read_values=None, read_modules=None,
-                 watch_objects=None):
+                 watch_objects=None, read_clock=None):
         self._handlers = []
         self._running = False
-        # Cyclic messages end with the script, so run() may only wait.
+        # Cyclic messages and sequences end with the script, so run() may only wait.
         self.keep_alive = False
         # Host queries that let handlers without a channel observe all of them.
         self._list_channels = list_channels
@@ -1244,6 +1506,7 @@ class _EventRegistry:
         self._read_values = read_values
         self._read_modules = read_modules
         self._watch_objects = watch_objects
+        self._read_clock = read_clock
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -1256,18 +1519,19 @@ class _EventRegistry:
         """Explicit frame callbacks without a channel receive every channel."""
         events = ("on_frame", "on_signal", "on_batch", "on_timer", "cache")
         if self.keep_alive and all(kwargs.get(name) is None for name in events):
-            # Nothing to receive: only the cyclic messages need the script.
+            # Nothing to receive: only what the host sends needs the script.
             def idle():
                 pass
 
             idle.canexus_dispatch = True
-            kwargs = {**kwargs, "on_timer": idle, "interval_ms": 1000}
+            return run(**{**kwargs, "on_timer": idle, "interval_ms": 1000})
         single = ("signals", "cache", "on_signal", "on_signal_loss")
         live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
         names = None
         if (live and kwargs.get("channel") is None
                 and all(kwargs.get(name) is None for name in single)):
             names = self._available()
+        kwargs = self._explicit_replay(kwargs, names)
         if names is None:
             return run(**kwargs)
         options = {key: value for key, value in kwargs.items()
@@ -1284,6 +1548,63 @@ class _EventRegistry:
             total_loss.__name__ = getattr(on_loss, "__name__", type(on_loss).__name__)
             options["on_loss"] = total_loss
         return run_can_channels(names, **options)
+
+    def _explicit_replay(self, kwargs, names):
+        """The callbacks of run() with a timer on the timeline of a replay."""
+        timer, interval = kwargs.get("on_timer"), kwargs.get("interval_ms", 100)
+        if timer is None or type(interval) is not int or not 10 <= interval <= 3600000:
+            return kwargs  # Nothing to do, or run() reports the mistake.
+        given = {name: kwargs.get(name) for name in ("on_frame", "on_signal", "on_batch")}
+        stop = kwargs.get("stop")
+        for function in (timer, stop, *given.values()):
+            if function is not None:
+                self._validate_handler(function)
+
+        def stopped():
+            return stop is not None and self._invoke(stop)
+
+        replay = self._replay_timers(
+            {0: interval * 1_000_000}, {}, lambda _: self._invoke(timer), stopped)
+        if replay is None:
+            return kwargs
+        cache = kwargs.get("cache")
+        channel = kwargs.get("channel") if cache is None else getattr(cache, "_channel", None)
+        live = cache is not None or any(fn is not None for fn in given.values())
+        waited = names if names is not None else (channel,) * live
+
+        def before(frame):
+            replay.message(channel if names is None else frame["logical_channel"],
+                           frame["timestamp_ns"])
+
+        def on_timer():
+            if not stopped():
+                replay.poll(waited)
+
+        def on_batch(page):
+            if page["frames"]:
+                before(page["frames"][0])
+            if not stopped():
+                self._invoke(given["on_batch"], page)
+
+        def on_signal(signal, frame):
+            before(frame)
+            if not stopped():
+                self._invoke(given["on_signal"], signal, frame)
+
+        def on_frame(frame):
+            before(frame)
+            if given["on_frame"] is not None and not stopped():
+                self._invoke(given["on_frame"], frame)
+
+        for function in (on_timer, on_batch, on_signal, on_frame):
+            function.canexus_dispatch = True
+        kwargs = {**kwargs, "on_timer": on_timer, "interval_ms": 50}
+        if live:
+            kwargs["on_frame"] = on_frame
+        for name, function in (("on_batch", on_batch), ("on_signal", on_signal)):
+            if given[name] is not None:
+                kwargs[name] = function
+        return kwargs
 
     @staticmethod
     def _validate_handler(function):
@@ -1449,6 +1770,16 @@ class _EventRegistry:
                 raise
             return None
 
+    def _replay_timers(self, periods, routes, fire, stopped):
+        """Timers of a replay, or None if the clock of the computer counts."""
+        if not periods or self._read_clock is None:
+            return None
+        while (first := self._read_clock()) is False:
+            time.sleep(0.01)
+        if first is None:
+            return None
+        return _ReplayTimers(self._read_clock, first, periods, routes, fire, stopped)
+
     def _run(self, **kwargs):
         """Dispatch events until the measurement ends or stop() returns true.
 
@@ -1584,9 +1915,17 @@ class _EventRegistry:
         def stopped():
             return stop is not None and self._invoke(stop)
 
+        replay = self._replay_timers(
+            {i: handlers[i][4] * 1_000_000 for i in periods},
+            {i: routes[i] if multi else (channel,) for i in periods
+             if handlers[i][0] == "timeout"},
+            lambda i: self._invoke(handlers[i][5]), stopped)
+
         def dispatch_frame(frame):
             key = identity(frame["logical_channel"] if multi else channel,
                            (frame["can_id"], frame["extended"]))
+            if replay is not None:
+                at = replay.message(key[0] if multi else channel, frame["timestamp_ns"])
             direction = frame["direction"]
             pdos = dict(frame.pop("pdo", ()))
             matches = [i for i in frame_handlers.get(key, ())
@@ -1596,7 +1935,10 @@ class _EventRegistry:
             now = time.monotonic()
             for i in matches:
                 if handlers[i][0] == "timeout":
-                    deadlines[i] = now + periods[i]
+                    if replay is not None:
+                        replay.rearm(i, at)
+                    else:
+                        deadlines[i] = now + periods[i]
             for i in matches:
                 if stopped():
                     return
@@ -1615,6 +1957,8 @@ class _EventRegistry:
         def dispatch_signal(signal, frame):
             key = identity(frame["logical_channel"] if multi else channel,
                            (frame["can_id"], frame["extended"], signal["name"]))
+            if replay is not None:
+                replay.message(key[0] if multi else channel, frame["timestamp_ns"])
             old = previous.get(key)
             value = signal.get("physical")
             if value is None:
@@ -1697,6 +2041,11 @@ class _EventRegistry:
                 dispatch_values()
             if modules:
                 dispatch_modules()
+            if replay is not None:
+                if not stopped():
+                    replay.poll(channels if multi else (channel,) * bool(
+                        frame_handlers or signal_keys))
+                return
             for i, period in periods.items():
                 if stopped():
                     return
@@ -1720,6 +2069,8 @@ class _EventRegistry:
 
         def dispatch_channel_loss(name, total):
             reset_previous(name)
+            if replay is not None:
+                replay.lost(name)
             now = time.monotonic()
             for i in tuple(deadlines):
                 if handlers[i][0] == "timeout" and (not multi or name in routes[i]):
@@ -1751,8 +2102,10 @@ class _EventRegistry:
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
-        polled = bool(watchers or listeners or modules)
-        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * polled
+        polled = bool(watchers or listeners or modules or replay is not None)
+        intervals = [50] * polled
+        if replay is None:
+            intervals += [h[4] for h in handlers if h[4] is not None]
         tick = max(10, gcd(*intervals)) if intervals else 100
         if stop is not None:
             kwargs["stop"] = stopped
@@ -1764,7 +2117,7 @@ class _EventRegistry:
                     raise ValueError("poll_ms must be 10..1000")
                 return run_can_channels(
                     channels,
-                    on_frame=dispatch_frame if frame_handlers else None,
+                    on_frame=dispatch_frame if frame_handlers or replay is not None else None,
                     on_signal=dispatch_signal if signal_keys else None,
                     signals_by_channel=signals_by_channel or None,
                     on_timer=dispatch_timer if intervals else None,
@@ -1776,7 +2129,8 @@ class _EventRegistry:
                 )
             return run(
                 channel=channel,
-                on_frame=dispatch_frame if frame_handlers else None,
+                on_frame=dispatch_frame if frame_handlers or (
+                    signal_keys and replay is not None) else None,
                 on_signal=dispatch_signal if signal_keys else None,
                 signals=signal_keys or None,
                 on_timer=dispatch_timer if intervals else None,
@@ -1882,7 +2236,8 @@ class _LoadObserver:
 
 
 _events = _EventRegistry(channels, _signal_channels, _status_changes,
-                         _watch_values, _read_values, _module_events, _mapped_objects)
+                         _watch_values, _read_values, _module_events, _mapped_objects,
+                         _replay_clock)
 _load = _LoadObserver(_call)
 
 
@@ -1898,6 +2253,7 @@ sdk.send_signals = send_signals
 sdk.send_cyclic = send_cyclic
 sdk.send_signals_cyclic = send_signals_cyclic
 sdk.CyclicMessage = CyclicMessage
+sdk.SendSequence = SendSequence
 sdk.UdsError = UdsError
 sdk.read_did = read_did
 sdk.read_dtcs = read_dtcs

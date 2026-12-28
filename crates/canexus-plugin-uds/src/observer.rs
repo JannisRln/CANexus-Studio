@@ -168,8 +168,21 @@ mod tests {
             response: true,
             stage: names::Stage::Complete,
             did: Some(0xffff),
+            about: None,
         };
         assert!(long.to_string().len() <= MAX_FORMATTED_NAME);
+        for service in 0..=u8::MAX {
+            for sub in 0..=u8::MAX {
+                let message = [&[service, sub, 0x88][..], &[0xff; 17]].concat();
+                for response in [false, true] {
+                    if let Some(label) = names::payload(&message, response, names::Stage::Complete)
+                    {
+                        let text = label.to_string();
+                        assert!(text.len() <= MAX_FORMATTED_NAME, "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

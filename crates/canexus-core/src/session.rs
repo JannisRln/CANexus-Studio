@@ -193,6 +193,8 @@ pub struct SourceStatus {
     /// Admission, publication and latest rejection. Unrouted counts refer to
     /// events published with no attached receiver.
     pub ingest: IngestStats,
+    /// Accepted observations that no receiver can take yet.
+    pub staged_events: usize,
     /// Inline batch or payload backing rejections caused by shared-budget exhaustion.
     pub budget_rejections: u64,
     /// Valid observations rejected before staging due to payload allocation.
@@ -225,6 +227,8 @@ pub struct SubscriptionStatus {
     /// Largest number of queued batches observed for this receiver.
     /// Retained after the queue drains or the receiver detaches.
     pub peak_pending_batches: usize,
+    /// The receiver asked for data at least once.
+    pub asked: bool,
 }
 
 /// Session snapshot, including a frozen copy at the end of stop.
@@ -763,6 +767,11 @@ impl<T> TypedSubscription<T> {
 
         let began = Instant::now();
         let mut state = shared.state.lock().expect("capture state");
+        for subscription in subscriptions {
+            if let Some(sub) = state.subscribers.get_mut(&subscription.id) {
+                sub.status.asked = true;
+            }
+        }
         loop {
             if shared.complete_if_ready(&mut state).is_some() {
                 return Err(WaitAnyError::Disconnected);
@@ -834,6 +843,7 @@ impl<T> TypedSubscription<T> {
                 .subscribers
                 .get_mut(&self.id)
                 .ok_or(RecvTimeoutError::Disconnected)?;
+            sub.status.asked = true;
             if let Some(batch) = sub.queue.pop_front() {
                 let count = sub.matching_count(&batch) as u64;
                 sub.status.pending_events -= count;
@@ -1080,6 +1090,7 @@ impl<T> State<T> {
                     unrouted_events: producer.unrouted_events,
                     ..producer.ingest.stats()
                 },
+                staged_events: producer.ingest.staged_events(),
                 budget_rejections: producer.budget_rejections,
                 payload_rejections: producer.payload_rejections,
                 last_payload_rejection: producer.last_payload_rejection,
@@ -1239,6 +1250,7 @@ impl<T> Subscriber<T> {
                 received_events: 0,
                 pending_events: 0,
                 peak_pending_batches: 0,
+                asked: false,
             },
         }
     }

@@ -123,7 +123,7 @@ The host is responsible for form, order, limits, file names, merging and unknown
 
 Prototype of 2026-12-28, not product code. Synthetic pages with 6 widgets, `git merge-file`, fixed seeds. The mix of actions is an assumption, so the figures compare designs and do not predict a real team.
 
-| Two people change the same page | Before | Dock nodes with lasting names (DEV-DEC-118) | This design |
+| Two people change the same page | Before | Dock nodes with lasting names (DEV-DEC-128) | This design |
 |---|---|---|---|
 | each docks a widget | 100 % | 45 % | 0 % |
 | each docks, moves, removes or resizes | 71 % without resizing | 44 to 50 % without resizing | 13 % |

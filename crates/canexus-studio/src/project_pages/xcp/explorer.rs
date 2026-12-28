@@ -199,6 +199,16 @@ impl Rail {
     }
 }
 impl Explorer {
+    /// The delayed request once its time has come.
+    fn due(&self, ctx: &egui::Context, now: f64) -> Option<Go> {
+        let (at, go) = self.pending?;
+        if now >= at {
+            return Some(go);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - now));
+        None
+    }
+
     pub fn reset_results(&mut self) {
         *self = Self {
             measured: self.measured,
@@ -756,10 +766,8 @@ impl XcpView {
                     explorer.notice = Some(problem);
                 }
             }
-            if let Some(go) = go {
-                explorer.pending = None;
-                state.job = None;
-                self.start(state, project, ui.ctx(), go);
+            if let Some(go) = go.or(explorer.due(ui.ctx(), now)) {
+                self.load(state, project, ui.ctx(), now, go);
             }
             return;
         }
@@ -814,14 +822,7 @@ impl XcpView {
             go = None;
             explorer.pending = Some((now + 0.045, Go::Keep));
         }
-        if let Some((at, wanted)) = explorer.pending {
-            if now >= at {
-                go = go.or(Some(wanted));
-            } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(at - now));
-            }
-        }
+        go = go.or(explorer.due(ui.ctx(), now));
         ui.horizontal_wrapped(|ui| {
             let tree = explorer.view.tree(&state.search);
             for (on, label) in [(true, "Tree"), (false, "List")] {
@@ -988,15 +989,27 @@ impl XcpView {
             }
         }
         if let Some(go) = go {
-            explorer.pending = None;
-            state.job = None;
-            self.start(state, project, ui.ctx(), go);
-            // Cancelled searches still end; the list waits for them.
-            if state.page.is_some() && state.message.as_deref() == Some(WORKERS_BUSY) {
-                state.message = None;
-                state.explorer.pending = Some((now + 0.03, go));
-                ui.ctx().request_repaint();
-            }
+            self.load(state, project, ui.ctx(), now, go);
+        }
+    }
+
+    /// Asks for the rows at `go`, again and again while all workers are busy
+    /// with cancelled searches or the firmware of other views.
+    fn load(
+        &self,
+        state: &mut Runtime,
+        project: &ProjectUi,
+        ctx: &egui::Context,
+        now: f64,
+        go: Go,
+    ) {
+        state.explorer.pending = None;
+        state.job = None;
+        self.start(state, project, ctx, go);
+        if state.message.as_deref() == Some(WORKERS_BUSY) {
+            state.message = None;
+            state.explorer.pending = Some((now + 0.03, go));
+            ctx.request_repaint();
         }
     }
 }

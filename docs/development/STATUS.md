@@ -2,15 +2,86 @@
 
 ## DEV-029 / DEV-025 — Project files that merge well (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; no PR yet. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-117, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; no PR yet. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-127, DEV-DEC-128.
 - Implemented: lasting names of dock nodes and insertion by name; one line per widget setting and per list entry, display settings saved with their signal, one line per DBC file and script ([rules](DEV-029-modular-page-storage.md#text-form-for-version-control-2026-12-28)). Two sessions on one checkout combine independent settings of a widget.
 - Corrected: saving `canexus.toml` changed Windows line endings, so that the whole file was shown as changed.
 - Tests: real Git branches with independent settings of one widget, added DBC files, one-line differences, Windows line endings, comments; a removed signal does not move the display settings of another one.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
 - Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) proposes the architecture for this and awaits owner approval; no further storage change before that. The GUI was not looked at; native Windows check.
+## DEV-041, DEV-042 — Bus errors during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `052a3dca`; PR opened with this change. Owned scope: `replay_bus.rs`, its use in `replay_triggers.rs` and `replay_scripts.rs`. REQ-TX-012, REQ-SCR-003, DEV-DEC-034, DEV-DEC-118.
+- Implemented: the trigger condition **Bus error** fires on the recorded error frames and controller states of a replay, if their time can be compared with the messages.
+- Fixed: states after the last message of a recording, such as a final bus-off, did not reach scripts (since #629).
+- Fixed: the Windows keyboard check gave the seven Tab steps to `Stop` 15 s during a capture, although the hosted runner needs about 2 s per step; it failed on main `3628b04a` (run 52317817810). `Start` and `Stop` now have the same 240 s as the other paths. The limit of 3 s per step is unchanged.
+- Tests: order, a second device clock, a jump, the end of a recording and of a range; triggers of a recording with error frames and a final bus-off; a real script gets 1200 changes, the last one after the last message.
+- Evidence (Linux, local): Clippy; 3471 workspace tests passed, 0 failed, 81 ignored; script tests with a real Python. Not checked: a recording of a real adapter, an MDF4 recording with calibrated bus events, native Windows use.
+- Remaining: DEV-041: bus errors with a real adapter, native GUI evidence. DEV-042: triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040).
+
+## DEV-042 — Timer of `run()` on the time of a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3628b04a`; PR #630, merged as `052a3dca` with 14 of 14 checks passed on `6d1e34ee`, including both native desktop jobs. Owned scope: `_explicit_replay` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Implemented: `run(on_timer=...)` follows the time of the recording like `@canexus.on_timer`, with frame, signal and batch callbacks, a signal cache or alone.
+- Tests: order with a batch and its frames, without messages, unchanged in a measurement; real scripts with a message callback, a signal callback and a cache get 199 calls of a 100 ms timer between the right messages at full speed.
+- Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 81 ignored; script tests with a real Python. Not checked: a recording of a real bus, native Windows use.
+- Remaining: triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
+## DEV-042 — Controller states during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `1a83f41a`; PR #629, merged as `3628b04a` with 11 of 11 checks passed on `2f40629b`, including both native desktop jobs. Owned scope: `replay_states.rs`. REQ-SCR-003, REQ-SCR-014, DEV-DEC-118.
+- Implemented: `on_channel_state` and `channels()` follow the recorded controller states of an open recording. A state whose time cannot be compared with the messages is not reported.
+- Tests: states by device clock, another clock and a jump; without a calibration an MDF4 recording places nothing; a real script gets 1200 changes at full speed in order (without the waiting it loses changes).
+- Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 80 ignored; script tests with a real Python. Not checked: a recording of a real adapter, an MDF4 recording with calibrated states, native Windows use.
+- Remaining: explicit `run(on_timer=...)` callbacks in a replay; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
+## DEV-042 — Script timers on the time of a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `456a67e8`; PR #628, merged as `1a83f41a` with 14 of 14 checks passed on `b3ab6924`, including both native desktop jobs. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Implemented: during a replay `on_timer` and `on_message_timeout` follow the time of the recording, also at full speed, for scripts without messages and on silent channels.
+- Also fixed: tests of the Symbol Explorer no longer share the two firmware readers. A test added with #626 took both for a moment, and another test failed in 2 of 60 local runs; 0 of 260 since.
+- Tests: order of timers, timeouts and messages with another time base, a loop; the position read by a script; with a real Python 19 timer calls between the right messages, 74 timeouts and 1999 calls of a timer without messages in 20 s replayed at full speed.
+- Evidence (Linux, local): Clippy; 3469 workspace tests passed, 0 failed, 79 ignored; Python tests and script tests with a real Python. Not checked: a recording of a real bus, native Windows use.
+- Remaining: channel states of a replay; explicit `run(on_timer=...)` callbacks; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
+## DEV-042 — Protocol events and values during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6d4104cb`; PR #627, merged as `456a67e8` with 10 of 10 checks passed on `d383c4b3`, including both native desktop jobs. Owned scope: `replay_scripts.rs`, `script_ipc/backlog.rs`. REQ-SCR-005, REQ-SCR-014, DEV-DEC-118.
+- Implemented: scripts of a replay also get UDS and CANopen events and the XCP values of the recording. The replay waits for scripts that are behind with them, as it does for messages.
+- Tests: how far a script is behind; a real script gets 3000 UDS exchanges, a node state change and 2999 values from a replay at full speed (without the waiting it loses events).
+- Evidence (Linux, local): Clippy; 3468 workspace tests passed, 0 failed, 78 ignored; script tests with a real Python included. Not checked: a recording of a real ECU, native Windows use.
+- Remaining: channel states of a replay; timers on the time of the recording; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
+## DEV-042 — Scripts during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `77dcee73`; PR #626, merged as `6d4104cb` with 15 of 15 checks passed on `93998ced`, including both native desktop jobs. Owned scope: `replay_scripts.rs`, the switch in the Script Manager. REQ-SCR-014, DEV-DEC-118.
+- Implemented: with "Run scripts during replay" (off by default) the enabled scripts receive the messages, signals and PDO values of an open recording with their recorded times. They cannot send. The replay waits for a script that is behind, at most 1 s without progress.
+- Also fixed (DEV-025): the Symbol Explorer stayed empty when both firmware readers were busy during its first request; it now asks again. Found by a failed Windows CI run on `93fa7b36`.
+- Tests: switch, end and missing transmit endpoint; 20 480 frames at full speed to a slow reader without loss; a stuck reader; a real script gets every message of 20 000 at full speed and cannot send (without the waiting this test fails with losses).
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3467 passed, 0 failed, 77 ignored; Python tests; script tests with real Python. Virtual session under Xvfb (light): an imported ASC file with 6000 messages at speed Max; the script counts all of them on both channels and its send is refused.
+- Remaining: channel states, measured values and protocol events of a replay; timers on the time of the recording; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
+## DEV-039 — Parameters of UDS services in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b9f120ff`; PR #625, merged as `77dcee73` with 14 of 14 checks passed on `6d759bf7`, including both native desktop jobs. Owned scope: `canexus-plugin-uds/src/names.rs`. REQ-DIAG-004.
+- Implemented: the names in the Trace say what a service does: session and reset type, seed or key, start, stop or results of a routine with its identifier, block counter, address and size of memory requests, longest block of a download, communication and DTC settings, kind of input/output control and file transfer. Unknown sub-functions appear as numbers; incomplete ranges in a first frame are left out. `canexus.run()` without handlers now also keeps a script with a started `SendSequence` running, as for `send_cyclic` (DEV-042, REQ-SCR-029).
+- Tests: requests and answers of each kind, missing and impossible parts, every name fits the Trace column.
+- Test repair: `results_stay_visible_while_the_next_ones_load` failed when other tests used both search workers; holding them reproduced it. The test now waits for a free worker and checks the list in every frame until then.
+- Regression on main repaired: the Windows desktop job at `b9f120ff` failed in `real_python_script_runs_with_the_measurement_and_sends_until_stop_all` (exit code 1). Stopping a measurement holds the service while its sources close; if that takes longer than 100 ms, the status query of a script with `on_channel_state` or `on_recording` got `unavailable` and ended the script. Now the changes wait, as values and protocol events already do, and a measurement that is gone counts as its end (`stale_handle`), so `canexus.run()` returns. With the hold extended to 400 ms the same failure appeared in 1 of 12 runs before, and in none of 60 after.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3463 passed, 0 failed, 76 ignored; Python tests; script tests with real Python. Virtual session under Xvfb (light): a script repeats a sequence of eleven requests, the Trace shows their parameters; two long names are cut at the default column width.
+- Remaining: SecurityAccess UI (owner decision); real ECU; native Windows check.
+
+## DEV-042 — Send sequences for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `79edbdf3`; PR #624, merged as `b9f120ff` with 15 of 15 checks passed on `ac0988cc`, including both native desktop jobs. Owned scope: `script_ipc/sequence.rs`, `send_engine/script_sequences.rs`, script SDK, search words of the command palette. REQ-SCR-006, REQ-SCR-029, REQ-UX-024, DEV-DEC-117.
+- Implemented: `canexus.SendSequence` runs sending, waiting and expecting messages on the transmit engine. Waits of all sequences, also those of the panels, end on time instead of on a 10 ms grid. The command palette finds panels by terms such as "uds", "sdo", "dm1" or "python".
+- Tests: times, end, failure and refusal; stop by the script, lost approval and Stop all; 16 bursts at once; a real script against the simulated ECU; palette search.
+- Test repair: the Windows workspace job of main at `f1ecb61c` failed in `script_frames_need_their_own_live_approval` (4 frames instead of 3). The frame was sent before the stop and shown after it, because the capture thread was held up; an added pause of 150 ms reproduced it every time. The test now waits for a marker frame instead of a fixed time and passes with the same pause.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3461 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.
+- Remaining: triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); real adapters; native Windows check.
+
 ## DEV-042 — Scripts read ECUs (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f1ecb61c`; PR opened with this change. Owned scope: `script_ipc/uds.rs`, `send_engine/script_uds.rs`, script SDK. REQ-SCR-005, REQ-DIAG-006, DEV-DEC-116.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f1ecb61c`; PR #623, merged as `79edbdf3` with 14 of 14 checks passed on `6d88c7fa`, including both native desktop jobs. Owned scope: `script_ipc/uds.rs`, `send_engine/script_uds.rs`, script SDK. REQ-SCR-005, REQ-DIAG-006, DEV-DEC-116.
 - Implemented: `canexus.read_did` and `canexus.read_dtcs` ask an ECU over ISO-TP and return the data; `canexus.UdsError` tells a refusal from a missing answer. Only reading services, under the transmit approval of the script. The editor stub describes the SDO and PDO events.
 - Tests: positive, negative and missing answer; a state-changing request is not sent; script and panel on one ECU; end of the approval and Stop all; a real script against the simulated ECU in a virtual measurement.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3459 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.

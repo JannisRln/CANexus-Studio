@@ -208,10 +208,13 @@ impl SequenceHost {
         message.filter(|_| status.state == SeqState::Refused)
     }
 
-    /// Whether any sequence is executing.
+    /// When a sequence continues without a frame.
     #[must_use]
-    pub fn has_active(&self) -> bool {
-        !self.runners.is_empty()
+    pub fn next_due(&self) -> Option<Duration> {
+        self.runners
+            .values()
+            .filter_map(SequenceRunner::next_due)
+            .min()
     }
 
     /// Whether any sequence waits for a frame (frames are only fed then).
@@ -527,7 +530,7 @@ fn describe(kind: &SequenceEventKind) -> String {
     }
 }
 
-fn describe_failure(failure: &SequenceFailure) -> String {
+pub(crate) fn describe_failure(failure: &SequenceFailure) -> String {
     match failure {
         SequenceFailure::Timeout { step } => {
             format!("step {}: wait timed out", one_based(*step))
@@ -787,8 +790,7 @@ mod tests {
             vec![SequenceStep::Wait(at(35)), send(0x100)],
             0,
         );
-        let wake = engine.next_wake().expect("a running sequence needs wakes");
-        assert!(wake <= at(10));
+        assert_eq!(engine.next_wake(), Some(at(35)), "the end of the wait");
         // Follow the advertised wake times only, never feeding a frame.
         let mut sent = Vec::new();
         let mut now = at(0);

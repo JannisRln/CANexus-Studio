@@ -58,9 +58,11 @@ impl Inner {
 #[derive(Debug, Default)]
 pub struct ScriptStatus {
     inner: Mutex<Inner>,
+    pub(super) readers: super::backlog::Readers,
     pub(super) values: super::values::Values,
     pub(super) modules: super::modules::ModuleEvents,
     pub(super) layouts: super::pdo::Layouts,
+    pub(super) replay: super::replay::Replay,
 }
 
 impl ScriptStatus {
@@ -88,6 +90,11 @@ impl ScriptStatus {
     #[must_use]
     pub fn channel(&self, channel: ChannelId) -> CanBusState {
         self.lock().state(channel)
+    }
+
+    /// Number of the next change.
+    pub(super) fn next_change(&self) -> u64 {
+        self.lock().next
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -119,7 +126,7 @@ impl Binding {
     /// Names of the channels this script may still receive.
     pub(super) fn readable_channels(&self) -> Result<HashMap<ChannelId, String>, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         let service = super::transmit::lock_service(&service)?;
         let events = self.events.lock().map_err(|_| "unavailable")?;
         let readable = |source| {
@@ -147,6 +154,8 @@ impl Binding {
         let names = self.readable_channels()?;
         let inner = status.lock();
         let oldest = inner.next - inner.changes.len() as u64;
+        let read = params.after.unwrap_or(inner.next);
+        status.readers.note(self.client, read);
         let Some(after) = params.after else {
             return Ok(json!({"next": inner.next, "lost": 0, "changes": []}));
         };

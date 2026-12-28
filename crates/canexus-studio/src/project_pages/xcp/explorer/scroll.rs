@@ -501,7 +501,7 @@ mod tests {
             while quiet < 4 {
                 self.frame();
                 let state = self.view.runtime.borrow();
-                // Tests share the limit of workers.
+                // Cancelled searches may still run.
                 let message = state.message.as_deref();
                 assert!(message.is_none_or(|m| m == WORKERS_BUSY), "{message:?}");
                 let scroll = state.explorer.position.seen.scroll;
@@ -634,9 +634,17 @@ mod tests {
             state.search = "inner".into();
             state.explorer.pending = Some((0.0, Go::Keep));
         }
-        demo.frame();
-        assert!(demo.view.runtime.borrow().job.is_some());
-        assert_eq!((demo.top(), demo.names()), (top, texts));
+        // Other tests may use all workers; the list stays until one is free.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            demo.frame();
+            assert_eq!((demo.top(), demo.names()), (top.clone(), texts.clone()));
+            if demo.view.runtime.borrow().job.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the search does not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

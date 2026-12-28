@@ -3,6 +3,7 @@ import ast
 import functools
 import gc
 import inspect
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -23,7 +24,7 @@ class Clock:
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
     names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
-             "ScriptApiError"}
+             "ScriptApiError", "_status_changes", "_ReplayTimers"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -33,6 +34,57 @@ def registry_with(run):
 
 def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
+
+
+class SendSequenceTests(unittest.TestCase):
+    """Steps of a sequence as the worker hands them to the host."""
+
+    def setUp(self):
+        names = {"signal_key", "_channel_params", "_send_params", "_signal_values",
+                 "SendSequence", "_milliseconds", "_payload"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names
+                 or isinstance(node, ast.Assign) and any(
+                     getattr(target, "id", None) == "_FD_LENGTHS" for target in node.targets)]
+        self.calls = []
+        self.states = ["running", "finished"]
+
+        def call(method, params):
+            self.calls.append((method, params))
+            if method == "sequence_wait":
+                return {"state": self.states.pop(0), "error": None}
+            return {"job": 4} if method == "sequence_new" else {}
+
+        self.events = types.SimpleNamespace(keep_alive=False)
+        self.sdk = {"_call": call, "_events": self.events}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), self.sdk)
+
+    def test_steps_keep_their_order_and_join_waits_for_the_end(self):
+        sequence = self.sdk["SendSequence"](channel="CAN1")
+        sequence.send(0x100, b"\x01").wait(20).expect(0x200, [2, 0xF0], mask=[0xFF, 0xF0])
+        self.assertFalse(self.events.keep_alive)
+        self.assertTrue(sequence.start(repeat=3).join())
+        self.assertTrue(self.events.keep_alive, "run() waits without handlers")
+        steps = [params["step"] for method, params in self.calls if method == "sequence_step"]
+        self.assertEqual(steps, [
+            {"send": {"can_id": 0x100, "extended": False, "fd": False, "brs": False,
+                      "data": [1]}},
+            {"wait_ms": 20},
+            {"expect": {"can_id": 0x200, "extended": False, "data": [2, 0xF0],
+                        "mask": [0xFF, 0xF0], "timeout_ms": 1000}}])
+        self.assertEqual(self.calls[0], ("sequence_new", {"channel": "CAN1"}))
+        self.assertEqual(self.calls[4], ("sequence_start", {"job": 4, "repeat": 3}))
+        self.assertEqual(len(self.calls), 7)
+
+    def test_wrong_steps_are_not_handed_over(self):
+        sequence = self.sdk["SendSequence"]()
+        for wrong in (lambda: sequence.wait(0), lambda: sequence.send(0x800),
+                      lambda: sequence.send(1, bytes(9)), lambda: sequence.send(1, bytes(9), fd=True),
+                      lambda: sequence.expect(1, [1], mask=[1, 2]),
+                      lambda: sequence.expect(1, timeout_ms=0), lambda: sequence.start(repeat=0)):
+            with self.assertRaises(ValueError):
+                wrong()
+        self.assertEqual(len(self.calls), 1)
 
 
 class UdsReadTests(unittest.TestCase):
@@ -283,6 +335,100 @@ class EventDecoratorTests(unittest.TestCase):
         registry.run()
         self.assertEqual(events, ["fast", "timeout", "fast", "slow",
                                   "fast", "slow", "fast", "slow", "timeout"])
+
+    def test_timers_follow_the_timeline_of_a_replay(self):
+        events = []
+        ms = 1_000_000
+        clock = {"pass": 1, "start_ns": None, "time_ns": None,
+                 "channels": {"CAN1": {"offset_ns": None, "behind": False}}}
+
+        def position(time_ms, behind=False):
+            clock.update(start_ns=5000 * ms, time_ns=time_ms * ms, channels={
+                "CAN1": {"offset_ns": 4000 * ms, "behind": behind}})
+
+        def message(time_ms, **options):
+            # The recording numbers its time differently than the message.
+            return {**frame(**options), "timestamp_ns": (time_ms - 4000) * ms}
+
+        def consume(**options):
+            tick, receive = options["on_timer"], options["on_frame"]
+            tick()
+            position(5400, behind=True)
+            tick()
+            self.assertEqual(events, [], "messages are waiting")
+            receive(message(5000))
+            receive(message(5090, can_id=0x7))
+            self.assertEqual(events, [])
+            receive(message(5230, can_id=0x7))
+            self.assertEqual(events, ["timer", "timeout", "timer"])
+            receive(message(5240))
+            position(5400)
+            tick()
+            tick()
+            self.assertEqual(events[3:], ["timer", "timeout", "timer"])
+            # A loop starts again; nothing is due for the way back.
+            events.clear()
+            clock["pass"] = 2
+            position(5050)
+            receive(message(5000))
+            tick()
+            self.assertEqual(events, [])
+            position(5100)
+            tick()
+            self.assertEqual(events, ["timer"])
+
+        registry, _, _ = registry_with(consume)
+        registry._read_clock = lambda: dict(clock)
+        registry.on_timer(interval_ms=100)(lambda: events.append("timer"))
+        registry.on_message_timeout(can_id=0x123, timeout_ms=150)(
+            lambda: events.append("timeout"))
+        registry.run()
+
+    def test_explicit_timer_follows_the_timeline_of_a_replay(self):
+        events = []
+        ms = 1_000_000
+        clock = {"pass": 1, "start_ns": 5000 * ms, "time_ns": None,
+                 "channels": {"CAN1": {"offset_ns": 4000 * ms, "behind": False}}}
+
+        def message(time_ms):
+            return {**frame(), "timestamp_ns": (time_ms - 4000) * ms}
+
+        def consume(**options):
+            page = {"frames": [message(5050), message(5110), message(5320)]}
+            options["on_batch"](page)
+            for received in page["frames"]:
+                options["on_frame"](received)
+            self.assertEqual(events, ["batch", "timer", "timer", "timer"])
+            clock["time_ns"] = 5400 * ms
+            options["on_timer"]()
+            self.assertEqual(events[4:], ["timer"])
+            events.clear()
+
+        registry, _, _ = registry_with(consume)
+        registry._read_clock = lambda: dict(clock)
+        registry.run(on_batch=lambda _: events.append("batch"),
+                     on_timer=lambda: events.append("timer"), interval_ms=100)
+        self.assertEqual(events, [])
+
+        # Without messages the position of the replay is enough.
+        def only_timer(**options):
+            self.assertNotIn("on_frame", options)
+            clock["time_ns"] = 5700 * ms
+            options["on_timer"]()
+
+        registry, _, _ = registry_with(only_timer)
+        registry._read_clock = lambda: dict(clock)
+        registry.run(on_timer=lambda: events.append("timer"), interval_ms=100)
+        self.assertEqual(events, ["timer"] * 3)
+
+        # In a measurement the callbacks are passed on unchanged.
+        def timer():
+            pass
+
+        registry, _, _ = registry_with(
+            lambda **options: self.assertEqual(options, {"on_timer": timer}))
+        registry._read_clock = lambda: None
+        registry.run(on_timer=timer)
 
     def test_overflow_restarts_pending_timeout_and_resets_each_run(self):
         timeouts = []
@@ -758,6 +904,23 @@ class EventDecoratorTests(unittest.TestCase):
         failure["error"] = namespace["ScriptApiError"]("unknown_client")
         with self.assertRaises(namespace["ScriptApiError"]):
             registry.run()
+
+    def test_a_busy_host_delays_status_changes_and_never_ends_the_script(self):
+        _, _, namespace = registry_with(Mock())
+        busy = namespace["ScriptApiError"]("unavailable")
+        change = {"recording": True}
+        namespace["_call"] = Mock(side_effect=[
+            {"next": 4, "lost": 0, "changes": []}, busy,
+            {"next": 5, "lost": 0, "changes": [change]},
+            namespace["ScriptApiError"]("stale_handle")])
+        read = namespace["_status_changes"]
+        self.assertEqual(read(None), (4, []))
+        self.assertEqual(read(4), (4, []))
+        self.assertEqual(read(4), (5, [change]))
+        with self.assertRaises(namespace["ScriptApiError"]):
+            read(5)
+        self.assertEqual(namespace["_call"].call_args_list[2].args,
+                         ("status_changes", {"after": 4}))
 
     def test_loss_without_a_channel_is_one_total(self):
         def consume(_channels, **options):

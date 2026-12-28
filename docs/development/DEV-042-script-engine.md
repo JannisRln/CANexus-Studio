@@ -657,7 +657,7 @@ def report():
   `ambiguous_value` instead of mixing them up; `ecu="..."` and `file="..."`
   (last parts of the path suffice) name one.
 - One script listens to at most 64 values, and only to those of channels it may
-  receive. Values of a replay are not delivered.
+  receive.
 
 **Diagnostic requests.** A script can follow the UDS traffic of a measurement:
 
@@ -692,7 +692,30 @@ def vin(exchange):
   ECUs. Requests that ask for no answer are left out.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number
-  it missed. Events of a replay are not delivered.
+  it missed.
+
+**Sequences.** A script can hand over messages, waits and expected messages as one unit.
+The application runs them and keeps the times, however busy the script is:
+
+```python
+wake = canexus.SendSequence(channel="body")
+wake.send(0x100, [0x01]).wait(20)
+wake.send_signals(0x120, {"Request": 1})
+wake.expect(0x121, [0x80], mask=[0x80], timeout_ms=100)
+if not wake.start(repeat=3).join():
+    canexus.write(f"{wake.state}: {wake.error}", level="error")
+```
+
+- Nothing is sent before `start()`. The same sequence can be started again after its end.
+- `expect` counts received messages from its own step on. Without one within `timeout_ms`
+  the sequence fails; `error` names the step.
+- A sequence needs its script: `join()` waits for the end, `canexus.run()` without handlers
+  keeps the script running. `stop()`, Stop all, disarm, the end of the script and the
+  end of the measurement end a sequence. "finished" means that every frame was handed to
+  the adapter.
+- A repeated sequence needs a wait or an expected message. A long burst continues when the
+  adapter has sent the frames before it.
+- Limits: 255 steps, 64 sequences per script, 16 running sequences of all scripts.
 
 **Reading an ECU.** A script can ask an ECU itself, without building ISO-TP frames:
 
@@ -784,6 +807,41 @@ def statusword(sample):
   the script. Objects a PDO is mapped to at run time are not followed.
 - All objects of one CAN identifier together are limited to 64 values and 16 PDOs
   (`too_many_objects`).
+
+**Replay** ([DEV-DEC-118](DECISIONS.md)). With "Run scripts during replay" in the
+Script Manager, the enabled scripts also run with an open recording. The switch
+is off at every start of the application, and a measurement takes precedence.
+
+- Scripts start when the recording is open and the switch is on, and end when
+  one of the two ends. Wait for them to start before pressing Play.
+- Handlers get the same messages, signals, PDO values, UDS and CANopen events as
+  in a measurement, with the times of the recording. Channels have their project
+  names and DBCs. UDS requests are recognized on the usual identifiers only.
+- `on_value` gets the XCP values of a recording made by CANexus Studio, which
+  contains the layout of the measurement.
+- Nothing is sent: `send`, `send_cyclic`, sequences and requests to ECUs fail
+  with `receive_only_channel`.
+- At every speed a script gets everything in order. The replay waits for a
+  script that is behind; one that reads nothing for 1 s no longer holds it and
+  then loses messages or events, which is reported as in a measurement.
+- After a seek or in a loop scripts keep running and the times jump back.
+  Unfinished requests and the known node states are forgotten.
+- `on_timer` and `on_message_timeout` follow the time of the recording, so they
+  run equally often at every speed. The time moves with the messages of all
+  channels: in a pause of the recording what is due runs with the next message.
+  A jump forward counts as a pause; after a jump back or in a loop the timers
+  start again. Between different channels the order is not fixed. `on_timer` of
+  `run()` does the same; `on_batch` gets its page before the calls that are due
+  within it.
+- `on_channel_state` and `state` of `channels()` follow the recorded states of
+  the CAN controllers, as far as their time can be compared with the messages:
+  by the clock of the device or the saved calibration of an MDF4 recording.
+  Other states are not reported. States after the last message count too. An
+  open recording keeps its last 4096 bus events, including error frames. After a
+  jump a script gets only the state that holds there.
+- `on_recording` is not called. A request that is still open at the end of the
+  recording is not reported as unanswered.
+- A script can read the first eight channels of a recording.
 
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the

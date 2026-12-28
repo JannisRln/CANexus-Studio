@@ -7,6 +7,7 @@
 //! request that is already queued.
 
 use super::cyclic::{data_frame, ScriptCyclic};
+use super::sequence::ScriptSequence;
 use super::uds::ScriptUds;
 use super::{channel_index, error_name, Binding, CanEvents};
 use crate::app_service::{
@@ -30,6 +31,8 @@ pub enum ScriptTxAction {
     Frame(CanFrame),
     /// One message with a period kept by the host.
     Cyclic(ScriptCyclic),
+    /// Steps the host sends and waits for on its own.
+    Sequence(ScriptSequence),
     /// A reading diagnostic request with its answer.
     Uds(ScriptUds),
 }
@@ -244,7 +247,7 @@ impl Binding {
         endpoint: TxEndpoint,
     ) -> Result<SessionHandle, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         let service = lock_service(&service)?;
         if self.closed.load(Ordering::Acquire) {
             return Err("unknown_client");
@@ -322,7 +325,7 @@ mod tests {
             match &self.0.lock().unwrap()[index].action {
                 ScriptTxAction::Frame(frame) => *frame,
                 ScriptTxAction::Cyclic(cyclic) => cyclic.frame,
-                ScriptTxAction::Uds(_) => panic!("expected a frame"),
+                _ => panic!("expected a frame"),
             }
         }
 
@@ -581,6 +584,92 @@ mod tests {
 
     fn state(binding: &Binding, job: u64) -> Value {
         call(binding, "cyclic_state", json!({"job": job})).unwrap()["state"].clone()
+    }
+
+    #[test]
+    fn a_measurement_that_is_gone_ends_the_script_and_a_busy_one_does_not() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let calls = [
+            ("channels", json!({})),
+            ("status_changes", json!({"after": 0})),
+            (
+                "wait_can",
+                json!({"limit": 1, "channel": "CAN1", "timeout_ms": 1}),
+            ),
+        ];
+        let guard = rig.service.lock().unwrap();
+        for (method, params) in &calls {
+            assert_eq!(
+                call(&binding, method, params.clone()),
+                Err("unavailable"),
+                "{method}"
+            );
+        }
+        drop(guard);
+        drop(rig);
+        for (method, params) in &calls {
+            assert_eq!(
+                call(&binding, method, params.clone()),
+                Err("stale_handle"),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_reads_the_time_of_a_replay_but_not_of_a_measurement() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let clock = || call(&binding, "replay_clock", json!({})).unwrap();
+        let channel = ChannelId::new(0);
+        rig.status.announce_replay_frame(channel, 1, Some(1));
+        assert_eq!(clock(), Value::Null);
+        rig.status.restart_replay();
+        assert_eq!(clock()["time_ns"], Value::Null);
+        rig.status.announce_replay_frame(channel, 70, Some(100));
+        rig.status.set_replay_position(90);
+        let read = clock();
+        let part = |name: &str| read[name].as_u64().unwrap();
+        assert_eq!(
+            (part("pass"), part("start_ns"), part("time_ns")),
+            (1, 70, 90)
+        );
+        let channels = read["channels"].as_object().unwrap();
+        assert!(channels.values().any(|entry| entry["offset_ns"] == -30));
+        assert!(channels.values().all(|entry| entry["behind"] == false));
+        rig.status.restart_replay();
+        assert_eq!(clock()["pass"], 2);
+        assert_eq!(clock()["start_ns"], Value::Null);
+    }
+
+    #[test]
+    fn the_host_sees_how_far_a_script_is_behind() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let push = || {
+            let channel = ChannelId::new(0);
+            assert!(rig
+                .status
+                .push_module_event(channel, "uds", Default::default()));
+        };
+        let read = |after: Value| {
+            call(&binding, "module_events", json!({"after": after})).unwrap();
+            let backlogs = rig.status.backlogs();
+            assert_eq!(backlogs.len(), 1);
+            (backlogs[0].position, backlogs[0].waiting)
+        };
+        push();
+        // Nobody listens yet, so nothing waits.
+        assert!(rig.status.backlogs().is_empty());
+        assert_eq!(read(Value::Null), (1, 0));
+        push();
+        push();
+        // The answer counts once the script comes back for more.
+        assert_eq!(read(json!(1)), (1, 2));
+        assert_eq!(read(json!(3)), (3, 0));
+        binding.close();
+        assert!(rig.status.backlogs().is_empty());
     }
 
     #[test]

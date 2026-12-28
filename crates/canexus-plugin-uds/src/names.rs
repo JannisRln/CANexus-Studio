@@ -14,6 +14,39 @@ pub enum Stage {
     Complete,
 }
 
+/// What a service message asks for or answers, beyond its data identifier.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum About {
+    /// A sub-function or mode by its meaning.
+    Mode(&'static str),
+    /// A sub-function without a common meaning.
+    Other(u8),
+    /// The seed or the key of a security level, with its sub-function.
+    Security(&'static str, u8),
+    /// What happens to a routine.
+    Routine(&'static str, u16),
+    /// Counter of a transferred block.
+    Block(u8),
+    /// Longest message the ECU accepts for one block.
+    LongestBlock(u64),
+    /// A memory range: address and number of bytes.
+    Memory(u64, u32),
+}
+
+impl fmt::Display for About {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Mode(text) => f.write_str(text),
+            Self::Other(sub) => write!(f, "0x{sub:02X}"),
+            Self::Security(what, sub) => write!(f, "{what} 0x{sub:02X}"),
+            Self::Routine(what, id) => write!(f, "{what} 0x{id:04X}"),
+            Self::Block(counter) => write!(f, "block {counter}"),
+            Self::LongestBlock(bytes) => write!(f, "up to {bytes} bytes"),
+            Self::Memory(address, bytes) => write!(f, "0x{address:X}, {bytes} bytes"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Label {
     Service {
@@ -21,6 +54,7 @@ pub enum Label {
         response: bool,
         stage: Stage,
         did: Option<u16>,
+        about: Option<About>,
     },
     Negative(&'static str, u8),
     Consecutive(u8),
@@ -35,11 +69,15 @@ impl fmt::Display for Label {
                 response,
                 stage,
                 did,
+                about,
             } => {
                 let role = if response { "response" } else { "request" };
                 write!(f, "UDS {name} {role}")?;
                 if let Some(id) = did {
                     write!(f, " DID 0x{id:04X}")?;
+                }
+                if let Some(about) = about {
+                    write!(f, " {about}")?;
                 }
                 if stage == Stage::Start {
                     f.write_str(" (ISO-TP FF)")?;
@@ -114,6 +152,108 @@ fn parameters(id: u8, response: bool) -> Option<(usize, usize)> {
         _ => return None,
     };
     Some(if response { answer } else { request })
+}
+
+/// A big-endian number of one to eight bytes.
+fn number(bytes: &[u8]) -> Option<u64> {
+    (1..=8).contains(&bytes.len()).then(|| {
+        bytes
+            .iter()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte))
+    })
+}
+
+/// Address and size after their format byte; `None` if a part is missing or
+/// the size is beyond any memory of an ECU.
+fn memory(params: &[u8]) -> Option<About> {
+    let (format, rest) = params.split_first()?;
+    let (address, size) = (usize::from(format & 15), usize::from(format >> 4));
+    let bytes = rest.get(address..address + size)?;
+    let bytes = u32::try_from(number(bytes)?).ok()?;
+    Some(About::Memory(number(&rest[..address])?, bytes))
+}
+
+/// Meaning of the parameters of a complete or started message.
+fn about(id: u8, response: bool, params: &[u8]) -> Option<About> {
+    let first = *params.first()?;
+    let sub = first & 0x7f;
+    let modes: &[(u8, &'static str)] = match id {
+        sid::SESSION_CONTROL => &[
+            (1, "default"),
+            (2, "programming"),
+            (3, "extended"),
+            (4, "safety system"),
+        ],
+        sid::ECU_RESET => &[(1, "hard"), (2, "key off/on"), (3, "soft")],
+        sid::READ_DTC => &[
+            (1, "number by status"),
+            (2, "by status"),
+            (3, "snapshot list"),
+            (4, "snapshot"),
+            (6, "extended data"),
+            (0x0a, "supported codes"),
+        ],
+        sid::COMMUNICATION_CONTROL => &[
+            (0, "receive and send"),
+            (1, "receive only"),
+            (2, "send only"),
+            (3, "off"),
+        ],
+        sid::DTC_SETTING => &[(1, "on"), (2, "off")],
+        sid::LINK_CONTROL => &[
+            (1, "check fixed rate"),
+            (2, "check rate"),
+            (3, "change rate"),
+        ],
+        sid::SECURITY_ACCESS => {
+            return Some(match sub {
+                0 | 0x7f => About::Other(sub),
+                _ if sub % 2 == 1 => About::Security("seed", sub),
+                _ => About::Security("key", sub),
+            })
+        }
+        sid::ROUTINE_CONTROL => {
+            let what = match sub {
+                1 => "start",
+                2 => "stop",
+                3 => "results",
+                _ => return Some(About::Other(sub)),
+            };
+            let id = params.get(1..3)?.try_into().ok()?;
+            return Some(About::Routine(what, u16::from_be_bytes(id)));
+        }
+        sid::IO_CONTROL => {
+            return Some(About::Mode(match params.get(2)? {
+                0 => "return control",
+                1 => "default",
+                2 => "freeze",
+                3 => "adjust",
+                _ => return None,
+            }))
+        }
+        sid::FILE_TRANSFER => {
+            return Some(About::Mode(match first {
+                1 => "add file",
+                2 => "delete file",
+                3 => "replace file",
+                4 => "read file",
+                5 => "read directory",
+                6 => "resume file",
+                _ => return None,
+            }))
+        }
+        sid::TRANSFER_DATA => return Some(About::Block(first)),
+        sid::REQUEST_DOWNLOAD | sid::REQUEST_UPLOAD if response => {
+            let bytes = params.get(1..1 + usize::from(first >> 4))?;
+            return number(bytes).map(About::LongestBlock);
+        }
+        sid::REQUEST_DOWNLOAD | sid::REQUEST_UPLOAD => return memory(&params[1..]),
+        sid::READ_MEMORY if !response => return memory(params),
+        sid::WRITE_MEMORY => return memory(params),
+        _ => return None,
+    };
+    let known = modes.iter().find(|(value, _)| *value == sub);
+    Some(known.map_or(About::Other(sub), |(_, text)| About::Mode(text)))
 }
 
 /// Whether `request` asks for no answer if it succeeds.
@@ -244,6 +384,7 @@ pub fn payload(bytes: &[u8], response: bool, stage: Stage) -> Option<Label> {
         response,
         stage,
         did,
+        about: about(id, response, params),
     })
 }
 
@@ -324,9 +465,17 @@ mod tests {
     #[test]
     fn programming_and_control_services_are_named() {
         for (id, data, expected) in [
-            (0x7e0, &[2, 0x85, 2][..], "UDS ControlDTCSetting request"),
-            (0x7e8, &[2, 0xc5, 2], "UDS ControlDTCSetting response"),
-            (0x7e0, &[3, 0x28, 3, 1], "UDS CommunicationControl request"),
+            (
+                0x7e0,
+                &[2, 0x85, 2][..],
+                "UDS ControlDTCSetting request off",
+            ),
+            (0x7e8, &[2, 0xc5, 2], "UDS ControlDTCSetting response off"),
+            (
+                0x7e0,
+                &[3, 0x28, 3, 1],
+                "UDS CommunicationControl request off",
+            ),
             (
                 0x7e0,
                 &[0x10, 11, 0x34, 0, 0x44, 8, 0, 0],
@@ -335,15 +484,15 @@ mod tests {
             (
                 0x7e8,
                 &[4, 0x74, 0x20, 0x0f, 0xff],
-                "UDS RequestDownload response",
+                "UDS RequestDownload response up to 4095 bytes",
             ),
-            (0x7e8, &[2, 0x76, 1], "UDS TransferData response"),
+            (0x7e8, &[2, 0x76, 1], "UDS TransferData response block 1"),
             (0x7e0, &[1, 0x37], "UDS RequestTransferExit request"),
             (0x7e8, &[1, 0x77], "UDS RequestTransferExit response"),
             (
                 0x7e0,
                 &[5, 0x2f, 0xd0, 1, 3, 1],
-                "UDS InputOutputControlByIdentifier request DID 0xD001",
+                "UDS InputOutputControlByIdentifier request DID 0xD001 adjust",
             ),
             (
                 0x7e8,
@@ -363,6 +512,55 @@ mod tests {
         ] {
             assert_eq!(label(id, data), None, "{data:02x?}");
         }
+    }
+
+    #[test]
+    fn parameters_are_explained_and_incomplete_ones_left_out() {
+        let text = |response, bytes: &[u8], stage| {
+            let label = payload(bytes, response, stage).unwrap().to_string();
+            label
+                .split_once(if response { "response" } else { "request" })
+                .unwrap()
+                .1
+                .trim()
+                .to_owned()
+        };
+        for (response, bytes, expected) in [
+            (false, &[0x10, 3][..], "extended"),
+            (false, &[0x10, 0x82], "programming"),
+            (true, &[0x50, 0x60, 0, 50, 1, 0xf4], "0x60"),
+            (false, &[0x11, 1], "hard"),
+            (false, &[0x19, 2, 0xff], "by status"),
+            (false, &[0x27, 1], "seed 0x01"),
+            (true, &[0x67, 2], "key 0x02"),
+            (false, &[0x31, 1, 2, 3], "start 0x0203"),
+            (true, &[0x71, 3, 2, 3, 0], "results 0x0203"),
+            (false, &[0x36, 0xff, 1], "block 255"),
+            (false, &[0x38, 4, 0, 1, b'a'], "read file"),
+            (
+                false,
+                &[0x34, 0, 0x24, 8, 0, 0x10, 0, 0x10, 0],
+                "0x8001000, 4096 bytes",
+            ),
+            (false, &[0x23, 0x11, 0x20, 4], "0x20, 4 bytes"),
+            (true, &[0x7d, 0x11, 0x20, 4], "0x20, 4 bytes"),
+            // Missing or impossible parts are not guessed.
+            (false, &[0x23, 0x14, 0x20, 4], ""),
+            (false, &[0x23, 0x10, 0x20, 4], ""),
+            (false, &[0x23, 0xff, 0x20, 4], ""),
+            (false, &[0x23, 0x51, 0x20, 1, 0, 0, 0, 0], ""),
+            (true, &[0x74, 0x40, 1, 2], ""),
+            (true, &[0x63, 1, 2, 3], ""),
+            (false, &[0x3e, 0], ""),
+        ] {
+            assert_eq!(
+                text(response, bytes, Stage::Single),
+                expected,
+                "{bytes:02x?}"
+            );
+        }
+        let start = [0x34, 0, 0x44, 8, 0, 0];
+        assert_eq!(text(false, &start, Stage::Start), "(ISO-TP FF)");
     }
 
     #[test]

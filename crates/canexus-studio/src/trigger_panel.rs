@@ -609,7 +609,7 @@ impl TriggerPanel {
                      frames to the triggers (live capture takes precedence). Bookmark, Notify \
                      and Run script run; Start/Stop TX and logging never run in a replay. A \
                      seek, stop or loop restarts evaluation; time conditions follow the \
-                     recording's timestamps. A replay has no bus errors.",
+                     recording's timestamps.",
             );
         });
         if self.status.batches_shed > 0 || self.status.bus_events_shed > 0 {

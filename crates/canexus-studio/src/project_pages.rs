@@ -117,6 +117,27 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.write_console", "Write Console"),
 ];
 
+/// Words people search a widget by that its name does not contain.
+fn search_words(kind: &str) -> &'static str {
+    match kind {
+        "builtin.trace" => "messages frames log",
+        "builtin.database" => "dbc messages",
+        "builtin.graphics" => "plot chart curve oscilloscope",
+        "builtin.numeric" => "value data gauge",
+        "builtin.canopen" => "nmt sdo pdo eds dcf heartbeat emergency",
+        NETWORK_KIND => "ecu address claim pgn",
+        DIAGNOSTICS_KIND => "dm1 dm2 dtc spn fmi trouble codes faults",
+        "builtin.diagnostics" => "uds iso-tp isotp ecu did vin dtc trouble codes faults",
+        GENERATOR_KIND => "simulate cyclic signals",
+        "builtin.send" => "send raw frame message cyclic",
+        "builtin.xcp.symbols" => "elf variables",
+        "builtin.xcp.calibration" => "parameters",
+        "builtin.scripts" => "python automation",
+        "builtin.write_console" => "output print log",
+        _ => "",
+    }
+}
+
 /// Shared icon for a built-in widget kind, used wherever widgets are offered
 /// and on their dock tabs.
 pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
@@ -3259,13 +3280,9 @@ impl ProjectPages {
             icon: widget_icon(entry.kind),
             label: format!("Add {}", entry.label),
             keywords: format!(
-                "widget insert new {}{}",
+                "widget insert new {} {}",
                 entry.kind,
-                if entry.kind == "builtin.database" {
-                    " dbc"
-                } else {
-                    ""
-                }
+                search_words(entry.kind)
             ),
             unavailable: busy.or_else(|| self.builtin_widget_unavailable(entry.kind)),
         });

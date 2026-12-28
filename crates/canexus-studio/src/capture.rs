@@ -2636,6 +2636,10 @@ impl CaptureRuntime {
             let started = match request.action {
                 ScriptTxAction::Frame(frame) => engine.send_script(owner.channel, frame, now),
                 ScriptTxAction::Cyclic(cyclic) => engine.start_script_cyclic(owner, cyclic, now),
+                ScriptTxAction::Sequence(sequence) => {
+                    engine.begin_script_sequence(owner, sequence, now);
+                    Ok(())
+                }
                 ScriptTxAction::Uds(request) => {
                     engine.begin_script_uds(owner, request, now);
                     Ok(())
@@ -2678,6 +2682,7 @@ impl CaptureRuntime {
                 .collect(),
             transmit: Arc::clone(scripts),
             status: Arc::clone(&scripts.status),
+            queue_batches: SCRIPT_QUEUE_BATCHES,
         })
     }
 }
@@ -5238,9 +5243,31 @@ mod tests {
         harness.wait_for("end with the script", |_| {
             control.state() == CyclicState::Stopped
         });
-        thread::sleep(Duration::from_millis(100));
+        // Frames appear in their order, so a marker shows that none is missing,
+        // however long the capture thread was held up.
+        let marker = |row: u8| {
+            let frame = CanFrame::new(
+                CanId::standard(TEST_ID).unwrap(),
+                CanFrameFlags::CLASSIC,
+                2,
+                &[0xff, row],
+            )
+            .unwrap();
+            let job = RowJob::Frame {
+                channel: ChannelId::new(channel),
+                frame,
+                schedule: Schedule::OneShot,
+            };
+            let row = row.into();
+            harness.tx.send(TxCommand::Start { row, job }).unwrap();
+            harness.wait_for("marker", |h| {
+                h.test_frames().iter().any(|shown| shown.value == frame)
+            });
+        };
+        marker(1);
         let sent = count(&harness);
         thread::sleep(Duration::from_millis(100));
+        marker(2);
         assert_eq!(count(&harness), sent);
         harness.finish();
         assert_eq!(

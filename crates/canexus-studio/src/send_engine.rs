@@ -33,6 +33,7 @@ use crate::sequence_host::{
 pub(crate) mod canopen;
 pub(crate) mod j1939;
 pub(crate) mod nmt;
+mod script_sequences;
 mod script_uds;
 pub(crate) mod uds;
 pub(crate) mod xcp;
@@ -42,7 +43,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection, Observed},
-    script_ipc::{CyclicLease, ScriptCyclic, ScriptUds},
+    script_ipc::{CyclicLease, ScriptCyclic, ScriptSequence, ScriptUds, SequenceEnd},
     session::Generation,
     time::TimestampOrigin,
     transmit::{
@@ -199,9 +200,6 @@ pub const STATUS_ROW_LIMIT: usize = 256;
 const JOB_MAP_LIMIT: usize = 1024;
 /// Lateness up to this value is not counted as late (host loop granularity).
 pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
-/// Polling period of running sequences (a Wait step's due time has no
-/// scheduler job, so the worker must wake without bus traffic).
-pub const SEQUENCE_POLL: Duration = Duration::from_millis(10);
 /// Script one-shots admitted per worker pass.
 pub const SCRIPT_JOBS: usize = 16;
 /// Cyclic messages of all scripts together.
@@ -698,6 +696,7 @@ pub struct TxEngine {
     target: TxTarget,
     /// Cyclic messages of scripts; they have no row of the Transmit widget.
     script_jobs: BTreeMap<JobId, ScriptJob>,
+    script_sequences: script_sequences::Controller,
     /// Diagnostic requests of scripts.
     script_uds: script_uds::Controller,
     forced_disarms: u32,
@@ -750,7 +749,8 @@ impl TxEngine {
             max_jobs: TxConfig::default().max_jobs
                 + SCRIPT_JOBS
                 + SCRIPT_CYCLIC_JOBS
-                + script_uds::MAX_REQUESTS,
+                + script_uds::MAX_REQUESTS
+                + script_sequences::JOBS_PER_PASS,
             ..TxConfig::default()
         };
         let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
@@ -785,6 +785,7 @@ impl TxEngine {
             physical,
             target: target.clone(),
             script_jobs: BTreeMap::new(),
+            script_sequences: script_sequences::Controller::default(),
             script_uds: script_uds::Controller::default(),
             forced_disarms: 0,
             refused_arms: 0,
@@ -1194,6 +1195,8 @@ impl TxEngine {
         self.uds.observe(frames, &mut self.scheduler, self.now);
         self.script_uds
             .observe(frames, &mut self.scheduler, self.now);
+        self.script_sequences
+            .observe(frames, &mut self.scheduler, self.physical, self.now);
         self.j1939.observe(frames, self.now);
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
@@ -1306,6 +1309,8 @@ impl TxEngine {
         }
         self.now = self.now.max(now);
         self.sequences.on_time(self.now, &mut self.scheduler);
+        self.script_sequences
+            .tick(&mut self.scheduler, self.physical, self.now);
         let armed = self.is_armed();
         self.tick_probe();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
@@ -1429,15 +1434,17 @@ impl TxEngine {
             let uds = self.uds.next_wake(self.now);
             let script_uds = (!self.script_uds.is_empty()).then(|| self.now + uds::PASS);
             let j1939 = self.j1939.next_wake(self.now);
-            // Runners expose no deadline, so active sequences are polled.
-            let poll = self
-                .sequences
-                .has_active()
-                .then(|| self.now + SEQUENCE_POLL);
-            [self.scheduler.next_due(), poll, uds, script_uds, j1939]
-                .into_iter()
-                .flatten()
-                .min()
+            [
+                self.scheduler.next_due(),
+                self.sequences.next_due(),
+                uds,
+                script_uds,
+                self.script_sequences.next_due(self.now),
+                j1939,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         } else {
             Some(Duration::ZERO)
         }
@@ -1462,6 +1469,8 @@ impl TxEngine {
         self.scheduler.dispose(reason);
         self.script_jobs.clear();
         self.script_uds.withdraw(&mut self.scheduler, |_| false);
+        self.script_sequences
+            .withdraw(&mut self.scheduler, self.now, |_| false);
         self.armed = false;
         self.disposed = true;
         self.dirty = true;
@@ -1638,6 +1647,32 @@ impl TxEngine {
         }
     }
 
+    /// Starts a sequence of an approved script. The script gets every result,
+    /// also a refusal, through the sequence itself.
+    pub(crate) fn begin_script_sequence(
+        &mut self,
+        owner: ScriptOwner,
+        sequence: ScriptSequence,
+        now: Duration,
+    ) {
+        self.now = self.now.max(now);
+        let channel = owner.channel.get();
+        let fd = sequence.definition.steps().iter().any(|step| {
+            matches!(step, SequenceStep::Send { frame, .. }
+                if frame.flags().format == CanFormat::Fd)
+        });
+        let problem = (!self.is_armed())
+            .then(|| "transmission is not ready".into())
+            .or_else(|| self.target.channel_problem(channel))
+            .or_else(|| self.target.fd_problem(channel).filter(|_| fd));
+        if let Some(reason) = problem {
+            sequence.lease.end(SequenceEnd::Failed(reason));
+            return;
+        }
+        self.dirty = true;
+        self.script_sequences.begin(owner, sequence);
+    }
+
     /// Begins a reading diagnostic request of an approved script. The script
     /// gets every result, also a refusal, through the request itself.
     pub(crate) fn begin_script_uds(
@@ -1695,7 +1730,9 @@ impl TxEngine {
     /// Whether scripts have cyclic messages here.
     #[must_use]
     pub fn has_script_jobs(&self) -> bool {
-        !self.script_jobs.is_empty() || !self.script_uds.is_empty()
+        !self.script_jobs.is_empty()
+            || !self.script_uds.is_empty()
+            || !self.script_sequences.is_empty()
     }
 
     /// Applies new payloads and stop requests of scripts, and withdraws every
@@ -1704,6 +1741,9 @@ impl TxEngine {
     pub fn reconcile_scripts(&mut self, approved: impl Fn(ScriptOwner) -> bool, now: Duration) {
         self.now = self.now.max(now);
         let mut withdrawn = self.script_uds.withdraw(&mut self.scheduler, &approved);
+        withdrawn |= self
+            .script_sequences
+            .withdraw(&mut self.scheduler, self.now, &approved);
         for (job, entry) in std::mem::take(&mut self.script_jobs) {
             if !self.scheduler.has_job_work(job) {
                 entry.lease.finished();
@@ -1863,6 +1903,8 @@ impl TxEngine {
         self.uds
             .cancel(&mut self.scheduler, "Stopped by the user", self.now);
         self.script_uds.withdraw(&mut self.scheduler, |_| false);
+        self.script_sequences
+            .withdraw(&mut self.scheduler, self.now, |_| false);
         self.j1939
             .cancel(&mut self.scheduler, "Stopped by the user");
         // Sequences first, so none can start another send after the stop.
@@ -2416,6 +2458,80 @@ pub(crate) mod tests {
             engine.confirm(emission.request, now);
         }
         emissions.iter().map(|e| e.frame.data().to_vec()).collect()
+    }
+
+    fn begin_script_sequence(
+        engine: &mut TxEngine,
+        steps: Vec<SequenceStep>,
+        now: Duration,
+    ) -> canexus_core::script_ipc::SequenceControl {
+        let (control, lease) = canexus_core::script_ipc::sequence_link();
+        let definition = SequenceDefinition::new(steps, &Default::default()).unwrap();
+        let sequence = ScriptSequence { definition, lease };
+        engine.begin_script_sequence(script_owner(0), sequence, now);
+        control
+    }
+
+    #[test]
+    fn a_script_sequence_keeps_its_times_and_reports_its_end() {
+        let send = |byte| SequenceStep::Send {
+            channel: ChannelId::new(0),
+            frame: script_frame(&[byte]),
+        };
+        let steps = || vec![send(1), SequenceStep::Wait(at(35)), send(2)];
+        let end = |control: &canexus_core::script_ipc::SequenceControl| control.wait(at(0));
+        let mut engine = TxEngine::new();
+        let refused = begin_script_sequence(&mut engine, steps(), at(0));
+        assert!(matches!(end(&refused), Some(SequenceEnd::Failed(_))));
+        engine.apply(TxCommand::Arm(true), at(0));
+
+        let control = begin_script_sequence(&mut engine, steps(), at(0));
+        assert_eq!(script_pass(&mut engine, at(0), true), [[1]]);
+        assert_eq!(engine.next_wake(), Some(at(35)), "the end of the wait");
+        assert!(script_pass(&mut engine, at(34), true).is_empty());
+        assert_eq!(end(&control), None);
+        assert_eq!(script_pass(&mut engine, at(35), true), [[2]]);
+        assert_eq!(end(&control), Some(SequenceEnd::Finished));
+        assert!(!engine.has_script_jobs());
+
+        // The script, its approval and Stop all end a sequence.
+        for case in 0..3 {
+            let start = 100 * (case + 1);
+            let control = begin_script_sequence(&mut engine, steps(), at(start));
+            assert_eq!(script_pass(&mut engine, at(start), true), [[1]]);
+            match case {
+                0 => control.stop(),
+                1 => assert!(script_pass(&mut engine, at(start + 1), false).is_empty()),
+                _ => engine.apply(TxCommand::StopAll, at(start + 1)),
+            }
+            assert!(script_pass(&mut engine, at(start + 50), true).is_empty());
+            assert_eq!(end(&control), Some(SequenceEnd::Stopped), "case {case}");
+            assert!(!engine.has_script_jobs());
+        }
+    }
+
+    #[test]
+    fn many_script_sequences_share_the_scheduler_and_the_rest_is_refused() {
+        let frames = (0..40).map(|byte| SequenceStep::Send {
+            channel: ChannelId::new(0),
+            frame: script_frame(&[byte]),
+        });
+        let steps: Vec<_> = frames.collect();
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        let controls: Vec<_> = (0..=script_sequences::MAX_SEQUENCES)
+            .map(|_| begin_script_sequence(&mut engine, steps.clone(), at(0)))
+            .collect();
+        let mut sent = 0;
+        for now in 0..40 {
+            sent += script_pass(&mut engine, at(now), true).len();
+        }
+        assert_eq!(sent, script_sequences::MAX_SEQUENCES * steps.len());
+        let (last, accepted) = controls.split_last().unwrap();
+        assert!(matches!(last.wait(at(0)), Some(SequenceEnd::Failed(_))));
+        for control in accepted {
+            assert_eq!(control.wait(at(0)), Some(SequenceEnd::Finished));
+        }
     }
 
     #[test]

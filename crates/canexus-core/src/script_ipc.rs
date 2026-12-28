@@ -1,12 +1,15 @@
 //! Internal, versioned JSON-line IPC for trusted Python workers.
 //! Stdout is protocol-only; stderr carries user output.
 
+mod backlog;
 mod can_buffer;
 mod cyclic;
 mod data_transport;
 mod load;
 mod modules;
 mod pdo;
+mod replay;
+mod sequence;
 mod status;
 mod transmit;
 mod uds;
@@ -46,10 +49,12 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub use backlog::{ScriptBacklog, ScriptList};
 pub use cyclic::{
     cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
 };
 pub use load::{ScriptCallbacks, ScriptLoad, ScriptQueue};
+pub use sequence::{sequence_link, ScriptSequence, SequenceControl, SequenceEnd, SequenceLease};
 pub use status::ScriptStatus;
 pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 pub use uds::{uds_link, ScriptUds, UdsAnswer, UdsReply, UdsWait};
@@ -330,6 +335,8 @@ pub(super) struct Binding {
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
     cyclic: Mutex<cyclic::CyclicJobs>,
+    /// Send sequences the script defined.
+    sequences: Mutex<sequence::Sequences>,
     /// Diagnostic request the script waits for.
     uds: Mutex<uds::Waiting>,
     status: Option<Arc<ScriptStatus>>,
@@ -467,6 +474,7 @@ impl Binding {
             queue_batches,
             transmit: access.transmit,
             cyclic: Mutex::default(),
+            sequences: Mutex::default(),
             uds: Mutex::default(),
             status: access.status,
             load: load::LoadMeter::default(),
@@ -490,6 +498,9 @@ impl Binding {
         }
         if let Ok(mut events) = self.events.lock() {
             events.clear();
+        }
+        if let Some(status) = &self.status {
+            status.forget_reader(self.client);
         }
     }
 
@@ -717,7 +728,7 @@ impl Binding {
 
     fn receive_page(&self, query: CanQuery<'_>) -> Result<ReceivedCanPage, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
         let began = Instant::now();
         let mut first = true;
         loop {
@@ -862,7 +873,7 @@ impl Binding {
         let wait = self.live_wait(params.timeout_ms)?;
         let began = Instant::now();
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
 
         let mut first = true;
         loop {
@@ -974,7 +985,7 @@ impl Binding {
     /// The control stream remains usable during a blocking data wait.
     fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
         let service = shared_service.try_lock().map_err(|_| "unavailable")?;
         if self.closed.load(Ordering::Acquire) {
             return Err("unknown_client");
@@ -1014,7 +1025,7 @@ impl Binding {
         let Some(session) = self.session else {
             return Ok(json!([]));
         };
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         // Every run() starts with this query: ride out a short contention.
         let service = transmit::lock_service(&service)?;
         if self.closed.load(Ordering::Acquire) {
@@ -1132,6 +1143,34 @@ impl Binding {
                 self.stop_cyclic(&params)?;
                 Ok(json!({}))
             }
+            "sequence_new" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"job": self.new_sequence(&params)?}))
+            }
+            "sequence_step" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.add_sequence_step(params)?;
+                Ok(json!({}))
+            }
+            "sequence_start" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.start_sequence(&params)?;
+                Ok(json!({}))
+            }
+            "sequence_stop" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.stop_sequence(&params)?;
+                Ok(json!({}))
+            }
+            method @ ("sequence_state" | "sequence_wait") => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.sequence_state(&params, method == "sequence_wait")
+            }
             "uds_read" => {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
@@ -1212,6 +1251,11 @@ impl Binding {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.status_changes(&params)
+            }
+            "replay_clock" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.replay_clock(&params)
             }
             "module_events" => {
                 let params =
