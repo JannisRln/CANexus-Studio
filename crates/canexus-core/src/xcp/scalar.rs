@@ -8,7 +8,9 @@ use super::{AddressGranularity, ByteOrder, Command, Session, State, WriteAccess}
 use crate::dbc::import::DbcValueEntry;
 use canexus_firmware_debug::dwarf::{Catalog, Fact, Kind};
 use canexus_firmware_debug::selector::Resolved;
-use canexus_firmware_debug::types::{IntegerLayout, IntegerValue, LayoutError, TypeGraph};
+use canexus_firmware_debug::types::{
+    BitSlice, IntegerLayout, IntegerValue, LayoutError, TypeGraph,
+};
 
 /// Supported integer storage widths in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +61,15 @@ impl ScalarType {
             Self::Float32 => 4,
             Self::Float64 => 8,
             Self::Bool => 1,
+        }
+    }
+}
+
+impl ScalarType {
+    const fn unsigned(self) -> Self {
+        match self {
+            Self::Signed(width) => Self::Unsigned(width),
+            other => other,
         }
     }
 }
@@ -198,6 +209,8 @@ impl Encoded {
 pub struct Codec {
     kind: ScalarType,
     order: ByteOrder,
+    /// Bitfield inside the integer; such a codec only reads.
+    bits: Option<BitSlice>,
 }
 
 fn integer_error(error: LayoutError) -> CodecError {
@@ -253,13 +266,38 @@ impl Codec {
 
     #[must_use]
     pub const fn new(kind: ScalarType, order: ByteOrder) -> Self {
-        Self { kind, order }
+        Self {
+            kind,
+            order,
+            bits: None,
+        }
+    }
+
+    /// Reads only a bitfield of the integer this codec describes, with the
+    /// signedness of the integer. Writing would overwrite the neighbouring
+    /// bits, so [`Self::encode`] refuses it.
+    pub fn with_bits(self, bits: BitSlice) -> Result<Self, CodecError> {
+        if !matches!(self.kind, ScalarType::Unsigned(_) | ScalarType::Signed(_))
+            || usize::from(bits.shift() + bits.width()) > self.kind.bytes() * 8
+        {
+            return Err(CodecError::UnsupportedRepresentation);
+        }
+        Ok(Self {
+            bits: Some(bits),
+            ..self
+        })
+    }
+
+    /// The bitfield this codec reads; `None` for a whole value.
+    #[must_use]
+    pub const fn bits(self) -> Option<BitSlice> {
+        self.bits
     }
 
     /// Converts the supported DWARF base encoding and byte size into a codec.
     /// The caller must establish that float representation is IEEE-754 and
     /// boolean representation is 0/1; target-specific variants are excluded.
-    /// Pointer, enum, bitfield and aggregate semantics are not inferred.
+    /// Pointer, enum and aggregate semantics are not inferred.
     pub fn from_dwarf_base(
         encoding: u16,
         bytes: u64,
@@ -276,14 +314,32 @@ impl Codec {
         Ok(Self::new(kind, order))
     }
 
-    /// Codec for reading a resolved base type or enum. An enum is read as its
-    /// integer storage; its names are separate (`TypeGraph::readable_enum`).
-    /// This does not permit writing an enum.
+    /// Codec for reading a resolved base type, enum or bitfield. An enum is
+    /// read as its integer storage; its names are separate
+    /// (`TypeGraph::readable_enum`). This does not permit writing an enum.
     pub fn for_reading(
         catalog: &Catalog<'_>,
         resolved: &Resolved<'_, '_>,
     ) -> Result<Self, CodecError> {
         let ty = resolved.ty();
+        if let Some(bits) = resolved.bits() {
+            // The resolver only accepts integers, enums and one-bit booleans.
+            let signed = match ty.kind {
+                Kind::Enumeration => TypeGraph::new(catalog)
+                    .readable_enum(ty.id)
+                    .map_err(integer_error)?
+                    .storage
+                    .is_signed(),
+                _ => matches!(ty.encoding, Fact::Value(0x05 | 0x06)),
+            };
+            let width = Width::from_bytes(resolved.byte_size())?;
+            let kind = if signed {
+                ScalarType::Signed(width)
+            } else {
+                ScalarType::Unsigned(width)
+            };
+            return Self::new(kind, resolved.byte_order()).with_bits(bits);
+        }
         match (ty.kind, ty.encoding) {
             (Kind::BaseType, Fact::Value(encoding)) => {
                 Self::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())
@@ -326,7 +382,11 @@ impl Codec {
         self.order
     }
 
+    /// Bytes of a whole value. A bitfield is never written.
     pub fn encode(self, value: RawValue) -> Result<Encoded, CodecError> {
+        if self.bits.is_some() {
+            return Err(CodecError::UnsupportedRepresentation);
+        }
         let len = self.kind.bytes();
         if let Some(layout) = self.integer_layout()? {
             let value = match value {
@@ -354,6 +414,19 @@ impl Codec {
     }
 
     pub fn decode(self, bytes: &[u8]) -> Result<RawValue, CodecError> {
+        if let Some(bits) = self.bits {
+            let loaded = Self::new(self.kind.unsigned(), self.order).decode(bytes)?;
+            let RawValue::Unsigned(loaded) = loaded else {
+                return Err(CodecError::UnsupportedRepresentation);
+            };
+            let value = bits.extract(loaded);
+            return Ok(if matches!(self.kind, ScalarType::Signed(_)) {
+                let unused = 64 - u32::from(bits.width());
+                RawValue::Signed(((value << unused) as i64) >> unused)
+            } else {
+                RawValue::Unsigned(value)
+            });
+        }
         if let Some(layout) = self.integer_layout()? {
             return layout
                 .decode(bytes)
@@ -398,7 +471,15 @@ impl Codec {
     /// Produces an exactly representable finite number for semantic conversion.
     /// Large integers that cannot survive f64 conversion are rejected.
     pub fn exact_number(self, value: RawValue) -> Result<f64, CodecError> {
-        self.encode(value)?;
+        match (self.bits, self.kind, value) {
+            (None, ..) => {
+                self.encode(value)?;
+            }
+            // What `decode` returns for a bitfield.
+            (_, ScalarType::Unsigned(_), RawValue::Unsigned(_))
+            | (_, ScalarType::Signed(_), RawValue::Signed(_)) => {}
+            _ => return Err(CodecError::WrongType),
+        }
         let number = match value {
             RawValue::Unsigned(value) => {
                 let number = value as f64;

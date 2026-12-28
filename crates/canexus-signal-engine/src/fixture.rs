@@ -24,6 +24,9 @@ pub struct Member {
     pub name: Option<String>,
     pub ty: TypeId,
     pub offset: u64,
+    /// First bit from the start of the record and width of a bitfield, which
+    /// has no byte offset.
+    pub bits: Option<(u64, u64)>,
 }
 
 /// Supported DWARF type shapes.
@@ -154,6 +157,7 @@ impl Fixture {
                     name: Some(member.into()),
                     ty,
                     offset,
+                    bits: None,
                 };
                 offset += self.size_of(ty);
                 m
@@ -235,6 +239,7 @@ const A_ENUM: u8 = 20;
 const A_ENUMERATOR: u8 = 21;
 const A_VAR_DECLARATION: u8 = 22;
 const A_VAR_DEFINITION: u8 = 23;
+const A_MEMBER_BITS: u8 = 24;
 
 fn abbrevs() -> Vec<u8> {
     const STRP: u8 = 0x0e;
@@ -261,6 +266,12 @@ fn abbrevs() -> Vec<u8> {
             0x0d,
             false,
             &[(NAME, STRP), (TYPE, REF_ADDR), (0x38, UDATA)],
+        ),
+        (
+            A_MEMBER_BITS,
+            0x0d,
+            false,
+            &[(NAME, STRP), (TYPE, REF_ADDR), (0x6b, UDATA), (0x0d, UDATA)],
         ),
         (
             A_MEMBER_ANON,
@@ -350,13 +361,22 @@ impl Writer {
         for member in members {
             match &member.name {
                 Some(name) => {
-                    self.info.push(A_MEMBER);
+                    self.info.push(if member.bits.is_some() {
+                        A_MEMBER_BITS
+                    } else {
+                        A_MEMBER
+                    });
                     self.strp(name);
                 }
                 None => self.info.push(A_MEMBER_ANON),
             }
             self.type_ref(member.ty);
-            uleb(&mut self.info, member.offset);
+            if let (Some(_), Some((first, width))) = (&member.name, member.bits) {
+                uleb(&mut self.info, first);
+                uleb(&mut self.info, width);
+            } else {
+                uleb(&mut self.info, member.offset);
+            }
         }
         self.info.push(0);
     }
@@ -949,11 +969,13 @@ pub fn rich() -> Fixture {
                 name: Some("lo".into()),
                 ty: u8t,
                 offset: 0,
+                bits: None,
             },
             Member {
                 name: Some("hi".into()),
                 ty: u8t,
                 offset: 1,
+                bits: None,
             },
         ],
     });
@@ -965,16 +987,19 @@ pub fn rich() -> Fixture {
                 name: Some("word".into()),
                 ty: u16t,
                 offset: 0,
+                bits: None,
             },
             Member {
                 name: Some("bytes".into()),
                 ty: anon,
                 offset: 0,
+                bits: None,
             },
             Member {
                 name: None,
                 ty: u8t,
                 offset: 0,
+                bits: None,
             },
         ],
     });

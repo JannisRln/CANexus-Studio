@@ -344,6 +344,7 @@ fn completed_entry(
 
 fn location(
     entry: &Entry<'_, '_, '_>,
+    dwarf: &Dwarf<Slice<'_>>,
     unit: &gimli::Unit<Slice<'_>>,
     absolute: bool,
 ) -> Result<Location, Error> {
@@ -356,8 +357,15 @@ fn location(
         _ => return Ok(Location::DynamicOrUnsupported),
     };
     let mut ops = expression.operations(unit.encoding());
-    let Some(gimli::Operation::Address { address }) = ops.next()? else {
-        return Ok(Location::DynamicOrUnsupported);
+    let address = match ops.next()? {
+        Some(gimli::Operation::Address { address }) => address,
+        // Clang writes DWARF 5 addresses once, in a table.
+        Some(gimli::Operation::AddressIndex { index }) => match dwarf.address(unit, index) {
+            Ok(address) => address,
+            // Without the table only this variable has no address.
+            Err(_) => return Ok(Location::DynamicOrUnsupported),
+        },
+        _ => return Ok(Location::DynamicOrUnsupported),
     };
     if ops.next()?.is_some() {
         return Ok(Location::DynamicOrUnsupported);
@@ -664,7 +672,7 @@ impl<'a> Catalog<'a> {
                     address_size: unit.encoding().address_size,
                     dwarf_version: unit.encoding().version,
                     alignment: number(entry, gimli::DW_AT_alignment)?,
-                    location: location(entry, &unit, elf.file_type == 2)?,
+                    location: location(entry, &dwarf, &unit, elf.file_type == 2)?,
                     subtree_end: 0,
                 };
                 catalog
@@ -1168,7 +1176,7 @@ impl<'a> Catalog<'a> {
         {
             return Err(ResolveError::Unsupported);
         }
-        let byte_offset = match member.member_offset {
+        let byte_offset = match member_start(owner, member) {
             Fact::Value(value) => value.nonnegative().ok_or(ResolveError::InvalidBounds)?,
             _ => return Err(ResolveError::Unsupported),
         };
@@ -1184,6 +1192,16 @@ impl<'a> Catalog<'a> {
             byte_offset,
             byte_size,
         })
+    }
+}
+
+/// Offset of a member in its record. Every member of a union starts at the
+/// union, so compilers may leave the offset out there (DWARF 5, 5.7.6).
+#[must_use]
+pub fn member_start(owner: &Node<'_>, member: &Node<'_>) -> Fact<Number> {
+    match member.member_offset {
+        Fact::Missing if owner.kind == Kind::Union => Fact::Value(Number::Unsigned(0)),
+        offset => offset,
     }
 }
 

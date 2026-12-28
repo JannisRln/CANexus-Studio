@@ -200,14 +200,17 @@ impl Index {
             Err(_) => (
                 String::new(),
                 false,
-                Err("Bit fields and members with a special layout cannot be measured".into()),
+                Err("Members with a special layout cannot be measured".into()),
             ),
         };
         Some(Row {
             name: node.selection.label(),
             concrete_path: None,
             leaf: node.leaf,
-            ty,
+            ty: match &facts {
+                Ok(facts) => facts.typed(ty),
+                Err(_) => ty,
+            },
             address: String::new(),
             selection: Some(node.selection),
             facts,
@@ -548,9 +551,10 @@ mod tests {
             let ancestors = page.index.ancestors(id);
             assert_eq!(ancestors.len(), 2);
             assert_eq!(page.rows[ancestors[1]].name, "fault_list");
-            // Bit fields are listed, but say why they cannot be measured.
-            let severity = demo.id("fault_list->severity");
-            assert!(page.rows[severity].facts.is_err());
+            // Bitfields are measured, but never written.
+            let severity = &page.rows[demo.id("fault_list->severity")];
+            assert!(severity.facts.as_ref().unwrap().read_only);
+            assert!(severity.ty.contains(" : "), "{}", severity.ty);
         }
     }
 
@@ -564,7 +568,7 @@ mod tests {
             demo.values("fault_list", &[]).unwrap().paths,
             ["fault_list"]
         );
-        for name in ["fault_list->value", "*knock_map"] {
+        for name in ["fault_list->value", "fault_list->severity", "*knock_map"] {
             let values = demo.values(name, &[]).unwrap();
             assert_eq!(values.paths, [name]);
             let row = demo.page().index.row(values.rows[0]).unwrap();
@@ -580,7 +584,6 @@ mod tests {
             assert_eq!(loaded, saved);
             demo.page().index.validate(&loaded).unwrap();
         }
-        assert!(demo.values("fault_list->severity", &[]).is_err());
         // A function has no values.
         let hook = demo.id("idle_hook");
         assert!(!demo.page().rows[hook].expandable);

@@ -1081,8 +1081,9 @@ impl<'a> CalibrationSession<'a> {
         if write && resolved.read_only() {
             return Err(Error::WriteDenied);
         }
-        // Enum writes need a check of the written value (REQ-FW-009).
-        if write && resolved.ty().kind == Kind::Enumeration {
+        // Enum writes need a check of the written value, and a written
+        // bitfield would overwrite its neighbours (REQ-FW-009).
+        if write && (resolved.ty().kind == Kind::Enumeration || resolved.bits().is_some()) {
             return Err(Error::UnsupportedType);
         }
         let codec = self.codec(&resolved, false)?;

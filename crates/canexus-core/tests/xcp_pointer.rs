@@ -424,8 +424,13 @@ fn a_value_is_written_at_the_address_its_pointers_have_now() {
         key("fault_list", &[">", ".next", ">", ".code"]),
         key("fault_list", &[">", ".next"]),
         key("engine", &[".engine_speed_rpm"]),
+        key("fault_list", &[">", ".severity"]),
     ];
     let plan = plan(&signals);
+    // Writing a bitfield would overwrite its neighbours; reading leaves them out.
+    assert_eq!(plan.write_type(4), Some(Err(WriteBlock::UnsupportedType)));
+    let severity = plan.decode_poll(4, &[0b1111_1011]).unwrap();
+    assert_eq!(severity.raw, Ok(RawValue::Unsigned(0b101)));
     let word = Some(Ok(ScalarType::Unsigned(Width::Two)));
     assert_eq!(plan.write_type(1), word);
     // A pointer itself is never written.

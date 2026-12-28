@@ -3621,11 +3621,13 @@ fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
     assert!(rows.iter().all(|row| !row.path.starts_with("active.")));
     assert!(rows
         .iter()
-        .filter(|row| matches!(
-            row.path.as_str(),
-            "duplicate" | "motor.flags" | "register_only"
-        ))
+        .filter(|row| matches!(row.path.as_str(), "duplicate" | "register_only"))
         .all(|row| row.address.is_none()));
+    // A bitfield has the address of the bytes it is read from.
+    let flags = rows.iter().find(|row| row.path == "motor.flags").unwrap();
+    let read = resolve(&cat, flags.selector.as_ref().unwrap()).unwrap();
+    assert!(read.bits().is_some());
+    assert_eq!(flags.address, Some(read.address_candidate()));
 }
 
 #[test]

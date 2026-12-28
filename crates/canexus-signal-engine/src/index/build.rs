@@ -347,7 +347,7 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
             scalar: (ty.kind == Kind::Enumeration
                 || ty.kind == Kind::BaseType && matches!(ty.encoding, Fact::Value(_)))
                 && matches!(resolved.byte_size(), 1 | 2 | 4 | 8),
-            read_only: resolved.read_only(),
+            read_only: resolved.read_only() || resolved.bits().is_some(),
         }
     }
 
