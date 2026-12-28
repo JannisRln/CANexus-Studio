@@ -4,8 +4,8 @@
 //! never derive target layout from the host ABI and confer no XCP access.
 
 use crate::dwarf::{
-    is_declaration, ArtifactContext, Catalog, CompilationContext, DieId, Fact, Kind, Node, Number,
-    ResolveError,
+    is_declaration, member_start, ArtifactContext, Catalog, CompilationContext, DieId, Fact, Kind,
+    Node, Number, ResolveError,
 };
 use crate::selector::{Cursor, ResolutionError, Step, SymbolKey};
 use crate::ByteOrder;
@@ -260,6 +260,50 @@ pub struct BitfieldLayout {
     container: Option<StorageRange>,
 }
 
+/// Place of a bitfield in the integer loaded from its read unit, a run of
+/// 1, 2, 4 or 8 bytes in the byte order of the target.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct BitSlice {
+    shift: u8,
+    width: u8,
+}
+
+impl BitSlice {
+    /// `None` unless 1 to 64 bits fit into a loaded 64-bit integer.
+    #[must_use]
+    pub const fn new(shift: u8, width: u8) -> Option<Self> {
+        if width == 0 || shift as u16 + width as u16 > 64 {
+            return None;
+        }
+        Some(Self { shift, width })
+    }
+
+    /// Bits of the loaded integer below the field.
+    #[must_use]
+    pub const fn shift(self) -> u8 {
+        self.shift
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u8 {
+        self.width
+    }
+
+    /// The field's bits, moved to bit 0; not sign-extended.
+    #[must_use]
+    pub const fn extract(self, loaded: u64) -> u64 {
+        (loaded >> self.shift) & (u64::MAX >> (64 - self.width))
+    }
+}
+
+/// Bytes to read for a bitfield, relative to the containing aggregate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadUnit {
+    pub byte_offset: u64,
+    pub byte_size: u64,
+    pub bits: BitSlice,
+}
+
 /// Explicit storage extent, relative to the containing object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageRange {
@@ -315,6 +359,37 @@ impl BitfieldLayout {
         Ok(self.integer.value_from_bits(raw, self.width))
     }
 
+    /// The smallest 1, 2, 4 or 8 bytes of the aggregate that hold the whole
+    /// field, aligned to their size where the aggregate has room for it.
+    fn read_unit(self, owner_bytes: u64) -> Option<ReadUnit> {
+        let field = u64::from(self.bytes);
+        let end = self.offset + field;
+        let (byte_offset, byte_size) = [1_u64, 2, 4, 8]
+            .into_iter()
+            .filter(|&size| size >= field && size <= owner_bytes)
+            .find_map(|size| {
+                let aligned = self.offset / size * size;
+                let fits = aligned + size >= end && aligned + size <= owner_bytes;
+                fits.then_some((aligned, size))
+            })
+            .or_else(|| {
+                // A packed field that crosses every aligned unit.
+                let size = field.next_power_of_two();
+                (size <= 8 && size <= owner_bytes)
+                    .then(|| (self.offset.min(owner_bytes - size), size))
+            })?;
+        let first = (self.offset - byte_offset) * 8 + u64::from(self.first_bit);
+        let shift = match self.integer.order {
+            ByteOrder::LittleEndian => first,
+            ByteOrder::BigEndian => byte_size * 8 - first - u64::from(self.width),
+        };
+        Some(ReadUnit {
+            byte_offset,
+            byte_size,
+            bits: BitSlice::new(u8::try_from(shift).ok()?, self.width)?,
+        })
+    }
+
     fn from_memory_bits(
         start: u64,
         width: u64,
@@ -343,25 +418,21 @@ impl BitfieldLayout {
     fn legacy_start(
         offset: u64,
         container_bytes: u64,
-        high_offset: u64,
+        high_offset: i64,
         width: u64,
         order: ByteOrder,
     ) -> Result<u64, LayoutError> {
-        let container_bits = container_bytes
-            .checked_mul(8)
-            .ok_or(LayoutError::OutOfRange)?;
-        let used = high_offset
-            .checked_add(width)
-            .filter(|&end| end <= container_bits)
-            .ok_or(LayoutError::OutOfRange)?;
+        let container_bits = i128::from(container_bytes) * 8;
+        let high_offset = i128::from(high_offset);
+        let below = container_bits - high_offset - i128::from(width);
+        if below < 0 {
+            return Err(LayoutError::OutOfRange);
+        }
         let within = match order {
-            ByteOrder::LittleEndian => container_bits - used,
+            ByteOrder::LittleEndian => below,
             ByteOrder::BigEndian => high_offset,
         };
-        offset
-            .checked_mul(8)
-            .and_then(|base| base.checked_add(within))
-            .ok_or(LayoutError::OutOfRange)
+        u64::try_from(i128::from(offset) * 8 + within).map_err(|_| LayoutError::OutOfRange)
     }
 }
 
@@ -393,6 +464,9 @@ pub struct ResolvedSymbol<'a> {
 pub struct TypeGraph<'catalog, 'elf> {
     catalog: &'catalog Catalog<'elf>,
 }
+
+/// DW_ATE_boolean.
+const BOOLEAN: u16 = 0x02;
 
 fn number(fact: Fact<Number>) -> Result<u64, LayoutError> {
     match fact {
@@ -679,6 +753,54 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
 
     /// Validate a direct member by its DIE, including unnamed members.
     pub fn member_by_id(&self, owner: DieId, member: DieId) -> Result<MemberStorage, LayoutError> {
+        self.member_storage(owner, member, |base| match base.kind {
+            Kind::Enumeration => self.enum_storage(base),
+            Kind::BaseType => self.integer_base(base),
+            _ => Err(LayoutError::Unsupported),
+        })
+    }
+
+    /// Where to read a bitfield. Like [`Self::readable_enum`], this accepts an
+    /// enum without evidence of its signedness as raw unsigned value, and a
+    /// boolean of one bit. `None` for every other member.
+    pub(crate) fn readable_bits(&self, owner: DieId, name: &[u8]) -> Option<(DieId, ReadUnit)> {
+        let (owner, _) = self.definition(owner).ok()?;
+        let mut matches = self
+            .catalog
+            .children(owner.id)
+            .filter(|node| node.kind == Kind::Member && node.name == Some(name));
+        let member = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let storage = self.member_storage(owner.id, member.id, |base| match base.kind {
+            Kind::Enumeration => Ok(self.readable_enum(base.id)?.storage),
+            Kind::BaseType
+                if base.encoding == Fact::Value(BOOLEAN)
+                    && number(member.bit_size)? == 1
+                    && number(base.byte_size)? == 1 =>
+            {
+                IntegerLayout::new(1, false, self.catalog.byte_order())
+            }
+            Kind::BaseType => self.integer_base(base),
+            _ => Err(LayoutError::Unsupported),
+        });
+        let Ok(MemberStorage::Bits {
+            type_id, layout, ..
+        }) = storage
+        else {
+            return None;
+        };
+        let owner_bytes = self.catalog.type_byte_size(owner.id).ok()?;
+        Some((type_id, layout.read_unit(owner_bytes)?))
+    }
+
+    fn member_storage(
+        &self,
+        owner: DieId,
+        member: DieId,
+        integer: impl Fn(&Node<'_>) -> Result<IntegerLayout, LayoutError>,
+    ) -> Result<MemberStorage, LayoutError> {
         let (owner, _) = self.definition(owner)?;
         let member = self.catalog.get(member).ok_or(ResolveError::Missing)?;
         if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
@@ -702,15 +824,11 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         }
         let type_id = reference(member.type_ref)?;
         let (base, _) = self.definition(type_id)?;
-        let integer = match base.kind {
-            Kind::Enumeration => self.enum_storage(base)?,
-            Kind::BaseType => self.integer_base(base)?,
-            _ => return Err(LayoutError::Unsupported),
-        };
+        let integer = integer(base)?;
         let width = number(member.bit_size)?;
         let owner_bytes = self.catalog.type_byte_size(owner.id)?;
         let explicit_bytes = optional_number(member.byte_size)?;
-        let offset = optional_number(member.member_offset)?;
+        let offset = optional_number(member_start(owner, member))?;
         let mut container = None;
         let start = match (member.data_bit_offset, member.legacy_bit_offset) {
             (Fact::Value(data), Fact::Missing) if member.dwarf_version >= 4 => {
@@ -743,24 +861,27 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
             (Fact::Missing, Fact::Value(high)) => {
                 let offset = offset.ok_or(LayoutError::MissingEvidence)?;
                 let bytes = explicit_bytes.unwrap_or(u64::from(integer.bytes));
-                if bytes == 0
-                    || offset
-                        .checked_add(bytes)
-                        .is_none_or(|end| end > owner_bytes)
-                {
+                let end = offset.checked_add(bytes).ok_or(LayoutError::OutOfRange)?;
+                // In a packed record GCC and Clang describe a container that
+                // is longer than the record, or a field that ends behind its
+                // container (a negative offset). That is only proven for
+                // little endian; the field itself stays inside the record.
+                let little = integer.order == ByteOrder::LittleEndian;
+                let high = match high {
+                    Number::Signed(high) => high,
+                    #[allow(clippy::cast_possible_wrap)] // -1 written as a 64-bit constant
+                    Number::Unsigned(high) => high as i64,
+                };
+                if bytes == 0 || !little && (end > owner_bytes || high < 0) {
                     return Err(LayoutError::OutOfRange);
                 }
-                container = Some(StorageRange {
-                    byte_offset: offset,
-                    byte_size: bytes,
-                });
-                BitfieldLayout::legacy_start(
-                    offset,
-                    bytes,
-                    number(Fact::Value(high))?,
-                    width,
-                    integer.order,
-                )?
+                if end <= owner_bytes && high >= 0 {
+                    container = Some(StorageRange {
+                        byte_offset: offset,
+                        byte_size: bytes,
+                    });
+                }
+                BitfieldLayout::legacy_start(offset, bytes, high, width, integer.order)?
             }
             (Fact::Missing, Fact::Missing) => return Err(LayoutError::MissingEvidence),
             _ => return Err(LayoutError::Unsupported),
@@ -938,6 +1059,58 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_unit_of_a_bitfield_holds_the_same_bits() {
+        let memory: [u8; 11] = [
+            0xa7, 0x31, 0xfe, 0x0c, 0x95, 0x5b, 0xe2, 0x48, 0xd6, 0x13, 0x7a,
+        ];
+        let mut refused = 0;
+        for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+            for owner in [1_u64, 2, 3, 4, 8, 11] {
+                for width in 1..=64_u64 {
+                    for start in 0..(owner * 8).saturating_sub(width - 1) {
+                        let integer = IntegerLayout::new(8, false, order).unwrap();
+                        let field =
+                            BitfieldLayout::from_memory_bits(start, width, owner, integer).unwrap();
+                        let Some(unit) = field.read_unit(owner) else {
+                            // Nine bytes, or no unit inside a small packed record.
+                            refused += 1;
+                            assert!(field.bytes == 9 || owner < 4 || owner == 11);
+                            continue;
+                        };
+                        assert!(unit.byte_offset + unit.byte_size <= owner);
+                        let size = unit.byte_size as usize;
+                        let from = unit.byte_offset as usize;
+                        let mut loaded = [0; 8];
+                        let loaded = match order {
+                            ByteOrder::LittleEndian => {
+                                loaded[..size].copy_from_slice(&memory[from..from + size]);
+                                u64::from_le_bytes(loaded)
+                            }
+                            ByteOrder::BigEndian => {
+                                loaded[8 - size..].copy_from_slice(&memory[from..from + size]);
+                                u64::from_be_bytes(loaded)
+                            }
+                        };
+                        let offset = field.offset as usize;
+                        let direct = field
+                            .decode(&memory[offset..offset + field.byte_size()])
+                            .unwrap();
+                        assert_eq!(
+                            IntegerValue::Unsigned(unit.bits.extract(loaded)),
+                            direct,
+                            "{order:?} {owner} {start}+{width}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(refused > 0);
+        assert_eq!(BitSlice::new(60, 5), None);
+        assert_eq!(BitSlice::new(0, 0), None);
+        assert_eq!(BitSlice::new(0, 64).unwrap().extract(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn exact_integer_extremes_and_endian_roundtrips() {

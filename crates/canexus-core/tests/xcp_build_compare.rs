@@ -577,7 +577,7 @@ fn explicit_enum_values_and_representation_are_compared_semantically() {
 }
 
 #[test]
-fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() {
+fn modern_bitfields_compare_offsets_and_widths() {
     let a = Build {
         bitfield: true,
         ..Build::default()
@@ -623,10 +623,25 @@ fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() 
     flags.steps.push(Step::Member {
         name: "flags".into(),
     });
-    assert_eq!(
-        compare_builds(a, a, &flags, Limits::default()).outcome,
-        Outcome::Unresolved
-    );
+    // The same holds for a selected bitfield.
+    for (b, outcome) in [
+        (a, Outcome::Unchanged),
+        (relocated, Outcome::AddressOnly),
+        (
+            Build {
+                bit_offset: 65,
+                ..a
+            },
+            Outcome::TypeOrLayoutChanged,
+        ),
+        (Build { bit_width: 4, ..a }, Outcome::TypeOrLayoutChanged),
+        (Build { bit_width: 33, ..a }, Outcome::Unresolved),
+    ] {
+        assert_eq!(
+            compare_builds(a, b, &flags, Limits::default()).outcome,
+            outcome
+        );
+    }
 }
 
 #[test]

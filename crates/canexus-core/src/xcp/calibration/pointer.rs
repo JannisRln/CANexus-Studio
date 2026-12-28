@@ -324,11 +324,12 @@ impl CalibrationSession<'_> {
             })?);
         }
         let codec = self.codec(&path.value, true)?;
-        // Enum writes need a check of the written value (REQ-FW-009), and a
-        // written pointer would move everything behind it.
+        // Enum writes need a check of the written value, a written bitfield
+        // would overwrite its neighbours (REQ-FW-009), and a written pointer
+        // would move everything behind it.
         let write = if path.value.read_only() {
             Err(WriteBlock::ReadOnly)
-        } else if path.value.ty().kind != Kind::BaseType {
+        } else if path.value.ty().kind != Kind::BaseType || path.value.bits().is_some() {
             Err(WriteBlock::UnsupportedType)
         } else if codec.kind().bytes() > MAX_CLASSIC_WRITE {
             Err(WriteBlock::TooLarge)

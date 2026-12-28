@@ -586,7 +586,10 @@ impl Index {
         Some(Row {
             concrete_path: None,
             leaf: meta.leaf().to_owned(),
-            ty: meta.type_name,
+            ty: match &facts {
+                Ok(facts) => facts.typed(meta.type_name),
+                Err(_) => meta.type_name,
+            },
             address,
             selection,
             facts,

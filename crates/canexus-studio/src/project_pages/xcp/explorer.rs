@@ -1480,7 +1480,7 @@ impl Explorer {
                     };
                     ui.add(egui::Label::new(egui::RichText::new(ty).weak()).truncate())
                         .on_hover_text(match &c.facts {
-                            Ok(f) => format!("{} B · {}", f.bytes, f.representation),
+                            Ok(f) => f.layout_label(),
                             Err(e) => e.clone(),
                         });
                 });
@@ -1800,11 +1800,7 @@ impl Explorer {
             fact(ui, "Aliases", &extra.aliases.join(", "));
             match &row.facts {
                 Ok(f) => {
-                    fact(
-                        ui,
-                        "Layout",
-                        &format!("{} B · {}", f.bytes, f.representation),
-                    );
+                    fact(ui, "Layout", &f.layout_label());
                     fact(
                         ui,
                         "Access",
@@ -1812,6 +1808,8 @@ impl Explorer {
                             "Behind a pointer, checked while measuring"
                         } else if row.pointer.is_some() {
                             "Read-only pointer"
+                        } else if f.bits.is_some() {
+                            "Bitfield, read-only"
                         } else if f.read_only {
                             "Read-only scalar"
                         } else {

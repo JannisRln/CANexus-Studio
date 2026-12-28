@@ -550,8 +550,13 @@ impl Definitions {
             SymbolRef::Alias { id } => {
                 let alias = self.alias(id).ok_or(ResolutionError::MissingAlias)?;
                 let resolved = resolve(catalog, &alias.selector)?;
+                // A bitfield is read as fewer bytes than its declared type has.
+                let byte_size = match resolved.bits() {
+                    Some(_) => catalog.type_byte_size(resolved.selected_type())?,
+                    None => resolved.byte_size(),
+                };
                 if alias.expected.as_ref().is_some_and(|expected| {
-                    resolved.byte_size() != expected.byte_size
+                    byte_size != expected.byte_size
                         || expected.encoding.is_some_and(|value| {
                             resolved.ty().kind != Kind::BaseType
                                 || resolved.ty().encoding != Fact::Value(value)

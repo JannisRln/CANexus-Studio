@@ -1,8 +1,18 @@
 # Implementation status
 
+## DEV-043 — Bitfields of the firmware are measurable (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea9d3b31`; PR opened with this change. Owned scope: `BitSlice` and the read unit in `canexus-firmware-debug`, `Codec::bits`, the bits in the XCP decode context. REQ-FW-005, REQ-FW-008, REQ-FW-009 (writes stay refused).
+- Implemented: a bitfield can be searched, polled, measured by DAQ, recorded and replayed like any other scalar, also behind a pointer ([rules](DEV-043-firmware-providers.md#bitfields-as-measurement-values-2026-12-28)). Nothing writes a bitfield.
+- Corrected on the way: bitfields of packed records in DWARF 2–4 (little endian), union members without an offset, and variables of Clang with DWARF 5, which had no address at all.
+- The cache format of the symbol index is now 6; an older cache is built again.
+- Tests: a program compiled with GCC and Clang (DWARF 2, 4 and 5) prints its memory and its values, which are compared with the decoded ones; read units in both byte orders; comparison of two builds; replay with bits; refused writes.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3405 passed, 0 failed, 73 ignored. Virtual session under Xvfb with the simulated demo ECU: four bitfields by DAQ, two of them behind a pointer, had the values of the firmware source.
+- Remaining: bitfield writes (REQ-FW-009); a real ECU and a big endian compiler; ECUs that refuse narrow reads (word granularity); compiler and ABI detection per unit (REQ-FW-002/003); providers; a grouped array row in the Symbol Explorer names the type without the bit width.
+
 ## DEV-042 — Channel and recording events, resource use of scripts (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f86ec81a`; PR opened with this change. Owned scope: `script_ipc/status.rs`, the status handlers in `worker.py`, `script_ui/usage.rs`. REQ-SCR-003, REQ-SCR-007, REQ-SCR-041.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f86ec81a`; PR #609, merged as `ea9d3b31` with 21 of 21 checks passed on `fba1f8d2`. Owned scope: `script_ipc/status.rs`, the status handlers in `worker.py`, `script_ui/usage.rs`. REQ-SCR-003, REQ-SCR-007, REQ-SCR-041.
 - Implemented: `canexus.on_channel_state` and `canexus.on_recording`; `canexus.channels()` has the state of each channel; the Script Manager shows CPU and memory of every running script ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22)).
 - Dependency: `sysinfo` (MIT) is now a direct dependency of the desktop. It was already part of the app through `craft-platform`, with the same features.
 - Tests: only changes count, bounded list, position and loss, channels of the script only, end of the measurement; handlers per channel, one request per interval, unknown channel; sum over child processes, reused process numbers; a real Python script gets the start and the end of a recording and a reported bus-off.
