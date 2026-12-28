@@ -32,13 +32,14 @@ column was checked in the code or in the running demo project.
 | Undo of new values | Yes | Yes |
 | Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
 | Compare two sets | New: list of the differences, without the ECU | Yes |
-| Edit or copy parts of a set offline | No | Yes |
+| Copy parts of a set into another one offline | New: marked parameters and cells, also into a duplicate | Yes |
+| Edit a value of a set offline | No | Yes |
 | Calibration pages, flash | No | Yes |
 
 ## Largest remaining gaps, in suggested order
 
 1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
-2. Parameter sets: editing and merging offline (REQ-CAL-007, REQ-XCP-UX-009).
+2. Parameter sets: editing single values offline (REQ-XCP-UX-009).
 3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 4. Symbols for the addresses of XCP commands in the Trace.
 

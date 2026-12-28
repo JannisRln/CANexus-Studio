@@ -93,6 +93,17 @@ pub(crate) enum Request {
     Delete {
         id: String,
     },
+    Duplicate {
+        id: String,
+        new_id: String,
+        name: String,
+    },
+    /// Takes parameters and cells of another set.
+    Copy {
+        from: String,
+        to: String,
+        paths: BTreeSet<String>,
+    },
 }
 
 #[derive(Default)]
@@ -181,6 +192,14 @@ fn carry_out(project: &mut ProjectUi, request: Request) -> Result<(), String> {
             (id, Some(table))
         }
         Request::Delete { id } => (ObjectId(Kind::Calibration, id), None),
+        Request::Duplicate { id, new_id, name } => {
+            let (id, table) = xcp_dataset::duplicate(catalog, &id, &new_id, &name)?;
+            (id, Some(table))
+        }
+        Request::Copy { from, to, paths } => {
+            let (id, table) = xcp_dataset::copy(catalog, &from, &to, &paths)?;
+            (id, Some(table))
+        }
     };
     project.stage_parameter_set(id, table)
 }
@@ -375,6 +394,20 @@ pub(crate) struct Line {
     /// Stored values; empty where a set has none.
     pub(crate) values: [String; 2],
     pub(crate) relation: Relation,
+}
+
+impl Line {
+    /// Whether this value can be copied from the set `from` (0 or 1) into the
+    /// other one. An array that cannot be read has no value.
+    pub(crate) fn copyable(&self, from: usize) -> bool {
+        let has = match self.relation {
+            Relation::Same => false,
+            Relation::Differs => true,
+            Relation::OnlyFirst => from == 0,
+            Relation::OnlySecond => from == 1,
+        };
+        has && self.values[from].starts_with(|c: char| c.is_ascii_digit() || c == '-')
+    }
 }
 
 /// Compares two sets of one ECU, cell by cell. Values of different kinds of
@@ -586,6 +619,20 @@ mod tests {
         let place = |path: &str| lines.iter().position(|line| line.path == path);
         assert!(place("map[2]") < place("map[10]"));
         assert_eq!(lines.len(), 4 + 12);
+        assert_eq!(
+            ["a", "b", "kind", "wide"].map(|path| of(path).copyable(0)),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            ["a", "b", "kind", "wide"].map(|path| of(path).copyable(1)),
+            [false, true, true, false]
+        );
+        let unreadable = Line {
+            path: "map".into(),
+            values: ["not readable".into(), "-1".into()],
+            relation: Relation::Differs,
+        };
+        assert_eq!([0, 1].map(|from| unreadable.copyable(from)), [false, true]);
     }
 
     #[test]
