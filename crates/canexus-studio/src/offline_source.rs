@@ -71,6 +71,8 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(30);
 const TICK: Duration = Duration::from_millis(16);
 /// Idle cadence while paused (page requests are still honoured).
 const IDLE_TICK: Duration = Duration::from_millis(50);
+/// Pause before looking again whether the scripts took their frames.
+const SCRIPT_WAIT: Duration = Duration::from_millis(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1027,6 +1029,8 @@ pub struct OfflinePlayer<S: FrameSource> {
     wall_hint: Option<ImportWall>,
     /// Opt-in trigger evaluation of the replayed frames.
     triggers: Option<crate::replay_triggers::ReplayTriggers>,
+    /// Opt-in scripts that receive the replayed frames.
+    scripts: Option<crate::replay_scripts::ReplayScripts>,
     /// DBC message timing of the replayed frames (DEV-032).
     timing: crate::msg_timing::TimingCollector,
     /// Frames and rates per channel (REQ-CAN-013).
@@ -1088,6 +1092,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             time_origins,
             wall_hint,
             triggers: None,
+            scripts: None,
             timing: crate::msg_timing::TimingCollector::default(),
             channels: crate::bus_stats::ReplayStatistics::default(),
             statistics_dirty: false,
@@ -1116,6 +1121,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// order while its enable switch is on.
     pub(crate) fn set_triggers(&mut self, triggers: crate::replay_triggers::ReplayTriggers) {
         self.triggers = Some(triggers);
+    }
+
+    /// Attaches the script session; it sees every emitted frame in replay
+    /// order while its enable switch is on.
+    pub(crate) fn set_scripts(&mut self, scripts: crate::replay_scripts::ReplayScripts) {
+        self.scripts = Some(scripts);
     }
 
     /// Applies trigger panel commands and publishes the trigger status.
@@ -1281,6 +1292,15 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// Returns how long to wait until the next frame is due, if known.
     pub fn poll(&mut self, now: Duration) -> Option<Duration> {
         self.scratch.clear();
+        if let Some(scripts) = &mut self.scripts {
+            if let Err(error) = scripts.sync() {
+                self.error = Some(error);
+                self.dirty = true;
+            }
+            if !scripts.ready(Instant::now()) {
+                return Some(SCRIPT_WAIT);
+            }
+        }
         let next = match self.engine.poll(now, &mut self.scratch) {
             Ok(status) => status.next_due_in,
             Err(error) => {
@@ -1329,6 +1349,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
             }
             if let Some(triggers) = &mut self.triggers {
                 triggers.feed(&self.scratch);
+            }
+            if let Some(scripts) = &self.scripts {
+                scripts.feed(&self.scratch);
             }
             // A configuration offered since the last batch applies first.
             self.timing.refresh();
@@ -1518,6 +1541,10 @@ pub struct OfflineSession {
     triggers: crate::capture::TriggerLink,
     /// "Evaluate triggers during replay" (off by default).
     triggers_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// The session scripts bind to while they run with the replay.
+    scripts: crate::replay_scripts::ReplayLive,
+    /// "Run scripts during replay" (off by default).
+    scripts_enabled: Arc<std::sync::atomic::AtomicBool>,
     cancel: CancelToken,
     output: Arc<Mutex<Snapshot>>,
     pages: Arc<Mutex<PageRequests>>,
@@ -1570,6 +1597,9 @@ impl OfflineSession {
         let (replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         player.set_triggers(replay_triggers);
+        let (replay_scripts, scripts, scripts_enabled) =
+            crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
+        player.set_scripts(replay_scripts);
         let timing = crate::msg_timing::TimingRequest::default();
         player.set_timing(timing.clone());
         let statistics = Arc::new(Mutex::new(BusStatsSnapshot::default()));
@@ -1598,6 +1628,8 @@ impl OfflineSession {
             commands,
             triggers,
             triggers_enabled,
+            scripts,
+            scripts_enabled,
             cancel,
             output,
             pages,
@@ -1696,6 +1728,14 @@ impl OfflineSession {
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
+    /// Turns scripts on the replayed frames on or off. Returns the session
+    /// they bind to, once the worker started it.
+    pub(crate) fn scripts(&self, enabled: bool) -> Option<crate::service_link::LiveService> {
+        self.scripts_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        lock(&self.scripts).clone().filter(|_| enabled)
+    }
+
     /// Starts or resumes playback.
     pub fn play(&self) {
         let _ = self.commands.send(Command::Play);
@@ -1743,6 +1783,22 @@ impl Drop for OfflineSession {
         self.cancel.cancel();
         let _ = self.commands.send(Command::Close);
     }
+}
+
+/// Channels scripts can use: those of the recording, or the first eight if
+/// its format does not list them.
+fn script_channels(channels: Option<&SourceChannels>) -> Vec<u32> {
+    let Some(channels) = channels.filter(|channels| channels.count > 0) else {
+        return (0..CHANNEL_PREVIEW as u32).collect();
+    };
+    let mut numbers: Vec<_> = channels
+        .preview
+        .iter()
+        .map(|(_, channel)| channel.get())
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
 }
 
 fn run_worker<S: FrameSource>(
