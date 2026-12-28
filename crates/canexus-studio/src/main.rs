@@ -45,6 +45,7 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod replay_scripts;
+mod replay_states;
 mod replay_triggers;
 mod script_modules;
 mod script_tx;

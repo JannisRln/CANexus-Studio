@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — Controller states during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `1a83f41a`; PR opened with this change. Owned scope: `replay_states.rs`. REQ-SCR-003, REQ-SCR-014, DEV-DEC-118.
+- Implemented: `on_channel_state` and `channels()` follow the recorded controller states of an open recording. A state whose time cannot be compared with the messages is not reported.
+- Tests: states by device clock, another clock and a jump; without a calibration an MDF4 recording places nothing; a real script gets 1200 changes at full speed in order (without the waiting it loses changes).
+- Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 80 ignored; script tests with a real Python. Not checked: a recording of a real adapter, an MDF4 recording with calibrated states, native Windows use.
+- Remaining: explicit `run(on_timer=...)` callbacks in a replay; triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040); native Windows check.
+
 ## DEV-042 — Script timers on the time of a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `456a67e8`; PR opened with this change. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `456a67e8`; PR #628, merged as `1a83f41a` with 14 of 14 checks passed on `b3ab6924`, including both native desktop jobs. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
 - Implemented: during a replay `on_timer` and `on_message_timeout` follow the time of the recording, also at full speed, for scripts without messages and on silent channels.
 - Also fixed: tests of the Symbol Explorer no longer share the two firmware readers. A test added with #626 took both for a moment, and another test failed in 2 of 60 local runs; 0 of 260 since.
 - Tests: order of timers, timeouts and messages with another time base, a loop; the position read by a script; with a real Python 19 timer calls between the right messages, 74 timeouts and 1999 calls of a timer without messages in 20 s replayed at full speed.
