@@ -384,6 +384,52 @@ class EventDecoratorTests(unittest.TestCase):
             lambda: events.append("timeout"))
         registry.run()
 
+    def test_explicit_timer_follows_the_timeline_of_a_replay(self):
+        events = []
+        ms = 1_000_000
+        clock = {"pass": 1, "start_ns": 5000 * ms, "time_ns": None,
+                 "channels": {"CAN1": {"offset_ns": 4000 * ms, "behind": False}}}
+
+        def message(time_ms):
+            return {**frame(), "timestamp_ns": (time_ms - 4000) * ms}
+
+        def consume(**options):
+            page = {"frames": [message(5050), message(5110), message(5320)]}
+            options["on_batch"](page)
+            for received in page["frames"]:
+                options["on_frame"](received)
+            self.assertEqual(events, ["batch", "timer", "timer", "timer"])
+            clock["time_ns"] = 5400 * ms
+            options["on_timer"]()
+            self.assertEqual(events[4:], ["timer"])
+            events.clear()
+
+        registry, _, _ = registry_with(consume)
+        registry._read_clock = lambda: dict(clock)
+        registry.run(on_batch=lambda _: events.append("batch"),
+                     on_timer=lambda: events.append("timer"), interval_ms=100)
+        self.assertEqual(events, [])
+
+        # Without messages the position of the replay is enough.
+        def only_timer(**options):
+            self.assertNotIn("on_frame", options)
+            clock["time_ns"] = 5700 * ms
+            options["on_timer"]()
+
+        registry, _, _ = registry_with(only_timer)
+        registry._read_clock = lambda: dict(clock)
+        registry.run(on_timer=lambda: events.append("timer"), interval_ms=100)
+        self.assertEqual(events, ["timer"] * 3)
+
+        # In a measurement the callbacks are passed on unchanged.
+        def timer():
+            pass
+
+        registry, _, _ = registry_with(
+            lambda **options: self.assertEqual(options, {"on_timer": timer}))
+        registry._read_clock = lambda: None
+        registry.run(on_timer=timer)
+
     def test_overflow_restarts_pending_timeout_and_resets_each_run(self):
         timeouts = []
 

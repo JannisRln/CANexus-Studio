@@ -830,8 +830,9 @@ is off at every start of the application, and a measurement takes precedence.
   run equally often at every speed. The time moves with the messages of all
   channels: in a pause of the recording what is due runs with the next message.
   A jump forward counts as a pause; after a jump back or in a loop the timers
-  start again. Between different channels the order is not fixed. Explicit
-  callbacks of `run(on_timer=...)` still follow the clock of the computer.
+  start again. Between different channels the order is not fixed. `on_timer` of
+  `run()` does the same; `on_batch` gets its page before the calls that are due
+  within it.
 - `on_channel_state` and `state` of `channels()` follow the recorded states of
   the CAN controllers, as far as their time can be compared with the messages:
   by the clock of the device or the saved calibration of an MDF4 recording.
