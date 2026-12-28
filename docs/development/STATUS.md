@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-011 — Unusual DBC files (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `75aa07b5`; PR opened with this change. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
+- Fixed: one declaration that cannot be used rejected the whole DBC file. It is now reported with its line and left out: a message with an invalid identifier, an invalid length or a repeated identifier, a malformed signal, a signal wider than 64 bits, malformed value labels. A signal with an unreadable value type or multiplexing is left out, because its value would be wrong.
+- Implemented: messages up to 1785 bytes (J1939 transport protocol); the generator does not offer messages that do not fit one CAN frame. `SIG_VALTYPE_` without a colon, whole numbers such as `1.0` in value labels, a byte order mark.
+- Evidence (Linux, local): Clippy; 3477 workspace tests passed, 81 ignored. Not checked: DBC files of other tools beyond the constructed cases, native Windows use.
+- Remaining: signals beyond the first 64 bytes of a transport message and signals wider than 64 bits; strings that end with a backslash.
+
 ## DEV-041, DEV-042 — Bus errors during a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `052a3dca`; PR opened with this change. Owned scope: `replay_bus.rs`, its use in `replay_triggers.rs` and `replay_scripts.rs`. REQ-TX-012, REQ-SCR-003, DEV-DEC-034, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `052a3dca`; PR #631, merged as `75aa07b5` with 7 of 7 checks passed on `87e01abb`. Owned scope: `replay_bus.rs`, its use in `replay_triggers.rs` and `replay_scripts.rs`. REQ-TX-012, REQ-SCR-003, DEV-DEC-034, DEV-DEC-118.
 - Implemented: the trigger condition **Bus error** fires on the recorded error frames and controller states of a replay, if their time can be compared with the messages.
 - Fixed: states after the last message of a recording, such as a final bus-off, did not reach scripts (since #629).
 - Fixed: the Windows keyboard check gave the seven Tab steps to `Stop` 15 s during a capture, although the hosted runner needs about 2 s per step; it failed on main `3628b04a` (run 52317817810). `Start` and `Stop` now have the same 240 s as the other paths. The limit of 3 s per step is unchanged.

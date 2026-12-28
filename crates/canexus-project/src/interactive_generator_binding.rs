@@ -265,6 +265,9 @@ impl LiveValue {
         let frame = message
             .encode_frame(id, flags, &values)
             .map_err(|error| match error {
+                DbcMessageEncodeError::UnrepresentableLength(length) if length > 64 => {
+                    format!("the DBC message has {length} bytes and does not fit one CAN frame")
+                }
                 DbcMessageEncodeError::UnrepresentableLength(length) if !row.fd => {
                     format!("the DBC message has {length} bytes; turn on FD")
                 }

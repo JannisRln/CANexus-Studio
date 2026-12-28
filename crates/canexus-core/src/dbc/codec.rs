@@ -66,7 +66,7 @@ pub enum DbcMessageEncodeError {
         multiplexor: String,
     },
     /// The message length has no CAN DLC in the requested frame format.
-    UnrepresentableLength(u8),
+    UnrepresentableLength(u16),
     /// The resulting frame was rejected by the CAN frame model.
     Frame(CanFrameError),
 }
@@ -375,7 +375,9 @@ impl DbcMessage {
     ) -> Result<CanFrame, DbcMessageEncodeError> {
         let payload = self.encode_payload(values)?;
         let dlc = (0..=15u8)
-            .find(|&dlc| payload_len_from_dlc(flags.format, dlc) == Some(self.length))
+            .find(|&dlc| {
+                payload_len_from_dlc(flags.format, dlc).map(u16::from) == Some(self.length)
+            })
             .ok_or(DbcMessageEncodeError::UnrepresentableLength(self.length))?;
         CanFrame::new(id, flags, dlc, &payload).map_err(DbcMessageEncodeError::Frame)
     }
