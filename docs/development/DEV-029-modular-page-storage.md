@@ -40,3 +40,16 @@ What Git still asks about: entries both sides add at the same place, such as two
 1 to 2 % of the pairs of the second row merge without a conflict into a page that does not open, before and now.
 
 Tests: `canexus-project/tests/version_control.rs` with real Git merges, `widget_payload.rs`, `page_order.rs`, `objects.rs`, `plot.rs`, `project_navigation.rs`.
+
+## Personal view (2026-12-28)
+
+[ADR-015](../requirements/30-adr-015-versionable-projects.md), stages 1 and 2; REQ-GIT-016, REQ-GIT-018, DEV-DEC-129.
+
+- Moving, resizing, minimizing or floating widgets, a page in its own window, columns, sorting, filters and similar view settings are personal. They are no unsaved change and are kept without a save command.
+- They are stored as differences in `canexus/local/pages/<page>.toml`. The folder has its own `.gitignore`, so Git shows nothing. If the project folder is read-only, the user profile is used.
+- Signals, filter groups, colors, pins, routes and everything else that decides what is shown or sent belong to the project and to **Save Project**. A new widget is saved with its place.
+- Page menu: **Save view as project default** lists the changes and saves them for everybody. **Reset page to project default** discards the own view. The menu of a widget has **Reset to project default**.
+- **`git clean -fdx` deletes the personal view**, like every ignored file. A new clone or worktree starts with the project default; copying `canexus/local` takes the view over.
+- Two running programs on one checkout share the personal view; the last change of a page wins.
+
+A widget kind declares its settings in `project_pages/contracts.rs`. Two tests hold this in place: each field a widget reads has to be declared, and sample changes of every built-in widget are merged in pairs with Git. The number of conflicts has a limit, and no merged result may lose a change or fail to open.
