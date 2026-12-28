@@ -781,6 +781,7 @@ dependencies = [
  "eframe",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "toml",
  "wgpu",

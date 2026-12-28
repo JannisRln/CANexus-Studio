@@ -8,13 +8,15 @@
 pub mod catalog;
 
 use super::{
-    dimension_length, is_declaration, size, wide_number, Catalog, DieId, Fact, Kind, Location, Node,
+    dimension_length, is_declaration, member_start, size, wide_number, Catalog, DieId, Fact, Kind,
+    Location, Node,
 };
 use crate::xcp::{
     metadata::{self, ResolutionError, Resolved, SymbolKey},
     scalar::Codec,
     ByteOrder,
 };
+use canexus_firmware_debug::types::BitSlice;
 
 /// Absolute work bound per artifact and per selected symbol.
 pub const MAX_NODES: usize = 16_384;
@@ -48,6 +50,8 @@ pub struct BindingFacts {
     pub byte_order: ByteOrder,
     pub const_qualified: bool,
     pub kind: Kind,
+    /// Place of a bitfield in `byte_size` bytes.
+    pub bits: Option<BitSlice>,
 }
 
 impl BindingFacts {
@@ -63,6 +67,7 @@ impl BindingFacts {
             byte_order: resolved.byte_order(),
             const_qualified: resolved.read_only(),
             kind: resolved.ty().kind,
+            bits: resolved.bits(),
         }
     }
 
@@ -162,6 +167,16 @@ fn compare_results(
     }
 }
 
+/// Bytes of the selected type. A bitfield is read as fewer bytes.
+fn type_size(catalog: &Catalog<'_>, resolved: &Resolved<'_, '_>) -> u64 {
+    match resolved.bits() {
+        Some(_) => catalog
+            .type_byte_size(resolved.selected_type())
+            .unwrap_or_default(),
+        None => resolved.byte_size(),
+    }
+}
+
 fn compare_resolved(
     before: &Catalog<'_>,
     after: &Catalog<'_>,
@@ -182,6 +197,7 @@ fn compare_resolved(
         || af.byte_order != bf.byte_order
         || af.const_qualified != bf.const_qualified
         || af.kind != bf.kind
+        || af.bits != bf.bits
         || af.root_offset() != bf.root_offset()
     {
         return Outcome::TypeOrLayoutChanged;
@@ -198,8 +214,8 @@ fn compare_resolved(
             };
         }
     }
-    let left = signature(before, a.selected_type(), budget, af.byte_size);
-    let right = signature(after, b.selected_type(), budget, bf.byte_size);
+    let left = signature(before, a.selected_type(), budget, type_size(before, a));
+    let right = signature(after, b.selected_type(), budget, type_size(after, b));
     match (left, right) {
         (Ok(a), Ok(b)) if a != b => Outcome::TypeOrLayoutChanged,
         (Ok(_), Ok(_)) if af.address_candidate != bf.address_candidate => Outcome::AddressOnly,
@@ -477,7 +493,7 @@ impl<'elf> Builder<'_, 'elf> {
                 self.bitfield(member, name, bytes, depth)?;
                 continue;
             }
-            let Fact::Value(offset) = member.member_offset else {
+            let Fact::Value(offset) = member_start(node, member) else {
                 return Err(LayoutError::Unsupported);
             };
             let offset = offset.nonnegative().ok_or(LayoutError::InvalidLayout)?;

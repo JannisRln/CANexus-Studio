@@ -136,6 +136,29 @@ struct ScalarFacts {
     type_name: String,
     read_only: bool,
     layout: Vec<u64>,
+    /// Lowest bit and width of a bitfield in the integer read for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bits: Option<(u8, u8)>,
+}
+
+impl ScalarFacts {
+    /// Size and encoding for the details of a variable.
+    fn layout_label(&self) -> String {
+        let bits = match self.bits {
+            None => String::new(),
+            Some((first, 1)) => format!(" · bit {first}"),
+            Some((first, width)) => format!(" · bits {first}–{}", first + width - 1),
+        };
+        format!("{} B · {}{bits}", self.bytes, self.representation)
+    }
+
+    /// Type as in the source; a bitfield shows its width.
+    fn typed(&self, ty: String) -> String {
+        match self.bits {
+            Some((_, width)) => format!("{ty} : {width}"),
+            None => ty,
+        }
+    }
 }
 
 fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFacts, String> {
@@ -245,8 +268,10 @@ fn facts_from<'c, 'e>(
         } else {
             String::from_utf8_lossy(ty.name.unwrap_or_default()).into_owned()
         },
-        // A written pointer would move everything behind it.
-        read_only: resolved.read_only() || pointer,
+        // A written pointer would move everything behind it, and a written
+        // bitfield would overwrite its neighbours.
+        read_only: resolved.read_only() || pointer || codec.bits().is_some(),
+        bits: codec.bits().map(|bits| (bits.shift(), bits.width())),
         bytes: codec.kind().bytes(),
         representation: format!("{:?} / {:?}", codec.kind(), codec.order()),
     };
@@ -2389,10 +2414,7 @@ impl XcpView {
                                                 ));
                                                 ui.label(&selection.unit);
                                                 match facts[index] {
-                                                    Some(Ok(fact)) => ui.label(format!(
-                                                        "{} B · {}",
-                                                        fact.bytes, fact.representation
-                                                    )),
+                                                    Some(Ok(fact)) => ui.label(fact.layout_label()),
                                                     Some(Err(error)) => ui.label(error),
                                                     None => ui.label("Not validated / stale"),
                                                 };
@@ -3294,6 +3316,133 @@ mod tests {
 
     /// Owner report: globals declared in a header, statics sharing their name
     /// with many function locals, and enums could not be measured.
+    #[test]
+    fn bitfields_are_measurable_and_never_written() {
+        use canexus_core::xcp::{calibration::*, metadata::*, scalar::*, *};
+        use canexus_signal_engine::fixture::{encoding, Fixture, Member, Ty};
+
+        let mut firmware = Fixture::default();
+        let word = firmware.base("unsigned int", 4, encoding::UNSIGNED);
+        let member = |name: &str, first, width| Member {
+            name: Some(name.into()),
+            ty: word,
+            offset: 0,
+            bits: Some((first, width)),
+        };
+        let flags = firmware.add(Ty::Struct {
+            name: Some("FLAGS_T".into()),
+            size: 4,
+            members: vec![member("gear", 3, 4), member("mode", 14, 5)],
+        });
+        let unit = firmware.unit("main.c");
+        firmware.variable(unit, "status", flags, Some(0x2000));
+        let bytes = firmware.elf();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("firmware.elf"), &bytes).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let page = inspect(
+            &project,
+            Request {
+                artifact: "firmware.elf".into(),
+                filter: "status.".into(),
+                view: symbol_index::View {
+                    access: symbol_index::Access::Scalar,
+                    ..Default::default()
+                },
+                offset: 0,
+                limit: symbol_index::WINDOW,
+                around: None,
+                selected: Vec::new(),
+            },
+        )
+        .unwrap();
+        let rows: Vec<_> = page
+            .candidates
+            .iter()
+            .map(|c| page.index.row(c.id).unwrap())
+            .map(|row| {
+                let facts = row.facts.unwrap();
+                assert!(facts.read_only);
+                (row.leaf, row.ty, row.address, facts.layout_label())
+            })
+            .collect();
+        let row = |leaf: &str, ty: &str, address: &str, layout: &str| {
+            (leaf.into(), ty.into(), address.into(), layout.into())
+        };
+        assert_eq!(
+            rows,
+            [
+                row(
+                    "gear",
+                    "unsigned int : 4",
+                    "0x2000",
+                    "1 B · Unsigned(One) / LittleEndian · bits 3–6"
+                ),
+                // Crosses a byte, so its aligned word is read.
+                row(
+                    "mode",
+                    "unsigned int : 5",
+                    "0x2000",
+                    "4 B · Unsigned(Four) / LittleEndian · bits 14–18"
+                ),
+            ]
+        );
+
+        let maps = [calibration::MemoryMap {
+            mapping: ElementMap::new(0x2000, 0x2000, 0, 0x2000, AddressGranularity::Byte).unwrap(),
+            readable: true,
+            writable: true,
+        }];
+        let mut session = CalibrationSession::new(
+            &bytes,
+            Definitions::default(),
+            calibration::Config {
+                endpoint: 1,
+                maps: &maps,
+                identity_contract: None,
+                max_cto: 8,
+                max_dto: 8,
+                padding: Padding::AllowTrailing,
+                dwarf_limits: Default::default(),
+                ieee754_and_canonical_bool: false,
+            },
+        )
+        .unwrap();
+        let symbol = |row: usize| SymbolRef::Direct {
+            selector: page.candidates[row].selection.as_ref().unwrap().key(),
+        };
+        let symbols = [symbol(0), symbol(1)];
+        let signals: Vec<_> = symbols
+            .iter()
+            .zip(1..)
+            .map(|(symbol, id)| dynamic_daq::Signal { id, symbol })
+            .collect();
+        let plan = session
+            .prepare_daq_with(&signals, identity::DaqIdentity::Unverified, &bytes)
+            .unwrap();
+        // The neighbours of the field are set and do not count.
+        let sample = plan.decode_poll(1, &[0b1101_0111]).unwrap();
+        assert_eq!(sample.raw, Ok(RawValue::Unsigned(0b1010)));
+        assert_eq!(sample.physical, Ok(10.0));
+        let sample = plan.decode_poll(2, &[0xff, 0x7f, 0xfd, 0xff]).unwrap();
+        assert_eq!(sample.raw, Ok(RawValue::Unsigned(0b10101)));
+        let context = calibration::TxContext {
+            endpoint: 1,
+            revision: 1,
+            armed: true,
+        };
+        assert_eq!(
+            session.prepare_raw_write(&symbols[0], RawValue::Unsigned(1), context),
+            Err(calibration::Error::UnsupportedType)
+        );
+    }
+
     #[test]
     fn header_globals_frequent_statics_and_enums_are_measurable() {
         use canexus_signal_engine::fixture::{encoding, Fixture, Item, Ty};

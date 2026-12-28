@@ -354,6 +354,38 @@ pub fn checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Respo
     ui.checkbox(value, label)
 }
 
+/// On/off choice as an open or closed eye before the label. Keyboard and
+/// screen readers use it like a check box.
+pub fn visibility(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let icon = if *value {
+        ToolbarIcon::Reveal
+    } else {
+        ToolbarIcon::Conceal
+    };
+    let mut response = ui
+        .scope(|ui| {
+            if !*value {
+                let weak = ui.visuals().weak_text_color();
+                ui.visuals_mut().override_text_color = Some(weak);
+            }
+            ui.add(
+                egui::Button::new((
+                    crate::toolbar_icons::icon_atom(icon, crate::toolbar_icons::BUTTON_ICON_SIZE),
+                    label,
+                ))
+                .frame_when_inactive(false),
+            )
+        })
+        .inner;
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let (enabled, on) = (ui.is_enabled(), *value);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
+    response
+}
+
 /// Native radio choice preserving caller-owned state.
 pub fn radio<T: PartialEq>(
     ui: &mut egui::Ui,

@@ -1,6 +1,6 @@
 # DEV-043 — Firmware type engine and compiler/provider support
 
-**Status:** In Progress on the canonical type branch; owner-directed product requirements recorded in [firmware providers](../requirements/firmware-providers.md), REQ-FW-001–020. No runtime or SDK implementation claimed. The existing DEV-029 artifact/resource store, DEV-017 authorization/measurement service and DEV-025 native views remain authoritative. DEV-026/DEV-033 public SDK gates are not waived. Independent increments can proceed under AGENTS.md while unrelated parent gates remain open.
+**Status:** In Progress on the canonical type branch; owner-directed product requirements recorded in [firmware providers](../requirements/firmware-providers.md), REQ-FW-001–020. Enums and bitfields can be read live; no provider SDK implementation claimed. The existing DEV-029 artifact/resource store, DEV-017 authorization/measurement service and DEV-025 native views remain authoritative. DEV-026/DEV-033 public SDK gates are not waived. Independent increments can proceed under AGENTS.md while unrelated parent gates remain open.
 
 ## Starting evidence and boundaries
 
@@ -32,9 +32,34 @@ Branch `feat/DEV-043-canonical-firmware-types`, base `4721ab7d` (#505). The exis
 | REQ-FW-005 | DWARF2 legacy high-order offsets, DWARF4+ data-bit offsets, constant member expressions, cross-byte and 64-bit decode, explicit storage extent where known | Both byte orders and malformed bounds tested in fixtures; vendor ABI and unproved layouts remain unsupported |
 | REQ-FW-007/010 | Raw facts retained, normalized type provenance and separate offline access API; no fabricated build identity or permission | Existing identity and live operation gates unchanged |
 
-Unsupported representations (including unknown enum signedness, conflicting layout, dynamic locations, unqualified special float/boolean ABI, unsupported type encodings, vendor-specific offsets, implicit pointer access) remain unavailable. New enum/bitfield codecs are offline, not yet live polling/DAQ or writes. No change to external provider SDK/selection or portable schema. Actual compiler-memory oracle, real owner firmware, per-unit producer/profile evidence and remaining F01–F12 qualification are separate open gates.
+Unsupported representations (including unknown enum signedness, conflicting layout, dynamic locations, unqualified special float/boolean ABI, unsupported type encodings, vendor-specific offsets, implicit pointer access) remain unavailable. New enum/bitfield codecs were offline in this increment; live reading followed later (see below). No change to external provider SDK/selection or portable schema. Actual compiler-memory oracle, real owner firmware, per-unit producer/profile evidence and remaining F01–F12 qualification are separate open gates.
 
 Local checkout DNS and Cargo/Rustfmt unavailable. Source reviewed; exact-head Windows/Linux workspace and native desktop checks required before integration. No requirement or task completion claimed.
+
+## Bitfields as measurement values (2026-12-28)
+
+Enums and bitfields are read through the same prepared codec as other scalars (REQ-FW-008).
+
+- **Bytes read:** the smallest aligned 1, 2, 4 or 8 bytes that hold the whole field and stay inside its record. A field in a packed record may have only an unaligned unit. A field without any such unit (it spans nine bytes, or the record is too small) is not measurable. The address of the row is the address of these bytes.
+- **Value:** the field is cut out and sign-extended; the bits around it do not count. Enum labels are looked up with the value of the field. An enum bitfield whose compiler states no signedness is read as unsigned.
+- **Writes are refused** everywhere (`UnsupportedType`), because the neighbours of the field share its bytes. REQ-FW-009 asks for a write that keeps them; that is open.
+- **Recording:** the decode context of an XCP recording stores first bit and width of a field. A context with bits outside the integer is refused.
+- **Comparison of two builds:** another first bit or width is a changed layout, a moved record only a changed address.
+- **DWARF of packed records:** GCC and Clang describe bitfields of packed records in DWARF 2–4 with a container longer than the record or with a negative bit offset. This is accepted for little endian only, where compiled programs prove it. Big endian stays refused.
+- **Union members** without an offset start at the union. **DWARF 5 variables of Clang** take their address from `.debug_addr`.
+- **Limits:** an ECU with word granularity may refuse the narrow read. No big endian compiler output and no real ECU was tested.
+
+## Compiler and target evidence (2026-12-28)
+
+`toolchain::Toolchain` collects what an artifact says about its build (REQ-FW-002).
+
+- **Per unit:** compiler family, version, language, recorded options that change the data layout (for example `-fshort-enums`), DWARF version and address width. Units that agree in all of them form one group.
+- **Families:** the texts of GCC, the GNU assembler and Clang are understood, also from vendor toolchains built on them. Every other text is shown unchanged and nothing is concluded from it.
+- **Target:** machine, address width and byte order from the ELF header. An unknown machine is shown with its number.
+- **States:** a unit without a compiler name is *missing*, a text that is not UTF-8 is *unreadable*. Different compilers, layout options or address widths are notes. Wider addresses than the ELF file can have are a conflict.
+- **No influence on layouts:** a type is always read as the DWARF of its own unit describes it. Neither a compiler name nor an option changes a size, a sign or an address.
+- **Where:** Symbol Explorer, Options (target, compilers with most units, notes) and details of the selected variable (compiler of the unit that defines its type); `canexus-cli project elf-info <PROJECT> <ELF_INDEX>`.
+- **Limit:** options are only known if the compiler records them. GCC does by default, Clang only with `-grecord-command-line`.
 
 ## Definition of done
 

@@ -7,11 +7,15 @@
 //! numbers are generation-local engine ordinals; never send one to a device.
 use super::{
     artifact_index, elf_build_id, resolution::Owners, scalar_facts, Arc, AtomicUsize, ElfArtifact,
-    Kind, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES,
+    Fact, Kind, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES,
 };
 use canexus_core::{
     symbol_search::{Hit, Options, Query},
-    xcp::{identity::ElfIdentityError, metadata::Opaque},
+    xcp::{
+        identity::ElfIdentityError,
+        metadata::Opaque,
+        toolchain::{self, Toolchain},
+    },
 };
 use canexus_project::PreparedElfCatalog;
 use canexus_signal_engine::{
@@ -168,6 +172,10 @@ pub(super) struct Index {
     /// Suggested EPK location from the symbol table (operator confirms it).
     epk: Option<canexus_core::xcp::identity::EpkCandidate>,
     pub build_identity_error: Option<ElfIdentityError>,
+    /// Target and compilers of the firmware, for people.
+    pub toolchain: Vec<String>,
+    /// What stands out about them, and whether it is a contradiction.
+    pub findings: Vec<(bool, String)>,
     monitor: canexus_project::ElfRevisionMonitor,
     /// Rows made for opened pointers.
     behind: Mutex<behind::Nodes>,
@@ -262,6 +270,39 @@ fn facts_for(
             None => Err("Unavailable location, ambiguous selector or layout limit".into()),
         },
     }
+}
+
+/// Most compilers listed for one firmware.
+const MAX_COMPILERS: usize = 6;
+
+/// The text of an unknown compiler may hold its whole command line. Its
+/// middle is left out; the CLI prints all of it.
+fn shortened(text: String) -> String {
+    const START: usize = 100;
+    const END: usize = 40;
+    let length = text.chars().count();
+    if length <= START + END {
+        return text;
+    }
+    let start: String = text.chars().take(START).collect();
+    let end: String = text.chars().skip(length - END).collect();
+    format!("{start} … {end}")
+}
+
+/// Target first, then the compilers with most units.
+fn toolchain_lines(toolchain: &Toolchain<'_>) -> Vec<String> {
+    let groups = &toolchain.groups;
+    let mut lines = vec![toolchain.target_label()];
+    lines.extend(
+        groups
+            .iter()
+            .take(MAX_COMPILERS)
+            .map(|group| shortened(group.label())),
+    );
+    if groups.len() > MAX_COMPILERS {
+        lines.push(format!("{} more", groups.len() - MAX_COMPILERS));
+    }
+    lines
 }
 
 fn engine_error(error: EngineError, cancelled: &str) -> String {
@@ -615,7 +656,10 @@ impl Index {
         Some(Row {
             concrete_path: None,
             leaf: meta.leaf().to_owned(),
-            ty: meta.type_name,
+            ty: match &facts {
+                Ok(facts) => facts.typed(meta.type_name),
+                Err(_) => meta.type_name,
+            },
             address,
             selection,
             facts,
@@ -718,7 +762,14 @@ impl Index {
             .unwrap_or(usize::MAX)
             .saturating_add(annotations.descriptive_entries().len());
         progress.scanned.store(templates, Ordering::Relaxed);
+        let toolchain = Toolchain::of(dwarf);
         let mut index = Self {
+            toolchain: toolchain_lines(&toolchain),
+            findings: toolchain
+                .findings
+                .iter()
+                .map(|finding| (finding.is_conflict(), finding.to_string()))
+                .collect(),
             complete: signals.is_complete(),
             disk_cached: signals.from_cache(),
             templates,
@@ -752,6 +803,23 @@ impl Index {
             .verify_contents()
             .map_err(|e| format!("ELF changed during inspection: {e:?}. Reload the project."))?;
         Ok(index)
+    }
+
+    /// Compiler and layout options of the unit that defines the type of a
+    /// variable; `None` if the firmware does not name them.
+    pub fn compiler_of(&self, s: &Selection) -> Option<String> {
+        let dwarf = self.catalog.borrow_dependent();
+        let resolved = super::metadata::resolve(dwarf, &s.key()).ok()?;
+        let unit = dwarf.unit_of(resolved.ty().id)?;
+        let Fact::Value(compiler) = toolchain::compiler(unit) else {
+            return None;
+        };
+        let mut text = compiler.to_string();
+        for option in compiler.layout_options() {
+            text.push(' ');
+            text.push_str(option);
+        }
+        Some(shortened(text))
     }
 
     pub fn validate(&self, s: &Selection) -> Result<ScalarFacts, String> {

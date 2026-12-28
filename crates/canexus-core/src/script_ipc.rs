@@ -2,8 +2,13 @@
 //! Stdout is protocol-only; stderr carries user output.
 
 mod can_buffer;
+mod cyclic;
 mod data_transport;
+mod load;
+mod modules;
+mod status;
 mod transmit;
+pub(crate) mod values;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
@@ -38,7 +43,12 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use transmit::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+pub use cyclic::{
+    cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
+};
+pub use load::{ScriptCallbacks, ScriptLoad, ScriptQueue};
+pub use status::ScriptStatus;
+pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 
 /// Internal IPC revision; independent of the application service revision.
 pub const IPC_VERSION: u16 = 1;
@@ -70,6 +80,8 @@ pub struct ScriptAccess {
     /// Batches each channel queue may hold before the newest are dropped and
     /// counted for this worker only; must not exceed the session's limit.
     pub queue_batches: usize,
+    /// Channel and recording state of the measurement; `None` without one.
+    pub status: Option<Arc<ScriptStatus>>,
     /// Transmit queue of the measurement host; `None` makes every channel
     /// receive-only.
     pub transmit: Option<Arc<dyn ScriptTransmit>>,
@@ -313,6 +325,11 @@ pub(super) struct Binding {
     messages: Mutex<MessageQueue>,
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
+    cyclic: Mutex<cyclic::CyclicJobs>,
+    status: Option<Arc<ScriptStatus>>,
+    load: load::LoadMeter,
+    /// Measured values the event loop of the script listens to.
+    watched: Mutex<values::Watch>,
 }
 
 impl Binding {
@@ -396,6 +413,9 @@ impl Binding {
             service.disconnect(client);
             return Err(error.kind());
         }
+        if let Some(status) = access.status.as_ref().filter(|_| access.session.is_some()) {
+            status.values.enable();
+        }
         let requires_channel = access.can_channels.len() > 1;
         let mut events = Vec::with_capacity(access.can_channels.len());
         let queue_batches = access.queue_batches.max(1);
@@ -417,6 +437,7 @@ impl Binding {
                     batch: None,
                     offset: 0,
                     last_poll: None,
+                    wanted: false,
                 }),
                 Err(_) => {
                     service.disconnect(client);
@@ -438,6 +459,10 @@ impl Binding {
             messages: Mutex::new(MessageQueue::default()),
             queue_batches,
             transmit: access.transmit,
+            cyclic: Mutex::default(),
+            status: access.status,
+            load: load::LoadMeter::default(),
+            watched: Mutex::default(),
         })
     }
 
@@ -702,6 +727,7 @@ impl Binding {
                 return Err(error_name(error.kind()));
             }
             let state = &mut events[index];
+            state.wanted = true;
             let dbc = if query.decode {
                 Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
             } else {
@@ -850,6 +876,7 @@ impl Binding {
                     events.retain(|state| state.channel.source != source);
                     return Err(error_name(error.kind()));
                 }
+                events[index].wanted = true;
             }
 
             // Validate every requested DBC selector before any channel dequeues.
@@ -1001,6 +1028,9 @@ impl Binding {
                     "channel": state.channel.channel.get(),
                     "dbc": state.channel.dbc.is_some(),
                     "transmit": self.transmit.is_some() && state.channel.transmit.is_some(),
+                    "state": self.status.as_ref().map_or("error_active", |status| {
+                        status.channel_name(state.channel.channel)
+                    }),
                 })
             })
             .collect();
@@ -1074,6 +1104,28 @@ impl Binding {
                 self.send_signals(&params)?;
                 Ok(json!({}))
             }
+            "send_cyclic" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"job": self.start_cyclic(&params)?}))
+            }
+            "cyclic_update" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.update_cyclic(&params)?;
+                Ok(json!({}))
+            }
+            "cyclic_stop" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.stop_cyclic(&params)?;
+                Ok(json!({}))
+            }
+            "cyclic_state" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                Ok(json!({"state": self.cyclic_state(&params)?}))
+            }
             "project_info" => {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
@@ -1133,6 +1185,31 @@ impl Binding {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
                 self.channels()
+            }
+            "status_changes" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.status_changes(&params)
+            }
+            "module_events" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.module_events(&params)
+            }
+            "watch_value" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.watch_value(params)
+            }
+            "read_values" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.read_values(&params)
+            }
+            "list_values" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.list_values(&params)
             }
             "signal_channels" => {
                 let key: SignalSelector =
@@ -1254,6 +1331,8 @@ struct CanEvents {
     batch: Option<CaptureBatch>,
     offset: usize,
     last_poll: Option<Instant>,
+    // The script asked for this channel at least once.
+    wanted: bool,
 }
 
 // A waiting bridge may hold an Arc temporarily; detach explicitly so close
@@ -1749,6 +1828,12 @@ impl Bridge {
                         let port = thread_data.open(&thread_binding, &params.token)?;
                         return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT, "event_wait": "lease_v1"})));
                     }
+                    if request.method == "report_load" {
+                        return thread_binding
+                            .load
+                            .report(&request.params)
+                            .map(WireReply::Json);
+                    }
                     thread_binding.execute(request).map(WireReply::Json)
                 });
                 if result.is_err() {
@@ -1779,6 +1864,10 @@ impl Bridge {
             .lock()
             .map(|queue| queue.status())
             .unwrap_or_default()
+    }
+
+    pub(super) fn load(&self) -> ScriptLoad {
+        self.binding.load()
     }
 
     pub(super) fn close(&self) {
@@ -2098,7 +2187,7 @@ mod tests {
                                 .unwrap()],
                             )
                             .unwrap(),
-                        )),transmit: None, }],queue_batches: 1, transmit: None, },
+                        )),transmit: None, }],queue_batches: 1, status: None, transmit: None, },
                 None,
             )
             .unwrap(),
@@ -2261,6 +2350,7 @@ mod tests {
                         transmit: None,
                     }],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
                 None,
@@ -2417,7 +2507,7 @@ mod tests {
                             )
                             .unwrap(),
                         )),transmit: None, },
-                ],queue_batches: 1, transmit: None, },
+                ],queue_batches: 1, status: None, transmit: None, },
             None,
         )
         .unwrap();

@@ -9,8 +9,8 @@ use crate::{
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     script_tx::ScriptTxQueue,
     send_engine::{
-        GeneratorDefinition, JobRegistry, JobTable, RowDefinition, RowId, TxCommand, TxEngine,
-        TxStatus, TxTarget,
+        GeneratorDefinition, JobRegistry, JobTable, RowDefinition, RowId, ScriptOwner, TxCommand,
+        TxEngine, TxStatus, TxTarget,
     },
     service_link::{
         service_channel, LiveService, ScriptPort, ServiceEnds, ServiceLink, ServiceWorker,
@@ -39,6 +39,7 @@ use canexus_core::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
     recording::pcapng::{PcapNgClock, PcapNgInterface},
+    script_ipc::ScriptTxAction,
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
         CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
@@ -2603,39 +2604,47 @@ impl CaptureRuntime {
         }
     }
 
-    /// Starts the frames approved scripts queued. Every frame is checked
-    /// against the approval of its own script, so nothing queued before a
-    /// Stop all, disarm or script end is sent afterwards.
+    /// Starts what approved scripts queued and keeps their cyclic messages in
+    /// step. Everything is checked against the approval of its own script, so
+    /// nothing is sent after a Stop all, disarm or script end.
     fn send_scripts(&self, queue: &ScriptTxQueue, engine: &mut TxEngine, now: Duration) {
+        queue.take_changed();
         let requests = queue.take(crate::send_engine::SCRIPT_JOBS);
-        if requests.is_empty() {
+        if requests.is_empty() && !engine.has_script_jobs() {
             return;
         }
-        let approved: Vec<_> = {
-            let service = self.service.lock();
-            requests
-                .into_iter()
-                .filter(|request| {
-                    request.session == self.handle
-                        && self.gate.endpoint_of(request.channel.get()) == Some(request.endpoint)
-                        && service
-                            .verify_approval(
-                                request.client,
-                                request.session,
-                                Permission::Transmit(request.endpoint),
-                            )
-                            .is_ok()
-                })
-                .collect()
+        let service = self.service.lock();
+        let approved = |owner: ScriptOwner| {
+            self.gate.endpoint_of(owner.channel.get()) == Some(owner.endpoint)
+                && service
+                    .verify_approval(
+                        owner.client,
+                        self.handle,
+                        Permission::Transmit(owner.endpoint),
+                    )
+                    .is_ok()
         };
-        for request in approved {
-            if let Err(reason) = engine.send_script(request.channel, request.frame, now) {
+        for request in requests {
+            let owner = ScriptOwner {
+                client: request.client,
+                endpoint: request.endpoint,
+                channel: request.channel,
+            };
+            if request.session != self.handle || !approved(owner) {
+                continue;
+            }
+            let started = match request.action {
+                ScriptTxAction::Frame(frame) => engine.send_script(owner.channel, frame, now),
+                ScriptTxAction::Cyclic(cyclic) => engine.start_script_cyclic(owner, cyclic, now),
+            };
+            if let Err(reason) = started {
                 engine.note(&format!(
                     "Script frame on CAN {} not sent: {reason}",
-                    request.channel.get() + 1
+                    owner.channel.get() + 1
                 ));
             }
         }
+        engine.reconcile_scripts(approved, now);
     }
 
     /// The service session entry points may share. Only a virtual capture
@@ -2664,6 +2673,7 @@ impl CaptureRuntime {
                 .map(|channel| (channel, self.gate.endpoint_of(channel)))
                 .collect(),
             transmit: Arc::clone(scripts),
+            status: Arc::clone(&scripts.status),
         })
     }
 }
@@ -2828,7 +2838,11 @@ fn run(
         SOURCE,
         uds_channels.into_iter().map(ChannelId::new),
         transfers.log().uds.clone(),
-    );
+    )
+    .map(|collector| {
+        collector.with_listener(crate::script_modules::uds_listener(&tx.scripts.status))
+    });
+    let mut script_canopen = crate::script_modules::CanopenEvents::new(&tx.scripts.status);
     let mut canopen = canopen_live::Collector::new(
         SOURCE,
         match source {
@@ -3134,12 +3148,16 @@ fn run(
                     capture_runtime.upstream_loss(&receiver),
                 ));
         }
+        tx.scripts.status.set_recording(tap.is_recording());
         capture_runtime.send_scripts(tx.scripts, &mut runtime.engine, now);
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
-        if let (Some(batch), Some(feed)) = (runtime.engine.take_xcp_measurements(), signals) {
-            feed.submit_xcp(batch);
+        if let Some(batch) = runtime.engine.take_xcp_measurements() {
+            tx.scripts.status.push_values(&batch);
+            if let Some(feed) = signals {
+                feed.submit_xcp(batch);
+            }
         }
         if let Some(context) = runtime.engine.take_xcp_context() {
             tap.note_daq_context(context);
@@ -3244,7 +3262,10 @@ fn run(
             let receipt_boundary = history
                 .newest()
                 .map_or(0, |id| id.sequence.saturating_add(1));
-            let hold = |event| trigger_runtime.hold_bus(event);
+            let hold = |event| {
+                note_channel_state(tx.scripts, &event);
+                trigger_runtime.hold_bus(event);
+            };
             if bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
@@ -3331,6 +3352,7 @@ fn run(
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 transfers.observe(delivery.batch.events());
+                script_canopen.observe(&transfers.log().canopen, delivery.batch.events());
                 if let Some(collector) = &mut uds {
                     collector.observe(delivery.batch.events(), clock.elapsed());
                 }
@@ -3533,6 +3555,7 @@ fn run(
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             transfers.observe(delivery.batch.events());
+            script_canopen.observe(&transfers.log().canopen, delivery.batch.events());
             if let Some(collector) = &mut uds {
                 collector.observe(delivery.batch.events(), clock.elapsed());
             }
@@ -3566,7 +3589,10 @@ fn run(
                 let receipt_boundary = history
                     .newest()
                     .map_or(0, |id| id.sequence.saturating_add(1));
-                let hold = |event| trigger_runtime.hold_bus(event);
+                let hold = |event| {
+                    note_channel_state(tx.scripts, &event);
+                    trigger_runtime.hold_bus(event);
+                };
                 bus_store.drain(hw, tap, input.generation(), receipt_boundary, hold);
                 *hardware_status
                     .lock()
@@ -3887,6 +3913,13 @@ fn publish(
 }
 
 type BusObservation = Observed<canexus_core::can::bus_event::CanBusEvent>;
+
+/// Tells scripts the error state a controller reported.
+fn note_channel_state(scripts: &ScriptTxQueue, event: &BusObservation) {
+    if let canexus_core::can::bus_event::CanBusEvent::StateChange { state, .. } = event.value {
+        scripts.status.set_channel(event.channel, state);
+    }
+}
 
 /// The session's bounded bus-event ring plus a cached immutable copy for the
 /// snapshot, rebuilt only when the ring changed.
@@ -4493,6 +4526,25 @@ mod tests {
     }
 
     #[test]
+    fn scripts_get_reported_controller_states_but_no_error_frames() {
+        use canexus_core::can::bus_event::{CanBusEvent, CanBusState};
+        let scripts = ScriptTxQueue::new(mpsc::sync_channel(1).0);
+        let mut event = bus_event(1, 0);
+        event.channel = ChannelId::new(2);
+        note_channel_state(&scripts, &event);
+        let state = |channel| scripts.status.channel(ChannelId::new(channel));
+        assert_eq!(state(2), CanBusState::ErrorActive);
+        event.value = CanBusEvent::StateChange {
+            state: CanBusState::BusOff,
+            tec: 0,
+            rec: 0,
+        };
+        note_channel_state(&scripts, &event);
+        assert_eq!(state(2), CanBusState::BusOff);
+        assert_eq!(state(1), CanBusState::ErrorActive);
+    }
+
+    #[test]
     fn bus_event_store_is_bounded_counts_overflow_and_reuses_unchanged_copies() {
         let mut store = BusEventStore::new();
         let empty = store.current();
@@ -5094,7 +5146,9 @@ mod tests {
     #[test]
     fn script_frames_need_their_own_live_approval() {
         use canexus_core::app_service::{Origin, Scope};
-        use canexus_core::script_ipc::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+        use canexus_core::script_ipc::{
+            CyclicState, ScriptTransmit, ScriptTxRefusal, ScriptTxRequest,
+        };
 
         let mut harness = Harness::start();
         harness.wait_for("live service", |h| h.capture.live_service().is_some());
@@ -5122,13 +5176,15 @@ mod tests {
             session: live.session,
             endpoint,
             channel: ChannelId::new(channel),
-            frame: CanFrame::new(
-                CanId::standard(TEST_ID).unwrap(),
-                CanFrameFlags::CLASSIC,
-                1,
-                &[byte],
-            )
-            .unwrap(),
+            action: ScriptTxAction::Frame(
+                CanFrame::new(
+                    CanId::standard(TEST_ID).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[byte],
+                )
+                .unwrap(),
+            ),
         };
         let (stranger, script) = (connect(false), connect(true));
         port.transmit.submit(request(stranger, 1)).unwrap();
@@ -5150,6 +5206,34 @@ mod tests {
         harness.wait_for("drained queue", |_| port.transmit.is_empty());
         thread::sleep(Duration::from_millis(100));
         assert!(harness.test_frames().iter().all(|f| f.value.data() == [2]));
+        // A cyclic message needs the approval for as long as it runs.
+        let script = connect(true);
+        let (control, lease) = canexus_core::script_ipc::cyclic_link();
+        let ScriptTxAction::Frame(frame) = request(script, 5).action else {
+            unreachable!()
+        };
+        let mut cyclic = request(script, 5);
+        cyclic.action = ScriptTxAction::Cyclic(canexus_core::script_ipc::ScriptCyclic {
+            frame,
+            initial_delay: Duration::ZERO,
+            period: Duration::from_millis(20),
+            repetitions: None,
+            lease,
+        });
+        port.transmit.submit(cyclic).unwrap();
+        let count = |h: &Harness| {
+            let frames = h.test_frames();
+            frames.iter().filter(|f| f.value.data() == [5]).count()
+        };
+        harness.wait_for("cyclic frames", |h| count(h) >= 3);
+        service.lock().unwrap().disconnect(script);
+        harness.wait_for("end with the script", |_| {
+            control.state() == CyclicState::Stopped
+        });
+        thread::sleep(Duration::from_millis(100));
+        let sent = count(&harness);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count(&harness), sent);
         harness.finish();
         assert_eq!(
             port.transmit.submit(request(script, 4)),

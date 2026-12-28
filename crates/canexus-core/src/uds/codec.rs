@@ -17,6 +17,24 @@ pub mod sid {
     pub const SECURITY_ACCESS: u8 = 0x27;
     pub const ROUTINE_CONTROL: u8 = 0x31;
     pub const TESTER_PRESENT: u8 = 0x3e;
+    // Observed only; this codec does not build requests for the following.
+    pub const READ_MEMORY: u8 = 0x23;
+    pub const READ_SCALING: u8 = 0x24;
+    pub const COMMUNICATION_CONTROL: u8 = 0x28;
+    pub const AUTHENTICATION: u8 = 0x29;
+    pub const READ_PERIODIC: u8 = 0x2a;
+    pub const DEFINE_DID: u8 = 0x2c;
+    pub const IO_CONTROL: u8 = 0x2f;
+    pub const REQUEST_DOWNLOAD: u8 = 0x34;
+    pub const REQUEST_UPLOAD: u8 = 0x35;
+    pub const TRANSFER_DATA: u8 = 0x36;
+    pub const TRANSFER_EXIT: u8 = 0x37;
+    pub const FILE_TRANSFER: u8 = 0x38;
+    pub const WRITE_MEMORY: u8 = 0x3d;
+    pub const SECURED_DATA: u8 = 0x84;
+    pub const DTC_SETTING: u8 = 0x85;
+    pub const RESPONSE_ON_EVENT: u8 = 0x86;
+    pub const LINK_CONTROL: u8 = 0x87;
     /// Negative response marker.
     pub const NEGATIVE: u8 = 0x7f;
     /// Offset added to a request SID in a positive response.

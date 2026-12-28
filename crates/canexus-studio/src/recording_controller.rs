@@ -380,6 +380,13 @@ impl RecordingTap {
         None
     }
 
+    /// Whether frames are being recorded right now.
+    pub fn is_recording(&self) -> bool {
+        lock(&self.recorder)
+            .as_ref()
+            .is_some_and(|recorder| recorder.accepting)
+    }
+
     fn take(&self) -> Option<ActiveRecorder> {
         lock(&self.recorder).take()
     }

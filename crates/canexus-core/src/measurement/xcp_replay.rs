@@ -45,6 +45,7 @@ use crate::{
     },
     SourceId,
 };
+use canexus_firmware_debug::types::BitSlice;
 
 /// Version of the serialized context.
 pub const CONTEXT_VERSION: u32 = 2;
@@ -184,6 +185,9 @@ pub struct ContextEntry {
     pub byte_order: ContextByteOrder,
     /// Physical conversion.
     pub conversion: ContextConversion,
+    /// Bitfield inside the scalar: lowest bit of the loaded integer, width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<(u8, u8)>,
     /// The pointer that leads to this signal changed, so the ECU still sends
     /// the value of an object the signal no longer refers to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -191,12 +195,18 @@ pub struct ContextEntry {
 }
 
 impl ContextEntry {
-    fn entry(self) -> daq::Entry {
-        daq::Entry {
-            signal: self.signal,
-            codec: Codec::new(self.scalar.into(), self.byte_order.into()),
-            conversion: self.conversion.into(),
+    fn entry(self) -> Result<daq::Entry, ContextError> {
+        let mut codec = Codec::new(self.scalar.into(), self.byte_order.into());
+        if let Some((shift, width)) = self.bits {
+            codec = BitSlice::new(shift, width)
+                .and_then(|bits| codec.with_bits(bits).ok())
+                .ok_or(ContextError::Layout)?;
         }
+        Ok(daq::Entry {
+            signal: self.signal,
+            codec,
+            conversion: self.conversion.into(),
+        })
     }
 }
 
@@ -336,6 +346,7 @@ fn context_odts(entries: &[Vec<daq::Entry>], moved: &[u64]) -> Vec<Vec<ContextEn
                     scalar: entry.codec.kind().into(),
                     byte_order: entry.codec.order().into(),
                     conversion: entry.conversion.into(),
+                    bits: entry.codec.bits().map(|bits| (bits.shift(), bits.width())),
                     moved: moved.contains(&entry.signal),
                 })
                 .collect()
@@ -495,22 +506,24 @@ impl XcpDaqDecodeContext {
             lists: self
                 .lists
                 .iter()
-                .map(|list| PreparedList {
-                    list: list.list,
-                    event: list.event,
-                    first_pid: list.first_pid,
-                    timestamped: list.timestamped,
-                    odts: list
-                        .odts
-                        .iter()
-                        .map(|odt| {
-                            odt.iter()
-                                .map(|entry| (entry.entry(), entry.moved))
-                                .collect()
-                        })
-                        .collect(),
+                .map(|list| {
+                    Ok(PreparedList {
+                        list: list.list,
+                        event: list.event,
+                        first_pid: list.first_pid,
+                        timestamped: list.timestamped,
+                        odts: list
+                            .odts
+                            .iter()
+                            .map(|odt| {
+                                odt.iter()
+                                    .map(|entry| Ok((entry.entry()?, entry.moved)))
+                                    .collect()
+                            })
+                            .collect::<Result<_, _>>()?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
             acquisition: Arc::new(XcpAcquisition::new(
                 NEXT.fetch_add(1, Ordering::Relaxed),
                 descriptors.into(),
@@ -835,6 +848,7 @@ mod tests {
                             scale: 0.5,
                             offset: 10.0,
                         },
+                        bits: None,
                         moved: false,
                     }],
                     vec![ContextEntry {
@@ -842,6 +856,7 @@ mod tests {
                         scalar: ContextScalar::I8,
                         byte_order: ContextByteOrder::Little,
                         conversion: ContextConversion::Identity,
+                        bits: None,
                         moved: false,
                     }],
                 ],
@@ -951,6 +966,30 @@ mod tests {
     }
 
     #[test]
+    fn a_bitfield_is_replayed_from_its_bits() {
+        let mut c = context(0, false);
+        c.lists[0].odts[1][0].bits = Some((3, 4));
+        let stored: XcpDaqDecodeContext =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(stored, c);
+        let mut decoder = XcpReplayDecoder::new(vec![stored]).unwrap();
+        decoder.take_batches();
+        // The bits around the field are set and do not count.
+        decoder.offer(&frame(1, 0x601, &[5, 0b1101_0111], EventDirection::Rx), 1);
+        let batches = decoder.take_batches();
+        assert_eq!(
+            physical(&batches[0].0, 0).raw(),
+            Some(MeasurementScalar::Signed(-6))
+        );
+        // A field outside its integer is no layout.
+        c.lists[0].odts[1][0].bits = Some((6, 3));
+        assert_eq!(
+            XcpReplayDecoder::new(vec![c]).err(),
+            Some(ContextError::Layout)
+        );
+    }
+
+    #[test]
     fn lists_on_separate_events_decode_by_pid_range() {
         let mut c = context(0, true);
         c.lists.push(ContextList {
@@ -963,6 +1002,7 @@ mod tests {
                 scalar: ContextScalar::I8,
                 byte_order: ContextByteOrder::Little,
                 conversion: ContextConversion::Identity,
+                bits: None,
                 moved: false,
             }]],
         });

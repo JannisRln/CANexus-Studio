@@ -264,6 +264,7 @@ fn execute(options: Options) -> Result<u8, String> {
                     trace: false,
                     can_channels: channels,
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
                 limits: options.limits,

@@ -254,6 +254,44 @@ fn dwarf_listing_filters_pages_and_keeps_unavailable_and_duplicate_entries() {
 }
 
 #[test]
+fn build_information_names_what_the_firmware_states() {
+    let dir = Dir::new();
+    let path = dir.project(&dwarf_fixture(0x2000));
+    let info = success(&run(&dir.0, &path, "elf-info", &["0"]));
+    assert!(info.contains("target=Machine 0x0 · 32 bit · little endian machine=0 flags=0x0"));
+    assert!(info.contains("compiler=Compiler not named · DWARF"));
+    assert!(info.contains("note: 1 unit does not name its compiler."));
+    assert!(info.contains("summary: units=1 groups=1"));
+    assert_eq!(
+        run(&dir.0, &path, "elf-info", &["0", "--all"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let demo = dir.project(include_bytes!(
+        "../../canexus-studio/assets/demo-firmware/demo_ecu.elf"
+    ));
+    let info = success(&run(&dir.0, &demo, "elf-info", &["0"]));
+    assert!(info.contains("target=TriCore · 32 bit · little endian machine=44"));
+    assert!(info.contains("compiler=Clang 18.1.3 · DWARF 2 · 1 unit address-size=4"));
+    let field = ["0", "fault_list", "--member", "severity"];
+    assert_eq!(
+        run(&dir.0, &demo, "elf-resolve", &field).status.code(),
+        Some(1)
+    );
+    let field = [
+        "0",
+        "fault_memory",
+        "--element",
+        "1",
+        "--member",
+        "severity",
+    ];
+    let resolved = success(&run(&dir.0, &demo, "elf-resolve", &field));
+    assert!(resolved.contains(" first-bit=1 bit-size=3"), "{resolved}");
+}
+
+#[test]
 fn exact_member_resolution_and_independent_worktrees() {
     let a = Dir::new();
     let b = Dir::new();

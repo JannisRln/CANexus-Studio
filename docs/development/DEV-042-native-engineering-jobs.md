@@ -1,5 +1,11 @@
 # DEV-042 native engineering jobs — ownership bridge increment
 
+> 2026-12-27: Cyclic messages of scripts do not use this bridge. They run in the
+> transmit engine of the measurement ([DEV-DEC-108](DECISIONS.md),
+> [rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22)).
+> The bridge stays without a caller; it covers prepared batches, sequences and
+> deadlines, which scripts cannot submit yet.
+
 Status: implementation candidate, not integrated and not verified. Base main
 `de2bab66bbd97f2825fbbd94330a343874074ad3`. Branch
 `feat/DEV-042-native-engineering-jobs`. No changes to the scheduler,

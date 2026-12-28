@@ -6,11 +6,12 @@
 //! again at dispatch, so Stop all, disarm and revocation always win over a
 //! request that is already queued.
 
+use super::cyclic::{data_frame, ScriptCyclic};
 use super::{channel_index, error_name, Binding, CanEvents};
 use crate::app_service::{
     AppService, ClientHandle, ErrorKind, Permission, SessionHandle, TxEndpoint,
 };
-use crate::can::{payload_len_from_dlc, CanFormat, CanFrame, CanFrameFlags, CanId};
+use crate::can::{CanFormat, CanFrame, CanFrameFlags, CanId};
 use crate::event::ChannelId;
 use serde::Deserialize;
 use std::sync::{atomic::Ordering, Mutex, MutexGuard, TryLockError};
@@ -21,25 +22,34 @@ const SERVICE_WAIT: Duration = Duration::from_millis(100);
 /// Most signal values in one `send_signals` request.
 const MAX_SEND_SIGNALS: usize = 64;
 
-/// One validated frame of one approved worker.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What an approved worker wants to send.
+#[derive(Debug)]
+pub enum ScriptTxAction {
+    /// One frame.
+    Frame(CanFrame),
+    /// One message with a period kept by the host.
+    Cyclic(ScriptCyclic),
+}
+
+/// One validated transmission of one approved worker.
+#[derive(Debug)]
 pub struct ScriptTxRequest {
     /// The worker's service client; dispatch verifies its approval again.
     pub client: ClientHandle,
-    /// Exact measurement generation the frame belongs to.
+    /// Exact measurement generation the transmission belongs to.
     pub session: SessionHandle,
     /// Approved transmit endpoint.
     pub endpoint: TxEndpoint,
     /// Runtime channel of the measurement.
     pub channel: ChannelId,
-    /// Validated frame.
-    pub frame: CanFrame,
+    /// Validated content.
+    pub action: ScriptTxAction,
 }
 
 /// Why the host did not accept a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScriptTxRefusal {
-    /// The bounded queue is full; the frame was not accepted.
+    /// The bounded queue is full; nothing was accepted.
     QueueFull,
     /// The measurement ended.
     Closed,
@@ -47,13 +57,16 @@ pub enum ScriptTxRefusal {
 
 /// Transmit queue of a measurement host.
 pub trait ScriptTransmit: Send + Sync {
-    /// Queues one frame without blocking. Acceptance is not a bus-level
+    /// Queues one transmission without blocking. Acceptance is not a bus-level
     /// confirmation; the sent frame is observed with direction `tx`.
     ///
     /// # Errors
     ///
     /// The queue is full or the measurement ended; nothing was queued.
     fn submit(&self, request: ScriptTxRequest) -> Result<(), ScriptTxRefusal>;
+
+    /// Asks the host to look at changed or stopped cyclic messages now.
+    fn wake(&self);
 }
 
 #[derive(Deserialize)]
@@ -81,7 +94,7 @@ pub(super) struct SendSignalsParams {
     signals: Vec<(String, f64)>,
 }
 
-fn can_id(raw: u32, extended: bool) -> Result<CanId, &'static str> {
+pub(super) fn can_id(raw: u32, extended: bool) -> Result<CanId, &'static str> {
     if extended {
         CanId::extended(raw)
     } else {
@@ -90,7 +103,7 @@ fn can_id(raw: u32, extended: bool) -> Result<CanId, &'static str> {
     .ok_or("invalid_frame")
 }
 
-fn frame_flags(fd: bool, brs: bool, remote: bool) -> CanFrameFlags {
+pub(super) fn frame_flags(fd: bool, brs: bool, remote: bool) -> CanFrameFlags {
     CanFrameFlags {
         format: if fd {
             CanFormat::Fd
@@ -106,18 +119,15 @@ fn frame_flags(fd: bool, brs: bool, remote: bool) -> CanFrameFlags {
 impl SendParams {
     fn frame(&self) -> Result<CanFrame, &'static str> {
         let flags = frame_flags(self.fd, self.brs, self.remote);
-        let dlc = match (self.remote, self.dlc) {
-            (true, dlc) => dlc.unwrap_or(0),
-            (false, Some(_)) => return Err("invalid_frame"),
-            (false, None) => (0..=15)
-                .find(|&dlc| {
-                    payload_len_from_dlc(flags.format, dlc).map(usize::from)
-                        == Some(self.data.len())
-                })
-                .ok_or("invalid_frame")?,
-        };
-        CanFrame::new(can_id(self.can_id, self.extended)?, flags, dlc, &self.data)
-            .map_err(|_| "invalid_frame")
+        let id = can_id(self.can_id, self.extended)?;
+        if self.remote {
+            return CanFrame::new(id, flags, self.dlc.unwrap_or(0), &self.data)
+                .map_err(|_| "invalid_frame");
+        }
+        if self.dlc.is_some() {
+            return Err("invalid_frame");
+        }
+        data_frame(id, flags, &self.data)
     }
 }
 
@@ -159,44 +169,60 @@ fn send_index(events: &[CanEvents], channel: Option<&str>) -> Result<usize, &'st
 impl Binding {
     pub(super) fn send(&self, params: &SendParams) -> Result<(), &'static str> {
         let (channel, endpoint) = self.transmit_route(params.channel.as_deref())?;
-        self.submit(channel, endpoint, params.frame()?)
+        self.submit(channel, endpoint, ScriptTxAction::Frame(params.frame()?))
     }
 
     /// Encodes physical DBC values. Bits of signals that are not named stay
     /// zero; the DBC is the first enabled definition used by decoding.
     pub(super) fn send_signals(&self, params: &SendSignalsParams) -> Result<(), &'static str> {
-        if params.signals.is_empty() || params.signals.len() > MAX_SEND_SIGNALS {
+        let (channel, endpoint) = self.transmit_route(params.channel.as_deref())?;
+        let frame = self.encode_signals(
+            channel,
+            can_id(params.can_id, params.extended)?,
+            frame_flags(params.fd, params.brs, false),
+            &params.signals,
+        )?;
+        self.submit(channel, endpoint, ScriptTxAction::Frame(frame))
+    }
+
+    pub(super) fn encode_signals(
+        &self,
+        channel: ChannelId,
+        id: CanId,
+        flags: CanFrameFlags,
+        signals: &[(String, f64)],
+    ) -> Result<CanFrame, &'static str> {
+        if signals.is_empty() || signals.len() > MAX_SEND_SIGNALS {
             return Err("invalid_params");
         }
-        let (channel, endpoint) = self.transmit_route(params.channel.as_deref())?;
-        let id = can_id(params.can_id, params.extended)?;
-        let dbc = {
-            let events = self.events.lock().map_err(|_| "unavailable")?;
-            let index = send_index(&events, params.channel.as_deref())?;
-            events[index].channel.dbc.clone().ok_or("missing_dbc")?
-        };
+        let dbc = self
+            .events
+            .lock()
+            .map_err(|_| "unavailable")?
+            .iter()
+            .find(|state| state.channel.channel == channel)
+            .and_then(|state| state.channel.dbc.clone())
+            .ok_or("missing_dbc")?;
         let message = dbc
             .sources()
             .iter()
             .filter(|source| source.is_enabled())
             .find_map(|source| source.message(id))
             .ok_or("unknown_message")?;
-        let values: Vec<(&str, f64)> = params
-            .signals
+        let values: Vec<(&str, f64)> = signals
             .iter()
             .map(|(name, value)| (name.as_str(), *value))
             .collect();
-        let frame = message
-            .encode_frame(id, frame_flags(params.fd, params.brs, false), &values)
+        message
+            .encode_frame(id, flags, &values)
             .map_err(|error| match error {
                 crate::dbc::codec::DbcMessageEncodeError::UnknownSignal(_) => "unknown_signal",
                 crate::dbc::codec::DbcMessageEncodeError::Signal { .. } => "invalid_signal_value",
                 _ => "invalid_frame",
-            })?;
-        self.submit(channel, endpoint, frame)
+            })
     }
 
-    fn transmit_route(
+    pub(super) fn transmit_route(
         &self,
         channel: Option<&str>,
     ) -> Result<(ChannelId, TxEndpoint), &'static str> {
@@ -208,36 +234,42 @@ impl Binding {
         Ok((channel.channel, endpoint))
     }
 
-    fn submit(
+    /// The approval existed when this worker connected, so a missing one means
+    /// Stop all, disarm or revocation since then.
+    pub(super) fn verify_transmit(
+        &self,
+        endpoint: TxEndpoint,
+    ) -> Result<SessionHandle, &'static str> {
+        let session = self.session.ok_or("no_measurement")?;
+        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = lock_service(&service)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        service
+            .verify_approval(self.client, session, Permission::Transmit(endpoint))
+            .map_err(|error| match error.kind() {
+                ErrorKind::PermissionDenied => "tx_stopped",
+                kind => error_name(kind),
+            })?;
+        Ok(session)
+    }
+
+    pub(super) fn submit(
         &self,
         channel: ChannelId,
         endpoint: TxEndpoint,
-        frame: CanFrame,
+        action: ScriptTxAction,
     ) -> Result<(), &'static str> {
         let transmit = self.transmit.as_ref().ok_or("receive_only_channel")?;
-        let session = self.session.ok_or("no_measurement")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
-        {
-            let service = lock_service(&service)?;
-            if self.closed.load(Ordering::Acquire) {
-                return Err("unknown_client");
-            }
-            // The approval existed when this worker connected, so a missing
-            // one means Stop all, disarm or revocation since then.
-            service
-                .verify_approval(self.client, session, Permission::Transmit(endpoint))
-                .map_err(|error| match error.kind() {
-                    ErrorKind::PermissionDenied => "tx_stopped",
-                    kind => error_name(kind),
-                })?;
-        }
+        let session = self.verify_transmit(endpoint)?;
         transmit
             .submit(ScriptTxRequest {
                 client: self.client,
                 session,
                 endpoint,
                 channel,
-                frame,
+                action,
             })
             .map_err(|refusal| match refusal {
                 ScriptTxRefusal::QueueFull => "tx_queue_full",
@@ -264,7 +296,7 @@ mod tests {
     };
     use crate::SourceId;
     use serde_json::{json, Value};
-    use std::sync::Arc;
+    use std::sync::{atomic::AtomicUsize, Arc};
 
     const SOURCE: SourceId = SourceId::new(1);
     const LIMIT: usize = 8;
@@ -280,7 +312,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Queue(Mutex<Vec<ScriptTxRequest>>);
+    struct Queue(Mutex<Vec<ScriptTxRequest>>, AtomicUsize);
+
+    impl Queue {
+        fn frame(&self, index: usize) -> CanFrame {
+            match &self.0.lock().unwrap()[index].action {
+                ScriptTxAction::Frame(frame) => *frame,
+                ScriptTxAction::Cyclic(cyclic) => cyclic.frame,
+            }
+        }
+
+        fn take_cyclic(&self) -> ScriptCyclic {
+            match self.0.lock().unwrap().remove(0).action {
+                ScriptTxAction::Cyclic(cyclic) => cyclic,
+                ScriptTxAction::Frame(_) => panic!("expected a cyclic message"),
+            }
+        }
+    }
 
     impl ScriptTransmit for Queue {
         fn submit(&self, request: ScriptTxRequest) -> Result<(), ScriptTxRefusal> {
@@ -291,6 +339,10 @@ mod tests {
             queue.push(request);
             Ok(())
         }
+
+        fn wake(&self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     struct Rig {
@@ -298,6 +350,7 @@ mod tests {
         project: ProjectHandle,
         session: SessionHandle,
         queue: Arc<Queue>,
+        status: Arc<super::super::ScriptStatus>,
     }
 
     impl Rig {
@@ -355,6 +408,7 @@ mod tests {
                 project,
                 session,
                 queue: Arc::default(),
+                status: Arc::default(),
             }
         }
 
@@ -398,6 +452,7 @@ mod tests {
                     },
                 ],
                 queue_batches: 4,
+                status: Some(Arc::clone(&self.status)),
                 transmit: Some(Arc::clone(&self.queue) as Arc<dyn ScriptTransmit>),
             }
         }
@@ -427,8 +482,8 @@ mod tests {
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].channel, ChannelId::new(0));
             assert_eq!(queue[0].endpoint, TxEndpoint::Virtual(0));
-            assert_eq!(queue[0].frame.data(), [1, 2]);
         }
+        assert_eq!(rig.queue.frame(0).data(), [1, 2]);
         for (params, code) in [
             (frame("CAN2", &[1]), "receive_only_channel"),
             (frame("CAN9", &[1]), "unknown_channel"),
@@ -493,7 +548,7 @@ mod tests {
             )
         };
         send("CAN1", 291, json!([["Speed", 50.0]])).unwrap();
-        assert_eq!(rig.queue.0.lock().unwrap()[0].frame.data(), [100, 0]);
+        assert_eq!(rig.queue.frame(0).data(), [100, 0]);
         assert_eq!(
             send("CAN1", 292, json!([["Speed", 1.0]])),
             Err("unknown_message")
@@ -514,12 +569,172 @@ mod tests {
         assert_eq!(rig.queue.0.lock().unwrap().len(), 1);
     }
 
+    fn cyclic(id: u32, content: Value, period_ms: u32) -> Value {
+        json!({"channel": "CAN1", "can_id": id, "extended": false, "fd": false,
+            "brs": false, "content": content, "period_ms": period_ms, "delay_ms": 5,
+            "count": 3})
+    }
+
+    fn state(binding: &Binding, job: u64) -> Value {
+        call(binding, "cyclic_state", json!({"job": job})).unwrap()["state"].clone()
+    }
+
+    #[test]
+    fn status_changes_follow_the_position_and_the_channels_of_the_script() {
+        use crate::can::bus_event::CanBusState;
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let read = |after: Value| call(&binding, "status_changes", json!({"after": after}));
+        // What happened before the script asked is only the current state.
+        rig.status
+            .set_channel(ChannelId::new(0), CanBusState::ErrorPassive);
+        assert_eq!(
+            read(Value::Null).unwrap(),
+            json!({"next": 1, "lost": 0, "changes": []})
+        );
+        let channels = call(&binding, "channels", json!({})).unwrap();
+        assert_eq!(channels[0]["state"], "error_passive");
+        assert_eq!(channels[1]["state"], "error_active");
+        rig.status
+            .set_channel(ChannelId::new(0), CanBusState::BusOff);
+        // Channel 7 belongs to the measurement, but not to this script.
+        rig.status
+            .set_channel(ChannelId::new(7), CanBusState::BusOff);
+        rig.status.set_recording(true);
+        assert_eq!(
+            read(json!(1)).unwrap(),
+            json!({"next": 4, "lost": 0, "changes": [
+                {"channel": "CAN1", "old": "error_passive", "new": "bus_off"},
+                {"recording": true},
+            ]})
+        );
+        assert_eq!(read(json!(4)).unwrap()["changes"], json!([]));
+        assert_eq!(read(json!(5)), Err("invalid_params"));
+        // A script that stopped reading learns how much it missed.
+        for index in 0..300 {
+            rig.status.set_recording(index % 2 == 1);
+        }
+        let page = read(json!(4)).unwrap();
+        assert_eq!(page["lost"], 300 - 256);
+        assert_eq!(page["changes"].as_array().unwrap().len(), 32);
+        assert_eq!(page["next"], 4 + (300 - 256) + 32);
+        // The end of the measurement is the end of the changes.
+        let ended = Binding::connect(rig.access(), None).unwrap();
+        rig.service
+            .lock()
+            .unwrap()
+            .stop_capture(rig.session)
+            .unwrap();
+        assert!(call(&ended, "status_changes", json!({"after": 0})).is_err());
+    }
+
+    #[test]
+    fn a_cyclic_message_is_queued_once_and_follows_its_host() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let start = |content| call(&binding, "send_cyclic", cyclic(291, content, 100));
+        let update = |job: u64, content: Value| {
+            call(
+                &binding,
+                "cyclic_update",
+                json!({"job": job, "content": content}),
+            )
+        };
+        assert_eq!(start(json!({"data": [1, 2]})).unwrap(), json!({"job": 0}));
+        assert_eq!(state(&binding, 0), "starting");
+        let host = rig.queue.take_cyclic();
+        assert_eq!(host.frame.data(), [1, 2]);
+        assert_eq!(host.period, Duration::from_millis(100));
+        assert_eq!(host.initial_delay, Duration::from_millis(5));
+        assert_eq!(host.repetitions, Some(3));
+        host.lease.running();
+        assert_eq!(state(&binding, 0), "running");
+        // Only the newest payload counts, and it needs no queue entry.
+        update(0, json!({"data": [3, 4]})).unwrap();
+        update(0, json!({"data": [5, 6]})).unwrap();
+        assert!(rig.queue.0.lock().unwrap().is_empty());
+        assert_eq!(rig.queue.1.load(Ordering::Relaxed), 2);
+        assert_eq!(host.lease.take_update().unwrap().data(), [5, 6]);
+        assert!(host.lease.take_update().is_none());
+        assert_eq!(update(0, json!({"data": [1]})), Err("invalid_frame"));
+        assert_eq!(update(9, json!({"data": [1, 2]})), Err("unknown_job"));
+        assert!(!host.lease.stop_requested());
+        call(&binding, "cyclic_stop", json!({"job": 0})).unwrap();
+        assert!(host.lease.stop_requested());
+        drop(host);
+        assert_eq!(state(&binding, 0), "stopped");
+        assert_eq!(update(0, json!({"data": [1, 2]})), Err("cyclic_ended"));
+        call(&binding, "cyclic_stop", json!({"job": 0})).unwrap();
+        // Signals use the DBC of the channel, also for a change.
+        let signals = |value: f64| json!({"signals": [["Speed", value]]});
+        assert_eq!(start(signals(50.0)).unwrap(), json!({"job": 1}));
+        let host = rig.queue.take_cyclic();
+        assert_eq!(host.frame.data(), [100, 0]);
+        update(1, signals(10.0)).unwrap();
+        assert_eq!(host.lease.take_update().unwrap().data(), [20, 0]);
+        assert_eq!(update(1, signals(1e9)), Err("invalid_signal_value"));
+        host.lease.finished();
+        assert_eq!(state(&binding, 1), "finished");
+        assert_eq!(start(signals(1.0)).unwrap(), json!({"job": 2}));
+        rig.queue.take_cyclic().lease.refused();
+        assert_eq!(state(&binding, 2), "refused");
+        // Stop all discards what is queued and answers like `send`.
+        start(signals(1.0)).unwrap();
+        rig.service.lock().unwrap().stop_all_tx(rig.project);
+        rig.queue.0.lock().unwrap().clear();
+        assert_eq!(state(&binding, 3), "stopped");
+        assert_eq!(update(3, signals(2.0)), Err("tx_stopped"));
+        assert_eq!(start(signals(1.0)), Err("tx_stopped"));
+    }
+
+    #[test]
+    fn cyclic_messages_are_validated_and_limited_per_script() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let data = json!({"data": [1]});
+        let start = |params: Value| call(&binding, "send_cyclic", params);
+        let with = |key: &str, value: Value| {
+            let mut params = cyclic(1, data.clone(), 10);
+            params[key] = value;
+            params
+        };
+        for (params, code) in [
+            (with("period_ms", json!(0)), "invalid_params"),
+            (with("period_ms", json!(3_600_001)), "invalid_params"),
+            (with("delay_ms", json!(3_600_001)), "invalid_params"),
+            (with("count", json!(0)), "invalid_params"),
+            (with("channel", json!("CAN2")), "receive_only_channel"),
+            (with("can_id", json!(0x800)), "invalid_frame"),
+            (
+                with("content", json!({"data": vec![0; 9]})),
+                "invalid_frame",
+            ),
+            (
+                with("content", json!({"signals": [["Speed", 1.0]]})),
+                "unknown_message",
+            ),
+        ] {
+            assert_eq!(start(params), Err(code));
+        }
+        let mut hosts = Vec::new();
+        for _ in 0..super::super::MAX_SCRIPT_CYCLIC {
+            start(cyclic(1, data.clone(), 10)).unwrap();
+            hosts.push(rig.queue.take_cyclic());
+        }
+        assert_eq!(start(cyclic(1, data.clone(), 10)), Err("too_many_cyclic"));
+        // An ended message makes room; another script has its own limit.
+        hosts.pop();
+        start(cyclic(1, data.clone(), 10)).unwrap();
+        let other = Binding::connect(rig.access(), None).unwrap();
+        call(&other, "send_cyclic", cyclic(1, data, 10)).unwrap();
+    }
+
     #[test]
     fn stop_all_ends_sending_of_running_scripts_but_not_of_new_ones() {
         let rig = Rig::new();
         let running = Binding::connect(rig.access(), None).unwrap();
         call(&running, "send", frame("CAN1", &[1])).unwrap();
-        let queued = rig.queue.0.lock().unwrap()[0];
+        let queued = rig.queue.0.lock().unwrap().remove(0);
         rig.service
             .lock()
             .unwrap()
@@ -633,13 +848,13 @@ refused("unknown_signal", canexus.send_signals, 291, {"Nope": 1}, channel="CAN1"
             "{}",
             String::from_utf8_lossy(&output)
         );
-        let queue = rig.queue.0.lock().unwrap();
-        assert_eq!(queue.len(), 4);
-        assert_eq!(queue[0].frame.data(), [1, 2, 3]);
-        assert!(queue[1].frame.id().is_extended() && queue[1].frame.flags().bit_rate_switch);
-        assert_eq!(queue[1].frame.data_len(), 12);
-        assert!(queue[2].frame.flags().remote && queue[2].frame.dlc() == 8);
-        assert_eq!(queue[3].frame.data(), [100, 0]);
+        assert_eq!(rig.queue.0.lock().unwrap().len(), 4);
+        let frame = |index| rig.queue.frame(index);
+        assert_eq!(frame(0).data(), [1, 2, 3]);
+        assert!(frame(1).id().is_extended() && frame(1).flags().bit_rate_switch);
+        assert_eq!(frame(1).data_len(), 12);
+        assert!(frame(2).flags().remote && frame(2).dlc() == 8);
+        assert_eq!(frame(3).data(), [100, 0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

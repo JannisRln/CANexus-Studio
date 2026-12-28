@@ -70,6 +70,8 @@ pub(super) struct Explorer {
     elements: Vec<String>,
     /// Row the elements belong to, and whether it is a wildcard definition.
     elements_of: Option<(usize, bool)>,
+    /// Compiler of the focused row.
+    compiler: Option<String>,
     /// Values below the focused row for the current elements.
     values: Option<Result<Values, String>>,
     /// Place of the list among all entries.
@@ -241,6 +243,7 @@ impl Explorer {
     fn forget_values(&mut self) {
         self.elements.clear();
         self.elements_of = None;
+        self.compiler = None;
         self.values = None;
     }
     /// Values the focused row adds to a display. Choosing another row starts
@@ -260,6 +263,10 @@ impl Explorer {
                         _ => format!("0-{}", length - 1),
                     })
                     .collect();
+                self.compiler = page.rows[id]
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| page.index.compiler_of(selection));
                 self.values = None;
             }
             if self.values.is_none() {
@@ -1099,6 +1106,16 @@ fn elf_details(ui: &mut egui::Ui, page: &Page, generation: u64) {
     if let Some((StatusKind::Info, text)) = identity_note(page) {
         ui.small(text);
     }
+    for line in &index.toolchain {
+        ui.small(line);
+    }
+    for (conflict, text) in &index.findings {
+        if *conflict {
+            components::status(ui, StatusKind::Warning, text);
+        } else {
+            ui.small(text);
+        }
+    }
 }
 
 /// Where a variable is, as far as the firmware says.
@@ -1419,7 +1436,7 @@ impl Explorer {
                     };
                     ui.add(egui::Label::new(egui::RichText::new(ty).weak()).truncate())
                         .on_hover_text(match &c.facts {
-                            Ok(f) => format!("{} B · {}", f.bytes, f.representation),
+                            Ok(f) => f.layout_label(),
                             Err(e) => e.clone(),
                         });
                 });
@@ -1731,6 +1748,7 @@ impl Explorer {
             if let Some(s) = &row.selection {
                 fact(ui, "Source", &s.unit);
             }
+            fact(ui, "Compiler", self.compiler.as_deref().unwrap_or_default());
             if row.level > 0 {
                 fact(ui, "Address", address(row));
             } else {
@@ -1739,11 +1757,7 @@ impl Explorer {
             fact(ui, "Aliases", &extra.aliases.join(", "));
             match &row.facts {
                 Ok(f) => {
-                    fact(
-                        ui,
-                        "Layout",
-                        &format!("{} B · {}", f.bytes, f.representation),
-                    );
+                    fact(ui, "Layout", &f.layout_label());
                     fact(
                         ui,
                         "Access",
@@ -1751,6 +1765,8 @@ impl Explorer {
                             "Behind a pointer, checked while measuring"
                         } else if row.pointer.is_some() {
                             "Read-only pointer"
+                        } else if f.bits.is_some() {
+                            "Bitfield, read-only"
                         } else if f.read_only {
                             "Read-only scalar"
                         } else {

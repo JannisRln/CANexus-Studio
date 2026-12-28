@@ -5,6 +5,7 @@
 
 use crate::dwarf::{Catalog, DieId, Fact, Kind, Location, Node, ResolveError};
 use crate::pointer::{Opaque, MAX_HOPS};
+use crate::types::{BitSlice, TypeGraph};
 use crate::ByteOrder;
 use serde::Deserialize;
 
@@ -193,6 +194,7 @@ pub struct Resolved<'catalog, 'elf> {
     byte_size: u64,
     byte_order: ByteOrder,
     read_only: bool,
+    bits: Option<BitSlice>,
 }
 
 impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
@@ -216,9 +218,17 @@ impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
         self.address
     }
 
+    /// Bytes at the address: the size of the type, or for a bitfield the
+    /// unit that is read to get its value.
     #[must_use]
     pub const fn byte_size(&self) -> u64 {
         self.byte_size
+    }
+
+    /// Place of a bitfield in its bytes; `None` for a whole object.
+    #[must_use]
+    pub const fn bits(&self) -> Option<BitSlice> {
+        self.bits
     }
 
     #[must_use]
@@ -335,6 +345,8 @@ pub struct Cursor<'catalog, 'elf> {
     read_only: bool,
     /// Behind a pointer: `base` is 0 and `offset` starts at that object.
     behind: bool,
+    /// At a bitfield: its place in the `size` bytes at `offset`.
+    bits: Option<BitSlice>,
 }
 
 impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
@@ -402,6 +414,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             size: root_size,
             read_only,
             behind: false,
+            bits: None,
         })
     }
 
@@ -424,6 +437,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             size: catalog.type_byte_size(id)?,
             read_only: const_qualified(catalog, id)?,
             behind: true,
+            bits: None,
         })
     }
 
@@ -434,14 +448,19 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
         catalog: &'catalog Catalog<'elf>,
         step: &Step,
     ) -> Result<Self, ResolutionError> {
-        let (next, relative, next_size) = match step {
-            Step::Member { name } => {
-                let layout = catalog.member_layout(self.id, name.as_bytes())?;
-                (layout.type_id, layout.byte_offset, layout.byte_size)
-            }
+        let (next, relative, next_size, bits) = match step {
+            Step::Member { name } => match catalog.member_layout(self.id, name.as_bytes()) {
+                Ok(layout) => (layout.type_id, layout.byte_offset, layout.byte_size, None),
+                Err(error) => {
+                    let (type_id, unit) = TypeGraph::new(catalog)
+                        .readable_bits(self.id, name.as_bytes())
+                        .ok_or(error)?;
+                    (type_id, unit.byte_offset, unit.byte_size, Some(unit.bits))
+                }
+            },
             Step::Element { ordinals } => {
                 let layout = catalog.array_element_layout(self.id, ordinals)?;
-                (layout.type_id, layout.byte_offset, layout.byte_size)
+                (layout.type_id, layout.byte_offset, layout.byte_size, None)
             }
             Step::Target { .. } => return Err(ResolutionError::BehindPointer),
         };
@@ -462,6 +481,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             size: next_size,
             read_only: self.read_only | const_qualified(catalog, next)?,
             behind: self.behind,
+            bits,
         })
     }
 
@@ -495,6 +515,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             byte_size: self.size,
             byte_order: catalog.byte_order(),
             read_only: self.read_only,
+            bits: self.bits,
         })
     }
 }

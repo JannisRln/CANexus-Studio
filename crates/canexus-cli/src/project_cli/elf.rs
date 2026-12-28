@@ -17,6 +17,7 @@ use canexus_core::xcp::{
     identity::elf_build_id,
     metadata::{self, Step, SymbolKey},
     symbols,
+    toolchain::Toolchain,
 };
 use canexus_project::{load, ElfArtifact, MAX_ELF_BYTES};
 
@@ -27,6 +28,8 @@ pub(super) const HELP: &str = "\
     [--table dwarf|elf] [--filter TEXT] [--offset N] [--limit N]\n\
     List project-local DWARF variables (default) or named ELF symbols.\n\
     Case-sensitive substring filter on raw names; limit 1..1000 (default 100).\n\
+  canexus-cli project elf-info <PROJECT> <ELF_INDEX>\n\
+    Target and the compilers of the units, as the firmware names them.\n\
   canexus-cli project elf-resolve <PROJECT> <ELF_INDEX> <ROOT>\n\
     [--unit NAME] [--root-scope | --scope NAME ...]\n\
     [--member NAME | --element N[,N] ...]\n\
@@ -277,6 +280,14 @@ fn name(value: Option<&[u8]>) -> String {
     }
 }
 
+/// A line for people without terminal controls from the firmware.
+fn name_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
 fn context(catalog: &Catalog<'_>, node: &Node<'_>) -> (String, String) {
     let mut scope = Vec::new();
     let mut scope_bytes = 0usize;
@@ -461,6 +472,54 @@ fn run_list(args: &[OsString]) -> Result<(), Failure> {
     Ok(())
 }
 
+fn run_info(args: &[OsString]) -> Result<(), Failure> {
+    let (path, index, rest) = selected(args)?;
+    if !rest.is_empty() {
+        return Err(Failure::Usage("elf-info has no options"));
+    }
+    let artifact = snapshot(path, index)?;
+    let catalog = Catalog::parse(artifact.bytes(), dwarf::Limits::default())
+        .map_err(|error| Failure::Resource(format!("DWARF catalog: {error:?}")))?;
+    let toolchain = Toolchain::of(&catalog);
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    header(&mut out, &artifact, index)?;
+    writeln!(
+        out,
+        "target={} machine={} flags=0x{:x}",
+        toolchain.target_label(),
+        toolchain.target.machine,
+        toolchain.target.flags,
+    )?;
+    for group in &toolchain.groups {
+        let raw = match group.compiler {
+            Fact::Value(compiler) => name(Some(compiler.text.as_bytes())),
+            _ => name(None),
+        };
+        writeln!(
+            out,
+            "compiler={} address-size={} first-producer={raw}",
+            name_text(&group.label()),
+            group.address_size,
+        )?;
+    }
+    for finding in &toolchain.findings {
+        let kind = if finding.is_conflict() {
+            "conflict"
+        } else {
+            "note"
+        };
+        writeln!(out, "{kind}: {finding}")?;
+    }
+    writeln!(
+        out,
+        "summary: units={} groups={}",
+        catalog.units().len(),
+        toolchain.groups.len()
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
 fn run_resolve(args: &[OsString]) -> Result<(), Failure> {
     let (path, index, rest) = selected(args)?;
     let selector = parse_selector(rest)?;
@@ -474,7 +533,7 @@ fn run_resolve(args: &[OsString]) -> Result<(), Failure> {
     header(&mut out, &artifact, index)?;
     writeln!(
         out,
-        "root={} unit={unit} scope={scope} address-candidate=0x{:x} size={} type={:?} type-name={} byte-order={:?} const-qualified={}",
+        "root={} unit={unit} scope={scope} address-candidate=0x{:x} size={} type={:?} type-name={} byte-order={:?} const-qualified={}{}",
         name(resolved.root().name),
         resolved.address_candidate(),
         resolved.byte_size(),
@@ -482,6 +541,11 @@ fn run_resolve(args: &[OsString]) -> Result<(), Failure> {
         name(resolved.ty().name),
         resolved.byte_order(),
         resolved.read_only(),
+        resolved.bits().map_or_else(String::new, |bits| format!(
+            " first-bit={} bit-size={}",
+            bits.shift(),
+            bits.width()
+        )),
     )?;
     out.flush()?;
     Ok(())
@@ -489,6 +553,10 @@ fn run_resolve(args: &[OsString]) -> Result<(), Failure> {
 
 pub(super) fn list(args: &[OsString]) -> ExitCode {
     finish(run_list(args))
+}
+
+pub(super) fn info(args: &[OsString]) -> ExitCode {
+    finish(run_info(args))
 }
 
 pub(super) fn resolve(args: &[OsString]) -> ExitCode {

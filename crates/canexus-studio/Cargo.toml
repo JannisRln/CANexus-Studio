@@ -32,6 +32,8 @@ serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Already part of the app through craft-platform.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
 # Embeds the application icon and version information in the Windows executable.
 [target.'cfg(windows)'.build-dependencies]

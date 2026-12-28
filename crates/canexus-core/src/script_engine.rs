@@ -14,7 +14,7 @@ pub mod test_runner;
 
 use crate::app_service::ErrorKind;
 use crate::project_path::{ProjectPathContext, ProjectPathError};
-use crate::script_ipc::{Binding, Bridge, ScriptAccess};
+use crate::script_ipc::{Binding, Bridge, ScriptAccess, ScriptLoad};
 pub use messages::{ScriptMessage, ScriptMessageLevel, ScriptMessageStatus};
 use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
 use std::collections::BTreeMap;
@@ -907,6 +907,13 @@ impl ScriptEngine {
             .unwrap_or_default())
     }
 
+    /// Returns what waits for the script and how long its handlers take.
+    /// Never waits for the script; `None` for a plain worker.
+    pub fn load(&self, id: u64) -> Result<Option<ScriptLoad>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker.bridge.as_ref().map(Bridge::load))
+    }
+
     /// Returns a structured test snapshot, or None for an ordinary script.
     pub fn test_report(&self, id: u64) -> Result<Option<TestReport>, ScriptError> {
         let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
@@ -1412,6 +1419,7 @@ print("denial success")
                         trace: approved,
                         can_channels: Vec::new(),
                         queue_batches: 1,
+                        status: None,
                         transmit: None,
                     },
                 )
@@ -1502,6 +1510,7 @@ print("write done")
                     trace: false,
                     can_channels: Vec::new(),
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )
@@ -1819,6 +1828,7 @@ print("event success")
                         },
                     ],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )
@@ -1985,6 +1995,7 @@ print("event success")
             trace: false,
             can_channels: Vec::new(),
             queue_batches: 1,
+            status: None,
             transmit: None,
         }
     }
@@ -2844,6 +2855,355 @@ def start():
 
     #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
+    fn measured_values_and_module_events_reach_their_handlers() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::event::ChannelId;
+        use crate::script_ipc::values::{test_acquisition, test_batch};
+        use crate::script_ipc::{ScriptCanChannel, ScriptStatus};
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+        use serde_json::{json, Value};
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "values.py",
+            r#"import canexus
+from pathlib import Path
+
+assert canexus.values() == []
+assert canexus.value("speed") is None
+seen = []
+
+@canexus.on_value("speed", ecu="Motor")
+def speed(sample):
+    if not seen:
+        assert sample == {
+            "name": "speed", "ecu": "Motor", "file": "src/motor.c", "channel": "Drive",
+            "unit": "rpm", "value": 1.0, "raw": 2, "label": "Running", "timestamp_ns": 2,
+        }, sample
+    seen.append(sample["raw"])
+    if len(seen) == 3000:
+        assert canexus.value("speed", ecu="Motor")["raw"] == 2**64 - 1
+        try:
+            canexus.value("speed")
+        except canexus.ScriptApiError as error:
+            assert error.code == "ambiguous_value"
+        else:
+            raise AssertionError("two ECUs have this value")
+        everything = canexus.values()
+        assert len(everything) == 2002, len(everything)
+        assert everything[1]["ecu"] == "Gear" and everything[1]["value"] is None
+
+@canexus.on_value("sped")
+def misspelled(sample):
+    raise AssertionError(sample)
+
+@canexus.on_timer(interval_ms=10)
+def listening():
+    Path("listening").touch()
+
+answers = []
+
+@canexus.on_uds(service=0x22)
+def answered(exchange):
+    assert exchange["channel"] == "Drive" and exchange["request"] is None, exchange
+    answers.append((exchange["index"], len(exchange["response"])))
+
+canexus.run(stop=lambda: len(seen) >= 3000 and len(answers) >= 40)
+assert answers == [(index, 8000) for index in range(40)], answers
+assert seen == [*range(2, 3001), 2**64 - 1]
+Path("done").touch()
+
+@canexus.on_value("speed")
+def unclear(sample):
+    pass
+
+try:
+    canexus.run()
+except canexus.ScriptApiError as error:
+    assert error.code == "ambiguous_value"
+else:
+    raise AssertionError("two ECUs have this value")
+Path("refused").touch()
+"#,
+        );
+        let service = service();
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, session)
+        };
+        let status = Arc::new(ScriptStatus::default());
+        let mut access = test_access(&service, project);
+        access.expires_at = expiry;
+        access.session = Some(session);
+        access.status = Some(Arc::clone(&status));
+        access.can_channels.push(ScriptCanChannel {
+            name: "Drive".into(),
+            source,
+            channel: ChannelId::new(1),
+            dbc: None,
+            transmit: None,
+        });
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "values.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                access,
+            )
+            .unwrap();
+        wait_until(|| fixture.0.join("listening").exists());
+        let other: Vec<String> = (0..2000).map(|index| format!("value_{index}")).collect();
+        let mut names = vec![
+            ("speed", "Motor", "src/motor.c"),
+            ("speed", "Gear", "src/gear.c"),
+        ];
+        names.extend(
+            other
+                .iter()
+                .map(|name| (name.as_str(), "Gear", "src/gear.c")),
+        );
+        // The channel in the name is the one of the script.
+        let acquisition = test_acquisition(1, ChannelId::new(1), &names);
+        // More than one answer holds, next to values nobody asked for.
+        let mut readings = Vec::new();
+        for raw in 2..=3000 {
+            readings.extend([(0, raw), (2, raw)]);
+        }
+        readings.push((0, u64::MAX));
+        for part in readings.chunks(500) {
+            status.push_values(&test_batch(&acquisition, part, 0));
+        }
+        // Several answers full of module events; those of a channel without
+        // approval stay away.
+        for index in 0..40 {
+            for channel in [2, 1] {
+                let Value::Object(event) = json!({
+                    "service": 0x22,
+                    "index": index,
+                    "request": null,
+                    "response": "ab".repeat(8000),
+                }) else {
+                    unreachable!()
+                };
+                assert!(status.push_module_event(ChannelId::new(channel), "uds", event));
+            }
+        }
+        let refused = fixture.0.join("refused");
+        wait_until(|| fixture.0.join("done").exists());
+        let warnings = engine.read_messages(1, 10).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].text.starts_with("sped is not part of"));
+        wait_until(|| {
+            status.push_values(&test_batch(&acquisition, &[(0, 1)], 0));
+            refused.exists() || engine.poll(1).unwrap() != ScriptState::Running
+        });
+        finished(&mut engine, 1);
+        let errors = engine
+            .read_output(1, OutputStream::Stderr)
+            .unwrap()
+            .unwrap_or_default();
+        let errors = String::from_utf8_lossy(&errors);
+        assert!(refused.exists(), "{errors}");
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn load_names_the_slow_handler_and_counts_only_wanted_channels() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::script_ipc::ScriptCanChannel;
+        use crate::session::provider::{ProviderId, StartedProvider};
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        use crate::SourceId;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "slow.py",
+            r#"import canexus
+import gc
+import pathlib
+import time
+
+done = pathlib.Path("done")
+
+@canexus.on_message(can_id=0x123, channel="wanted")
+def slow(frame):
+    gc.collect()
+    time.sleep(0.15)
+    pathlib.Path("inside").touch()
+    while not pathlib.Path("continue").exists():
+        time.sleep(0.01)
+
+@canexus.on_timer(interval_ms=10)
+def quick():
+    if pathlib.Path("continue").exists():
+        done.touch()
+
+canexus.write("ready")
+canexus.run(stop=lambda: pathlib.Path("stop").exists())
+"#,
+        );
+        let service = service();
+        let sources = [SourceId::new(1), SourceId::new(2)];
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&sources).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                sources.map(|source| capture.subscribe(source, 1).unwrap()),
+            )
+        };
+        let mut access = test_access(&service, project);
+        access.expires_at = expiry;
+        access.session = Some(session);
+        access.queue_batches = 2;
+        for (name, source) in ["wanted", "other"].into_iter().zip(sources) {
+            access.can_channels.push(ScriptCanChannel {
+                name: name.into(),
+                source,
+                channel: ChannelId::new(1),
+                dbc: None,
+                transmit: None,
+            });
+        }
+        // One batch per frame: each one is seen before the next is submitted.
+        let publish = |index: usize, sequence| {
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId {
+                            source: sources[index],
+                            sequence,
+                        },
+                        channel: ChannelId::new(1),
+                        timestamp: EventTimestamp::new(
+                            sequence,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(0x123).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            1,
+                            &[1],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+            independent[index]
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        };
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "slow.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                access,
+            )
+            .unwrap();
+        assert!(matches!(engine.load(9), Err(ScriptError::UnknownSession)));
+        // Wait until the event loop asks for data.
+        wait_until(|| engine.load(1).unwrap().unwrap().queue.is_some());
+        publish(0, 1);
+        wait_until(|| fixture.0.join("inside").exists());
+        // The handler does not return, but the host sees what it causes. The
+        // channel nobody listens to loses events as well; that is no loss.
+        for sequence in 2..7 {
+            publish(0, sequence);
+            publish(1, sequence);
+        }
+        let queue = |engine: &ScriptEngine| engine.load(1).unwrap().unwrap().queue.unwrap();
+        wait_until(|| queue(&engine).lost_events == 3);
+        let stuck = queue(&engine);
+        assert_eq!(stuck.waiting_events, 2);
+        assert_eq!((stuck.peak_batches, stuck.capacity_batches), (2, 2));
+        assert!(stuck.away.unwrap() >= Duration::from_millis(100));
+        fs::write(fixture.0.join("continue"), "").unwrap();
+        wait_until(|| fixture.0.join("done").exists());
+        wait_until(|| {
+            queue(&engine).waiting_events == 0
+                && engine.load(1).unwrap().unwrap().callbacks.is_some()
+        });
+        fs::write(fixture.0.join("stop"), "").unwrap();
+        finished(&mut engine, 1);
+        let load = engine.load(1).unwrap().unwrap();
+        assert_eq!(load.queue, None);
+        let callbacks = load.callbacks.unwrap();
+        assert_eq!(callbacks.longest_name, "slow");
+        assert!(callbacks.longest >= Duration::from_millis(150));
+        assert!(!callbacks.longest_collection.is_zero());
+        assert!(callbacks.longest_collection < callbacks.longest);
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
     fn prepared_worker_initializes_before_capture_and_activates_existing_process() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
         use crate::event::ChannelId;
@@ -3384,6 +3744,7 @@ assert not worker.is_alive()
                         transmit: None,
                     }],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )

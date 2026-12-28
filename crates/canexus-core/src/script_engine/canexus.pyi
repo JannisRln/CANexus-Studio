@@ -21,6 +21,8 @@ from typing import Any, Literal, TypedDict, TypeVar
 _F = TypeVar("_F", bound=Callable[..., object])
 _Direction = Literal["rx", "tx"]
 _SignalKey = tuple[int, bool, str]
+_ChannelState = Literal["error_active", "error_warning", "error_passive", "bus_off"]
+_CanopenNodeState = Literal["boot_up", "stopped", "operational", "pre_operational"]
 
 class _SignalBase(TypedDict):
     dbc_source: int
@@ -83,6 +85,76 @@ class Channel(TypedDict):
     channel: int
     dbc: bool
     transmit: bool
+    state: _ChannelState
+
+class Value(TypedDict):
+    """A measured value of an ECU.
+
+    value is the physical value and None if it could not be read. raw is
+    exact, also for large integers. label names an enumerator. ecu is None
+    without an ECU in the project, file is the source file of the variable.
+    """
+    name: str
+    ecu: str | None
+    file: str | None
+    channel: str
+    unit: str
+    value: float | None
+    raw: int | float | bool | None
+    label: str | None
+    timestamp_ns: int | None
+
+class UdsExchange(TypedDict):
+    """A diagnostic request with the final answer of the ECU.
+
+    request and response start with the service identifier; both are None for
+    SecurityAccess and Authentication. did is the first data identifier of a request that has one.
+    nrc and error are None for a positive answer. pending counts the answers
+    "response pending" (0x78) before it. duration_ns lasts from the end of the
+    request to the end of the answer.
+    """
+    channel: str
+    request_id: int
+    response_id: int
+    extended: bool
+    service: int
+    name: str
+    did: int | None
+    request: bytes | None
+    response: bytes | None
+    nrc: int | None
+    error: str | None
+    pending: int
+    duration_ns: int | None
+    timestamp_ns: int | None
+
+class CanopenState(TypedDict):
+    """A CANopen node booted or changed its state.
+
+    old is None for the first heartbeat of the measurement.
+    """
+    channel: str
+    node: int
+    old: _CanopenNodeState | None
+    new: _CanopenNodeState
+    direction: _Direction
+    timestamp_ns: int | None
+
+class CanopenEmergency(TypedDict):
+    """An emergency message of a CANopen node.
+
+    code 0 ends an error. name is the class of the code, not the cause.
+    register is the error register (object 0x1001) and data the five
+    manufacturer-specific bytes.
+    """
+    channel: str
+    node: int
+    code: int
+    name: str
+    register: int
+    data: bytes
+    direction: _Direction
+    timestamp_ns: int | None
 
 class Sample(TypedDict):
     signal: Signal
@@ -122,6 +194,45 @@ def on_signal_change(name: str, *, can_id: int, channel: str | None = None,
 
 def on_timer(*, interval_ms: int) -> Callable[[_F], _F]:
     """Call the function periodically (10..3600000 ms): handler()."""
+
+def on_channel_state(*, channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a CAN controller changes its error state.
+
+    handler(channel, old, new) with "error_active", "error_warning",
+    "error_passive" or "bus_off". channels() tells the current state.
+    """
+
+def on_recording() -> Callable[[_F], _F]:
+    """Call the function when a recording starts or ends: handler(active)."""
+
+def on_value(name: str, *, ecu: str | None = None,
+             file: str | None = None) -> Callable[[_F], _F]:
+    """Call the function with every sample of a measured value: handler(value).
+
+    The name is the full path of the variable, such as "motor.speed" or
+    "fault_list->severity"; values() lists the names.
+    The script listens to the XCP measurement you start there; it does not
+    start one itself. ecu and file tell values of the same name apart.
+    """
+
+def on_uds(*, service: int | None = None, did: int | None = None,
+           channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when an ECU answered a diagnostic request: handler(exchange).
+
+    It observes every tester on the bus, including CANexus, and sends nothing.
+    Without service, did or channel it gets every answered request.
+    """
+
+def on_canopen_state(*, node: int | None = None,
+                     channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a CANopen node boots or changes its state: handler(change).
+
+    Equal heartbeats are no change; use on_message_timeout for a missing one.
+    """
+
+def on_canopen_emergency(*, node: int | None = None,
+                         channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function for each CANopen emergency message: handler(emergency)."""
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,
@@ -164,11 +275,52 @@ def send_signals(can_id: int, signals: dict[str, float], *, channel: str | None 
     Bits of signals that are not named are zero.
     """
 
+class CyclicMessage:
+    """A message the application sends periodically for this script.
+
+    It ends with stop(), with the script, with Stop all and with the
+    measurement.
+    """
+    @property
+    def state(self) -> Literal["starting", "running", "finished", "stopped", "refused"]:
+        """finished: count reached. refused: see the transmit log."""
+    def update(self, content: bytes | bytearray | memoryview | Sequence[int]
+               | dict[str, float]) -> None:
+        """Change the content from the next frame on; the period continues.
+
+        Data must keep its length. Signals that are not named keep their
+        value.
+        """
+    def stop(self) -> None:
+        """End the message."""
+
+def send_cyclic(can_id: int, data: bytes | bytearray | memoryview | Sequence[int] = b"", *,
+                period_ms: int, count: int | None = None, delay_ms: int = 0,
+                channel: str | None = None, extended: bool = False, fd: bool = False,
+                brs: bool = False) -> CyclicMessage:
+    """Send one CAN frame periodically.
+
+    The application keeps the period, not the script; use this instead of
+    on_timer with send. A script can run 32 cyclic messages at the same time.
+    """
+
+def send_signals_cyclic(can_id: int, signals: dict[str, float], *, period_ms: int,
+                        count: int | None = None, delay_ms: int = 0,
+                        channel: str | None = None, extended: bool = False,
+                        fd: bool = False, brs: bool = False) -> CyclicMessage:
+    """Send one DBC message periodically from physical values."""
+
 def write(text: object, level: Literal["info", "warning", "error"] = "info") -> None:
     """Show a message in the Write Console."""
 
 def channels() -> list[Channel]:
     """List the channels of the running measurement."""
+
+def values() -> list[Value]:
+    """List the values of the running XCP measurement, each with its newest reading."""
+
+def value(name: str, *, ecu: str | None = None, file: str | None = None) -> Value | None:
+    """Return the newest reading of a measured value, or None if it is not measured."""
 
 # Direct access
 

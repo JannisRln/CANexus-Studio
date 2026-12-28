@@ -29,7 +29,9 @@ use canexus_core::{
     dbc::{import::DbcMessage, DbcCatalog, DbcChannel, DbcSource},
     event::ChannelId,
     plugin_host::ServiceAccess,
-    script_ipc::{ScriptAccess, ScriptCanChannel, ScriptTransmit, MAX_SCRIPT_CAN_CHANNELS},
+    script_ipc::{
+        ScriptAccess, ScriptCanChannel, ScriptStatus, ScriptTransmit, MAX_SCRIPT_CAN_CHANNELS,
+    },
     trace_history::TraceHistory,
     trace_query::RetainedView,
 };
@@ -147,6 +149,8 @@ pub struct ScriptPort {
     pub channels: Vec<(u32, Option<TxEndpoint>)>,
     /// The queue behind `canexus.send`.
     pub transmit: Arc<ScriptTxQueue>,
+    /// Channel and recording state, kept by the capture worker.
+    pub status: Arc<ScriptStatus>,
 }
 
 /// Project facts that give measurement channels their names and DBCs.
@@ -271,6 +275,7 @@ impl LiveService {
                 })
                 .collect(),
             queue_batches: crate::capture::SCRIPT_QUEUE_BATCHES,
+            status: Some(Arc::clone(&port.status)),
             transmit: Some(Arc::clone(&port.transmit) as Arc<dyn ScriptTransmit>),
         })
     }

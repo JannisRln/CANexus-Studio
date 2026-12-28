@@ -37,9 +37,11 @@ pub(crate) mod uds;
 pub(crate) mod xcp;
 
 use canexus_core::{
-    can::{CanFrame, CanFrameFlags, CanId},
+    app_service::{ClientHandle, TxEndpoint},
+    can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection, Observed},
+    script_ipc::{CyclicLease, ScriptCyclic},
     session::Generation,
     time::TimestampOrigin,
     transmit::{
@@ -49,8 +51,9 @@ use canexus_core::{
             MessageKey, StartMessage,
         },
         sequence::{SequenceDefinition, SequenceStep},
-        DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
-        TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
+        DisposeReason, FrameUpdateError, JobId, RequestId, TargetKind, TxAuthorization, TxConfig,
+        TxEvent, TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler,
+        TxTimestampKind,
     },
 };
 
@@ -200,6 +203,8 @@ pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
 pub const SEQUENCE_POLL: Duration = Duration::from_millis(10);
 /// Script one-shots admitted per worker pass.
 pub const SCRIPT_JOBS: usize = 16;
+/// Cyclic messages of all scripts together.
+pub const SCRIPT_CYCLIC_JOBS: usize = 64;
 /// Maximum scheduler events consumed per collection pass.
 const EVENT_BATCH: usize = 256;
 
@@ -643,6 +648,20 @@ struct DbcRun {
     channel: ChannelId,
 }
 
+/// One cyclic message of a script and the approval it depends on.
+struct ScriptJob {
+    owner: ScriptOwner,
+    lease: CyclicLease,
+}
+
+/// The approval under which a script transmits.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptOwner {
+    pub client: ClientHandle,
+    pub endpoint: TxEndpoint,
+    pub channel: ChannelId,
+}
+
 struct Running {
     channel: ChannelId,
     job: JobId,
@@ -676,6 +695,8 @@ pub struct TxEngine {
     physical: bool,
     /// The target of this engine, for per-row channel refusals.
     target: TxTarget,
+    /// Cyclic messages of scripts; they have no row of the Transmit widget.
+    script_jobs: BTreeMap<JobId, ScriptJob>,
     forced_disarms: u32,
     refused_arms: u32,
 }
@@ -723,7 +744,7 @@ impl TxEngine {
         let config = TxConfig {
             late_tolerance: LATE_TOLERANCE,
             // Script frames never compete with the rows for the last job.
-            max_jobs: TxConfig::default().max_jobs + SCRIPT_JOBS,
+            max_jobs: TxConfig::default().max_jobs + SCRIPT_JOBS + SCRIPT_CYCLIC_JOBS,
             ..TxConfig::default()
         };
         let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
@@ -757,6 +778,7 @@ impl TxEngine {
             xcp: xcp::Controller::default(),
             physical,
             target: target.clone(),
+            script_jobs: BTreeMap::new(),
             forced_disarms: 0,
             refused_arms: 0,
         }
@@ -1423,6 +1445,7 @@ impl TxEngine {
             runtime.close(&mut self.scheduler);
         }
         self.scheduler.dispose(reason);
+        self.script_jobs.clear();
         self.armed = false;
         self.disposed = true;
         self.dirty = true;
@@ -1555,20 +1578,114 @@ impl TxEngine {
         frame: CanFrame,
         now: Duration,
     ) -> Result<(), String> {
+        self.start_script(channel, frame, TxJobSpec::OneShot { channel, frame }, now)?;
+        Ok(())
+    }
+
+    /// Starts a cyclic message of an approved script. The caller checked the
+    /// approval and repeats that in [`Self::reconcile_scripts`].
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; the script sees the state "refused".
+    pub fn start_script_cyclic(
+        &mut self,
+        owner: ScriptOwner,
+        cyclic: ScriptCyclic,
+        now: Duration,
+    ) -> Result<(), String> {
+        let spec = TxJobSpec::Cyclic {
+            channel: owner.channel,
+            frame: cyclic.frame,
+            initial_delay: cyclic.initial_delay,
+            period: cyclic.period,
+            repetitions: cyclic.repetitions,
+        };
+        let started = if self.script_jobs.len() < SCRIPT_CYCLIC_JOBS {
+            self.start_script(owner.channel, cyclic.frame, spec, now)
+        } else {
+            Err(format!(
+                "all scripts together already send {SCRIPT_CYCLIC_JOBS} cyclic messages"
+            ))
+        };
+        match started {
+            Ok(job) => {
+                cyclic.lease.running();
+                let lease = cyclic.lease;
+                self.script_jobs.insert(job, ScriptJob { owner, lease });
+                Ok(())
+            }
+            Err(reason) => {
+                cyclic.lease.refused();
+                Err(reason)
+            }
+        }
+    }
+
+    fn start_script(
+        &mut self,
+        channel: ChannelId,
+        frame: CanFrame,
+        spec: TxJobSpec,
+        now: Duration,
+    ) -> Result<JobId, String> {
         self.now = self.now.max(now);
         if !self.is_armed() {
             return Err("transmission is not ready".into());
         }
-        if let Some(reason) = self.target.channel_problem(channel.get()) {
+        let fd = frame.flags().format == CanFormat::Fd;
+        let problem = self.target.channel_problem(channel.get());
+        if let Some(reason) =
+            problem.or_else(|| self.target.fd_problem(channel.get()).filter(|_| fd))
+        {
             return Err(reason);
         }
         let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
-        self.scheduler
-            .start(TxJobSpec::OneShot { channel, frame }, &auth, now)
+        let job = self
+            .scheduler
+            .start(spec, &auth, now)
             .map_err(|error| format!("{error:?}"))?;
         self.dirty = true;
         self.collect_events();
-        Ok(())
+        Ok(job)
+    }
+
+    /// Whether scripts have cyclic messages here.
+    #[must_use]
+    pub fn has_script_jobs(&self) -> bool {
+        !self.script_jobs.is_empty()
+    }
+
+    /// Applies new payloads and stop requests of scripts, and withdraws every
+    /// cyclic message whose script ended or lost its approval. Runs once per
+    /// worker pass before frames are taken from the scheduler.
+    pub fn reconcile_scripts(&mut self, approved: impl Fn(ScriptOwner) -> bool, now: Duration) {
+        self.now = self.now.max(now);
+        let mut withdrawn = false;
+        for (job, entry) in std::mem::take(&mut self.script_jobs) {
+            if !self.scheduler.has_job_work(job) {
+                entry.lease.finished();
+                self.dirty = true;
+            } else if entry.lease.stop_requested() || !approved(entry.owner) {
+                self.scheduler.withdraw_job(job);
+                withdrawn = true;
+            } else {
+                if let Some(frame) = entry.lease.take_update() {
+                    if let Err(error) = self.scheduler.update_frame(job, frame, self.now) {
+                        // The last frame of a counted message is already out.
+                        if !matches!(error, FrameUpdateError::UnknownJob(_)) {
+                            self.note(&format!("Script message not changed: {error:?}"));
+                        }
+                    }
+                }
+                self.script_jobs.insert(job, entry);
+            }
+        }
+        if withdrawn {
+            self.dirty = true;
+            self.purge_cancelled();
+            self.collect_events();
+        }
     }
 
     fn bind(&mut self, row: RowId, job: JobId, channel: ChannelId, dbc: Option<DbcRun>) {
@@ -1717,6 +1834,7 @@ impl TxEngine {
             runtime.mark_central_stop(&self.scheduler);
         }
         self.scheduler.stop_all();
+        self.script_jobs.clear();
         for row in affected {
             self.status_mut(row).state = RowState::Stopped;
         }
@@ -2192,6 +2310,160 @@ pub(crate) mod tests {
         assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
         engine.confirm_host(emissions[0].request, at(4));
         assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
+    }
+
+    fn script_owner(channel: u32) -> ScriptOwner {
+        use canexus_core::{
+            app_service::{AppService, Origin},
+            ingest::{BatchBudget, IngestConfig},
+            session::{provider::CaptureProviders, FlushClock, SessionConfig},
+        };
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 4).unwrap(),
+                flush_after: Duration::from_millis(5),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::RealTime,
+            },
+            BatchBudget::new(64 * 1024),
+        );
+        let project = service
+            .open_project(&[canexus_core::SourceId::new(1)])
+            .unwrap();
+        let lease = std::time::Instant::now() + Duration::from_secs(60);
+        ScriptOwner {
+            client: service.connect(project, Origin::Script, lease).unwrap(),
+            endpoint: TxEndpoint::Virtual(channel),
+            channel: ChannelId::new(channel),
+        }
+    }
+
+    fn script_frame(data: &[u8]) -> CanFrame {
+        let id = CanId::standard(0x210).unwrap();
+        let dlc = u8::try_from(data.len()).unwrap();
+        CanFrame::new(id, CanFrameFlags::CLASSIC, dlc, data).unwrap()
+    }
+
+    fn start_script_cyclic(
+        engine: &mut TxEngine,
+        owner: ScriptOwner,
+        repetitions: Option<u32>,
+        now: Duration,
+    ) -> (canexus_core::script_ipc::CyclicControl, Result<(), String>) {
+        let (control, lease) = canexus_core::script_ipc::cyclic_link();
+        let cyclic = ScriptCyclic {
+            frame: script_frame(&[1]),
+            initial_delay: Duration::ZERO,
+            period: Duration::from_millis(10),
+            repetitions,
+            lease,
+        };
+        let result = engine.start_script_cyclic(owner, cyclic, now);
+        (control, result)
+    }
+
+    /// One worker pass whose frames the adapter confirms at once.
+    fn script_pass(engine: &mut TxEngine, now: Duration, approved: bool) -> Vec<Vec<u8>> {
+        engine.reconcile_scripts(|_| approved, now);
+        let emissions = engine.step(now, 64);
+        for emission in &emissions {
+            engine.confirm(emission.request, now);
+        }
+        emissions.iter().map(|e| e.frame.data().to_vec()).collect()
+    }
+
+    #[test]
+    fn a_cyclic_script_message_keeps_its_period_through_changes_and_stops() {
+        use canexus_core::script_ipc::CyclicState;
+        let owner = script_owner(0);
+        let mut engine = TxEngine::new();
+        let (control, result) = start_script_cyclic(&mut engine, owner, None, at(0));
+        assert!(result.is_err(), "not armed");
+        assert_eq!(control.state(), CyclicState::Refused);
+        engine.apply(TxCommand::Arm(true), at(0));
+        let (control, result) = start_script_cyclic(&mut engine, owner, None, at(0));
+        result.unwrap();
+        assert_eq!(control.state(), CyclicState::Running);
+        assert_eq!(script_pass(&mut engine, at(0), true), [[1]]);
+        // The script changes the payload twice; the period does not move.
+        control.update(script_frame(&[2]));
+        control.update(script_frame(&[3]));
+        assert!(script_pass(&mut engine, at(4), true).is_empty());
+        assert_eq!(script_pass(&mut engine, at(10), true), [[3]]);
+        assert_eq!(engine.next_wake(), Some(at(20)));
+        assert!(engine.has_script_jobs());
+        assert!(engine.snapshot().active.is_empty(), "not a Transmit row");
+        control.stop();
+        assert!(script_pass(&mut engine, at(20), true).is_empty());
+        assert_eq!(control.state(), CyclicState::Stopped);
+        assert!(!engine.has_script_jobs());
+
+        let (counted, _) = start_script_cyclic(&mut engine, owner, Some(2), at(30));
+        assert_eq!(script_pass(&mut engine, at(30), true).len(), 1);
+        assert_eq!(script_pass(&mut engine, at(40), true).len(), 1);
+        assert!(script_pass(&mut engine, at(50), true).is_empty());
+        assert_eq!(counted.state(), CyclicState::Finished);
+    }
+
+    #[test]
+    fn a_cyclic_script_message_ends_with_its_approval_and_with_stop_all() {
+        use canexus_core::script_ipc::CyclicState;
+        let owner = script_owner(0);
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        let (control, _) = start_script_cyclic(&mut engine, owner, None, at(0));
+        // The frame waits for the adapter when the script ends.
+        engine.reconcile_scripts(|_| true, at(0));
+        let waiting = engine.step(at(0), 8);
+        assert_eq!(waiting.len(), 1);
+        assert!(engine.may_dispatch(waiting[0].request));
+        engine.reconcile_scripts(|_| false, at(1));
+        assert!(!engine.may_dispatch(waiting[0].request));
+        assert_eq!(control.state(), CyclicState::Stopped);
+        assert!(script_pass(&mut engine, at(10), true).is_empty());
+
+        for (command, start) in [(TxCommand::StopAll, 20), (TxCommand::Arm(false), 30)] {
+            let (control, result) = start_script_cyclic(&mut engine, owner, None, at(start));
+            result.unwrap();
+            engine.apply(command, at(start));
+            assert_eq!(control.state(), CyclicState::Stopped);
+            assert!(script_pass(&mut engine, at(start + 9), true).is_empty());
+        }
+        engine.apply(TxCommand::Arm(true), at(40));
+        let (control, _) = start_script_cyclic(&mut engine, owner, None, at(40));
+        engine.dispose(DisposeReason::ProjectClosed);
+        assert_eq!(control.state(), CyclicState::Stopped);
+    }
+
+    #[test]
+    fn cyclic_script_messages_leave_room_for_the_rows() {
+        let owner = script_owner(0);
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        let mut running = Vec::new();
+        for _ in 0..SCRIPT_CYCLIC_JOBS {
+            let (control, result) = start_script_cyclic(&mut engine, owner, None, at(0));
+            result.unwrap();
+            running.push(control);
+        }
+        let (_, result) = start_script_cyclic(&mut engine, owner, None, at(0));
+        assert!(result.unwrap_err().contains("64 cyclic messages"));
+        for _ in 0..SCRIPT_JOBS {
+            engine
+                .send_script(owner.channel, script_frame(&[9]), at(0))
+                .unwrap();
+        }
+        // CAN FD is refused at the start, not once per period.
+        let mut classic = physical_nmt_engine();
+        classic.apply(TxCommand::Arm(true), at(0));
+        let fd = CanFrameFlags {
+            format: CanFormat::Fd,
+            ..CanFrameFlags::CLASSIC
+        };
+        let frame = CanFrame::new(CanId::standard(1).unwrap(), fd, 1, &[1]).unwrap();
+        let refused = classic.send_script(ChannelId::new(2), frame, at(0));
+        assert!(refused.unwrap_err().contains("Classic CAN"));
     }
 
     #[test]

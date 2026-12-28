@@ -8,6 +8,7 @@ Owner: `feat/DEV-029-elf-symbol-explorer`. #236 is merged (`9bca0ab`); this bran
 canexus-cli project --help
 canexus-cli project elf-list ./canexus.toml 0 --filter motor --limit 50 --offset 0
 canexus-cli project elf-list ./canexus.toml 0 --table elf
+canexus-cli project elf-info ./canexus.toml 0
 canexus-cli project elf-resolve ./canexus.toml 0 motor --unit motor.c --root-scope --member speed
 canexus-cli project elf-resolve ./canexus.toml 0 table --element 1,2
 canexus-cli project elf-compare ./before/canexus.toml 0 ./after/canexus.toml 0 motor --root-scope --member speed

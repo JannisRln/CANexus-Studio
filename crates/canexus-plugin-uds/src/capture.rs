@@ -1,5 +1,7 @@
 //! Passive hardware capture. Only completed service metadata is shared with
-//! Trace. Payloads, including SecurityAccess data, stay in the plugin buffers.
+//! Trace. Payloads stay in the plugin buffers; only a [`Listener`] sees them
+//! while an exchange completes, and never those of SecurityAccess and
+//! Authentication.
 use crate::names::{payload, Label, Stage};
 use crate::{transaction::Tracker, Catalog, Exchange, Route};
 use canexus_core::{
@@ -151,6 +153,22 @@ pub struct Config {
     pub log: Completions,
 }
 
+/// A request with its final answer, only valid while a [`Listener`] runs.
+pub struct Completed<'a> {
+    pub exchange: &'a Exchange,
+    /// Service identifier of the request.
+    pub service: u8,
+    /// Request and answer from the service identifier on; `None` for
+    /// SecurityAccess and Authentication, whose secrets stay in the plugin.
+    pub payloads: Option<(&'a [u8], &'a [u8])>,
+    /// Time of the frame that completed the answer.
+    pub timestamp: canexus_core::time::EventTimestamp,
+}
+
+/// Called for every completed exchange, in bus order. It runs on the thread
+/// that feeds the collector and must not block.
+pub type Listener = Box<dyn FnMut(&Completed<'_>) + Send>;
+
 pub struct Collector {
     generation: Generation,
     source: SourceId,
@@ -161,6 +179,7 @@ pub struct Collector {
     catalog: Arc<Catalog>,
     loss: u64,
     previous: Option<u64>,
+    listener: Option<Listener>,
 }
 
 fn streams(route: Route) -> impl Iterator<Item = StreamConfig> {
@@ -234,7 +253,14 @@ impl Collector {
             loss: 0,
             previous: None,
             tracker: Tracker::default(),
+            listener: None,
         })
+    }
+    /// Reports every completed exchange to `listener`.
+    #[must_use]
+    pub fn with_listener(mut self, listener: Listener) -> Self {
+        self.listener = Some(listener);
+        self
     }
     fn reset(&mut self) {
         self.tracker.clear();
@@ -329,7 +355,7 @@ impl Collector {
                                         self.log.insert((current.id, event.channel), label);
                                     }
                                 }
-                                if let Some(x) = self.tracker.complete(
+                                if let Some((x, service, request)) = self.tracker.complete(
                                     route,
                                     event,
                                     first.timestamp,
@@ -337,6 +363,14 @@ impl Collector {
                                     now,
                                     &self.catalog,
                                 ) {
+                                    if let Some(listener) = &mut self.listener {
+                                        listener(&Completed {
+                                            exchange: &x,
+                                            service,
+                                            payloads: request.as_deref().map(|r| (r, data)),
+                                            timestamp: event.timestamp,
+                                        });
+                                    }
                                     self.log.publish(x);
                                 }
                             }
@@ -363,6 +397,102 @@ mod tests {
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
     };
+
+    #[test]
+    fn a_listener_gets_the_payloads_except_secrets() {
+        let source = SourceId::new(1);
+        let channel = ChannelId::new(0);
+        let session = CaptureSession::start(
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 1).unwrap(),
+                flush_after: Duration::from_millis(15),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(4096),
+            &[source],
+        )
+        .unwrap();
+        let seen: Arc<Mutex<Vec<_>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let mut collector = Collector::new(
+            session.input().generation(),
+            source,
+            [channel].into_iter(),
+            Completions::default(),
+        )
+        .unwrap()
+        .with_listener(Box::new(move |completed| {
+            let payloads = completed.payloads;
+            sink.lock().unwrap().push((
+                completed.service,
+                payloads.map(|(request, response)| (request.to_vec(), response.to_vec())),
+                completed.timestamp.ticks,
+            ));
+        }));
+        let frames: [(u16, &[u8]); 17] = [
+            (0x7e0, &[3, 0x22, 0xf1, 0x90]),
+            (0x7e8, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
+            (0x7e0, &[0x30, 0, 0]),
+            (0x7e8, &[0x21, 4, 5, 6]),
+            (0x7e0, &[2, 0x27, 1]),
+            (0x7e8, &[4, 0x67, 1, 0xaa, 0xbb]),
+            (0x7e0, &[2, 0x10, 3]),
+            (0x7e8, &[3, 0x7f, 0x10, 0x78]),
+            (0x7e8, &[3, 0x7f, 0x10, 0x22]),
+            // The block counter is no sub-function: 0x81 must not match 0x01.
+            (0x7e0, &[3, 0x36, 0x81, 0xaa]),
+            (0x7e8, &[2, 0x76, 0x01]),
+            (0x7e8, &[2, 0x76, 0x81]),
+            (0x7e0, &[1, 0x37]),
+            (0x7e8, &[1, 0x77]),
+            (0x7e0, &[2, 0x29, 8]),
+            (0x7e8, &[3, 0x69, 8, 0]),
+            (0x7e0, &[3, 0x28, 0x83, 1]),
+        ];
+        let events: Vec<_> = (1..)
+            .zip(frames)
+            .map(|(sequence, (id, data))| Observed {
+                id: RawEventId { source, sequence },
+                channel,
+                timestamp: EventTimestamp::new(
+                    sequence,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1, 1).unwrap(),
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                direction: EventDirection::Rx,
+                value: CanFrame::new(
+                    CanId::standard(id).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    data.len() as u8,
+                    data,
+                )
+                .unwrap(),
+            })
+            .collect();
+        collector.observe(&events, Duration::ZERO);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (
+                    0x22,
+                    Some((
+                        vec![0x22, 0xf1, 0x90],
+                        vec![0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]
+                    )),
+                    4
+                ),
+                (0x27, None, 6),
+                (0x10, Some((vec![0x10, 3], vec![0x7f, 0x10, 0x22])), 9),
+                (0x36, Some((vec![0x36, 0x81, 0xaa], vec![0x76, 0x81])), 12),
+                (0x37, Some((vec![0x37], vec![0x77])), 14),
+                (0x29, None, 16),
+            ]
+        );
+        session.stop();
+    }
 
     #[test]
     fn completion_requires_an_unbroken_stream_on_the_same_channel() {

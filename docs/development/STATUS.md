@@ -2,21 +2,106 @@
 
 ## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `bb4aa961`; no PR yet. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-108.
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `ed55709e`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
 - Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
 - Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
 - Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3400 passed, 0 failed, 73 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard.
 - Remaining: CI, native Windows check, very large owner firmware.
 
+## DEV-039 — All UDS services in Trace and scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ddb050ce`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`names.rs`, `transaction.rs`, `observer.rs`). REQ-DIAG-004, REQ-SCR-005.
+- Implemented: the passive observer names all services of ISO 14229-1, not only those the Diagnostics panel can send: memory access, download, upload, block transfer and file transfer, communication control, DTC setting, input/output control, authentication and others. Requests are matched with their answers, so timing appears in the Trace and events reach scripts. Memory services and Authentication have a symbol. Nothing new can be sent.
+- Tests: names, too short and too long messages, first frames, negative answers; matching by block counter with all eight bits; Authentication without payloads; every name fits the Trace column.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3424 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays a programming sequence, the Trace shows names, symbols and a red refused block, and the script gets seven exchanges.
+- Remaining: requests without an answer and functional requests as exchanges; decoded parameters of the new services; SecurityAccess UI; real ECU; native Windows check.
+
+## DEV-042 — CANopen events for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4ffe6bfe`; PR #615, merged as `ddb050ce` with 16 of 16 checks passed on `2cde09c2`. Owned scope: `canexus-plugin-canopen/src/monitor/changes.rs`, `script_modules.rs` (was `script_uds.rs`), `on_canopen_*` in `worker.py`. REQ-SCR-005 (CANopen), DEV-DEC-111.
+- Implemented: scripts get boot-ups, state changes and emergencies of CANopen nodes, only on channels that showed CANopen ([rules](DEV-042-script-engine.md), "CANopen nodes"). They only listen.
+- Tests: repeated states and boot-ups, events held back until the channel is recognized by heartbeat or SDO answer, another bus with emergency identifiers, bound of what is held back; selection in the worker; a real script in a running virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3423 passed, 0 failed, 75 ignored; script tests with real Python. No GUI change, so no session in the application.
+- Remaining: SDO and PDO events; UDS requests without an answer and further services; writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes and ECU; native Windows check.
+
+## DEV-042 — UDS events for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ef67657a`; PR #614, merged as `4ffe6bfe` with 15 of 15 checks passed on `8cfbbf8b`. Owned scope: `script_ipc/modules.rs`, `script_uds.rs`, `on_uds` in `worker.py`, listener in `canexus-plugin-uds/src/capture.rs`. REQ-SCR-005 (UDS), DEV-DEC-110.
+- Implemented: scripts get every answered diagnostic request with service, data identifier, payloads, negative response code and duration ([rules](DEV-042-script-engine.md), "Diagnostic requests"). They only listen.
+- Tests: payloads of segmented messages, response pending, SecurityAccess without payloads; bounds of the list in number and bytes; selection in the worker; events over several answers and a channel without approval with real Python; a real script that asks the simulated ECU in a running measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3421 passed, 0 failed, 75 ignored; script tests with real Python in Core and desktop, including a segmented VIN answer, a refused identifier and SecurityAccess at the simulated ECU. No GUI change, so no session in the application.
+- Remaining: CANopen events; requests without an answer; further services (upload/download, communication control); writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real ECU; native Windows check.
+
+## DEV-042 — Measured XCP values in scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5194e47`; PR #613, merged as `ef67657a` with 14 of 14 checks passed on `e86a8a99`. Owned scope: `script_ipc/values.rs`, `on_value`/`values`/`value` in `worker.py`. REQ-SCR-003, REQ-SCR-005 (XCP values), DEV-DEC-109.
+- Implemented: scripts get every sample of a running XCP measurement by name and can list what is measured ([rules](DEV-042-script-engine.md), "Measured values"). They start nothing and cause no traffic.
+- Tests: bounded store, gaps, change of the acquisition, names with several meanings, channels without approval; handler dispatch in the worker; a real Python script with 6000 samples over several answers.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3418 passed, 0 failed, 75 ignored; script tests with real Python. Virtual session under Xvfb with the simulated demo ECU: ten measured values listed, about 1000 samples per second in a handler, a wrong name gets a warning with the right one.
+- Remaining: UDS and CANopen events; writing values (REQ-SCR-010); values of a replay; resource profiles (REQ-SCR-040); real ECU; native Windows check.
+
+## DEV-042 — How well a script keeps up (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0c94a185`; PR #612, merged as `b5194e47` with 14 of 14 checks passed on `d4e21523`. Owned scope: `script_ipc/load.rs`, `_LoadObserver` in `worker.py`, `script_ui/load.rs`. REQ-SCR-041 (observation).
+- Implemented: the Script Manager shows the longest handler call with its name, the longest garbage collection, waiting and lost events, and a script that does not fetch its data ([rules](DEV-042-script-engine.md), "Keeping up"). Delivery to scripts is unchanged.
+- Tests: observer of the worker with a set clock (nested calls, rate, errors, clean-up); a real Python handler that hangs while its queue overflows, with a second channel nobody listens to; label; real Python script in the desktop.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3414 passed, 0 failed, 74 ignored; afterwards the counter of nested handlers in the worker was corrected, and the worker and Script Manager tests including those with real Python ran again. Virtual session under Xvfb: a callback of 20 ms at 1000 messages per second shows its name, the full queue and the loss.
+- Remaining: resource profiles (REQ-SCR-040) and their qualification matrix; events of diagnostic modules (REQ-SCR-005); native Windows check.
+
+## DEV-043 — Compiler and target of the firmware (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7a0656fd`; PR #611, merged as `0c94a185` with 14 of 14 checks passed on `75e157df`. Owned scope: `canexus-firmware-debug/src/toolchain.rs`, `project elf-info`. REQ-FW-002 (detection), REQ-FW-016 (display).
+- Implemented: every compilation unit keeps its own compiler, version, layout options, DWARF version and address width. Missing, unreadable, mixed and contradictory evidence is told apart ([rules](DEV-043-firmware-providers.md#compiler-and-target-evidence-2026-12-28)). The Symbol Explorer shows the summary under Options and the compiler of the selected variable; `canexus-cli project elf-info` prints it. `elf-resolve` names the bits of a bitfield.
+- Tests: producer texts of GCC, a vendor GCC, the GNU assembler and Clang; one program from units with different options and DWARF versions, compiled in the test; findings; demo firmware in the desktop and the CLI.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3410 passed, 0 failed, 73 ignored. Virtual session under Xvfb with the demo firmware: summary in the Options menu, compiler in the details. Long texts were shortened after that look; the test run is newer.
+- Remaining: vendor compilers other than GCC and Clang are shown with their own text only; vendor sections; provider selection and ABI profiles (REQ-FW-003, REQ-FW-010); native Windows check.
+
+## DEV-043 — Bitfields of the firmware are measurable (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea9d3b31`; PR #610, merged as `7a0656fd` with 10 of 10 checks passed on `ba5caa6a`. Owned scope: `BitSlice` and the read unit in `canexus-firmware-debug`, `Codec::bits`, the bits in the XCP decode context. REQ-FW-005, REQ-FW-008, REQ-FW-009 (writes stay refused).
+- Implemented: a bitfield can be searched, polled, measured by DAQ, recorded and replayed like any other scalar, also behind a pointer ([rules](DEV-043-firmware-providers.md#bitfields-as-measurement-values-2026-12-28)). Nothing writes a bitfield.
+- Corrected on the way: bitfields of packed records in DWARF 2–4 (little endian), union members without an offset, and variables of Clang with DWARF 5, which had no address at all.
+- The cache format of the symbol index is now 6; an older cache is built again.
+- Tests: a program compiled with GCC and Clang (DWARF 2, 4 and 5) prints its memory and its values, which are compared with the decoded ones; read units in both byte orders; comparison of two builds; replay with bits; refused writes.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3405 passed, 0 failed, 73 ignored. Virtual session under Xvfb with the simulated demo ECU: four bitfields by DAQ, two of them behind a pointer, had the values of the firmware source.
+- Remaining: bitfield writes (REQ-FW-009); a real ECU and a big endian compiler; ECUs that refuse narrow reads (word granularity); compiler and ABI detection per unit (REQ-FW-002/003); providers; a grouped array row in the Symbol Explorer names the type without the bit width.
+
+## DEV-042 — Channel and recording events, resource use of scripts (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f86ec81a`; PR #609, merged as `ea9d3b31` with 21 of 21 checks passed on `fba1f8d2`. Owned scope: `script_ipc/status.rs`, the status handlers in `worker.py`, `script_ui/usage.rs`. REQ-SCR-003, REQ-SCR-007, REQ-SCR-041.
+- Implemented: `canexus.on_channel_state` and `canexus.on_recording`; `canexus.channels()` has the state of each channel; the Script Manager shows CPU and memory of every running script ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22)).
+- Dependency: `sysinfo` (MIT) is now a direct dependency of the desktop. It was already part of the app through `craft-platform`, with the same features.
+- Tests: only changes count, bounded list, position and loss, channels of the script only, end of the measurement; handlers per channel, one request per interval, unknown channel; sum over child processes, reused process numbers; a real Python script gets the start and the end of a recording and a reported bus-off.
+- Also: the state of a failed script says `exit code 1` instead of the raw Rust value.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3401 passed, 0 failed, 73 ignored; 10 capture tests with a mock adapter; the real Python script test of the desktop, run separately; 35 Python script tests (1 skipped). Virtual session under Xvfb: CPU, memory and cyclic frames of a running script while a recording was made. The label separator and the exit code text changed after that look; the test runs are newer.
+- Remaining: channel states with a real adapter; events of diagnostic modules (REQ-SCR-005); native Windows check.
+
+## DEV-042 — Cyclic messages from Python scripts (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `10b1583e`; PR #608, merged as `f86ec81a` with 14 of 14 checks passed on `f530b189`. Owned scope: `script_ipc/cyclic.rs`, the script jobs in `send_engine.rs`, `script_tx.rs`, `worker.py`. REQ-SCR-006, REQ-SCR-029.
+- Implemented: `canexus.send_cyclic` and `canexus.send_signals_cyclic` hand a message to the transmit engine, which keeps the period; content can be changed and the message stopped while it runs ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22), [DEV-DEC-108](DECISIONS.md)). Before, a script needed a Python timer for every period.
+- `canexus.run()` without a handler keeps a script alive that only sends.
+- CAN FD frames of a script on a channel that runs as Classic CAN are refused with a reason before they reach the adapter.
+- Tests: period through content changes, count, stop, end of the approval with a frame waiting at the adapter, Stop all, disarm, end of the measurement, limits, validation; a real Python script in a virtual measurement.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3396 passed, 0 failed, 73 ignored; the Python script tests of the core and the desktop, which CI runs separately, and the capture tests with the mock adapter passed.
+- Remaining: sequences, triggers and deadlines from scripts; native Windows check, a real adapter.
+
+## DEV-025 — Cache of the Windows layout recovery check (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bb4aa96e`; PR #607, merged as `ef3c438e` with 5 of 5 checks passed on `e5758fe9`. Owned scope: `.github/workflows/windows-layout-recovery.yml`.
+- Cause: the check on main after #604 (`a38aa101`) was cancelled after 30 minutes ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/52174184057)). Its build never found a cache, because the key contained its own job name, and took 28 minutes. Three of the recovery cases had passed by then.
+- Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
+- Result: the PR run found the cache and built in 5 min 36 s with all four recovery cases passed; the check on main (`ef3c438e`) passed after 8 minutes.
+
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR opened with this change. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR #605, merged as `bb4aa96e` with 12 of 12 checks passed on `cc4f621c`. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.
 - Implemented: the project setup names each problem with its full path and a remedy; a missing DBC file is replaced or removed there. Files outside the project folder are marked as not portable ([rules](DEV-029-desktop-open-project.md#problems-with-a-remedy-2026-12-27)). Before, the app showed a technical text without the path.
 - Corrected: a missing DBC file could not be replaced by one that was already found in the project folder, such as the renamed file.
 - Checked: relocation, copies, worktrees, missing resources and an unchanged project folder already have tests in `canexus-project` (`loader.rs`, `modular.rs`, `resource_revisions.rs`).
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3390 passed, 0 failed, 73 ignored. Looked at under Xvfb: list with a missing DBC and ELF file; the missing DBC replaced by a renamed file and saved.
-- Remaining: CI, native Windows check.
+- Remaining: native Windows check.
 
 ## DEV-032 — Channel statistics of a recording (2026-12-27)
 
@@ -114,6 +199,15 @@
 - Tests: what changes the fingerprint and its pinned value, lock, save, accept, removed signals, a running job, and the button.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3299 passed, 0 failed, 71 ignored (with `90a7ada2` merged in); the 9 capture tests with the mock adapter passed. Looked at under Xvfb on the virtual bus: a double click on **Accept** does not start the row.
 - Remaining: native Windows check.
+
+## DEV-025 — Eye icons for the observers of a Trace (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: an open and a closed eye instead of a check mark); branch `claude/charming-dijkstra-xjhjuw`; base `25b841e4`. Owned scope: `visibility` in `design_system/components.rs`, `ToolbarIcon::Conceal`, the side view in `trace_observers.rs`. REQ-TRACE-074 partial.
+- Implemented: the side view **Observers** shows an open eye for an observer that is on, and a closed eye with a muted title for one that is off. Keyboard and screen readers still use it like a check box.
+- Tests: `a_click_on_the_eye_switches_one_observer`.
+- Local evidence (Linux, 1.100.0): fmt check, project state and the tests of `trace_observers` passed; the workspace tests are left to the CI of the pull request.
+- Looked at under Xvfb (dark): all on, UDS and CANopen off.
+- Remaining: light theme on screen, native Windows check.
 
 ## DEV-025 — CANopen as an observer in the Trace (2026-12-27)
 

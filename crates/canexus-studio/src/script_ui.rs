@@ -9,9 +9,9 @@ use canexus_core::{
         service::ScriptService,
         test_runner::{TestLimits, TestOutcome, TestReport, TestSelection},
         LaunchApproval, OutputStream, ScriptEngine, ScriptMessage, ScriptMessageLevel, ScriptState,
-        TestLaunch, MAX_SCRIPT_SESSIONS,
+        ScriptStopReason, TestLaunch, MAX_SCRIPT_SESSIONS,
     },
-    script_ipc::ScriptAccess,
+    script_ipc::{ScriptAccess, ScriptLoad},
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
     SourceId,
 };
@@ -41,9 +41,12 @@ use crate::service_link::{LiveService, ScriptChannels};
 use crate::trigger_host::ScriptOutcome;
 use crate::write_console::{RunLines, Severity};
 
+mod load;
 mod preferences;
 use preferences::Preferences;
 pub(crate) mod stub;
+mod usage;
+use usage::{Usage, UsageMonitor};
 
 /// Python scripts only; the chosen file must lie inside the project folder.
 const PYTHON_FILTER: FileFilter = FileFilter {
@@ -66,6 +69,8 @@ struct RunView {
     busy: bool,
     state: String,
     pid: Option<u32>,
+    usage: Option<Usage>,
+    load: Option<ScriptLoad>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dropped: [u64; 2],
@@ -313,6 +318,7 @@ impl ControllerScope {
             trace: false,
             can_channels: Vec::new(),
             queue_batches: 1,
+            status: None,
             transmit: None,
         }
     }
@@ -483,6 +489,19 @@ fn forward_script_messages(
     }
 }
 
+/// State of a script that did not end by itself.
+fn stopped_state(reason: Option<ScriptStopReason>, measurement_ended: bool) -> &'static str {
+    match reason {
+        Some(ScriptStopReason::SessionEnded) => "Stopped (measurement ended)",
+        None | Some(ScriptStopReason::Owner) if measurement_ended => "Stopped (measurement ended)",
+        None | Some(ScriptStopReason::Owner) => "Stopped",
+        Some(ScriptStopReason::ProjectOrClientEnded) => "Stopped (project closed)",
+        Some(ScriptStopReason::LeaseExpired) => "Stopped (permission expired)",
+        Some(ScriptStopReason::ServiceUnavailable) => "Stopped (service unavailable)",
+        Some(ScriptStopReason::PreparationTimeout) => "Stopped (preparation took too long)",
+    }
+}
+
 fn update_run(
     scripts: &mut ScriptService,
     id: u64,
@@ -511,10 +530,16 @@ fn update_run(
                 {
                     "Stopped (measurement ended)".into()
                 }
-                ScriptState::Exited { code, .. } => format!("Failed (exit {code:?})"),
-                ScriptState::Cancelled => {
-                    format!("Stopped ({:?})", engine.stop_reason(id).ok().flatten())
-                }
+                ScriptState::Exited {
+                    code: Some(code), ..
+                } => format!("Failed (exit code {code})"),
+                // On Linux a signal ends a process without an exit code.
+                ScriptState::Exited { code: None, .. } => "Failed (no exit code)".into(),
+                ScriptState::Cancelled => stopped_state(
+                    engine.stop_reason(id).ok().flatten(),
+                    run.live.as_ref().is_some_and(|live| !live.is_alive()),
+                )
+                .into(),
                 ScriptState::TimedOut => "Timed out".into(),
                 ScriptState::Running => unreachable!(),
             };
@@ -530,6 +555,11 @@ fn update_run(
             if streams_finished {
                 drain_run(engine, id, run, outbox);
             }
+            let final_load = engine
+                .load(id)
+                .ok()
+                .flatten()
+                .and_then(|load| load.callbacks);
             if streams_finished && scripts.remove_manual(id).is_ok() {
                 let failure = match &run.view.state[..] {
                     state if state.starts_with("Failed") || state.starts_with("Timed out") => {
@@ -546,6 +576,12 @@ fn update_run(
                 };
                 report_end(run, outbox, failure);
                 run.view.busy = false;
+                run.view.usage = None;
+                // The times of the run stay; nothing waits for it any more.
+                run.view.load = final_load.map(|callbacks| ScriptLoad {
+                    queue: None,
+                    callbacks: Some(callbacks),
+                });
             } else {
                 run.view.state.push_str(" · cleaning up");
             }
@@ -576,6 +612,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
     let mut scope: Option<ControllerScope> = None;
     let mut runs = BTreeMap::<u64, Running>::new();
     let mut editors: Vec<Child> = Vec::new();
+    let mut monitor = UsageMonitor::default();
     while !shutdown.load(Ordering::Acquire) {
         match receiver.recv_timeout(TICK) {
             Ok(Request::Start(start)) => {
@@ -672,6 +709,19 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if monitor.is_due(!runs.is_empty()) {
+            let pids: Vec<u32> = runs.values().filter_map(|run| run.view.pid).collect();
+            let usage = monitor.read(&pids);
+            for run in runs.values_mut() {
+                run.view.usage = run.view.pid.and_then(|pid| usage.get(&pid).copied());
+            }
+            if let Some(current) = &mut scope {
+                let engine = current.scripts.engine();
+                for (id, run) in &mut runs {
+                    run.view.load = engine.load(*id).ok().flatten();
+                }
+            }
         }
         if let Some(current) = &mut scope {
             if !current.project_open.load(Ordering::Acquire) {
@@ -1628,6 +1678,12 @@ impl ScriptUi {
                                 components::status(ui, StatusKind::Error, "Invalid path");
                             } else if let Some(status) = status {
                                 components::status(ui, StatusKind::Neutral, &status.state);
+                                if let Some(usage) = status.usage {
+                                    usage_label(ui, usage);
+                                }
+                                if let Some(load) = &status.load {
+                                    load::show_loss(ui, load);
+                                }
                             } else {
                                 components::status(
                                     ui,
@@ -1683,12 +1739,21 @@ impl ScriptUi {
                 }
             });
             if let Some(view) = view {
-                ui.label(format!(
-                    "{}{}",
-                    view.state,
-                    view.pid
-                        .map_or_else(String::new, |pid| format!(" · PID {pid}"))
-                ));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{}{}",
+                        view.state,
+                        view.pid
+                            .map_or_else(String::new, |pid| format!(" · PID {pid}"))
+                    ));
+                    if let Some(usage) = view.usage {
+                        ui.label("·");
+                        usage_label(ui, usage);
+                    }
+                });
+                if let Some(load) = &view.load {
+                    load::show(ui, load);
+                }
                 if let Some(report) = &view.report {
                     ui.separator();
                     ui.strong(format!("Test results · {:?}", report.phase));
@@ -1837,6 +1902,13 @@ impl ScriptUi {
     }
 }
 
+/// Shows the resource use of a running script.
+fn usage_label(ui: &mut egui::Ui, usage: Usage) {
+    ui.label(usage.label()).on_hover_text(
+        "Python process with the programs it started, read every two seconds. 100 % is one processor core.",
+    );
+}
+
 /// Maps actual runner outcomes without inferring success from a pending case.
 fn test_outcome_status(outcome: TestOutcome) -> (StatusKind, &'static str) {
     match outcome {
@@ -1911,7 +1983,7 @@ mod tests {
         report_end(
             &mut run,
             &outbox,
-            Some((Severity::Error, "flood.py: Failed (exit Some(1))".into())),
+            Some((Severity::Error, "flood.py: Failed (exit code 1)".into())),
         );
         let messages = drained(&outbox);
         assert_eq!(messages.len(), 200 + 2);
@@ -2010,6 +2082,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_script_says_why_in_words() {
+        let owner = Some(ScriptStopReason::Owner);
+        assert_eq!(stopped_state(owner, false), "Stopped");
+        assert_eq!(stopped_state(owner, true), "Stopped (measurement ended)");
+        assert_eq!(
+            stopped_state(Some(ScriptStopReason::LeaseExpired), true),
+            "Stopped (permission expired)"
+        );
+    }
+
+    #[test]
     fn rendering_script_report_is_passive_in_all_profiles() {
         use canexus_core::script_engine::test_runner::{TestCase, TestPhase};
         use design_system::Density;
@@ -2030,6 +2113,17 @@ mod tests {
         let ticket = Ticket::new(false);
         ticket.publish(&RunView {
             state: "Finished".into(),
+            usage: Some(Usage {
+                cpu_percent: Some(12),
+                memory_bytes: 30 << 20,
+            }),
+            load: Some(ScriptLoad {
+                queue: Some(canexus_core::script_ipc::ScriptQueue {
+                    lost_events: 3,
+                    ..Default::default()
+                }),
+                callbacks: None,
+            }),
             report: Some(TestReport {
                 file: "tests.py".into(),
                 discovery_only: false,
@@ -2310,7 +2404,7 @@ mod tests {
         assert!(python.status.success());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
-        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"node.py\", \"restbus.py\", \"diagnosis.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
         std::fs::write(
             dir.path().join("node.py"),
             r#"import canexus
@@ -2338,6 +2432,87 @@ canexus.run()
 "#,
         )
         .unwrap();
+        // The simulated ECU answers in several frames; the script gets the
+        // whole exchange.
+        std::fs::write(
+            dir.path().join("diagnosis.py"),
+            r#"import canexus
+
+requests = [[3, 0x22, 0xF1, 0x90], [2, 0x27, 0x01], [3, 0x22, 0x12, 0x34]]
+# A CANopen node; its emergency comes before the bus is known as CANopen.
+node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x705, [5])]
+
+@canexus.on_timer(interval_ms=200)
+def ask():
+    if requests:
+        canexus.send(0x7E0, requests.pop(0), channel="Body")
+    if node:
+        canexus.send(*node.pop(0), channel="Chassis")
+
+@canexus.on_canopen_state(node=5, channel="Chassis")
+def node_state(change):
+    canexus.write(f"node {change['node']}: {change['old']} to {change['new']}")
+
+@canexus.on_canopen_emergency()
+def emergency(event):
+    canexus.write(f"{event['code']:04X} {event['name']} {event['data'].hex()} {event['channel']}")
+
+@canexus.on_message(can_id=0x7E8, channel="Body")
+def flow_control(frame):
+    if frame["data"][0] >> 4 == 1:
+        canexus.send(0x7E0, [0x30, 0, 0], channel="Body")
+
+@canexus.on_uds(did=0xF190)
+def vin(exchange):
+    assert exchange["request"] == bytes([0x22, 0xF1, 0x90]), exchange
+    assert exchange["request_id"] == 0x7E0 and exchange["response_id"] == 0x7E8
+    assert exchange["nrc"] is None and exchange["duration_ns"] >= 0
+    canexus.write(f"VIN of {len(exchange['response']) - 3} on {exchange['channel']}")
+
+@canexus.on_uds(channel="Body")
+def every(exchange):
+    secret = exchange["request"] is None and exchange["response"] is None
+    canexus.write(f"{exchange['name']} {exchange['nrc'] is None} {secret}")
+
+@canexus.on_uds(did=0x1234)
+def refused(exchange):
+    canexus.write(f"{exchange['nrc']:02X} {exchange['error']}")
+
+@canexus.on_uds(channel="Chassis")
+def other(exchange):
+    raise AssertionError(exchange)
+
+canexus.run()
+"#,
+        )
+        .unwrap();
+        // The application sends for a script that only waits.
+        std::fs::write(
+            dir.path().join("restbus.py"),
+            r#"import time
+import canexus
+
+counted = canexus.send_cyclic(0x7A6, [7], period_ms=10, count=3, channel="Body")
+while counted.state in ("starting", "running"):
+    time.sleep(0.01)
+canexus.write("counted " + counted.state)
+message = canexus.send_cyclic(0x7A5, [1], period_ms=20, channel="Body")
+message.update([9])
+
+@canexus.on_recording()
+def recording(active):
+    canexus.write(f"recording {active}")
+
+@canexus.on_channel_state(channel="Chassis")
+def state(channel, old, new):
+    canexus.write(f"{channel}: {old} to {new}")
+    canexus.write("now " + canexus.channels()[1]["state"])
+
+canexus.write("waiting")
+canexus.run()
+"#,
+        )
+        .unwrap();
         let project = canexus_project::load(&file).unwrap();
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
@@ -2346,11 +2521,15 @@ canexus.run()
             logical: project.definition.channels.keys().cloned().collect(),
             ..ScriptChannels::default()
         });
+        let manager =
+            canexus_core::ingest::ResourceManager::new(crate::capture::manual_profile(16).unwrap());
+        let budget = manager.recorder_budget();
+        let tap = crate::recording_controller::RecordingTap::new();
         let mut capture = Capture::start(
             Arc::new(Mutex::new(Snapshot::default())),
-            canexus_core::ingest::ResourceManager::new(crate::capture::manual_profile(16).unwrap()),
+            manager,
             Arc::new(Mutex::new(PageRequests::default())),
-            crate::recording_controller::RecordingTap::new(),
+            Arc::clone(&tap),
             None,
         )
         .unwrap();
@@ -2375,6 +2554,72 @@ canexus.run()
         let live = capture.live_service();
         wait_line(&mut ui, live.clone(), "channels Body,Chassis");
         wait_line(&mut ui, live.clone(), "sent on Chassis: 010203");
+        wait_line(&mut ui, live.clone(), "counted finished");
+        wait_line(&mut ui, live.clone(), "sent on Body: 09");
+        for line in [
+            "VIN of 17 on Body",
+            "ReadDataByIdentifier True False",
+            "SecurityAccess False True",
+            "31 RequestOutOfRange",
+            "node 5: None to boot_up",
+            "4210 Device temperature 0102030405 Chassis",
+            "node 5: boot_up to operational",
+        ] {
+            wait_line(&mut ui, live.clone(), line);
+        }
+        // Channel and recording state reach the script as events.
+        wait_line(&mut ui, live.clone(), "waiting");
+        let mut recording = crate::recording_controller::RecordingController::new(tap);
+        // Recordings are refused inside a project folder.
+        let recordings = tempfile::tempdir().unwrap();
+        recording.directory_text = recordings.path().display().to_string();
+        recording.start(budget);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !recording.is_recording() {
+            assert!(
+                Instant::now() < deadline,
+                "recording did not start: {:?}",
+                recording.view()
+            );
+            recording.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait_line(&mut ui, live.clone(), "recording True");
+        recording.stop();
+        wait_line(&mut ui, live.clone(), "recording False");
+        // A virtual bus has no error states, so the report is made here.
+        let port = live.as_ref().unwrap().scripts.clone().unwrap();
+        port.status.set_channel(
+            canexus_core::event::ChannelId::new(port.channels[1].0),
+            canexus_core::can::bus_event::CanBusState::BusOff,
+        );
+        wait_line(&mut ui, live.clone(), "Chassis: error_active to bus_off");
+        wait_line(&mut ui, live.clone(), "now bus_off");
+        // Two readings of the process list give the resource use.
+        let run = ui.rows[1].run.as_ref().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while run
+            .snapshot()
+            .is_none_or(|view| view.usage.is_none_or(|usage| usage.cpu_percent.is_none()))
+        {
+            assert!(Instant::now() < deadline, "no resource use");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(run.snapshot().unwrap().usage.unwrap().memory_bytes > 1 << 20);
+        // The script with a timer reports its handlers.
+        let run = ui.rows[0].run.as_ref().unwrap().clone();
+        while run.snapshot().is_none_or(|view| {
+            view.load.as_ref().is_none_or(|load| {
+                load.queue.is_none()
+                    || load
+                        .callbacks
+                        .as_ref()
+                        .is_none_or(|callbacks| callbacks.longest_name.is_empty())
+            })
+        }) {
+            assert!(Instant::now() < deadline, "no load: {:?}", run.snapshot());
+            thread::sleep(Duration::from_millis(20));
+        }
         capture.tx().request_stop_all();
         wait_line(&mut ui, live.clone(), "tx_stopped");
         // The end of the measurement ends the script.

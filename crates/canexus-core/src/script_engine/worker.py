@@ -43,6 +43,11 @@ _ERROR_HINTS = {
     "receive_only_channel": "the channel is not opened with Receive + Transmit",
     "tx_stopped": "transmission was stopped; start the script again to send",
     "tx_queue_full": "frames are sent faster than they can be transmitted",
+    "too_many_cyclic": "a script can run at most 32 cyclic messages at the same time",
+    "ambiguous_value": "several ECUs or source files have a value of this name; "
+                       "add ecu=... or file=... (see canexus.values())",
+    "too_many_values": "a script can listen to at most 64 measured values",
+    "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
 
@@ -304,6 +309,7 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
     _wait_timeout(stop_check_ms)
     overflow = 0
     while stop is None or not invoke(stop):
+        _EventRegistry.report()
         try:
             batch = wait_can_buffer(
                 batch_size, channel=channel, max_bytes=max_bytes,
@@ -422,13 +428,118 @@ def send_signals(can_id, signals, *, channel=None, extended=False, fd=False, brs
     "unknown_message", "unknown_signal" and "invalid_signal_value".
     """
     params = _send_params(can_id, channel, extended, fd, brs)
+    _call("send_signals", {**params, "signals": _signal_values(can_id, signals, extended)})
+
+
+def _signal_values(can_id, signals, extended):
     if not isinstance(signals, dict) or not 1 <= len(signals) <= 64:
         raise ValueError("signals must be a dict with 1..64 values")
     values = []
     for name, value in signals.items():
         signal_key(can_id, name, extended=extended)
         values.append((name, float(value)))
-    _call("send_signals", {**params, "signals": values})
+    return values
+
+
+class CyclicMessage:
+    """A message the application sends periodically for this script.
+
+    Returned by send_cyclic and send_signals_cyclic. The application keeps
+    the period; it does not depend on how busy the script is. The message ends
+    with stop(), with the script, with Stop all and with the measurement.
+    """
+
+    def __init__(self, params, content):
+        self._extended = params["extended"]
+        self._can_id = params["can_id"]
+        self._signals = dict(content) if isinstance(content, dict) else None
+        self._length = None if self._signals is not None else len(content)
+        self._ended = None
+        self._job = _call("send_cyclic", {**params, "content": self._encode(content)})["job"]
+
+    def _encode(self, content):
+        if self._signals is not None:
+            return {"signals": _signal_values(self._can_id, content, self._extended)}
+        return {"data": content}
+
+    def update(self, content):
+        """Change the content from the next frame on; the period continues.
+
+        For send_cyclic: new data of the same length. For send_signals_cyclic:
+        the signals that change; the others keep their value. Only the newest
+        content is sent if several updates arrive within one period.
+
+        Raises ScriptApiError: "cyclic_ended", or "tx_stopped" after Stop all.
+        """
+        if self._signals is not None:
+            if not isinstance(content, dict):
+                raise TypeError("update needs a dict of signals")
+            content = {**self._signals, **content}
+        else:
+            content = list(bytes(content))
+            if len(content) != self._length:
+                raise ValueError("the length of a cyclic message cannot change")
+        _call("cyclic_update", {"job": self._job, "content": self._encode(content)})
+        if self._signals is not None:
+            self._signals = content
+
+    def stop(self):
+        """End the message. Has no effect if it already ended."""
+        _call("cyclic_stop", {"job": self._job})
+
+    @property
+    def state(self):
+        """"starting", "running", "finished" (count reached), "stopped" or
+        "refused" (the transmit log names the reason)."""
+        if self._ended is None:
+            state = _call("cyclic_state", {"job": self._job})["state"]
+            if state in ("starting", "running"):
+                return state
+            self._ended = state
+        return self._ended
+
+
+def _start_cyclic(params, content, period_ms, count, delay_ms):
+    if type(period_ms) is not int or not 1 <= period_ms <= 3600000:
+        raise ValueError("period_ms must be 1..3600000")
+    if type(delay_ms) is not int or not 0 <= delay_ms <= 3600000:
+        raise ValueError("delay_ms must be 0..3600000")
+    if count is not None and (type(count) is not int or not 1 <= count <= 0xFFFFFFFF):
+        raise ValueError("count must be None or a positive integer")
+    message = CyclicMessage({**params, "period_ms": period_ms, "delay_ms": delay_ms,
+                             "count": count}, content)
+    _events.keep_alive = True
+    return message
+
+
+def send_cyclic(can_id, data=b"", *, period_ms, count=None, delay_ms=0, channel=None,
+                extended=False, fd=False, brs=False):
+    """Send one CAN frame periodically and return a CyclicMessage.
+
+    The application sends the frames; no Python code runs per period. count
+    limits the number of frames, delay_ms delays the first one. A script can
+    run 32 cyclic messages at the same time.
+
+    Raises ScriptApiError like send, plus "too_many_cyclic".
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    payload = list(bytes(data))
+    if len(payload) not in _FD_LENGTHS or (not fd and len(payload) > 8):
+        raise ValueError(f"invalid payload length {len(payload)}")
+    return _start_cyclic(params, payload, period_ms, count, delay_ms)
+
+
+def send_signals_cyclic(can_id, signals, *, period_ms, count=None, delay_ms=0,
+                        channel=None, extended=False, fd=False, brs=False):
+    """Send one DBC message periodically and return a CyclicMessage.
+
+    Like send_cyclic, with the content given as physical signal values.
+    update() changes single signals. Raises ScriptApiError like send_signals.
+    """
+    params = _send_params(can_id, channel, extended, fd, brs)
+    if not isinstance(signals, dict):
+        raise ValueError("signals must be a dict with 1..64 values")
+    return _start_cyclic(params, signals, period_ms, count, delay_ms)
 
 
 def trace(limit=64, *, after=None):
@@ -443,6 +554,108 @@ def trace(limit=64, *, after=None):
 def channels():
     """List currently authorized logical CAN channels and their runtime mapping."""
     return _call("channels", {})
+
+
+def _status_changes(after):
+    """Next position and changes of the channel and recording state."""
+    page = _call("status_changes", {"after": after})
+    if page["lost"]:
+        write(f"{page['lost']} status changes were lost", "warning")
+    return page["next"], page["changes"]
+
+
+def _module_events(after):
+    """Next position, whether more is waiting, and the events until there."""
+    try:
+        page = _call("module_events", {"after": after})
+    except ScriptApiError as error:
+        if error.code != "unavailable" or after is None:
+            raise
+        return after, False, []  # The host is busy; the events wait.
+    if page["lost"]:
+        write(f"{page['lost']} protocol events were lost; the script takes too long",
+              "warning")
+    return page["next"], page["more"], page["events"]
+
+
+def _value_selector(name, ecu, file):
+    for text, optional in ((name, False), (ecu, True), (file, True)):
+        if text is None and optional:
+            continue
+        if not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= 1024:
+            raise ValueError("name, ecu and file must be non-empty text")
+    return {"name": name, "ecu": ecu, "file": file}
+
+
+def _measured_values(page):
+    """Which of the asked values it is, and the sample as a dict of its own."""
+    signals = page["signals"]
+    return [(signals[index][0], {
+        **signals[index][1], "value": value, "raw": raw, "label": label,
+        "timestamp_ns": timestamp,
+    }) for index, (value, raw, label, timestamp) in page["samples"]]
+
+
+def values():
+    """List the values of the running XCP measurement with their newest reading.
+
+    The list is empty while no XCP measurement runs. Reading it does not start
+    one and causes no traffic.
+    """
+    result, start = [], 0
+    while start is not None:
+        page = _call("list_values", {"start": start, "only": None})
+        result += [sample for _, sample in _measured_values(page)]
+        start = page["next"]
+    return result
+
+
+def value(name, *, ecu=None, file=None):
+    """Return the newest reading of one measured value.
+
+    None if the running XCP measurement does not contain it. ecu and file
+    tell values of the same name apart.
+    """
+    page = _call("list_values", {"start": 0, "only": _value_selector(name, ecu, file)})
+    found = _measured_values(page)
+    return found[0][1] if found else None
+
+
+_watched_names = []
+
+
+def _watch_values(selectors):
+    """Listen to exactly these measured values; returns the position from now."""
+    position = 0
+    _watched_names[:] = [selector["name"] for selector in selectors]
+    for index, selector in enumerate(selectors):
+        position = _call("watch_value", {"value": selector, "first": index == 0})["next"]
+    return position
+
+
+_lost_values = {"count": 0, "due": 0.0}
+
+
+def _read_values(position):
+    """Next position, whether more is waiting, and the samples until there."""
+    try:
+        page = _call("read_values", {"after": position})
+    except ScriptApiError as error:
+        if error.code != "unavailable":
+            raise
+        return position, False, []  # The host is busy; the values wait.
+    for index, similar in page["missing"]:
+        hint = (f"did you mean {similar}?" if similar
+                else "canexus.values() lists what is")
+        write(f"{_watched_names[index]} is not part of the running XCP measurement; {hint}",
+              "warning")
+    _lost_values["count"] += page["lost"]
+    now = time.monotonic()
+    if _lost_values["count"] and now >= _lost_values["due"]:
+        write(f"up to {_lost_values['count']} measured values were lost; "
+              "the script takes too long", "warning")
+        _lost_values.update(count=0, due=now + 10)
+    return page["next"], page["more"], _measured_values(page)
 
 
 def _signal_channels(key):
@@ -628,6 +841,7 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
             next_timer += (int((now - next_timer) / period) + 1) * period
             if stopped():
                 return
+        _EventRegistry.report()
         timeout_ms = stop_check_ms if stop is not None else (
             1000 if on_timer is not None else None)
         if on_timer is not None:
@@ -870,6 +1084,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             next_timer += (int((now - next_timer) / period) + 1) * period
             if stop is not None and invoke(stop):
                 return
+        _EventRegistry.report()
         timeout_ms = poll_ms if stop is not None else (
             1000 if on_timer is not None else None)
         if on_timer is not None:
@@ -928,12 +1143,24 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
-    def __init__(self, list_channels=None, find_signal=None):
+    # Handlers for events that protocol modules of the host report.
+    _MODULES = ("uds", "canopen_state", "canopen_emergency")
+    # Measures the handlers while a loop runs; None outside of a loop.
+    observer = None
+
+    def __init__(self, list_channels=None, find_signal=None, read_status=None,
+                 watch_values=None, read_values=None, read_modules=None):
         self._handlers = []
         self._running = False
+        # Cyclic messages end with the script, so run() may only wait.
+        self.keep_alive = False
         # Host queries that let handlers without a channel observe all of them.
         self._list_channels = list_channels
         self._find_signal = find_signal
+        self._read_status = read_status
+        self._watch_values = watch_values
+        self._read_values = read_values
+        self._read_modules = read_modules
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -944,6 +1171,14 @@ class _EventRegistry:
 
     def _run_explicit(self, kwargs):
         """Explicit frame callbacks without a channel receive every channel."""
+        events = ("on_frame", "on_signal", "on_batch", "on_timer", "cache")
+        if self.keep_alive and all(kwargs.get(name) is None for name in events):
+            # Nothing to receive: only the cyclic messages need the script.
+            def idle():
+                pass
+
+            idle.canexus_dispatch = True
+            kwargs = {**kwargs, "on_timer": idle, "interval_ms": 1000}
         single = ("signals", "cache", "on_signal", "on_signal_loss")
         live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
         names = None
@@ -963,6 +1198,7 @@ class _EventRegistry:
                 totals[name] = total
                 return on_loss(sum(totals.values()))
 
+            total_loss.__name__ = getattr(on_loss, "__name__", type(on_loss).__name__)
             options["on_loss"] = total_loss
         return run_can_channels(names, **options)
 
@@ -982,7 +1218,11 @@ class _EventRegistry:
     def _invoke(function, *args):
         import inspect
 
-        result = function(*args)
+        observer = _EventRegistry.observer
+        if observer is None:
+            result = function(*args)
+        else:
+            result = observer.measure(function, args)
         # A regular wrapper or callable may hide an async/generator body.
         # Never silently discard an unexecuted callback or stop predicate.
         if inspect.iscoroutine(result) or inspect.isgenerator(result):
@@ -991,6 +1231,11 @@ class _EventRegistry:
         if inspect.isawaitable(result) or inspect.isasyncgen(result):
             raise TypeError("event handler returned deferred execution")
         return result
+
+    @staticmethod
+    def report():
+        if _EventRegistry.observer is not None:
+            _EventRegistry.observer.report()
 
     def _register(self, kind, channel, key, direction, period):
         _channel_params(channel)
@@ -1036,6 +1281,47 @@ class _EventRegistry:
     def on_timer(self, *, interval_ms):
         """Register a periodic worker-monotonic orchestration timer."""
         return self._register("timer", None, None, None, self._period(interval_ms))
+
+    def on_channel_state(self, *, channel=None):
+        """Register a handler for the error state of the CAN controllers."""
+        _channel_params(channel)
+        return self._register("state", None, channel, None, None)
+
+    def on_recording(self):
+        """Register a handler for the start and the end of a recording."""
+        return self._register("recording", None, None, None, None)
+
+    def on_value(self, name, *, ecu=None, file=None):
+        """Register a handler for the samples of one measured value."""
+        selector = _value_selector(name, ecu, file)
+        return self._register("value", None, tuple(selector.values()), None, None)
+
+    def on_uds(self, *, service=None, did=None, channel=None):
+        """Register a handler for answered diagnostic requests."""
+        for number, limit in ((service, 0xFF), (did, 0xFFFF)):
+            if number is not None and (type(number) is not int or not 0 <= number <= limit):
+                raise ValueError("service must be 0..0xFF and did 0..0xFFFF")
+        _channel_params(channel)
+        wanted = {"service": service, "did": did, "channel": channel}
+        return self._register_module("uds", wanted)
+
+    def _register_module(self, kind, wanted):
+        return self._register(kind, None, tuple(
+            (name, value) for name, value in wanted.items() if value is not None), None, None)
+
+    def _on_canopen(self, kind, node, channel):
+        if node is not None and (type(node) is not int or not 1 <= node <= 127):
+            raise ValueError("node must be 1..127")
+        _channel_params(channel)
+        return self._register_module(kind, {"node": node, "channel": channel})
+
+    def on_canopen_state(self, *, node=None, channel=None):
+        """Register a handler for boot-ups and state changes of CANopen nodes."""
+        return self._on_canopen("canopen_state", node, channel)
+
+    def on_canopen_emergency(self, *, node=None, channel=None):
+        """Register a handler for the emergency messages of CANopen nodes."""
+        return self._on_canopen("canopen_emergency", node, channel)
 
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
@@ -1085,12 +1371,15 @@ class _EventRegistry:
         if channel is not None and any(name != channel for name in channels):
             raise ValueError("run(channel=...) conflicts with registered channels")
         available = None
-        if channel is None and any(h[0] != "timer" and h[1] is None for h in handlers):
+        # Handlers that do not wait for frames of a channel.
+        detached = ("timer", "state", "recording", "value", *self._MODULES)
+        watchers = tuple(h for h in handlers if h[0] in ("state", "recording"))
+        if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
 
         def route(handler):
             kind, name, key = handler[:3]
-            if kind == "timer":
+            if kind in detached:
                 return ()
             if name is not None or available is None:
                 return (name,)
@@ -1145,8 +1434,28 @@ class _EventRegistry:
             raise ValueError("on_loss requires a live handler")
         if omission_handler is not None and not signal_keys:
             raise ValueError("on_signal_loss requires a signal handler")
+        modules = tuple(h for h in handlers if h[0] in self._MODULES)
+        watched = {h[2] for h in watchers if h[2] is not None}
+        watched.update(dict(h[2])["channel"] for h in modules if "channel" in dict(h[2]))
+        if watched and watched - {entry["name"] for entry in self._list_channels()}:
+            raise ScriptApiError("unknown_channel")
+        # One function can have several names; one name several functions.
+        listeners = {}
+        for handler in handlers:
+            if handler[0] == "value":
+                listeners.setdefault(handler[2], []).append(handler[5])
+        value_position = self._watch_values(
+            [dict(zip(("name", "ecu", "file"), key)) for key in listeners]
+        ) if listeners else None
+        listeners = tuple(listeners.values())
+        # Only changes from here on; channels() tells the state before.
+        position = self._read_status(None)[0] if watchers else None
+        module_position = self._read_modules(None)[0] if modules else None
         previous = {}
         now = time.monotonic()
+        status_due = now
+        modules_due = now
+        values_due = now
         deadlines = {i: now + period for i, period in periods.items()}
 
         def stopped():
@@ -1188,7 +1497,73 @@ class _EventRegistry:
                 elif kind == "change" and old is not None and value is not None and old != value:
                     self._invoke(function, old, value)
 
+        def dispatch_status():
+            nonlocal position, status_due
+            now = time.monotonic()
+            if now < status_due:
+                return
+            status_due = now + 0.05
+            position, changes = self._read_status(position)
+            for change in changes:
+                for kind, _, name, _, _, function in watchers:
+                    if stopped():
+                        return
+                    if kind == "recording":
+                        if "recording" in change:
+                            self._invoke(function, change["recording"])
+                    elif "channel" in change and name in (None, change["channel"]):
+                        self._invoke(function, change["channel"], change["old"], change["new"])
+
+        def dispatch_modules():
+            nonlocal module_position, modules_due
+            now = time.monotonic()
+            if now < modules_due:
+                return
+            modules_due = now + 0.05
+            more = True
+            for _ in range(8):
+                if not more or stopped():
+                    return
+                module_position, more, events = self._read_modules(module_position)
+                for kind, event in events:
+                    for wanted, _, conditions, _, _, function in modules:
+                        if wanted != kind or any(
+                                event[name] != value for name, value in conditions):
+                            continue
+                        if stopped():
+                            return
+                        # Payloads travel as text; every handler owns its dict.
+                        self._invoke(function, {
+                            name: bytes.fromhex(value)
+                            if name in ("request", "response", "data") and value is not None
+                            else value for name, value in event.items()})
+
+        def dispatch_values():
+            nonlocal value_position, values_due
+            now = time.monotonic()
+            if now < values_due:
+                return
+            values_due = now + 0.05
+            # A few pages at a time, so that frames and timers get their turn.
+            more = True
+            for _ in range(8):
+                if not more or stopped():
+                    return
+                value_position, more, samples = self._read_values(value_position)
+                for asked, sample in samples:
+                    for index in asked:
+                        for function in listeners[index]:
+                            if stopped():
+                                return
+                            self._invoke(function, sample)
+
         def dispatch_timer():
+            if watchers:
+                dispatch_status()
+            if listeners:
+                dispatch_values()
+            if modules:
+                dispatch_modules()
             for i, period in periods.items():
                 if stopped():
                     return
@@ -1234,10 +1609,18 @@ class _EventRegistry:
                 raise ScriptApiError("signal_page_truncated")
             self._invoke(omission_handler, count, frame)
 
+        for function in (stopped, dispatch_frame, dispatch_signal, dispatch_timer,
+                         dispatch_values, dispatch_modules, dispatch_channel_loss, dispatch_loss,
+                         dispatch_omission):
+            # Not a handler of the script; never named as the longest one.
+            function.canexus_dispatch = True
+
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
-        tick = max(10, gcd(*(h[4] for h in handlers if h[4] is not None))) if periods else 100
+        polled = bool(watchers or listeners or modules)
+        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * polled
+        tick = max(10, gcd(*intervals)) if intervals else 100
         if stop is not None:
             kwargs["stop"] = stopped
         self._running = True
@@ -1251,7 +1634,7 @@ class _EventRegistry:
                     on_frame=dispatch_frame if frame_handlers else None,
                     on_signal=dispatch_signal if signal_keys else None,
                     signals_by_channel=signals_by_channel or None,
-                    on_timer=dispatch_timer if periods else None,
+                    on_timer=dispatch_timer if intervals else None,
                     interval_ms=tick,
                     on_loss=dispatch_channel_loss if frame_handlers or signal_keys else None,
                     on_signal_loss=dispatch_omission if signal_keys else None,
@@ -1263,7 +1646,7 @@ class _EventRegistry:
                 on_frame=dispatch_frame if frame_handlers else None,
                 on_signal=dispatch_signal if signal_keys else None,
                 signals=signal_keys or None,
-                on_timer=dispatch_timer if periods else None,
+                on_timer=dispatch_timer if intervals else None,
                 interval_ms=tick,
                 on_loss=dispatch_loss if frame_handlers or signal_keys else None,
                 on_signal_loss=dispatch_omission if signal_keys else None,
@@ -1273,7 +1656,101 @@ class _EventRegistry:
             self._running = False
 
 
-_events = _EventRegistry(channels, _signal_channels)
+class _LoadObserver:
+    """Longest handler call and garbage collection pause of the event loops.
+
+    The host shows them to the user. Reported before the loop waits again: at
+    most once per second, after a call of 100 ms or more, and at the end.
+    """
+
+    _PERIOD_NS = 1_000_000_000
+    _LONG_NS = 100_000_000
+
+    def __init__(self, send):
+        self._send = send
+        self._loops = 0
+        self._sent = None
+        self._collecting = None
+        # Never reset: a report may leave from a loop inside of a handler.
+        self._calls = 0
+        self._clear()
+
+    def _clear(self):
+        self._longest = 0
+        self._name = ""
+        self._pause = 0
+
+    def _collected(self, phase, _info):
+        now = time.perf_counter_ns()
+        if phase == "start":
+            self._collecting = now
+        elif self._collecting is not None:
+            self._pause = max(self._pause, now - self._collecting)
+            self._collecting = None
+
+    def measure(self, function, args):
+        # A handler inside of another call counts, the call around it does not.
+        calls = self._calls
+        started = time.perf_counter_ns()
+        try:
+            return function(*args)
+        finally:
+            if self._calls == calls:
+                self._calls = calls + 1
+                duration = time.perf_counter_ns() - started
+                if duration > self._longest and not getattr(
+                        function, "canexus_dispatch", False):
+                    self._longest = duration
+                    name = getattr(function, "__name__", None)
+                    self._name = name if isinstance(name, str) else type(function).__name__
+
+    def report(self, last=False):
+        """Send the longest times since the last report, if it is time to."""
+        if not self._name and not self._pause:
+            return
+        now = time.perf_counter_ns()
+        if (not last and self._sent is not None and self._longest < self._LONG_NS
+                and now - self._sent < self._PERIOD_NS):
+            return
+        self._sent = now
+        name = self._name[:64].encode("utf-8", "replace").decode("utf-8")
+        report = {"callback_us": self._longest // 1000, "callback": name,
+                  "collection_us": self._pause // 1000}
+        self._clear()
+        try:
+            self._send("report_load", report)
+        except ScriptApiError:
+            # Only information. The loop itself finds out about a lost host.
+            pass
+
+    def watch(self, loop):
+        """The same event loop, measured while it runs."""
+        import functools
+        import gc
+
+        @functools.wraps(loop)
+        def watched(*args, **kwargs):
+            self._loops += 1
+            if self._loops == 1:
+                self._clear()
+                gc.callbacks.append(self._collected)
+                _EventRegistry.observer = self
+            try:
+                return loop(*args, **kwargs)
+            finally:
+                self._loops -= 1
+                if self._loops == 0:
+                    _EventRegistry.observer = None
+                    if self._collected in gc.callbacks:
+                        gc.callbacks.remove(self._collected)
+                    self.report(last=True)
+
+        return watched
+
+
+_events = _EventRegistry(channels, _signal_channels, _status_changes,
+                         _watch_values, _read_values, _module_events)
+_load = _LoadObserver(_call)
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -1285,19 +1762,24 @@ sdk.project_info = project_info
 sdk.write = write
 sdk.send = send
 sdk.send_signals = send_signals
+sdk.send_cyclic = send_cyclic
+sdk.send_signals_cyclic = send_signals_cyclic
+sdk.CyclicMessage = CyclicMessage
 sdk.trace = trace
 sdk.channels = channels
+sdk.values = values
+sdk.value = value
 sdk.subscription_stats = subscription_stats
 sdk.transport_info = transport_info
 sdk.transport_capabilities = transport_capabilities
 sdk.buffer_capabilities = buffer_capabilities
 sdk.CanBatch = CanBatch
 sdk.wait_can_buffer = wait_can_buffer
-sdk.run_can_batches = run_can_batches
+sdk.run_can_batches = _load.watch(run_can_batches)
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
 sdk.wait_can_any = wait_can_any
-sdk.run_can_channels = run_can_channels
+sdk.run_can_channels = _load.watch(run_can_channels)
 sdk.poll_signals = poll_signals
 sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
@@ -1306,8 +1788,14 @@ sdk.on_message = _events.on_message
 sdk.on_signal = _events.on_signal
 sdk.on_signal_change = _events.on_signal_change
 sdk.on_timer = _events.on_timer
+sdk.on_channel_state = _events.on_channel_state
+sdk.on_recording = _events.on_recording
+sdk.on_value = _events.on_value
+sdk.on_uds = _events.on_uds
+sdk.on_canopen_state = _events.on_canopen_state
+sdk.on_canopen_emergency = _events.on_canopen_emergency
 sdk.on_message_timeout = _events.on_message_timeout
-sdk.run = _events.run
+sdk.run = _load.watch(_events.run)
 if not _offline:
     _install_runtime_support(sdk)
     sys.modules["canexus"] = sdk

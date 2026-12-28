@@ -287,6 +287,7 @@ def test_skip():
                         trace: false,
                         can_channels: Vec::new(),
                         queue_batches: 1,
+                        status: None,
                         transmit: None,
                     },
                     limits: TestLimits::default(),
@@ -616,6 +617,7 @@ os._exit(7)
                         transmit: None,
                     }],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )

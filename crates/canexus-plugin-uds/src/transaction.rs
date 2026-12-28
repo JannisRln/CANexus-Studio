@@ -1,5 +1,5 @@
 //! Correlation is source-local and happens before view filtering or sorting.
-use crate::names::{payload, Label, Stage};
+use crate::names::{echo, payload, Label, Stage};
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
@@ -105,6 +105,8 @@ struct Outstanding {
     first: Option<EventTimestamp>,
     since: Duration,
     sid: u8,
+    /// The request itself, except for services that prove an identity.
+    data: Option<Vec<u8>>,
     echo: Vec<u8>,
     pending: u32,
     group: Group,
@@ -147,6 +149,7 @@ impl Tracker {
             group.push(id);
         }
     }
+    /// The exchange an answer completes, with the service and the request.
     pub fn complete(
         &mut self,
         route: Route,
@@ -155,7 +158,7 @@ impl Tracker {
         data: &[u8],
         now: Duration,
         catalog: &Catalog,
-    ) -> Option<Exchange> {
+    ) -> Option<(Exchange, u8, Option<Vec<u8>>)> {
         let group = self.fragments.remove(&route)?;
         let response = event.value.id() == route.response;
         if !response {
@@ -163,14 +166,7 @@ impl Tracker {
         }
         let label = payload(data, response, Stage::Complete)?;
         if !response {
-            let echo = match data {
-                [sid::READ_DID, hi, lo] | [sid::WRITE_DID, hi, lo, ..] => vec![*hi, *lo],
-                [sid::READ_DID, ..] => return None,
-                [sid::ROUTINE_CONTROL, sub, a, b, ..] => vec![sub & 0x7f, *a, *b],
-                [sid::CLEAR_DTC, ..] => vec![],
-                [_, sub, ..] => vec![sub & 0x7f],
-                _ => return None,
-            };
+            let echo = echo(data)?;
             self.outstanding.insert(
                 route,
                 Outstanding {
@@ -179,6 +175,8 @@ impl Tracker {
                     first: None,
                     since: now,
                     sid: data[0],
+                    data: (!matches!(data[0], sid::SECURITY_ACCESS | sid::AUTHENTICATION))
+                        .then(|| data.to_vec()),
                     echo,
                     pending: 0,
                     group,
@@ -215,7 +213,7 @@ impl Tracker {
             return None;
         }
         let item = self.outstanding.remove(&route)?;
-        Some(Exchange {
+        let exchange = Exchange {
             route,
             request: item.request,
             result: label,
@@ -225,7 +223,8 @@ impl Tracker {
             value: catalog.decode(data),
             frames: item.group.ids,
             omitted: item.group.omitted,
-        })
+        };
+        Some((exchange, item.sid, item.data))
     }
 }
 impl Catalog {

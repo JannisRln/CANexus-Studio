@@ -293,7 +293,7 @@ pub(crate) fn show(ui: &mut egui::Ui, settings: &mut Settings, transfers: &Trans
                         }
                     });
                 }
-                changed |= ds::checkbox(ui, enabled, info.title)
+                changed |= ds::visibility(ui, enabled, info.title)
                     .on_hover_text(if *enabled {
                         "Used in this Trace. Click to switch it off."
                     } else {
@@ -506,6 +506,45 @@ mod tests {
             assert_eq!(restored.get(mode).observers, off(UDS));
             view.get_mut(mode).name.clear();
             assert!(hit(&view, mode), "switching off hides no frame");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_eye_switches_one_observer() {
+        let ctx = egui::Context::default();
+        canexus_studio::design_system::configure_theme(&ctx);
+        let mut settings = Settings::default();
+        let transfers = TransferLog::default();
+        let frame = |settings: &mut Settings, events| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut changed = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                changed = show(ui, settings, &transfers);
+            });
+            output.textures_delta.clear();
+            let title = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "UDS and ISO-TP" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            (changed, title.expect("the observer is listed"))
+        };
+        let (_, position) = frame(&mut settings, Vec::new());
+        for expected in [off(UDS), Settings::default()] {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut settings, vec![egui::Event::PointerMoved(position)]);
+            frame(&mut settings, vec![button(true)]);
+            assert!(frame(&mut settings, vec![button(false)]).0);
+            assert_eq!(settings, expected);
         }
     }
 

@@ -1,6 +1,7 @@
 """Deterministic tests of the embedded worker's actual event registry."""
 import ast
 import functools
+import gc
 import inspect
 import unittest
 from pathlib import Path
@@ -21,7 +22,8 @@ class Clock:
 
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
-    names = {"_EventRegistry", "_channel_params", "signal_key", "ScriptApiError"}
+    names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
+             "ScriptApiError"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -31,6 +33,110 @@ def registry_with(run):
 
 def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
+
+
+class LoadObserverTests(unittest.TestCase):
+    """Times of the handlers that the worker reports to the host."""
+
+    def setUp(self):
+        names = {"_EventRegistry", "_LoadObserver", "ScriptApiError"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        self.clock = Mock()
+        self.clock.perf_counter_ns = lambda: self.now
+        self.now = 0
+        namespace = {"_ERROR_HINTS": {}, "time": self.clock}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
+        self.registry = namespace["_EventRegistry"]
+        self.error = namespace["ScriptApiError"]
+        self.sent = []
+        self.observer = namespace["_LoadObserver"](
+            lambda method, report: self.sent.append((method, report)))
+
+    def handler(self, name, milliseconds):
+        def handler():
+            self.now += milliseconds * 1_000_000
+
+        handler.__name__ = name
+        return handler
+
+    def test_reports_the_longest_handler_not_the_dispatch_around_it(self):
+        def dispatch():
+            self.registry._invoke(self.handler("short", 2))
+            self.registry._invoke(self.handler("long", 7))
+            self.now += 50_000_000
+
+        dispatch.canexus_dispatch = True
+
+        def outer():
+            # A handler with its own loop: only the inner calls count.
+            self.registry._invoke(self.handler("inner", 9))
+            self.registry.report()
+
+        @self.observer.watch
+        def loop():
+            self.registry._invoke(dispatch)
+            self.registry.report()
+            self.now += 1_000_000_000
+            self.registry._invoke(outer)
+            self.registry.report()
+
+        self.registry._invoke(self.handler("before the loop", 500))
+        loop()
+        self.assertEqual(self.sent, [
+            ("report_load", {"callback_us": 7000, "callback": "long", "collection_us": 0}),
+            ("report_load", {"callback_us": 9000, "callback": "inner", "collection_us": 0}),
+        ])
+        self.assertIsNone(self.registry.observer)
+
+    def test_reports_once_per_second_and_long_calls_at_once(self):
+        @self.observer.watch
+        def loop():
+            for _ in range(250):
+                self.registry._invoke(self.handler("tick", 10))
+                self.registry.report()
+            self.assertEqual(len(self.sent), 3)
+            self.registry._invoke(self.handler("stuck", 100))
+            self.registry.report()
+            self.assertEqual(self.sent[-1][1]["callback"], "stuck")
+            self.registry.report()
+            self.assertEqual(len(self.sent), 4)
+
+        loop()
+        self.assertEqual(len(self.sent), 4)
+
+    def test_measures_garbage_collection_and_errors_and_cleans_up(self):
+        def broken():
+            gc.collect()
+            self.now += 1_000_000
+            raise ValueError("handler")
+
+        def collected(phase, _info):
+            if phase == "start":
+                self.now += 3_000_000
+
+        def refuse(*_):
+            raise self.error("connection_closed")
+
+        before = list(gc.callbacks)
+
+        @self.observer.watch
+        def loop():
+            gc.callbacks.append(collected)
+            try:
+                self.registry._invoke(broken)
+            finally:
+                gc.callbacks.remove(collected)
+
+        with self.assertRaisesRegex(ValueError, "handler"):
+            loop()
+        self.assertEqual(self.sent, [("report_load", {
+            "callback_us": 4000, "callback": "broken", "collection_us": 3000})])
+        self.observer._send = refuse
+        with self.assertRaisesRegex(ValueError, "handler"):
+            loop()
+        self.assertEqual(gc.callbacks, before)
+        self.assertIsNone(self.registry.observer)
 
 
 class EventDecoratorTests(unittest.TestCase):
@@ -321,6 +427,154 @@ class EventDecoratorTests(unittest.TestCase):
         registry.run(stop=lambda: len(received) == 2)
         self.assertEqual(received, ["CAN1", 42])
         self.assertEqual(waiter.call_count, 2)
+
+    def test_status_handlers_get_changes_of_their_channel(self):
+        pages = {None: (5, []),
+                 5: (7, [{"channel": "CAN1", "old": "error_active", "new": "bus_off"},
+                         {"channel": "CAN2", "old": "error_active", "new": "error_passive"}]),
+                 7: (8, [{"recording": True}])}
+        reads = []
+
+        def read(position):
+            reads.append(position)
+            return pages.get(position, (position, []))
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            self.assertIsNone(options["on_frame"])
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry._read_status = read
+        seen = []
+        registry.on_channel_state()(lambda *change: seen.append(("all", *change)))
+        registry.on_channel_state(channel="CAN2")(lambda *change: seen.append(("CAN2", *change)))
+        registry.on_recording()(lambda active: seen.append(active))
+        registry.run()
+        self.assertEqual(seen, [
+            ("all", "CAN1", "error_active", "bus_off"),
+            ("all", "CAN2", "error_active", "error_passive"),
+            ("CAN2", "CAN2", "error_active", "error_passive"),
+            True,
+        ])
+        # One request per interval, however often the timer fires.
+        self.assertEqual(reads, [None, 5, 7, 8])
+        registry.on_channel_state(channel="CAN9")(lambda *change: None)
+        with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
+            registry.run()
+
+    def test_value_handlers_get_every_sample_of_their_value(self):
+        def sample(name, value):
+            return {"name": name, "value": value}
+
+        pages = {3: (6, True, [([0], sample("speed", 1)), ([1, 0], sample("speed", 2))]),
+                 6: (7, False, [([0], sample("speed", 3))])}
+        asked = []
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            self.assertIsNone(options["on_frame"])
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._watch_values = lambda selectors: asked.append(selectors) or 3
+        reads = []
+        registry._read_values = lambda position: reads.append(position) or pages.get(
+            position, (position, False, []))
+        seen = []
+        registry.on_value("speed")(lambda v: seen.append(("a", v["value"])))
+        registry.on_value("speed", ecu="Motor", file="a.c")(
+            lambda v: seen.append(("b", v["value"])))
+        registry.on_value("speed")(lambda v: seen.append(("c", v["value"])))
+        registry.run()
+        self.assertEqual(asked, [[{"name": "speed", "ecu": None, "file": None},
+                                  {"name": "speed", "ecu": "Motor", "file": "a.c"}]])
+        self.assertEqual(seen, [("a", 1), ("c", 1), ("b", 2), ("a", 2), ("c", 2),
+                                ("a", 3), ("c", 3)])
+        # Everything that waits at once, then one request per interval.
+        self.assertEqual(reads, [3, 6, 7, 7])
+        for wrong in ("", None, "x" * 1025):
+            with self.assertRaises(ValueError):
+                registry.on_value(wrong)
+
+    def test_uds_handlers_get_the_exchanges_they_ask_for(self):
+        def exchange(service, did, channel="Drive", response="62f19001"):
+            return ["uds", {"service": service, "did": did, "channel": channel,
+                            "request": None if response is None else "22f190",
+                            "response": response}]
+
+        pages = {5: (7, True, [exchange(0x22, 0xF190), exchange(0x27, None, response=None)]),
+                 7: (9, False, [exchange(0x22, 0xF195, "Body"), ["other", {}]])}
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._list_channels = lambda: [{"name": "Drive"}, {"name": "Body"}]
+        reads = []
+
+        def read(position):
+            reads.append(position)
+            return (5, False, []) if position is None else pages.get(
+                position, (position, False, []))
+
+        registry._read_modules = read
+        seen = []
+
+        def keep(name):
+            return lambda x: seen.append((name, x["did"], x["request"], x["response"]))
+
+        registry.on_uds()(keep("all"))
+        registry.on_uds(service=0x22, did=0xF190)(keep("vin"))
+        registry.on_uds(channel="Body")(keep("body"))
+        registry.run()
+        asked, answer = bytes.fromhex("22f190"), bytes.fromhex("62f19001")
+        self.assertEqual(seen, [
+            ("all", 0xF190, asked, answer), ("vin", 0xF190, asked, answer),
+            ("all", None, None, None),
+            ("all", 0xF195, asked, answer), ("body", 0xF195, asked, answer)])
+        self.assertEqual(reads, [None, 5, 7, 9, 9])
+        for wrong in ({"service": 256}, {"service": True}, {"did": -1}, {"did": "F190"}):
+            with self.assertRaises(ValueError):
+                registry.on_uds(**wrong)
+        registry.on_uds(channel="Missing")(keep("none"))
+        with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
+            registry.run()
+
+    def test_canopen_handlers_select_kind_and_node(self):
+        def event(kind, node, **data):
+            return [kind, {"channel": "Drive", "node": node, **data}]
+
+        events = [event("canopen_state", 5, new="operational"),
+                  event("canopen_emergency", 5, data="0102030405"),
+                  event("canopen_emergency", 6, data="0000000000")]
+
+        def consume(**options):
+            clock.now += 0.05
+            options["on_timer"]()
+
+        registry, clock, _ = registry_with(consume)
+        registry._read_modules = lambda position: (
+            (0, False, []) if position is None else (3, False, events))
+        seen = []
+        registry.on_canopen_state()(lambda e: seen.append(e["new"]))
+        registry.on_canopen_emergency(node=5)(lambda e: seen.append(e["data"]))
+        registry.run()
+        self.assertEqual(seen, ["operational", bytes([1, 2, 3, 4, 5])])
+        for wrong in (0, 128, "5", True):
+            with self.assertRaises(ValueError):
+                registry.on_canopen_state(node=wrong)
 
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []

@@ -55,6 +55,8 @@ pub enum ToolbarIcon {
     Disconnect,
     Target,
     Reveal,
+    /// Closed eye, the opposite of [`Self::Reveal`].
+    Conceal,
     Import,
     Send,
     Record,
@@ -770,6 +772,14 @@ pub fn paint_icon(
                 (-8.0, 0.0),
             ]);
             painter.circle_stroke(center, 2.5 * icon_scale, stroke);
+        }
+        ToolbarIcon::Conceal => {
+            // The lower lid with lashes.
+            line(&[(-8.0, -1.0), (-4.0, 3.0), (4.0, 3.0), (8.0, -1.0)]);
+            line(&[(-6.0, 1.0), (-8.0, 4.0)]);
+            line(&[(-2.0, 3.0), (-3.0, 6.5)]);
+            line(&[(2.0, 3.0), (3.0, 6.5)]);
+            line(&[(6.0, 1.0), (8.0, 4.0)]);
         }
         ToolbarIcon::Import => {
             line(&[(0.0, -7.0), (0.0, 2.0)]);

@@ -542,9 +542,11 @@ import canexus
 def received(frame):
     canexus.send(0x321, frame["data"], channel=frame["logical_channel"])
 
-@canexus.on_timer(interval_ms=100)
-def cyclic():
-    canexus.send_signals(0x200, {"Speed": 50}, channel="CAN1")
+speed = canexus.send_signals_cyclic(0x200, {"Speed": 50}, period_ms=100, channel="CAN1")
+
+@canexus.on_signal_change("Pedal", can_id=0x100)
+def pedal(old, new):
+    speed.update({"Speed": new * 2})
 
 canexus.run()
 ```
@@ -568,14 +570,169 @@ CAN IDs disturbs them ([DEV-DEC-083](DECISIONS.md)). All scripts share a queue o
 of their own, so they cannot block the Send panel; the worker starts at most
 16 per pass. A frame refused by the engine is reported in the transmit log.
 
+**Cyclic messages** ([DEV-DEC-108](DECISIONS.md)). `send_cyclic(can_id, data,
+period_ms=...)` and `send_signals_cyclic(can_id, values, period_ms=...)` hand a
+message to the transmit engine once. The engine keeps the period, so a busy
+script neither delays nor drops frames, and no Python code runs per frame.
+`count` limits the number of frames, `delay_ms` delays the first one.
+
+- `update(...)` changes the content from the next frame on without moving the
+  period. Data keeps its length; signals that are not named keep their value.
+  Of several updates within one period only the newest is sent. An update
+  needs no place in the queue.
+- `stop()` ends the message. It also ends with its script, with Stop all, with
+  disarm and with the measurement; nothing restarts it.
+- `state` is `starting`, `running`, `finished` (count reached), `stopped` or
+  `refused`. A refusal by the engine has its reason in the transmit log, for
+  example CAN FD on a channel that runs as Classic CAN.
+- Limits: 32 messages per script and 64 for all scripts together. They do not
+  take jobs from the Transmit widget and are not listed there.
+- A script that only sends ends its messages when it ends. `canexus.run()`
+  without any handler keeps it running.
+
 | `ScriptApiError.code` | Meaning |
 |---|---|
+| `too_many_cyclic` | The script already runs 32 cyclic messages |
+| `cyclic_ended` | `update` of a message that has ended |
 | `no_measurement` | The script runs without a measurement |
 | `receive_only_channel` | The channel is not opened for transmission |
 | `channel_required` | Several channels can transmit; name one |
 | `tx_stopped` | Stop all or disarm; start the script again to send |
 | `tx_queue_full` | Sending faster than the bus accepts |
 | `missing_dbc`, `unknown_message`, `unknown_signal`, `invalid_signal_value` | `send_signals` cannot encode the message |
+
+**Channel and recording state.** Rare changes of the measurement are events
+like frames:
+
+```python
+@canexus.on_channel_state(channel="CAN1")
+def state(channel, old, new):
+    if new == "bus_off":
+        canexus.write(f"{channel} left the bus", level="error")
+
+@canexus.on_recording()
+def recording(active):
+    canexus.write("Recording started" if active else "Recording ended")
+```
+
+- `on_channel_state` reports the error state of the CAN controller:
+  `error_active`, `error_warning`, `error_passive` or `bus_off`. Without
+  `channel` it covers all channels. A virtual bus has no such changes.
+- A handler gets the changes after the start of `canexus.run()`, at most about
+  50 ms late. `canexus.channels()` has the current `state` of each channel.
+- The host keeps the last 256 changes. A script that was blocked for longer
+  than that gets a warning in the Write Console with the number it missed.
+
+**Measured values.** A script can listen to the running XCP measurement:
+
+```python
+@canexus.on_value("motor.speed")
+def speed(sample):
+    if sample["value"] is not None and sample["value"] > 6000:
+        canexus.write(f"{sample['value']} {sample['unit']}", level="warning")
+
+@canexus.on_timer(interval_ms=1000)
+def report():
+    state = canexus.value("motor.state")
+    if state:
+        canexus.write(state["label"] or str(state["raw"]))
+```
+
+- The name is the full path of the variable, such as `motor.speed` or
+  `fault_list->severity`; plots show only its last part. `canexus.values()`
+  lists everything that is measured, each with its newest reading.
+- The script only listens. It does not start, change or prolong an XCP
+  measurement and causes no traffic. Without a measurement the list is empty and
+  no handler is called; a handler stays registered until the measurement starts.
+  A name the measurement does not contain gets a warning in the Write Console,
+  with the full path if only the last part was given.
+- `value` is the physical value, `None` if it could not be read or converted.
+  `raw` is exact, `label` names an enumerator, `timestamp_ns` is the time of the
+  frame that brought the value.
+- A handler gets every sample from the start of `canexus.run()` on, at most about
+  50 ms late if it keeps up. The host keeps the last 65 536 samples of all
+  values. What a slower script misses is reported in the Write Console with an
+  upper limit, because the samples in between can belong to other values.
+- A name can exist in several ECUs or source files. The script then stops with
+  `ambiguous_value` instead of mixing them up; `ecu="..."` and `file="..."`
+  (last parts of the path suffice) name one.
+- One script listens to at most 64 values, and only to those of channels it may
+  receive. Values of a replay are not delivered.
+
+**Diagnostic requests.** A script can follow the UDS traffic of a measurement:
+
+```python
+@canexus.on_uds(service=0x22, did=0xF190)
+def vin(exchange):
+    if exchange["nrc"] is None:
+        canexus.write(exchange["response"][3:].decode("ascii", "replace"))
+    else:
+        canexus.write(f"refused: {exchange['error']}", level="warning")
+```
+
+- The handler is called once for each request an ECU answered, with the final
+  answer. Messages of several frames are complete; "response pending" (0x78) is
+  counted in `pending`. `service`, `did` and `channel` select, each is optional.
+- It observes every tester on the bus, also CANexus itself, and sends nothing.
+  Requests of a script are ordinary `canexus.send` frames and need Receive +
+  Transmit.
+- `request` and `response` are bytes from the service identifier on. For
+  SecurityAccess and Authentication both are `None`; seeds, keys and proofs stay
+  out of the events.
+- Recognized are all services of ISO 14229-1 on the identifiers 7E0–7EF and on the
+  route chosen for a request in the Diagnostics panel. A request without an
+  answer, a functional request (7DF) and exchanges with lost frames give no event.
+- The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
+  that was blocked for longer gets a warning in the Write Console with the number
+  it missed. Events of a replay are not delivered.
+
+**CANopen nodes.** Boot-ups, state changes and emergencies of a node:
+
+```python
+@canexus.on_canopen_state(node=5)
+def node_state(change):
+    canexus.write(f"node 5: {change['old']} to {change['new']}")
+
+@canexus.on_canopen_emergency()
+def emergency(event):
+    canexus.write(f"node {event['node']}: {event['code']:04X} {event['name']}",
+                  level="warning" if event["code"] else "info")
+```
+
+- States are `boot_up`, `pre_operational`, `operational` and `stopped`. Equal
+  heartbeats in a row are no change, a repeated boot-up is one. For a heartbeat
+  that stays away use `on_message_timeout(can_id=0x700 + node, ...)`.
+- `code` 0 ends an error. `name` is the class of the code from CiA 301, not the
+  cause; `data` holds the five manufacturer-specific bytes.
+- The identifiers of CANopen are used by other buses too. A channel therefore
+  reports only once it showed CANopen, by the same rule as the Trace
+  (DEV-DEC-105). The last 64 events before that are held back and then delivered
+  first, with their own times.
+- Frames CANexus sends itself count too and have `direction` `tx`. SDO transfers
+  and PDO values give no events yet.
+
+**Resource use.** The Script Manager shows CPU and memory of every running
+script, read every two seconds. A script is its Python process with the
+programs it started. 100 % is one processor core. Nothing is read while no
+script runs.
+
+**Keeping up.** For the selected script the Script Manager also shows, read
+every two seconds:
+
+- the longest call of a handler in this run with its name, and the longest
+  garbage collection of Python. A call that has not returned yet is not in it;
+- how many events wait for the script, and how full its queue ever was;
+- how long the script has not fetched data, from one second on. This also
+  covers a handler that never returns;
+- the events lost because the queue was full. A script that loses events is
+  marked in the list as well.
+
+Only channels the script receives count. Loss concerns this script alone, never
+the measurement or a recording. The worker measures handlers of `canexus.run()`,
+`run_can_channels()` and `run_can_batches()`, and reports at most once per
+second, after a call of 100 ms or more, and at the end. The times stay visible
+after the run. Loops of a script's own around `poll_can()` have no handlers;
+for them only the queue is shown.
 
 **Stopping.** Stop all and disarm discard queued frames and withdraw the
 transmit approval of running scripts; receiving continues. `canexus.run()`
@@ -595,4 +752,5 @@ without the generated first line is the user's and is not touched.
 user and project, outside the project, half a second after a change.
 
 **Limits.** Scripts are ordinary Python with the rights of the user, not a
-sandbox. Timers are Python timers without a real-time guarantee.
+sandbox. `on_timer` is a Python timer without a real-time guarantee; the period
+of cyclic messages is as exact as that of the Transmit widget.

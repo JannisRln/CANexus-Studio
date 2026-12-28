@@ -25,7 +25,7 @@ The interaction follows [search, collapse and resolution screens 03, 04 and 15](
 
 The results and the selection with its details and actions share a single query. Below 620 points the inspector is a collapsed section beneath the results; it opens for array elements and repairs. The widget inspects the configured ELF on open.
 
-One list scrolls through all entries; there are no pages ([DEV-DEC-108](DECISIONS.md)).
+One list scrolls through all entries; there are no pages ([DEV-DEC-112](DECISIONS.md)).
 
 - **Tree** shows the last part of a name below its parents. **List** shows whole names such as `engine.pid.kp` and no hierarchy. A name that is too long loses its start. Browsing starts as a tree and a search as a list; a choice made while browsing returns after the search.
 - The list keeps its place while entries are opened, closed or filtered, when text is deleted from the search, when changing between Tree and List, after Save Project and when the widget is maximized. The chosen variable stays at its height if it is visible, otherwise the first visible row. If the new filter no longer lists that row, the list starts at the top. New search text shows its best matches from the top.

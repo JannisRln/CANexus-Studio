@@ -69,6 +69,71 @@ fn service(id: u8) -> Option<&'static str> {
         sid::SECURITY_ACCESS => "SecurityAccess",
         sid::ROUTINE_CONTROL => "RoutineControl",
         sid::TESTER_PRESENT => "TesterPresent",
+        sid::READ_MEMORY => "ReadMemoryByAddress",
+        sid::READ_SCALING => "ReadScalingDataByIdentifier",
+        sid::COMMUNICATION_CONTROL => "CommunicationControl",
+        sid::AUTHENTICATION => "Authentication",
+        sid::READ_PERIODIC => "ReadDataByPeriodicIdentifier",
+        sid::DEFINE_DID => "DynamicallyDefineDataIdentifier",
+        sid::IO_CONTROL => "InputOutputControlByIdentifier",
+        sid::REQUEST_DOWNLOAD => "RequestDownload",
+        sid::REQUEST_UPLOAD => "RequestUpload",
+        sid::TRANSFER_DATA => "TransferData",
+        sid::TRANSFER_EXIT => "RequestTransferExit",
+        sid::FILE_TRANSFER => "RequestFileTransfer",
+        sid::WRITE_MEMORY => "WriteMemoryByAddress",
+        sid::SECURED_DATA => "SecuredDataTransmission",
+        sid::DTC_SETTING => "ControlDTCSetting",
+        sid::RESPONSE_ON_EVENT => "ResponseOnEvent",
+        sid::LINK_CONTROL => "LinkControl",
+        _ => return None,
+    })
+}
+
+/// Fewest and most parameters after the service identifier (ISO 14229-1) of
+/// the services without further checks in [`payload`].
+fn parameters(id: u8, response: bool) -> Option<(usize, usize)> {
+    const MANY: usize = usize::MAX;
+    let (request, answer) = match id {
+        sid::READ_MEMORY => ((3, MANY), (1, MANY)),
+        sid::READ_SCALING => ((2, 2), (3, MANY)),
+        sid::COMMUNICATION_CONTROL => ((2, 4), (1, 1)),
+        sid::AUTHENTICATION => ((1, MANY), (2, MANY)),
+        sid::READ_PERIODIC => ((1, MANY), (0, 0)),
+        sid::DEFINE_DID => ((1, MANY), (1, 3)),
+        sid::IO_CONTROL => ((3, MANY), (3, MANY)),
+        sid::REQUEST_DOWNLOAD | sid::REQUEST_UPLOAD => ((4, MANY), (2, MANY)),
+        sid::TRANSFER_DATA => ((1, MANY), (1, MANY)),
+        sid::TRANSFER_EXIT => ((0, MANY), (0, MANY)),
+        sid::FILE_TRANSFER => ((4, MANY), (1, MANY)),
+        sid::WRITE_MEMORY => ((4, MANY), (3, MANY)),
+        sid::SECURED_DATA => ((1, MANY), (1, MANY)),
+        sid::DTC_SETTING => ((1, MANY), (1, 1)),
+        sid::RESPONSE_ON_EVENT => ((2, MANY), (1, MANY)),
+        sid::LINK_CONTROL => ((1, 4), (1, 1)),
+        _ => return None,
+    };
+    Some(if response { answer } else { request })
+}
+
+/// What a positive answer repeats of `request` after its service identifier.
+/// `None` if the request says too little to recognize its answer.
+pub(crate) fn echo(request: &[u8]) -> Option<Vec<u8>> {
+    Some(match request {
+        [sid::READ_DID, hi, lo]
+        | [sid::WRITE_DID | sid::READ_SCALING | sid::IO_CONTROL, hi, lo, ..] => vec![*hi, *lo],
+        [sid::READ_DID, ..] => return None,
+        [sid::ROUTINE_CONTROL, sub, a, b, ..] => vec![sub & 0x7f, *a, *b],
+        [sid::CLEAR_DTC
+        | sid::READ_MEMORY
+        | sid::READ_PERIODIC
+        | sid::REQUEST_DOWNLOAD
+        | sid::REQUEST_UPLOAD
+        | sid::TRANSFER_EXIT
+        | sid::SECURED_DATA, ..] => vec![],
+        // A counter, a mode and a format: no sub-functions, so all eight bits.
+        [sid::TRANSFER_DATA | sid::FILE_TRANSFER | sid::WRITE_MEMORY, first, ..] => vec![*first],
+        [_, sub, ..] => vec![sub & 0x7f],
         _ => return None,
     })
 }
@@ -122,6 +187,12 @@ pub fn payload(bytes: &[u8], response: bool, stage: Stage) -> Option<Label> {
         wire
     };
     let name = service(id)?;
+    if let Some((fewest, most)) = parameters(id, response) {
+        // The first frame holds only a part of them.
+        if !first && !(fewest..=most).contains(&params.len()) {
+            return None;
+        }
+    }
     let did = match id {
         sid::WRITE_DID if response && params.len() != 2 => return None,
         sid::WRITE_DID if !response && params.len() < 3 => return None,
@@ -138,6 +209,10 @@ pub fn payload(bytes: &[u8], response: bool, stage: Stage) -> Option<Label> {
         sid::ROUTINE_CONTROL if params.len() < 3 => return None,
         sid::TESTER_PRESENT if params.len() != 1 || params[0] & 0x7f != 0 => return None,
         sid::SESSION_CONTROL | sid::ECU_RESET if !response && params.len() != 1 => return None,
+        sid::READ_SCALING | sid::IO_CONTROL => {
+            Some(u16::from_be_bytes(params.get(..2)?.try_into().ok()?))
+        }
+        _ if parameters(id, response).is_some() => None,
         _ if params.is_empty() => return None,
         _ => None,
     };
@@ -221,6 +296,50 @@ mod tests {
             label(0x7e0, &[0x30, 0, 0]).as_deref(),
             Some("ISO-TP FC CTS")
         );
+    }
+
+    #[test]
+    fn programming_and_control_services_are_named() {
+        for (id, data, expected) in [
+            (0x7e0, &[2, 0x85, 2][..], "UDS ControlDTCSetting request"),
+            (0x7e8, &[2, 0xc5, 2], "UDS ControlDTCSetting response"),
+            (0x7e0, &[3, 0x28, 3, 1], "UDS CommunicationControl request"),
+            (
+                0x7e0,
+                &[0x10, 11, 0x34, 0, 0x44, 8, 0, 0],
+                "UDS RequestDownload request (ISO-TP FF)",
+            ),
+            (
+                0x7e8,
+                &[4, 0x74, 0x20, 0x0f, 0xff],
+                "UDS RequestDownload response",
+            ),
+            (0x7e8, &[2, 0x76, 1], "UDS TransferData response"),
+            (0x7e0, &[1, 0x37], "UDS RequestTransferExit request"),
+            (0x7e8, &[1, 0x77], "UDS RequestTransferExit response"),
+            (
+                0x7e0,
+                &[5, 0x2f, 0xd0, 1, 3, 1],
+                "UDS InputOutputControlByIdentifier request DID 0xD001",
+            ),
+            (
+                0x7e8,
+                &[3, 0x7f, 0x36, 0x73],
+                "UDS TransferData NRC 0x73 WrongBlockSequenceCounter",
+            ),
+        ] {
+            assert_eq!(label(id, data).as_deref(), Some(expected));
+        }
+        // Too short, too long, or the wrong direction.
+        for (id, data) in [
+            (0x7e0, &[2, 0x34, 0][..]),
+            (0x7e0, &[2, 0x28, 3]),
+            (0x7e8, &[3, 0xc5, 2, 0]),
+            (0x7e8, &[1, 0x76]),
+            (0x7e8, &[2, 0x36, 1]),
+        ] {
+            assert_eq!(label(id, data), None, "{data:02x?}");
+        }
     }
 
     #[test]

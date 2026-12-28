@@ -58,6 +58,9 @@ pub mod sim_ecu;
 /// Exact target scalar representation and explicit address mapping.
 pub mod scalar;
 
+/// Compiler and target evidence of a firmware artifact.
+pub use canexus_firmware_debug::toolchain;
+
 /// Byte order advertised in CONNECT, shared with the firmware readers.
 pub use canexus_firmware_debug::ByteOrder;
 

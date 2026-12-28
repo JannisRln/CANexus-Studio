@@ -33,10 +33,10 @@ concurrency:
 jobs:
   windows-layout-recovery:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # A build without a cache took up to 28 minutes.
+    timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/crates/canexus-studio/target
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -45,7 +45,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> crates/canexus-studio/target
-          key: desktop-release-static-crt-v1
+          # Reads the cache which the job `desktop` of craft-desktop-proof.yml
+          # saves on main. Its key consists of `key`, the name of that job and
+          # a hash of all CARGO_* variables of the job, so set none here that
+          # it does not set.
+          shared-key: desktop-release-static-crt-v1-desktop
           save-if: false
       - name: Parse Windows recovery script before compiling
         shell: powershell
@@ -59,6 +63,8 @@ jobs:
             throw 'Windows layout recovery script failed syntax validation.'
           }
       - name: Build locked Windows release
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked -p canexus-studio --release --bin canexus-studio --target x86_64-pc-windows-msvc
       - name: Verify native layout recovery
         shell: powershell
