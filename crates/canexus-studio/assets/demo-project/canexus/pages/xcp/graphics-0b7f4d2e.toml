@@ -1,0 +1,18 @@
+schema_version = 1
+id = "0b7f4d2e-5a61-4c1e-9b8f-3d2a6e9c1f40"
+type = "builtin.graphics"
+title = "XCP Live Plot"
+configuration_version = 1
+configuration = '''
+{
+  "lanes": "lanes",
+  "follow": true,
+  "follow_window": 20.0,
+  "bindings": [
+    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "engine", "unit": "demo_ecu.c", "scope": [], "steps": [{"kind": "member", "name": "engine_speed_rpm"}]},
+    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "engine", "unit": "demo_ecu.c", "scope": [], "steps": [{"kind": "member", "name": "coolant_temp_dc"}]},
+    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "vehicle_speed_kmh", "unit": "demo_ecu.c", "scope": []},
+    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "battery_voltage_v", "unit": "demo_ecu.c", "scope": []}
+  ]
+}
+'''

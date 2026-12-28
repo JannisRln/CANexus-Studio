@@ -118,7 +118,11 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
             git(root, &["add", "."]);
             let diff = git(root, &["diff", "--cached", "--name-only"]);
             assert_eq!(diff.lines().count(), 7);
-            assert!(diff.lines().all(|p| p.ends_with(&format!("/{id}.toml"))));
+            let own = |p: &str| {
+                p.ends_with(&format!("/{id}.toml"))
+                    || p.ends_with(&format!("/pages/{id}/page.toml"))
+            };
+            assert!(diff.lines().all(own), "{diff}");
             git(root, &["commit", "-m", title]);
         }
     }
@@ -165,6 +169,8 @@ fn moved_project_reopens_and_saves_without_using_the_old_location() {
             .into_iter()
             .map(|kind| PathBuf::from(format!("canexus/{}/engine.toml", kind.key()))),
     );
+    portable_files.retain(|path| !path.starts_with("canexus/pages"));
+    portable_files.push("canexus/pages/engine/page.toml".into());
     let snapshot: Vec<_> = portable_files
         .iter()
         .map(|path| fs::read(original.join(path)).unwrap())
@@ -269,7 +275,7 @@ fn multiple_roots_preserve_origin_comments_and_dirty_conflicts() {
         .unwrap()
         .save(Some(&page("main", "Changed")))
         .unwrap();
-    assert!(dir.join("legacy/main.toml").exists());
+    assert!(dir.join("legacy/main/page.toml").exists());
     assert!(!dir.join("views").exists());
 }
 

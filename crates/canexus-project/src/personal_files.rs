@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::page_storage::directory;
 use crate::personal::{PersonalPage, PersonalView};
-use crate::places::{Place, Side};
+use crate::places::StoredPlace;
 use crate::workspace::{valid_id, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS};
 use crate::{input, read_project_text, valid_page_name, LoadError};
 
@@ -38,26 +38,6 @@ struct File {
     /// JSON values by path; an empty text is a setting that is absent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     settings: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredPlace {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    beside: Option<String>,
-    side: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    share: u16,
-    order: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    window: Option<[u32; 2]>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    minimized: bool,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // Signature required by serde.
-fn is_zero(value: &u16) -> bool {
-    *value == 0
 }
 
 fn invalid(message: &str) -> LoadError {
@@ -94,23 +74,7 @@ fn decode(text: &str) -> Result<PersonalPage, LoadError> {
         .places
         .into_iter()
         .map(|(id, place)| {
-            let side = Side::ALL
-                .iter()
-                .find(|(_, name)| *name == place.side)
-                .map(|(side, _)| *side)
-                .ok_or_else(|| invalid("unknown side"))?;
-            let place = Place {
-                beside: place.beside,
-                side,
-                share: if side == Side::Tab {
-                    0
-                } else {
-                    place.share.clamp(1, 999)
-                },
-                order: place.order,
-                window: place.window.map(|size| size.map(|n| n.clamp(64, 16_384))),
-                minimized: place.minimized,
-            };
+            let place = place.into_place().map_err(invalid)?;
             Ok((id, place))
         })
         .collect::<Result<_, LoadError>>()?;
@@ -136,21 +100,7 @@ fn encode(page: &PersonalPage) -> Result<String, LoadError> {
     let places = page
         .places
         .iter()
-        .map(|(id, place)| {
-            let side = Side::ALL
-                .iter()
-                .find(|(side, _)| *side == place.side)
-                .map_or("tab", |(_, name)| name);
-            let stored = StoredPlace {
-                beside: place.beside.clone(),
-                side: side.into(),
-                share: place.share,
-                order: place.order,
-                window: place.window,
-                minimized: place.minimized,
-            };
-            (id.clone(), stored)
-        })
+        .map(|(id, place)| (id.clone(), StoredPlace::new(place)))
         .collect();
     let settings = page
         .settings
@@ -381,6 +331,7 @@ fn remove_pages(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::places::{Place, Side};
 
     fn view(width: &str) -> PersonalView {
         let place = |beside: Option<&str>, side, window| Place {

@@ -64,7 +64,18 @@ impl Problem {
                 severity: diagnostic.severity,
                 title: format!("{}: {}", diagnostic.key_path, diagnostic.message),
                 path: None,
-                advice: "Correct the entry in the project files, then reload the project.".into(),
+                advice: match diagnostic.code {
+                    // Both can be left by a merge of two branches.
+                    DiagnosticCode::PageConflict => {
+                        "Arrange the page as needed, then choose Save view as project default in \
+                         its menu."
+                    }
+                    DiagnosticCode::UnusedPageFile => {
+                        "CANexus keeps it. Delete it if it is not needed, then reload the project."
+                    }
+                    _ => "Correct the entry in the project files, then reload the project.",
+                }
+                .into(),
                 dbc: None,
             };
         };

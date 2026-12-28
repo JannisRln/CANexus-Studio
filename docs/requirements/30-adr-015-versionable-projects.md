@@ -37,7 +37,7 @@ canexus/
     engine/
       page.toml                 title, order
       trace-5149205b.toml       one widget: content, default view, default place
-      plot-0b7f4d2e.toml
+      graphics-0b7f4d2e.toml
   layouts/                      optional shared profiles, stage 5
   plugins/<plugin>/<kind>/      one file per plugin object
   local/                        personal, not in Git
@@ -137,6 +137,16 @@ Prototype of 2026-12-28, not product code. Synthetic pages with 6 widgets, `git 
 | This design with the personal level | 5 % | 44 % |
 | of these real contradictions | 4 % | 20 % |
 
+Measured with the product code and real `git merge`, 400 pairs each, random pages with 4 to 10 widgets (stage 3, 2026-12-28):
+
+| Two people change the same page, everything shared | Conflicts | Opens with a reported fallback |
+|---|---|---|
+| each docks a widget | 0 % | 0 % |
+| each docks, moves, removes, resizes, hides or detaches | 15 % | 3 % |
+| one of them, the other renames a widget | 3.5 % | 0 % |
+
+All merged pages opened, with all widgets. CI repeats this with 40 pairs each and a limit (`few_layout_changes_of_two_people_conflict`).
+
 The personal level has the largest effect. The difference in the last two lines is what the merge driver can solve.
 
 | Plugin data, 12 objects | Each adds an object | Each changes another object |
@@ -168,7 +178,7 @@ The personal level has the largest effect. The difference in the last two lines 
 
 ## Changes to accepted requirements
 
-Approved by the owner together with this ADR. The first line applies with stage 3, the last one with stage 5.
+Approved by the owner together with this ADR. The first line applies since stage 3, the last one with stage 5.
 
 | Requirement | Change |
 |---|---|

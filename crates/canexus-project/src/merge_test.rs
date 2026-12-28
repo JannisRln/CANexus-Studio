@@ -78,8 +78,15 @@ impl Fixture<'_> {
         self.folder.path().join("canexus.toml")
     }
 
-    fn page(&self) -> PathBuf {
-        self.folder.path().join("canexus/pages/main.toml")
+    /// The file of the widget; the page has only one.
+    fn file(&self) -> Result<PathBuf, String> {
+        let folder = self.folder.path().join("canexus/pages/main");
+        fs::read_dir(folder)
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| !path.ends_with("page.toml"))
+            .ok_or_else(|| "the widget has no file".to_owned())
     }
 
     /// Configuration in the form of the provider after the changes.
@@ -134,12 +141,12 @@ impl Fixture<'_> {
         editor
             .save(Some(&project))
             .map_err(|error| error.to_string())?;
-        fs::read_to_string(self.page()).map_err(|error| error.to_string())
+        fs::read_to_string(self.file()?).map_err(|error| error.to_string())
     }
 
     /// The widget as opened from a page file.
     fn open(&self, text: &str) -> Result<WidgetInstance, String> {
-        fs::write(self.page(), text).map_err(|error| error.to_string())?;
+        fs::write(self.file()?, text).map_err(|error| error.to_string())?;
         let project = load(&self.manifest()).map_err(|error| error.to_string())?;
         let mut widget = project
             .definition
@@ -205,7 +212,7 @@ pub fn run(
             return Err(format!("{} changes nothing", change.object));
         }
         contract.check(&settings(&changed.configuration)?)?;
-        fs::write(fixture.page(), &base).map_err(|error| error.to_string())?;
+        fs::write(fixture.file()?, &base).map_err(|error| error.to_string())?;
         let text = fixture.save(&changed)?;
         let personal = contract
             .setting(change.object)

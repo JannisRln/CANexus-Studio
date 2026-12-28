@@ -15831,7 +15831,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = demo_project::materialize(directory.path()).unwrap();
         let folder = file.parent().unwrap();
-        let shared = folder.join("canexus/pages/main.toml");
+        let shared = || {
+            let files = std::fs::read_dir(folder.join("canexus/pages/main")).unwrap();
+            let mut files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
+            files.sort();
+            let texts = files.iter().map(std::fs::read_to_string);
+            texts.collect::<Result<String, _>>().unwrap()
+        };
         let own = folder.join("canexus/local/pages/main.toml");
         let settle = |app: &mut App| {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -15865,7 +15871,7 @@ mod tests {
                 .unwrap();
             (trace.clone(), page.minimized.clone())
         };
-        let before = std::fs::read_to_string(&shared).unwrap();
+        let before = shared();
         let mut app = open();
         assert!(!folder.join("canexus/local").exists());
         let default = view(&app);
@@ -15899,7 +15905,7 @@ mod tests {
         assert!(settle(&mut app));
         app.save_project_workspace();
         assert!(!settle(&mut app));
-        let saved = std::fs::read_to_string(&shared).unwrap();
+        let saved = shared();
         assert_eq!(saved.lines().count(), before.lines().count());
         let different = saved.lines().zip(before.lines()).filter(|(a, b)| a != b);
         assert_eq!(
@@ -15918,9 +15924,7 @@ mod tests {
 
         app.apply_page_action(project_pages::PageAction::PublishView("main".into()));
         assert!(!settle(&mut app));
-        assert!(std::fs::read_to_string(&shared)
-            .unwrap()
-            .contains(&format!("minimized = [\"{hidden}\"]")));
+        assert!(shared().contains("minimized = true"));
         assert!(!own.exists(), "the personal view is the default now");
 
         app.apply_page_action(project_pages::PageAction::RestoreWidget(hidden.clone()));
