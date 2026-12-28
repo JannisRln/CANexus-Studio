@@ -18,6 +18,9 @@ struct Position {
     pass: u64,
     /// First frame since the start, and the last one that was submitted.
     span: Option<(u64, u64)>,
+    /// A frame was announced but perhaps not submitted. Scripts may already
+    /// have read it, although the position is still before it.
+    submitting: bool,
     /// Timeline minus timestamp of the frames of each channel.
     offsets: HashMap<ChannelId, i64>,
 }
@@ -40,6 +43,7 @@ impl ScriptStatus {
         let position = replay.get_or_insert_default();
         position.pass += 1;
         position.span = None;
+        position.submitting = false;
     }
 
     /// Announces a frame before it is submitted. `timestamp_ns` is the time
@@ -55,6 +59,7 @@ impl ScriptStatus {
             return;
         };
         position.span.get_or_insert((timeline_ns, timeline_ns));
+        position.submitting = true;
         if let Some(timestamp) = timestamp_ns {
             let offset = i128::from(timeline_ns) - i128::from(timestamp);
             if let Ok(offset) = i64::try_from(offset) {
@@ -65,13 +70,11 @@ impl ScriptStatus {
 
     /// Every frame up to `timeline_ns` was submitted.
     pub fn set_replay_position(&self, timeline_ns: u64) {
-        if let Some((_, last)) = self
-            .replay
-            .lock()
-            .as_mut()
-            .and_then(|position| position.span.as_mut())
-        {
-            *last = timeline_ns.max(*last);
+        if let Some(position) = self.replay.lock().as_mut() {
+            position.submitting = false;
+            if let Some((_, last)) = &mut position.span {
+                *last = timeline_ns.max(*last);
+            }
         }
     }
 }
@@ -116,6 +119,7 @@ impl Binding {
             "pass": position.pass,
             "start_ns": position.span.map(|(start, _)| start),
             "time_ns": position.span.map(|(_, last)| last),
+            "submitting": position.submitting,
             "channels": channels,
         }))
     }

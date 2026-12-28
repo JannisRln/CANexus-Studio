@@ -1,5 +1,21 @@
 # Implementation status
 
+## DEV-042 — Script timers started again during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (repair of a failure in CI); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; part of PR #640. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers.poll` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Failure: `real_python_timers_follow_the_time_of_a_fast_replay` failed in the Windows desktop job of #640 ([job](https://github.com/JannisRln/CANexus-Studio/actions/jobs/162006740746)): 39 timer calls instead of 19.
+- Cause: the replay tells its position after it has handed over a message. A script that had read the message in between saw an earlier position, took it for a jump back and started all timers and timeouts again. The error was there since the timers of a replay were added (`b3ab6924`, PR #628); #640 does not touch this code.
+- Fixed: the host also tells that it is handing over a message. The script then waits for the new position.
+- Evidence (Linux, local): with a pause of 60 ms at this place the test failed in the same way, and passed with the fix; a Python test of this order, which fails without the fix. Clippy; 3504 workspace tests passed, 81 ignored.
+
+## DEV-025 — Limits from A2L (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; PR opened with this change. Owned scope: `symbol_search/a2l.rs`, `project_pages/xcp/a2l_limits.rs` (new), its use in `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-120.
+- Implemented: "Limits from A2L" in the Calibration Table fills the empty limits of the shown parameters from the A2L file of their ECU. Own limits stay. The limits are converted to the stored value the table shows.
+- Not used, with the reason in the hint: conversions that are not linear, text, single bits, curves and maps stored together with their axes, and different limits for one variable.
+- Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
+- Remaining: physical values in the table; units from the A2L file.
+
 ## DEV-029 / DEV-025 — Page as a folder, places instead of the dock tree, ADR-015 stage 3 (2026-12-28)
 
 - In Progress; owner/session: Claude Code session (owner request: merge stages 1 and 2, then improve further); branch `claude/friendly-brahmagupta-b227f5`; base `6d6cbdd3`. Owned scope: `canexus-project` (`page_storage.rs`, `workspace.rs`, `places.rs`, `personal_files.rs`, `merge_test.rs`), bundled demo pages. REQ-GIT-001, REQ-GIT-002, REQ-GIT-017, REQ-GIT-021, DEV-DEC-130.
@@ -29,7 +45,7 @@
 
 ## DEV-039 — Response time of UDS requests on a busy host (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
+- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638, merged as `b3850a57`; the Windows desktop job passed on `4be55737`. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
 - Failure: the desktop job on Windows failed on main at `6f106d19` ([job](https://github.com/JannisRln/CANexus-Studio/actions/runs/52368367922/job/161977817395)). A script request with a timeout of 50 ms ended with "The request was not seen on the bus" instead of "The ECU did not answer in time".
 - Cause: the timeout started when the adapter had taken the request. If the capture delivered the sent frame later than that, the request counted as not on the bus.
 - Fixed: the timeout starts when the sent request is captured. The wait for it is the timeout of the request, but at least one second.
@@ -37,7 +53,7 @@
 
 ## DEV-025 — Variables in XCP commands of the Trace (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638, merged as `b3850a57` with 7 of 7 checks passed on `4be55737`. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
 - Implemented: the column Interpretation names the variable behind the address of an XCP command, for example `2 bytes from 0x70000000 (engine.engine_speed_rpm)`. The name comes from the ELF file of the ECU in the project.
 - The firmware is read in the background and only when a view shows such an address. It is released one minute after the last use. It starts only while no other firmware is read.
 - There is no name if several variables share the address, if the ECU has the address elsewhere (`[[daq.ranges]]`), or if the ECU does not count its addresses in bytes. A recording is named after the firmware the project has now, also if the ECU had another one then.
@@ -1077,6 +1093,7 @@ Linux isolated core workspace (same sources and locked dependency versions), Rus
 - In Progress; owner/session: XCP ECU creation; branch `feat/DEV-025-add-xcp-ecu`; refreshed base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Scope: XCP creation dialog, shared project object draft and focused tests; REQ-XCP-UX-002/017/018 and REQ-GIT-011/012 partial. Reuse DEV-029 object publication; no transport authorization or dependency changes.
 - Implemented native Add ECU in XCP setup and Session Manager; portable ID, optional ELF/A2L, optional Classic-CAN logical route, typed parser validation, manual connection default. Shared ObjectEdit is staged in memory and published only by Save Project, with duplicate/no-clobber checks. Added focused draft parsing and save/discard/reopen tests. Newly referenced firmware requires explicit project reload; the existing session route remains independently configured and authorized. Local Rust and network checkout unavailable; exact-head workspace/native CI required. No manual GUI/hardware evidence or status promotion.
 - Initial Windows/Linux CI [50042590645](https://github.com/JannisRln/CANexus-Studio/actions/runs/50042590645) failed formatting only; applied the exact rustfmt diagnostic in `ecu_create.rs`. Fresh exact-candidate checks required.
+
 ## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures, Core XCP scalar integer codec reuse; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
