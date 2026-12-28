@@ -22,6 +22,7 @@ _F = TypeVar("_F", bound=Callable[..., object])
 _Direction = Literal["rx", "tx"]
 _SignalKey = tuple[int, bool, str]
 _ChannelState = Literal["error_active", "error_warning", "error_passive", "bus_off"]
+_CanopenNodeState = Literal["boot_up", "stopped", "operational", "pre_operational"]
 
 class _SignalBase(TypedDict):
     dbc_source: int
@@ -127,6 +128,34 @@ class UdsExchange(TypedDict):
     duration_ns: int | None
     timestamp_ns: int | None
 
+class CanopenState(TypedDict):
+    """A CANopen node booted or changed its state.
+
+    old is None for the first heartbeat of the measurement.
+    """
+    channel: str
+    node: int
+    old: _CanopenNodeState | None
+    new: _CanopenNodeState
+    direction: _Direction
+    timestamp_ns: int | None
+
+class CanopenEmergency(TypedDict):
+    """An emergency message of a CANopen node.
+
+    code 0 ends an error. name is the class of the code, not the cause.
+    register is the error register (object 0x1001) and data the five
+    manufacturer-specific bytes.
+    """
+    channel: str
+    node: int
+    code: int
+    name: str
+    register: int
+    data: bytes
+    direction: _Direction
+    timestamp_ns: int | None
+
 class Sample(TypedDict):
     signal: Signal
     frame: Frame
@@ -193,6 +222,17 @@ def on_uds(*, service: int | None = None, did: int | None = None,
     It observes every tester on the bus, including CANexus, and sends nothing.
     Without service, did or channel it gets every answered request.
     """
+
+def on_canopen_state(*, node: int | None = None,
+                     channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a CANopen node boots or changes its state: handler(change).
+
+    Equal heartbeats are no change; use on_message_timeout for a missing one.
+    """
+
+def on_canopen_emergency(*, node: int | None = None,
+                         channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function for each CANopen emergency message: handler(emergency)."""
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,

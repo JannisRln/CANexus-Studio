@@ -109,7 +109,7 @@ impl Networks {
         self.revision.load(Ordering::Acquire)
     }
 
-    fn contains(&self, network: Network) -> bool {
+    pub(crate) fn contains(&self, network: Network) -> bool {
         self.known
             .iter()
             .map_while(OnceLock::get)

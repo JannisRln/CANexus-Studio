@@ -2439,11 +2439,23 @@ canexus.run()
             r#"import canexus
 
 requests = [[3, 0x22, 0xF1, 0x90], [2, 0x27, 0x01], [3, 0x22, 0x12, 0x34]]
+# A CANopen node; its emergency comes before the bus is known as CANopen.
+node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x705, [5])]
 
 @canexus.on_timer(interval_ms=200)
 def ask():
     if requests:
         canexus.send(0x7E0, requests.pop(0), channel="Body")
+    if node:
+        canexus.send(*node.pop(0), channel="Chassis")
+
+@canexus.on_canopen_state(node=5, channel="Chassis")
+def node_state(change):
+    canexus.write(f"node {change['node']}: {change['old']} to {change['new']}")
+
+@canexus.on_canopen_emergency()
+def emergency(event):
+    canexus.write(f"{event['code']:04X} {event['name']} {event['data'].hex()} {event['channel']}")
 
 @canexus.on_message(can_id=0x7E8, channel="Body")
 def flow_control(frame):
@@ -2549,6 +2561,9 @@ canexus.run()
             "ReadDataByIdentifier True False",
             "SecurityAccess False True",
             "31 RequestOutOfRange",
+            "node 5: None to boot_up",
+            "4210 Device temperature 0102030405 Chassis",
+            "node 5: boot_up to operational",
         ] {
             wait_line(&mut ui, live.clone(), line);
         }
