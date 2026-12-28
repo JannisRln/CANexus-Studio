@@ -247,7 +247,7 @@ impl Binding {
         endpoint: TxEndpoint,
     ) -> Result<SessionHandle, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         let service = lock_service(&service)?;
         if self.closed.load(Ordering::Acquire) {
             return Err("unknown_client");
@@ -584,6 +584,37 @@ mod tests {
 
     fn state(binding: &Binding, job: u64) -> Value {
         call(binding, "cyclic_state", json!({"job": job})).unwrap()["state"].clone()
+    }
+
+    #[test]
+    fn a_measurement_that_is_gone_ends_the_script_and_a_busy_one_does_not() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let calls = [
+            ("channels", json!({})),
+            ("status_changes", json!({"after": 0})),
+            (
+                "wait_can",
+                json!({"limit": 1, "channel": "CAN1", "timeout_ms": 1}),
+            ),
+        ];
+        let guard = rig.service.lock().unwrap();
+        for (method, params) in &calls {
+            assert_eq!(
+                call(&binding, method, params.clone()),
+                Err("unavailable"),
+                "{method}"
+            );
+        }
+        drop(guard);
+        drop(rig);
+        for (method, params) in &calls {
+            assert_eq!(
+                call(&binding, method, params.clone()),
+                Err("stale_handle"),
+                "{method}"
+            );
+        }
     }
 
     #[test]

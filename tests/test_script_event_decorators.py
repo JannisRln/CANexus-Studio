@@ -3,6 +3,7 @@ import ast
 import functools
 import gc
 import inspect
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -23,7 +24,7 @@ class Clock:
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
     names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
-             "ScriptApiError"}
+             "ScriptApiError", "_status_changes"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -54,13 +55,16 @@ class SendSequenceTests(unittest.TestCase):
                 return {"state": self.states.pop(0), "error": None}
             return {"job": 4} if method == "sequence_new" else {}
 
-        self.sdk = {"_call": call}
+        self.events = types.SimpleNamespace(keep_alive=False)
+        self.sdk = {"_call": call, "_events": self.events}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), self.sdk)
 
     def test_steps_keep_their_order_and_join_waits_for_the_end(self):
         sequence = self.sdk["SendSequence"](channel="CAN1")
         sequence.send(0x100, b"\x01").wait(20).expect(0x200, [2, 0xF0], mask=[0xFF, 0xF0])
+        self.assertFalse(self.events.keep_alive)
         self.assertTrue(sequence.start(repeat=3).join())
+        self.assertTrue(self.events.keep_alive, "run() waits without handlers")
         steps = [params["step"] for method, params in self.calls if method == "sequence_step"]
         self.assertEqual(steps, [
             {"send": {"can_id": 0x100, "extended": False, "fd": False, "brs": False,
@@ -806,6 +810,23 @@ class EventDecoratorTests(unittest.TestCase):
         failure["error"] = namespace["ScriptApiError"]("unknown_client")
         with self.assertRaises(namespace["ScriptApiError"]):
             registry.run()
+
+    def test_a_busy_host_delays_status_changes_and_never_ends_the_script(self):
+        _, _, namespace = registry_with(Mock())
+        busy = namespace["ScriptApiError"]("unavailable")
+        change = {"recording": True}
+        namespace["_call"] = Mock(side_effect=[
+            {"next": 4, "lost": 0, "changes": []}, busy,
+            {"next": 5, "lost": 0, "changes": [change]},
+            namespace["ScriptApiError"]("stale_handle")])
+        read = namespace["_status_changes"]
+        self.assertEqual(read(None), (4, []))
+        self.assertEqual(read(4), (4, []))
+        self.assertEqual(read(4), (5, [change]))
+        with self.assertRaises(namespace["ScriptApiError"]):
+            read(5)
+        self.assertEqual(namespace["_call"].call_args_list[2].args,
+                         ("status_changes", {"after": 4}))
 
     def test_loss_without_a_channel_is_one_total(self):
         def consume(_channels, **options):

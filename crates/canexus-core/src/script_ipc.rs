@@ -722,7 +722,7 @@ impl Binding {
 
     fn receive_page(&self, query: CanQuery<'_>) -> Result<ReceivedCanPage, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
         let began = Instant::now();
         let mut first = true;
         loop {
@@ -867,7 +867,7 @@ impl Binding {
         let wait = self.live_wait(params.timeout_ms)?;
         let began = Instant::now();
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
 
         let mut first = true;
         loop {
@@ -979,7 +979,7 @@ impl Binding {
     /// The control stream remains usable during a blocking data wait.
     fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let shared_service = self.service.upgrade().ok_or("stale_handle")?;
         let service = shared_service.try_lock().map_err(|_| "unavailable")?;
         if self.closed.load(Ordering::Acquire) {
             return Err("unknown_client");
@@ -1019,7 +1019,7 @@ impl Binding {
         let Some(session) = self.session else {
             return Ok(json!([]));
         };
-        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = self.service.upgrade().ok_or("stale_handle")?;
         // Every run() starts with this query: ride out a short contention.
         let service = transmit::lock_service(&service)?;
         if self.closed.load(Ordering::Acquire) {
