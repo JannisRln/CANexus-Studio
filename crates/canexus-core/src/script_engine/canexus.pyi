@@ -166,10 +166,51 @@ class Sample(TypedDict):
     pending_events: int | None
     last_poll_error: str | None
 
+class CanopenTransfer(TypedDict):
+    """An SDO transfer that ended, seen from the client.
+
+    data is None for an aborted or block transfer and beyond 8 KiB. abort is
+    the abort code, None for a completed transfer. direction is that of the
+    request.
+    """
+    channel: str
+    node: int
+    index: int
+    subindex: int
+    operation: Literal["read", "write"]
+    data: bytes | None
+    size: int | None
+    abort: int | None
+    error: str | None
+    aborted_by: Literal["client", "node"] | None
+    duration_ns: int | None
+    direction: _Direction
+    timestamp_ns: int | None
+
+class CanopenSample(TypedDict):
+    """A value of an object in a PDO; pdo names it, such as "TPDO1"."""
+    channel: str
+    node: int
+    index: int
+    subindex: int
+    name: str
+    pdo: str
+    value: int | float | bool | None
+    direction: _Direction
+    timestamp_ns: int | None
+
 class ScriptApiError(RuntimeError):
     """A refused request; code is a stable machine-readable name."""
     code: str
     def __init__(self, code: str) -> None: ...
+
+class UdsError(ScriptApiError):
+    """An ECU refused a diagnostic request or gave no usable answer.
+
+    nrc is the negative response code, or None without an answer.
+    """
+    nrc: int | None
+    def __init__(self, text: str, nrc: int | None = None) -> None: ...
 
 # Events
 
@@ -249,6 +290,25 @@ def on_canopen_sdo(*, node: int | None = None, index: int | None = None,
 
     It observes every SDO client on the bus and sends nothing. A refused
     transfer has the abort code in transfer["abort"].
+    """
+
+def read_did(did: int, *, request_id: int = 0x7E0, response_id: int | None = None,
+             channel: str | None = None, fd: bool = False, timeout_ms: int = 1000) -> bytes:
+    """Read a data identifier of an ECU and return its data.
+
+    Waits for the answer; handlers of the script run afterwards. response_id is
+    only needed for identifiers other than 7E0..7E7 and 18DAxxF1. The channel
+    must be able to transmit. Raises UdsError if the ECU refuses or does not
+    answer within timeout_ms ("response pending" extends the wait).
+    """
+
+def read_dtcs(status_mask: int = 0xFF, *, request_id: int = 0x7E0,
+              response_id: int | None = None, channel: str | None = None,
+              fd: bool = False, timeout_ms: int = 1000) -> list[tuple[int, int]]:
+    """Read the trouble codes of an ECU as a list of (code, status).
+
+    Only codes with one of the bits of status_mask in their status. The code
+    has 24 bits. See read_did for the other parameters and errors.
     """
 
 def on_canopen_pdo(*, node: int | None = None, index: int | None = None,

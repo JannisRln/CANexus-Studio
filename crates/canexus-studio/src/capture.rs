@@ -2636,6 +2636,10 @@ impl CaptureRuntime {
             let started = match request.action {
                 ScriptTxAction::Frame(frame) => engine.send_script(owner.channel, frame, now),
                 ScriptTxAction::Cyclic(cyclic) => engine.start_script_cyclic(owner, cyclic, now),
+                ScriptTxAction::Uds(request) => {
+                    engine.begin_script_uds(owner, request, now);
+                    Ok(())
+                }
             };
             if let Err(reason) = started {
                 engine.note(&format!(

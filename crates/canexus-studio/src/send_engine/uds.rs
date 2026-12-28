@@ -21,7 +21,7 @@ use std::{sync::Arc, time::Duration};
 /// Interval of the suppressed TesterPresent, below S3 of 5 s.
 pub(crate) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 /// Worker pass granularity while a request runs.
-const PASS: Duration = Duration::from_millis(2);
+pub(super) const PASS: Duration = Duration::from_millis(2);
 /// DID lengths and sessions remembered for one measurement.
 const LENGTH_LIMIT: usize = 512;
 const SESSION_LIMIT: usize = 32;
@@ -100,7 +100,7 @@ pub(super) struct Controller {
     dirty: bool,
 }
 
-fn start(
+pub(super) fn start(
     scheduler: &mut TxScheduler,
     route: Route,
     frame: CanFrame,
@@ -117,6 +117,14 @@ fn start(
 impl Controller {
     pub(super) fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// Whether the panel waits for an answer to a request with this route.
+    pub(super) fn uses(&self, route: Route) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            let used = active.request.route();
+            (used.channel, used.request) == (route.channel, route.request)
+        })
     }
 
     pub(super) fn take_dirty(&mut self) -> bool {
@@ -648,5 +656,104 @@ mod tests {
         let count = bench.keep_alives().len();
         bench.run(5000);
         assert_eq!(bench.keep_alives().len(), count);
+    }
+
+    use canexus_core::script_ipc::{uds_link, ScriptUds, UdsAnswer, UdsWait};
+
+    fn ask(bench: &mut Bench, request: uds::Request) -> UdsWait {
+        let owner = crate::send_engine::tests::script_owner(route().channel.get());
+        let (wait, reply) = uds_link();
+        let request = ScriptUds {
+            request_id: route().request,
+            response_id: route().response,
+            fd: false,
+            request,
+            timeout: ms(100),
+            reply,
+        };
+        bench.engine.begin_script_uds(owner, request, ms(bench.now));
+        wait
+    }
+
+    fn failure(wait: &UdsWait) -> String {
+        match wait.wait(Duration::ZERO) {
+            Some(UdsAnswer::Failed(text)) => text,
+            answer => panic!("{answer:?}"),
+        }
+    }
+
+    #[test]
+    fn a_script_reads_an_ecu_without_touching_the_panel() {
+        let mut bench = Bench::armed();
+        let wait = ask(&mut bench, read(&[0xf190]));
+        assert!(bench.engine.has_script_jobs());
+        bench.run(100);
+        let Some(UdsAnswer::Response(response)) = wait.wait(Duration::ZERO) else {
+            panic!("no answer");
+        };
+        assert_eq!(response[..3], [0x62, 0xf1, 0x90]);
+        assert_eq!(response.len(), 20);
+        assert!(!bench.engine.has_script_jobs());
+        assert_eq!(bench.engine.uds_status().phase, Phase::Idle);
+        // A negative answer is an answer too.
+        let wait = ask(&mut bench, read(&[0x1234]));
+        bench.run(50);
+        assert_eq!(
+            wait.wait(Duration::ZERO),
+            Some(UdsAnswer::Response(vec![0x7f, 0x22, 0x31]))
+        );
+    }
+
+    #[test]
+    fn a_state_changing_request_of_a_script_is_never_sent() {
+        let mut bench = Bench::armed();
+        let wait = ask(
+            &mut bench,
+            uds::Request::WriteDataByIdentifier {
+                did: 0xf190,
+                data: vec![1],
+            },
+        );
+        bench.run(20);
+        assert!(failure(&wait).contains("NotAuthorized"));
+        assert!(bench.sent.is_empty());
+    }
+
+    #[test]
+    fn script_and_panel_do_not_ask_one_ecu_at_the_same_time() {
+        let mut bench = Bench::armed();
+        let first = ask(&mut bench, read(&[0xf190]));
+        assert!(failure(&ask(&mut bench, read(&[0xf190]))).contains("still running"));
+        bench.begin(7, read(&[0xf190]), Authorization::read_only());
+        assert!(
+            matches!(&bench.engine.uds_status().phase, Phase::Refused(text) if text.contains("script"))
+        );
+        bench.run(100);
+        assert!(matches!(
+            first.wait(Duration::ZERO),
+            Some(UdsAnswer::Response(_))
+        ));
+        bench.begin(8, read(&[0xf190]), Authorization::read_only());
+        assert!(failure(&ask(&mut bench, read(&[0xf190]))).contains("still running"));
+        bench.run(100);
+        assert!(bench.report().result.is_ok());
+    }
+
+    #[test]
+    fn a_request_ends_with_the_approval_of_its_script_and_with_stop_all() {
+        let mut bench = Bench::armed();
+        let wait = ask(&mut bench, read(&[0xf190]));
+        bench.engine.reconcile_scripts(|_| true, ms(bench.now));
+        assert_eq!(wait.wait(Duration::ZERO), None);
+        bench.engine.reconcile_scripts(|_| false, ms(bench.now));
+        assert_eq!(wait.wait(Duration::ZERO), Some(UdsAnswer::Stopped));
+        let wait = ask(&mut bench, read(&[0xf190]));
+        bench.engine.apply(TxCommand::StopAll, ms(bench.now));
+        assert_eq!(wait.wait(Duration::ZERO), Some(UdsAnswer::Stopped));
+        bench.run(20);
+        assert!(bench.sent.is_empty());
+
+        let mut bench = Bench::new();
+        assert!(failure(&ask(&mut bench, read(&[0xf190]))).contains("not active"));
     }
 }

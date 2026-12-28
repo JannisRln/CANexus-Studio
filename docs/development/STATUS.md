@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — Scripts read ECUs (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f1ecb61c`; PR opened with this change. Owned scope: `script_ipc/uds.rs`, `send_engine/script_uds.rs`, script SDK. REQ-SCR-005, REQ-DIAG-006, DEV-DEC-116.
+- Implemented: `canexus.read_did` and `canexus.read_dtcs` ask an ECU over ISO-TP and return the data; `canexus.UdsError` tells a refusal from a missing answer. Only reading services, under the transmit approval of the script. The editor stub describes the SDO and PDO events.
+- Tests: positive, negative and missing answer; a state-changing request is not sent; script and panel on one ECU; end of the approval and Stop all; a real script against the simulated ECU in a virtual measurement.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3459 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.
+- Remaining: state-changing services with their own consent (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real ECUs; native Windows check.
+
 ## DEV-042 — PDO values for scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `21f4c945`; PR opened with this change. Owned scope: `script_ipc/pdo.rs`, script SDK, `ScriptChannels` and `CanopenSources::loaded` in Studio. REQ-SCR-005, DEV-DEC-115.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `21f4c945`; PR #622, merged as `f1ecb61c` with 15 of 15 checks passed on `2ab05036`, including both native desktop jobs. Owned scope: `script_ipc/pdo.rs`, script SDK, `ScriptChannels` and `CanopenSources::loaded` in Studio. REQ-SCR-005, DEV-DEC-115.
 - Implemented: `canexus.on_canopen_pdo` calls a handler with each value of an object in a PDO, by the EDS or DCF assigned in the CANopen Network Explorer. The values come with the CAN frames of the script. Scripts that start with the measurement wait for the descriptions.
 - Tests: selection by node and object, several channels, a frame that does not fit, two PDOs with one identifier, limits; a real script in a virtual measurement with a loaded EDS.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3453 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.

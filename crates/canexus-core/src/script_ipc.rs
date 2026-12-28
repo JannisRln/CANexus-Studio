@@ -9,6 +9,7 @@ mod modules;
 mod pdo;
 mod status;
 mod transmit;
+mod uds;
 pub(crate) mod values;
 
 use crate::app_service::{
@@ -51,6 +52,7 @@ pub use cyclic::{
 pub use load::{ScriptCallbacks, ScriptLoad, ScriptQueue};
 pub use status::ScriptStatus;
 pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
+pub use uds::{uds_link, ScriptUds, UdsAnswer, UdsReply, UdsWait};
 
 /// Internal IPC revision; independent of the application service revision.
 pub const IPC_VERSION: u16 = 1;
@@ -328,6 +330,8 @@ pub(super) struct Binding {
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
     cyclic: Mutex<cyclic::CyclicJobs>,
+    /// Diagnostic request the script waits for.
+    uds: Mutex<uds::Waiting>,
     status: Option<Arc<ScriptStatus>>,
     load: load::LoadMeter,
     /// Measured values the event loop of the script listens to.
@@ -463,6 +467,7 @@ impl Binding {
             queue_batches,
             transmit: access.transmit,
             cyclic: Mutex::default(),
+            uds: Mutex::default(),
             status: access.status,
             load: load::LoadMeter::default(),
             watched: Mutex::default(),
@@ -1126,6 +1131,17 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.stop_cyclic(&params)?;
                 Ok(json!({}))
+            }
+            "uds_read" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.start_uds(&params)?;
+                Ok(json!({}))
+            }
+            "uds_answer" => {
+                serde_json::from_value::<EmptyParams>(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                self.poll_uds()
             }
             "cyclic_state" => {
                 let params =

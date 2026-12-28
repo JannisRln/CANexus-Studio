@@ -35,6 +35,63 @@ def frame(can_id=0x123, extended=False, direction="rx"):
     return {"can_id": can_id, "extended": extended, "direction": direction}
 
 
+class UdsReadTests(unittest.TestCase):
+    """Reading requests as the worker hands them to the host."""
+
+    def setUp(self):
+        names = {"_channel_params", "ScriptApiError", "UdsError", "_uds_read", "read_did",
+                 "read_dtcs"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        self.calls = []
+        self.answers = []
+
+        def call(method, params):
+            self.calls.append((method, params))
+            return self.answers.pop(0) if method == "uds_answer" else {}
+
+        self.sdk = {"_ERROR_HINTS": {}, "_call": call}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), self.sdk)
+
+    def positive(self, *response):
+        return {"done": True, "response": list(response), "nrc": None, "error": None}
+
+    def test_waits_for_the_answer_and_returns_the_data(self):
+        self.answers = [{"done": False}, self.positive(0x62, 0xF1, 0x90, 1, 2)]
+        self.assertEqual(self.sdk["read_did"](0xF190), b"\x01\x02")
+        self.assertEqual(self.calls[0], ("uds_read", {
+            "channel": None, "request_id": 0x7E0, "response_id": 0x7E8, "extended": False,
+            "fd": False, "read": {"did": 0xF190}, "timeout_ms": 1000}))
+        self.answers = [self.positive(0x59, 2, 0xFF, 1, 2, 3, 9, 0, 0, 4, 8)]
+        self.assertEqual(self.sdk["read_dtcs"](8), [(0x010203, 9), (4, 8)])
+        self.assertEqual(self.calls[-2][1]["read"], {"dtcs": 8})
+        self.answers = [self.positive(0x59, 2, 0xFF)]
+        self.assertEqual(self.sdk["read_dtcs"](), [])
+
+    def test_answer_identifier_follows_the_usual_pairs(self):
+        self.answers = [self.positive(0x62, 0, 1)] * 2
+        self.sdk["read_did"](1, request_id=0x18DA10F1, channel="CAN1")
+        sent = self.calls[0][1]
+        self.assertEqual((sent["response_id"], sent["extended"], sent["channel"]),
+                         (0x18DAF110, True, "CAN1"))
+        self.sdk["read_did"](1, request_id=0x700, response_id=0x708)
+        self.assertEqual(self.calls[2][1]["response_id"], 0x708)
+        for wrong in ({"request_id": 0x700}, {"did": 0x10000}, {"timeout_ms": 0},
+                      {"response_id": -1}, {"request_id": 0x20000000}):
+            with self.assertRaises(ValueError):
+                self.sdk["read_did"](**{"did": 1, **wrong})
+
+    def test_a_refusal_and_a_missing_answer_are_errors(self):
+        self.answers = [{"done": True, "response": [0x7F, 0x22, 0x31], "nrc": 0x31,
+                         "error": "RequestOutOfRange"},
+                        {"done": True, "failed": "The ECU did not answer in time"}]
+        for nrc, code in ((0x31, "uds_refused"), (None, "uds_failed")):
+            with self.assertRaises(self.sdk["ScriptApiError"]) as raised:
+                self.sdk["read_did"](1)
+            self.assertIsInstance(raised.exception, self.sdk["UdsError"])
+            self.assertEqual((raised.exception.nrc, raised.exception.code), (nrc, code))
+
+
 class LoadObserverTests(unittest.TestCase):
     """Times of the handlers that the worker reports to the host."""
 

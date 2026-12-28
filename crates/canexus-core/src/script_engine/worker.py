@@ -50,6 +50,7 @@ _ERROR_HINTS = {
     "unknown_object": "no EDS or DCF assigned in the CANopen Network Explorer maps "
                       "such an object to a PDO",
     "too_many_objects": "too many objects match; add node=..., index=... or subindex=...",
+    "uds_busy": "the script already waits for the answer of an ECU",
     "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
@@ -543,6 +544,79 @@ def send_signals_cyclic(can_id, signals, *, period_ms, count=None, delay_ms=0,
     if not isinstance(signals, dict):
         raise ValueError("signals must be a dict with 1..64 values")
     return _start_cyclic(params, signals, period_ms, count, delay_ms)
+
+
+class UdsError(ScriptApiError):
+    """An ECU refused a diagnostic request or gave no usable answer.
+
+    nrc is the negative response code, or None without an answer.
+    """
+
+    def __init__(self, text, nrc=None):
+        RuntimeError.__init__(self, text)
+        self.code = "uds_failed" if nrc is None else "uds_refused"
+        self.nrc = nrc
+
+
+def _uds_read(read, request_id, response_id, channel, fd, timeout_ms):
+    if type(request_id) is not int or not 0 <= request_id <= 0x1FFFFFFF:
+        raise ValueError("request_id must be a CAN identifier")
+    if response_id is None:
+        if 0x7E0 <= request_id <= 0x7E7:
+            response_id = request_id + 8
+        elif request_id & 0x1FFF00FF == 0x18DA00F1:
+            response_id = 0x18DAF100 | request_id >> 8 & 0xFF
+        else:
+            raise ValueError("this request_id needs a response_id")
+    if type(response_id) is not int or not 0 <= response_id <= 0x1FFFFFFF:
+        raise ValueError("response_id must be a CAN identifier")
+    if type(fd) is not bool:
+        raise TypeError("fd must be bool")
+    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:
+        raise ValueError("timeout_ms must be 1..60000")
+    _call("uds_read", {
+        "channel": _channel_params(channel).get("channel"),
+        "request_id": request_id, "response_id": response_id,
+        "extended": max(request_id, response_id) > 0x7FF, "fd": fd,
+        "read": read, "timeout_ms": timeout_ms})
+    while True:
+        answer = _call("uds_answer", {})
+        if answer["done"]:
+            break
+    if "failed" in answer:
+        raise UdsError(answer["failed"])
+    if answer["nrc"] is not None:
+        raise UdsError(f"the ECU refused: {answer['nrc']:02X} {answer['error']}", answer["nrc"])
+    return bytes(answer["response"])
+
+
+def read_did(did, *, request_id=0x7E0, response_id=None, channel=None, fd=False,
+             timeout_ms=1000):
+    """Read a data identifier of an ECU and return its data as bytes.
+
+    Waits for the answer; handlers of the script run afterwards. response_id
+    is only needed for identifiers other than 7E0..7E7 and 18DAxxF1. The
+    channel must be able to transmit. Raises UdsError if the ECU refuses or
+    does not answer within timeout_ms ("response pending" extends the wait).
+    """
+    if type(did) is not int or not 0 <= did <= 0xFFFF:
+        raise ValueError("did must be 0..0xFFFF")
+    return _uds_read({"did": did}, request_id, response_id, channel, fd, timeout_ms)[3:]
+
+
+def read_dtcs(status_mask=0xFF, *, request_id=0x7E0, response_id=None, channel=None,
+              fd=False, timeout_ms=1000):
+    """Read the trouble codes of an ECU as a list of (code, status).
+
+    Only codes with one of the bits of status_mask in their status. The code
+    has 24 bits. See read_did for the other parameters and errors.
+    """
+    if type(status_mask) is not int or not 0 <= status_mask <= 0xFF:
+        raise ValueError("status_mask must be 0..0xFF")
+    records = _uds_read({"dtcs": status_mask}, request_id, response_id, channel, fd,
+                        timeout_ms)[3:]
+    return [(int.from_bytes(records[i:i + 3], "big"), records[i + 3])
+            for i in range(0, len(records), 4)]
 
 
 def trace(limit=64, *, after=None):
@@ -1824,6 +1898,9 @@ sdk.send_signals = send_signals
 sdk.send_cyclic = send_cyclic
 sdk.send_signals_cyclic = send_signals_cyclic
 sdk.CyclicMessage = CyclicMessage
+sdk.UdsError = UdsError
+sdk.read_did = read_did
+sdk.read_dtcs = read_dtcs
 sdk.trace = trace
 sdk.channels = channels
 sdk.values = values
