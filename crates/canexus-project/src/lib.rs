@@ -21,6 +21,8 @@ pub mod generator_sequence;
 mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
+#[cfg(any(test, feature = "merge-test"))]
+pub mod merge_test;
 pub mod objects;
 mod page_order;
 mod page_storage;

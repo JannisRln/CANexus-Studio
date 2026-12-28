@@ -21,11 +21,12 @@ use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    DiagnosticCode, FileRevision, LoadedProject, ManifestWatch, ProjectDbcConfiguration,
-    ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange,
-    ResourceKind, ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
-    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
-    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    DiagnosticCode, FileRevision, LoadedProject, ManifestWatch, PersonalView,
+    ProjectDbcConfiguration, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
+    ResolvedResource, ResourceChange, ResourceKind, ResourceRevision, ResourceStatus,
+    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
+    WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
+    MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -120,7 +121,25 @@ type OpenedProject = (
     Option<String>,
     Result<Vec<RecentProject>, String>,
     Option<Discovered>,
+    PersonalView,
 );
+
+/// Finishes the outstanding writes of the personal view, on a worker.
+type PersonalFlush = Box<dyn FnOnce() -> Option<String> + Send>;
+
+/// Rest after the last change of the personal view before it is written.
+const PERSONAL_DELAY: Duration = Duration::from_millis(300);
+
+struct PersonalSave {
+    view: PersonalView,
+    receiver: mpsc::Receiver<Result<(), String>>,
+}
+
+/// Folder of the user profile for the personal view of projects whose own
+/// folder is read-only.
+fn personal_profile(navigation_dir: Option<&Path>) -> Option<PathBuf> {
+    Some(navigation_dir?.with_file_name("project-personal"))
+}
 
 struct CreateRequest {
     name: String,
@@ -164,6 +183,7 @@ impl ProjectJob {
         path: &str,
         navigation_dir: Option<PathBuf>,
         recent_store: Option<PathBuf>,
+        flush: Option<PersonalFlush>,
     ) -> Result<Self, String> {
         if path.len() > MAX_PATH_BYTES {
             return Err("Project path is too long".to_owned());
@@ -173,6 +193,7 @@ impl ProjectJob {
             navigation_dir,
             recent_store,
             None,
+            flush,
         ))
     }
 
@@ -181,6 +202,7 @@ impl ProjectJob {
         navigation_dir: Option<PathBuf>,
         recent_store: Option<PathBuf>,
         create: Option<CreateRequest>,
+        flush: Option<PersonalFlush>,
     ) -> Self {
         let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -189,6 +211,8 @@ impl ProjectJob {
             .name("project-load".into())
             .spawn(move || {
                 let mut folder_note = None;
+                // The same project may be opened again.
+                let flush_note = flush.and_then(|flush| flush());
                 let (candidate, assignments, discovery, mapping_store) = match create {
                     Some(request) => {
                         // Discovery is read-only and stays on the project worker.
@@ -264,7 +288,17 @@ impl ProjectJob {
                                 assignments.len()
                             ))
                         };
-                        for note in [mapping_note, folder_note].into_iter().flatten() {
+                        let (personal, problems) = PersonalView::load(
+                            &file,
+                            personal_profile(navigation_dir.as_deref()).as_deref(),
+                        );
+                        let personal_note = (!problems.is_empty()).then(|| {
+                            format!("The project default is shown: {}.", problems.join("; "))
+                        });
+                        for note in [mapping_note, folder_note, flush_note, personal_note]
+                            .into_iter()
+                            .flatten()
+                        {
                             warning = Some(match warning {
                                 Some(previous) => format!("{previous} {note}"),
                                 None => note,
@@ -275,7 +309,9 @@ impl ProjectJob {
                             &file,
                             &project.definition.name,
                         );
-                        Ok((project, editor, navigation, warning, recent, discovery))
+                        Ok((
+ project, editor, navigation, warning, recent, discovery, personal,
+))
                     });
                 let _ = sender.send(result);
             });
@@ -421,6 +457,13 @@ pub struct ProjectUi {
     navigation: Option<Navigation>,
     navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
     navigation_pending: Option<(PathBuf, Navigation)>,
+    /// What differs from the project default for this person.
+    personal: PersonalView,
+    /// Last view that was read or written without an error.
+    personal_stored: PersonalView,
+    personal_save: Option<PersonalSave>,
+    /// Time of the next write.
+    personal_due: Option<Instant>,
     channel_draft: ChannelDefinitions,
     channel_history: ChannelHistory,
     new_channel_name: String,
@@ -508,6 +551,10 @@ impl ProjectUi {
             navigation: None,
             navigation_save: None,
             navigation_pending: None,
+            personal: PersonalView::default(),
+            personal_stored: PersonalView::default(),
+            personal_save: None,
+            personal_due: None,
             channel_draft: BTreeMap::new(),
             channel_history: ChannelHistory::default(),
             new_channel_name: String::new(),
@@ -1131,11 +1178,14 @@ impl ProjectUi {
         }
         let project = self.open.as_ref().ok_or("No project is open")?;
         self.error = None;
+        let file = project.instance.project_file().to_path_buf();
+        let flush = self.personal_flush();
         self.job = Some(ProjectJob::start_path(
-            project.instance.project_file().to_path_buf(),
+            file,
             self.navigation_dir.clone(),
             self.recent.store.clone(),
             None,
+            flush,
         ));
         Ok(())
     }
@@ -1419,6 +1469,97 @@ impl ProjectUi {
         self.start_navigation_save();
     }
 
+    pub(crate) fn personal(&self) -> &PersonalView {
+        &self.personal
+    }
+
+    /// Whether changes of the personal view are not on disk yet.
+    pub(crate) fn personal_busy(&self) -> bool {
+        self.personal_save.is_some() || self.personal_due.is_some()
+    }
+
+    /// Keeps the personal view of the open project, without a save command.
+    pub(crate) fn queue_personal(&mut self, view: &PersonalView) {
+        if self.open.is_some() && self.personal != *view {
+            self.personal.clone_from(view);
+            self.personal_due = Some(Instant::now() + PERSONAL_DELAY);
+        }
+    }
+
+    fn start_personal_save(&mut self, write: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let spawned = thread::Builder::new()
+            .name("project-personal-view".into())
+            .spawn(move || {
+                let _ = sender.send(write());
+            });
+        match spawned {
+            Ok(_) => {
+                self.personal_save = Some(PersonalSave {
+                    view: self.personal.clone(),
+                    receiver,
+                });
+            }
+            Err(error) => {
+                self.workspace_message = Some(format!("Unable to save your view: {error}"));
+            }
+        }
+    }
+
+    /// The outstanding write of the personal view as one step.
+    fn personal_write(
+        &self,
+    ) -> Option<impl FnOnce() -> Result<(), String> + Send + 'static + use<>> {
+        let project = self.open.as_ref()?.instance.project_file().to_path_buf();
+        let profile = personal_profile(self.navigation_dir.as_deref());
+        let (view, stored) = (self.personal.clone(), self.personal_stored.clone());
+        Some(move || {
+            view.save(&project, profile.as_deref(), &stored)
+                .map_err(|error| format!("Unable to save your view: {error}"))
+        })
+    }
+
+    /// Hands running and outstanding writes over to the next worker, so that
+    /// opening a project again never reads an older view.
+    fn personal_flush(&mut self) -> Option<PersonalFlush> {
+        let running = self.personal_save.take();
+        let next = self.personal_due.take().and_then(|_| self.personal_write());
+        if running.is_none() && next.is_none() {
+            return None;
+        }
+        self.personal_stored.clone_from(&self.personal);
+        Some(Box::new(move || {
+            let first = running.and_then(|save| save.receiver.recv().ok()?.err());
+            next.and_then(|write| write().err()).or(first)
+        }))
+    }
+
+    fn poll_personal_save(&mut self) {
+        if let Some(save) = &self.personal_save {
+            match save.receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Ok(())) => self.personal_stored.clone_from(&save.view),
+                // The next change tries again.
+                Ok(Err(error)) => self.workspace_message = Some(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workspace_message =
+                        Some("Unable to save your view: worker stopped".into());
+                }
+            }
+            self.personal_save = None;
+        }
+        if self.personal_due.is_some_and(|due| due <= Instant::now()) {
+            self.personal_due = None;
+            if let Some(write) = self.personal_write() {
+                self.start_personal_save(write);
+            }
+        }
+    }
+
+    pub(crate) fn workspace_merge_pending(&self) -> bool {
+        self.workspace_merge_pending
+    }
+
     pub(crate) fn take_workspace_merge(&mut self) -> Option<WorkspaceMerge> {
         self.workspace_merge.take()
     }
@@ -1573,7 +1714,13 @@ impl ProjectUi {
         if self.navigation_busy() {
             return;
         }
-        match ProjectJob::start(path, self.navigation_dir.clone(), self.recent.store.clone()) {
+        let flush = self.personal_flush();
+        match ProjectJob::start(
+            path,
+            self.navigation_dir.clone(),
+            self.recent.store.clone(),
+            flush,
+        ) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error),
         }
@@ -1614,6 +1761,7 @@ impl ProjectUi {
             return;
         }
         self.error = None;
+        let flush = self.personal_flush();
         self.job = Some(ProjectJob::start_path(
             PathBuf::from(directory),
             self.navigation_dir.clone(),
@@ -1626,6 +1774,7 @@ impl ProjectUi {
                     .create_folders
                     .then(|| self.folder_registrations.clone()),
             }),
+            flush,
         ));
     }
 
@@ -1647,11 +1796,14 @@ impl ProjectUi {
         }
         if let Some(project) = &self.open {
             self.error = None;
+            let file = project.instance.project_file().to_path_buf();
+            let flush = self.personal_flush();
             self.job = Some(ProjectJob::start_path(
-                project.instance.project_file().to_path_buf(),
+                file,
                 self.navigation_dir.clone(),
                 self.recent.store.clone(),
                 None,
+                flush,
             ));
         }
     }
@@ -1681,8 +1833,12 @@ impl ProjectUi {
         self.poll_database_reload();
         self.stage_script_references();
         self.poll_navigation_save();
+        self.poll_personal_save();
         if self.close_pending {
             self.close_pending = false;
+            if let Some(flush) = self.personal_flush() {
+                self.start_personal_save(move || flush().map_or(Ok(()), Err));
+            }
             self.scripts.get_mut().set_project(None);
             self.symbol_draft = None;
             self.symbol_generation = self.symbol_generation.wrapping_add(1);
@@ -1707,6 +1863,8 @@ impl ProjectUi {
             self.save_reload_required = false;
             self.save_status = StatusKind::Neutral;
             self.navigation = None;
+            self.personal = PersonalView::default();
+            self.personal_stored = PersonalView::default();
             self.channel_draft.clear();
             self.channel_history = ChannelHistory::default();
             self.new_channel_name.clear();
@@ -1732,7 +1890,7 @@ impl ProjectUi {
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
             match result {
-                Ok((project, editor, navigation, warning, recent, discovery)) => {
+                Ok((project, editor, navigation, warning, recent, discovery, personal)) => {
                     self.initial_discovery = discovery;
                     self.recent.opened(
                         recent,
@@ -1750,6 +1908,9 @@ impl ProjectUi {
                     self.save_files.clear();
                     self.workspace_message = warning;
                     self.navigation = navigation;
+                    self.personal = personal.clone();
+                    self.personal_stored = personal;
+                    self.personal_due = None;
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
                     self.save_recovery_required = false;

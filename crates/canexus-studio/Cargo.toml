@@ -46,3 +46,5 @@ eframe = { version = "=0.37.0", default-features = false, features = ["accesskit
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
 wgpu = { version = "30.0", default-features = false, features = ["dx12"] }
 
+[dev-dependencies]
+canexus-project = { path = "../canexus-project", features = ["merge-test"] }

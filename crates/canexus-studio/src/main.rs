@@ -7434,6 +7434,9 @@ impl App {
             exists
         });
         for (panel, view) in views.extras {
+            // A view that was reset or merged replaces the settings shown.
+            self.extra_traces
+                .retain(|other, trace| *other != panel || trace.settings() == view);
             self.extra_traces.entry(panel).or_insert_with(|| {
                 extra_trace::ExtraTrace::new(view, Rc::clone(&self.trace.bookmarks))
             });
@@ -7500,6 +7503,13 @@ impl App {
                     Some((self.layout.clone(), self.current_workspace_views()));
             }
             self.project_pages = None;
+            let personal = self.project.personal().clone();
+            let model = model.map(|model| {
+                let contracts = project_pages::Contracts {
+                    directory: &directory,
+                };
+                personal.apply(&model, &contracts)
+            });
             let opened = if let Some(navigation) = self.project.navigation() {
                 let model = model.map(|model| navigation.apply(&model));
                 project_pages::ProjectPages::open_with_windows(
@@ -7511,7 +7521,8 @@ impl App {
                 project_pages::ProjectPages::open(model, directory)
             };
             match opened {
-                Ok((pages, layout, views)) => {
+                Ok((mut pages, layout, views)) => {
+                    pages.set_personal(personal);
                     self.project_pages = Some(pages);
                     self.install_workspace_page(layout, views, false);
                     // The title and the pages show it; no lasting message.
@@ -7643,15 +7654,21 @@ impl App {
             self.layout_message = Some(format!("Unable to validate project layout: {error}"));
             return true;
         }
+        // Until merged edits of someone else are shown, comparing would take
+        // the difference to them for a personal view.
+        if self.project.workspace_merge_pending() {
+            return true;
+        }
+        let Some(pages) = &mut self.project_pages else {
+            return self.project.configuration_dirty();
+        };
         let saved = self
             .project
             .open_project()
             .and_then(|project| project.definition.workspace.as_ref());
-        self.project.configuration_dirty()
-            || self
-                .project_pages
-                .as_ref()
-                .is_some_and(|pages| pages.dirty(saved))
+        let dirty = pages.dirty(saved);
+        self.project.queue_personal(pages.personal());
+        dirty || self.project.configuration_dirty()
     }
 
     fn save_project_workspace(&mut self) {
@@ -7659,13 +7676,24 @@ impl App {
             self.layout_message = Some(reason.into());
             return;
         }
+        self.request_page_save(project_pages::ProjectPages::project_model);
+    }
+
+    /// Saves the project with the pages that `model` selects.
+    fn request_page_save(
+        &mut self,
+        model: impl FnOnce(
+            &project_pages::ProjectPages,
+        ) -> Result<Option<canexus_project::WorkspaceDefinition>, String>,
+    ) {
+        // Divides the project from the personal view of its pages.
+        self.project_workspace_dirty();
         let result = self.sync_project_page().and_then(|()| {
             let pages = self
                 .project_pages
                 .as_ref()
                 .ok_or("Project workspace unavailable")?;
-            let model = pages.has_pages().then(|| pages.model().clone());
-            self.project.request_project_save(model)
+            self.project.request_project_save(model(pages)?)
         });
         self.layout_message = match result {
             Ok(()) => None,
@@ -7724,6 +7752,16 @@ impl App {
                 Some("Wait for the current layout save before editing pages.".into());
             return;
         }
+        if let project_pages::PageAction::PublishView(page) = &action {
+            self.request_page_save(|pages| pages.published_model(page));
+            return;
+        }
+        if matches!(
+            action,
+            project_pages::PageAction::ResetPage(_) | project_pages::PageAction::ResetWidget(_)
+        ) {
+            self.project_workspace_dirty();
+        }
         let result = self.sync_project_page().and_then(|()| {
             let pages = self
                 .project_pages
@@ -7740,8 +7778,11 @@ impl App {
                 project_pages::PageAction::J1939Diagnostics(source, open) => {
                     pages.open_j1939_diagnostics(&source, &open)
                 }
-                project_pages::PageAction::Dialog(_) => {
-                    Err("Widget dialogs do not change the workspace".into())
+                project_pages::PageAction::ResetPage(page) => pages.reset_page(&page),
+                project_pages::PageAction::ResetWidget(widget) => pages.reset_widget(&widget),
+                project_pages::PageAction::Dialog(_)
+                | project_pages::PageAction::PublishView(_) => {
+                    Err("This action does not change the workspace".into())
                 }
             }
         });
@@ -7771,7 +7812,9 @@ impl App {
             return;
         }
         let dirty = self.project_workspace_dirty();
-        let busy = self.project.workspace_busy() || self.project.navigation_busy();
+        let busy = self.project.workspace_busy()
+            || self.project.navigation_busy()
+            || self.project.personal_busy();
         if closing && (dirty || busy) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.workspace_exit_pending = true;
@@ -9959,7 +10002,8 @@ impl eframe::App for App {
             || self.workspace_allow_close
             || (!self.project_workspace_dirty()
                 && !self.project.workspace_busy()
-                && !self.project.navigation_busy());
+                && !self.project.navigation_busy()
+                && !self.project.personal_busy());
         if craft_next_host::close_guard(ctx, allow_close) {
             self.workspace_exit_pending = true;
             ctx.request_repaint();
@@ -10060,6 +10104,9 @@ impl eframe::App for App {
         } else {
             false
         };
+        if self.project.personal_busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         // Frames of a deleted generator widget or page must not stay on the bus.
         let live_tx = self.capture.as_ref().map(Capture::tx);
         let pages = self.project_pages.as_ref();
@@ -10177,7 +10224,7 @@ impl eframe::App for App {
             if self.sync_project_page().is_ok()
                 && self
                     .project_pages
-                    .as_ref()
+                    .as_mut()
                     .is_some_and(|pages| !pages.dirty(submitted.as_ref()))
             {
                 if let Some(pages) = &mut self.project_pages {
@@ -10794,6 +10841,7 @@ impl eframe::App for App {
             let model = pages.model().clone();
             let namespace = pages.window_namespace();
             let placement = pages.windows().clone();
+            let personal = pages.personal_changes().clone();
             let busy = self.project.workspace_busy();
             let context = ui.ctx().clone();
             // A widget dialog opens in the window showing its widget's page.
@@ -10879,7 +10927,7 @@ impl eframe::App for App {
                             });
                         });
                         let command = egui::Panel::bottom("detached-pages").show(ui, |ui| {
-                            ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets, &sending)).inner
+                            ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &personal, &native_widgets, &sending)).inner
                         }).inner;
                         let command = menu_command.or(command);
                         let mut chrome = None;
@@ -15773,6 +15821,113 @@ mod tests {
         // A real change still counts.
         app.execute_command(CommandId::ShowBusStatistics);
         assert!(app.project_workspace_dirty());
+    }
+
+    /// REQ-GIT-016, REQ-GIT-018.
+    #[test]
+    fn a_personal_view_is_kept_outside_the_project_until_it_becomes_the_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = demo_project::materialize(directory.path()).unwrap();
+        let folder = file.parent().unwrap();
+        let shared = folder.join("canexus/pages/main.toml");
+        let own = folder.join("canexus/local/pages/main.toml");
+        let settle = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let opened = app.project.poll().is_some();
+                if opened {
+                    app.install_open_project_workspace();
+                }
+                let dirty = app.project_workspace_dirty();
+                if !opened && !app.project.is_loading() && !app.project.personal_busy() {
+                    return dirty;
+                }
+                assert!(Instant::now() < deadline, "project operation timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let open = || {
+            let mut app = App::new_with_project_mode(false, None, true);
+            app.project = project_ui::ProjectUi::with_store_path(None);
+            app.project.request_open(&file.display().to_string());
+            assert!(!settle(&mut app));
+            app
+        };
+        let view = |app: &App| {
+            let model = app.project_pages.as_ref().unwrap().model();
+            let page = model.pages().iter().find(|page| page.id == "main").unwrap();
+            let trace = page
+                .widgets
+                .iter()
+                .find(|w| w.kind == "builtin.trace")
+                .unwrap();
+            (trace.clone(), page.minimized.clone())
+        };
+        let before = std::fs::read_to_string(&shared).unwrap();
+        let mut app = open();
+        assert!(!folder.join("canexus/local").exists());
+        let default = view(&app);
+        let hidden = {
+            let pages = app.project_pages.as_ref().unwrap();
+            let page = &pages.model().pages()[0];
+            page.widgets
+                .iter()
+                .find(|w| w.id != default.0.id)
+                .unwrap()
+                .id
+                .clone()
+        };
+        app.apply_page_command(canexus_project::WorkspaceCommand::MinimizeWidget {
+            widget: hidden.clone(),
+        });
+        for trace in app.extra_traces.values_mut() {
+            trace.trace_mut().controls.display.time_mode = TimeMode::Absolute;
+        }
+        assert!(!settle(&mut app), "a personal view is no unsaved change");
+        let changed = view(&app);
+        assert_eq!(changed.1, [hidden.clone()]);
+        assert_ne!(changed, default);
+        assert!(std::fs::read_to_string(&own).unwrap().contains("time_mode"));
+
+        // Saving the project saves only its own changes.
+        app.apply_page_command(canexus_project::WorkspaceCommand::RenameWidget {
+            widget: hidden.clone(),
+            title: "Renamed".into(),
+        });
+        assert!(settle(&mut app));
+        app.save_project_workspace();
+        assert!(!settle(&mut app));
+        let saved = std::fs::read_to_string(&shared).unwrap();
+        assert_eq!(saved.lines().count(), before.lines().count());
+        let different = saved.lines().zip(before.lines()).filter(|(a, b)| a != b);
+        assert_eq!(
+            different.map(|(a, _)| a).collect::<Vec<_>>(),
+            ["title = \"Renamed\""]
+        );
+        assert_eq!(view(&app), changed);
+
+        // The next start shows the same, also for unsaved project changes.
+        let mut app = open();
+        assert_eq!(view(&app), changed);
+        let widget = changed.0.id.clone();
+        app.apply_page_action(project_pages::PageAction::ResetWidget(widget));
+        assert!(!settle(&mut app));
+        assert_eq!(view(&app), (default.0.clone(), changed.1.clone()));
+
+        app.apply_page_action(project_pages::PageAction::PublishView("main".into()));
+        assert!(!settle(&mut app));
+        assert!(std::fs::read_to_string(&shared)
+            .unwrap()
+            .contains(&format!("minimized = [\"{hidden}\"]")));
+        assert!(!own.exists(), "the personal view is the default now");
+
+        app.apply_page_action(project_pages::PageAction::RestoreWidget(hidden.clone()));
+        assert!(!settle(&mut app));
+        assert!(own.exists() && view(&app).1.is_empty());
+        app.apply_page_action(project_pages::PageAction::ResetPage("main".into()));
+        assert!(!settle(&mut app));
+        assert_eq!(view(&app).1, [hidden]);
+        assert!(!own.exists());
     }
 
     #[test]

@@ -94,7 +94,9 @@ impl Navigation {
                 }
             }
         }
-        WorkspaceDefinition::new(active, pages).unwrap_or_else(|_| model.clone())
+        model
+            .replace_layout(active, pages)
+            .unwrap_or_else(|_| model.clone())
     }
 }
 

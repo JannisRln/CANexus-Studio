@@ -1,8 +1,8 @@
 # ADR-015 — Projects that several people can version
 
-**Date:** 2026-12-28 · **Status:** Proposed. Owner direction 2026-12-28: strategy before single measures; a shared default layout that a personal layout overrides, saved separately; personal data inside the project folder but not in Git; plugins must not bring conflicts back. The design below is the agent's proposal and awaits owner approval. Nothing in it is implemented.
+**Date:** 2026-12-28 · **Status:** Accepted by the owner 2026-12-28, including the [changes to accepted requirements](#changes-to-accepted-requirements) and stages 1 and 2 ([DEV-DEC-129](../development/DECISIONS.md)). Owner direction of the same day: strategy before single measures; a shared default layout that a personal layout overrides, saved separately; personal data inside the project folder but not in Git; plugins must not bring conflicts back.
 
-Extends [ADR-014](29-adr-014-modular-project-storage.md). The clauses it would change are listed under [Changes to accepted requirements](#changes-to-accepted-requirements).
+Extends [ADR-014](29-adr-014-modular-project-storage.md). The clauses it changes are listed under [Changes to accepted requirements](#changes-to-accepted-requirements).
 
 ## Problem
 
@@ -22,9 +22,9 @@ A page file mixes three things with different owners: content (which signals), a
 | Level | Holds | Place | Git |
 |---|---|---|---|
 | Project | ECUs, channels, DBC, limits, triggers, pages, widgets and their signals, default layout, default view | `canexus.toml`, `canexus/…` | yes |
-| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, folded areas, selected tab, personal pages | `canexus/local/` | no, ignores itself |
+| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, personal pages | `canexus/local/` | no, ignores itself |
 | Person on this computer | Text size, theme, density, shortcuts | user profile | no |
-| Computer | Hardware mapping, monitor positions, plugin trust, TX permission, credentials, caches | user profile | no |
+| Computer | Hardware mapping, selected page and tab, windows, monitor positions, plugin trust, TX permission, credentials, caches | user profile | no |
 
 The value shown is the first one found: personal, then selected layout profile, then project default, then default of the widget kind. The adaptation to the window comes last and is never stored.
 
@@ -66,7 +66,7 @@ order = 1000            # several widgets at one neighbour, outermost first
 ## Default and personal layout
 
 - Dragging, resizing, sorting and column widths change the personal level. They are kept at once, need no save and never show up in Git.
-- **Save layout as project default** is a separate action. It lists what will change for everybody.
+- **Save view as project default** in the page menu is a separate action. It lists what will change for everybody and then saves the project.
 - **Reset to project default** exists for a widget and for a page.
 - Adding or removing a widget and changing its signals are content and belong to **Save Project**. A new widget is saved with the place it has, so the author of a page does not have to publish its layout.
 - A page only for oneself is a personal page. Sharing it is explicit (REQ-GIT-013).
@@ -87,9 +87,9 @@ A large screen with large text has as little room as a small screen. One size co
 `canexus/local/` holds a `.gitignore` with `*`. Git then ignores the folder including that file, without a change to the `.gitignore` of the ECU project. Checked with Git: `status` and `add -A` do not list it, a branch switch and `stash -u` keep it, `git archive` leaves it out.
 
 - It is created with the first personal change. Opening a project still creates no file.
-- A new clone or worktree starts with the project default. **Take over from another checkout** copies the personal settings.
+- A new clone or worktree starts with the project default. Copying the folder `canexus/local` takes the personal settings over; an action for it is open.
 - `git clean -fdx` deletes it, also what is ignored. The user documentation has to say so.
-- If the project folder is read-only, or shared by several people on a network drive, the personal level goes to the user profile.
+- If the project folder is read-only, the personal level goes to the user profile. Several people on one writable network folder still share it; a choice for that case is open.
 - **Nothing with permission or safety meaning is read from it.** A project folder can come from someone else. Hardware mapping, plugin trust, TX permission and credentials stay in the user profile.
 - If its files were added to Git by force, the project check reports it.
 
@@ -168,7 +168,7 @@ The personal level has the largest effect. The difference in the last two lines 
 
 ## Changes to accepted requirements
 
-These need the approval of the owner together with this ADR.
+Approved by the owner together with this ADR. The first line applies with stage 3, the last one with stage 5.
 
 | Requirement | Change |
 |---|---|
@@ -178,21 +178,21 @@ These need the approval of the owner together with this ADR.
 | REQ-TRACE-068 | Column widths, sorting and active filters are personal with a project default |
 | REQ-PLG-013 | State serialization follows the contract above |
 
-New, Proposed:
+New:
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-GIT-016 | P0 | Proposed | Every setting declares its level. Personal changes never change a file that Git tracks. |
-| REQ-GIT-017 | P0 | Proposed | Any combination of individually valid project files opens. Missing or contradictory references have a defined, reported fallback. |
-| REQ-GIT-018 | P0 | Proposed | A page has a project default layout, saved by an explicit action, and a personal layout that stores only differences. |
-| REQ-GIT-019 | P1 | Proposed | A layout adapts to the available room in characters without storing the adaptation. |
-| REQ-GIT-020 | P0 | Proposed | Built-in widgets and plugins store state only through the declared contract and pass the shared merge test. |
-| REQ-GIT-021 | P1 | Proposed | CI measures the conflict rate of independent changes with real Git merges and fails above a set limit. |
-| REQ-GIT-022 | P2 | Proposed | An optional Git merge driver and a project check use the merge rules of the application. |
+| REQ-GIT-016 | P0 | Accepted | Every setting declares its level. Personal changes never change a file that Git tracks. |
+| REQ-GIT-017 | P0 | Accepted | Any combination of individually valid project files opens. Missing or contradictory references have a defined, reported fallback. |
+| REQ-GIT-018 | P0 | Accepted | A page has a project default layout, saved by an explicit action, and a personal layout that stores only differences. |
+| REQ-GIT-019 | P1 | Accepted | A layout adapts to the available room in characters without storing the adaptation. |
+| REQ-GIT-020 | P0 | Accepted | Built-in widgets and plugins store state only through the declared contract and pass the shared merge test. |
+| REQ-GIT-021 | P1 | Accepted | CI measures the conflict rate of independent changes with real Git merges and fails above a set limit. |
+| REQ-GIT-022 | P2 | Accepted | An optional Git merge driver and a project check use the merge rules of the application. |
 
 ## Stages
 
-Each stage is usable alone.
+Each stage is usable alone. The state of the work is in [STATUS](../development/STATUS.md).
 
 1. **Contract and measurement:** declarations for settings, the merge test for all built-in widgets, conflict limits in CI.
 2. **Personal level:** `canexus/local/`, separate default layout, reset. Largest effect on daily work.
