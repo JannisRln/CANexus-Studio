@@ -1,5 +1,5 @@
 //! Correlation is source-local and happens before view filtering or sorting.
-use crate::names::{echo, payload, Label, Stage};
+use crate::names::{echo, payload, suppressed, Label, Stage};
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, Observed, RawEventId},
@@ -10,6 +10,11 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
+
+/// Testers send it while they wait for the answer to another request.
+const KEEP_ALIVE: [u8; 2] = [sid::TESTER_PRESENT, SUPPRESS_POSITIVE_RESPONSE];
+/// How long an ECU may be silent after a request or "response pending".
+const WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Route {
@@ -71,6 +76,12 @@ impl Route {
         })
     }
 
+    /// Whether other ECUs get the same request.
+    fn is_shared(self) -> bool {
+        Self::all_ecus(self.channel, self.request.is_extended())
+            .is_some_and(|all| all.request == self.request)
+    }
+
     /// Whether this is a route from [`Self::all_ecus`].
     #[must_use]
     pub fn is_functional(self) -> bool {
@@ -111,7 +122,8 @@ impl Default for Catalog {
 pub struct Exchange {
     pub route: Route,
     pub request: Label,
-    pub result: Label,
+    /// `None` if no answer came.
+    pub result: Option<Label>,
     pub pending: u32,
     pub first_response_ns: Option<u64>,
     pub elapsed_ns: Option<u64>,
@@ -141,6 +153,11 @@ struct Outstanding {
     pending: u32,
     group: Group,
     last: EventTimestamp,
+    /// The ECU was asked not to confirm success.
+    suppressed: bool,
+    /// The ECU started a message since; it may be an answer this observer
+    /// does not recognize.
+    heard: bool,
 }
 impl Outstanding {
     /// `None` for a request whose answer could not be recognized.
@@ -157,14 +174,15 @@ impl Outstanding {
             pending: 0,
             group,
             last: event.timestamp,
+            suppressed: suppressed(data),
+            heard: false,
         })
     }
 
-    /// Whether an answer that starts now comes too late or from the past.
+    /// Whether an answer that starts at `first` comes too late.
     fn expired(&self, first: EventTimestamp, now: Duration) -> bool {
-        now.saturating_sub(self.since) >= Duration::from_secs(5)
-            || elapsed(self.last, first).is_some_and(|ns| ns >= 5_000_000_000)
-            || first.delta_ticks(self.last).is_some_and(|ticks| ticks < 0)
+        now.saturating_sub(self.since) >= WINDOW
+            || elapsed(self.last, first).is_some_and(|ns| u128::from(ns) >= WINDOW.as_nanos())
     }
 
     fn answered_by(&self, data: &[u8]) -> bool {
@@ -193,10 +211,40 @@ impl Group {
 #[derive(Default)]
 pub(crate) struct Tracker {
     outstanding: HashMap<Route, Outstanding>,
-    fragments: HashMap<Route, Group>,
+    /// Messages in progress, separately for requests and answers (`true`).
+    fragments: HashMap<(Route, bool), Group>,
     /// The last request to all ECUs per functional identifier, with the
     /// identifiers of those it was already opened for.
     everyone: HashMap<(ChannelId, CanId), (Outstanding, HashSet<CanId>)>,
+    unanswered: Vec<Finished>,
+}
+/// An exchange that is over, with the service and the request.
+pub(crate) struct Finished {
+    pub exchange: Exchange,
+    pub service: u8,
+    pub request: Option<Vec<u8>>,
+    /// Last frame of the answer or, without one, of the request.
+    pub timestamp: EventTimestamp,
+}
+impl Finished {
+    fn unanswered(route: Route, item: Outstanding) -> Self {
+        Self {
+            exchange: Exchange {
+                route,
+                request: item.request,
+                result: None,
+                pending: item.pending,
+                first_response_ns: item.first.and_then(|first| elapsed(item.start, first)),
+                elapsed_ns: None,
+                value: None,
+                frames: item.group.ids,
+                omitted: item.group.omitted,
+            },
+            service: item.sid,
+            request: item.data,
+            timestamp: item.start,
+        }
+    }
 }
 impl Tracker {
     pub fn clear(&mut self) {
@@ -204,36 +252,95 @@ impl Tracker {
         self.fragments.clear();
         self.everyone.clear();
     }
+    /// Requests that are over without an answer since the last call.
+    pub fn take_unanswered(&mut self) -> Vec<Finished> {
+        std::mem::take(&mut self.unanswered)
+    }
     /// Forgets the exchanges of an ECU whose frames cannot be followed.
     pub fn drop_route(&mut self, route: Route) {
-        self.restart(route);
+        self.outstanding.remove(&route);
+        self.fragments.remove(&(route, false));
+        self.fragments.remove(&(route, true));
         if let Some(functional) = route.functional() {
             self.join(functional);
             self.outstanding.remove(&functional);
         }
     }
-    /// A new request to one ECU replaces the one before.
-    pub fn restart(&mut self, route: Route) {
-        self.outstanding.remove(&route);
-        self.fragments.remove(&route);
+    /// Ends the wait for an answer to a request. Silence is a result only if
+    /// an answer was due and nothing from the ECU could have been one.
+    fn close(&mut self, route: Route) {
+        let Some(item) = self.outstanding.remove(&route) else {
+            return;
+        };
+        let due = item.pending > 0 || !(item.suppressed || route.is_shared());
+        if due && !item.heard {
+            self.unanswered.push(Finished::unanswered(route, item));
+        }
+    }
+    /// Ends the wait of all ECUs for a request with this identifier.
+    fn close_everyone(&mut self, key: (ChannelId, CanId)) {
+        let shared: Vec<_> = self
+            .outstanding
+            .keys()
+            .filter(|route| (route.channel, route.request) == key)
+            .copied()
+            .collect();
+        for route in shared {
+            self.close(route);
+        }
+        if let Some((item, joined)) = self.everyone.remove(&key) {
+            if joined.is_empty() && !item.heard && !item.suppressed {
+                let (channel, id) = key;
+                let route = Route {
+                    channel,
+                    request: id,
+                    response: id,
+                };
+                self.unanswered.push(Finished::unanswered(route, item));
+            }
+        }
+    }
+    /// Ends requests nobody reacted to for too long. Call it only when all
+    /// frames that arrived before `now` were observed.
+    pub fn expire(&mut self, now: Duration) {
+        let late = |item: &Outstanding| now.saturating_sub(item.since) >= WINDOW;
+        let everyone: Vec<_> = self
+            .everyone
+            .iter()
+            .filter_map(|(key, (item, _))| late(item).then_some(*key))
+            .collect();
+        for key in everyone {
+            // Those that asked for more time have a wait of their own.
+            if let Some((item, joined)) = self.everyone.remove(&key) {
+                if joined.is_empty() {
+                    self.everyone.insert(key, (item, joined));
+                    self.close_everyone(key);
+                }
+            }
+        }
+        let routes: Vec<_> = self
+            .outstanding
+            .iter()
+            .filter_map(|(route, item)| late(item).then_some(*route))
+            .collect();
+        for route in routes {
+            self.close(route);
+        }
     }
     /// A request to all ECUs of a channel (`7DF` or `18DB33F1`). Each one
     /// that answers completes an exchange of its own.
     pub fn functional(&mut self, event: &Observed<CanFrame>, data: &[u8], now: Duration) {
-        // Testers keep sessions alive with this while they wait for answers.
-        // It asks for none itself, so the request before stays open.
-        if data == [sid::TESTER_PRESENT, SUPPRESS_POSITIVE_RESPONSE] {
+        // It asks for no answer itself, so the request before stays open.
+        if data == KEEP_ALIVE {
             return;
         }
         let key = (event.channel, event.value.id());
-        self.outstanding
-            .retain(|route, _| (route.channel, route.request) != key);
+        self.close_everyone(key);
         let mut group = Group::default();
         group.push(event.id);
-        match Outstanding::new(event, data, now, group) {
-            Some(item) => self.everyone.insert(key, (item, HashSet::new())),
-            None => self.everyone.remove(&key),
-        };
+        if let Some(item) = Outstanding::new(event, data, now, group) {
+            self.everyone.insert(key, (item, HashSet::new()));
+        }
     }
     /// Opens the last request to all ECUs for the one of this route, once.
     fn join(&mut self, functional: Route) {
@@ -244,15 +351,45 @@ impl Tracker {
             }
         }
     }
-    pub fn frame(&mut self, route: Route, id: RawEventId, first: Option<RawEventId>) {
-        if first == Some(id) {
-            self.fragments.insert(route, Group::default());
+    /// Notes a frame of a route. `first` is the start of its message, absent
+    /// for flow control.
+    pub fn frame(
+        &mut self,
+        route: Route,
+        event: &Observed<CanFrame>,
+        first: Option<RawEventId>,
+        now: Duration,
+    ) {
+        let answer = event.value.id() == route.response;
+        // Flow control belongs to the message of the other side.
+        let key = (route, answer == first.is_some());
+        if first == Some(event.id) {
+            self.fragments.insert(key, Group::default());
         }
-        if let Some(group) = self.fragments.get_mut(&route) {
-            group.push(id);
+        if let Some(group) = self.fragments.get_mut(&key) {
+            group.push(event.id);
+        }
+        if !answer || first.is_none() {
+            return;
+        }
+        let starts = first == Some(event.id);
+        let functional = route.functional();
+        let physical = self.outstanding.contains_key(&route);
+        for route in [Some(route), functional].into_iter().flatten() {
+            if let Some(item) = self.outstanding.get_mut(&route) {
+                item.heard |= starts;
+                item.since = now;
+            }
+        }
+        if let Some(functional) = functional.filter(|_| !physical) {
+            let key = (functional.channel, functional.request);
+            if let Some((item, _)) = self.everyone.get_mut(&key) {
+                item.heard |= starts;
+                item.since = now;
+            }
         }
     }
-    /// The exchange an answer completes, with the service and the request.
+    /// The exchange an answer completes.
     pub fn complete(
         &mut self,
         route: Route,
@@ -261,11 +398,14 @@ impl Tracker {
         data: &[u8],
         now: Duration,
         catalog: &Catalog,
-    ) -> Option<(Exchange, u8, Option<Vec<u8>>)> {
-        let group = self.fragments.remove(&route)?;
+    ) -> Option<Finished> {
         let response = event.value.id() == route.response;
+        let group = self.fragments.remove(&(route, response))?;
         if !response {
-            self.restart(route);
+            if data == KEEP_ALIVE && self.outstanding.contains_key(&route) {
+                return None;
+            }
+            self.close(route);
             if let Some(item) = Outstanding::new(event, data, now, group) {
                 self.outstanding.insert(route, item);
             }
@@ -273,23 +413,16 @@ impl Tracker {
         }
         let label = payload(data, true, Stage::Complete)?;
         // An answer belongs to a request to this ECU before one to all.
-        let functional = route.functional();
-        if let Some(functional) = functional {
+        let route = if self.answers(route, first, data, now) {
+            route
+        } else {
+            let functional = route.functional()?;
             self.join(functional);
-        }
-        let route = [Some(route), functional]
-            .into_iter()
-            .flatten()
-            .find(|route| {
-                let Some(item) = self.outstanding.get(route) else {
-                    return false;
-                };
-                if item.expired(first, now) {
-                    self.outstanding.remove(route);
-                    return false;
-                }
-                item.answered_by(data)
-            })?;
+            if !self.answers(functional, first, data, now) {
+                return None;
+            }
+            functional
+        };
         let item = self.outstanding.get_mut(&route)?;
         let negative = data[0] == sid::NEGATIVE;
         for id in group.ids {
@@ -301,21 +434,43 @@ impl Tracker {
             item.pending = item.pending.saturating_add(1);
             item.since = now;
             item.last = event.timestamp;
+            // What was announced has to follow.
+            item.heard = false;
             return None;
         }
         let item = self.outstanding.remove(&route)?;
-        let exchange = Exchange {
-            route,
-            request: item.request,
-            result: label,
-            pending: item.pending,
-            first_response_ns: elapsed(item.start, item.first?),
-            elapsed_ns: elapsed(item.start, event.timestamp),
-            value: catalog.decode(data),
-            frames: item.group.ids,
-            omitted: item.group.omitted,
+        Some(Finished {
+            exchange: Exchange {
+                route,
+                request: item.request,
+                result: Some(label),
+                pending: item.pending,
+                first_response_ns: elapsed(item.start, item.first?),
+                elapsed_ns: elapsed(item.start, event.timestamp),
+                value: catalog.decode(data),
+                frames: item.group.ids,
+                omitted: item.group.omitted,
+            },
+            service: item.sid,
+            request: item.data,
+            timestamp: event.timestamp,
+        })
+    }
+    /// Whether an answer belongs to the open request of a route. One that
+    /// comes too late ends the request.
+    fn answers(&mut self, route: Route, first: EventTimestamp, data: &[u8], now: Duration) -> bool {
+        let Some(item) = self.outstanding.get(&route) else {
+            return false;
         };
-        Some((exchange, item.sid, item.data))
+        // The rest of an answer to a request before this one.
+        if first.delta_ticks(item.last).is_some_and(|ticks| ticks < 0) {
+            return false;
+        }
+        if item.expired(first, now) {
+            self.outstanding.remove(&route);
+            return false;
+        }
+        item.answered_by(data)
     }
 }
 impl Catalog {

@@ -101,7 +101,14 @@ with a low numeric value. This pair replaces the previous custom one.
 DID and DTC descriptions apply to subsequent replies in the current capture.
 A text DID accepts printable ASCII up to 64 bytes. VIN requires 17 bytes.
 
-The channel table shows the latest 64 of 256 completed exchanges. Select a
+A request without an answer is listed as **No answer**, 5 s after the request
+or with the next one to the same ECU. "Response pending" starts these 5 s again.
+It is not listed if the request asks for no answer (`3E 80`), if the ECU started
+any message since, because that could be an answer not recognized here, or if
+frames were lost. A request to all ECUs is listed if none of them reacts.
+`3E 80` does not end the wait for another answer.
+
+The channel table shows the latest 64 of 256 exchanges. Select a
 frame in Trace and expand UDS transaction in the Inspector to jump to a
 linked frame. Each exchange keeps at most 64 references including the last
 frame. The standalone segmented label cache still holds 4096 entries.
@@ -111,10 +118,11 @@ or user-defined main Trace columns are introduced.
 
 Correlation requires both sides in the ordered capture, including the
 request echo for a locally originated request. A new request supersedes
-the previous one on that route. SID and echoed parameters must match.
+the previous one on that route when it is complete. SID and echoed parameters must match.
 Multi-DID reads are not correlated. NRC 78 renews the five-second idle
 window. The time to the first response includes pending replies. Total
-time ends on the last response frame. Both use compatible capture clocks
+time ends on the last response frame. An answer may take longer than the window
+once it has started. Both use compatible capture clocks
 from the final request frame. A missing reply does not imply success.
 Capture loss and gaps invalidate pending associations. Replay keeps
 frame-level hints. Records on conventional identifiers remain heuristic.

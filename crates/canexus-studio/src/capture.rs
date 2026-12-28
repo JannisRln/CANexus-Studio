@@ -3403,6 +3403,10 @@ fn run(
                 transfers.log(),
             )?;
         }
+        // No frames wait for delivery, so silence is silence of the ECU.
+        if let Some(collector) = uds.as_mut().filter(|_| publish_at.is_none()) {
+            collector.tick(clock.elapsed());
+        }
         let canopen_now = clock.elapsed();
         if canopen.due(canopen_now) {
             canopen.tick(

@@ -682,8 +682,14 @@ def vin(exchange):
 - Recognized are all services of ISO 14229-1 on the identifiers 7E0–7EF and on the
   route chosen for a request in the Diagnostics panel. A request to all
   ECUs gives one event for each ECU that answers, with `request_id` 0x7DF or
-  0x18DB33F1. The 29-bit identifiers 18DAxxF1 and 18DAF1xx need no setup. A
-  request without an answer and exchanges with lost frames give no event.
+  0x18DB33F1. The 29-bit identifiers 18DAxxF1 and 18DAF1xx need no setup. Exchanges
+  with lost frames give no event.
+- `canexus.on_uds_unanswered` takes the same selection and is called for a request
+  without a final answer, 5 s after it or with the next one to the same ECU. The
+  event has the same fields; `response`, `nrc` and `duration_ns` are `None`,
+  `pending` tells whether the ECU asked for more time, and `timestamp_ns` is that
+  of the request. `response_id` is `None` if nobody reacted to a request to all
+  ECUs. Requests that ask for no answer are left out.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number
   it missed. Events of a replay are not delivered.

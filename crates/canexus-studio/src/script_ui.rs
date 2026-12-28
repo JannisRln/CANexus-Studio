@@ -2448,6 +2448,9 @@ def ask():
         canexus.send(0x7E0, requests.pop(0), channel="Body")
         if not requests:
             canexus.send(0x7DF, [2, 0x3E, 0], channel="Body")
+            canexus.send(0x7E3, [3, 0x22, 0xF1, 0x90], channel="Body")
+            canexus.send(0x7E3, [2, 0x3E, 0x80], channel="Body")
+            canexus.send(0x7E3, [2, 0x10, 0x83], channel="Body")
     if node:
         canexus.send(*node.pop(0), channel="Chassis")
 
@@ -2479,6 +2482,11 @@ def every(exchange):
 @canexus.on_uds(service=0x3E)
 def alive(exchange):
     canexus.write(f"{exchange['request_id']:03X} answered by {exchange['response_id']:03X}")
+
+@canexus.on_uds_unanswered(channel="Body")
+def silent(request):
+    assert request["response"] is None and request["duration_ns"] is None, request
+    canexus.write(f"{request['request_id']:03X} {request['name']} {request['request'].hex()} stays open")
 
 @canexus.on_uds(did=0x1234)
 def refused(exchange):
@@ -2568,6 +2576,7 @@ canexus.run()
             "SecurityAccess False True",
             "31 RequestOutOfRange",
             "7DF answered by 7E8",
+            "7E3 ReadDataByIdentifier 22f190 stays open",
             "node 5: None to boot_up",
             "4210 Device temperature 0102030405 Chassis",
             "node 5: boot_up to operational",

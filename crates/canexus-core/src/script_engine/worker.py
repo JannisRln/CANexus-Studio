@@ -1144,7 +1144,7 @@ class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
     # Handlers for events that protocol modules of the host report.
-    _MODULES = ("uds", "canopen_state", "canopen_emergency")
+    _MODULES = ("uds", "uds_unanswered", "canopen_state", "canopen_emergency")
     # Measures the handlers while a loop runs; None outside of a loop.
     observer = None
 
@@ -1298,12 +1298,19 @@ class _EventRegistry:
 
     def on_uds(self, *, service=None, did=None, channel=None):
         """Register a handler for answered diagnostic requests."""
+        return self._on_uds("uds", service, did, channel)
+
+    def on_uds_unanswered(self, *, service=None, did=None, channel=None):
+        """Register a handler for diagnostic requests without a final answer."""
+        return self._on_uds("uds_unanswered", service, did, channel)
+
+    def _on_uds(self, kind, service, did, channel):
         for number, limit in ((service, 0xFF), (did, 0xFFFF)):
             if number is not None and (type(number) is not int or not 0 <= number <= limit):
                 raise ValueError("service must be 0..0xFF and did 0..0xFFFF")
         _channel_params(channel)
         wanted = {"service": service, "did": did, "channel": channel}
-        return self._register_module("uds", wanted)
+        return self._register_module(kind, wanted)
 
     def _register_module(self, kind, wanted):
         return self._register(kind, None, tuple(
@@ -1792,6 +1799,7 @@ sdk.on_channel_state = _events.on_channel_state
 sdk.on_recording = _events.on_recording
 sdk.on_value = _events.on_value
 sdk.on_uds = _events.on_uds
+sdk.on_uds_unanswered = _events.on_uds_unanswered
 sdk.on_canopen_state = _events.on_canopen_state
 sdk.on_canopen_emergency = _events.on_canopen_emergency
 sdk.on_message_timeout = _events.on_message_timeout
