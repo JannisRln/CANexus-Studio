@@ -45,6 +45,7 @@ pub(crate) struct CacheKey {
     context: Option<u32>,
     offset: usize,
     limit: usize,
+    around: Option<u64>,
     highlight: bool,
 }
 
@@ -71,6 +72,7 @@ impl CacheKey {
             context: request.context.map(|c| c.0),
             offset: options.offset,
             limit: options.limit,
+            around: options.around,
             highlight: options.highlight,
         })
     }

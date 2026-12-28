@@ -102,6 +102,16 @@
 - Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
 - Result: the PR run found the cache and built in 5 min 36 s with all four recovery cases passed; the check on main (`ef3c438e`) passed after 8 minutes.
 
+## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `0a07c5bb`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
+- Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
+- Also (owner request on 2026-12-28): a symbol in front of every variable for the kind of its type, and columns for address and size where there is room. Arrays are named by element type and dimensions, unnamed structures, unions and enums by their typedef. The cache format of the symbol index is now 7; an older cache is built again.
+- Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
+- Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing; kind, name and size of 13 types; symbols and sizes also behind a pointer; columns of a narrow list.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3437 passed, 0 failed, 76 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard; the symbols with a compiled C firmware of all kinds of types, light and dark. With 410,000 entries a page loads in 13 to 77 ms (median) in the worker ([times](DEV-045-signal-engine.md#times-of-the-symbol-explorer-2026-12-28)).
+- Remaining: CI, native Windows check, very large owner firmware.
+
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a38aa101`; PR #605, merged as `bb4aa96e` with 12 of 12 checks passed on `cc4f621c`. Owned scope: `project_ui/problems.rs`, the file choice in `project_ui/database.rs`, `ResolvedResource::is_outside`. REQ-PROJ-007, REQ-PROJ-008.

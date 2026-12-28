@@ -7,7 +7,7 @@
 //! numbers are generation-local engine ordinals; never send one to a device.
 use super::{
     artifact_index, elf_build_id, resolution::Owners, scalar_facts, Arc, AtomicUsize, ElfArtifact,
-    Fact, Kind, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES, PAGE_SIZE,
+    Fact, Kind, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES,
 };
 use canexus_core::{
     symbol_search::{Hit, Options, Query},
@@ -21,7 +21,7 @@ use canexus_project::PreparedElfCatalog;
 use canexus_signal_engine::{
     self as engine, Annotation, Annotations, AnnotationsBuilder, BuildOptions, CancellationToken,
     EngineError, ScoreInput, SearchEngine, SearchOptions, SearchQuery, SignalId, SignalIndex,
-    TemplateClass, TemplateFacts, TreeRequest,
+    TemplateClass, TemplateFacts, TreeRequest, TypeCategory,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,13 @@ use std::{
 
 mod behind;
 pub(super) use behind::{is_behind, Casts};
+
+/// Entries that one request of the Symbol Explorer loads around the visible
+/// ones.
+pub(super) const WINDOW: usize = 256;
+
+/// Most entries the Symbol Explorer scrolls through; a search narrows more.
+pub(super) const MAX_ENTRIES: usize = engine::LOCATE_WINDOW;
 
 /// Most rows behind opened pointers on one page.
 const MAX_BEHIND: usize = 512;
@@ -57,7 +64,6 @@ pub(super) struct View {
     pub locals: bool,
     pub ecu: Option<String>,
     pub suggest: Option<super::resolution::Evidence>,
-    pub reveal: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -90,10 +96,6 @@ impl View {
         self.tree
             .unwrap_or(filter.is_empty() && self.suggest.is_none())
     }
-
-    fn filtered(&self, filter: &str) -> bool {
-        !filter.is_empty() || self.only_favorites || self.access != Access::All
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,7 +103,11 @@ pub(super) struct Request {
     pub artifact: String,
     pub filter: String,
     pub view: View,
+    /// First entry to load, and how many.
     pub offset: usize,
+    pub limit: usize,
+    /// Load the entries around this row instead, if it is listed.
+    pub around: Option<usize>,
     pub selected: Vec<Selection>,
 }
 
@@ -112,6 +118,10 @@ pub(super) struct Row {
     pub concrete_path: Option<String>,
     pub leaf: String,
     pub ty: String,
+    /// `None` for an A2L entry without a variable.
+    pub category: Option<TypeCategory>,
+    /// Size of the whole value, also of an array or structure.
+    pub bytes: Option<u64>,
     pub address: String,
     pub selection: Option<Selection>,
     pub facts: Result<ScalarFacts, String>,
@@ -131,9 +141,17 @@ impl Row {
     }
 }
 
-/// Rows referenced by one page (results, outline, ancestors and marks).
+/// Rows referenced by one page.
 #[derive(Debug, Default)]
 pub(super) struct Rows(BTreeMap<usize, Row>);
+impl Rows {
+    pub fn contains(&self, id: usize) -> bool {
+        self.0.contains_key(&id)
+    }
+    pub fn insert(&mut self, id: usize, row: Row) {
+        self.0.insert(id, row);
+    }
+}
 impl std::ops::Index<usize> for Rows {
     type Output = Row;
     fn index(&self, id: usize) -> &Row {
@@ -558,6 +576,21 @@ impl Index {
         self.row_mode(id, false)
     }
 
+    /// Row as a list shows it, with the type chosen for a pointer.
+    fn listed(&self, id: usize, generic: bool, casts: &Casts) -> Option<Row> {
+        let mut row = self.row_mode(id, generic)?;
+        if let Some(cast) = casts.get(&id) {
+            self.cast(&mut row, cast);
+        }
+        Some(row)
+    }
+
+    /// The row of the search index that `id` belongs to: `id` itself, or the
+    /// pointer that leads to it.
+    pub fn indexed(&self, id: usize) -> usize {
+        self.behind_ancestors(id).last().copied().unwrap_or(id)
+    }
+
     fn row_mode(&self, id: usize, generic: bool) -> Option<Row> {
         if is_behind(id) {
             return self.behind_row(id);
@@ -569,6 +602,8 @@ impl Index {
                 concrete_path: None,
                 leaf: entry.name.clone(),
                 ty: "A2L".into(),
+                category: None,
+                bytes: None,
                 address: String::new(),
                 selection: None,
                 facts: Err("Description only · no verified DWARF selector".into()),
@@ -588,6 +623,8 @@ impl Index {
                     facts: Err(format!("Search for one element, for example {}", meta.path)),
                     concrete_path: Some(meta.path),
                     ty: meta.type_name,
+                    category: Some(meta.category),
+                    bytes: meta.byte_size,
                     address: String::new(),
                     selection: None,
                     depth: meta.depth,
@@ -631,6 +668,8 @@ impl Index {
                 Ok(facts) => facts.typed(meta.type_name),
                 Err(_) => meta.type_name,
             },
+            category: Some(meta.category),
+            bytes: meta.byte_size,
             address,
             selection,
             facts,
@@ -832,13 +871,35 @@ pub(super) struct Page {
     pub candidates: Vec<Candidate>,
     /// Not every row behind the opened pointers fits on this page.
     pub cut: bool,
-    pub filtered_tree: Vec<usize>,
-    /// Rows of candidates, the outline, candidate ancestors and marks.
+    /// Rows of the candidates.
     pub rows: Rows,
+    /// Array elements are listed once, as `[*]`.
+    generic: bool,
     checked: Vec<Result<ScalarFacts, String>>,
 }
 
 impl Page {
+    /// Entries of the search index on this page, without those behind opened
+    /// pointers, which `total` does not count either.
+    pub fn loaded(&self) -> usize {
+        self.candidates.iter().filter(|c| !is_behind(c.id)).count()
+    }
+
+    /// Adds a row that is not among the candidates, for its details.
+    /// Returns whether it is available.
+    pub fn retain(&mut self, id: usize) -> bool {
+        if !self.rows.contains(id) {
+            let Some(row) = self
+                .index
+                .listed(id, self.generic, &self.request.view.casts)
+            else {
+                return false;
+            };
+            self.rows.insert(id, row);
+        }
+        true
+    }
+
     pub fn facts(&self, selection: &Selection) -> Option<&Result<ScalarFacts, String>> {
         self.request
             .selected
@@ -895,6 +956,8 @@ pub(super) fn inspect(
                 concrete_path: None,
                 leaf: input.leaf.to_owned(),
                 ty: input.type_name.to_owned(),
+                category: None,
+                bytes: None,
                 address: String::new(),
                 selection: None,
                 facts: Err(String::new()),
@@ -946,14 +1009,12 @@ pub(super) fn inspect(
     }
     let options = SearchOptions {
         offset: request.offset,
-        limit: PAGE_SIZE,
+        limit: request.limit,
+        around: request.around.map(|id| id as u64),
         cancel: Some(progress.cancel.clone()),
         ..SearchOptions::default()
     };
     let cancelled = "Search cancelled";
-    let filtered = view.filtered(&request.filter);
-    let mut outline = BTreeSet::new();
-    let mut retained = BTreeSet::new();
     let (total, candidates) = if view.tree(&request.filter) && search.only.is_none() {
         let expanded: BTreeSet<u64> = view
             .expanded
@@ -970,8 +1031,8 @@ pub(super) fn inspect(
                     expanded: &expanded,
                     collapsed: &collapsed,
                     offset: request.offset,
-                    page_size: PAGE_SIZE,
-                    reveal: view.reveal.map(|id| id as u64),
+                    page_size: request.limit,
+                    reveal: options.around,
                 },
                 &options,
             )
@@ -1007,22 +1068,6 @@ pub(super) fn inspect(
             .into_iter()
             .map(|result| {
                 let id = result.id.ordinal as usize;
-                let ancestors: Vec<usize> = if result.descriptive {
-                    Vec::new()
-                } else {
-                    let mut chain = index.ancestors(id);
-                    chain.reverse();
-                    chain
-                };
-                retained.extend(ancestors.iter().copied());
-                if filtered {
-                    for &node in ancestors.iter().chain([&id]) {
-                        outline.insert(node);
-                        if view.collapsed.contains(&node) {
-                            break;
-                        }
-                    }
-                }
                 (
                     id,
                     Hit {
@@ -1033,6 +1078,7 @@ pub(super) fn inspect(
                 )
             })
             .collect::<Vec<_>>();
+        request.offset = page.offset;
         (page.total, candidates)
     };
     let hidden_locals = if total == 0 && !search.locals {
@@ -1042,6 +1088,7 @@ pub(super) fn inspect(
         let options = SearchOptions {
             offset: 0,
             limit: 1,
+            around: None,
             ..options
         };
         let page = index
@@ -1076,17 +1123,13 @@ pub(super) fn inspect(
             std::iter::once((id, hit)).chain(behind).collect::<Vec<_>>()
         })
         .collect();
-    retained.extend(candidates.iter().map(|(id, _)| *id));
-    retained.extend(outline.iter().copied());
+    let generic = search.generic_arrays;
     let mut rows = BTreeMap::new();
-    for id in retained {
+    for &(id, _) in &candidates {
         if progress.cancel.is_cancelled() {
             return Err(cancelled.into());
         }
-        if let Some(mut row) = index.row_mode(id, search.generic_arrays) {
-            if let Some(cast) = view.casts.get(&id) {
-                index.cast(&mut row, cast);
-            }
+        if let Some(row) = index.listed(id, generic, &view.casts) {
             rows.insert(id, row);
         }
     }
@@ -1117,8 +1160,8 @@ pub(super) fn inspect(
         hidden_locals,
         candidates,
         cut,
-        filtered_tree: outline.into_iter().collect(),
         rows: Rows(rows),
+        generic,
         checked,
     })
 }
