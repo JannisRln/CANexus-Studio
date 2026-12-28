@@ -75,6 +75,8 @@ Lost frames, an unreadable record or a jump in a replay end a transfer; frames b
 
 Signals of the last frame can be dragged and added to Graphics and Numeric like those of a single frame ([below](#signals-of-multi-frame-messages-in-graphics-and-numeric-2026-12-27)). The definition is found by the rule of [PGN matching](#pgn-matching-in-trace-2026-12-23), with the PGN and the sender of the transfer.
 
+Since 2026-12-28 fill bytes of the last packet and reserved bytes of the transport protocol may have any value (DEV-DEC-119). Before, an ECU that fills with 0x00 instead of 0xFF lost the whole message.
+
 ## Signals of multi-frame messages in Graphics and Numeric (2026-12-27)
 
 A selected signal of a message that needs several frames gets a value when the transfer is complete, live and in replay ([DEV-DEC-102](DECISIONS.md)). Add it from the Signal Explorer, or in Trace with **Add to Graphics/Numeric** on the last frame or on one of its signals.

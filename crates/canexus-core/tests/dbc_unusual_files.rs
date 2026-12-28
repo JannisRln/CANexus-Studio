@@ -170,15 +170,15 @@ fn a_value_type_needs_no_colon_and_a_byte_order_mark_is_ignored() {
 #[test]
 fn a_transport_message_is_decoded_but_never_sent_as_one_frame() {
     let import = import(
-        "BO_ 2566834709 DM1: 1785 ECU\n SG_ Last : 504|8@1+ (1,0) [0|0] \"\" ECU\n \
-         SG_ Beyond : 512|8@1+ (1,0) [0|0] \"\" ECU\n",
+        "BO_ 2566834709 DM1: 1785 ECU\n SG_ Last : 14272|8@1+ (1,0) [0|0] \"\" ECU\n \
+         SG_ Beyond : 14280|8@1+ (1,0) [0|0] \"\" ECU\n",
     );
     let id = CanId::extended(2_566_834_709 & 0x1fff_ffff).unwrap();
     let message = import.source.message(id).unwrap();
     assert_eq!(message.length, 1785);
     assert_eq!(names(message), ["Last"]);
     let mut payload = vec![0; 1785];
-    payload[63] = 42;
+    payload[1784] = 42;
     let decoded = message.decode_payload_signals(&payload);
     assert_eq!(decoded[0].result.as_ref().unwrap().physical, 42.0);
     for flags in [CanFrameFlags::CLASSIC, CanFrameFlags::FD] {

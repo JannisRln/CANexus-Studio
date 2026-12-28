@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-011, DEV-046 — Signals beyond 64 bytes (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ba00d116`; PR opened with this change. Owned scope: `dbc/signal.rs`, transport reception in `protocol_plugin/j1939.rs`. REQ-DBC-002, REQ-J1939-002, REQ-J1939-006; DEV-DEC-119.
+- Implemented: signals anywhere in a message of up to 1785 bytes, for example in long J1939 messages, are decoded in Trace, Graphics and Numeric.
+- Fixed: a J1939 multi-frame message was lost if its fill bytes or reserved bytes were not 0xFF.
+- Evidence (Linux, local): Clippy; 3481 workspace tests passed, 81 ignored; a broadcast of 100 bytes gives samples of a signal in bytes 96 and 97. Not checked: a real ECU, native Windows use.
+- Remaining: signals wider than 64 bits; strings that end with a backslash.
+
 ## DEV-011 — Unusual DBC files (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `75aa07b5`; PR opened with this change. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `75aa07b5`; PR #632, merged as `ba00d116` with 10 of 10 checks passed on `56ef3d12`. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
 - Fixed: one declaration that cannot be used rejected the whole DBC file. It is now reported with its line and left out: a message with an invalid identifier, an invalid length or a repeated identifier, a malformed signal, a signal wider than 64 bits, malformed value labels. A signal with an unreadable value type or multiplexing is left out, because its value would be wrong.
 - Implemented: messages up to 1785 bytes (J1939 transport protocol); the generator does not offer messages that do not fit one CAN frame. `SIG_VALTYPE_` without a colon, whole numbers such as `1.0` in value labels, a byte order mark.
 - Evidence (Linux, local): Clippy; 3477 workspace tests passed, 81 ignored. Not checked: DBC files of other tools beyond the constructed cases, native Windows use.
-- Remaining: signals beyond the first 64 bytes of a transport message and signals wider than 64 bits; strings that end with a backslash.
+- Remaining: signals beyond the first 64 bytes of a transport message (done in the next entry); signals wider than 64 bits; strings that end with a backslash.
 
 ## DEV-041, DEV-042 — Bus errors during a replay (2026-12-28)
 

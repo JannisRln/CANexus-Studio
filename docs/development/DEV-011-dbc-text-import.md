@@ -34,7 +34,7 @@ Owner report: five DBC files open in CANalyzer; two failed here and three showed
 | Windows-1252 text | Decoded exactly (desktop and CLI). Only bytes without a Windows-1252 character are reported as an unknown encoding. |
 | `BA_DEF_DEF_` with `""` for an `ENUM` | The attribute has no default; no diagnostic. |
 | Signal name repeated in a message (long names cut to 32 characters) | All signals are kept. Later ones are named `<name>_bit<start bit>`, with a `DuplicateSignalName` warning. Comments and value tables apply to the first signal, because the file does not say which one is meant. |
-| Signal beyond 64 bytes (J1939 transport-protocol messages) | Only this signal is excluded, with `SignalOutOfMessage`. |
+| Signal beyond the length of its message | Only this signal is excluded, with `SignalOutOfMessage`. |
 
 The CLI accepts DBC files up to 16 MiB like the desktop (was 1 MiB). Tests: [`dbc_vector_files.rs`](../../crates/canexus-core/tests/dbc_vector_files.rs).
 
@@ -51,7 +51,7 @@ One declaration that cannot be used no longer rejects the file (REQ-DBC-004). It
 | Malformed `VAL_` or `VAL_TABLE_`, or one without its semicolon | Its labels |
 | Label of a fraction or of a value beyond 64-bit signed integers | The label |
 
-- Messages up to 1785 bytes (J1939 transport protocol) are used; their signals in the first 64 bytes are decoded. They cannot be sent as one CAN frame, so the generator does not offer them.
+- Messages up to 1785 bytes (J1939 transport protocol) are used with all their signals. They cannot be sent as one CAN frame, so the generator does not offer them.
 - `SIG_VALTYPE_` works with and without a colon. Labels may write whole numbers as `1.0`. A byte order mark is ignored.
 - The import still stops at an unterminated string or comment, a signal without a message, a value type or multiplexing without a readable target, and the resource limits. A file in which every message is invalid is rejected.
 
