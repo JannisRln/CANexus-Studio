@@ -3,7 +3,8 @@ use super::{
     symbol_index::{Index, Row},
     LoadedProject, ProjectUi, Selection,
 };
-use canexus_project::{discovery::Kind, objects::ObjectId};
+use canexus_core::symbol_search::a2l;
+use canexus_project::{discovery::Kind, objects::ObjectId, RevisionedInput};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
@@ -428,23 +429,27 @@ impl Evidence {
 /// Only read the selected ECU's explicit, revision-pinned A2L input.
 /// Long identifiers are searchable display text, never an address source.
 /// The file must keep its load-time revision while the parser reads it.
-fn descriptions(project: &LoadedProject, path: &str) -> Result<Vec<(String, String)>, String> {
-    use canexus_core::symbol_search::a2l;
+/// The A2L file of the project with the content it had when it was loaded.
+pub(super) fn a2l_input(project: &LoadedProject, path: &str) -> Result<RevisionedInput, String> {
     let resource = project
         .resources
         .iter()
         .find(|r| r.kind == canexus_project::ResourceKind::A2l && r.expression == path)
         .ok_or("Missing A2L resource")?;
-    let input = project
+    Ok(project
         .instance
         .input(path)
         .map_err(|_| "Invalid A2L path")?
         .at_revision(resource.revision)
-        .ok_or("Unavailable A2L revision")?;
+        .ok_or("Unavailable A2L revision")?)
+}
+
+/// Reads an A2L file; an error if it changed since the project was loaded.
+pub(super) fn read_a2l(input: &RevisionedInput) -> Result<a2l::A2l, String> {
     let file = input.open().map_err(|e| e.to_string())?;
     let parsed = a2l::load(input.path())?;
     input.verify(&file).map_err(|e| e.to_string())?;
-    Ok(parsed.descriptions)
+    Ok(parsed)
 }
 
 impl Owners {
@@ -458,7 +463,7 @@ impl Owners {
                 continue;
             };
             let fields = self.fields.entry(ecu.clone()).or_default();
-            for (name, description) in descriptions(project, path)? {
+            for (name, description) in read_a2l(&a2l_input(project, path)?)?.descriptions {
                 budget = budget
                     .checked_sub(name.len() + description.len() + 128)
                     .ok_or("A2L text budget exceeded")?;

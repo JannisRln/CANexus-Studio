@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — Limits from A2L (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; PR opened with this change. Owned scope: `symbol_search/a2l.rs`, `project_pages/xcp/a2l_limits.rs` (new), its use in `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-120.
+- Implemented: "Limits from A2L" in the Calibration Table fills the empty limits of the shown parameters from the A2L file of their ECU. Own limits stay. The limits are converted to the stored value the table shows.
+- Not used, with the reason in the hint: conversions that are not linear, text, single bits, curves and maps stored together with their axes, and different limits for one variable.
+- Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
+- Remaining: physical values in the table; units from the A2L file.
+
 ## DEV-039 — Response time of UDS requests on a busy host (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
+- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638, merged as `b3850a57`; the Windows desktop job passed on `4be55737`. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
 - Failure: the desktop job on Windows failed on main at `6f106d19` ([job](https://github.com/JannisRln/CANexus-Studio/actions/runs/52368367922/job/161977817395)). A script request with a timeout of 50 ms ended with "The request was not seen on the bus" instead of "The ECU did not answer in time".
 - Cause: the timeout started when the adapter had taken the request. If the capture delivered the sent frame later than that, the request counted as not on the bus.
 - Fixed: the timeout starts when the sent request is captured. The wait for it is the timeout of the request, but at least one second.
@@ -10,7 +18,7 @@
 
 ## DEV-025 — Variables in XCP commands of the Trace (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638, merged as `b3850a57` with 7 of 7 checks passed on `4be55737`. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
 - Implemented: the column Interpretation names the variable behind the address of an XCP command, for example `2 bytes from 0x70000000 (engine.engine_speed_rpm)`. The name comes from the ELF file of the ECU in the project.
 - The firmware is read in the background and only when a view shows such an address. It is released one minute after the last use. It starts only while no other firmware is read.
 - There is no name if several variables share the address, if the ECU has the address elsewhere (`[[daq.ranges]]`), or if the ECU does not count its addresses in bytes. A recording is named after the firmware the project has now, also if the ECU had another one then.

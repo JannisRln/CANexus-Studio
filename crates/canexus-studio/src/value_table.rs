@@ -29,6 +29,7 @@ use crate::{
     dbc_library::DbcSlot,
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
+        a2l_limits,
         calibration::{self, Entry},
         is_unreadable, limits,
     },
@@ -39,6 +40,9 @@ use crate::{
 };
 
 use sets::{Compared, Sets};
+
+/// Most parameters listed in the hint of an A2L transfer.
+const MAX_DETAILS: usize = 20;
 
 /// A latest-value projection contains no historical sample copies.
 pub(crate) struct NumericRow {
@@ -367,12 +371,25 @@ pub(crate) fn show(
                     show_limits = !show_limits;
                     ui.data_mut(|data| data.insert_temp(limits_id, show_limits));
                 }
+                if show_limits {
+                    limits_from_a2l(ui, &rows);
+                }
             } else {
                 precision_controls(ui, precision);
             }
         });
         if let Some((path, reason)) = limits::problem().filter(|_| show_limits) {
             ds::status(ui, StatusKind::Error, &format!("{path}: {reason}"));
+        }
+        if let Some(note) = a2l_limits::note().filter(|_| show_limits) {
+            let line = ui.scope(|ui| ds::status(ui, note.kind, &note.text)).response;
+            if !note.details.is_empty() {
+                let mut hover = note.details[..note.details.len().min(MAX_DETAILS)].join("\n");
+                if note.details.len() > MAX_DETAILS {
+                    hover.push_str(&format!("\n… {} more", note.details.len() - MAX_DETAILS));
+                }
+                line.on_hover_text(hover);
+            }
         }
         if let Some(sets) = &mut sets {
             sets.summary(ui, &rows);
@@ -1072,6 +1089,33 @@ fn edit_cells(
 
 /// Fields for the allowed range of a parameter. A change is stored in the
 /// project when the field is left.
+/// Fills the empty limits of the shown parameters from the A2L file.
+fn limits_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
+    if a2l_limits::busy() {
+        ui.spinner();
+        ui.small("Reading A2L…");
+        return;
+    }
+    let targets: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let key = row.key.as_xcp()?;
+            Some((key.ecu()?.as_str().to_owned(), key.name().to_owned()))
+        })
+        .collect();
+    if ui
+        .add_enabled(
+            !targets.is_empty(),
+            icon_button(ToolbarIcon::Refresh, "Limits from A2L"),
+        )
+        .on_hover_text("Take missing limits from the A2L file of the ECU. Your own limits stay.")
+        .on_disabled_hover_text("Add parameters first")
+        .clicked()
+    {
+        a2l_limits::request(targets);
+    }
+}
+
 fn limit_cells(ui: &mut egui::Ui, row: &NumericRow, entry: &Entry, columns: &Columns) {
     let ecu = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?)));
     let range = entry.limits.and_then(Result::ok).unwrap_or_default();
