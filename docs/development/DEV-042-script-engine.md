@@ -623,6 +623,42 @@ def recording(active):
 - The host keeps the last 256 changes. A script that was blocked for longer
   than that gets a warning in the Write Console with the number it missed.
 
+**Measured values.** A script can listen to the running XCP measurement:
+
+```python
+@canexus.on_value("motor.speed")
+def speed(sample):
+    if sample["value"] is not None and sample["value"] > 6000:
+        canexus.write(f"{sample['value']} {sample['unit']}", level="warning")
+
+@canexus.on_timer(interval_ms=1000)
+def report():
+    state = canexus.value("motor.state")
+    if state:
+        canexus.write(state["label"] or str(state["raw"]))
+```
+
+- The name is the full path of the variable, such as `motor.speed` or
+  `fault_list->severity`; plots show only its last part. `canexus.values()`
+  lists everything that is measured, each with its newest reading.
+- The script only listens. It does not start, change or prolong an XCP
+  measurement and causes no traffic. Without a measurement the list is empty and
+  no handler is called; a handler stays registered until the measurement starts.
+  A name the measurement does not contain gets a warning in the Write Console,
+  with the full path if only the last part was given.
+- `value` is the physical value, `None` if it could not be read or converted.
+  `raw` is exact, `label` names an enumerator, `timestamp_ns` is the time of the
+  frame that brought the value.
+- A handler gets every sample from the start of `canexus.run()` on, at most about
+  50 ms late if it keeps up. The host keeps the last 65 536 samples of all
+  values. What a slower script misses is reported in the Write Console with an
+  upper limit, because the samples in between can belong to other values.
+- A name can exist in several ECUs or source files. The script then stops with
+  `ambiguous_value` instead of mixing them up; `ecu="..."` and `file="..."`
+  (last parts of the path suffice) name one.
+- One script listens to at most 64 values, and only to those of channels it may
+  receive. Values of a replay are not delivered.
+
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the
 programs it started. 100 % is one processor core. Nothing is read while no

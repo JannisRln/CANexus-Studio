@@ -3149,8 +3149,11 @@ fn run(
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
-        if let (Some(batch), Some(feed)) = (runtime.engine.take_xcp_measurements(), signals) {
-            feed.submit_xcp(batch);
+        if let Some(batch) = runtime.engine.take_xcp_measurements() {
+            tx.scripts.status.push_values(&batch);
+            if let Some(feed) = signals {
+                feed.submit_xcp(batch);
+            }
         }
         if let Some(context) = runtime.engine.take_xcp_context() {
             tap.note_daq_context(context);

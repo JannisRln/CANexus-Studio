@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — Measured XCP values in scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5194e47`; PR opened with this change. Owned scope: `script_ipc/values.rs`, `on_value`/`values`/`value` in `worker.py`. REQ-SCR-003, REQ-SCR-005 (XCP values), DEV-DEC-109.
+- Implemented: scripts get every sample of a running XCP measurement by name and can list what is measured ([rules](DEV-042-script-engine.md), "Measured values"). They start nothing and cause no traffic.
+- Tests: bounded store, gaps, change of the acquisition, names with several meanings, channels without approval; handler dispatch in the worker; a real Python script with 6000 samples over several answers.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3418 passed, 0 failed, 75 ignored; script tests with real Python. Virtual session under Xvfb with the simulated demo ECU: ten measured values listed, about 1000 samples per second in a handler, a wrong name gets a warning with the right one.
+- Remaining: UDS and CANopen events; writing values (REQ-SCR-010); values of a replay; resource profiles (REQ-SCR-040); real ECU; native Windows check.
+
 ## DEV-042 — How well a script keeps up (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0c94a185`; PR opened with this change. Owned scope: `script_ipc/load.rs`, `_LoadObserver` in `worker.py`, `script_ui/load.rs`. REQ-SCR-041 (observation).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0c94a185`; PR #612, merged as `b5194e47` with 14 of 14 checks passed on `d4e21523`. Owned scope: `script_ipc/load.rs`, `_LoadObserver` in `worker.py`, `script_ui/load.rs`. REQ-SCR-041 (observation).
 - Implemented: the Script Manager shows the longest handler call with its name, the longest garbage collection, waiting and lost events, and a script that does not fetch its data ([rules](DEV-042-script-engine.md), "Keeping up"). Delivery to scripts is unchanged.
 - Tests: observer of the worker with a set clock (nested calls, rate, errors, clean-up); a real Python handler that hangs while its queue overflows, with a second channel nobody listens to; label; real Python script in the desktop.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3414 passed, 0 failed, 74 ignored; afterwards the counter of nested handlers in the worker was corrected, and the worker and Script Manager tests including those with real Python ran again. Virtual session under Xvfb: a callback of 20 ms at 1000 messages per second shows its name, the full queue and the loss.
