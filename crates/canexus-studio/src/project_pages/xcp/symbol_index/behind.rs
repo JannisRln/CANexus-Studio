@@ -15,7 +15,7 @@ use canexus_core::xcp::{
 
 use super::{
     super::{scalar_facts, Selection, Step},
-    parse_elements, too_many, Index, Row, Values,
+    parse_elements, too_many, Index, Row, TypeCategory, Values,
 };
 
 /// Numbers from here on are rows behind pointers.
@@ -184,6 +184,7 @@ impl Index {
         let catalog = self.catalog.borrow_dependent();
         let path = resolve_path(catalog, &node.selection.key());
         let pointer = self.pointer(&node.selection);
+        let node_type = path.as_ref().ok().map(|path| path.value.ty());
         let (ty, expandable, facts) = match &path {
             Ok(path) => {
                 let within = aggregate(&path.value) || path.value.ty().kind == Kind::Array;
@@ -211,6 +212,8 @@ impl Index {
                 Ok(facts) => facts.typed(ty),
                 Err(_) => ty,
             },
+            category: Some(node_type.map_or_else(Default::default, TypeCategory::of)),
+            bytes: node_type.and_then(|ty| catalog.type_byte_size(ty.id).ok()),
             address: String::new(),
             selection: Some(node.selection),
             facts,
@@ -467,6 +470,8 @@ mod tests {
                 filter: self.filter.into(),
                 view: self.view.clone(),
                 offset: 0,
+                limit: crate::project_pages::xcp::symbol_index::WINDOW,
+                around: None,
                 selected: Vec::new(),
             };
             let page = inspect(

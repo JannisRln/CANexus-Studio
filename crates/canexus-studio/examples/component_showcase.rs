@@ -619,6 +619,15 @@ impl App {
                 (ToolbarIcon::Shield, "Access", true),
                 (ToolbarIcon::Code, "Script", true),
                 (ToolbarIcon::Terminal, "Console", true),
+                (ToolbarIcon::Structure, "Structure", true),
+                (ToolbarIcon::Union, "Union", true),
+                (ToolbarIcon::Array, "Array", true),
+                (ToolbarIcon::Pointer, "Pointer", true),
+                (ToolbarIcon::Bitfield, "Bitfield", true),
+                (ToolbarIcon::Enumeration, "Enumeration", true),
+                (ToolbarIcon::Integer, "Integer", true),
+                (ToolbarIcon::Float, "Floating point", true),
+                (ToolbarIcon::Boolean, "On and off", true),
             ] {
                 let selected = match icon {
                     ToolbarIcon::Filter => Some(false),

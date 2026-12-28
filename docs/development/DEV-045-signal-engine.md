@@ -80,8 +80,23 @@ It prints highlighted results with type and address, parse/build/search timings,
 ## Studio integration
 
 - `Index` holds a `SearchEngine`, the shared `Arc<PreparedElfCatalog>` from the project ELF cache, A2L annotations and the owner/identity state. Scalar facts (`facts_for`) are computed on demand from the catalog with the former rule, so no rows are materialized.
+- `TreeRequest::reveal` and `SearchOptions::around` return the page around one row; for ranked results this covers the best 200,000. The Explorer uses them to keep its place.
 - Tree mode uses `tree_page`; list mode uses ranked search, with the Explorer's evidence score as secondary score. Descriptive A2L-only entries, owner filtering, ambiguity counts, build-identity warnings and all verified-operation gates are unchanged.
 - The former 32 MiB presentation cache, streaming fallback and `inspect_with_budget` were removed: the compact index replaces them. Background jobs cancel the engine token when dropped.
+
+### Times of the Symbol Explorer (2026-12-28)
+
+Release build, Linux container with 4 CPU cores, generated firmware with 410,000 entries (200,000 variables and 10,000 structures of 20 members). 20 runs, each for another page, so that none comes from the page cache. Test `times_with_a_large_firmware`; loading runs in a worker, drawing does not wait for it.
+
+| Step | Median | Worst |
+|---|---|---|
+| Tree: load 256 entries | 12.6 ms | 14.8 ms |
+| Tree: load around a row | 13.2 ms | 15.6 ms |
+| List: load the first 256 entries | 20.2 ms | 22.6 ms |
+| List: load from entry 100,000 | 45.5 ms | 48.7 ms |
+| List: load around a row | 76.8 ms | 118.5 ms |
+| Search `member N` | 23.7 ms | 51.3 ms |
+| Compute a frame, without the GPU | 0.2 ms | 0.5 ms |
 
 ## Remaining gaps
 

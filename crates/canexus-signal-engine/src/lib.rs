@@ -53,11 +53,11 @@ pub use canexus_firmware_debug::selector::{Step as SelectorStep, SymbolKey as Si
 pub use error::{EngineError, Result};
 pub use index::{
     BuildOptions, BuildTimings, IndexLimits, IndexStatistics, SignalIndex, SignalKind,
-    SignalMetadata, SourceIdentity, TemplateClass, TemplateFacts,
+    SignalMetadata, SourceIdentity, TemplateClass, TemplateFacts, TypeCategory,
 };
 pub use matcher::{Mode as SearchMode, Options as SearchFields};
 pub use search::{
     Access, CacheStatistics, CandidateSource, ScoreInput, SearchEngine, SearchOptions, SearchPage,
-    SearchQuery, SearchResult, SearchStats, TreePage, TreeRequest, TreeRow,
+    SearchQuery, SearchResult, SearchStats, TreePage, TreeRequest, TreeRow, LOCATE_WINDOW,
 };
 pub use sync::{CancellationToken, IndexGeneration, SignalId};

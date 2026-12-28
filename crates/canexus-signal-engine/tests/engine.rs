@@ -4,12 +4,14 @@
 
 mod common;
 
-use canexus_signal_engine::fixture::{count_signals, dataset, Item, Shape};
+use canexus_signal_engine::fixture::{
+    count_signals, dataset, encoding, Fixture, Item, Member, Shape, Ty,
+};
 use canexus_signal_engine::oracle::{exhaustive, Reference};
 use canexus_signal_engine::{
     persist, Access, Annotation, AnnotationsBuilder, CancellationToken, CandidateSource,
     EngineError, SearchEngine, SearchFields, SearchMode, SearchOptions, SearchQuery, SignalIndex,
-    TreeRequest,
+    TreeRequest, TypeCategory,
 };
 use common::{build, rich_fixture};
 use std::collections::BTreeSet;
@@ -568,7 +570,7 @@ fn tree_pages_equal_reference_projection() {
             }
         }
     }
-    // Reveal moves the page to the one containing the row.
+    // Reveal moves the page so that the row is in its middle.
     let fields = SearchFields::default();
     let request = SearchQuery::new("", &fields);
     let expanded: BTreeSet<u64> = [fleet].into();
@@ -583,8 +585,81 @@ fn tree_pages_equal_reference_projection() {
     let page = engine
         .tree_page(&request, &tree, &SearchOptions::default())
         .unwrap();
-    assert!(page.rows.iter().any(|r| r.id.ordinal == target));
-    assert_eq!(page.offset % 50, 0);
+    assert_eq!(page.rows.len(), 50);
+    assert_eq!(page.rows[25].id.ordinal, target);
+    // The offset is the one that shows the same rows without a reveal.
+    let same = TreeRequest {
+        offset: page.offset,
+        reveal: None,
+        ..tree
+    };
+    let same = engine
+        .tree_page(&request, &same, &SearchOptions::default())
+        .unwrap();
+    assert_eq!((same.rows, same.total), (page.rows, page.total));
+    // A row near the start does not leave a gap, a hidden one is ignored.
+    let first = TreeRequest {
+        offset: 7,
+        reveal: index.roots().next().map(|id| id.ordinal),
+        ..tree
+    };
+    let page = engine
+        .tree_page(&request, &first, &SearchOptions::default())
+        .unwrap();
+    assert_eq!((page.offset, page.rows.len()), (0, 50));
+    let hidden = TreeRequest {
+        expanded: &BTreeSet::new(),
+        offset: 1,
+        ..tree
+    };
+    let page = engine
+        .tree_page(&request, &hidden, &SearchOptions::default())
+        .unwrap();
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.rows.len() as u64, page.total - 1);
+}
+
+#[test]
+fn a_ranked_page_is_found_around_one_of_its_results() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let request = SearchQuery::new("speed", &fields);
+    let all = engine
+        .search(
+            &request,
+            &SearchOptions {
+                limit: 1000,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(all.results.len() > 100);
+    for at in [0usize, 3, 60, all.results.len() - 1] {
+        // Twice, so that the second page comes from the cache.
+        for _ in 0..2 {
+            let options = SearchOptions {
+                limit: 20,
+                around: Some(all.results[at].id.ordinal),
+                ..SearchOptions::default()
+            };
+            let page = engine.search(&request, &options).unwrap();
+            assert_eq!(page.offset, at.saturating_sub(10));
+            assert_eq!(page.total, all.total);
+            let end = (page.offset + 20).min(all.results.len());
+            assert_eq!(page.results, all.results[page.offset..end]);
+        }
+    }
+    // A signal that is no result leaves the page where it was asked for.
+    let options = SearchOptions {
+        offset: 5,
+        limit: 20,
+        around: Some(index.find_path("fleet")[0].ordinal),
+        ..SearchOptions::default()
+    };
+    let page = engine.search(&request, &options).unwrap();
+    assert_eq!(page.offset, 5);
+    assert_eq!(page.results, all.results[5..25]);
 }
 
 #[test]
@@ -841,4 +916,88 @@ fn billion_element_array_search_and_explicit_indices_remain_bounded() {
     assert!(index.instantiate(template, &[0, 2]).is_err());
     assert!(index.instantiate(template, &[0]).is_err());
     assert!(index.instantiate(template, &[0, 0, 0]).is_err());
+}
+
+#[test]
+fn signals_know_the_kind_name_and_size_of_their_type() {
+    let mut f = Fixture::default();
+    let boolean = f.base("_Bool", 1, 2);
+    let word = f.base("uint16_t", 2, encoding::UNSIGNED);
+    let float = f.base("float", 4, encoding::FLOAT);
+    let member = |name: &str, ty, offset| Member {
+        name: Some(name.into()),
+        ty,
+        offset,
+        bits: None,
+    };
+    let unnamed = f.add(Ty::Struct {
+        name: None,
+        size: 6,
+        members: vec![member("a", word, 0), member("b", float, 2)],
+    });
+    let typedef = f.add(Ty::Typedef {
+        name: "Engine_t".into(),
+        target: unnamed,
+    });
+    let raw = f.add(Ty::Union {
+        name: Some("Raw".into()),
+        size: 4,
+        members: vec![member("word", word, 0), member("real", float, 0)],
+    });
+    let mode = f.add(Ty::Enum {
+        size: 1,
+        variants: vec![("OFF".into(), 0)],
+    });
+    let mode_t = f.add(Ty::Typedef {
+        name: "Mode_t".into(),
+        target: mode,
+    });
+    let pointer = f.add(Ty::Pointer(word));
+    let grid = f.array(word, &[2, 3]);
+    let row = f.array(word, &[3]);
+    let rows = f.array(row, &[2]);
+    let pointers = f.array(pointer, &[4]);
+    let to_grid = f.add(Ty::Pointer(grid));
+    let engines = f.array(typedef, &[5]);
+    let address_size = f.size_of(pointer);
+    let unit = f.unit("types.c");
+    use TypeCategory as C;
+    let expected = [
+        ("flag", boolean, C::Boolean, "_Bool", 1),
+        ("count", word, C::Integer, "uint16_t", 2),
+        ("real", float, C::Float, "float", 4),
+        ("engine", typedef, C::Structure, "Engine_t", 6),
+        ("bare", unnamed, C::Structure, "unnamed struct", 6),
+        ("raw", raw, C::Union, "Raw", 4),
+        ("mode", mode_t, C::Enumeration, "Mode_t", 1),
+        ("pointer", pointer, C::Pointer, "uint16_t *", address_size),
+        ("grid", grid, C::Array, "uint16_t[2][3]", 12),
+        ("rows", rows, C::Array, "uint16_t[2][3]", 12),
+        (
+            "pointers",
+            pointers,
+            C::Array,
+            "uint16_t *[4]",
+            4 * address_size,
+        ),
+        (
+            "to_grid",
+            to_grid,
+            C::Pointer,
+            "uint16_t[2][3] *",
+            address_size,
+        ),
+        ("engines", engines, C::Array, "Engine_t[5]", 30),
+    ];
+    for (i, (name, ty, ..)) in expected.iter().enumerate() {
+        f.variable(unit, name, *ty, Some(0x1000 + i as u64 * 64));
+    }
+    let index = build(&f);
+    for (name, _, category, type_name, size) in expected {
+        let id = index.find_path(name)[0];
+        let meta = index.metadata(id).unwrap();
+        assert_eq!(meta.category, category, "{name}");
+        assert_eq!(meta.type_name, type_name, "{name}");
+        assert_eq!(meta.byte_size, Some(size), "{name}");
+    }
 }

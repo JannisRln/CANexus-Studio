@@ -15,6 +15,54 @@ pub enum SignalKind {
     Element,
 }
 
+/// What kind of type a signal has, for symbols and labels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TypeCategory {
+    /// The firmware does not say, or a type without a category here.
+    #[default]
+    Unknown,
+    Boolean,
+    /// Integers and characters.
+    Integer,
+    Float,
+    Enumeration,
+    /// `struct` or `class`.
+    Structure,
+    Union,
+    Array,
+    /// Pointer or reference.
+    Pointer,
+}
+
+impl TypeCategory {
+    /// Category of a debug information entry. `encoding` counts for base
+    /// types only.
+    #[must_use]
+    pub fn of(node: &canexus_firmware_debug::dwarf::Node<'_>) -> Self {
+        let encoding = match node.encoding {
+            canexus_firmware_debug::dwarf::Fact::Value(value) => value,
+            _ => 0,
+        };
+        Self::from_code(super::build::kind_code(node.kind), encoding)
+    }
+
+    pub(super) const fn from_code(kind: u8, encoding: u16) -> Self {
+        match (kind, encoding) {
+            // DW_ATE_boolean, DW_ATE_float, DW_ATE_signed to unsigned_char
+            // and DW_ATE_UTF.
+            (1, 0x02) => Self::Boolean,
+            (1, 0x04) => Self::Float,
+            (1, 0x05..=0x08 | 0x10) => Self::Integer,
+            (2 | 3, _) => Self::Structure,
+            (4, _) => Self::Union,
+            (5, _) => Self::Array,
+            (6, _) => Self::Enumeration,
+            (TYPE_POINTER | 8, _) => Self::Pointer,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Metadata of one concrete signal. Addresses are artifact-local ELF
 /// candidates, never XCP addresses or access permission.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,8 +73,12 @@ pub struct SignalMetadata {
     pub path: String,
     /// Byte offset of the leaf within `path`.
     pub leaf_start: usize,
-    /// Display type (typedefs and qualifiers stripped).
+    /// Display type without qualifiers. Typedefs are resolved, unless the
+    /// type has no other name.
     pub type_name: String,
+    pub category: TypeCategory,
+    /// Size of the whole value, also of an array or structure.
+    pub byte_size: Option<u64>,
     pub depth: usize,
     pub expandable: bool,
     /// Number of direct children (virtual elements included).
@@ -278,6 +330,8 @@ impl SignalIndex {
             path,
             leaf_start,
             type_name: self.type_name(last).to_owned(),
+            category: self.category(last),
+            byte_size: self.byte_size(last),
             depth: usize::from(self.depth[t]),
             expandable: self.flags[t] & FLAG_EXPANDABLE != 0,
             child_count: self.child_count_of(last),
