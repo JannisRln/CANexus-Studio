@@ -3257,7 +3257,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         assert!(directory
             .path()
-            .join("canexus/pages/analysis.toml")
+            .join("canexus/pages/analysis/page.toml")
             .is_file());
         assert_eq!(fs::read_to_string(&other).unwrap(), original);
 

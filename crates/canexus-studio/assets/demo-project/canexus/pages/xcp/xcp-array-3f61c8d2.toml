@@ -1,0 +1,22 @@
+schema_version = 1
+id = "3f61c8d2-7b05-4e9a-9d14-6a2c0e8b57f1"
+type = "builtin.xcp.array"
+title = "Ignition Map"
+configuration_version = 1
+configuration = '''
+{
+  "array": {
+    "root": "cal_ignition_map_ddeg",
+    "unit": "demo_ecu.c",
+    "scope": [],
+    "ecu": "demo_ecu"
+  },
+  "heat": true
+}
+'''
+
+[place]
+beside = "0b7f4d2e-5a61-4c1e-9b8f-3d2a6e9c1f40"
+side = "bottom"
+share = 700
+order = 2000

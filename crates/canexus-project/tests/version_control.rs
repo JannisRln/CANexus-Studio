@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use canexus_project::{
     load, widget_payload, ChannelDefinition, ChannelKind, DockAxis, DockNode, ProjectSaveDraft,
-    WidgetInstance, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
+    WidgetInstance, WorkspaceCommand, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
 };
 
 const ROOT: &str = concat!(
@@ -17,7 +17,8 @@ const ROOT: &str = concat!(
     "[channels.can1]\ntype = \"can\"\nbitrate = 500000\ndbc = [\n    \"base.dbc\",\n]\n",
     "[channels.can2]\ntype = \"can\"\nbitrate = 500000\n",
 );
-const PAGE: &str = "canexus/pages/main.toml";
+/// The file of the only widget.
+const PAGE: &str = "canexus/pages/main/trace-trace-1.toml";
 const VIEW: &str = concat!(
     r#"{"fixed":false,"columns":{"time":true,"width":90.5,"order":["id","data"]},"base":"hex","#,
     r#""note":"it's \"quoted\" \\ ü","list":[{"root":"a","steps":[{"name":"x"}]},{"root":"b"},{"root":"c"}]}"#
@@ -157,10 +158,12 @@ impl Project {
         let root = self.dir.path();
         git(root, &["checkout", "-b", "left"]);
         left(self);
-        git(root, &["commit", "-am", "left"]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", "left"]);
         git(root, &["checkout", "-b", "right", "main"]);
         right(self);
-        git(root, &["commit", "-am", "right"]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", "right"]);
         run(root, &["merge", "--no-edit", "left"])
     }
 
@@ -362,38 +365,137 @@ fn dock(project: &Project, id: &str, peer: &str) {
     });
 }
 
-#[test]
-fn widgets_docked_at_different_groups_merge() {
-    let project = Project::new();
-    dock(&project, "f-plot", "trace-1");
-    dock(&project, "p-values", "f-plot");
-    git(project.dir.path(), &["commit", "-am", "layout"]);
-    let output = project.merge(
-        |project| dock(project, "a-left", "trace-1"),
-        |project| dock(project, "k-right", "p-values"),
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        project.read("canexus/pages/main.toml")
-    );
+/// The page as opened, without any reported problem.
+fn page(project: &Project) -> WorkspacePage {
     let loaded = load(&project.manifest()).unwrap();
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
-    let workspace = loaded.definition.workspace.unwrap();
-    let page = &workspace.pages()[0];
-    assert_eq!(page.widgets.len(), 5);
-    // Each new widget is beside the one it was docked to.
-    let group = |widget: &str| {
-        let holds = |node: &&DockNode| matches!(node, DockNode::Tabs { widgets, .. } if widgets[0] == widget);
-        page.nodes.iter().find(holds).unwrap().id().to_owned()
-    };
-    for (peer, added) in [("trace-1", "a-left"), ("p-values", "k-right")] {
-        let (peer, added) = (group(peer), group(added));
-        assert!(page.nodes.iter().any(|node| matches!(
-            node,
-            DockNode::Split { first, second, .. } if *first == peer && *second == added
-        )));
+    loaded.definition.workspace.unwrap().pages()[0].clone()
+}
+
+#[test]
+fn a_docked_widget_is_one_new_file() {
+    let project = Project::new();
+    dock(&project, "f-plot", "trace-1");
+    assert!(project.changed_lines().is_empty());
+    let status = git(project.dir.path(), &["status", "--short"]);
+    assert_eq!(status, "?? canexus/pages/main/trace-f-plot.toml\n");
+}
+
+#[test]
+fn widgets_docked_by_two_people_merge() {
+    for (left, right) in [("trace-1", "p-values"), ("trace-1", "trace-1")] {
+        let project = Project::new();
+        dock(&project, "f-plot", "trace-1");
+        dock(&project, "p-values", "f-plot");
+        git(project.dir.path(), &["add", "-A"]);
+        git(project.dir.path(), &["commit", "-m", "layout"]);
+        let output = project.merge(
+            |project| dock(project, "a-left", left),
+            |project| dock(project, "k-right", right),
+        );
+        assert!(output.status.success(), "{output:?}");
+        let page = page(&project);
+        assert_eq!(page.widgets.len(), 5);
+        if left == right {
+            continue;
+        }
+        // Each new widget is beside the one it was docked to.
+        let group = |widget: &str| {
+            let holds = |node: &&DockNode| matches!(node, DockNode::Tabs { widgets, .. } if widgets[0] == widget);
+            page.nodes.iter().find(holds).unwrap().id().to_owned()
+        };
+        for (peer, added) in [("trace-1", "a-left"), ("p-values", "k-right")] {
+            let (peer, added) = (group(peer), group(added));
+            assert!(page.nodes.iter().any(|node| matches!(
+                node,
+                DockNode::Split { first, second, .. } if *first == peer && *second == added
+            )));
+        }
     }
+}
+
+fn change_page(project: &Project, change: impl FnOnce(&mut WorkspaceDefinition)) {
+    project.edit(|draft| change(draft.workspace.as_mut().unwrap()));
+}
+
+/// REQ-GIT-017.
+#[test]
+fn contradictions_after_a_merge_are_shown_and_reported() {
+    let project = Project::new();
+    dock(&project, "f-plot", "trace-1");
+    for id in ["b", "c"] {
+        change_page(&project, |model| {
+            let command = WorkspaceCommand::AddPage {
+                id: id.into(),
+                name: id.into(),
+            };
+            model.apply(command).unwrap();
+        });
+    }
+    let root = project.dir.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "pages"]);
+    let send = |page: &'static str| {
+        move |project: &Project| {
+            change_page(project, |model| {
+                let command = WorkspaceCommand::MoveWidget {
+                    widget: "f-plot".into(),
+                    page: page.into(),
+                    tabs: "tabs".into(),
+                };
+                model.apply(command).unwrap();
+            });
+        }
+    };
+    // Both move the widget, each to another page. Git asks where a renamed
+    // file belongs and keeps both.
+    let output = project.merge(send("b"), send("c"));
+    assert!(!output.status.success());
+    let loaded = load(&project.manifest()).unwrap();
+    let text: Vec<String> = loaded.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(text.len(), 1, "{text:?}");
+    assert!(text[0].contains("is not shown: the same widget is on page b"));
+    // Deleting it removes both files.
+    change_page(&project, |model| {
+        let widget = "f-plot".into();
+        model
+            .apply(WorkspaceCommand::RemoveWidget { widget })
+            .unwrap();
+    });
+    assert!(load(&project.manifest()).unwrap().diagnostics.is_empty());
+    assert!(!root.join("canexus/pages/c/trace-f-plot.toml").exists());
+}
+
+#[test]
+fn a_widget_beside_a_deleted_one_stays() {
+    let project = Project::new();
+    dock(&project, "f-plot", "trace-1");
+    git(project.dir.path(), &["add", "-A"]);
+    git(project.dir.path(), &["commit", "-m", "plot"]);
+    let output = project.merge(
+        |project| {
+            change_page(project, |model| {
+                let widget = "f-plot".into();
+                model
+                    .apply(WorkspaceCommand::RemoveWidget { widget })
+                    .unwrap();
+            });
+        },
+        |project| dock(project, "k-values", "f-plot"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let loaded = load(&project.manifest()).unwrap();
+    assert_eq!(loaded.diagnostics.len(), 1, "{:?}", loaded.diagnostics);
+    let mut model = loaded.definition.workspace.unwrap();
+    assert_eq!(model.pages()[0].widgets.len(), 2);
+    // The next layout change of the page repairs the file.
+    model
+        .apply(WorkspaceCommand::MinimizeWidget {
+            widget: "trace-1".into(),
+        })
+        .unwrap();
+    project.edit(|draft| draft.workspace = Some(model));
+    page(&project);
 }
 
 #[test]

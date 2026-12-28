@@ -1,13 +1,4 @@
 schema_version = 1
-order = 4294967296
-
-[page]
-id = "main"
-name = "Main"
-floating = false
-root = "root"
-
-[[page.widgets]]
 id = "3a22587e-1eb6-4780-92f8-308c13176e1a"
 type = "builtin.trace"
 title = "Trace"
@@ -88,15 +79,3 @@ configuration = '''
   "side_tools": false
 }
 '''
-
-[[page.widgets]]
-id = "b5cc8c5b-b6da-4b18-a4b0-9c4af8180f1b"
-type = "builtin.signals"
-title = "Signal Explorer"
-configuration_version = 1
-configuration = ""
-
-[[page.nodes]]
-id = "root"
-kind = "tabs"
-widgets = ["3a22587e-1eb6-4780-92f8-308c13176e1a", "b5cc8c5b-b6da-4b18-a4b0-9c4af8180f1b"]

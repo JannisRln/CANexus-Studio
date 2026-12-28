@@ -1805,10 +1805,16 @@ def verify_widget_lifecycle_keyboard(title, tab_present):
     print("Passed keyboard-only widget minimize, restore and cancelled delete", flush=True)
 
 
+def page_text(page):
+    """The page file and the file of each widget."""
+    return "".join(f"# {path.name}\n{path.read_text(encoding='utf-8')}"
+                   for path in sorted(page.glob("*.toml")))
+
+
 def verify_widget_lifecycle(page):
     """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
     # Where a widget is belongs to the person and is kept without a save.
-    personal = page.parents[1] / "local" / "pages" / page.name
+    personal = page.parents[1] / "local" / "pages" / f"{page.name}.toml"
 
     def tab_present(name, present):
         poll(lambda nodes: True if any(
@@ -1816,7 +1822,7 @@ def verify_widget_lifecycle(page):
              f"{name!r} page tab presence is not {present}")
 
     title = "Measurement Configuration"
-    saved = page.read_bytes()
+    saved = page_text(page)
     click(f"Minimize widget {title}")
     tab_present(title, False)
     find("Minimized", "label")
@@ -1824,7 +1830,7 @@ def verify_widget_lifecycle(page):
     poll(lambda _: True if personal.is_file()
          and "minimized = true" in personal.read_text(encoding="utf-8") else None,
          "minimized widget was not saved in the personal view")
-    assert page.read_bytes() == saved, "a personal change was written to the project"
+    assert page_text(page) == saved, "a personal change was written to the project"
     assert (personal.parents[1] / ".gitignore").read_text(encoding="utf-8").endswith("*\n")
 
     # The toolbar entry restores the same instance next to its former neighbour.
@@ -1852,7 +1858,7 @@ def verify_widget_lifecycle(page):
     find("Engine | 1 widget", "label")
     click("Save Project")
     poll(lambda _: True if "builtin.measurement_configuration"
-         not in page.read_text(encoding="utf-8") else None,
+         not in page_text(page) else None,
          "deleted widget remained in the page file")
     print("Passed widget minimize, save, restore, cancelled and confirmed delete")
 
@@ -1862,7 +1868,7 @@ def verify_project_start(restart=False):
     state = Path(os.environ["XDG_STATE_HOME"])
     directory = state / "new-ecu"
     manifest = directory / "canexus.toml"
-    page = directory / "canexus" / "pages" / "engine.toml"
+    page = directory / "canexus" / "pages" / "engine"
 
     def absent(name):
         poll(lambda nodes: True if not any(n == name for _, n, _ in nodes) else None,
@@ -1890,7 +1896,7 @@ def verify_project_start(restart=False):
         find("Trace", "page tab")
         click("Measurement Configuration", "page tab")
         find("Drive", "label")
-        assert page.is_file()
+        assert (page / "page.toml").is_file()
         verify_widget_lifecycle(page)
         return
 
@@ -1957,8 +1963,8 @@ def verify_project_start(restart=False):
     click("Save Project")
     find("Measurement channels saved in canexus.toml", "label")
     assert b"Drive" in manifest.read_bytes()
-    poll(lambda _: True if page.is_file() else None, "page file not saved")
-    saved_page = page.read_text(encoding="utf-8")
+    poll(lambda _: True if (page / "page.toml").is_file() else None, "page file not saved")
+    saved_page = page_text(page)
     assert "builtin.measurement_configuration" in saved_page, saved_page
     assert "Drive" not in saved_page, "measurement draft was copied into the page file"
     click("Start")
@@ -1967,12 +1973,12 @@ def verify_project_start(restart=False):
     assert not find("New logical channel", "entry").get_state_set().contains(
         Atspi.StateType.ENABLED), "measurement configuration remained editable during capture"
     saved_manifest = manifest.read_bytes()
-    saved_page_bytes = page.read_bytes()
+    saved_page_files = page_text(page)
     subprocess.run(["xdotool", "key", "ctrl+s"], check=True, timeout=5)
     find("Project unchanged", "label")
     find("Capturing", "label")
     assert manifest.read_bytes() == saved_manifest
-    assert page.read_bytes() == saved_page_bytes
+    assert page_text(page) == saved_page_files
     click("Stop")
     find("Stopped", "label")
     poll(lambda nodes: True if any(
@@ -2481,8 +2487,8 @@ def verify_canopen_descriptions():
 def create_database_fixture(state, theme, comfortable):
     """Create real portable files; no preview-only application renderer."""
     project = state / "database-fixture"
-    pages = project / "canexus" / "pages"
-    pages.mkdir(parents=True)
+    page = project / "canexus" / "pages" / "database"
+    page.mkdir(parents=True)
     state_dir = state / "canexus-studio"
     state_dir.mkdir()
     manifest = project / "canexus.toml"
@@ -2514,22 +2520,13 @@ bitrate = 500000
             ' SG_ Speed : 0|16@1+ (0.1,0) [0|100] "km/h" ECU\n',
             encoding="utf-8",
         )
-    (pages / "database.toml").write_text("""schema_version = 1
-[page]
-id = "database"
-name = "Databases"
-floating = false
-root = "root"
-[[page.widgets]]
+    (page / "page.toml").write_text('schema_version = 1\nname = "Databases"\n', encoding="utf-8")
+    (page / "database.toml").write_text("""schema_version = 1
 id = "database-widget"
 type = "builtin.database"
 title = "Database"
 configuration_version = 1
 configuration = ""
-[[page.nodes]]
-id = "root"
-kind = "tabs"
-widgets = ["database-widget"]
 """, encoding="utf-8")
     (state_dir / "recent-projects.json").write_text(json.dumps({
         "schema_version": 1,

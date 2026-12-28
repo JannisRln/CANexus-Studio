@@ -88,7 +88,7 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PROJ-011 | Accepted | Each shared workspace page is stored in an independently discovered file, including dock topology, stable panel instances, floating intent and portable configuration. Personal presets, transient state and monitor placement remain local. See ADR-014. |
+| REQ-PROJ-011 | Accepted | Each shared workspace page is stored in an independently discovered folder with one file per widget (owner change 2026-12-28, [ADR-015](30-adr-015-versionable-projects.md)), including the place of each widget, stable panel instances, floating intent and portable configuration. Personal presets, transient state and monitor placement remain local. See ADR-014. |
 | REQ-PROJ-012 | Accepted | ECU project references portable logical channels; physical device mappings are machine-local. |
 
 Acceptance: two checkouts resolve distinct DBCs and restore their own project layouts; saving a changed layout modifies only affected page files; personal preset edits and opening/closing an unchanged project leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings may be completed automatically only from unambiguous supported discovery results; ambiguous or unavailable endpoints remain unresolved. Mapping never starts measurement or authorizes transmission.

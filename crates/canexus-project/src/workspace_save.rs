@@ -269,11 +269,7 @@ impl WorkspaceEdit {
             workspace
                 .into_iter()
                 .flat_map(WorkspaceDefinition::pages)
-                .map(|page| {
-                    let mut page = page.clone();
-                    crate::workspace::clear_tab_selection(&mut page);
-                    (page.id.clone(), page)
-                })
+                .map(|page| (page.id.clone(), crate::workspace::portable(page)))
                 .collect::<BTreeMap<_, _>>()
         };
         let page_order = |workspace: Option<&WorkspaceDefinition>| {
@@ -459,23 +455,21 @@ impl WorkspaceEdit {
                     continue;
                 };
                 for node in &mut page.nodes {
-                    if let crate::DockNode::Tabs {
-                        id,
-                        widgets,
-                        active,
+                    let crate::DockNode::Tabs {
+                        widgets, active, ..
                     } = node
-                    {
-                        if let Some(crate::DockNode::Tabs {
-                            widgets: old_widgets,
-                            active: old_active,
+                    else {
+                        continue;
+                    };
+                    let selected = previous.nodes.iter().find_map(|node| match node {
+                        crate::DockNode::Tabs {
+                            widgets: old,
+                            active,
                             ..
-                        }) = previous.nodes.iter().find(|node| node.id() == id.as_str())
-                        {
-                            if widgets == old_widgets {
-                                *active = *old_active;
-                            }
-                        }
-                    }
+                        } if old == widgets => Some(*active),
+                        _ => None,
+                    });
+                    *active = selected.unwrap_or(0);
                 }
             }
             *saved = WorkspaceDefinition::new(active, pages)?;
@@ -1352,7 +1346,10 @@ mod project_save_tests {
         let report = editor.save_project(&draft).unwrap();
         assert!(report.is_complete());
         assert_eq!(report.files.len(), 1);
-        assert_eq!(report.files[0].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(
+            report.files[0].relative_path,
+            "canexus/pages/analysis/page.toml"
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
 
@@ -1361,7 +1358,7 @@ mod project_save_tests {
         let corrected = manifest.replace("build/firmware.elf", "build/new.elf");
         fs::write(&path, &corrected).unwrap();
         draft.workspace = Some(page("Local draft"));
-        let page_path = directory.path().join("canexus/pages/analysis.toml");
+        let page_path = directory.path().join("canexus/pages/analysis/page.toml");
         let original_page = fs::read(&page_path).unwrap();
         assert!(matches!(
             editor.save_project(&draft),
@@ -1444,14 +1441,17 @@ mod project_save_tests {
         assert_eq!(report.files.len(), 2);
         assert_eq!(report.files[0].relative_path, "canexus.toml");
         assert_eq!(report.files[0].result, Ok(ProjectFileAction::Updated));
-        assert_eq!(report.files[1].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(
+            report.files[1].relative_path,
+            "canexus/pages/analysis/page.toml"
+        );
         assert_eq!(report.files[1].result, Ok(ProjectFileAction::Created));
         assert_eq!(report.pages.unwrap(), WorkspaceSaveOutcome::Updated);
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# keep the project comment"));
         assert!(updated.contains("name = 'ecu'"));
         assert!(updated.contains("[future]\nunknown = 42"));
-        let page_path = directory.path().join("canexus/pages/analysis.toml");
+        let page_path = directory.path().join("canexus/pages/analysis/page.toml");
         let page_bytes = fs::read(&page_path).unwrap();
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
 
@@ -1814,12 +1814,12 @@ mod project_save_tests {
         assert!(git(&second, &["status", "--porcelain"]).is_empty());
         assert!(!second.join("canexus").exists());
         let first_root = fs::read(&first_path).unwrap();
-        let first_page = fs::read(first.join("canexus/pages/analysis.toml")).unwrap();
+        let first_page = fs::read(first.join("canexus/pages/analysis/page.toml")).unwrap();
 
         assert!(b.save_project(&draft_b).unwrap().is_complete());
         assert_eq!(fs::read(&first_path).unwrap(), first_root);
         assert_eq!(
-            fs::read(first.join("canexus/pages/analysis.toml")).unwrap(),
+            fs::read(first.join("canexus/pages/analysis/page.toml")).unwrap(),
             first_page
         );
         for (root, path, draft) in [
@@ -1828,7 +1828,7 @@ mod project_save_tests {
         ] {
             git(
                 root,
-                &["add", "canexus.toml", "canexus/pages/analysis.toml"],
+                &["add", "canexus.toml", "canexus/pages/analysis/page.toml"],
             );
             git(root, &["commit", "--no-verify", "-qm", "save"]);
             let mut reopened = WorkspaceEdit::open(path).unwrap();
@@ -1864,7 +1864,9 @@ mod project_save_tests {
         draft.workspace =
             Some(WorkspaceDefinition::new("analysis".into(), vec![analysis]).unwrap());
         assert!(editor.save_project(&draft).unwrap().is_complete());
-        let page_path = directory.path().join("canexus/pages/analysis.toml");
+        let page_path = directory
+            .path()
+            .join("canexus/pages/analysis/vendor-unavailable-external.toml");
         let bytes = fs::read(&page_path).unwrap();
 
         let mut reopened = WorkspaceEdit::open(&path).unwrap();

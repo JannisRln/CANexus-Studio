@@ -1,0 +1,11 @@
+schema_version = 1
+id = "b5cc8c5b-b6da-4b18-a4b0-9c4af8180f1b"
+type = "builtin.signals"
+title = "Signal Explorer"
+configuration_version = 1
+configuration = ""
+
+[place]
+beside = "3a22587e-1eb6-4780-92f8-308c13176e1a"
+side = "tab"
+order = 1000

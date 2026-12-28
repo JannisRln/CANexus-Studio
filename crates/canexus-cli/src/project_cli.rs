@@ -235,5 +235,7 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::UnsupportedChannelType => "unsupported-channel-type".into(),
         DiagnosticCode::InvalidBitrate => "invalid-bitrate".into(),
         DiagnosticCode::InvalidValue => "invalid-value".into(),
+        DiagnosticCode::PageConflict => "page-conflict".into(),
+        DiagnosticCode::UnusedPageFile => "unused-page-file".into(),
     }
 }

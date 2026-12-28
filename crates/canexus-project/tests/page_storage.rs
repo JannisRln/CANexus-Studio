@@ -31,7 +31,7 @@ fn model(pages: Vec<WorkspacePage>) -> WorkspaceDefinition {
 }
 
 fn page_path(root: &Path, id: &str) -> std::path::PathBuf {
-    root.join("canexus/pages").join(format!("{id}.toml"))
+    root.join("canexus/pages").join(id).join("page.toml")
 }
 
 fn init(root: &Path) -> std::path::PathBuf {
@@ -136,10 +136,17 @@ fn invalid_fragments_and_old_inline_layout_fail_without_writes() {
         .unwrap();
     let path = page_path(dir.path(), A);
     let before = fs::read_to_string(&path).unwrap();
-    fs::write(page_path(dir.path(), B), &before).unwrap();
-    assert!(load(&manifest).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), before);
-    fs::remove_file(page_path(dir.path(), B)).unwrap();
+    for damaged in [
+        "name = \"A\"\n".to_owned(),
+        format!("<<<<<<< HEAD\n{before}"),
+        format!("{before}unknown = 1\n"),
+        before.replace("\"A\"", "\"\""),
+    ] {
+        fs::write(&path, &damaged).unwrap();
+        assert!(load(&manifest).is_err(), "{damaged}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    }
+    fs::write(&path, &before).unwrap();
     let old = format!("{ROOT}\n[workspace]\nschema_version = 1\n");
     fs::write(&manifest, &old).unwrap();
     assert!(WorkspaceEdit::open(&manifest).is_err());
@@ -215,7 +222,7 @@ fn independent_git_additions_merge_without_a_manifest_inventory() {
     assert!(status.status.success());
     assert_eq!(
         String::from_utf8_lossy(&status.stdout).trim(),
-        format!("canexus/pages/{C}.toml")
+        format!("canexus/pages/{C}/page.toml")
     );
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
 }

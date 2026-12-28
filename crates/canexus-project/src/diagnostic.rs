@@ -39,6 +39,11 @@ pub enum DiagnosticCode {
     InvalidBitrate,
     /// A value with the wrong type, an invalid name or an excessive length.
     InvalidValue,
+    /// A page is shown differently from its files, because one is missing or
+    /// they contradict each other.
+    PageConflict,
+    /// A page file that is not shown. It is kept.
+    UnusedPageFile,
 }
 
 /// One finding about a project file, tied to a key path such as
