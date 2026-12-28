@@ -1412,6 +1412,7 @@ print("denial success")
                         trace: approved,
                         can_channels: Vec::new(),
                         queue_batches: 1,
+                        status: None,
                         transmit: None,
                     },
                 )
@@ -1502,6 +1503,7 @@ print("write done")
                     trace: false,
                     can_channels: Vec::new(),
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )
@@ -1819,6 +1821,7 @@ print("event success")
                         },
                     ],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )
@@ -1985,6 +1988,7 @@ print("event success")
             trace: false,
             can_channels: Vec::new(),
             queue_batches: 1,
+            status: None,
             transmit: None,
         }
     }
@@ -3384,6 +3388,7 @@ assert not worker.is_alive()
                         transmit: None,
                     }],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
             )

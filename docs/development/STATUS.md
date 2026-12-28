@@ -1,14 +1,24 @@
 # Implementation status
 
+## DEV-042 — Channel and recording events, resource use of scripts (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f86ec81a`; PR opened with this change. Owned scope: `script_ipc/status.rs`, the status handlers in `worker.py`, `script_ui/usage.rs`. REQ-SCR-003, REQ-SCR-007, REQ-SCR-041.
+- Implemented: `canexus.on_channel_state` and `canexus.on_recording`; `canexus.channels()` has the state of each channel; the Script Manager shows CPU and memory of every running script ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22)).
+- Dependency: `sysinfo` (MIT) is now a direct dependency of the desktop. It was already part of the app through `craft-platform`, with the same features.
+- Tests: only changes count, bounded list, position and loss, channels of the script only, end of the measurement; handlers per channel, one request per interval, unknown channel; sum over child processes, reused process numbers; a real Python script gets the start and the end of a recording and a reported bus-off.
+- Also: the state of a failed script says `exit code 1` instead of the raw Rust value.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3401 passed, 0 failed, 73 ignored; 10 capture tests with a mock adapter; the real Python script test of the desktop, run separately; 35 Python script tests (1 skipped). Virtual session under Xvfb: CPU, memory and cyclic frames of a running script while a recording was made. The label separator and the exit code text changed after that look; the test runs are newer.
+- Remaining: channel states with a real adapter; callback latency, queue depth and garbage collection in the Script Manager (REQ-SCR-040/041); events of diagnostic modules (REQ-SCR-005); native Windows check.
+
 ## DEV-042 — Cyclic messages from Python scripts (2026-12-27)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `10b1583e`; PR opened with this change. Owned scope: `script_ipc/cyclic.rs`, the script jobs in `send_engine.rs`, `script_tx.rs`, `worker.py`. REQ-SCR-006, REQ-SCR-029.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `10b1583e`; PR #608, merged as `f86ec81a` with 14 of 14 checks passed on `f530b189`. Owned scope: `script_ipc/cyclic.rs`, the script jobs in `send_engine.rs`, `script_tx.rs`, `worker.py`. REQ-SCR-006, REQ-SCR-029.
 - Implemented: `canexus.send_cyclic` and `canexus.send_signals_cyclic` hand a message to the transmit engine, which keeps the period; content can be changed and the message stopped while it runs ([rules](DEV-042-script-engine.md#scripts-as-measurement-nodes-2026-12-22), [DEV-DEC-108](DECISIONS.md)). Before, a script needed a Python timer for every period.
 - `canexus.run()` without a handler keeps a script alive that only sends.
 - CAN FD frames of a script on a channel that runs as Classic CAN are refused with a reason before they reach the adapter.
 - Tests: period through content changes, count, stop, end of the approval with a frame waiting at the adapter, Stop all, disarm, end of the measurement, limits, validation; a real Python script in a virtual measurement.
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3396 passed, 0 failed, 73 ignored; the Python script tests of the core and the desktop, which CI runs separately, and the capture tests with the mock adapter passed.
-- Remaining: sequences, triggers and deadlines from scripts; typed events for channel and recording state (REQ-SCR-003); resource use in the Script Manager (REQ-SCR-040/041); native Windows check, a real adapter.
+- Remaining: sequences, triggers and deadlines from scripts; native Windows check, a real adapter.
 
 ## DEV-025 — Cache of the Windows layout recovery check (2026-12-27)
 

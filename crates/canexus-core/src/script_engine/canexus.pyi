@@ -21,6 +21,7 @@ from typing import Any, Literal, TypedDict, TypeVar
 _F = TypeVar("_F", bound=Callable[..., object])
 _Direction = Literal["rx", "tx"]
 _SignalKey = tuple[int, bool, str]
+_ChannelState = Literal["error_active", "error_warning", "error_passive", "bus_off"]
 
 class _SignalBase(TypedDict):
     dbc_source: int
@@ -83,6 +84,7 @@ class Channel(TypedDict):
     channel: int
     dbc: bool
     transmit: bool
+    state: _ChannelState
 
 class Sample(TypedDict):
     signal: Signal
@@ -122,6 +124,16 @@ def on_signal_change(name: str, *, can_id: int, channel: str | None = None,
 
 def on_timer(*, interval_ms: int) -> Callable[[_F], _F]:
     """Call the function periodically (10..3600000 ms): handler()."""
+
+def on_channel_state(*, channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when a CAN controller changes its error state.
+
+    handler(channel, old, new) with "error_active", "error_warning",
+    "error_passive" or "bus_off". channels() tells the current state.
+    """
+
+def on_recording() -> Callable[[_F], _F]:
+    """Call the function when a recording starts or ends: handler(active)."""
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,

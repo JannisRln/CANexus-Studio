@@ -4,6 +4,7 @@
 mod can_buffer;
 mod cyclic;
 mod data_transport;
+mod status;
 mod transmit;
 
 use crate::app_service::{
@@ -42,6 +43,7 @@ use std::time::{Duration, Instant};
 pub use cyclic::{
     cyclic_link, CyclicControl, CyclicLease, CyclicState, ScriptCyclic, MAX_SCRIPT_CYCLIC,
 };
+pub use status::ScriptStatus;
 pub use transmit::{ScriptTransmit, ScriptTxAction, ScriptTxRefusal, ScriptTxRequest};
 
 /// Internal IPC revision; independent of the application service revision.
@@ -74,6 +76,8 @@ pub struct ScriptAccess {
     /// Batches each channel queue may hold before the newest are dropped and
     /// counted for this worker only; must not exceed the session's limit.
     pub queue_batches: usize,
+    /// Channel and recording state of the measurement; `None` without one.
+    pub status: Option<Arc<ScriptStatus>>,
     /// Transmit queue of the measurement host; `None` makes every channel
     /// receive-only.
     pub transmit: Option<Arc<dyn ScriptTransmit>>,
@@ -318,6 +322,7 @@ pub(super) struct Binding {
     queue_batches: usize,
     transmit: Option<Arc<dyn ScriptTransmit>>,
     cyclic: Mutex<cyclic::CyclicJobs>,
+    status: Option<Arc<ScriptStatus>>,
 }
 
 impl Binding {
@@ -444,6 +449,7 @@ impl Binding {
             queue_batches,
             transmit: access.transmit,
             cyclic: Mutex::default(),
+            status: access.status,
         })
     }
 
@@ -1007,6 +1013,9 @@ impl Binding {
                     "channel": state.channel.channel.get(),
                     "dbc": state.channel.dbc.is_some(),
                     "transmit": self.transmit.is_some() && state.channel.transmit.is_some(),
+                    "state": self.status.as_ref().map_or("error_active", |status| {
+                        status.channel_name(state.channel.channel)
+                    }),
                 })
             })
             .collect();
@@ -1161,6 +1170,11 @@ impl Binding {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
                 self.channels()
+            }
+            "status_changes" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.status_changes(&params)
             }
             "signal_channels" => {
                 let key: SignalSelector =
@@ -2126,7 +2140,7 @@ mod tests {
                                 .unwrap()],
                             )
                             .unwrap(),
-                        )),transmit: None, }],queue_batches: 1, transmit: None, },
+                        )),transmit: None, }],queue_batches: 1, status: None, transmit: None, },
                 None,
             )
             .unwrap(),
@@ -2289,6 +2303,7 @@ mod tests {
                         transmit: None,
                     }],
                     queue_batches: 1,
+                    status: None,
                     transmit: None,
                 },
                 None,
@@ -2445,7 +2460,7 @@ mod tests {
                             )
                             .unwrap(),
                         )),transmit: None, },
-                ],queue_batches: 1, transmit: None, },
+                ],queue_batches: 1, status: None, transmit: None, },
             None,
         )
         .unwrap();

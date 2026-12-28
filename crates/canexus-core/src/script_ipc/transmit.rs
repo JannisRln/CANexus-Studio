@@ -350,6 +350,7 @@ mod tests {
         project: ProjectHandle,
         session: SessionHandle,
         queue: Arc<Queue>,
+        status: Arc<super::super::ScriptStatus>,
     }
 
     impl Rig {
@@ -407,6 +408,7 @@ mod tests {
                 project,
                 session,
                 queue: Arc::default(),
+                status: Arc::default(),
             }
         }
 
@@ -450,6 +452,7 @@ mod tests {
                     },
                 ],
                 queue_batches: 4,
+                status: Some(Arc::clone(&self.status)),
                 transmit: Some(Arc::clone(&self.queue) as Arc<dyn ScriptTransmit>),
             }
         }
@@ -574,6 +577,55 @@ mod tests {
 
     fn state(binding: &Binding, job: u64) -> Value {
         call(binding, "cyclic_state", json!({"job": job})).unwrap()["state"].clone()
+    }
+
+    #[test]
+    fn status_changes_follow_the_position_and_the_channels_of_the_script() {
+        use crate::can::bus_event::CanBusState;
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let read = |after: Value| call(&binding, "status_changes", json!({"after": after}));
+        // What happened before the script asked is only the current state.
+        rig.status
+            .set_channel(ChannelId::new(0), CanBusState::ErrorPassive);
+        assert_eq!(
+            read(Value::Null).unwrap(),
+            json!({"next": 1, "lost": 0, "changes": []})
+        );
+        let channels = call(&binding, "channels", json!({})).unwrap();
+        assert_eq!(channels[0]["state"], "error_passive");
+        assert_eq!(channels[1]["state"], "error_active");
+        rig.status
+            .set_channel(ChannelId::new(0), CanBusState::BusOff);
+        // Channel 7 belongs to the measurement, but not to this script.
+        rig.status
+            .set_channel(ChannelId::new(7), CanBusState::BusOff);
+        rig.status.set_recording(true);
+        assert_eq!(
+            read(json!(1)).unwrap(),
+            json!({"next": 4, "lost": 0, "changes": [
+                {"channel": "CAN1", "old": "error_passive", "new": "bus_off"},
+                {"recording": true},
+            ]})
+        );
+        assert_eq!(read(json!(4)).unwrap()["changes"], json!([]));
+        assert_eq!(read(json!(5)), Err("invalid_params"));
+        // A script that stopped reading learns how much it missed.
+        for index in 0..300 {
+            rig.status.set_recording(index % 2 == 1);
+        }
+        let page = read(json!(4)).unwrap();
+        assert_eq!(page["lost"], 300 - 256);
+        assert_eq!(page["changes"].as_array().unwrap().len(), 32);
+        assert_eq!(page["next"], 4 + (300 - 256) + 32);
+        // The end of the measurement is the end of the changes.
+        let ended = Binding::connect(rig.access(), None).unwrap();
+        rig.service
+            .lock()
+            .unwrap()
+            .stop_capture(rig.session)
+            .unwrap();
+        assert!(call(&ended, "status_changes", json!({"after": 0})).is_err());
     }
 
     #[test]

@@ -44,6 +44,8 @@ use crate::write_console::{RunLines, Severity};
 mod preferences;
 use preferences::Preferences;
 pub(crate) mod stub;
+mod usage;
+use usage::{Usage, UsageMonitor};
 
 /// Python scripts only; the chosen file must lie inside the project folder.
 const PYTHON_FILTER: FileFilter = FileFilter {
@@ -66,6 +68,7 @@ struct RunView {
     busy: bool,
     state: String,
     pid: Option<u32>,
+    usage: Option<Usage>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dropped: [u64; 2],
@@ -313,6 +316,7 @@ impl ControllerScope {
             trace: false,
             can_channels: Vec::new(),
             queue_batches: 1,
+            status: None,
             transmit: None,
         }
     }
@@ -511,7 +515,11 @@ fn update_run(
                 {
                     "Stopped (measurement ended)".into()
                 }
-                ScriptState::Exited { code, .. } => format!("Failed (exit {code:?})"),
+                ScriptState::Exited {
+                    code: Some(code), ..
+                } => format!("Failed (exit code {code})"),
+                // On Linux a signal ends a process without an exit code.
+                ScriptState::Exited { code: None, .. } => "Failed (no exit code)".into(),
                 ScriptState::Cancelled => {
                     format!("Stopped ({:?})", engine.stop_reason(id).ok().flatten())
                 }
@@ -546,6 +554,7 @@ fn update_run(
                 };
                 report_end(run, outbox, failure);
                 run.view.busy = false;
+                run.view.usage = None;
             } else {
                 run.view.state.push_str(" · cleaning up");
             }
@@ -576,6 +585,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
     let mut scope: Option<ControllerScope> = None;
     let mut runs = BTreeMap::<u64, Running>::new();
     let mut editors: Vec<Child> = Vec::new();
+    let mut monitor = UsageMonitor::default();
     while !shutdown.load(Ordering::Acquire) {
         match receiver.recv_timeout(TICK) {
             Ok(Request::Start(start)) => {
@@ -672,6 +682,13 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if monitor.is_due(!runs.is_empty()) {
+            let pids: Vec<u32> = runs.values().filter_map(|run| run.view.pid).collect();
+            let usage = monitor.read(&pids);
+            for run in runs.values_mut() {
+                run.view.usage = run.view.pid.and_then(|pid| usage.get(&pid).copied());
+            }
         }
         if let Some(current) = &mut scope {
             if !current.project_open.load(Ordering::Acquire) {
@@ -1628,6 +1645,9 @@ impl ScriptUi {
                                 components::status(ui, StatusKind::Error, "Invalid path");
                             } else if let Some(status) = status {
                                 components::status(ui, StatusKind::Neutral, &status.state);
+                                if let Some(usage) = status.usage {
+                                    usage_label(ui, usage);
+                                }
                             } else {
                                 components::status(
                                     ui,
@@ -1683,12 +1703,18 @@ impl ScriptUi {
                 }
             });
             if let Some(view) = view {
-                ui.label(format!(
-                    "{}{}",
-                    view.state,
-                    view.pid
-                        .map_or_else(String::new, |pid| format!(" · PID {pid}"))
-                ));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{}{}",
+                        view.state,
+                        view.pid
+                            .map_or_else(String::new, |pid| format!(" · PID {pid}"))
+                    ));
+                    if let Some(usage) = view.usage {
+                        ui.label("·");
+                        usage_label(ui, usage);
+                    }
+                });
                 if let Some(report) = &view.report {
                     ui.separator();
                     ui.strong(format!("Test results · {:?}", report.phase));
@@ -1837,6 +1863,13 @@ impl ScriptUi {
     }
 }
 
+/// Shows the resource use of a running script.
+fn usage_label(ui: &mut egui::Ui, usage: Usage) {
+    ui.label(usage.label()).on_hover_text(
+        "Python process with the programs it started, read every two seconds. 100 % is one processor core.",
+    );
+}
+
 /// Maps actual runner outcomes without inferring success from a pending case.
 fn test_outcome_status(outcome: TestOutcome) -> (StatusKind, &'static str) {
     match outcome {
@@ -1911,7 +1944,7 @@ mod tests {
         report_end(
             &mut run,
             &outbox,
-            Some((Severity::Error, "flood.py: Failed (exit Some(1))".into())),
+            Some((Severity::Error, "flood.py: Failed (exit code 1)".into())),
         );
         let messages = drained(&outbox);
         assert_eq!(messages.len(), 200 + 2);
@@ -2030,6 +2063,10 @@ mod tests {
         let ticket = Ticket::new(false);
         ticket.publish(&RunView {
             state: "Finished".into(),
+            usage: Some(Usage {
+                cpu_percent: Some(12),
+                memory_bytes: 30 << 20,
+            }),
             report: Some(TestReport {
                 file: "tests.py".into(),
                 discovery_only: false,
@@ -2350,6 +2387,17 @@ while counted.state in ("starting", "running"):
 canexus.write("counted " + counted.state)
 message = canexus.send_cyclic(0x7A5, [1], period_ms=20, channel="Body")
 message.update([9])
+
+@canexus.on_recording()
+def recording(active):
+    canexus.write(f"recording {active}")
+
+@canexus.on_channel_state(channel="Chassis")
+def state(channel, old, new):
+    canexus.write(f"{channel}: {old} to {new}")
+    canexus.write("now " + canexus.channels()[1]["state"])
+
+canexus.write("waiting")
 canexus.run()
 "#,
         )
@@ -2362,11 +2410,15 @@ canexus.run()
             logical: project.definition.channels.keys().cloned().collect(),
             ..ScriptChannels::default()
         });
+        let manager =
+            canexus_core::ingest::ResourceManager::new(crate::capture::manual_profile(16).unwrap());
+        let budget = manager.recorder_budget();
+        let tap = crate::recording_controller::RecordingTap::new();
         let mut capture = Capture::start(
             Arc::new(Mutex::new(Snapshot::default())),
-            canexus_core::ingest::ResourceManager::new(crate::capture::manual_profile(16).unwrap()),
+            manager,
             Arc::new(Mutex::new(PageRequests::default())),
-            crate::recording_controller::RecordingTap::new(),
+            Arc::clone(&tap),
             None,
         )
         .unwrap();
@@ -2393,6 +2445,45 @@ canexus.run()
         wait_line(&mut ui, live.clone(), "sent on Chassis: 010203");
         wait_line(&mut ui, live.clone(), "counted finished");
         wait_line(&mut ui, live.clone(), "sent on Body: 09");
+        // Channel and recording state reach the script as events.
+        wait_line(&mut ui, live.clone(), "waiting");
+        let mut recording = crate::recording_controller::RecordingController::new(tap);
+        // Recordings are refused inside a project folder.
+        let recordings = tempfile::tempdir().unwrap();
+        recording.directory_text = recordings.path().display().to_string();
+        recording.start(budget);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !recording.is_recording() {
+            assert!(
+                Instant::now() < deadline,
+                "recording did not start: {:?}",
+                recording.view()
+            );
+            recording.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait_line(&mut ui, live.clone(), "recording True");
+        recording.stop();
+        wait_line(&mut ui, live.clone(), "recording False");
+        // A virtual bus has no error states, so the report is made here.
+        let port = live.as_ref().unwrap().scripts.clone().unwrap();
+        port.status.set_channel(
+            canexus_core::event::ChannelId::new(port.channels[1].0),
+            canexus_core::can::bus_event::CanBusState::BusOff,
+        );
+        wait_line(&mut ui, live.clone(), "Chassis: error_active to bus_off");
+        wait_line(&mut ui, live.clone(), "now bus_off");
+        // Two readings of the process list give the resource use.
+        let run = ui.rows[1].run.as_ref().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while run
+            .snapshot()
+            .is_none_or(|view| view.usage.is_none_or(|usage| usage.cpu_percent.is_none()))
+        {
+            assert!(Instant::now() < deadline, "no resource use");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(run.snapshot().unwrap().usage.unwrap().memory_bytes > 1 << 20);
         capture.tx().request_stop_all();
         wait_line(&mut ui, live.clone(), "tx_stopped");
         // The end of the measurement ends the script.

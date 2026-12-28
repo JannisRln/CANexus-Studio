@@ -10,11 +10,11 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex, PoisonError,
+        mpsc, Arc, Mutex, PoisonError,
     },
 };
 
-use canexus_core::script_ipc::{ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
+use canexus_core::script_ipc::{ScriptStatus, ScriptTransmit, ScriptTxRefusal, ScriptTxRequest};
 
 use crate::send_engine::TxCommand;
 
@@ -23,6 +23,8 @@ pub const SCRIPT_TX_QUEUE: usize = 256;
 
 /// The queue between the script IPC threads and the capture worker.
 pub struct ScriptTxQueue {
+    /// Channel and recording state of the measurement for its scripts.
+    pub status: Arc<ScriptStatus>,
     frames: Mutex<VecDeque<ScriptTxRequest>>,
     closed: AtomicBool,
     /// A cyclic message changed since the worker last looked.
@@ -35,6 +37,7 @@ impl ScriptTxQueue {
     #[must_use]
     pub fn new(wake: mpsc::SyncSender<TxCommand>) -> Self {
         Self {
+            status: Arc::default(),
             frames: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             changed: AtomicBool::new(false),

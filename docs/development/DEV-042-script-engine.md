@@ -601,6 +601,33 @@ script neither delays nor drops frames, and no Python code runs per frame.
 | `tx_queue_full` | Sending faster than the bus accepts |
 | `missing_dbc`, `unknown_message`, `unknown_signal`, `invalid_signal_value` | `send_signals` cannot encode the message |
 
+**Channel and recording state.** Rare changes of the measurement are events
+like frames:
+
+```python
+@canexus.on_channel_state(channel="CAN1")
+def state(channel, old, new):
+    if new == "bus_off":
+        canexus.write(f"{channel} left the bus", level="error")
+
+@canexus.on_recording()
+def recording(active):
+    canexus.write("Recording started" if active else "Recording ended")
+```
+
+- `on_channel_state` reports the error state of the CAN controller:
+  `error_active`, `error_warning`, `error_passive` or `bus_off`. Without
+  `channel` it covers all channels. A virtual bus has no such changes.
+- A handler gets the changes after the start of `canexus.run()`, at most about
+  50 ms late. `canexus.channels()` has the current `state` of each channel.
+- The host keeps the last 256 changes. A script that was blocked for longer
+  than that gets a warning in the Write Console with the number it missed.
+
+**Resource use.** The Script Manager shows CPU and memory of every running
+script, read every two seconds. A script is its Python process with the
+programs it started. 100 % is one processor core. Nothing is read while no
+script runs.
+
 **Stopping.** Stop all and disarm discard queued frames and withdraw the
 transmit approval of running scripts; receiving continues. `canexus.run()`
 returns normally when the measurement ends.
