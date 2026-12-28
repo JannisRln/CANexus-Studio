@@ -342,7 +342,7 @@ mod placement;
 mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
 pub(crate) use xcp::{
-    a2l_limits, calibration, is_unreadable, limits, parameter_sets, release_idle_indices,
+    calibration, from_a2l, is_unreadable, limits, parameter_sets, release_idle_indices,
     searchable_ecus, set_graphics_targets, set_measured_signals, take_graphics_additions,
     take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup, MeasureInputs,
     MeasureRequest, Routes, ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,

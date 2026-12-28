@@ -86,11 +86,19 @@ The XCP Workspace page and the demo project contain one.
 7. **Limits** shows a Min and a Max column. Values outside the limits are not
    written. Limits are part of the project (`canexus/metadata`) and are saved
    with **Save Project**.
-   **Limits from A2L** fills the empty limits of the shown parameters from the
-   A2L file of the ECU. Your own limits stay. The table works with the stored
-   values, so limits are converted to them; this needs a linear conversion in
-   the A2L file. The hint of the message lists every parameter without new
-   limits and why.
+   **From A2L** takes missing limits, conversions and units of the shown
+   parameters from the A2L file of the ECU. Your own entries stay. Limits apply
+   to the stored values, so they are converted to them; this needs a linear
+   conversion in the A2L file. The hint of the message lists what was not taken
+   and why.
+   The column **Physical** shows the value in its unit if a parameter has a
+   conversion. In a narrow table it is in the hint of the ECU value. ECU value,
+   new value, limits and parameter sets are stored values.
+   **New physical** takes a new value in the unit of the parameter. Enter turns
+   it into the nearest stored value, which then is in **New value**; both fields
+   show what will be written.
+   A conversion is `factor`, `offset` and `unit` in the entry of the parameter
+   in `canexus/metadata`: physical = stored × factor + offset.
 8. **Parameter sets** keeps a named state of the parameters in this table.
    **Save ECU values as set…** takes the current ECU values. Choose a set to
    compare it with the ECU: a line above the table counts the differences, and

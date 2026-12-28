@@ -69,7 +69,16 @@ pub enum NoLimits {
     Meaning,
 }
 
-/// The limits of one CHARACTERISTIC.
+/// The physical value of a stored one: `stored * factor + offset`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scale {
+    pub factor: f64,
+    pub offset: f64,
+    /// Empty if the file names none.
+    pub unit: String,
+}
+
+/// Limits and conversion of one CHARACTERISTIC.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
     pub name: String,
@@ -77,6 +86,8 @@ pub struct Parameter {
     pub symbol: Option<String>,
     /// Lowest and highest value as it is stored in the ECU.
     pub limits: Result<(f64, f64), NoLimits>,
+    /// `None` if the whole stored value has no linear conversion.
+    pub scale: Option<Scale>,
 }
 
 /// Facts the Studio takes from one A2L file.
@@ -89,7 +100,7 @@ pub struct A2l {
     pub epk: Option<Epk>,
     /// XCP event channels of every module, unique by number, in file order.
     pub events: Vec<Event>,
-    /// Limits of every CHARACTERISTIC, in module order.
+    /// Limits and conversion of every CHARACTERISTIC, in module order.
     pub parameters: Vec<Parameter>,
 }
 
@@ -158,6 +169,7 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
                         .filter(|link| link.offset == 0 && link.symbol_name.len() <= MAX_NAME)
                         .map(|link| link.symbol_name.clone()),
                     limits: stored_limits(module, item),
+                    scale: scale(module, item),
                 }
             }));
         for if_data in &module.if_data {
@@ -178,10 +190,10 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
     Ok(result)
 }
 
-/// The limits of a parameter as stored values. The file gives them for the
-/// physical value.
-fn stored_limits(module: &Module, item: &Characteristic) -> Result<(f64, f64), NoLimits> {
-    let values_alone = match item.characteristic_type {
+/// Whether the variable holds only values that have the limits and the
+/// conversion of the parameter.
+fn values_alone(item: &Characteristic) -> bool {
+    let alone = match item.characteristic_type {
         CharacteristicType::Value | CharacteristicType::ValBlk => true,
         CharacteristicType::Ascii => false,
         // Other axes lie between the values.
@@ -192,22 +204,60 @@ fn stored_limits(module: &Module, item: &Characteristic) -> Result<(f64, f64), N
             )
         }),
     };
-    if !values_alone || item.bit_mask.is_some() {
+    alone && item.bit_mask.is_none()
+}
+
+/// Factor and offset from the physical to the stored value.
+fn conversion(module: &Module, item: &Characteristic) -> Option<(f64, f64)> {
+    if item.conversion == "NO_COMPU_METHOD" {
+        return Some((1.0, 0.0));
+    }
+    to_stored(module.compu_method.get(&item.conversion)?)
+}
+
+fn scale(module: &Module, item: &Characteristic) -> Option<Scale> {
+    if !values_alone(item) {
+        return None;
+    }
+    let method = module.compu_method.get(&item.conversion);
+    let (factor, offset) = match method {
+        // The numbers of the file, not twice the reciprocal of them.
+        Some(method) if method.conversion_type == ConversionType::Linear => {
+            to_stored(method)?;
+            let coeffs = method.coeffs_linear.as_ref()?;
+            (coeffs.a, coeffs.b)
+        }
+        _ => {
+            let (scale, offset) = conversion(module, item)?;
+            // No negative zero.
+            (1.0 / scale, 0.0 - offset / scale)
+        }
+    };
+    let unit = item
+        .phys_unit
+        .as_ref()
+        .map(|own| own.unit.as_str())
+        .or(method.map(|method| method.unit.as_str()))
+        .unwrap_or_default()
+        .trim();
+    (factor.is_finite() && factor != 0.0 && offset.is_finite()).then(|| Scale {
+        factor,
+        offset,
+        unit: unit.to_owned(),
+    })
+}
+
+/// The limits of a parameter as stored values. The file gives them for the
+/// physical value.
+fn stored_limits(module: &Module, item: &Characteristic) -> Result<(f64, f64), NoLimits> {
+    if !values_alone(item) {
         return Err(NoLimits::Meaning);
     }
     let (lower, upper) = (item.lower_limit, item.upper_limit);
     if !(lower.is_finite() && upper.is_finite() && lower <= upper) || (lower, upper) == (0.0, 0.0) {
         return Err(NoLimits::None);
     }
-    let (scale, offset) = if item.conversion == "NO_COMPU_METHOD" {
-        (1.0, 0.0)
-    } else {
-        module
-            .compu_method
-            .get(&item.conversion)
-            .and_then(to_stored)
-            .ok_or(NoLimits::Conversion)?
-    };
+    let (scale, offset) = conversion(module, item).ok_or(NoLimits::Conversion)?;
     let stored = |value: f64| {
         let value = value * scale + offset;
         // 100 with a factor of 0.1 is 1000, not 999.999...
@@ -442,7 +492,8 @@ mod tests {
       SYMBOL_LINK "cal.volt" 0 /end CHARACTERISTIC
     /begin CHARACTERISTIC warm "" VAL_BLK 0 RL 0 temp -40 215
       SYMBOL_LINK "cal" 4 /end CHARACTERISTIC
-    /begin CHARACTERISTIC turned "" VALUE 0 RL 0 down 0 10 /end CHARACTERISTIC
+    /begin CHARACTERISTIC turned "" VALUE 0 RL 0 down 0 10
+      PHYS_UNIT "rpm" /end CHARACTERISTIC
     /begin CHARACTERISTIC same "" VALUE 0 RL 0 same 1 2 /end CHARACTERISTIC
     /begin CHARACTERISTIC flat "" VALUE 0 RL 0 flat 1 2 /end CHARACTERISTIC
     /begin CHARACTERISTIC curved "" VALUE 0 RL 0 curved 1 2 /end CHARACTERISTIC
@@ -482,6 +533,27 @@ mod tests {
                 ("text", Err(NoLimits::Meaning)),
                 ("own", Err(NoLimits::Meaning)),
                 ("shared", Ok((0.0, 9.0))),
+            ]
+        );
+        let scales: Vec<_> = parameters
+            .iter()
+            .filter_map(|item| {
+                let scale = item.scale.as_ref()?;
+                let numbers = (scale.factor, scale.offset);
+                Some((item.name.as_str(), numbers, scale.unit.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            scales,
+            [
+                ("plain", (1.0, 0.0), ""),
+                ("volt", (0.1, 0.0), "V"),
+                ("warm", (0.1, -40.0), "C"),
+                ("turned", (-2.0, 0.0), "rpm"),
+                ("same", (1.0, 0.0), ""),
+                ("unset", (1.0, 0.0), ""),
+                ("order", (1.0, 0.0), ""),
+                ("shared", (1.0, 0.0), ""),
             ]
         );
         assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
