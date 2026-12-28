@@ -1585,9 +1585,9 @@ impl ScriptUi {
         components::checkbox(ui, &mut self.replay_enabled, "Run scripts during replay")
             .on_hover_text(
             "Off by default. When on, an open recording runs the enabled scripts and gives them \
-             its messages, protocol events and measured values with their recorded times; a \
-             measurement takes precedence. Scripts cannot send in a replay. A fast replay waits \
-             for slow scripts, up to one second. Channel states are not replayed.",
+             its messages, protocol events, measured values and channel states; timers follow \
+             the recorded time. A measurement takes precedence. Scripts cannot send in a \
+             replay. A fast replay waits for slow scripts, up to one second.",
         );
         ui.small(match &self.live {
             Some(live) if live.replay => {
@@ -2753,7 +2753,7 @@ canexus.run()
     }
 
     impl ReplayRig {
-        fn new(script: &str, frames: &[Observed<CanFrame>], xcp: bool) -> Self {
+        fn new(script: &str, frames: &[Observed<CanFrame>], prepare: impl FnOnce(&Path)) -> Self {
             let python = std::process::Command::new("python")
                 .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
                 .output()
@@ -2771,10 +2771,7 @@ canexus.run()
                 ..ScriptChannels::default()
             });
             let set = crate::recording_fixtures::record_frames(dir.path(), frames, 1 << 26);
-            if xcp {
-                let context = crate::recording_fixtures::xcp_context(0);
-                canexus_core::measurement::xcp_replay::append_context(&set, &context).unwrap();
-            }
+            prepare(&set);
             let opened = crate::offline_source::open_recording(
                 &set,
                 &Default::default(),
@@ -2869,11 +2866,74 @@ canexus.write(f"channels {[c['name'] for c in canexus.channels()]}")
 canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
 "#,
             &frames,
-            false,
+            |_| {},
         );
         rig.play("channels ['Body', 'Chassis']");
         rig.wait_line("send: receive_only_channel");
         rig.wait_line("all messages");
+        rig.close();
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
+    fn real_python_script_gets_the_controller_states_of_a_replay() {
+        use canexus_core::can::bus_event::{CanBusEvent, CanBusState};
+        let frames: Vec<_> = (0..20_000).map(crate::recording_fixtures::frame).collect();
+        // Every 16 ms another state of Body, more than the host keeps.
+        let states: Vec<_> = (0..1_200)
+            .map(|index| Observed {
+                id: canexus_core::event::RawEventId {
+                    source: frames[0].id.source,
+                    sequence: index,
+                },
+                channel: frames[0].channel,
+                timestamp: crate::recording_fixtures::frame(16 * index + 8).timestamp,
+                direction: frames[0].direction,
+                value: CanBusEvent::StateChange {
+                    state: if index % 2 == 0 {
+                        CanBusState::BusOff
+                    } else {
+                        CanBusState::ErrorActive
+                    },
+                    tec: 0,
+                    rec: 0,
+                },
+            })
+            .collect();
+        let mut rig = ReplayRig::new(
+            r#"import canexus
+
+changes = 0
+
+@canexus.on_channel_state()
+def state(channel, old, new):
+    global changes
+    changes += 1
+    wanted = "bus_off" if changes % 2 else "error_active"
+    if (channel, new) != ("Body", wanted):
+        canexus.write(f"unexpected {channel} {new} after {changes}", level="error")
+    if changes == 1200:
+        canexus.write("all changes")
+
+canexus.write("ready")
+canexus.run()
+"#,
+            &frames,
+            |set| {
+                let budget = canexus_core::ingest::BatchBudget::new(1 << 20);
+                let recorder =
+                    canexus_core::recording::bus_events::BusEventRecorder::start(set, &budget)
+                        .unwrap();
+                for state in &states {
+                    while !recorder.try_submit(*state) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                recorder.finish(Duration::from_secs(5)).unwrap();
+            },
+        );
+        rig.play("ready");
+        rig.wait_line("all changes");
         rig.close();
     }
 
@@ -2937,7 +2997,7 @@ canexus.run()
                 "all ticks",
             ),
         ] {
-            let mut rig = ReplayRig::new(script, &frames, false);
+            let mut rig = ReplayRig::new(script, &frames, |_| {});
             rig.play("ready");
             rig.wait_line(line);
             thread::sleep(Duration::from_millis(300));
@@ -3013,7 +3073,10 @@ canexus.write("ready")
 canexus.run()
 "#,
             &frames,
-            true,
+            |set| {
+                let context = crate::recording_fixtures::xcp_context(0);
+                canexus_core::measurement::xcp_replay::append_context(set, &context).unwrap();
+            },
         );
         rig.play("ready");
         rig.wait_line("all exchanges");

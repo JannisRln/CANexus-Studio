@@ -48,6 +48,7 @@ use canexus_plugin_canopen::observer::{Networks, Recognizer};
 
 use crate::{
     capture::SOURCE,
+    replay_states::ReplayStates,
     script_modules::{uds_listener, CanopenEvents},
     script_tx::ScriptTxQueue,
     service_link::{LiveService, ScriptPort, SharedService},
@@ -64,6 +65,8 @@ const WAITING_FRAMES: usize = 32;
 const WAITING_EVENTS: u64 = 256;
 /// Measured values that may wait for a script; the host keeps 65 536.
 const WAITING_VALUES: u64 = 16 * 1024;
+/// State changes that may wait for a script; the host keeps 256.
+const WAITING_STATES: u64 = 32;
 /// Batches one script channel may have waiting.
 const QUEUE_BATCHES: usize =
     WAITING_FRAMES + crate::offline_source::POLL_BATCH.div_ceil(BATCH_EVENTS) + 2;
@@ -79,6 +82,7 @@ pub(crate) struct ReplayScripts {
     live: ReplayLive,
     /// Channels of the recording, as numbered in the Trace.
     channels: Vec<u32>,
+    states: ReplayStates,
     runtime: Option<Runtime>,
     /// The session could not be started; tried again after switching off.
     failed: bool,
@@ -162,6 +166,7 @@ impl ReplayScripts {
             enabled: Arc::clone(&enabled),
             live: Arc::clone(&live),
             channels,
+            states: ReplayStates::default(),
             runtime: None,
             failed: false,
         };
@@ -192,6 +197,7 @@ impl ReplayScripts {
         match Runtime::start(&self.channels) {
             Ok((runtime, live)) => {
                 self.runtime = Some(runtime);
+                self.states.restart();
                 self.publish(Some(live));
                 Ok(())
             }
@@ -200,6 +206,11 @@ impl ReplayScripts {
                 Err(error)
             }
         }
+    }
+
+    /// Sets the controller states the recording contains.
+    pub(crate) fn set_states(&mut self, states: ReplayStates) {
+        self.states = states;
     }
 
     /// Whether the scripts have room for the frames of one more poll.
@@ -213,7 +224,7 @@ impl ReplayScripts {
     /// index in `gaps`.
     pub(crate) fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize]) {
         if let Some(runtime) = &mut self.runtime {
-            runtime.feed(frames, gaps, &self.channels);
+            runtime.feed(frames, gaps, &self.channels, &mut self.states);
         }
     }
 
@@ -230,6 +241,7 @@ impl ReplayScripts {
         if let Some(runtime) = &mut self.runtime {
             runtime.restart_protocols(&self.channels);
         }
+        self.states.restart();
     }
 }
 
@@ -329,6 +341,7 @@ impl Runtime {
                 > match entry.list {
                     ScriptList::Events => WAITING_EVENTS,
                     ScriptList::Values => WAITING_VALUES,
+                    ScriptList::States => WAITING_STATES,
                 }
         });
         let behind: HashMap<Reader, u64> = frames
@@ -352,7 +365,13 @@ impl Runtime {
         self.status.restart_replay();
     }
 
-    fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize], channels: &[u32]) {
+    fn feed(
+        &mut self,
+        frames: &[RecordedFrame],
+        gaps: &[usize],
+        channels: &[u32],
+        states: &mut ReplayStates,
+    ) {
         let input = match self.service.lock().capture(self.session) {
             Some(StartedProvider::Can(session)) => session.input(),
             _ => return,
@@ -362,6 +381,7 @@ impl Runtime {
             // A loop started again.
             if frame.timeline_ns < self.last_ns {
                 self.restart_protocols(channels);
+                states.restart();
             }
             self.last_ns = frame.timeline_ns;
             if gaps.next_if_eq(&index).is_some() {
@@ -370,6 +390,9 @@ impl Runtime {
             let mut event: Observed<CanFrame> = frame.observed;
             // Channels are numbered across all sources of a recording.
             event.id.source = SOURCE;
+            states.observe(event.timestamp, |channel, state| {
+                self.status.set_channel(channel, state);
+            });
             self.status.announce_replay_frame(
                 event.channel,
                 frame.timeline_ns,

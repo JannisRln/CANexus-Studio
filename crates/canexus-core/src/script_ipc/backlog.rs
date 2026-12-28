@@ -47,6 +47,8 @@ pub enum ScriptList {
     Events,
     /// Measured values.
     Values,
+    /// Changes of the channel and recording state.
+    States,
 }
 
 /// What one script has not read yet.
@@ -73,11 +75,16 @@ impl ScriptStatus {
                 .readers
                 .backlogs(ScriptList::Values, self.values.next()),
         );
+        all.extend(
+            self.readers
+                .backlogs(ScriptList::States, self.next_change()),
+        );
         all
     }
 
     pub(super) fn forget_reader(&self, client: ClientHandle) {
         self.modules.readers.forget(client);
         self.values.readers.forget(client);
+        self.readers.forget(client);
     }
 }

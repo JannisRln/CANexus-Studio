@@ -58,6 +58,7 @@ impl Inner {
 #[derive(Debug, Default)]
 pub struct ScriptStatus {
     inner: Mutex<Inner>,
+    pub(super) readers: super::backlog::Readers,
     pub(super) values: super::values::Values,
     pub(super) modules: super::modules::ModuleEvents,
     pub(super) layouts: super::pdo::Layouts,
@@ -89,6 +90,11 @@ impl ScriptStatus {
     #[must_use]
     pub fn channel(&self, channel: ChannelId) -> CanBusState {
         self.lock().state(channel)
+    }
+
+    /// Number of the next change.
+    pub(super) fn next_change(&self) -> u64 {
+        self.lock().next
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -148,6 +154,8 @@ impl Binding {
         let names = self.readable_channels()?;
         let inner = status.lock();
         let oldest = inner.next - inner.changes.len() as u64;
+        let read = params.after.unwrap_or(inner.next);
+        status.readers.note(self.client, read);
         let Some(after) = params.after else {
             return Ok(json!({"next": inner.next, "lost": 0, "changes": []}));
         };

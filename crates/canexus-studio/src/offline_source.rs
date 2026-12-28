@@ -1593,6 +1593,11 @@ impl OfflineSession {
             xcp_contexts,
         } = opened;
         let wall_hint = source.wall_hint();
+        let states = crate::replay_states::ReplayStates::new(
+            &bus_events,
+            &bus_event_correlations,
+            matches!(source, RecordingSource::Mdf4(_)),
+        );
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
         player.bus_events = bus_events;
         player.bus_event_correlations = bus_event_correlations;
@@ -1606,8 +1611,9 @@ impl OfflineSession {
         let (replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         player.set_triggers(replay_triggers);
-        let (replay_scripts, scripts, scripts_enabled) =
+        let (mut replay_scripts, scripts, scripts_enabled) =
             crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
+        replay_scripts.set_states(states);
         player.set_scripts(replay_scripts);
         let timing = crate::msg_timing::TimingRequest::default();
         player.set_timing(timing.clone());
