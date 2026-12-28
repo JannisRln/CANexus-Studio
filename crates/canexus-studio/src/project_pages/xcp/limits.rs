@@ -1,27 +1,38 @@
-//! Allowed range of calibration parameters (REQ-CAL-011).
+//! Allowed range and conversion of calibration parameters (REQ-CAL-011).
 //!
-//! Limits belong to the project (`canexus/metadata`) and apply as soon as
+//! Both belong to the project (`canexus/metadata`) and apply as soon as
 //! they are entered; Save Project publishes them. [`super::measure`] reads
 //! them once per frame, the widgets ask for changes, and the host stages
 //! those. Whoever writes a value asks [`refusal`] right before sending.
 
 use std::cell::RefCell;
 
-use canexus_core::{measurement::xcp::XcpSignalKey, xcp::scalar::RawValue};
+use canexus_core::{
+    measurement::xcp::XcpSignalKey,
+    xcp::scalar::{RawValue, ScalarType},
+};
 use canexus_project::{
     discovery::Kind,
     objects::ObjectId,
+    xcp_conversions::{self, Conversion, ConversionTable},
     xcp_limits::{self, LimitTable, Limits, Unreadable},
 };
 
 use crate::project_ui::ProjectUi;
 
+enum Change {
+    Limits(Limits),
+    Conversion(Conversion),
+}
+
 #[derive(Default)]
 struct State {
-    /// Metadata files `table` was read from.
+    /// Metadata files the tables were read from.
     source: Vec<(ObjectId, String)>,
     table: LimitTable,
-    requests: Vec<(String, String, Limits)>,
+    conversions: ConversionTable,
+    /// ECU, qualified path and the new state.
+    requests: Vec<(String, String, Change)>,
     /// Parameter whose last change was refused, and why.
     problem: Option<(String, String)>,
 }
@@ -52,6 +63,10 @@ pub(super) fn update(project: &ProjectUi) {
                 .symbol_catalog()
                 .map(LimitTable::read)
                 .unwrap_or_default();
+            state.conversions = project
+                .symbol_catalog()
+                .map(ConversionTable::read)
+                .unwrap_or_default();
         }
     });
 }
@@ -70,13 +85,34 @@ pub(crate) fn of(key: &XcpSignalKey) -> Option<Result<Limits, Unreadable>> {
     of_path(key.ecu()?.as_str(), key.name())
 }
 
+/// Conversion of a parameter; `Err` if the stored one cannot be used.
+pub(crate) fn conversion_of_path(ecu: &str, path: &str) -> Option<Result<Conversion, Unreadable>> {
+    STATE.with_borrow(|state| {
+        let conversion = state.conversions.of(ecu, path)?;
+        Some(conversion.cloned())
+    })
+}
+
+pub(crate) fn conversion_of(key: &XcpSignalKey) -> Option<Result<Conversion, Unreadable>> {
+    conversion_of_path(key.ecu()?.as_str(), key.name())
+}
+
 /// Asks the host to change the limits of a parameter.
 pub(crate) fn request(ecu: &str, path: &str, limits: Limits) {
+    push(ecu, path, Change::Limits(limits));
+}
+
+/// Asks the host to change the conversion of a parameter.
+pub(crate) fn request_conversion(ecu: &str, path: &str, conversion: Conversion) {
+    push(ecu, path, Change::Conversion(conversion));
+}
+
+fn push(ecu: &str, path: &str, change: Change) {
     STATE.with_borrow_mut(|state| {
         state.problem = None;
         state
             .requests
-            .push((ecu.to_owned(), path.to_owned(), limits));
+            .push((ecu.to_owned(), path.to_owned(), change));
     });
 }
 
@@ -88,13 +124,18 @@ pub(crate) fn problem() -> Option<(String, String)> {
 /// Stages the requested changes in the project draft.
 pub(crate) fn apply(project: &mut ProjectUi) {
     let requests = STATE.with_borrow_mut(|state| std::mem::take(&mut state.requests));
-    for (ecu, path, limits) in requests {
+    for (ecu, path, change) in requests {
         let result = match project.symbol_catalog() {
-            Some(catalog) => xcp_limits::with_limits(catalog, &ecu, &path, limits)
-                .map_err(str::to_owned)
-                .and_then(|change| {
-                    change.map_or(Ok(()), |(id, table)| project.stage_xcp_metadata(id, table))
-                }),
+            Some(catalog) => match change {
+                Change::Limits(limits) => xcp_limits::with_limits(catalog, &ecu, &path, limits),
+                Change::Conversion(conversion) => {
+                    xcp_conversions::with_conversion(catalog, &ecu, &path, &conversion)
+                }
+            }
+            .map_err(str::to_owned)
+            .and_then(|change| {
+                change.map_or(Ok(()), |(id, table)| project.stage_xcp_metadata(id, table))
+            }),
             None => Err("No project is open".to_owned()),
         };
         if let Err(reason) = result {
@@ -146,6 +187,82 @@ pub(crate) fn text(limits: Limits) -> String {
     }
 }
 
+/// The conversion in words, for hints.
+pub(crate) fn formula(conversion: &Conversion) -> String {
+    let mut text = "stored value".to_owned();
+    if conversion.factor != 1.0 {
+        text.push_str(&format!(" × {}", conversion.factor));
+    }
+    if conversion.offset != 0.0 {
+        let sign = if conversion.offset < 0.0 { '-' } else { '+' };
+        text.push_str(&format!(" {sign} {}", conversion.offset.abs()));
+    }
+    if !conversion.unit.is_empty() {
+        text.push_str(&format!(" in {}", conversion.unit));
+    }
+    text
+}
+
+/// The physical value with its unit.
+pub(crate) fn physical_text(conversion: &Conversion, stored: RawValue) -> String {
+    let text = physical_number(conversion, stored);
+    if conversion.unit.is_empty() {
+        text
+    } else {
+        format!("{text} {}", conversion.unit)
+    }
+}
+
+/// The physical value. Digits that only come from the calculation are cut, so
+/// that 903 with a factor of 0.1 is 90.3.
+pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> String {
+    if conversion.is_identity() {
+        return stored.to_string();
+    }
+    let number = match stored {
+        RawValue::Bool(value) => f64::from(u8::from(value)),
+        #[allow(clippy::cast_precision_loss)]
+        RawValue::Unsigned(value) => value as f64,
+        #[allow(clippy::cast_precision_loss)]
+        RawValue::Signed(value) => value as f64,
+        RawValue::Float32Bits(bits) => f64::from(f32::from_bits(bits)),
+        RawValue::Float64Bits(bits) => f64::from_bits(bits),
+    };
+    let digits = match stored {
+        RawValue::Float32Bits(_) => 6.0,
+        _ => 13.0,
+    };
+    let physical = conversion.to_physical(number);
+    let summand = physical - conversion.offset;
+    cut(physical, conversion.offset.abs().max(summand.abs()), digits).to_string()
+}
+
+/// The nearest stored value of `kind`, as text for a new value. It can be
+/// outside the type, which the parser of the type refuses.
+pub(crate) fn stored_text(conversion: &Conversion, kind: ScalarType, physical: f64) -> String {
+    let size = physical.abs().max(conversion.offset.abs()) / conversion.factor.abs();
+    let stored = conversion.to_stored(physical);
+    match kind {
+        #[allow(clippy::cast_possible_truncation)]
+        ScalarType::Float32 => (stored as f32).to_string(),
+        ScalarType::Float64 => cut(stored, size, 13.0).to_string(),
+        // First cut, so that 0.49999999999999994 is not less than a half.
+        _ => format!("{:.0}", cut(stored, size, 13.0).round() + 0.0),
+    }
+}
+
+/// Cuts `value` to the digits it can have as a sum with a summand of `size`.
+fn cut(value: f64, size: f64, digits: f64) -> f64 {
+    if !value.is_finite() || !size.is_finite() || size <= 0.0 {
+        return value;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let decimals = (digits - size.log10().floor()).clamp(0.0, 330.0) as usize;
+    let cut: f64 = format!("{value:.decimals$}").parse().unwrap_or(value);
+    // No negative zero.
+    cut + 0.0
+}
+
 /// A limit as typed; empty text is no limit.
 pub(crate) fn parse(text: &str) -> Result<Option<f64>, ()> {
     let text = text.trim();
@@ -183,12 +300,77 @@ pub(super) fn set_for_test(entries: &str, ecu: &str) {
     .unwrap();
     let project = canexus_project::load(&dir.path().join("canexus.toml")).unwrap();
     let catalog: &Catalog = &project.objects;
-    STATE.with_borrow_mut(|state| state.table = LimitTable::read(catalog));
+    STATE.with_borrow_mut(|state| {
+        state.table = LimitTable::read(catalog);
+        state.conversions = ConversionTable::read(catalog);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_physical_value_has_no_digits_of_the_calculation() {
+        let scale = |factor, offset, unit: &str| Conversion {
+            factor,
+            offset,
+            unit: unit.into(),
+        };
+        let tenth = scale(0.1, 0.0, "V");
+        assert_eq!(physical_text(&tenth, RawValue::Unsigned(903)), "90.3 V");
+        assert_eq!(physical_text(&tenth, RawValue::Signed(-3)), "-0.3 V");
+        assert_eq!(
+            physical_text(&scale(0.5, -40.0, ""), RawValue::Unsigned(80)),
+            "0"
+        );
+        assert_eq!(
+            physical_text(&scale(0.1, -40.0, ""), RawValue::Unsigned(403)),
+            "0.3"
+        );
+        assert_eq!(
+            physical_text(&scale(1e-9, 0.0, "s"), RawValue::Unsigned(3)),
+            "0.000000003 s"
+        );
+        let float = RawValue::Float32Bits(0.1_f32.to_bits());
+        assert_eq!(physical_text(&scale(10.0, 0.0, "bar"), float), "1 bar");
+        // Without a calculation every digit of the stored value stays.
+        assert_eq!(
+            physical_text(&scale(1.0, 0.0, "ns"), RawValue::Unsigned(u64::MAX)),
+            "18446744073709551615 ns"
+        );
+    }
+
+    #[test]
+    fn a_physical_input_becomes_the_nearest_stored_value() {
+        use canexus_core::xcp::scalar::Width;
+        let scale = |factor, offset| Conversion {
+            factor,
+            offset,
+            unit: String::new(),
+        };
+        let word = ScalarType::Unsigned(Width::Two);
+        let tenth = scale(0.1, 0.0);
+        assert_eq!(stored_text(&tenth, word, 90.3), "903");
+        assert_eq!(stored_text(&tenth, word, 90.34), "903");
+        assert_eq!(stored_text(&tenth, ScalarType::Float64, 90.3), "903");
+        assert_eq!(stored_text(&scale(0.5, -40.0), word, 852.0), "1784");
+        assert_eq!(stored_text(&scale(-2.0, 0.0), word, 0.0), "0");
+        // Never clipped: the type refuses it.
+        let below = stored_text(&tenth, word, -1.0);
+        assert_eq!(below, "-10");
+        assert!(word.parse(&below).is_err());
+        assert!(word.parse(&stored_text(&tenth, word, 1e300)).is_err());
+        // Every stored value survives the way through its physical one.
+        for (factor, offset) in [(0.1, -40.0), (0.007_812_5, 0.0), (1.0 / 3.0, 273.15)] {
+            let conversion = scale(factor, offset);
+            for stored in (0..=65_535).step_by(7) {
+                let shown = physical_number(&conversion, RawValue::Unsigned(stored));
+                let typed = stored_text(&conversion, word, shown.parse().unwrap());
+                assert_eq!(typed, stored.to_string(), "{shown}");
+            }
+        }
+    }
 
     #[test]
     fn values_are_compared_in_their_own_type() {

@@ -101,7 +101,7 @@ impl LimitTable {
     }
 }
 
-fn parse(text: &str) -> Option<(String, Table)> {
+pub(crate) fn parse(text: &str) -> Option<(String, Table)> {
     let table: Table = text.trim_start_matches('\u{feff}').parse().ok()?;
     Some((table.get("ecu")?.as_str()?.to_owned(), table))
 }
@@ -133,6 +133,26 @@ pub fn with_limits(
     if !limits.valid() {
         return Err("The minimum must not be greater than the maximum");
     }
+    with_entry(catalog, ecu, path, limits.is_empty(), |entry| {
+        for (key, value) in [("min", limits.min), ("max", limits.max)] {
+            match value {
+                Some(value) => entry.insert(key.into(), Value::Float(value)),
+                None => entry.remove(key),
+            };
+        }
+    })
+}
+
+/// The metadata file of `ecu` that owns `path`, or the one for new entries,
+/// with the entry of `path` changed by `change`. `removes`: `change` only
+/// takes fields away, so no file is made for it.
+pub(crate) fn with_entry(
+    catalog: &Catalog,
+    ecu: &str,
+    path: &str,
+    removes: bool,
+    change: impl FnOnce(&mut Table),
+) -> Result<Option<(ObjectId, Table)>, &'static str> {
     let mut files = catalog
         .files()
         .iter()
@@ -156,7 +176,7 @@ pub fn with_limits(
     };
     let (id, mut table) = match owner {
         Some((id, table)) => (id.clone(), table),
-        None if limits.is_empty() => return Ok(None),
+        None if removes => return Ok(None),
         None => {
             // The file name is free unless another ECU's metadata uses it.
             let name = [ecu.to_owned(), format!("{ecu}-limits")]
@@ -185,16 +205,7 @@ pub fn with_limits(
         .or_insert_with(|| Value::Table(Table::new()))
         .as_table_mut()
         .ok_or("The metadata of this parameter is unreadable")?;
-    for (key, value) in [("min", limits.min), ("max", limits.max)] {
-        match value {
-            Some(value) => {
-                entry.insert(key.into(), Value::Float(value));
-            }
-            None => {
-                entry.remove(key);
-            }
-        }
-    }
+    change(entry);
     if entry.is_empty() {
         entries.remove(path);
     }

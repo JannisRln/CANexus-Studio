@@ -7090,7 +7090,7 @@ impl App {
             .as_ref()
             .filter(|capture| !capture.is_stopping());
         let tx = running.map(Capture::tx);
-        project_pages::a2l_limits::apply(&self.project, ctx);
+        project_pages::from_a2l::apply(&self.project, ctx);
         project_pages::limits::apply(&mut self.project);
         project_pages::parameter_sets::apply(&mut self.project);
         self.ecu_measure.update(

@@ -16,7 +16,10 @@ use canexus_core::{
     time::{EventTimestamp, TimestampQuality},
     xcp::scalar::{ParseError, RawValue, ScalarType},
 };
-use canexus_project::xcp_limits::Limits;
+use canexus_project::{
+    xcp_conversions::Conversion,
+    xcp_limits::{Limits, Unreadable},
+};
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
@@ -29,9 +32,8 @@ use crate::{
     dbc_library::DbcSlot,
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
-        a2l_limits,
         calibration::{self, Entry},
-        is_unreadable, limits,
+        from_a2l, is_unreadable, limits,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
@@ -233,6 +235,10 @@ struct Columns {
     /// Value of the chosen parameter set; hidden (0) without one or when
     /// narrow, where a difference is then on a line of its own.
     set: f32,
+    /// Value in its unit; hidden (0) without any conversion or when narrow.
+    physical: f32,
+    /// New value in its unit; hidden (0) without any factor or offset.
+    edit_physical: f32,
     /// Width of the Min and of the Max column; hidden (0) unless asked for.
     limit: f32,
     /// Hidden (0) when narrow; the calibration result is then on a line of
@@ -242,9 +248,17 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(ui: &egui::Ui, calibration: bool, units: bool, limits: bool, set: bool) -> Self {
+    fn new(
+        ui: &egui::Ui,
+        calibration: bool,
+        units: bool,
+        limits: bool,
+        set: bool,
+        physical: Option<bool>,
+    ) -> Self {
         let width = ui.available_width();
         let wide = width >= if calibration { 640.0 } else { 520.0 };
+        let (physical, convertible) = (physical.is_some(), physical == Some(true));
         let mut columns = Self {
             name: 0.0,
             value: 90.0,
@@ -260,7 +274,11 @@ impl Columns {
                 (true, false) if !limits => 72.0,
                 _ => 0.0,
             },
-            start: if calibration && wide && (!(limits || set) || width >= 820.0) {
+            start: if calibration
+                && wide
+                && (!(limits || set || physical)
+                    || width >= if convertible { 920.0 } else { 820.0 })
+            {
                 70.0
             } else {
                 0.0
@@ -272,6 +290,12 @@ impl Columns {
                 0.0
             },
             set: if set && wide { 84.0 } else { 0.0 },
+            physical: if physical && wide { 100.0 } else { 0.0 },
+            edit_physical: if convertible && width >= if limits || set { 900.0 } else { 760.0 } {
+                90.0
+            } else {
+                0.0
+            },
             limit: if limits { 64.0 } else { 0.0 },
             state: match (calibration, wide) {
                 (true, true) => (width * 0.2).clamp(140.0, 320.0),
@@ -290,6 +314,8 @@ impl Columns {
             columns.start,
             columns.write,
             columns.set,
+            columns.physical,
+            columns.edit_physical,
             columns.limit,
             columns.limit,
             columns.state,
@@ -312,10 +338,12 @@ impl Columns {
                 (self.name, names[0], false),
                 (self.value, names[1], true),
                 (self.beat, "", false),
+                (self.physical, "Physical", true),
                 (self.unit, "Unit", false),
                 (self.set, "Set value", true),
                 (self.raw, "Raw", false),
                 (self.edit, "New value", false),
+                (self.edit_physical, "New physical", false),
                 (self.write, "", false),
                 (self.limit, "Min", false),
                 (self.limit, "Max", false),
@@ -371,17 +399,15 @@ pub(crate) fn show(
                     show_limits = !show_limits;
                     ui.data_mut(|data| data.insert_temp(limits_id, show_limits));
                 }
-                if show_limits {
-                    limits_from_a2l(ui, &rows);
-                }
+                facts_from_a2l(ui, &rows);
             } else {
                 precision_controls(ui, precision);
             }
         });
-        if let Some((path, reason)) = limits::problem().filter(|_| show_limits) {
+        if let Some((path, reason)) = limits::problem().filter(|_| calibration) {
             ds::status(ui, StatusKind::Error, &format!("{path}: {reason}"));
         }
-        if let Some(note) = a2l_limits::note().filter(|_| show_limits) {
+        if let Some(note) = from_a2l::note().filter(|_| calibration) {
             let line = ui.scope(|ui| ds::status(ui, note.kind, &note.text)).response;
             if !note.details.is_empty() {
                 let mut hover = note.details[..note.details.len().min(MAX_DETAILS)].join("\n");
@@ -413,7 +439,14 @@ pub(crate) fn show(
                 .filter(|(index, _)| sets.as_ref().is_none_or(|sets| sets.shows(*index)))
                 .collect();
             let units = rows.iter().any(|row| !row.unit.is_empty());
-            let columns = Columns::new(ui, calibration, units, show_limits, comparing);
+            // Whether there are conversions, and whether one calculates.
+            let physical = rows
+                .iter()
+                .filter(|_| calibration)
+                .filter_map(|row| limits::conversion_of(row.key.as_xcp()?))
+                .map(|conversion| conversion.is_ok_and(|conversion| !conversion.is_identity()))
+                .reduce(|any, one| any || one);
+            let columns = Columns::new(ui, calibration, units, show_limits, comparing, physical);
             columns.header(ui, calibration);
             ui.separator();
             egui::ScrollArea::vertical()
@@ -743,6 +776,7 @@ fn show_row(
             start: None,
             write: None,
             limits: None,
+            conversion: None,
         },
     });
     // Parameters are written as raw values, so the exact one is shown.
@@ -753,6 +787,10 @@ fn show_row(
         },
         _ => row.value.clone(),
     };
+    let physical = entry
+        .as_ref()
+        .and_then(|entry| entry.conversion.as_ref())
+        .and_then(|conversion| physical_value(conversion, row.exact));
     let (measured, measured_text) = measurement_state(row, slots, measuring);
     // Why there is no value matters more than what could be written.
     let left_out = measuring && row.key.as_xcp().is_some_and(is_unreadable);
@@ -798,15 +836,29 @@ fn show_row(
             } else if changed.is_some() {
                 styled = styled.color(StatusKind::Info.foreground(ui.visuals()));
             }
-            let hover = match changed {
-                Some(start) => format!("{shown}\nChanged; the start value was {start}"),
-                None => shown,
-            };
+            let mut hover = shown;
+            if let Some((physical, _)) = &physical {
+                hover.push_str(&format!(" = {physical}"));
+            }
+            if let Some(start) = changed {
+                hover.push_str(&format!("\nChanged; the start value was {start}"));
+            }
             text(ui, styled).on_hover_text(hover);
         });
         if columns.beat > 0.0 {
             cell(ui, columns.beat, false, |ui| {
                 beat(ui, row, measured, measuring, &measured_text);
+            });
+        }
+        if columns.physical > 0.0 {
+            cell(ui, columns.physical, true, |ui| {
+                if let Some((value, hover)) = &physical {
+                    let mut styled = mono(value);
+                    if !row.valid || row.freshness != Freshness::Fresh {
+                        styled = styled.weak();
+                    }
+                    text(ui, styled).on_hover_text(format!("{value}\n{hover}"));
+                }
             });
         }
         if columns.unit > 0.0 {
@@ -867,6 +919,23 @@ fn show_row(
     let set = editor.as_ref().and_then(|editor| editor.set);
     if let Some(set) = set.filter(|set| columns.set == 0.0 && set.differs()) {
         ui.horizontal(|ui| set_label(ui, set, "Set value "));
+    }
+}
+
+/// The value in its unit and how it is calculated.
+fn physical_value(
+    conversion: &Result<Conversion, Unreadable>,
+    stored: Option<RawValue>,
+) -> Option<(String, String)> {
+    match conversion {
+        Ok(conversion) => Some((
+            limits::physical_text(conversion, stored?),
+            limits::formula(conversion),
+        )),
+        Err(Unreadable) => Some((
+            "unreadable".to_owned(),
+            "The conversion in the project metadata cannot be used".to_owned(),
+        )),
     }
 }
 
@@ -996,6 +1065,9 @@ fn edit_cells(
         cell(ui, columns.edit, false, |ui| {
             text(ui, egui::RichText::new(label).weak());
         });
+        if columns.edit_physical > 0.0 {
+            cell(ui, columns.edit_physical, false, |_| {});
+        }
         cell(ui, columns.write, false, |_| {});
         return;
     };
@@ -1065,6 +1137,11 @@ fn edit_cells(
     if left {
         calibration::typing_ended();
     }
+    if columns.edit_physical > 0.0 {
+        cell(ui, columns.edit_physical, false, |ui| {
+            physical_field(ui, row, entry, key, kind);
+        });
+    }
     // The value may have changed in this frame.
     let ready = calibration::entry(key).ready();
     cell(ui, columns.write, false, |ui| {
@@ -1087,11 +1164,44 @@ fn edit_cells(
     }
 }
 
-/// Fields for the allowed range of a parameter. A change is stored in the
-/// project when the field is left.
-/// Fills the empty limits of the shown parameters from the A2L file.
-fn limits_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
-    if a2l_limits::busy() {
+/// Field for a new value in its unit. It becomes the nearest stored value,
+/// which the field then shows in its unit again.
+fn physical_field(
+    ui: &mut egui::Ui,
+    row: &NumericRow,
+    entry: &Entry,
+    key: &XcpSignalKey,
+    kind: ScalarType,
+) {
+    let conversion = match &entry.conversion {
+        Some(Ok(conversion)) if !conversion.is_identity() => conversion,
+        _ => return,
+    };
+    let number = |value: RawValue| limits::physical_number(conversion, value);
+    let draft = entry.parsed().and_then(Result::ok);
+    let draft = draft.map_or_else(String::new, number);
+    let hint = row.exact.map_or_else(String::new, number);
+    let hover = format!(
+        "New value{}. The nearest stored value is entered; it is written only with Write.\n{}",
+        match conversion.unit.as_str() {
+            "" => String::new(),
+            unit => format!(" in {unit}"),
+        },
+        limits::formula(conversion)
+    );
+    let name = format!("New physical value of {}", row.name);
+    if let Some(value) = limit_field(ui, &name, &draft, &hint, &hover) {
+        let text = value.map_or_else(String::new, |value| {
+            limits::stored_text(conversion, kind, value)
+        });
+        calibration::set_draft(key, text);
+    }
+}
+
+/// Fills missing limits and conversions of the shown parameters from the A2L
+/// file.
+fn facts_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
+    if from_a2l::busy() {
         ui.spinner();
         ui.small("Reading A2L…");
         return;
@@ -1106,16 +1216,18 @@ fn limits_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
     if ui
         .add_enabled(
             !targets.is_empty(),
-            icon_button(ToolbarIcon::Refresh, "Limits from A2L"),
+            icon_button(ToolbarIcon::Refresh, "From A2L"),
         )
-        .on_hover_text("Take missing limits from the A2L file of the ECU. Your own limits stay.")
+        .on_hover_text("Take missing limits, conversions and units from the A2L file of the ECU. Your own entries stay.")
         .on_disabled_hover_text("Add parameters first")
         .clicked()
     {
-        a2l_limits::request(targets);
+        from_a2l::request(targets);
     }
 }
 
+/// Fields for the allowed range of a parameter. A change is stored in the
+/// project when the field is left.
 fn limit_cells(ui: &mut egui::Ui, row: &NumericRow, entry: &Entry, columns: &Columns) {
     let ecu = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?)));
     let range = entry.limits.and_then(Result::ok).unwrap_or_default();
@@ -1127,7 +1239,7 @@ fn limit_cells(ui: &mut egui::Ui, row: &NumericRow, entry: &Entry, columns: &Col
             let stored = side.map_or_else(String::new, |value| value.to_string());
             let hover = "Values outside the limits are not written. Saved with the project.";
             let name = format!("{label} of {}", row.name);
-            if let Some(value) = limit_field(ui, &name, &stored, hover) {
+            if let Some(value) = limit_field(ui, &name, &stored, "none", hover) {
                 let changed = if label == "Minimum" {
                     Limits {
                         min: value,
@@ -1152,6 +1264,7 @@ pub(crate) fn limit_field(
     ui: &mut egui::Ui,
     name: &str,
     stored: &str,
+    hint: &str,
     hover: &str,
 ) -> Option<Option<f64>> {
     let id = ui.make_persistent_id(name);
@@ -1167,7 +1280,7 @@ pub(crate) fn limit_field(
             ui.add(
                 ds::line_edit(&mut text)
                     .font(TypographyRole::MonoMd.font())
-                    .hint_text("none")
+                    .hint_text(hint)
                     .char_limit(32)
                     .desired_width(f32::INFINITY),
             )
@@ -1283,6 +1396,7 @@ mod tests {
             start: None,
             write: Some((RawValue::Unsigned(2), WriteState::Rejected(0x22))),
             limits: None,
+            conversion: None,
         };
         assert_eq!(
             calibration_state(&entry, &row).unwrap().1,

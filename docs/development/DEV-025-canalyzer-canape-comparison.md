@@ -39,7 +39,8 @@ column was checked in the code or in the running demo project.
 
 ## Largest remaining gaps, in suggested order
 
-1. Conversions from A2L, to show and enter physical values (REQ-CAL-011).
+1. Texts from A2L tables, and physical values outside the Calibration Table
+   (REQ-CAL-011).
 2. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 
 ## Public sources for the Vector tools

@@ -421,7 +421,9 @@ fn limit_menu(
                 egui::Label::new(label),
             );
             let stored = side.map_or_else(String::new, |value| value.to_string());
-            if let Some(value) = limit_field(ui, &format!("{label} of {path}"), &stored, hover) {
+            if let Some(value) =
+                limit_field(ui, &format!("{label} of {path}"), &stored, "none", hover)
+            {
                 let changed = if label == "Minimum" {
                     Limits {
                         min: value,
