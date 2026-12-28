@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-039 — All UDS services in Trace and scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ddb050ce`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`names.rs`, `transaction.rs`, `observer.rs`). REQ-DIAG-004, REQ-SCR-005.
+- Implemented: the passive observer names all services of ISO 14229-1, not only those the Diagnostics panel can send: memory access, download, upload, block transfer and file transfer, communication control, DTC setting, input/output control, authentication and others. Requests are matched with their answers, so timing appears in the Trace and events reach scripts. Memory services and Authentication have a symbol. Nothing new can be sent.
+- Tests: names, too short and too long messages, first frames, negative answers; matching by block counter with all eight bits; Authentication without payloads; every name fits the Trace column.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3424 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays a programming sequence, the Trace shows names, symbols and a red refused block, and the script gets seven exchanges.
+- Remaining: requests without an answer and functional requests as exchanges; decoded parameters of the new services; SecurityAccess UI; real ECU; native Windows check.
+
 ## DEV-042 — CANopen events for scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4ffe6bfe`; PR opened with this change. Owned scope: `canexus-plugin-canopen/src/monitor/changes.rs`, `script_modules.rs` (was `script_uds.rs`), `on_canopen_*` in `worker.py`. REQ-SCR-005 (CANopen), DEV-DEC-111.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4ffe6bfe`; PR #615, merged as `ddb050ce` with 16 of 16 checks passed on `2cde09c2`. Owned scope: `canexus-plugin-canopen/src/monitor/changes.rs`, `script_modules.rs` (was `script_uds.rs`), `on_canopen_*` in `worker.py`. REQ-SCR-005 (CANopen), DEV-DEC-111.
 - Implemented: scripts get boot-ups, state changes and emergencies of CANopen nodes, only on channels that showed CANopen ([rules](DEV-042-script-engine.md), "CANopen nodes"). They only listen.
 - Tests: repeated states and boot-ups, events held back until the channel is recognized by heartbeat or SDO answer, another bus with emergency identifiers, bound of what is held back; selection in the worker; a real script in a running virtual measurement.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3423 passed, 0 failed, 75 ignored; script tests with real Python. No GUI change, so no session in the application.

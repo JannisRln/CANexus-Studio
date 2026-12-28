@@ -108,7 +108,7 @@ class UdsExchange(TypedDict):
     """A diagnostic request with the final answer of the ECU.
 
     request and response start with the service identifier; both are None for
-    SecurityAccess. did is the first data identifier of a request that has one.
+    SecurityAccess and Authentication. did is the first data identifier of a request that has one.
     nrc and error are None for a positive answer. pending counts the answers
     "response pending" (0x78) before it. duration_ns lasts from the end of the
     request to the end of the answer.

@@ -1,6 +1,7 @@
 //! Passive hardware capture. Only completed service metadata is shared with
 //! Trace. Payloads stay in the plugin buffers; only a [`Listener`] sees them
-//! while an exchange completes, and never those of SecurityAccess.
+//! while an exchange completes, and never those of SecurityAccess and
+//! Authentication.
 use crate::names::{payload, Label, Stage};
 use crate::{transaction::Tracker, Catalog, Exchange, Route};
 use canexus_core::{
@@ -158,7 +159,7 @@ pub struct Completed<'a> {
     /// Service identifier of the request.
     pub service: u8,
     /// Request and answer from the service identifier on; `None` for
-    /// SecurityAccess, whose seeds and keys stay in the plugin.
+    /// SecurityAccess and Authentication, whose secrets stay in the plugin.
     pub payloads: Option<(&'a [u8], &'a [u8])>,
     /// Time of the frame that completed the answer.
     pub timestamp: canexus_core::time::EventTimestamp,
@@ -398,7 +399,7 @@ mod tests {
     };
 
     #[test]
-    fn a_listener_gets_the_payloads_except_of_security_access() {
+    fn a_listener_gets_the_payloads_except_secrets() {
         let source = SourceId::new(1);
         let channel = ChannelId::new(0);
         let session = CaptureSession::start(
@@ -429,7 +430,7 @@ mod tests {
                 completed.timestamp.ticks,
             ));
         }));
-        let frames: [(u16, &[u8]); 9] = [
+        let frames: [(u16, &[u8]); 17] = [
             (0x7e0, &[3, 0x22, 0xf1, 0x90]),
             (0x7e8, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
             (0x7e0, &[0x30, 0, 0]),
@@ -439,6 +440,15 @@ mod tests {
             (0x7e0, &[2, 0x10, 3]),
             (0x7e8, &[3, 0x7f, 0x10, 0x78]),
             (0x7e8, &[3, 0x7f, 0x10, 0x22]),
+            // The block counter is no sub-function: 0x81 must not match 0x01.
+            (0x7e0, &[3, 0x36, 0x81, 0xaa]),
+            (0x7e8, &[2, 0x76, 0x01]),
+            (0x7e8, &[2, 0x76, 0x81]),
+            (0x7e0, &[1, 0x37]),
+            (0x7e8, &[1, 0x77]),
+            (0x7e0, &[2, 0x29, 8]),
+            (0x7e8, &[3, 0x69, 8, 0]),
+            (0x7e0, &[3, 0x28, 0x83, 1]),
         ];
         let events: Vec<_> = (1..)
             .zip(frames)
@@ -476,6 +486,9 @@ mod tests {
                 ),
                 (0x27, None, 6),
                 (0x10, Some((vec![0x10, 3], vec![0x7f, 0x10, 0x22])), 9),
+                (0x36, Some((vec![0x36, 0x81, 0xaa], vec![0x76, 0x81])), 12),
+                (0x37, Some((vec![0x37], vec![0x77])), 14),
+                (0x29, None, 16),
             ]
         );
         session.stop();
