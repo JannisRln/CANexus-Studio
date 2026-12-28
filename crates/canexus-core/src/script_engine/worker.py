@@ -1463,6 +1463,10 @@ class _ReplayTimers:
             return
         time_ns = self._clock["time_ns"]
         channels = self._clock["channels"]
+        if self._clock["submitting"] and any(
+                time_ns < last for last in (self._now, *self._seen.values())
+                if last is not None):
+            return  # The script has read the next message already; no jump back.
 
         def behind(name):
             if name is None:

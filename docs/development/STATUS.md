@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-042 — Script timers started again during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (repair of a failure in CI); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; part of PR #640. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers.poll` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- Failure: `real_python_timers_follow_the_time_of_a_fast_replay` failed in the Windows desktop job of #640 ([job](https://github.com/JannisRln/CANexus-Studio/actions/jobs/162006740746)): 39 timer calls instead of 19.
+- Cause: the replay tells its position after it has handed over a message. A script that had read the message in between saw an earlier position, took it for a jump back and started all timers and timeouts again. The error was there since the timers of a replay were added (`b3ab6924`, PR #628); #640 does not touch this code.
+- Fixed: the host also tells that it is handing over a message. The script then waits for the new position.
+- Evidence (Linux, local): with a pause of 60 ms at this place the test failed in the same way, and passed with the fix; a Python test of this order, which fails without the fix. Clippy; 3504 workspace tests passed, 81 ignored.
+
 ## DEV-025 — Limits from A2L (2026-12-28)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; PR opened with this change. Owned scope: `symbol_search/a2l.rs`, `project_pages/xcp/a2l_limits.rs` (new), its use in `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-120.
