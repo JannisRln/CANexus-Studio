@@ -852,6 +852,8 @@ pub(crate) struct ScriptUi {
     /// Scripts still to start with the current measurement.
     autostart: BTreeSet<String>,
     blocked_live: Option<LiveService>,
+    /// "Run scripts during replay" (off by default).
+    replay_enabled: bool,
     worker: Option<Worker>,
     console: Arc<ConsoleOutbox>,
     next_id: u64,
@@ -1006,6 +1008,11 @@ impl ScriptUi {
 
     pub(crate) fn set_measurement_active(&mut self, active: bool) {
         self.measurement_active = active;
+    }
+
+    /// Whether scripts run with the replay of a recording.
+    pub(crate) const fn replay_enabled(&self) -> bool {
+        self.replay_enabled
     }
 
     pub(crate) fn set_live(&mut self, live: Option<LiveService>) {
@@ -1575,11 +1582,20 @@ impl ScriptUi {
                 craft_dialogs::FileDialog::open,
             );
         });
-        if self.live.is_some() {
-            ui.small("Measurement running: scripts use its channels, DBCs and transmit channels.");
-        } else {
-            ui.small("No measurement: Run starts a script without CAN channels.");
-        }
+        components::checkbox(ui, &mut self.replay_enabled, "Run scripts during replay")
+            .on_hover_text(
+            "Off by default. When on, an open recording runs the enabled scripts and gives them \
+             its messages with their recorded times; a measurement takes precedence. Scripts \
+             cannot send in a replay. A fast replay waits for slow scripts, up to one second. \
+             Protocol events, measured values and channel states are not replayed.",
+        );
+        ui.small(match &self.live {
+            Some(live) if live.replay => {
+                "Replay open: scripts receive its messages and cannot send."
+            }
+            Some(_) => "Measurement running: scripts use its channels, DBCs and transmit channels.",
+            None => "No measurement: Run starts a script without CAN channels.",
+        });
         let enabled = self.rows.iter().filter(|row| row.enabled).count();
         let busy = self.rows.iter().filter(|row| row.busy()).count();
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
@@ -2722,6 +2738,95 @@ canexus.run()
             errors.iter().all(|entry| entry.0 != Severity::Error),
             "{errors:?}\n{}",
             texts.concat()
+        );
+        ui.set_project(None);
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
+    fn real_python_script_gets_every_message_of_a_fast_replay_and_cannot_send() {
+        const FRAMES: u64 = 20_000;
+        let python = std::process::Command::new("python")
+            .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"check.py\"]\n[channels.Body]\ntype = 'can'\nbitrate = 500000\n[channels.Chassis]\ntype = 'can'\nbitrate = 500000\n").unwrap();
+        std::fs::write(
+            dir.path().join("check.py"),
+            r#"import canexus
+
+seen = 0
+
+@canexus.on_message(can_id=0x110, channel="Body")
+def message(frame):
+    global seen
+    # The recorded time, one message with this identifier every 256 ms.
+    if frame["timestamp_ns"] != (16 + 256 * seen) * 1_000_000:
+        canexus.write(f"unexpected {frame['timestamp_ns']} after {seen}", level="error")
+    seen += 1
+    if seen == 78:
+        canexus.write("all messages")
+    elif seen == 1:
+        try:
+            canexus.send(0x123, [1], channel="Body")
+        except canexus.ScriptApiError as error:
+            canexus.write(f"send: {error.code}")
+
+canexus.write(f"channels {[c['name'] for c in canexus.channels()]}")
+canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
+"#,
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        ui.set_channels(ScriptChannels {
+            logical: project.definition.channels.keys().cloned().collect(),
+            ..ScriptChannels::default()
+        });
+        let set = crate::recording_fixtures::record(dir.path(), FRAMES, 1 << 26);
+        let opened =
+            crate::offline_source::open_recording(&set, &Default::default(), &Default::default())
+                .unwrap();
+        let replay = crate::offline_source::OfflineSession::start(opened).unwrap();
+        assert!(replay.scripts(false).is_none());
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        let mut wait_line = |ui: &mut ScriptUi, line: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !seen
+                .iter()
+                .any(|entry: &(Severity, String, String)| entry.2 == line)
+            {
+                assert!(Instant::now() < deadline, "missing {line}: {seen:?}");
+                ui.set_live(replay.scripts(true));
+                ui.poll(&ctx);
+                seen.extend(drained(&ui.console));
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                seen.iter().all(|entry| entry.0 != Severity::Error),
+                "{seen:?}"
+            );
+        };
+        wait_line(&mut ui, "channels ['Body', 'Chassis']");
+        // The script reads its channel shortly after this line.
+        thread::sleep(Duration::from_millis(500));
+        replay.set_speed(canexus_core::recording::replay::Speed::Unbounded);
+        replay.play();
+        wait_line(&mut ui, "send: receive_only_channel");
+        wait_line(&mut ui, "all messages");
+        let run = ui.rows[0].run.as_ref().unwrap().clone();
+        assert!(run.busy(), "the script stays with the open recording");
+        drop(replay);
+        ui.set_live(None);
+        let view = wait_for(&run, |view| !view.busy);
+        assert!(
+            view.state == "Finished" || view.state.starts_with("Stopped"),
+            "{view:?}"
         );
         ui.set_project(None);
     }

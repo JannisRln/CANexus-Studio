@@ -2682,6 +2682,7 @@ impl CaptureRuntime {
                 .collect(),
             transmit: Arc::clone(scripts),
             status: Arc::clone(&scripts.status),
+            queue_batches: SCRIPT_QUEUE_BATCHES,
         })
     }
 }

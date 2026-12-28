@@ -288,6 +288,15 @@ impl RecordingUi {
         enabled.then(|| offline.trigger_link())
     }
 
+    /// Session for scripts of the open offline recording, with scripts
+    /// switched to `enabled` (DEV-042 opt-in).
+    pub(crate) fn offline_scripts(
+        &self,
+        enabled: bool,
+    ) -> Option<crate::service_link::LiveService> {
+        self.offline.as_ref()?.scripts(enabled)
+    }
+
     /// Page-request slot of the open offline recording.
     #[must_use]
     pub fn offline_pages(&self) -> Option<&Arc<std::sync::Mutex<PageRequests>>> {

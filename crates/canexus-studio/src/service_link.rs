@@ -142,6 +142,8 @@ pub struct LiveService {
     /// capture (the virtual explorer never arms a real bus).
     pub virtual_endpoint: Option<TxEndpoint>,
     pub scripts: Option<Arc<ScriptPort>>,
+    /// The frames come from a replayed recording, not from a bus.
+    pub replay: bool,
 }
 
 /// What the capture worker offers to scripts.
@@ -152,6 +154,8 @@ pub struct ScriptPort {
     pub transmit: Arc<ScriptTxQueue>,
     /// Channel and recording state, kept by the capture worker.
     pub status: Arc<ScriptStatus>,
+    /// Batches each channel of a script may have waiting.
+    pub queue_batches: usize,
 }
 
 /// Project facts that give measurement channels their names and DBCs.
@@ -229,7 +233,15 @@ impl LiveService {
             session,
             virtual_endpoint,
             scripts: None,
+            replay: false,
         }
+    }
+
+    /// Marks the session of a replay.
+    #[must_use]
+    pub fn for_replay(mut self) -> Self {
+        self.replay = true;
+        self
     }
 
     /// Whether the capture still exists.
@@ -280,7 +292,7 @@ impl LiveService {
                     transmit,
                 })
                 .collect(),
-            queue_batches: crate::capture::SCRIPT_QUEUE_BATCHES,
+            queue_batches: port.queue_batches,
             status: Some(Arc::clone(&port.status)),
             transmit: Some(Arc::clone(&port.transmit) as Arc<dyn ScriptTransmit>),
         })

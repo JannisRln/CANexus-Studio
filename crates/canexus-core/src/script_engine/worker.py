@@ -40,7 +40,8 @@ _ERROR_HINTS = {
     "missing_dbc": "no DBC is assigned to this channel",
     "unknown_signal": "no assigned DBC defines this message and signal",
     "unknown_message": "the assigned DBC does not define this message",
-    "receive_only_channel": "the channel is not opened with Receive + Transmit",
+    "receive_only_channel": "the channel is not opened with Receive + Transmit "
+                            "(a replay never sends)",
     "tx_stopped": "transmission was stopped; start the script again to send",
     "tx_queue_full": "frames are sent faster than they can be transmitted",
     "too_many_cyclic": "a script can run at most 32 cyclic messages at the same time",

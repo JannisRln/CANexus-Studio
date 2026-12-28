@@ -808,6 +808,26 @@ def statusword(sample):
 - All objects of one CAN identifier together are limited to 64 values and 16 PDOs
   (`too_many_objects`).
 
+**Replay** ([DEV-DEC-118](DECISIONS.md)). With "Run scripts during replay" in the
+Script Manager, the enabled scripts also run with an open recording. The switch
+is off at every start of the application, and a measurement takes precedence.
+
+- Scripts start when the recording is open and the switch is on, and end when
+  one of the two ends. Wait for them to start before pressing Play.
+- Handlers get the same messages, signals and PDO values as in a measurement,
+  with the times of the recording. Channels have their project names and DBCs.
+- Nothing is sent: `send`, `send_cyclic`, sequences and requests to ECUs fail
+  with `receive_only_channel`.
+- At every speed a script gets every message in order. The replay waits for a
+  script that is behind; one that takes no message for 1 s no longer holds it
+  and then loses messages, which `on_loss` reports.
+- After a seek or in a loop scripts keep running and the times jump back.
+  `on_timer` and `on_message_timeout` follow the clock of the computer, not the
+  recording.
+- Channel states, recording state, measured values and protocol events
+  (`on_uds`, `on_canopen_…`) are not replayed yet.
+- A script can read the first eight channels of a recording.
+
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the
 programs it started. 100 % is one processor core. Nothing is read while no

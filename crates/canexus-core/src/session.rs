@@ -225,6 +225,8 @@ pub struct SubscriptionStatus {
     /// Largest number of queued batches observed for this receiver.
     /// Retained after the queue drains or the receiver detaches.
     pub peak_pending_batches: usize,
+    /// The receiver asked for data at least once.
+    pub asked: bool,
 }
 
 /// Session snapshot, including a frozen copy at the end of stop.
@@ -763,6 +765,11 @@ impl<T> TypedSubscription<T> {
 
         let began = Instant::now();
         let mut state = shared.state.lock().expect("capture state");
+        for subscription in subscriptions {
+            if let Some(sub) = state.subscribers.get_mut(&subscription.id) {
+                sub.status.asked = true;
+            }
+        }
         loop {
             if shared.complete_if_ready(&mut state).is_some() {
                 return Err(WaitAnyError::Disconnected);
@@ -834,6 +841,7 @@ impl<T> TypedSubscription<T> {
                 .subscribers
                 .get_mut(&self.id)
                 .ok_or(RecvTimeoutError::Disconnected)?;
+            sub.status.asked = true;
             if let Some(batch) = sub.queue.pop_front() {
                 let count = sub.matching_count(&batch) as u64;
                 sub.status.pending_events -= count;
@@ -1239,6 +1247,7 @@ impl<T> Subscriber<T> {
                 received_events: 0,
                 pending_events: 0,
                 peak_pending_batches: 0,
+                asked: false,
             },
         }
     }

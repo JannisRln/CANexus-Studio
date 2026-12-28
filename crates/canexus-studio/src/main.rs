@@ -44,6 +44,7 @@ mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
 mod recording_ui;
+mod replay_scripts;
 mod replay_triggers;
 mod script_modules;
 mod script_tx;
@@ -10109,11 +10110,17 @@ impl eframe::App for App {
         if let Some(dbcs) = self.project.take_saved_dbcs() {
             self.signals.apply_project_dbcs(dbcs);
         }
+        // Opt-in scripts during a replay (DEV-042); a live capture takes
+        // precedence.
+        let replay_scripts = self
+            .recording
+            .offline_scripts(self.capture.is_none() && self.project.scripts_during_replay());
         self.project.poll_scripts(
             self.capture
                 .as_ref()
                 .filter(|capture| !capture.is_stopping())
-                .and_then(Capture::live_service),
+                .and_then(Capture::live_service)
+                .or(replay_scripts),
             self.capture.is_some(),
             self.signals.dbc_library(),
             &self.canopen_sources,
