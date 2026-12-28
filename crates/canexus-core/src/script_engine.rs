@@ -2855,13 +2855,14 @@ def start():
 
     #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
-    fn measured_values_reach_their_handlers() {
+    fn measured_values_and_module_events_reach_their_handlers() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
         use crate::event::ChannelId;
         use crate::script_ipc::values::{test_acquisition, test_batch};
         use crate::script_ipc::{ScriptCanChannel, ScriptStatus};
         use crate::session::provider::ProviderId;
         use crate::SourceId;
+        use serde_json::{json, Value};
 
         let fixture = Fixture::new();
         fixture.write(
@@ -2901,7 +2902,15 @@ def misspelled(sample):
 def listening():
     Path("listening").touch()
 
-canexus.run(stop=lambda: len(seen) >= 3000)
+answers = []
+
+@canexus.on_uds(service=0x22)
+def answered(exchange):
+    assert exchange["channel"] == "Drive" and exchange["request"] is None, exchange
+    answers.append((exchange["index"], len(exchange["response"])))
+
+canexus.run(stop=lambda: len(seen) >= 3000 and len(answers) >= 40)
+assert answers == [(index, 8000) for index in range(40)], answers
 assert seen == [*range(2, 3001), 2**64 - 1]
 Path("done").touch()
 
@@ -2990,6 +2999,21 @@ Path("refused").touch()
         readings.push((0, u64::MAX));
         for part in readings.chunks(500) {
             status.push_values(&test_batch(&acquisition, part, 0));
+        }
+        // Several answers full of module events; those of a channel without
+        // approval stay away.
+        for index in 0..40 {
+            for channel in [2, 1] {
+                let Value::Object(event) = json!({
+                    "service": 0x22,
+                    "index": index,
+                    "request": null,
+                    "response": "ab".repeat(8000),
+                }) else {
+                    unreachable!()
+                };
+                assert!(status.push_module_event(ChannelId::new(channel), "uds", event));
+            }
         }
         let refused = fixture.0.join("refused");
         wait_until(|| fixture.0.join("done").exists());

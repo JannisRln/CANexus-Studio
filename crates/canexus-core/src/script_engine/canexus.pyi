@@ -103,6 +103,30 @@ class Value(TypedDict):
     label: str | None
     timestamp_ns: int | None
 
+class UdsExchange(TypedDict):
+    """A diagnostic request with the final answer of the ECU.
+
+    request and response start with the service identifier; both are None for
+    SecurityAccess. did is the first data identifier of a request that has one.
+    nrc and error are None for a positive answer. pending counts the answers
+    "response pending" (0x78) before it. duration_ns lasts from the end of the
+    request to the end of the answer.
+    """
+    channel: str
+    request_id: int
+    response_id: int
+    extended: bool
+    service: int
+    name: str
+    did: int | None
+    request: bytes | None
+    response: bytes | None
+    nrc: int | None
+    error: str | None
+    pending: int
+    duration_ns: int | None
+    timestamp_ns: int | None
+
 class Sample(TypedDict):
     signal: Signal
     frame: Frame
@@ -160,6 +184,14 @@ def on_value(name: str, *, ecu: str | None = None,
     "fault_list->severity"; values() lists the names.
     The script listens to the XCP measurement you start there; it does not
     start one itself. ecu and file tell values of the same name apart.
+    """
+
+def on_uds(*, service: int | None = None, did: int | None = None,
+           channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function when an ECU answered a diagnostic request: handler(exchange).
+
+    It observes every tester on the bus, including CANexus, and sends nothing.
+    Without service, did or channel it gets every answered request.
     """
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,

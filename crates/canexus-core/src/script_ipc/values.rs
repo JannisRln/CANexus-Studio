@@ -117,8 +117,12 @@ impl Values {
         self.used.store(true, Ordering::Release);
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.used.load(Ordering::Acquire)
+    }
+
     fn push(&self, batch: &XcpBatch) {
-        if !self.used.load(Ordering::Acquire) {
+        if !self.enabled() {
             return;
         }
         let count = batch.acquisition.descriptors().len();

@@ -59,6 +59,7 @@ impl Inner {
 pub struct ScriptStatus {
     inner: Mutex<Inner>,
     pub(super) values: super::values::Values,
+    pub(super) modules: super::modules::ModuleEvents,
 }
 
 impl ScriptStatus {

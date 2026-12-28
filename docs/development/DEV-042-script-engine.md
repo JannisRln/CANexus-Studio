@@ -659,6 +659,32 @@ def report():
 - One script listens to at most 64 values, and only to those of channels it may
   receive. Values of a replay are not delivered.
 
+**Diagnostic requests.** A script can follow the UDS traffic of a measurement:
+
+```python
+@canexus.on_uds(service=0x22, did=0xF190)
+def vin(exchange):
+    if exchange["nrc"] is None:
+        canexus.write(exchange["response"][3:].decode("ascii", "replace"))
+    else:
+        canexus.write(f"refused: {exchange['error']}", level="warning")
+```
+
+- The handler is called once for each request an ECU answered, with the final
+  answer. Messages of several frames are complete; "response pending" (0x78) is
+  counted in `pending`. `service`, `did` and `channel` select, each is optional.
+- It observes every tester on the bus, also CANexus itself, and sends nothing.
+  Requests of a script are ordinary `canexus.send` frames and need Receive +
+  Transmit.
+- `request` and `response` are bytes from the service identifier on. For
+  SecurityAccess both are `None`; seeds and keys stay out of the events.
+- Recognised are the identifiers 7E0–7EF and the route chosen for a request in the
+  Diagnostics panel, with the services the Trace names. A request without an answer, a functional
+  request (7DF) and exchanges with lost frames give no event.
+- The host keeps the last 1024 events, at most 4 MiB. A script that was blocked
+  for longer gets a warning in the Write Console with the number it missed.
+  Events of a replay are not delivered.
+
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the
 programs it started. 100 % is one processor core. Nothing is read while no

@@ -5,6 +5,7 @@ mod can_buffer;
 mod cyclic;
 mod data_transport;
 mod load;
+mod modules;
 mod status;
 mod transmit;
 pub(crate) mod values;
@@ -1189,6 +1190,11 @@ impl Binding {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.status_changes(&params)
+            }
+            "module_events" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.module_events(&params)
             }
             "watch_value" => {
                 let params =

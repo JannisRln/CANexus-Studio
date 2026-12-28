@@ -504,6 +504,54 @@ class EventDecoratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 registry.on_value(wrong)
 
+    def test_uds_handlers_get_the_exchanges_they_ask_for(self):
+        def exchange(service, did, channel="Drive", response="62f19001"):
+            return ["uds", {"service": service, "did": did, "channel": channel,
+                            "request": None if response is None else "22f190",
+                            "response": response}]
+
+        pages = {5: (7, True, [exchange(0x22, 0xF190), exchange(0x27, None, response=None)]),
+                 7: (9, False, [exchange(0x22, 0xF195, "Body"), ["other", {}]])}
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._list_channels = lambda: [{"name": "Drive"}, {"name": "Body"}]
+        reads = []
+
+        def read(position):
+            reads.append(position)
+            return (5, False, []) if position is None else pages.get(
+                position, (position, False, []))
+
+        registry._read_modules = read
+        seen = []
+
+        def keep(name):
+            return lambda x: seen.append((name, x["did"], x["request"], x["response"]))
+
+        registry.on_uds()(keep("all"))
+        registry.on_uds(service=0x22, did=0xF190)(keep("vin"))
+        registry.on_uds(channel="Body")(keep("body"))
+        registry.run()
+        asked, answer = bytes.fromhex("22f190"), bytes.fromhex("62f19001")
+        self.assertEqual(seen, [
+            ("all", 0xF190, asked, answer), ("vin", 0xF190, asked, answer),
+            ("all", None, None, None),
+            ("all", 0xF195, asked, answer), ("body", 0xF195, asked, answer)])
+        self.assertEqual(reads, [None, 5, 7, 9, 9])
+        for wrong in ({"service": 256}, {"service": True}, {"did": -1}, {"did": "F190"}):
+            with self.assertRaises(ValueError):
+                registry.on_uds(**wrong)
+        registry.on_uds(channel="Missing")(keep("none"))
+        with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
+            registry.run()
+
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []
 

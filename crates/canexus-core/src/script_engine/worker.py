@@ -564,6 +564,20 @@ def _status_changes(after):
     return page["next"], page["changes"]
 
 
+def _module_events(after):
+    """Next position, whether more is waiting, and the events until there."""
+    try:
+        page = _call("module_events", {"after": after})
+    except ScriptApiError as error:
+        if error.code != "unavailable" or after is None:
+            raise
+        return after, False, []  # The host is busy; the events wait.
+    if page["lost"]:
+        write(f"{page['lost']} protocol events were lost; the script takes too long",
+              "warning")
+    return page["next"], page["more"], page["events"]
+
+
 def _value_selector(name, ecu, file):
     for text, optional in ((name, False), (ecu, True), (file, True)):
         if text is None and optional:
@@ -1133,7 +1147,7 @@ class _EventRegistry:
     observer = None
 
     def __init__(self, list_channels=None, find_signal=None, read_status=None,
-                 watch_values=None, read_values=None):
+                 watch_values=None, read_values=None, read_modules=None):
         self._handlers = []
         self._running = False
         # Cyclic messages end with the script, so run() may only wait.
@@ -1144,6 +1158,7 @@ class _EventRegistry:
         self._read_status = read_status
         self._watch_values = watch_values
         self._read_values = read_values
+        self._read_modules = read_modules
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -1279,6 +1294,16 @@ class _EventRegistry:
         selector = _value_selector(name, ecu, file)
         return self._register("value", None, tuple(selector.values()), None, None)
 
+    def on_uds(self, *, service=None, did=None, channel=None):
+        """Register a handler for answered diagnostic requests."""
+        for number, limit in ((service, 0xFF), (did, 0xFFFF)):
+            if number is not None and (type(number) is not int or not 0 <= number <= limit):
+                raise ValueError("service must be 0..0xFF and did 0..0xFFFF")
+        _channel_params(channel)
+        wanted = {"service": service, "did": did, "channel": channel}
+        return self._register("uds", None, tuple(
+            (name, value) for name, value in wanted.items() if value is not None), None, None)
+
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
         """Notify once per absence of matching observed messages until rearmed."""
@@ -1328,7 +1353,7 @@ class _EventRegistry:
             raise ValueError("run(channel=...) conflicts with registered channels")
         available = None
         # Handlers that do not wait for frames of a channel.
-        detached = ("timer", "state", "recording", "value")
+        detached = ("timer", "state", "recording", "value", "uds")
         watchers = tuple(h for h in handlers if h[0] in ("state", "recording"))
         if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
@@ -1390,7 +1415,9 @@ class _EventRegistry:
             raise ValueError("on_loss requires a live handler")
         if omission_handler is not None and not signal_keys:
             raise ValueError("on_signal_loss requires a signal handler")
+        modules = tuple(h for h in handlers if h[0] == "uds")
         watched = {h[2] for h in watchers if h[2] is not None}
+        watched.update(dict(h[2])["channel"] for h in modules if "channel" in dict(h[2]))
         if watched and watched - {entry["name"] for entry in self._list_channels()}:
             raise ScriptApiError("unknown_channel")
         # One function can have several names; one name several functions.
@@ -1404,9 +1431,11 @@ class _EventRegistry:
         listeners = tuple(listeners.values())
         # Only changes from here on; channels() tells the state before.
         position = self._read_status(None)[0] if watchers else None
+        module_position = self._read_modules(None)[0] if modules else None
         previous = {}
         now = time.monotonic()
         status_due = now
+        modules_due = now
         values_due = now
         deadlines = {i: now + period for i, period in periods.items()}
 
@@ -1466,6 +1495,30 @@ class _EventRegistry:
                     elif "channel" in change and name in (None, change["channel"]):
                         self._invoke(function, change["channel"], change["old"], change["new"])
 
+        def dispatch_modules():
+            nonlocal module_position, modules_due
+            now = time.monotonic()
+            if now < modules_due:
+                return
+            modules_due = now + 0.05
+            more = True
+            for _ in range(8):
+                if not more or stopped():
+                    return
+                module_position, more, events = self._read_modules(module_position)
+                for kind, event in events:
+                    for wanted, _, conditions, _, _, function in modules:
+                        if wanted != kind or any(
+                                event[name] != value for name, value in conditions):
+                            continue
+                        if stopped():
+                            return
+                        # Payloads travel as text; every handler owns its dict.
+                        self._invoke(function, {
+                            name: bytes.fromhex(value)
+                            if name in ("request", "response") and value is not None
+                            else value for name, value in event.items()})
+
         def dispatch_values():
             nonlocal value_position, values_due
             now = time.monotonic()
@@ -1490,6 +1543,8 @@ class _EventRegistry:
                 dispatch_status()
             if listeners:
                 dispatch_values()
+            if modules:
+                dispatch_modules()
             for i, period in periods.items():
                 if stopped():
                     return
@@ -1536,14 +1591,16 @@ class _EventRegistry:
             self._invoke(omission_handler, count, frame)
 
         for function in (stopped, dispatch_frame, dispatch_signal, dispatch_timer,
-                         dispatch_values, dispatch_channel_loss, dispatch_loss, dispatch_omission):
+                         dispatch_values, dispatch_modules, dispatch_channel_loss, dispatch_loss,
+                         dispatch_omission):
             # Not a handler of the script; never named as the longest one.
             function.canexus_dispatch = True
 
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
-        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * bool(watchers or listeners)
+        polled = bool(watchers or listeners or modules)
+        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * polled
         tick = max(10, gcd(*intervals)) if intervals else 100
         if stop is not None:
             kwargs["stop"] = stopped
@@ -1673,7 +1730,7 @@ class _LoadObserver:
 
 
 _events = _EventRegistry(channels, _signal_channels, _status_changes,
-                         _watch_values, _read_values)
+                         _watch_values, _read_values, _module_events)
 _load = _LoadObserver(_call)
 
 
@@ -1715,6 +1772,7 @@ sdk.on_timer = _events.on_timer
 sdk.on_channel_state = _events.on_channel_state
 sdk.on_recording = _events.on_recording
 sdk.on_value = _events.on_value
+sdk.on_uds = _events.on_uds
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _load.watch(_events.run)
 if not _offline:
