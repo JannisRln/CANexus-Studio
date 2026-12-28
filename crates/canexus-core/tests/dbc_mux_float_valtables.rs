@@ -782,12 +782,12 @@ fn malformed_inputs_are_typed_errors_with_lines() {
         (
             format!("BO_ 1 M: 1 ECU\n{signal}VAL_ 1 X 1 \"a\"\nBO_ 2 N: 1 ECU\n"),
             3,
-            DbcImportErrorKind::UnterminatedStatement,
+            DbcImportErrorKind::InvalidValueTable,
         ),
         (
             format!("BO_ 1 M: 1 ECU\n{signal}VAL_ 1 X 1 \"a\"\n"),
             3,
-            DbcImportErrorKind::UnterminatedStatement,
+            DbcImportErrorKind::InvalidValueTable,
         ),
         (
             format!("BO_ 1 M: 1 ECU\n{signal}VAL_ 1 X 1 \"a;\n"),
@@ -840,13 +840,13 @@ fn malformed_inputs_are_typed_errors_with_lines() {
             DbcImportErrorKind::InvalidSignal,
         ),
         (
-            "SIG_VALTYPE_ 1 X : 1\n".into(),
+            "SIG_VALTYPE_ X : 1;\n".into(),
             1,
             DbcImportErrorKind::InvalidSignal,
         ),
     ];
     for (text, line, kind) in cases {
-        let error = import_dbc(DbcSourceId::new(1), true, &text).unwrap_err();
+        let error = parse_dbc_source(DbcSourceId::new(1), true, &text).unwrap_err();
         assert_eq!((error.line, error.kind), (line, kind), "{text}");
     }
 }

@@ -38,4 +38,23 @@ Owner report: five DBC files open in CANalyzer; two failed here and three showed
 
 The CLI accepts DBC files up to 16 MiB like the desktop (was 1 MiB). Tests: [`dbc_vector_files.rs`](../../crates/canexus-core/tests/dbc_vector_files.rs).
 
+## Declarations that cannot be used (2026-12-28)
+
+One declaration that cannot be used no longer rejects the file (REQ-DBC-004). It is reported with its line, and everything else stays usable:
+
+| Declaration | What is left out |
+|---|---|
+| Message with an invalid identifier, malformed, or longer than 1785 bytes | The message and its signals |
+| Second message with the same identifier | The second message; the first one is used |
+| Malformed signal, or a signal wider than 64 bits | The signal, and signals it selects as a multiplexor |
+| `SIG_VALTYPE_` or `SG_MUL_VAL_` that cannot be read | The signal it belongs to, because its value could be wrong |
+| Malformed `VAL_` or `VAL_TABLE_`, or one without its semicolon | Its labels |
+| Label of a fraction or of a value beyond 64-bit signed integers | The label |
+
+- Messages up to 1785 bytes (J1939 transport protocol) are used; their signals in the first 64 bytes are decoded. They cannot be sent as one CAN frame, so the generator does not offer them.
+- `SIG_VALTYPE_` works with and without a colon. Labels may write whole numbers as `1.0`. A byte order mark is ignored.
+- The import still stops at an unterminated string or comment, a signal without a message, a value type or multiplexing without a readable target, and the resource limits. A file in which every message is invalid is rejected.
+
+Tests: [`dbc_unusual_files.rs`](../../crates/canexus-core/tests/dbc_unusual_files.rs).
+
 Since 2026-12-23 the Trace matches messages of a J1939 DBC by PGN for any source address; see [DEV-046](DEV-046-j1939-integration.md#pgn-matching-in-trace-2026-12-23). Graphics and Numeric show each sender as its own series.
