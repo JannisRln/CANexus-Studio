@@ -831,6 +831,19 @@ impl<'a> Catalog<'a> {
             .map(|index| &self.units[index])
     }
 
+    /// Compiler evidence of all units, in artifact order.
+    #[must_use]
+    pub fn units(&self) -> &[CompilationContext<'a>] {
+        &self.units
+    }
+
+    /// Evidence of the unit an entry belongs to.
+    #[must_use]
+    pub fn unit_of(&self, id: DieId) -> Option<&CompilationContext<'a>> {
+        let end = self.units.partition_point(|unit| unit.root <= id);
+        end.checked_sub(1).map(|index| &self.units[index])
+    }
+
     /// An empty result means no supported .debug_info entries were present.
     #[must_use]
     pub fn nodes(&self) -> &[Node<'a>] {

@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-043 — Compiler and target of the firmware (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7a0656fd`; PR opened with this change. Owned scope: `canexus-firmware-debug/src/toolchain.rs`, `project elf-info`. REQ-FW-002 (detection), REQ-FW-016 (display).
+- Implemented: every compilation unit keeps its own compiler, version, layout options, DWARF version and address width. Missing, unreadable, mixed and contradictory evidence is told apart ([rules](DEV-043-firmware-providers.md#compiler-and-target-evidence-2026-12-28)). The Symbol Explorer shows the summary under Options and the compiler of the selected variable; `canexus-cli project elf-info` prints it. `elf-resolve` names the bits of a bitfield.
+- Tests: producer texts of GCC, a vendor GCC, the GNU assembler and Clang; one program from units with different options and DWARF versions, compiled in the test; findings; demo firmware in the desktop and the CLI.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3410 passed, 0 failed, 73 ignored. Virtual session under Xvfb with the demo firmware: summary in the Options menu, compiler in the details. Long texts were shortened after that look; the test run is newer.
+- Remaining: vendor compilers other than GCC and Clang are shown with their own text only; vendor sections; provider selection and ABI profiles (REQ-FW-003, REQ-FW-010); native Windows check.
+
 ## DEV-043 — Bitfields of the firmware are measurable (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea9d3b31`; PR opened with this change. Owned scope: `BitSlice` and the read unit in `canexus-firmware-debug`, `Codec::bits`, the bits in the XCP decode context. REQ-FW-005, REQ-FW-008, REQ-FW-009 (writes stay refused).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea9d3b31`; PR #610, merged as `7a0656fd` with 10 of 10 checks passed on `ba5caa6a`. Owned scope: `BitSlice` and the read unit in `canexus-firmware-debug`, `Codec::bits`, the bits in the XCP decode context. REQ-FW-005, REQ-FW-008, REQ-FW-009 (writes stay refused).
 - Implemented: a bitfield can be searched, polled, measured by DAQ, recorded and replayed like any other scalar, also behind a pointer ([rules](DEV-043-firmware-providers.md#bitfields-as-measurement-values-2026-12-28)). Nothing writes a bitfield.
 - Corrected on the way: bitfields of packed records in DWARF 2–4 (little endian), union members without an offset, and variables of Clang with DWARF 5, which had no address at all.
 - The cache format of the symbol index is now 6; an older cache is built again.
