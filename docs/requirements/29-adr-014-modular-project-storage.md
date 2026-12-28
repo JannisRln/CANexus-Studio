@@ -53,7 +53,7 @@ Validate the candidate graph before publishing. Use synced same-directory tempor
 | REQ-GIT-006 | P0 | Accepted | Detect external changes; protect dirty drafts; merge independent fields only and surface unresolved conflicts. |
 | REQ-GIT-007 | P0 | Accepted | Atomic scoped writes, no-clobber creation, honest partial-failure reporting and recovery. |
 | REQ-GIT-008 | P0 | Accepted | Real Git diff and three-way merge regression tests on Windows/Linux; application runs without Git. |
-| REQ-GIT-009 | P0 | Accepted | Keep transient interaction, physical mapping, credentials and runtime state local; shared defaults explicit. |
+| REQ-GIT-009 | P0 | Accepted | Keep transient interaction, physical mapping, credentials and runtime state local; shared defaults explicit. Owner change 2026-12-28: the personal view of a page is stored in the checkout, ignored by Git ([ADR-015](30-adr-015-versionable-projects.md)). |
 | REQ-GIT-010 | P0 | Accepted | Direct prototype cutover without migration; unsupported old layouts diagnosed, never silently converted or deleted. |
 
 ## Acceptance

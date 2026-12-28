@@ -17,7 +17,7 @@ Built-in widgets and external plugin panels share a catalog and instance lifecyc
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PLG-013 | Accepted | UI plugin panel contracts expose stable panel IDs, state serialization, lifecycle notifications and capability limits. |
+| REQ-PLG-013 | Accepted | UI plugin panel contracts expose stable panel IDs, state serialization, lifecycle notifications and capability limits. State follows the declared contract of [ADR-015](30-adr-015-versionable-projects.md) (owner change 2026-12-28). |
 | REQ-PLG-014 | Accepted | Docked/floating panel re-instantiation does not own or reset protocol session state; missing plugin panels leave recoverable placeholders. |
 | REQ-CMD-002 | Accepted | Commands carry stable IDs, argument schemas, availability conditions, user-visible descriptions and permission requirements. |
 | REQ-CMD-003 | Accepted | Keybindings resolve conflicts predictably across scopes and provide an editor showing collisions. |

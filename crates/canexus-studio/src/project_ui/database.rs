@@ -447,7 +447,7 @@ impl ProjectUi {
             if known {
                 return Err(format!("{path} is already in the project"));
             }
-            draft.library.push(path);
+            canexus_project::insert_reference(&mut draft.library, path);
             return Ok(());
         };
         let index = draft
