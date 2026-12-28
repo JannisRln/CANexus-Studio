@@ -2855,6 +2855,163 @@ def start():
 
     #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
+    fn measured_values_reach_their_handlers() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::event::ChannelId;
+        use crate::script_ipc::values::{test_acquisition, test_batch};
+        use crate::script_ipc::{ScriptCanChannel, ScriptStatus};
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "values.py",
+            r#"import canexus
+from pathlib import Path
+
+assert canexus.values() == []
+assert canexus.value("speed") is None
+seen = []
+
+@canexus.on_value("speed", ecu="Motor")
+def speed(sample):
+    if not seen:
+        assert sample == {
+            "name": "speed", "ecu": "Motor", "file": "src/motor.c", "channel": "Drive",
+            "unit": "rpm", "value": 1.0, "raw": 2, "label": "Running", "timestamp_ns": 2,
+        }, sample
+    seen.append(sample["raw"])
+    if len(seen) == 3000:
+        assert canexus.value("speed", ecu="Motor")["raw"] == 2**64 - 1
+        try:
+            canexus.value("speed")
+        except canexus.ScriptApiError as error:
+            assert error.code == "ambiguous_value"
+        else:
+            raise AssertionError("two ECUs have this value")
+        everything = canexus.values()
+        assert len(everything) == 2002, len(everything)
+        assert everything[1]["ecu"] == "Gear" and everything[1]["value"] is None
+
+@canexus.on_value("sped")
+def misspelled(sample):
+    raise AssertionError(sample)
+
+@canexus.on_timer(interval_ms=10)
+def listening():
+    Path("listening").touch()
+
+canexus.run(stop=lambda: len(seen) >= 3000)
+assert seen == [*range(2, 3001), 2**64 - 1]
+Path("done").touch()
+
+@canexus.on_value("speed")
+def unclear(sample):
+    pass
+
+try:
+    canexus.run()
+except canexus.ScriptApiError as error:
+    assert error.code == "ambiguous_value"
+else:
+    raise AssertionError("two ECUs have this value")
+Path("refused").touch()
+"#,
+        );
+        let service = service();
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, session)
+        };
+        let status = Arc::new(ScriptStatus::default());
+        let mut access = test_access(&service, project);
+        access.expires_at = expiry;
+        access.session = Some(session);
+        access.status = Some(Arc::clone(&status));
+        access.can_channels.push(ScriptCanChannel {
+            name: "Drive".into(),
+            source,
+            channel: ChannelId::new(1),
+            dbc: None,
+            transmit: None,
+        });
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "values.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                access,
+            )
+            .unwrap();
+        wait_until(|| fixture.0.join("listening").exists());
+        let other: Vec<String> = (0..2000).map(|index| format!("value_{index}")).collect();
+        let mut names = vec![
+            ("speed", "Motor", "src/motor.c"),
+            ("speed", "Gear", "src/gear.c"),
+        ];
+        names.extend(
+            other
+                .iter()
+                .map(|name| (name.as_str(), "Gear", "src/gear.c")),
+        );
+        // The channel in the name is the one of the script.
+        let acquisition = test_acquisition(1, ChannelId::new(1), &names);
+        // More than one answer holds, next to values nobody asked for.
+        let mut readings = Vec::new();
+        for raw in 2..=3000 {
+            readings.extend([(0, raw), (2, raw)]);
+        }
+        readings.push((0, u64::MAX));
+        for part in readings.chunks(500) {
+            status.push_values(&test_batch(&acquisition, part, 0));
+        }
+        let refused = fixture.0.join("refused");
+        wait_until(|| fixture.0.join("done").exists());
+        let warnings = engine.read_messages(1, 10).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].text.starts_with("sped is not part of"));
+        wait_until(|| {
+            status.push_values(&test_batch(&acquisition, &[(0, 1)], 0));
+            refused.exists() || engine.poll(1).unwrap() != ScriptState::Running
+        });
+        finished(&mut engine, 1);
+        let errors = engine
+            .read_output(1, OutputStream::Stderr)
+            .unwrap()
+            .unwrap_or_default();
+        let errors = String::from_utf8_lossy(&errors);
+        assert!(refused.exists(), "{errors}");
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
     fn load_names_the_slow_handler_and_counts_only_wanted_channels() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
         use crate::can::{CanFrame, CanFrameFlags, CanId};

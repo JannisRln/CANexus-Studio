@@ -22,7 +22,8 @@ class Clock:
 
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
-    names = {"_EventRegistry", "_channel_params", "signal_key", "ScriptApiError"}
+    names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
+             "ScriptApiError"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -465,6 +466,43 @@ class EventDecoratorTests(unittest.TestCase):
         registry.on_channel_state(channel="CAN9")(lambda *change: None)
         with self.assertRaisesRegex(namespace["ScriptApiError"], "unknown_channel"):
             registry.run()
+
+    def test_value_handlers_get_every_sample_of_their_value(self):
+        def sample(name, value):
+            return {"name": name, "value": value}
+
+        pages = {3: (6, True, [([0], sample("speed", 1)), ([1, 0], sample("speed", 2))]),
+                 6: (7, False, [([0], sample("speed", 3))])}
+        asked = []
+
+        def consume(**options):
+            self.assertEqual(options["interval_ms"], 50)
+            self.assertIsNone(options["on_frame"])
+            for _ in range(3):
+                clock.now += 0.05
+                options["on_timer"]()
+                options["on_timer"]()
+
+        registry, clock, namespace = registry_with(consume)
+        registry._watch_values = lambda selectors: asked.append(selectors) or 3
+        reads = []
+        registry._read_values = lambda position: reads.append(position) or pages.get(
+            position, (position, False, []))
+        seen = []
+        registry.on_value("speed")(lambda v: seen.append(("a", v["value"])))
+        registry.on_value("speed", ecu="Motor", file="a.c")(
+            lambda v: seen.append(("b", v["value"])))
+        registry.on_value("speed")(lambda v: seen.append(("c", v["value"])))
+        registry.run()
+        self.assertEqual(asked, [[{"name": "speed", "ecu": None, "file": None},
+                                  {"name": "speed", "ecu": "Motor", "file": "a.c"}]])
+        self.assertEqual(seen, [("a", 1), ("c", 1), ("b", 2), ("a", 2), ("c", 2),
+                                ("a", 3), ("c", 3)])
+        # Everything that waits at once, then one request per interval.
+        self.assertEqual(reads, [3, 6, 7, 7])
+        for wrong in ("", None, "x" * 1025):
+            with self.assertRaises(ValueError):
+                registry.on_value(wrong)
 
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []

@@ -56,7 +56,10 @@ impl Inner {
 
 /// Status of one measurement, written by its host and read by its scripts.
 #[derive(Debug, Default)]
-pub struct ScriptStatus(Mutex<Inner>);
+pub struct ScriptStatus {
+    inner: Mutex<Inner>,
+    pub(super) values: super::values::Values,
+}
 
 impl ScriptStatus {
     /// Reports the error state of a CAN controller. Repeating the current
@@ -86,7 +89,7 @@ impl ScriptStatus {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn channel_name(&self, channel: ChannelId) -> &'static str {
@@ -111,30 +114,35 @@ pub(super) struct StatusParams {
 }
 
 impl Binding {
-    /// Changes after a position, restricted to the channels of this script.
-    pub(super) fn status_changes(&self, params: &StatusParams) -> Result<Value, &'static str> {
+    /// Names of the channels this script may still receive.
+    pub(super) fn readable_channels(&self) -> Result<HashMap<ChannelId, String>, &'static str> {
         let session = self.session.ok_or("no_measurement")?;
-        let status = self.status.as_ref().ok_or("no_measurement")?;
-        let names: HashMap<ChannelId, String> = {
-            let service = self.service.upgrade().ok_or("unavailable")?;
-            let service = super::transmit::lock_service(&service)?;
-            let events = self.events.lock().map_err(|_| "unavailable")?;
-            let readable = |source| {
-                let permission = Permission::ReceiveCapture(source);
-                service
-                    .verify_approval(self.client, session, permission)
-                    .is_ok()
-            };
-            events
-                .iter()
-                .filter(|state| readable(state.channel.source))
-                .map(|state| (state.channel.channel, state.channel.name.clone()))
-                .collect()
+        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = super::transmit::lock_service(&service)?;
+        let events = self.events.lock().map_err(|_| "unavailable")?;
+        let readable = |source| {
+            let permission = Permission::ReceiveCapture(source);
+            service
+                .verify_approval(self.client, session, permission)
+                .is_ok()
         };
+        let names: HashMap<ChannelId, String> = events
+            .iter()
+            .filter(|state| readable(state.channel.source))
+            .map(|state| (state.channel.channel, state.channel.name.clone()))
+            .collect();
         if names.is_empty() {
             // The measurement ended, or this script never had a channel.
             return Err("stale_handle");
         }
+        Ok(names)
+    }
+
+    /// Changes after a position, restricted to the channels of this script.
+    pub(super) fn status_changes(&self, params: &StatusParams) -> Result<Value, &'static str> {
+        self.session.ok_or("no_measurement")?;
+        let status = self.status.as_ref().ok_or("no_measurement")?;
+        let names = self.readable_channels()?;
         let inner = status.lock();
         let oldest = inner.next - inner.changes.len() as u64;
         let Some(after) = params.after else {

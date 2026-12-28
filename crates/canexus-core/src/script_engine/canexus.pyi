@@ -86,6 +86,23 @@ class Channel(TypedDict):
     transmit: bool
     state: _ChannelState
 
+class Value(TypedDict):
+    """A measured value of an ECU.
+
+    value is the physical value and None if it could not be read. raw is
+    exact, also for large integers. label names an enumerator. ecu is None
+    without an ECU in the project, file is the source file of the variable.
+    """
+    name: str
+    ecu: str | None
+    file: str | None
+    channel: str
+    unit: str
+    value: float | None
+    raw: int | float | bool | None
+    label: str | None
+    timestamp_ns: int | None
+
 class Sample(TypedDict):
     signal: Signal
     frame: Frame
@@ -134,6 +151,16 @@ def on_channel_state(*, channel: str | None = None) -> Callable[[_F], _F]:
 
 def on_recording() -> Callable[[_F], _F]:
     """Call the function when a recording starts or ends: handler(active)."""
+
+def on_value(name: str, *, ecu: str | None = None,
+             file: str | None = None) -> Callable[[_F], _F]:
+    """Call the function with every sample of a measured value: handler(value).
+
+    The name is the full path of the variable, such as "motor.speed" or
+    "fault_list->severity"; values() lists the names.
+    The script listens to the XCP measurement you start there; it does not
+    start one itself. ecu and file tell values of the same name apart.
+    """
 
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,
@@ -216,6 +243,12 @@ def write(text: object, level: Literal["info", "warning", "error"] = "info") -> 
 
 def channels() -> list[Channel]:
     """List the channels of the running measurement."""
+
+def values() -> list[Value]:
+    """List the values of the running XCP measurement, each with its newest reading."""
+
+def value(name: str, *, ecu: str | None = None, file: str | None = None) -> Value | None:
+    """Return the newest reading of a measured value, or None if it is not measured."""
 
 # Direct access
 

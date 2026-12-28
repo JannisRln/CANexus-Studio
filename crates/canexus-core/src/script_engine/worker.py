@@ -44,6 +44,9 @@ _ERROR_HINTS = {
     "tx_stopped": "transmission was stopped; start the script again to send",
     "tx_queue_full": "frames are sent faster than they can be transmitted",
     "too_many_cyclic": "a script can run at most 32 cyclic messages at the same time",
+    "ambiguous_value": "several ECUs or source files have a value of this name; "
+                       "add ecu=... or file=... (see canexus.values())",
+    "too_many_values": "a script can listen to at most 64 measured values",
     "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
@@ -561,6 +564,86 @@ def _status_changes(after):
     return page["next"], page["changes"]
 
 
+def _value_selector(name, ecu, file):
+    for text, optional in ((name, False), (ecu, True), (file, True)):
+        if text is None and optional:
+            continue
+        if not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= 1024:
+            raise ValueError("name, ecu and file must be non-empty text")
+    return {"name": name, "ecu": ecu, "file": file}
+
+
+def _measured_values(page):
+    """Which of the asked values it is, and the sample as a dict of its own."""
+    signals = page["signals"]
+    return [(signals[index][0], {
+        **signals[index][1], "value": value, "raw": raw, "label": label,
+        "timestamp_ns": timestamp,
+    }) for index, (value, raw, label, timestamp) in page["samples"]]
+
+
+def values():
+    """List the values of the running XCP measurement with their newest reading.
+
+    The list is empty while no XCP measurement runs. Reading it does not start
+    one and causes no traffic.
+    """
+    result, start = [], 0
+    while start is not None:
+        page = _call("list_values", {"start": start, "only": None})
+        result += [sample for _, sample in _measured_values(page)]
+        start = page["next"]
+    return result
+
+
+def value(name, *, ecu=None, file=None):
+    """Return the newest reading of one measured value.
+
+    None if the running XCP measurement does not contain it. ecu and file
+    tell values of the same name apart.
+    """
+    page = _call("list_values", {"start": 0, "only": _value_selector(name, ecu, file)})
+    found = _measured_values(page)
+    return found[0][1] if found else None
+
+
+_watched_names = []
+
+
+def _watch_values(selectors):
+    """Listen to exactly these measured values; returns the position from now."""
+    position = 0
+    _watched_names[:] = [selector["name"] for selector in selectors]
+    for index, selector in enumerate(selectors):
+        position = _call("watch_value", {"value": selector, "first": index == 0})["next"]
+    return position
+
+
+_lost_values = {"count": 0, "due": 0.0}
+
+
+def _read_values(position):
+    """Next position, whether more is waiting, and the samples until there."""
+    try:
+        page = _call("read_values", {"after": position})
+    except ScriptApiError as error:
+        if error.code != "unavailable":
+            raise
+        return position, False, []  # The host is busy; the values wait.
+    for index, similar in page["missing"]:
+        hint = (f"did you mean {similar}?" if similar
+                else "canexus.values() lists what is")
+        write(f"{_watched_names[index]} is not part of the running XCP measurement; {hint}",
+              "warning")
+    _lost_values["count"] += page["lost"]
+    now = time.monotonic()
+    if _lost_values["count"] and now >= _lost_values["due"]:
+        write(f"up to {_lost_values['count']} measured values were lost; "
+              "the script takes too long", "warning")
+        _lost_values.update(count=0, due=now + 10)
+    return page["next"], page["more"], _measured_values(page)
+
+
 def _signal_channels(key):
     can_id, extended, name = key
     return _call("signal_channels", {"can_id": can_id, "extended": extended, "name": name})
@@ -1049,7 +1132,8 @@ class _EventRegistry:
     # Measures the handlers while a loop runs; None outside of a loop.
     observer = None
 
-    def __init__(self, list_channels=None, find_signal=None, read_status=None):
+    def __init__(self, list_channels=None, find_signal=None, read_status=None,
+                 watch_values=None, read_values=None):
         self._handlers = []
         self._running = False
         # Cyclic messages end with the script, so run() may only wait.
@@ -1058,6 +1142,8 @@ class _EventRegistry:
         self._list_channels = list_channels
         self._find_signal = find_signal
         self._read_status = read_status
+        self._watch_values = watch_values
+        self._read_values = read_values
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -1188,6 +1274,11 @@ class _EventRegistry:
         """Register a handler for the start and the end of a recording."""
         return self._register("recording", None, None, None, None)
 
+    def on_value(self, name, *, ecu=None, file=None):
+        """Register a handler for the samples of one measured value."""
+        selector = _value_selector(name, ecu, file)
+        return self._register("value", None, tuple(selector.values()), None, None)
+
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
         """Notify once per absence of matching observed messages until rearmed."""
@@ -1237,7 +1328,7 @@ class _EventRegistry:
             raise ValueError("run(channel=...) conflicts with registered channels")
         available = None
         # Handlers that do not wait for frames of a channel.
-        detached = ("timer", "state", "recording")
+        detached = ("timer", "state", "recording", "value")
         watchers = tuple(h for h in handlers if h[0] in ("state", "recording"))
         if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
@@ -1302,11 +1393,21 @@ class _EventRegistry:
         watched = {h[2] for h in watchers if h[2] is not None}
         if watched and watched - {entry["name"] for entry in self._list_channels()}:
             raise ScriptApiError("unknown_channel")
+        # One function can have several names; one name several functions.
+        listeners = {}
+        for handler in handlers:
+            if handler[0] == "value":
+                listeners.setdefault(handler[2], []).append(handler[5])
+        value_position = self._watch_values(
+            [dict(zip(("name", "ecu", "file"), key)) for key in listeners]
+        ) if listeners else None
+        listeners = tuple(listeners.values())
         # Only changes from here on; channels() tells the state before.
         position = self._read_status(None)[0] if watchers else None
         previous = {}
         now = time.monotonic()
         status_due = now
+        values_due = now
         deadlines = {i: now + period for i, period in periods.items()}
 
         def stopped():
@@ -1365,9 +1466,30 @@ class _EventRegistry:
                     elif "channel" in change and name in (None, change["channel"]):
                         self._invoke(function, change["channel"], change["old"], change["new"])
 
+        def dispatch_values():
+            nonlocal value_position, values_due
+            now = time.monotonic()
+            if now < values_due:
+                return
+            values_due = now + 0.05
+            # A few pages at a time, so that frames and timers get their turn.
+            more = True
+            for _ in range(8):
+                if not more or stopped():
+                    return
+                value_position, more, samples = self._read_values(value_position)
+                for asked, sample in samples:
+                    for index in asked:
+                        for function in listeners[index]:
+                            if stopped():
+                                return
+                            self._invoke(function, sample)
+
         def dispatch_timer():
             if watchers:
                 dispatch_status()
+            if listeners:
+                dispatch_values()
             for i, period in periods.items():
                 if stopped():
                     return
@@ -1414,14 +1536,14 @@ class _EventRegistry:
             self._invoke(omission_handler, count, frame)
 
         for function in (stopped, dispatch_frame, dispatch_signal, dispatch_timer,
-                         dispatch_channel_loss, dispatch_loss, dispatch_omission):
+                         dispatch_values, dispatch_channel_loss, dispatch_loss, dispatch_omission):
             # Not a handler of the script; never named as the longest one.
             function.canexus_dispatch = True
 
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
-        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * bool(watchers)
+        intervals = [h[4] for h in handlers if h[4] is not None] + [50] * bool(watchers or listeners)
         tick = max(10, gcd(*intervals)) if intervals else 100
         if stop is not None:
             kwargs["stop"] = stopped
@@ -1550,7 +1672,8 @@ class _LoadObserver:
         return watched
 
 
-_events = _EventRegistry(channels, _signal_channels, _status_changes)
+_events = _EventRegistry(channels, _signal_channels, _status_changes,
+                         _watch_values, _read_values)
 _load = _LoadObserver(_call)
 
 
@@ -1568,6 +1691,8 @@ sdk.send_signals_cyclic = send_signals_cyclic
 sdk.CyclicMessage = CyclicMessage
 sdk.trace = trace
 sdk.channels = channels
+sdk.values = values
+sdk.value = value
 sdk.subscription_stats = subscription_stats
 sdk.transport_info = transport_info
 sdk.transport_capabilities = transport_capabilities
@@ -1589,6 +1714,7 @@ sdk.on_signal_change = _events.on_signal_change
 sdk.on_timer = _events.on_timer
 sdk.on_channel_state = _events.on_channel_state
 sdk.on_recording = _events.on_recording
+sdk.on_value = _events.on_value
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _load.watch(_events.run)
 if not _offline:

@@ -7,6 +7,7 @@ mod data_transport;
 mod load;
 mod status;
 mod transmit;
+pub(crate) mod values;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
@@ -326,6 +327,8 @@ pub(super) struct Binding {
     cyclic: Mutex<cyclic::CyclicJobs>,
     status: Option<Arc<ScriptStatus>>,
     load: load::LoadMeter,
+    /// Measured values the event loop of the script listens to.
+    watched: Mutex<values::Watch>,
 }
 
 impl Binding {
@@ -409,6 +412,9 @@ impl Binding {
             service.disconnect(client);
             return Err(error.kind());
         }
+        if let Some(status) = access.status.as_ref().filter(|_| access.session.is_some()) {
+            status.values.enable();
+        }
         let requires_channel = access.can_channels.len() > 1;
         let mut events = Vec::with_capacity(access.can_channels.len());
         let queue_batches = access.queue_batches.max(1);
@@ -455,6 +461,7 @@ impl Binding {
             cyclic: Mutex::default(),
             status: access.status,
             load: load::LoadMeter::default(),
+            watched: Mutex::default(),
         })
     }
 
@@ -1182,6 +1189,21 @@ impl Binding {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.status_changes(&params)
+            }
+            "watch_value" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.watch_value(params)
+            }
+            "read_values" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.read_values(&params)
+            }
+            "list_values" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.list_values(&params)
             }
             "signal_channels" => {
                 let key: SignalSelector =
