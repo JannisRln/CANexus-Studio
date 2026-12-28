@@ -1,14 +1,19 @@
-//! Takes the limits of calibration parameters from the A2L file of their ECU
-//! (REQ-CAL-011).
+//! Takes limits and conversions of calibration parameters from the A2L file of
+//! their ECU (REQ-CAL-011).
 //!
-//! The user starts this for the parameters of a Calibration Table. Limits that
-//! are in the project already stay. The new ones are ordinary limits of the
-//! project: nothing reads the A2L file when a value is written.
+//! The user starts this for the parameters of a Calibration Table. What is in
+//! the project already stays. The new facts are ordinary ones of the project:
+//! nothing reads the A2L file when a value is shown or written.
 
-use std::{cell::RefCell, collections::BTreeMap, sync::mpsc, thread};
+use std::{
+    cell::RefCell,
+    collections::{btree_map::Entry, BTreeMap},
+    sync::mpsc,
+    thread,
+};
 
-use canexus_core::symbol_search::a2l::{NoLimits, Parameter};
-use canexus_project::{xcp_ecu, xcp_limits::Limits, LoadedProject};
+use canexus_core::symbol_search::a2l::{NoLimits, Parameter, Scale};
+use canexus_project::{xcp_conversions::Conversion, xcp_ecu, xcp_limits::Limits, LoadedProject};
 use eframe::egui;
 
 use super::{limits, resolution};
@@ -23,7 +28,7 @@ type Files = Result<BTreeMap<String, Vec<Parameter>>, String>;
 pub(crate) struct Note {
     pub(crate) kind: StatusKind,
     pub(crate) text: String,
-    /// Parameters without new limits and why.
+    /// What was not taken for a parameter and why.
     pub(crate) details: Vec<String>,
 }
 
@@ -46,7 +51,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-/// Asks the host for the limits of these parameters.
+/// Asks the host for the limits and conversions of these parameters.
 pub(crate) fn request(targets: Vec<Target>) {
     STATE.with_borrow_mut(|state| {
         state.request = Some(targets);
@@ -71,7 +76,7 @@ fn error(text: String) -> Note {
     }
 }
 
-/// Starts a requested transfer and stages the limits of a finished one.
+/// Starts a requested transfer and stages the facts of a finished one.
 /// Before [`limits::apply`], which takes them into the project.
 pub(crate) fn apply(project: &ProjectUi, ctx: &egui::Context) {
     STATE.with_borrow_mut(|state| {
@@ -136,7 +141,7 @@ fn start(
     let ctx = ctx.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::Builder::new()
-        .name("a2l-limits".into())
+        .name("from-a2l".into())
         .spawn(move || {
             let files = inputs
                 .into_iter()
@@ -152,105 +157,216 @@ fn start(
     Ok(receiver)
 }
 
-/// Asks for the limits the project does not have yet.
+/// What a parameter can take over.
+enum Step {
+    /// New in the project.
+    Taken,
+    /// The project has it already.
+    Known,
+    /// The project has something else, which stays.
+    Kept(String),
+    Missing(String),
+}
+
+/// Asks for the limits and conversions the project does not have yet.
 fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> Note {
     let known: BTreeMap<_, _> = files
         .iter()
         .map(|(ecu, parameters)| (ecu.as_str(), by_path(parameters)))
         .collect();
-    let (mut added, mut kept) = (Vec::<Target>::new(), 0);
-    let (mut covered, mut details) = (0, Vec::new());
+    // Limits and conversions, with the array or variable they are asked for.
+    let mut asked = [Vec::<Target>::new(), Vec::new()];
+    let mut taken = [0, 0];
+    let (mut kept, mut without) = (0, 0);
+    let mut details = Vec::new();
     for (ecu, path) in targets {
         let found = known
             .get(ecu.as_str())
-            .and_then(|paths| with_arrays(path).find_map(|part| Some((part, *paths.get(part)?))));
-        let reason = match found {
-            // Another element of the same array.
-            Some((part, Ok(_))) if added.iter().any(|(id, of)| id == ecu && of == part) => {
-                covered += 1;
-                continue;
-            }
-            Some((part, Ok((min, max)))) => {
-                let new = Limits {
-                    min: Some(min),
-                    max: Some(max),
-                };
-                match limits::of_path(ecu, path) {
-                    None => {
-                        limits::request(ecu, part, new);
-                        added.push((ecu.clone(), part.to_owned()));
-                        covered += 1;
-                        continue;
-                    }
-                    Some(Ok(own)) if own == new => continue,
-                    Some(_) => {
-                        kept += 1;
-                        format!("keeps its limits, the A2L file has {min} to {max}")
+            .and_then(|paths| with_arrays(path).find_map(|part| Some((part, paths.get(part)?))));
+        let Some((part, facts)) = found else {
+            without += 1;
+            details.push(format!("{path}: not in the A2L file"));
+            continue;
+        };
+        let target = (ecu.clone(), part.to_owned());
+        let mut reasons = Vec::new();
+        let mut keeps = false;
+        for (kind, step) in [
+            // Another element of the same array has asked already.
+            if asked[0].contains(&target) {
+                Step::Taken
+            } else {
+                take_limits(ecu, path, part, &facts.limits)
+            },
+            if asked[1].contains(&target) {
+                Step::Taken
+            } else {
+                take_conversion(ecu, path, part, &facts.scale)
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match step {
+                Step::Taken => {
+                    taken[kind] += 1;
+                    if !asked[kind].contains(&target) {
+                        asked[kind].push(target.clone());
                     }
                 }
+                Step::Known => {}
+                Step::Kept(reason) => {
+                    keeps = true;
+                    reasons.push(reason);
+                }
+                Step::Missing(reason) => reasons.push(reason),
             }
-            Some((_, Err(Some(NoLimits::None)))) => "no limits in the A2L file".to_owned(),
-            Some((_, Err(Some(NoLimits::Conversion)))) => {
-                "the conversion in the A2L file is not linear".to_owned()
-            }
-            Some((_, Err(Some(NoLimits::Meaning)))) => {
-                "the limits in the A2L file are not those of the whole value".to_owned()
-            }
-            Some((_, Err(None))) => "the A2L file has different limits for it".to_owned(),
-            None => "not in the A2L file".to_owned(),
-        };
-        details.push(format!("{path}: {reason}"));
+        }
+        if keeps {
+            kept += 1;
+        } else if !reasons.is_empty() {
+            without += 1;
+        }
+        if !reasons.is_empty() {
+            details.push(format!("{path}: {}", reasons.join("; ")));
+        }
     }
     let count = |number: usize| match number {
         1 => "1 parameter".to_owned(),
         _ => format!("{number} parameters"),
     };
-    let mut text = match covered {
-        0 => "No new limits in the A2L file.".to_owned(),
-        _ => format!("Limits of {} taken from the A2L file.", count(covered)),
+    let mut text = match taken {
+        [0, 0] => "Nothing new in the A2L file.".to_owned(),
+        [limits, 0] => format!("Limits of {} taken from the A2L file.", count(limits)),
+        [0, scales] => format!("Conversion of {} taken from the A2L file.", count(scales)),
+        [limits, scales] => format!(
+            "Limits of {} and conversion of {} taken from the A2L file.",
+            count(limits),
+            count(scales)
+        ),
     };
     if kept > 0 {
-        text.push_str(&format!(" {} with other limits unchanged.", count(kept)));
+        text.push_str(&format!(" {} with other entries unchanged.", count(kept)));
     }
-    let without = details.len() - kept;
     if without > 0 {
-        text.push_str(&format!(" {} without limits from it.", count(without)));
+        text.push_str(&format!(
+            " {} not or not fully found in it.",
+            count(without)
+        ));
     }
     Note {
-        kind: if covered > 0 {
-            StatusKind::Success
-        } else {
+        kind: if taken == [0, 0] {
             StatusKind::Neutral
+        } else {
+            StatusKind::Success
         },
         text,
         details,
     }
 }
 
-/// Limits by the path a variable has here. `Err(None)`: different ones.
-type Found = Result<(f64, f64), Option<NoLimits>>;
-
-fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Found> {
-    let mut found = BTreeMap::new();
-    let mut add = |path: String, limits: Result<(f64, f64), NoLimits>| {
-        let limits = limits.map_err(Some);
-        found
-            .entry(path)
-            .and_modify(|known: &mut Found| {
-                if *known != limits {
-                    *known = Err(None);
+fn take_limits(ecu: &str, path: &str, part: &str, found: &FoundLimits) -> Step {
+    let (min, max) = match found {
+        Ok(range) => *range,
+        Err(reason) => {
+            return Step::Missing(
+                match reason {
+                    Some(NoLimits::None) => "no limits in the A2L file",
+                    Some(NoLimits::Conversion) => "the conversion in the A2L file is not linear",
+                    Some(NoLimits::Meaning) => {
+                        "the limits in the A2L file are not those of the whole value"
+                    }
+                    None => "the A2L file has different limits for it",
                 }
-            })
-            .or_insert(limits);
+                .to_owned(),
+            )
+        }
+    };
+    let new = Limits {
+        min: Some(min),
+        max: Some(max),
+    };
+    match limits::of_path(ecu, path) {
+        None => {
+            limits::request(ecu, part, new);
+            Step::Taken
+        }
+        Some(Ok(own)) if own == new => Step::Known,
+        Some(_) => Step::Kept(format!("keeps its limits, the A2L file has {min} to {max}")),
+    }
+}
+
+/// A conversion that is missing is named by [`take_limits`] already.
+fn take_conversion(ecu: &str, path: &str, part: &str, found: &FoundScale) -> Step {
+    let scale = match found {
+        Ok(Some(scale)) => scale,
+        Ok(None) => return Step::Known,
+        Err(()) => {
+            return Step::Missing("the A2L file has different conversions for it".to_owned())
+        }
+    };
+    let new = Conversion {
+        factor: scale.factor,
+        offset: scale.offset,
+        unit: scale.unit.clone(),
+    };
+    if !new.valid() {
+        return Step::Missing("the unit in the A2L file is too long".to_owned());
+    }
+    match limits::conversion_of_path(ecu, path) {
+        None if new == Conversion::default() => Step::Known,
+        None => {
+            limits::request_conversion(ecu, part, new);
+            Step::Taken
+        }
+        Some(Ok(own)) if own == new => Step::Known,
+        Some(_) => Step::Kept(format!(
+            "keeps its conversion, the A2L file has {}",
+            limits::formula(&new)
+        )),
+    }
+}
+
+/// `Err(None)`: different ones for one variable.
+type FoundLimits = Result<(f64, f64), Option<NoLimits>>;
+/// `Err`: different ones for one variable.
+type FoundScale = Result<Option<Scale>, ()>;
+
+#[derive(Debug)]
+struct Facts {
+    limits: FoundLimits,
+    scale: FoundScale,
+}
+
+/// Limits and conversions by the path a variable has here.
+fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
+    let mut found = BTreeMap::new();
+    let mut add = |path: String, parameter: &Parameter| {
+        let limits = parameter.limits.map_err(Some);
+        let scale = Ok(parameter.scale.clone());
+        match found.entry(path) {
+            Entry::Vacant(entry) => {
+                entry.insert(Facts { limits, scale });
+            }
+            Entry::Occupied(mut entry) => {
+                let known: &mut Facts = entry.get_mut();
+                if known.limits != limits {
+                    known.limits = Err(None);
+                }
+                if known.scale != scale {
+                    known.scale = Err(());
+                }
+            }
+        }
     };
     for parameter in parameters {
         let path = subscripts(&parameter.name);
         if let Some(symbol) = parameter.symbol.as_deref().map(subscripts) {
             if symbol != path {
-                add(symbol, parameter.limits);
+                add(symbol, parameter);
             }
         }
-        add(path, parameter.limits);
+        add(path, parameter);
     }
     found
 }
@@ -295,11 +411,16 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn parameter(name: &str, symbol: Option<&str>, limits: Found) -> Parameter {
+    fn parameter(name: &str, symbol: Option<&str>, limits: FoundLimits) -> Parameter {
         Parameter {
             name: name.into(),
             symbol: symbol.map(Into::into),
             limits: limits.map_err(Option::unwrap),
+            scale: symbol.map(|_| Scale {
+                factor: 2.0,
+                offset: 0.0,
+                unit: if name == "y" { "V" } else { "A" }.into(),
+            }),
         }
     }
 
@@ -326,9 +447,11 @@ mod tests {
             parameter("y", Some("shared"), Ok((0.0, 2.0))),
             parameter("same", Some("same"), Ok((0.0, 2.0))),
         ]);
-        assert_eq!(found["shared"], Err(None));
-        assert_eq!(found["same"], Ok((0.0, 2.0)));
-        assert_eq!(found["x"], Ok((0.0, 1.0)));
+        assert_eq!(found["shared"].limits, Err(None));
+        assert_eq!(found["shared"].scale, Err(()));
+        assert_eq!(found["same"].limits, Ok((0.0, 2.0)));
+        assert!(found["same"].scale.as_ref().unwrap().is_some());
+        assert_eq!(found["x"].limits, Ok((0.0, 1.0)));
     }
 
     #[test]
@@ -355,7 +478,7 @@ mod tests {
             dir.path().join("firmware/demo.a2l"),
             format!(
                 "ASAP2_VERSION 1 71 /begin PROJECT p \"\" /begin MODULE m \"\"\n\
-                 /begin COMPU_METHOD tenth \"\" LINEAR \"%5.1\" \"\" COEFFS_LINEAR 0.1 0\n\
+                 /begin COMPU_METHOD tenth \"\" LINEAR \"%5.1\" \"V\" COEFFS_LINEAR 0.1 0\n\
                  /end COMPU_METHOD\n{a2l}/end MODULE /end PROJECT\n"
             ),
         )
@@ -420,12 +543,24 @@ mod tests {
         assert_eq!(of("cal_boost_curve_hpa[3]"), range(0.0, 3000.0));
         assert_eq!(of("cal_injector_trim[1]"), Some(Ok(own)));
         assert_eq!(of("gear_table[0]"), None);
+        let conversion = |path| limits::conversion_of_path("demo_ecu", path);
+        let volt = Conversion {
+            factor: 0.1,
+            offset: 0.0,
+            unit: "V".into(),
+        };
+        assert_eq!(conversion("battery_voltage_v"), Some(Ok(volt)));
+        assert_eq!(
+            conversion("cal_boost_curve_hpa[3]"),
+            None,
+            "stored as it is"
+        );
         let note = note().unwrap();
         assert_eq!(
             note.text,
-            "Limits of 3 parameters taken from the A2L file. \
-             1 parameter with other limits unchanged. \
-             2 parameters without limits from it."
+            "Limits of 3 parameters and conversion of 1 parameter taken from the A2L file. \
+             1 parameter with other entries unchanged. \
+             2 parameters not or not fully found in it."
         );
         assert_eq!(
             note.details,

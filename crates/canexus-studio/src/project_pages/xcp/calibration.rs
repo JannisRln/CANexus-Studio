@@ -15,7 +15,10 @@ use canexus_core::{
     xcp::scalar::{ParseError, RawValue, ScalarType},
 };
 
-use canexus_project::xcp_limits::{Limits, Unreadable};
+use canexus_project::{
+    xcp_conversions::Conversion,
+    xcp_limits::{Limits, Unreadable},
+};
 
 use super::{
     history::{Change, History, Kind},
@@ -71,6 +74,8 @@ pub(crate) struct Entry {
     pub(crate) write: Option<(RawValue, WriteState)>,
     /// Limits of the project for this variable.
     pub(crate) limits: Option<Result<Limits, Unreadable>>,
+    /// Conversion of the project for this variable.
+    pub(crate) conversion: Option<Result<Conversion, Unreadable>>,
 }
 
 impl Entry {
@@ -141,6 +146,7 @@ impl Store {
             start: self.start.get(key).copied(),
             write: self.sent.get(key).map(|s| (s.request.value, s.state)),
             limits: limits::of(key),
+            conversion: limits::conversion_of(key),
         }
     }
 

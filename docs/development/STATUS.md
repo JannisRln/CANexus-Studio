@@ -7,9 +7,17 @@
 - Cause: the replay tells its position after it has handed over a message. A script that had read the message in between saw an earlier position, took it for a jump back and started all timers and timeouts again. The error was there since the timers of a replay were added (`b3ab6924`, PR #628); #640 does not touch this code.
 - Fixed: the host also tells that it is handing over a message. The script then waits for the new position.
 - Evidence (Linux, local): with a pause of 60 ms at this place the test failed in the same way, and passed with the fix; a Python test of this order, which fails without the fix. Clippy; 3504 workspace tests passed, 81 ignored.
+
+## DEV-025 — Physical values in the Calibration Table (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8811fe35`; PR opened with this change. Owned scope: `canexus-project` `xcp_conversions.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/from_a2l.rs` (was `a2l_limits.rs`), `limits.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-121.
+- Implemented: a parameter can have a factor, an offset and a unit in the project. "From A2L" takes them together with the limits; own entries stay. The column Physical shows the value in its unit beside the stored one. New physical takes a new value in the unit and enters the nearest stored value.
+- Evidence (Linux, local): Clippy; 3549 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file, wide and narrow: taking over, typing, writing and two refused values. Not checked: a real A2L file, native Windows use, light theme.
+- Remaining: a dialog for own conversions, tables of texts from A2L, physical values in other displays.
+
 ## DEV-011 — Backslashes in DBC texts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a1600c5f`; PR opened with this change. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a1600c5f`; PR #643, merged as `8811fe35` with 10 of 10 checks passed on `8555239e`. Owned scope: `dbc/import.rs`, `tests/dbc_unusual_files.rs`. REQ-DBC-002, REQ-DBC-004.
 - Fixed: a text that ends with a backslash, such as the comment `"C:\"`, made the whole DBC file unreadable. Its quote now ends the text if only `;` follows on the line and the next line starts a statement.
 - Fixed: single backslashes were lost, `"C:\temp"` became `C:temp`. Only `\"` and `\\` are escapes now.
 - Evidence (Linux, local): Clippy; 3545 workspace tests passed, 81 ignored. Not checked: DBC files of other tools beyond the constructed cases, native Windows use.
