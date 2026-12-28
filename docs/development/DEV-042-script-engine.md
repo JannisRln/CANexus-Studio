@@ -705,6 +705,13 @@ def node_state(change):
 def emergency(event):
     canexus.write(f"node {event['node']}: {event['code']:04X} {event['name']}",
                   level="warning" if event["code"] else "info")
+
+@canexus.on_canopen_sdo(node=5, index=0x1017)
+def heartbeat_time(transfer):
+    if transfer["abort"] is None:
+        canexus.write(f"{transfer['operation']}: {transfer['data'].hex()}")
+    else:
+        canexus.write(f"refused: {transfer['error']}", level="warning")
 ```
 
 - States are `boot_up`, `pre_operational`, `operational` and `stopped`. Equal
@@ -716,8 +723,18 @@ def emergency(event):
   reports only once it showed CANopen, by the same rule as the Trace
   (DEV-DEC-105). The last 64 events before that are held back and then delivered
   first, with their own times.
-- Frames CANexus sends itself count too and have `direction` `tx`. SDO transfers
-  and PDO values give no events yet.
+- `on_canopen_sdo` is called for each SDO transfer that ended, of any client on
+  the bus; `node`, `index`, `subindex` and `channel` select. `operation` is `read`
+  or `write`, seen from the client. `data` holds the contents as bytes in the order
+  of the bus and `size` their length. For a block transfer and for more than 8 KiB
+  `data` is `None`. If a short transfer does not state its length, `size` is `None`
+  and `data` has all four bytes.
+- An aborted transfer has its code in `abort`, a text in `error` and `client` or
+  `node` in `aborted_by`. A node that does not answer gives no event, unless the
+  client aborts. Transfers with lost frames give none.
+- Only the default SDO connection (580h and 600h plus node) is observed.
+- Frames CANexus sends itself count too and have `direction` `tx`; for an SDO
+  transfer that is the direction of the request. PDO values give no events yet.
 
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the

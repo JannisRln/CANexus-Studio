@@ -1,12 +1,13 @@
-//! State changes and emergencies of CANopen nodes, for listeners that must
-//! not mistake another bus for CANopen.
+//! State changes, emergencies and SDO transfers of CANopen nodes, for
+//! listeners that must not mistake another bus for CANopen.
 //!
 //! Emergencies use ordinary 11-bit identifiers. A channel therefore reports
 //! only after [`Networks`] recognized it; what it showed before is held back
 //! and then reported first, with its own times.
 
+use super::transactions::{self, Open, Transfer};
 use crate::{
-    canopen::{self, Emergency, Heartbeat, Message, NodeId},
+    canopen::{self, sdo, Emergency, Heartbeat, Message, NodeId},
     observer::Networks,
 };
 use canexus_core::{
@@ -23,7 +24,7 @@ const MAX_CHANNELS: usize = 64;
 const MAX_WAITING: usize = 64;
 
 /// What a node reported.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Report {
     /// The node booted or its heartbeat shows another state than before.
     State {
@@ -34,10 +35,12 @@ pub enum Report {
     },
     /// An emergency message, also the one that ends an error.
     Emergency(Emergency),
+    /// A transfer through the default SDO connection of the node is over.
+    Transfer(Transfer),
 }
 
 /// A report with the frame it came from.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Change {
     /// Channel of the frame.
     pub channel: ChannelId,
@@ -55,6 +58,7 @@ pub struct Change {
 struct Channel {
     recognized: bool,
     states: HashMap<NodeId, Heartbeat>,
+    transfers: HashMap<NodeId, Option<Open>>,
     waiting: VecDeque<Change>,
 }
 
@@ -62,6 +66,8 @@ struct Channel {
 #[derive(Debug, Default)]
 pub struct Changes {
     channels: HashMap<(SourceId, ChannelId), Channel>,
+    /// Last sequence of each source.
+    previous: HashMap<SourceId, u64>,
 }
 
 impl Changes {
@@ -81,13 +87,27 @@ impl Changes {
             }
         }
         for event in events {
+            let sequence = event.id.sequence;
+            let previous = self.previous.insert(event.id.source, sequence);
+            if previous.is_some_and(|last| last.checked_add(1) != Some(sequence)) {
+                // Frames are missing, maybe parts of the transfers.
+                for ((source, _), channel) in &mut self.channels {
+                    if *source == event.id.source {
+                        channel.transfers.clear();
+                    }
+                }
+            }
             let id = event.value.id();
-            if id.is_extended() || !matches!(id.raw(), 0x081..=0x0ff | 0x701..=0x77f) {
+            if id.is_extended()
+                || !matches!(id.raw(), 0x081..=0x0ff | 0x581..=0x5ff | 0x601..=0x67f | 0x701..=0x77f)
+            {
                 continue;
             }
-            let Ok(Some(message)) = canopen::decode(&event.value) else {
+            let endpoint = sdo::endpoint(&event.value);
+            let message = canopen::decode(&event.value).ok().flatten();
+            if endpoint.is_none() && message.is_none() {
                 continue;
-            };
+            }
             let key = (event.id.source, event.channel);
             if !self.channels.contains_key(&key) && self.channels.len() >= MAX_CHANNELS {
                 continue;
@@ -97,15 +117,25 @@ impl Changes {
                 ..Channel::default()
             });
             let (node, report) = match message {
-                Message::Heartbeat(node, new) => {
+                None => {
+                    let Some((node, side)) = endpoint else {
+                        continue;
+                    };
+                    let open = channel.transfers.entry(node).or_default();
+                    match transactions::observe(open, event, side) {
+                        Some(transfer) => (node, Report::Transfer(transfer)),
+                        None => continue,
+                    }
+                }
+                Some(Message::Heartbeat(node, new)) => {
                     let old = channel.states.insert(node, new);
                     if old == Some(new) && new != Heartbeat::BootUp {
                         continue;
                     }
                     (node, Report::State { old, new })
                 }
-                Message::Emergency(node, emergency) => (node, Report::Emergency(emergency)),
-                Message::Nmt(..) => continue,
+                Some(Message::Emergency(node, emergency)) => (node, Report::Emergency(emergency)),
+                Some(Message::Nmt(..)) => continue,
             };
             let change = Change {
                 channel: event.channel,
@@ -247,7 +277,12 @@ mod tests {
         ]);
         assert!(seen[0].is_empty() && seen[1].is_empty());
         let start = noise.len() as u64;
-        assert_eq!(seen[2], [(1, 5, start + 1, fault())]);
+        assert_eq!(seen[2][0], (1, 5, start + 1, fault()));
+        let (1, 5, time, Report::Transfer(transfer)) = &seen[2][1] else {
+            panic!("no transfer: {:?}", seen[2]);
+        };
+        assert_eq!((*time, transfer.object.index), (start + 3, 0x1018));
+        assert_eq!(seen[2].len(), 2);
         // Only the newest were held back.
         assert_eq!(seen[3].len(), MAX_WAITING + 1);
         assert_eq!(seen[3][0], (2, 0x10, 6, fault()));

@@ -1144,7 +1144,7 @@ class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
     # Handlers for events that protocol modules of the host report.
-    _MODULES = ("uds", "uds_unanswered", "canopen_state", "canopen_emergency")
+    _MODULES = ("uds", "uds_unanswered", "canopen_state", "canopen_emergency", "canopen_sdo")
     # Measures the handlers while a loop runs; None outside of a loop.
     observer = None
 
@@ -1316,11 +1316,11 @@ class _EventRegistry:
         return self._register(kind, None, tuple(
             (name, value) for name, value in wanted.items() if value is not None), None, None)
 
-    def _on_canopen(self, kind, node, channel):
+    def _on_canopen(self, kind, node, channel, **others):
         if node is not None and (type(node) is not int or not 1 <= node <= 127):
             raise ValueError("node must be 1..127")
         _channel_params(channel)
-        return self._register_module(kind, {"node": node, "channel": channel})
+        return self._register_module(kind, {"node": node, "channel": channel, **others})
 
     def on_canopen_state(self, *, node=None, channel=None):
         """Register a handler for boot-ups and state changes of CANopen nodes."""
@@ -1329,6 +1329,13 @@ class _EventRegistry:
     def on_canopen_emergency(self, *, node=None, channel=None):
         """Register a handler for the emergency messages of CANopen nodes."""
         return self._on_canopen("canopen_emergency", node, channel)
+
+    def on_canopen_sdo(self, *, node=None, index=None, subindex=None, channel=None):
+        """Register a handler for SDO transfers that ended."""
+        for number, limit in ((index, 0xFFFF), (subindex, 0xFF)):
+            if number is not None and (type(number) is not int or not 0 <= number <= limit):
+                raise ValueError("index must be 0..0xFFFF and subindex 0..0xFF")
+        return self._on_canopen("canopen_sdo", node, channel, index=index, subindex=subindex)
 
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
@@ -1802,6 +1809,7 @@ sdk.on_uds = _events.on_uds
 sdk.on_uds_unanswered = _events.on_uds_unanswered
 sdk.on_canopen_state = _events.on_canopen_state
 sdk.on_canopen_emergency = _events.on_canopen_emergency
+sdk.on_canopen_sdo = _events.on_canopen_sdo
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _load.watch(_events.run)
 if not _offline:

@@ -268,7 +268,7 @@ fn end(networks: &Networks, key: (Network, NodeId), start: u64, last: u64) {
 }
 
 /// Whether a block transfer cannot continue after this pause.
-fn silent(before: EventTimestamp, now: EventTimestamp) -> bool {
+pub(crate) fn silent(before: EventTimestamp, now: EventTimestamp) -> bool {
     let resolution = now.resolution;
     now.delta_ticks(before).is_none_or(|ticks| {
         let ns = ticks.saturating_mul(i128::from(resolution.numerator_ns()))
@@ -279,7 +279,7 @@ fn silent(before: EventTimestamp, now: EventTimestamp) -> bool {
 
 /// Whether a client starts a block transfer with this command, and who will
 /// receive the data.
-fn block_receiver(side: Side, command: u8) -> Option<Side> {
+pub(crate) fn block_receiver(side: Side, command: u8) -> Option<Side> {
     match (side, command & 0xe3) {
         (Side::Client, 0xc0 | 0xc2) => Some(Side::Server),
         (Side::Client, 0xa0) => Some(Side::Client),
