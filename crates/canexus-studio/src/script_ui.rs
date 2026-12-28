@@ -9,9 +9,9 @@ use canexus_core::{
         service::ScriptService,
         test_runner::{TestLimits, TestOutcome, TestReport, TestSelection},
         LaunchApproval, OutputStream, ScriptEngine, ScriptMessage, ScriptMessageLevel, ScriptState,
-        TestLaunch, MAX_SCRIPT_SESSIONS,
+        ScriptStopReason, TestLaunch, MAX_SCRIPT_SESSIONS,
     },
-    script_ipc::ScriptAccess,
+    script_ipc::{ScriptAccess, ScriptLoad},
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
     SourceId,
 };
@@ -41,6 +41,7 @@ use crate::service_link::{LiveService, ScriptChannels};
 use crate::trigger_host::ScriptOutcome;
 use crate::write_console::{RunLines, Severity};
 
+mod load;
 mod preferences;
 use preferences::Preferences;
 pub(crate) mod stub;
@@ -69,6 +70,7 @@ struct RunView {
     state: String,
     pid: Option<u32>,
     usage: Option<Usage>,
+    load: Option<ScriptLoad>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dropped: [u64; 2],
@@ -487,6 +489,19 @@ fn forward_script_messages(
     }
 }
 
+/// State of a script that did not end by itself.
+fn stopped_state(reason: Option<ScriptStopReason>, measurement_ended: bool) -> &'static str {
+    match reason {
+        Some(ScriptStopReason::SessionEnded) => "Stopped (measurement ended)",
+        None | Some(ScriptStopReason::Owner) if measurement_ended => "Stopped (measurement ended)",
+        None | Some(ScriptStopReason::Owner) => "Stopped",
+        Some(ScriptStopReason::ProjectOrClientEnded) => "Stopped (project closed)",
+        Some(ScriptStopReason::LeaseExpired) => "Stopped (permission expired)",
+        Some(ScriptStopReason::ServiceUnavailable) => "Stopped (service unavailable)",
+        Some(ScriptStopReason::PreparationTimeout) => "Stopped (preparation took too long)",
+    }
+}
+
 fn update_run(
     scripts: &mut ScriptService,
     id: u64,
@@ -520,9 +535,11 @@ fn update_run(
                 } => format!("Failed (exit code {code})"),
                 // On Linux a signal ends a process without an exit code.
                 ScriptState::Exited { code: None, .. } => "Failed (no exit code)".into(),
-                ScriptState::Cancelled => {
-                    format!("Stopped ({:?})", engine.stop_reason(id).ok().flatten())
-                }
+                ScriptState::Cancelled => stopped_state(
+                    engine.stop_reason(id).ok().flatten(),
+                    run.live.as_ref().is_some_and(|live| !live.is_alive()),
+                )
+                .into(),
                 ScriptState::TimedOut => "Timed out".into(),
                 ScriptState::Running => unreachable!(),
             };
@@ -538,6 +555,11 @@ fn update_run(
             if streams_finished {
                 drain_run(engine, id, run, outbox);
             }
+            let final_load = engine
+                .load(id)
+                .ok()
+                .flatten()
+                .and_then(|load| load.callbacks);
             if streams_finished && scripts.remove_manual(id).is_ok() {
                 let failure = match &run.view.state[..] {
                     state if state.starts_with("Failed") || state.starts_with("Timed out") => {
@@ -555,6 +577,11 @@ fn update_run(
                 report_end(run, outbox, failure);
                 run.view.busy = false;
                 run.view.usage = None;
+                // The times of the run stay; nothing waits for it any more.
+                run.view.load = final_load.map(|callbacks| ScriptLoad {
+                    queue: None,
+                    callbacks: Some(callbacks),
+                });
             } else {
                 run.view.state.push_str(" · cleaning up");
             }
@@ -688,6 +715,12 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool, outbo
             let usage = monitor.read(&pids);
             for run in runs.values_mut() {
                 run.view.usage = run.view.pid.and_then(|pid| usage.get(&pid).copied());
+            }
+            if let Some(current) = &mut scope {
+                let engine = current.scripts.engine();
+                for (id, run) in &mut runs {
+                    run.view.load = engine.load(*id).ok().flatten();
+                }
             }
         }
         if let Some(current) = &mut scope {
@@ -1648,6 +1681,9 @@ impl ScriptUi {
                                 if let Some(usage) = status.usage {
                                     usage_label(ui, usage);
                                 }
+                                if let Some(load) = &status.load {
+                                    load::show_loss(ui, load);
+                                }
                             } else {
                                 components::status(
                                     ui,
@@ -1715,6 +1751,9 @@ impl ScriptUi {
                         usage_label(ui, usage);
                     }
                 });
+                if let Some(load) = &view.load {
+                    load::show(ui, load);
+                }
                 if let Some(report) = &view.report {
                     ui.separator();
                     ui.strong(format!("Test results · {:?}", report.phase));
@@ -2043,6 +2082,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_script_says_why_in_words() {
+        let owner = Some(ScriptStopReason::Owner);
+        assert_eq!(stopped_state(owner, false), "Stopped");
+        assert_eq!(stopped_state(owner, true), "Stopped (measurement ended)");
+        assert_eq!(
+            stopped_state(Some(ScriptStopReason::LeaseExpired), true),
+            "Stopped (permission expired)"
+        );
+    }
+
+    #[test]
     fn rendering_script_report_is_passive_in_all_profiles() {
         use canexus_core::script_engine::test_runner::{TestCase, TestPhase};
         use design_system::Density;
@@ -2066,6 +2116,13 @@ mod tests {
             usage: Some(Usage {
                 cpu_percent: Some(12),
                 memory_bytes: 30 << 20,
+            }),
+            load: Some(ScriptLoad {
+                queue: Some(canexus_core::script_ipc::ScriptQueue {
+                    lost_events: 3,
+                    ..Default::default()
+                }),
+                callbacks: None,
             }),
             report: Some(TestReport {
                 file: "tests.py".into(),
@@ -2484,6 +2541,20 @@ canexus.run()
             thread::sleep(Duration::from_millis(20));
         }
         assert!(run.snapshot().unwrap().usage.unwrap().memory_bytes > 1 << 20);
+        // The script with a timer reports its handlers.
+        let run = ui.rows[0].run.as_ref().unwrap().clone();
+        while run.snapshot().is_none_or(|view| {
+            view.load.as_ref().is_none_or(|load| {
+                load.queue.is_none()
+                    || load
+                        .callbacks
+                        .as_ref()
+                        .is_none_or(|callbacks| callbacks.longest_name.is_empty())
+            })
+        }) {
+            assert!(Instant::now() < deadline, "no load: {:?}", run.snapshot());
+            thread::sleep(Duration::from_millis(20));
+        }
         capture.tx().request_stop_all();
         wait_line(&mut ui, live.clone(), "tx_stopped");
         // The end of the measurement ends the script.

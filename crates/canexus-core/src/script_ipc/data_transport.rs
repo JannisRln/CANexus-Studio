@@ -124,11 +124,13 @@ impl DataTransport {
                         if !super::is_data_method(&request.method) {
                             return Err("wrong_transport");
                         }
-                        if request.method == "wait_can_buffer" {
-                            binding.receive_buffer(request)
-                        } else {
-                            binding.execute(request).map(WireReply::Json)
-                        }
+                        binding.load.data_request(|| {
+                            if request.method == "wait_can_buffer" {
+                                binding.receive_buffer(request)
+                            } else {
+                                binding.execute(request).map(WireReply::Json)
+                            }
+                        })
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

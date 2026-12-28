@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — How well a script keeps up (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0c94a185`; PR opened with this change. Owned scope: `script_ipc/load.rs`, `_LoadObserver` in `worker.py`, `script_ui/load.rs`. REQ-SCR-041 (observation).
+- Implemented: the Script Manager shows the longest handler call with its name, the longest garbage collection, waiting and lost events, and a script that does not fetch its data ([rules](DEV-042-script-engine.md), "Keeping up"). Delivery to scripts is unchanged.
+- Tests: observer of the worker with a set clock (nested calls, rate, errors, clean-up); a real Python handler that hangs while its queue overflows, with a second channel nobody listens to; label; real Python script in the desktop.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3414 passed, 0 failed, 74 ignored; afterwards the counter of nested handlers in the worker was corrected, and the worker and Script Manager tests including those with real Python ran again. Virtual session under Xvfb: a callback of 20 ms at 1000 messages per second shows its name, the full queue and the loss.
+- Remaining: resource profiles (REQ-SCR-040) and their qualification matrix; events of diagnostic modules (REQ-SCR-005); native Windows check.
+
 ## DEV-043 — Compiler and target of the firmware (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7a0656fd`; PR opened with this change. Owned scope: `canexus-firmware-debug/src/toolchain.rs`, `project elf-info`. REQ-FW-002 (detection), REQ-FW-016 (display).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `7a0656fd`; PR #611, merged as `0c94a185` with 14 of 14 checks passed on `75e157df`. Owned scope: `canexus-firmware-debug/src/toolchain.rs`, `project elf-info`. REQ-FW-002 (detection), REQ-FW-016 (display).
 - Implemented: every compilation unit keeps its own compiler, version, layout options, DWARF version and address width. Missing, unreadable, mixed and contradictory evidence is told apart ([rules](DEV-043-firmware-providers.md#compiler-and-target-evidence-2026-12-28)). The Symbol Explorer shows the summary under Options and the compiler of the selected variable; `canexus-cli project elf-info` prints it. `elf-resolve` names the bits of a bitfield.
 - Tests: producer texts of GCC, a vendor GCC, the GNU assembler and Clang; one program from units with different options and DWARF versions, compiled in the test; findings; demo firmware in the desktop and the CLI.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3410 passed, 0 failed, 73 ignored. Virtual session under Xvfb with the demo firmware: summary in the Options menu, compiler in the details. Long texts were shortened after that look; the test run is newer.
@@ -26,7 +34,7 @@
 - Tests: only changes count, bounded list, position and loss, channels of the script only, end of the measurement; handlers per channel, one request per interval, unknown channel; sum over child processes, reused process numbers; a real Python script gets the start and the end of a recording and a reported bus-off.
 - Also: the state of a failed script says `exit code 1` instead of the raw Rust value.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3401 passed, 0 failed, 73 ignored; 10 capture tests with a mock adapter; the real Python script test of the desktop, run separately; 35 Python script tests (1 skipped). Virtual session under Xvfb: CPU, memory and cyclic frames of a running script while a recording was made. The label separator and the exit code text changed after that look; the test runs are newer.
-- Remaining: channel states with a real adapter; callback latency, queue depth and garbage collection in the Script Manager (REQ-SCR-040/041); events of diagnostic modules (REQ-SCR-005); native Windows check.
+- Remaining: channel states with a real adapter; events of diagnostic modules (REQ-SCR-005); native Windows check.
 
 ## DEV-042 — Cyclic messages from Python scripts (2026-12-27)
 

@@ -306,6 +306,7 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
     _wait_timeout(stop_check_ms)
     overflow = 0
     while stop is None or not invoke(stop):
+        _EventRegistry.report()
         try:
             batch = wait_can_buffer(
                 batch_size, channel=channel, max_bytes=max_bytes,
@@ -743,6 +744,7 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
             next_timer += (int((now - next_timer) / period) + 1) * period
             if stopped():
                 return
+        _EventRegistry.report()
         timeout_ms = stop_check_ms if stop is not None else (
             1000 if on_timer is not None else None)
         if on_timer is not None:
@@ -985,6 +987,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             next_timer += (int((now - next_timer) / period) + 1) * period
             if stop is not None and invoke(stop):
                 return
+        _EventRegistry.report()
         timeout_ms = poll_ms if stop is not None else (
             1000 if on_timer is not None else None)
         if on_timer is not None:
@@ -1043,6 +1046,9 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 class _EventRegistry:
     """Bounded convenience handlers over the existing authorized event loops."""
 
+    # Measures the handlers while a loop runs; None outside of a loop.
+    observer = None
+
     def __init__(self, list_channels=None, find_signal=None, read_status=None):
         self._handlers = []
         self._running = False
@@ -1065,7 +1071,11 @@ class _EventRegistry:
         events = ("on_frame", "on_signal", "on_batch", "on_timer", "cache")
         if self.keep_alive and all(kwargs.get(name) is None for name in events):
             # Nothing to receive: only the cyclic messages need the script.
-            kwargs = {**kwargs, "on_timer": lambda: None, "interval_ms": 1000}
+            def idle():
+                pass
+
+            idle.canexus_dispatch = True
+            kwargs = {**kwargs, "on_timer": idle, "interval_ms": 1000}
         single = ("signals", "cache", "on_signal", "on_signal_loss")
         live = kwargs.get("on_frame") is not None or kwargs.get("on_batch") is not None
         names = None
@@ -1085,6 +1095,7 @@ class _EventRegistry:
                 totals[name] = total
                 return on_loss(sum(totals.values()))
 
+            total_loss.__name__ = getattr(on_loss, "__name__", type(on_loss).__name__)
             options["on_loss"] = total_loss
         return run_can_channels(names, **options)
 
@@ -1104,7 +1115,11 @@ class _EventRegistry:
     def _invoke(function, *args):
         import inspect
 
-        result = function(*args)
+        observer = _EventRegistry.observer
+        if observer is None:
+            result = function(*args)
+        else:
+            result = observer.measure(function, args)
         # A regular wrapper or callable may hide an async/generator body.
         # Never silently discard an unexecuted callback or stop predicate.
         if inspect.iscoroutine(result) or inspect.isgenerator(result):
@@ -1113,6 +1128,11 @@ class _EventRegistry:
         if inspect.isawaitable(result) or inspect.isasyncgen(result):
             raise TypeError("event handler returned deferred execution")
         return result
+
+    @staticmethod
+    def report():
+        if _EventRegistry.observer is not None:
+            _EventRegistry.observer.report()
 
     def _register(self, kind, channel, key, direction, period):
         _channel_params(channel)
@@ -1393,6 +1413,11 @@ class _EventRegistry:
                 raise ScriptApiError("signal_page_truncated")
             self._invoke(omission_handler, count, frame)
 
+        for function in (stopped, dispatch_frame, dispatch_signal, dispatch_timer,
+                         dispatch_channel_loss, dispatch_loss, dispatch_omission):
+            # Not a handler of the script; never named as the longest one.
+            function.canexus_dispatch = True
+
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
@@ -1433,7 +1458,100 @@ class _EventRegistry:
             self._running = False
 
 
+class _LoadObserver:
+    """Longest handler call and garbage collection pause of the event loops.
+
+    The host shows them to the user. Reported before the loop waits again: at
+    most once per second, after a call of 100 ms or more, and at the end.
+    """
+
+    _PERIOD_NS = 1_000_000_000
+    _LONG_NS = 100_000_000
+
+    def __init__(self, send):
+        self._send = send
+        self._loops = 0
+        self._sent = None
+        self._collecting = None
+        # Never reset: a report may leave from a loop inside of a handler.
+        self._calls = 0
+        self._clear()
+
+    def _clear(self):
+        self._longest = 0
+        self._name = ""
+        self._pause = 0
+
+    def _collected(self, phase, _info):
+        now = time.perf_counter_ns()
+        if phase == "start":
+            self._collecting = now
+        elif self._collecting is not None:
+            self._pause = max(self._pause, now - self._collecting)
+            self._collecting = None
+
+    def measure(self, function, args):
+        # A handler inside of another call counts, the call around it does not.
+        calls = self._calls
+        started = time.perf_counter_ns()
+        try:
+            return function(*args)
+        finally:
+            if self._calls == calls:
+                self._calls = calls + 1
+                duration = time.perf_counter_ns() - started
+                if duration > self._longest and not getattr(
+                        function, "canexus_dispatch", False):
+                    self._longest = duration
+                    name = getattr(function, "__name__", None)
+                    self._name = name if isinstance(name, str) else type(function).__name__
+
+    def report(self, last=False):
+        """Send the longest times since the last report, if it is time to."""
+        if not self._name and not self._pause:
+            return
+        now = time.perf_counter_ns()
+        if (not last and self._sent is not None and self._longest < self._LONG_NS
+                and now - self._sent < self._PERIOD_NS):
+            return
+        self._sent = now
+        name = self._name[:64].encode("utf-8", "replace").decode("utf-8")
+        report = {"callback_us": self._longest // 1000, "callback": name,
+                  "collection_us": self._pause // 1000}
+        self._clear()
+        try:
+            self._send("report_load", report)
+        except ScriptApiError:
+            # Only information. The loop itself finds out about a lost host.
+            pass
+
+    def watch(self, loop):
+        """The same event loop, measured while it runs."""
+        import functools
+        import gc
+
+        @functools.wraps(loop)
+        def watched(*args, **kwargs):
+            self._loops += 1
+            if self._loops == 1:
+                self._clear()
+                gc.callbacks.append(self._collected)
+                _EventRegistry.observer = self
+            try:
+                return loop(*args, **kwargs)
+            finally:
+                self._loops -= 1
+                if self._loops == 0:
+                    _EventRegistry.observer = None
+                    if self._collected in gc.callbacks:
+                        gc.callbacks.remove(self._collected)
+                    self.report(last=True)
+
+        return watched
+
+
 _events = _EventRegistry(channels, _signal_channels, _status_changes)
+_load = _LoadObserver(_call)
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -1456,11 +1574,11 @@ sdk.transport_capabilities = transport_capabilities
 sdk.buffer_capabilities = buffer_capabilities
 sdk.CanBatch = CanBatch
 sdk.wait_can_buffer = wait_can_buffer
-sdk.run_can_batches = run_can_batches
+sdk.run_can_batches = _load.watch(run_can_batches)
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
 sdk.wait_can_any = wait_can_any
-sdk.run_can_channels = run_can_channels
+sdk.run_can_channels = _load.watch(run_can_channels)
 sdk.poll_signals = poll_signals
 sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
@@ -1472,7 +1590,7 @@ sdk.on_timer = _events.on_timer
 sdk.on_channel_state = _events.on_channel_state
 sdk.on_recording = _events.on_recording
 sdk.on_message_timeout = _events.on_message_timeout
-sdk.run = _events.run
+sdk.run = _load.watch(_events.run)
 if not _offline:
     _install_runtime_support(sdk)
     sys.modules["canexus"] = sdk
