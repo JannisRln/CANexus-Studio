@@ -430,7 +430,7 @@ impl ViewQuery {
                 Default::default()
             },
             xcp: if name_used || hide_xcp {
-                input.controls.xcp.clone()
+                input.controls.xcp.without_symbols()
             } else {
                 Default::default()
             },

@@ -12,9 +12,11 @@
 //! number of concrete rows of one instance of its subtree, so ordinals are
 //! encoded and decoded in `O(depth · log width)` without expansion.
 
+mod address;
 mod build;
 pub(crate) mod nav;
 
+pub use address::{AddressMap, Located};
 pub use build::{BuildOptions, IndexLimits, TemplateClass, TemplateFacts};
 pub use nav::{Children, SignalKind, SignalMetadata, TypeCategory};
 
