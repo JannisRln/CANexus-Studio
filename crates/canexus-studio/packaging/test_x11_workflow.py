@@ -1832,7 +1832,20 @@ def verify_text_size(page):
     subprocess.run(["xdotool", "windowsize", window, "800", "600"], check=True, timeout=5)
     shown(1)
     for title in ("Measurement Configuration", "Trace"):
-        click(title, "page tab")
+        # A tab without room in the strip is in the menu beside it. How many
+        # fit depends on the fonts of the machine.
+        present = poll(
+            lambda nodes: {(r, n) for r, n, _ in nodes}
+            & {("page tab", title), ("button", "More tabs")} or None,
+            f"{title} is neither a tab nor in the menu")
+        if ("page tab", title) not in present:
+            click("More tabs")
+            item = poll(lambda nodes: next(
+                (node for r, n, node in nodes if n == title and "menu item" in r), None),
+                f"{title} is not in the menu of tabs")
+            assert item.do_action(0), f"cannot choose {title}"
+        else:
+            click(title, "page tab")
         find(f"Minimize widget {title}", "button")
     key("ctrl+s")
     find("Project unchanged", "label")
