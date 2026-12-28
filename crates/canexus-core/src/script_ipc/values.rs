@@ -56,7 +56,7 @@ impl Reading {
 }
 
 /// Integers stay exact; a number JSON does not know becomes `null`.
-fn scalar(value: MeasurementScalar) -> Value {
+pub(super) fn scalar(value: MeasurementScalar) -> Value {
     match value {
         MeasurementScalar::Signed(value) => json!(value),
         MeasurementScalar::Unsigned(value) => json!(value),

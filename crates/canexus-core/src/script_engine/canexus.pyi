@@ -251,6 +251,15 @@ def on_canopen_sdo(*, node: int | None = None, index: int | None = None,
     transfer has the abort code in transfer["abort"].
     """
 
+def on_canopen_pdo(*, node: int | None = None, index: int | None = None,
+                   subindex: int | None = None,
+                   channel: str | None = None) -> Callable[[_F], _F]:
+    """Call the function for each value of an object in a PDO: handler(sample).
+
+    The EDS or DCF assigned to the node in the CANopen Network Explorer gives
+    the layout. sample["value"] is None if a frame does not fit it.
+    """
+
 def on_message_timeout(*, can_id: int, timeout_ms: int, channel: str | None = None,
                        extended: bool = False,
                        direction: _Direction | None = "rx") -> Callable[[_F], _F]:

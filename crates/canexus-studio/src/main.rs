@@ -10116,6 +10116,7 @@ impl eframe::App for App {
                 .and_then(Capture::live_service),
             self.capture.is_some(),
             self.signals.dbc_library(),
+            &self.canopen_sources,
             ui.ctx(),
         );
         self.observe_write_console();
