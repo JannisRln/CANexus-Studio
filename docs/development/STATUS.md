@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — Editing parameter sets without the ECU (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR opened with this change. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
+- Implemented: "Edit…" in the menu of the parameter sets changes single values, also cells of arrays, and leaves values out. Nothing is sent to the ECU.
+- A new value must fit the type it was saved as and the limits of the project. A converted value or one without a type cannot be edited; the dialog says why.
+- Evidence (Linux, local): Clippy; 3495 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme): wrong value, change, take back, remove and save, then the file compared. Not checked: native Windows use, light theme.
+- Remaining: a cell of a stored array cannot be left out alone; new parameters come from the ECU or another set.
+
 ## DEV-025 — Merging parameter sets without the ECU (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c2625a9e`; PR opened with this change. Owned scope: `xcp_dataset.rs`, `parameter_set_menu.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-CAL-007, REQ-XCP-UX-009 (both partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c2625a9e`; PR #636, merged as `88854111` with 8 of 8 checks passed on `d387de2a`. Owned scope: `xcp_dataset.rs`, `parameter_set_menu.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-CAL-007, REQ-XCP-UX-009 (both partial).
 - Implemented: "Compare or merge two sets…" copies marked parameters and cells from one set of an ECU to the other. "Duplicate…" makes a second set with the same content. Nothing is sent to the ECU.
 - A copied value keeps its type and, if it has one, its conversion. Single cells go into an array only if it has the same type and size; otherwise the change is refused with a reason.
 - Evidence (Linux, local): Clippy; 3492 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with two sets of the demo ECU: mark, copy, duplicate and save, then the files compared. Not checked: native Windows use, light theme, sets of other tools.

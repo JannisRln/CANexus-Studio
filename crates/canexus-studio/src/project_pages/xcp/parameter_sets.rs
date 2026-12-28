@@ -90,6 +90,13 @@ pub(crate) enum Request {
         ecu: String,
         values: Values,
     },
+    /// Changes values of the set and removes others.
+    Edit {
+        id: String,
+        ecu: String,
+        values: Values,
+        removed: BTreeSet<String>,
+    },
     Delete {
         id: String,
     },
@@ -191,6 +198,15 @@ fn carry_out(project: &mut ProjectUi, request: Request) -> Result<(), String> {
             let (id, table) = xcp_dataset::update(catalog, &id, &ecu, &stored(&values)?)?;
             (id, Some(table))
         }
+        Request::Edit {
+            id,
+            ecu,
+            values,
+            removed,
+        } => {
+            let (id, table) = xcp_dataset::edit(catalog, &id, &ecu, &stored(&values)?, &removed)?;
+            (id, Some(table))
+        }
         Request::Delete { id } => (ObjectId(Kind::Calibration, id), None),
         Request::Duplicate { id, new_id, name } => {
             let (id, table) = xcp_dataset::duplicate(catalog, &id, &new_id, &name)?;
@@ -266,6 +282,22 @@ fn type_name(kind: ScalarType) -> &'static str {
     }
 }
 
+/// The type a stored value can be edited in, or why it cannot be.
+pub(crate) fn editable(entry: &Entry) -> Result<ScalarType, String> {
+    if entry.converted {
+        return Err("The set holds a converted value, not the raw one".into());
+    }
+    let kinds = [Width::One, Width::Two, Width::Four, Width::Eight]
+        .into_iter()
+        .flat_map(|width| [ScalarType::Unsigned(width), ScalarType::Signed(width)])
+        .chain([ScalarType::Float32, ScalarType::Float64, ScalarType::Bool]);
+    let saved = entry.expected_type.as_deref();
+    kinds
+        .into_iter()
+        .find(|kind| Some(type_name(*kind)) == saved)
+        .ok_or_else(|| "The set does not say which type the value has".into())
+}
+
 /// Integers, floats and booleans never stand for each other: 800 as a scaled
 /// integer is another quantity than 800.0.
 fn family(type_name: &str) -> Option<u8> {
@@ -298,12 +330,15 @@ fn check_type(converted: bool, saved: Option<&str>, kind: ScalarType) -> Result<
 }
 
 fn in_type(number: Number, kind: ScalarType) -> Result<RawValue, String> {
+    parse(&number.to_string(), kind)
+}
+
+pub(crate) fn parse(text: &str, kind: ScalarType) -> Result<RawValue, String> {
     let now = type_name(kind);
-    kind.parse(&number.to_string())
-        .map_err(|error| match error {
-            ParseError::OutOfRange => format!("Does not fit into {now}"),
-            _ => format!("Is no {now} value"),
-        })
+    kind.parse(text).map_err(|error| match error {
+        ParseError::OutOfRange => format!("Does not fit into {now}"),
+        _ => format!("Is no {now} value"),
+    })
 }
 
 /// The cells of an array as a set has them.
