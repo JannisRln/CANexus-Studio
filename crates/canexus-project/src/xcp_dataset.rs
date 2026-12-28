@@ -500,6 +500,32 @@ pub fn update(
     Ok((key, table))
 }
 
+/// Content of a set after `values` were changed and the single values
+/// `removed` were left out. Everything else in it stays.
+pub fn edit(
+    catalog: &Catalog,
+    id: &str,
+    ecu: &str,
+    values: &NewValues,
+    removed: &BTreeSet<String>,
+) -> Result<(ObjectId, Table), &'static str> {
+    let (key, mut table) = stored(catalog, id)?;
+    if table.get("ecu").and_then(Value::as_str) != Some(ecu) {
+        return Err("The parameter set belongs to another ECU");
+    }
+    if *values != NewValues::default() {
+        put(&mut table, values)?;
+    }
+    for path in removed {
+        for section in ["values", "contracts"] {
+            if let Some(entries) = table.get_mut(section).and_then(Value::as_table_mut) {
+                entries.remove(path);
+            }
+        }
+    }
+    Ok((key, table))
+}
+
 fn put(table: &mut Table, new: &NewValues) -> Result<(), &'static str> {
     if new.values.is_empty() && new.arrays.is_empty() {
         return Err("There is no current ECU value to save");
@@ -780,6 +806,25 @@ mod tests {
         let set = copied(&from, &other, &all).unwrap();
         assert_eq!(set.arrays["map"].expected_type.as_deref(), Some("int16"));
         assert!(copied(&from, &with("int16", "[[1, 2]]"), &all).is_err());
+    }
+
+    #[test]
+    fn values_are_changed_and_left_out_together() {
+        let files = catalog(&[("base", BASE)]);
+        let values = scalars(&[("limit".to_owned(), new(Number::Integer(7), "uint16"))]);
+        let removed = BTreeSet::from(["scaled".to_owned(), "gone".to_owned()]);
+        let (_, table) = edit(&files, "base", "motor", &values, &removed).unwrap();
+        assert_eq!(table["contracts"]["limit"]["note"].as_str(), Some("n"));
+        assert!(table["contracts"].get("scaled").is_none());
+        let set = &read(&catalog(&[("base", &toml::to_string(&table).unwrap())]))[0];
+        assert_eq!(set.values["limit"].number, Number::Integer(7));
+        assert_eq!(
+            set.values.keys().collect::<Vec<_>>(),
+            ["limit", "on", "pid.kp"]
+        );
+        let none = NewValues::default();
+        assert!(edit(&files, "base", "motor", &none, &removed).is_ok());
+        assert!(edit(&files, "base", "other", &none, &removed).is_err());
     }
 
     #[test]

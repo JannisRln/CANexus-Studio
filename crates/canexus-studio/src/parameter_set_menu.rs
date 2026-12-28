@@ -1,11 +1,13 @@
 //! Menu and dialogs for parameter sets, shared by the Calibration Table and
 //! the XCP Array: choose a set to compare with the ECU, save the ECU values as
-//! a set, update, duplicate or delete one, compare two sets with each other
+//! a set, update, edit, duplicate or delete one, compare two sets with each other
 //! and copy values between them.
 //!
 //! The widgets decide what the current ECU values are and what is done with
 //! the values of the chosen set. Changes go to
 //! [`crate::project_pages::parameter_sets`].
+
+mod edit;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,6 +59,7 @@ struct Comparison {
 enum Dialog {
     Save(Form),
     Update(String),
+    Edit(edit::Editor),
     Duplicate(String, Form),
     Delete(String),
     Compare(Comparison),
@@ -154,6 +157,17 @@ impl Chooser {
                     .clicked()
                 {
                     self.memory.dialog = Some(Dialog::Update(set.id.clone()));
+                    ui.close();
+                }
+                if ui
+                    .add(icon_button(
+                        ToolbarIcon::Edit,
+                        format!("Edit “{}”…", shortened(&set.name)),
+                    ))
+                    .on_hover_text("Change or remove single values. This needs no ECU")
+                    .clicked()
+                {
+                    self.memory.dialog = Some(Dialog::Edit(edit::Editor::new(&set.id)));
                     ui.close();
                 }
                 if ui
@@ -275,6 +289,7 @@ impl Chooser {
         let id = self.id.with("dialog");
         match dialog {
             Dialog::Save(form) => self.save_dialog(ui, id, form),
+            Dialog::Edit(editor) => editor.show(ui, id, &self.all).map(Dialog::Edit),
             Dialog::Duplicate(set, form) => self.duplicate_dialog(ui, id, set, form),
             Dialog::Compare(comparison) => {
                 compare_dialog(ui, id, &self.all, comparison).map(Dialog::Compare)

@@ -107,7 +107,9 @@ its rows with the cells of that array and updates them in it.
 in which two sets of an ECU differ, and counts those that only one set has. Mark
 lines and choose **Copy to …** to take these values into the other set.
 **Duplicate …** makes a second set with the same values, for example to merge
-without changing the original. All of this works without the ECU.
+without changing the original. **Edit …** changes single values of the set or
+leaves them out. A new value must fit the saved type and the limits. All of this
+works without the ECU.
 
 The small ECG line beside an ECU value shows whether samples arrive, also if
 the value does not change. The Numeric Display and a live XCP Array have it too.
