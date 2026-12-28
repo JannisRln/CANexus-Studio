@@ -15,7 +15,8 @@ pub const MAX_WORKSPACE_PAGES: usize = 32;
 pub const MAX_WORKSPACE_WIDGETS: usize = 256;
 const MAX_NODES: usize = 512;
 const MAX_DEPTH: usize = 16;
-const MAX_CONFIG_BYTES: usize = 16_384;
+/// Includes the line breaks and indentation of `widget_payload`.
+const MAX_CONFIG_BYTES: usize = 24_576;
 const MAX_TOTAL_CONFIG_BYTES: usize = 262_144;
 
 /// A registered widget instance. Unknown widget kinds remain portable data.
@@ -334,6 +335,32 @@ fn name_nodes_by_position(page: &mut WorkspacePage) {
     page.nodes = nodes;
 }
 
+/// Writes a configuration of several lines as such. Literal quotes keep it
+/// free of escapes unless its content requires them.
+fn configuration_field(out: &mut String, text: &str) {
+    if !text.contains('\n') {
+        string_field(out, "configuration", text);
+        return;
+    }
+    let literal = !text.contains("'''")
+        && !text.ends_with('\'')
+        && !text.chars().any(|c| c.is_control() && c != '\n');
+    if literal {
+        let _ = writeln!(out, "configuration = '''\n{text}'''");
+        return;
+    }
+    out.push_str("configuration = \"\"\"\n");
+    for (index, line) in text.split('\n').enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        let mut quoted = String::new();
+        quote(&mut quoted, line);
+        out.push_str(&quoted[1..quoted.len() - 1]);
+    }
+    out.push_str("\"\"\"\n");
+}
+
 pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> String {
     let mut output = String::new();
     let out = &mut output;
@@ -385,22 +412,7 @@ pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> Strin
             "configuration_version = {}",
             widget.configuration_version
         );
-        if widget.kind == crate::interactive_generator::WIDGET_KIND
-            && widget.configuration.contains('\n')
-        {
-            out.push_str("configuration = \"\"\"\n");
-            for (index, line) in widget.configuration.split('\n').enumerate() {
-                if index != 0 {
-                    out.push('\n');
-                }
-                let mut quoted = String::new();
-                quote(&mut quoted, line);
-                out.push_str(&quoted[1..quoted.len() - 1]);
-            }
-            out.push_str("\"\"\"\n");
-        } else {
-            string_field(out, "configuration", &widget.configuration);
-        }
+        configuration_field(out, &widget.configuration);
     }
     for node in &page.nodes {
         out.push_str("\n[[page.nodes]]\n");
@@ -600,7 +612,10 @@ fn parse_widget(value: &Value) -> Result<WidgetInstance, LoadError> {
         kind: string(t, "type")?,
         title: string(t, "title")?,
         configuration_version: integer(t, "configuration_version")?,
-        configuration: optional_string(t, "configuration")?.unwrap_or_default(),
+        // A checkout with Windows line endings has the same configuration.
+        configuration: optional_string(t, "configuration")?
+            .unwrap_or_default()
+            .replace("\r\n", "\n"),
     })
 }
 

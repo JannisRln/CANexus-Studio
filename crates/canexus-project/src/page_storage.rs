@@ -776,7 +776,8 @@ pub(crate) fn merge_value(
         if let (Some(Value::String(a)), Some(Value::String(b)), Some(Value::String(c))) =
             (original, desired, external)
         {
-            return crate::interactive_generator::merge_payload(a, b, c)
+            return crate::widget_payload::merge(a, b, c)
+                .unwrap_or_else(|| crate::interactive_generator::merge_payload(a, b, c))
                 .map(|text| Some(Value::String(text)))
                 .map_err(|detail| format!("{field}: {detail}"));
         }
@@ -908,6 +909,19 @@ fn order_keys(
     Ok(result)
 }
 
+/// Text of an edited document with the byte order mark and the uniform
+/// Windows line endings of the text it was read from.
+pub(crate) fn edited_text(original: &str, document: &DocumentMut) -> String {
+    let mut edited = document.to_string();
+    if original.starts_with('\u{feff}') {
+        edited.insert(0, '\u{feff}');
+    }
+    if original.contains("\r\n") && !original.replace("\r\n", "").contains('\n') {
+        edited = edited.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    edited
+}
+
 pub(crate) fn parse_edit(text: &str) -> Result<DocumentMut, WorkspaceSaveError> {
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)
@@ -932,14 +946,7 @@ fn edit_page(
         &before,
         &after,
     );
-    let mut edited = document.to_string();
-    if old.text.starts_with('\u{feff}') {
-        edited.insert(0, '\u{feff}');
-    }
-    // Preserve uniform CRLF when editing a hand-written Windows page.
-    if old.text.contains("\r\n") && !old.text.replace("\r\n", "").contains('\n') {
-        edited = edited.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
+    let edited = edited_text(&old.text, &document);
     let round_trip = decode(path, edited.clone())?;
     if &round_trip.page != page || round_trip.order != order {
         return Err(invalid(path, "format-preserving edit did not round-trip").into());

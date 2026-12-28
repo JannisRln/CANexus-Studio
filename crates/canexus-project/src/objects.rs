@@ -3,7 +3,8 @@
 use crate::{
     discovery::{Discovery, Kind},
     page_storage::{
-        directory, invalid, merge_value, parse_edit, patch_table, publish_text, writer_lock,
+        directory, edited_text, invalid, merge_value, parse_edit, patch_table, publish_text,
+        writer_lock,
     },
     read_project_text,
     trigger_definition::{TriggerDefinition, MAX_TRIGGERS},
@@ -239,13 +240,7 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
     let mut doc = parse_edit(disk)?;
     let generated = render(&after)?;
     patch_table(doc.as_table_mut(), generated.as_table(), &before, &after);
-    let mut text = doc.to_string();
-    if disk.starts_with('\u{feff}') {
-        text.insert(0, '\u{feff}')
-    }
-    if disk.contains("\r\n") && !disk.replace("\r\n", "").contains('\n') {
-        text = text.replace("\r\n", "\n").replace('\n', "\r\n")
-    }
+    let text = edited_text(disk, &doc);
     if parse(&text).map_err(edit)? != after {
         return Err(edit("object edit did not round-trip"));
     }

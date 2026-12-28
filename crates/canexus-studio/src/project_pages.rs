@@ -410,7 +410,7 @@ impl Binding {
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string(value).map_err(|error| error.to_string())
+    canexus_project::widget_payload::encode(value)
 }
 
 fn decode<T: Default + for<'de> Deserialize<'de>>(configuration: &str) -> Result<T, String> {
@@ -4982,7 +4982,9 @@ mod tests {
         view.numeric_precision = Some(5);
         pages.capture(&layout, &views).unwrap();
         let widgets = &pages.model().pages()[0].widgets;
-        assert!(widgets[0].configuration.contains("\"numeric_precision\":5"));
+        assert!(widgets[0]
+            .configuration
+            .contains("\"numeric_precision\": 5"));
         assert!(widgets[1].configuration.is_empty());
         assert_eq!(widgets[2], unknown);
     }

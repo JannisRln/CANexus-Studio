@@ -15,3 +15,18 @@ Implementation PR: [#331](https://github.com/JannisRln/CANexus-Studio/pull/331).
 | REQ-GIT-010 | parse_definition | Reject obsolete inline prototype layout; never convert or delete on open. |
 
 Local compiler/formatter unavailable. Earlier head ce13b950 Linux formatting, Clippy, build and tests succeeded. Subsequent code changes invalidate that evidence for the final head. Rustfmt corrections applied from CI output. Current PR is draft, no merge. DEV-025/029 stay In Progress.
+
+## Text form for version control (2026-12-28)
+
+REQ-GIT-003, REQ-GIT-006 and REQ-GIT-008; DEV-DEC-113.
+
+- **Widget settings:** the JSON configuration of a widget is a multi-line literal string. One setting is one line, one entry of a list of objects is one line, a list of plain values is one line. Field order and spelling of numbers are not changed. `widget_payload::encode` is the only writer; widgets must not call `serde_json::to_string` for a page. A text that a literal string cannot hold is written with escapes.
+- **Signals of a plot or value display:** the display settings of a signal are part of its line (`"display": {...}`). An index into the list is not saved, because a merge that removes another line would move the settings to another signal.
+- **Lists in `canexus.toml`:** a changed `dbc` or `scripts` list has one entry per line. Comments stay with their entry. An unchanged list keeps its form.
+- **Line endings:** page files, object files and `canexus.toml` keep uniform Windows line endings.
+- **Two sessions on one checkout:** independent settings of one widget are combined. The same setting, or two changes of one list, is refused with the name of the setting.
+- An existing one-line configuration opens as before and changes its form when a setting of this widget is saved. A plot saved with the former `binding_display` list is shown as unavailable and is not converted (DEV-DEC-041).
+
+What Git still asks about: entries both sides add at the same place, such as two channels, two DBC files or two signals at the end of a list. Keeping both sides is valid for lists that already had one entry per line. Two layout changes on one page usually conflict; edit such pages one person at a time.
+
+Tests: `canexus-project/tests/version_control.rs` with real Git merges, `widget_payload.rs`, `plot.rs`.

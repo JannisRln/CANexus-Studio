@@ -6,9 +6,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use toml_edit::{value, DocumentMut, Item, Table, TableLike};
+use toml_edit::{value, Item, Table, TableLike};
 
-use crate::page_storage::{writer_lock, PageStore};
+use crate::page_storage::{edited_text, parse_edit, writer_lock, PageStore};
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
@@ -803,12 +803,7 @@ fn edit_dbc_assignments(
     original: &str,
     assignments: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, WorkspaceSaveError> {
-    let bom = original.starts_with('\u{feff}');
-    let mut document: DocumentMut = original
-        .strip_prefix('\u{feff}')
-        .unwrap_or(original)
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut document = parse_edit(original)?;
     if let Some(section) = document
         .as_table_mut()
         .get_mut("channels")
@@ -824,31 +819,76 @@ fn edit_dbc_assignments(
                 fields.remove("dbc");
                 continue;
             };
-            let unchanged = fields
-                .get("dbc")
-                .and_then(Item::as_array)
-                .is_some_and(|array| {
-                    array.len() == entries.len()
-                        && array
-                            .iter()
-                            .zip(entries)
-                            .all(|(item, path)| item.as_str() == Some(path.as_str()))
-                });
-            if !unchanged {
+            if let Some(array) = fields.get_mut("dbc").and_then(Item::as_array_mut) {
+                edit_list(array, entries);
+            } else {
                 let mut array = toml_edit::Array::new();
-                for path in entries {
-                    array.push(path.as_str());
-                }
+                edit_list(&mut array, entries);
                 set_channel_field(fields, "dbc", value(array));
             }
         }
     }
-    let edited = document.to_string();
-    Ok(if bom {
-        format!("\u{feff}{edited}")
-    } else {
-        edited
-    })
+    Ok(edited_text(original, &document))
+}
+
+/// Changes a list of strings, keeping the comments of retained entries. A
+/// changed list has one entry per line, so that version control shows and
+/// merges entries separately; an unchanged one keeps its form.
+fn edit_list(array: &mut toml_edit::Array, entries: &[String]) {
+    let entry = |array: &toml_edit::Array, index| {
+        array.get(index).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    if array.len() == entries.len()
+        && (0..)
+            .zip(entries)
+            .all(|(index, wanted)| entry(array, index).as_ref() == Some(wanted))
+    {
+        return;
+    }
+    for (index, wanted) in entries.iter().enumerate() {
+        if entry(array, index).as_ref() == Some(wanted) {
+            continue;
+        }
+        if let Some(position) = ((index + 1)..array.len())
+            .find(|position| entry(array, *position).as_ref() == Some(wanted))
+        {
+            for _ in index..position {
+                array.remove(index);
+            }
+        } else {
+            // A comment behind the last entry stays there.
+            let comment = (index == array.len())
+                .then(|| array.trailing().as_str().map(str::trim_end))
+                .flatten()
+                .filter(|text| text.contains('#'))
+                .map(|text| format!("{text}\n    "));
+            array.insert(index, wanted.as_str());
+            if let (Some(comment), Some(added)) = (comment, array.get_mut(index)) {
+                added.decor_mut().set_prefix(comment);
+                array.set_trailing("");
+            }
+        }
+    }
+    while array.len() > entries.len() {
+        array.remove(entries.len());
+    }
+    // Text with a line break is layout or a comment of the user.
+    let own = |text: Option<&toml_edit::RawString>| {
+        text.and_then(toml_edit::RawString::as_str)
+            .is_some_and(|text| text.contains('\n'))
+    };
+    for value in array.iter_mut() {
+        if !own(value.decor().prefix()) {
+            value.decor_mut().set_prefix("\n    ");
+        }
+        if !own(value.decor().suffix()) {
+            value.decor_mut().set_suffix("");
+        }
+    }
+    if !own(Some(array.trailing())) {
+        array.set_trailing("\n");
+    }
+    array.set_trailing_comma(true);
 }
 
 /// Replaces one `[resources]` string list, keeping retained entries' decoration.
@@ -857,12 +897,7 @@ fn edit_resource_list(
     key: &str,
     scripts: &[String],
 ) -> Result<String, WorkspaceSaveError> {
-    let bom = original.starts_with('\u{feff}');
-    let mut document: DocumentMut = original
-        .strip_prefix('\u{feff}')
-        .unwrap_or(original)
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut document = parse_edit(original)?;
     if !document.as_table().contains_key("resources") {
         document
             .as_table_mut()
@@ -881,30 +916,9 @@ fn edit_resource_list(
             .get_mut(key)
             .and_then(Item::as_array_mut)
             .ok_or_else(|| WorkspaceSaveError::Edit(format!("{key} must be an array")))?;
-        for (index, script) in scripts.iter().enumerate() {
-            if array.get(index).and_then(toml_edit::Value::as_str) == Some(script.as_str()) {
-                continue;
-            }
-            if let Some(position) = ((index + 1)..array.len()).find(|position| {
-                array.get(*position).and_then(toml_edit::Value::as_str) == Some(script.as_str())
-            }) {
-                for _ in index..position {
-                    array.remove(index);
-                }
-            } else {
-                array.insert(index, script.as_str());
-            }
-        }
-        while array.len() > scripts.len() {
-            array.remove(scripts.len());
-        }
+        edit_list(array, scripts);
     }
-    let edited = document.to_string();
-    Ok(if bom {
-        format!("\u{feff}{edited}")
-    } else {
-        edited
-    })
+    Ok(edited_text(original, &document))
 }
 
 fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSaveError> {
@@ -921,12 +935,7 @@ fn edit_channels(
     current: &BTreeMap<String, ChannelDefinition>,
     desired: &BTreeMap<String, ChannelDefinition>,
 ) -> Result<String, WorkspaceSaveError> {
-    let bom = original.starts_with('\u{feff}');
-    let mut document: DocumentMut = original
-        .strip_prefix('\u{feff}')
-        .unwrap_or(original)
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut document = parse_edit(original)?;
     if desired.is_empty() {
         document.as_table_mut().remove("channels");
     } else {
@@ -977,12 +986,7 @@ fn edit_channels(
             }
         }
     }
-    let edited = document.to_string();
-    Ok(if bom {
-        format!("\u{feff}{edited}")
-    } else {
-        edited
-    })
+    Ok(edited_text(original, &document))
 }
 
 fn set_channel_field(fields: &mut dyn TableLike, key: &str, mut replacement: Item) {

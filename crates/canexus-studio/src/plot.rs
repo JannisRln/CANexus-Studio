@@ -499,10 +499,10 @@ impl SignalDisplay {
     }
 }
 
-/// Associates display settings with an entry in the serialized binding list.
-/// The index is meaningful only within the containing preference object.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// Associates display settings with an entry in the binding list. The index
+/// is meaningful only within the containing preference object and is not
+/// saved: a stored entry holds its own settings, see [`StoredBinding`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BindingDisplay {
     pub(crate) binding_index: usize,
     pub(crate) settings: SignalDisplay,
@@ -517,27 +517,109 @@ fn is_enabled(value: &bool) -> bool {
     *value
 }
 
+/// One saved signal with its own display settings, so that removing or adding
+/// other signals, also by a merge, cannot assign them to another signal.
+#[derive(Deserialize, Serialize)]
+struct StoredBinding {
+    #[serde(flatten)]
+    binding: SignalBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<SignalDisplay>,
+}
+
+/// Saved form of [`PlotPreferences`].
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPlot {
+    lanes: LaneMode,
+    follow: bool,
+    follow_window: f64,
+    #[serde(default, skip_serializing_if = "LegendSide::is_default")]
+    legend: LegendSide,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legend_columns: Vec<LegendColumn>,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    overview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numeric_precision: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bindings: Vec<StoredBinding>,
+}
+
+impl From<PlotPreferences> for StoredPlot {
+    fn from(value: PlotPreferences) -> Self {
+        let mut bindings: Vec<_> = value
+            .bindings
+            .into_iter()
+            .map(|binding| StoredBinding {
+                binding,
+                display: None,
+            })
+            .collect();
+        for entry in value.binding_display {
+            if let Some(binding) = bindings.get_mut(entry.binding_index) {
+                binding.display = Some(entry.settings);
+            }
+        }
+        Self {
+            lanes: value.lanes,
+            follow: value.follow,
+            follow_window: value.follow_window,
+            legend: value.legend,
+            legend_columns: value.legend_columns,
+            overview: value.overview,
+            numeric_precision: value.numeric_precision,
+            bindings,
+        }
+    }
+}
+
+impl From<StoredPlot> for PlotPreferences {
+    fn from(value: StoredPlot) -> Self {
+        let binding_display = value
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(binding_index, stored)| {
+                Some(BindingDisplay {
+                    binding_index,
+                    settings: stored.display?,
+                })
+            })
+            .collect();
+        Self {
+            lanes: value.lanes,
+            follow: value.follow,
+            follow_window: value.follow_window,
+            legend: value.legend,
+            legend_columns: value.legend_columns,
+            overview: value.overview,
+            numeric_precision: value.numeric_precision,
+            bindings: value
+                .bindings
+                .into_iter()
+                .map(|stored| stored.binding)
+                .collect(),
+            binding_display,
+        }
+    }
+}
+
 /// Plot preferences, independent of the current data epoch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StoredPlot", into = "StoredPlot")]
 pub(crate) struct PlotPreferences {
     pub(crate) lanes: LaneMode,
     pub(crate) follow: bool,
     pub(crate) follow_window: f64,
-    #[serde(default, skip_serializing_if = "LegendSide::is_default")]
     pub(crate) legend: LegendSide,
     /// Chosen measurement columns of the legend.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) legend_columns: Vec<LegendColumn>,
     /// Shows the strip with the complete retained time range.
-    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
     pub(crate) overview: bool,
     /// Decimal precision for Numeric Display; absent means automatic formatting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) numeric_precision: Option<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bindings: Vec<SignalBinding>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) binding_display: Vec<BindingDisplay>,
 }
 
@@ -3794,6 +3876,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn saved_display_settings_stay_with_their_signal_when_lines_are_merged() {
+        let signal = |name: &str| {
+            SignalBinding::Dbc(DbcSignalBinding {
+                path: None,
+                channel: None,
+                message: 0x123,
+                extended: false,
+                signal: name.into(),
+            })
+        };
+        let settings = SignalDisplay {
+            hidden: true,
+            y_range: Some((-5.0, 100.0)),
+        };
+        let preferences = PlotPreferences {
+            bindings: vec![signal("Speed"), signal("Torque")],
+            binding_display: vec![BindingDisplay {
+                binding_index: 1,
+                settings,
+            }],
+            ..PlotPreferences::default()
+        };
+        let text = canexus_project::widget_payload::encode(&preferences).unwrap();
+        let restored: PlotPreferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, preferences);
+        // Another person removed the first signal: its line is gone.
+        let merged: Vec<_> = text
+            .lines()
+            .filter(|line| !line.contains("Speed"))
+            .collect();
+        assert_eq!(merged.len() + 1, text.lines().count());
+        let restored: PlotPreferences = serde_json::from_str(&merged.join("\n")).unwrap();
+        assert_eq!(restored.bindings, [signal("Torque")]);
+        assert_eq!(restored.binding_display[0].binding_index, 0);
+        assert_eq!(restored.binding_display[0].settings, settings);
+        // Fields no provider knows are still refused.
+        let unknown = text.replacen("\"signal\"", "\"other\": 1, \"signal\"", 1);
+        assert!(serde_json::from_str::<PlotPreferences>(&unknown).is_err());
     }
 
     #[test]

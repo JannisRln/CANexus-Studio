@@ -27,6 +27,7 @@ mod plugin_requirements;
 mod project_folders;
 mod revision;
 pub mod trigger_definition;
+pub mod widget_payload;
 mod workspace;
 mod workspace_commands;
 mod workspace_save;
