@@ -17,8 +17,11 @@ ECU/
   canexus.toml
   canexus/
     pages/
-      engine-analysis.toml
-      diagnostics.toml
+      engine-analysis/
+        page.toml
+        trace-5149205b.toml
+      diagnostics/
+        page.toml
     measurement/
       channels/
       triggers/
@@ -28,8 +31,8 @@ ECU/
   config/network.dbc
 ```
 
-- Only the root file is mandatory. Create typed directories only on explicit save or, since 2026-12-22 (DEV-DEC-075), as empty standard folders when the user creates a project; existing ECU files stay where they are. Discover regular TOML files directly in `canexus/pages/`, without recursion or includes. Ignore unrelated extensions and temporary files. Bound directory entries, file bytes, aggregate bytes and object counts. Reject link/reparse escapes; resolve paths relative to the root manifest, never fragment directory or process CWD.
-- Each page owns a **required user-defined unique file name** (owner correction 2026-12-09), a separate optional display title, schema version, optional order key, widget instances, dock tree and floating intent. Use the user-chosen portable file stem as the stable page ID; never generate UUIDs or counters for pages. The stem is 1–64 lowercase ASCII letters, digits, hyphens or underscores, starts with a letter, excludes Windows device names, and must match the filename. Reject duplicates without auto-renaming or overwriting. Changing the optional display title never renames the file. An explicit page-file rename changes the technical identity and file name, preserves the page's widgets and formatting, and publishes the new file without clobbering before deleting the old file. The current page selection follows the rename. Page duplication must request a new explicit name and allocate fresh widget IDs/remap internal references; new widget IDs may use UUIDs.
+- Only the root file is mandatory. Create typed directories only on explicit save or, since 2026-12-22 (DEV-DEC-075), as empty standard folders when the user creates a project; existing ECU files stay where they are. Discover the folders directly in `canexus/pages/` and their regular TOML files, without deeper recursion or includes (owner change 2026-12-28, [ADR-015](30-adr-015-versionable-projects.md); before that, a page was one file). Ignore unrelated extensions and temporary files. Bound directory entries, file bytes, aggregate bytes and object counts. Reject link/reparse escapes; resolve paths relative to the root manifest, never fragment directory or process CWD.
+- Each page owns a **required user-defined unique folder name** (owner correction 2026-12-09, a folder since 2026-12-28), a separate optional display title, schema version, optional order key, widget instances, dock tree and floating intent. Use the user-chosen portable file stem as the stable page ID; never generate UUIDs or counters for pages. The stem is 1–64 lowercase ASCII letters, digits, hyphens or underscores, starts with a letter, excludes Windows device names, and must match the filename. Reject duplicates without auto-renaming or overwriting. Changing the optional display title never renames the file. An explicit page-file rename changes the technical identity and file name, preserves the page's widgets and formatting, and publishes the new file without clobbering before deleting the old file. The current page selection follows the rename. Page duplication must request a new explicit name and allocate fresh widget IDs/remap internal references; new widget IDs may use UUIDs.
 - Sort by per-page order key and page-name tie-breaker independent of filesystem enumeration; omitted keys sort after explicit ones. Reorder only the moved page when possible; no silent global renumbering. No global counter, timestamp or redundant inventory.
 - Use stable keys for unordered collections, preserve meaningful ordering (dock tabs, resource precedence, sequences). Newly generated content has deterministic ordering and LF on Windows/Linux. Existing files use field-level edits retaining formatting, comments, line endings and unrelated unknown data; refuse unsafe edits.
 - Extend independent ownership to channels, triggers, recording profiles and plugin settings where appropriate; exact non-page schemas remain open. Singleton shared settings may remain in the manifest. No duplicate authoritative definitions or last-writer-wins. PR #325 channel-level edits are complementary. Never discover and execute arbitrary scripts/plugins.
@@ -45,8 +48,8 @@ Validate the candidate graph before publishing. Use synced same-directory tempor
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-GIT-001 | P0 | Accepted | Automatically discover independently stored pages; adding a page changes only its new file. |
-| REQ-GIT-002 | P0 | Accepted | Required unique user-defined stable page names (no generated UUIDs), independent widget IDs and deterministic order; additions, renames and reorders do not rewrite unrelated objects. |
+| REQ-GIT-001 | P0 | Accepted | Automatically discover independently stored pages; adding a page or a widget changes only its new files. Owner change 2026-12-28 ([ADR-015](30-adr-015-versionable-projects.md)): a page is a folder with one file per widget. |
+| REQ-GIT-002 | P0 | Accepted | Required unique user-defined stable page names (no generated UUIDs), independent widget IDs and deterministic order; additions, renames and reorders do not rewrite unrelated objects. A widget file is named after kind and ID and keeps its name ([ADR-015](30-adr-015-versionable-projects.md)). |
 | REQ-GIT-003 | P0 | Accepted | Minimal format-preserving field edits; no-op byte identity and deterministic generated text across platforms. |
 | REQ-GIT-004 | P0 | Accepted | One authoritative location per object; no global counters, timestamps, absolute checkout paths or redundant inventories. |
 | REQ-GIT-005 | P0 | Accepted | Bounded safe discovery and typed cross-file validation; reject duplicates, unsupported schemas and dangling references without destructive writes. |

@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use canexus_project::{
     interactive_generator::{
@@ -86,8 +91,13 @@ fn init(root: &Path) -> std::path::PathBuf {
     manifest
 }
 
-fn page_path(root: &Path, name: &str) -> std::path::PathBuf {
-    root.join("canexus/pages").join(format!("{name}.toml"))
+/// All files of a page with their content.
+fn page_files(root: &Path, name: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(root.join("canexus/pages").join(name))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect()
 }
 
 fn edited(
@@ -126,13 +136,13 @@ fn roundtrip_and_independent_instances() {
     edit.save(Some(&original)).unwrap();
     let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
     assert!(loaded.same_portable_layout(&original));
-    let before = fs::read(page_path(dir.path(), "engine")).unwrap();
+    let before = page_files(dir.path(), "engine");
     assert_eq!(
         edit.save(Some(&original)).unwrap(),
         WorkspaceSaveOutcome::Unchanged
     );
-    assert_eq!(fs::read(page_path(dir.path(), "engine")).unwrap(), before);
-    let body_before = fs::read(page_path(dir.path(), "body")).unwrap();
+    assert_eq!(page_files(dir.path(), "engine"), before);
+    let body_before = page_files(dir.path(), "body");
     let changed = edited(&original, |config| config.messages[0].period_ms = 25);
     edit.save(Some(&changed)).unwrap();
     let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
@@ -144,10 +154,7 @@ fn roundtrip_and_independent_instances() {
     };
     assert_eq!(saved(0).messages[0].period_ms, 25);
     assert_eq!(saved(1), config);
-    assert_eq!(
-        fs::read(page_path(dir.path(), "body")).unwrap(),
-        body_before
-    );
+    assert_eq!(page_files(dir.path(), "body"), body_before);
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
 }
 
@@ -244,10 +251,9 @@ fn external_edits_merge_or_conflict_without_clobbering() {
     let a_draft = edited(&merged, |config| config.messages[0].period_ms = 50);
     let b_draft = edited(&merged, |config| config.messages[0].period_ms = 75);
     a.save(Some(&a_draft)).unwrap();
-    let path = page_path(dir.path(), "engine");
-    let bytes = fs::read(&path).unwrap();
+    let bytes = page_files(dir.path(), "engine");
     assert!(b.save(Some(&b_draft)).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(page_files(dir.path(), "engine"), bytes);
 }
 
 fn git(root: &Path, args: &[&str]) {

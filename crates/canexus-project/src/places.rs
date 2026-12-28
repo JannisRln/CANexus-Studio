@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     DockAxis, DockNode, DockSplit, FloatingGroup, RestoreAnchor, WorkspacePage,
     MAX_WORKSPACE_WIDGETS,
@@ -30,6 +32,12 @@ impl Side {
         (Self::Bottom, "bottom"),
         (Self::Tab, "tab"),
     ];
+
+    pub(crate) fn name(self) -> &'static str {
+        let mut all = Self::ALL.iter();
+        all.find(|(side, _)| *side == self)
+            .map_or("tab", |(_, name)| name)
+    }
 
     fn new(axis: DockAxis, first: bool) -> Self {
         match (axis, first) {
@@ -70,7 +78,63 @@ pub(crate) struct Place {
 
 pub(crate) type Places = BTreeMap<String, Place>;
 
-const fn first() -> Place {
+/// A place in a project file or a personal one.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredPlace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beside: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    minimized: bool,
+}
+
+impl StoredPlace {
+    pub(crate) fn new(place: &Place) -> Self {
+        Self {
+            beside: place.beside.clone(),
+            side: place.beside.is_some().then(|| place.side.name().to_owned()),
+            share: Some(place.share).filter(|share| *share != 0),
+            order: Some(place.order).filter(|order| *order != 0),
+            window: place.window,
+            minimized: place.minimized,
+        }
+    }
+
+    pub(crate) fn into_place(self) -> Result<Place, &'static str> {
+        let side = match (&self.beside, &self.side) {
+            (Some(_), Some(name)) => {
+                let mut all = Side::ALL.iter();
+                all.find(|(_, known)| known == name)
+                    .map(|(side, _)| *side)
+                    .ok_or("unknown side of a place")?
+            }
+            (Some(_), None) => return Err("a place beside a widget needs a side"),
+            (None, _) => Side::Tab,
+        };
+        Ok(Place {
+            beside: self.beside,
+            side,
+            share: match side {
+                Side::Tab => 0,
+                _ => self.share.unwrap_or(500).clamp(1, 999),
+            },
+            order: self.order.unwrap_or(0),
+            window: self.window.map(|size| size.map(|n| n.clamp(64, 16_384))),
+            minimized: self.minimized,
+        })
+    }
+}
+
+/// The place of the first widget of a page.
+pub(crate) const fn first() -> Place {
     Place {
         beside: None,
         side: Side::Tab,
@@ -384,8 +448,9 @@ impl Writer<'_> {
 
 /// Makes one layout of any set of places. A missing neighbour, a second
 /// first widget or a circle puts the widget beside the first one, in the same
-/// way on every computer.
-fn repair(places: &Places) -> (BTreeMap<&str, Place>, Option<String>) {
+/// way on every computer. Returns the widgets with a replaced place as well.
+fn repair(places: &Places) -> (BTreeMap<&str, Place>, Option<String>, BTreeSet<String>) {
+    let mut moved = BTreeSet::new();
     let mut docked: BTreeMap<&str, Place> = places
         .iter()
         .filter(|(_, place)| !place.minimized)
@@ -423,6 +488,7 @@ fn repair(places: &Places) -> (BTreeMap<&str, Place>, Option<String>) {
         if let Some(place) = root.as_deref().and_then(|id| docked.get_mut(id)) {
             *place = first();
         }
+        moved.extend(root.clone());
     }
     let beside_first = |root: &Option<String>| match root {
         Some(root) => Place {
@@ -442,6 +508,7 @@ fn repair(places: &Places) -> (BTreeMap<&str, Place>, Option<String>) {
         };
         if alone {
             docked.insert(id, beside_first(&root));
+            moved.insert((*id).to_owned());
         }
     }
     for id in &ids {
@@ -456,10 +523,11 @@ fn repair(places: &Places) -> (BTreeMap<&str, Place>, Option<String>) {
         if at.is_some() {
             let cut = seen.iter().next().copied().unwrap_or(id);
             docked.insert(cut, beside_first(&root));
+            moved.insert(cut.to_owned());
             root.get_or_insert_with(|| cut.to_owned());
         }
     }
-    (docked, root)
+    (docked, root, moved)
 }
 
 /// The widget whose tab group holds `id`.
@@ -479,8 +547,9 @@ fn group_lead(docked: &BTreeMap<&str, Place>, id: &str) -> String {
 }
 
 /// Puts the layout of `places` into the page, which holds the same widgets.
-pub(crate) fn decode(page: &mut WorkspacePage, places: &Places) {
-    let (docked, root) = repair(places);
+/// Returns the widgets whose place had to be replaced.
+pub(crate) fn decode(page: &mut WorkspacePage, places: &Places) -> Vec<String> {
+    let (docked, root, moved) = repair(places);
     let mut beside: BTreeMap<String, Vec<(i64, &str, &Place)>> = BTreeMap::new();
     for (id, place) in &docked {
         if let Some(host) = &place.beside {
@@ -532,6 +601,7 @@ pub(crate) fn decode(page: &mut WorkspacePage, places: &Places) {
             })
         })
         .collect();
+    moved.into_iter().collect()
 }
 
 /// Adds the nodes of a widget and of all beside it; returns the top one.

@@ -55,10 +55,10 @@ fn empty(id: &str) -> WorkspacePage {
 }
 
 /// Small deterministic generator (SplitMix64).
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
-    fn next(&mut self, limit: usize) -> usize {
+    pub(crate) fn next(&mut self, limit: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -75,7 +75,7 @@ impl Random {
     }
 }
 
-fn add(model: &mut WorkspaceDefinition, id: &str, random: &mut Random) {
+pub(crate) fn add(model: &mut WorkspaceDefinition, id: &str, random: &mut Random) {
     let page = &model.pages()[0];
     let docked: Vec<String> = page
         .widgets
@@ -102,7 +102,7 @@ fn add(model: &mut WorkspaceDefinition, id: &str, random: &mut Random) {
 }
 
 /// Moves, resizes, floats, minimizes or restores a widget, or changes a view.
-fn personal_edit(model: &mut WorkspaceDefinition, random: &mut Random) {
+pub(crate) fn personal_edit(model: &mut WorkspaceDefinition, random: &mut Random) {
     let count = model.pages()[0].widgets.len();
     let id = model.pages()[0].widgets[random.next(count)].id.clone();
     let minimized = model.pages()[0].minimized.clone();
@@ -197,7 +197,7 @@ fn same_view(a: &WorkspaceDefinition, b: &WorkspaceDefinition) -> bool {
     complete(a).same_portable_layout(&complete(b))
 }
 
-fn start(random: &mut Random) -> WorkspaceDefinition {
+pub(crate) fn start(random: &mut Random) -> WorkspaceDefinition {
     let mut model = WorkspaceDefinition::new("main".into(), vec![empty("main")]).unwrap();
     for _ in 0..1 + random.next(7) {
         let id = format!("w{:04}", random.next(10_000));

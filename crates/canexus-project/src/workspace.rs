@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use serde::Deserialize;
 use toml::{Table, Value};
 
+use crate::places::{self, Place, StoredPlace};
 use crate::{definition::quote, LoadError};
 
 /// Version of the optional project workspace section.
@@ -17,7 +19,7 @@ const MAX_NODES: usize = 512;
 const MAX_DEPTH: usize = 16;
 /// Includes the line breaks and indentation of `widget_payload`.
 const MAX_CONFIG_BYTES: usize = 24_576;
-const MAX_TOTAL_CONFIG_BYTES: usize = 262_144;
+pub(crate) const MAX_TOTAL_CONFIG_BYTES: usize = 262_144;
 
 /// A registered widget instance. Unknown widget kinds remain portable data.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -260,22 +262,40 @@ impl WorkspaceDefinition {
     #[must_use]
     pub fn same_portable_layout(&self, other: &Self) -> bool {
         self.pages.len() == other.pages.len()
-            && self.pages.iter().zip(&other.pages).all(|(a, b)| {
-                let mut a = a.clone();
-                let mut b = b.clone();
-                clear_tab_selection(&mut a);
-                clear_tab_selection(&mut b);
-                name_nodes_by_position(&mut a);
-                name_nodes_by_position(&mut b);
-                a.widgets.sort_by(|a, b| a.id.cmp(&b.id));
-                b.widgets.sort_by(|a, b| a.id.cmp(&b.id));
-                a == b
-            })
+            && self
+                .pages
+                .iter()
+                .zip(&other.pages)
+                .all(|(a, b)| portable(a) == portable(b))
     }
 }
 
+/// A page without what files do not hold: tab selection, node names, and the
+/// order of the widgets.
+pub(crate) fn portable(page: &WorkspacePage) -> WorkspacePage {
+    let mut page = page.clone();
+    clear_tab_selection(&mut page);
+    name_nodes_by_position(&mut page);
+    page.widgets.sort_by(|a, b| a.id.cmp(&b.id));
+    page
+}
+
+/// Whether two pages show the same widgets at the same places.
+pub(crate) fn same_layout(a: &WorkspacePage, b: &WorkspacePage) -> bool {
+    let layout = |page: &WorkspacePage| {
+        let mut page = portable(page);
+        let widgets = std::mem::take(&mut page.widgets);
+        let ids: Vec<String> = widgets.into_iter().map(|widget| widget.id).collect();
+        page.id.clear();
+        page.name.clear();
+        page.floating = false;
+        (ids, page)
+    };
+    layout(a) == layout(b)
+}
+
 /// Normalizes transient tab selection for portable storage.
-pub(crate) fn clear_tab_selection(page: &mut WorkspacePage) {
+fn clear_tab_selection(page: &mut WorkspacePage) {
     for node in &mut page.nodes {
         if let DockNode::Tabs { active, .. } = node {
             *active = 0;
@@ -364,100 +384,54 @@ fn configuration_field(out: &mut String, text: &str) {
     out.push_str("\"\"\"\n");
 }
 
-pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> String {
-    let mut output = String::new();
-    let out = &mut output;
-    let _ = writeln!(out, "schema_version = {WORKSPACE_SCHEMA_VERSION}");
-    if let Some(order) = order {
+/// Properties of a page that no widget holds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PageHead {
+    pub(crate) name: String,
+    pub(crate) floating: bool,
+    pub(crate) order: Option<i64>,
+}
+
+pub(crate) fn write_page_toml(head: &PageHead) -> String {
+    let mut out = format!("schema_version = {WORKSPACE_SCHEMA_VERSION}\n");
+    string_field(&mut out, "name", &head.name);
+    if let Some(order) = head.order {
         let _ = writeln!(out, "order = {order}");
     }
-    out.push_str("\n[page]\n");
-    string_field(out, "id", &page.id);
-    string_field(out, "name", &page.name);
-    let _ = writeln!(out, "floating = {}", page.floating);
-    if let Some(root) = &page.root {
-        string_field(out, "root", root);
+    if head.floating {
+        out.push_str("floating = true\n");
     }
-    if !page.minimized.is_empty() {
-        out.push_str("minimized = [");
-        for (index, widget) in page.minimized.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            quote(out, widget);
-        }
-        out.push_str("]\n");
+    out
+}
+
+pub(crate) fn write_widget_toml(widget: &WidgetInstance, place: &Place) -> String {
+    let mut output = format!("schema_version = {WORKSPACE_SCHEMA_VERSION}\n");
+    let out = &mut output;
+    string_field(out, "id", &widget.id);
+    string_field(out, "type", &widget.kind);
+    string_field(out, "title", &widget.title);
+    let version = widget.configuration_version;
+    let _ = writeln!(out, "configuration_version = {version}");
+    configuration_field(out, &widget.configuration);
+    if *place == places::first() {
+        return output;
     }
-    for anchor in &page.anchors {
-        out.push_str("\n[[page.anchors]]\n");
-        string_field(out, "id", &anchor.widget);
-        string_field(out, "peer", &anchor.peer);
-        if let Some(split) = anchor.split {
-            string_field(
-                out,
-                "axis",
-                match split.axis {
-                    DockAxis::Horizontal => "horizontal",
-                    DockAxis::Vertical => "vertical",
-                },
-            );
-            let _ = writeln!(out, "ratio_per_mille = {}", split.ratio_per_mille);
-            let _ = writeln!(out, "first = {}", split.first);
-        }
+    out.push_str("\n[place]\n");
+    if let Some(beside) = &place.beside {
+        string_field(out, "beside", beside);
+        string_field(out, "side", place.side.name());
     }
-    for widget in &page.widgets {
-        out.push_str("\n[[page.widgets]]\n");
-        string_field(out, "id", &widget.id);
-        string_field(out, "type", &widget.kind);
-        string_field(out, "title", &widget.title);
-        let _ = writeln!(
-            out,
-            "configuration_version = {}",
-            widget.configuration_version
-        );
-        configuration_field(out, &widget.configuration);
+    if place.share != 0 {
+        let _ = writeln!(out, "share = {}", place.share);
     }
-    for node in &page.nodes {
-        out.push_str("\n[[page.nodes]]\n");
-        string_field(out, "id", node.id());
-        match node {
-            DockNode::Tabs { widgets, .. } => {
-                string_field(out, "kind", "tabs");
-                out.push_str("widgets = [");
-                for (index, widget) in widgets.iter().enumerate() {
-                    if index != 0 {
-                        out.push_str(", ");
-                    }
-                    quote(out, widget);
-                }
-                out.push_str("]\n");
-            }
-            DockNode::Split {
-                axis,
-                ratio_per_mille,
-                first,
-                second,
-                ..
-            } => {
-                string_field(out, "kind", "split");
-                string_field(
-                    out,
-                    "axis",
-                    match axis {
-                        DockAxis::Horizontal => "horizontal",
-                        DockAxis::Vertical => "vertical",
-                    },
-                );
-                let _ = writeln!(out, "ratio_per_mille = {ratio_per_mille}");
-                string_field(out, "first", first);
-                string_field(out, "second", second);
-            }
-        }
+    if place.order != 0 {
+        let _ = writeln!(out, "order = {}", place.order);
     }
-    for group in &page.floating_groups {
-        out.push_str("\n[[page.floating_groups]]\n");
-        string_field(out, "root", &group.root);
-        let _ = writeln!(out, "width = {}\nheight = {}", group.width, group.height);
+    if let Some([width, height]) = place.window {
+        let _ = writeln!(out, "window = [{width}, {height}]");
+    }
+    if place.minimized {
+        out.push_str("minimized = true\n");
     }
     output
 }
@@ -561,14 +535,20 @@ fn visit<'a>(
     Ok(())
 }
 
-fn table<'a>(value: &'a Value, keys: &[&str]) -> Result<&'a Table, LoadError> {
-    let table = value
-        .as_table()
-        .ok_or_else(|| invalid("expected workspace table"))?;
-    if let Some(key) = table.keys().find(|key| !keys.contains(&key.as_str())) {
-        return Err(invalid(format!("unsupported workspace key: {key}")));
+/// Refuses keys and versions that this program does not know.
+fn check(table: &Table, keys: &[&str]) -> Result<(), LoadError> {
+    if table.get("schema_version").and_then(Value::as_integer)
+        != Some(i64::from(WORKSPACE_SCHEMA_VERSION))
+    {
+        return Err(invalid("unsupported page schema version"));
     }
-    Ok(table)
+    match table
+        .keys()
+        .find(|key| *key != "schema_version" && !keys.contains(&key.as_str()))
+    {
+        Some(key) => Err(invalid(format!("unsupported key: {key}"))),
+        None => Ok(()),
+    }
 }
 
 fn string(table: &Table, key: &str) -> Result<String, LoadError> {
@@ -591,174 +571,48 @@ fn integer<T: TryFrom<i64>>(table: &Table, key: &str) -> Result<T, LoadError> {
         .ok_or_else(|| invalid(format!("missing or invalid integer: {key}")))
 }
 
-fn array<'a>(table: &'a Table, key: &str, max: usize) -> Result<&'a [Value], LoadError> {
-    match table.get(key) {
-        None => Ok(&[]),
-        Some(Value::Array(values)) if values.len() <= max => Ok(values),
-        _ => Err(invalid(format!("invalid or oversized array: {key}"))),
-    }
+pub(crate) fn parse_page(table: &Table) -> Result<PageHead, LoadError> {
+    check(table, &["name", "order", "floating"])?;
+    Ok(PageHead {
+        name: string(table, "name")?,
+        floating: match table.get("floating") {
+            None => false,
+            Some(Value::Boolean(value)) => *value,
+            _ => return Err(invalid("floating must be a boolean")),
+        },
+        order: table
+            .get("order")
+            .map(|_| integer(table, "order"))
+            .transpose()?,
+    })
 }
 
-fn parse_widget(value: &Value) -> Result<WidgetInstance, LoadError> {
-    let t = table(
-        value,
-        &[
-            "id",
-            "type",
-            "title",
-            "configuration_version",
-            "configuration",
-        ],
-    )?;
-    Ok(WidgetInstance {
-        id: string(t, "id")?,
-        kind: string(t, "type")?,
-        title: string(t, "title")?,
-        configuration_version: integer(t, "configuration_version")?,
+pub(crate) fn parse_widget(table: &Table) -> Result<(WidgetInstance, Place), LoadError> {
+    let keys = [
+        "id",
+        "type",
+        "title",
+        "configuration_version",
+        "configuration",
+        "place",
+    ];
+    check(table, &keys)?;
+    let widget = WidgetInstance {
+        id: string(table, "id")?,
+        kind: string(table, "type")?,
+        title: string(table, "title")?,
+        configuration_version: integer(table, "configuration_version")?,
         // A checkout with Windows line endings has the same configuration.
-        configuration: optional_string(t, "configuration")?
+        configuration: optional_string(table, "configuration")?
             .unwrap_or_default()
             .replace("\r\n", "\n"),
-    })
-}
-
-fn parse_node(value: &Value) -> Result<DockNode, LoadError> {
-    let kind = value
-        .as_table()
-        .and_then(|t| t.get("kind"))
-        .and_then(Value::as_str);
-    match kind {
-        Some("tabs") => {
-            let t = table(value, &["id", "kind", "widgets", "active"])?;
-            let widgets = array(t, "widgets", MAX_WORKSPACE_WIDGETS)?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| invalid("tab widget ID must be a string"))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(DockNode::Tabs {
-                id: string(t, "id")?,
-                widgets,
-                active: if t.contains_key("active") {
-                    integer(t, "active")?
-                } else {
-                    0
-                },
-            })
-        }
-        Some("split") => {
-            let t = table(
-                value,
-                &["id", "kind", "axis", "ratio_per_mille", "first", "second"],
-            )?;
-            let axis = match string(t, "axis")?.as_str() {
-                "horizontal" => DockAxis::Horizontal,
-                "vertical" => DockAxis::Vertical,
-                _ => return Err(invalid("unknown split axis")),
-            };
-            Ok(DockNode::Split {
-                id: string(t, "id")?,
-                axis,
-                ratio_per_mille: integer(t, "ratio_per_mille")?,
-                first: string(t, "first")?,
-                second: string(t, "second")?,
-            })
-        }
-        _ => Err(invalid("unknown dock node kind")),
-    }
-}
-
-fn parse_anchor(value: &Value) -> Result<RestoreAnchor, LoadError> {
-    let t = table(value, &["id", "peer", "axis", "ratio_per_mille", "first"])?;
-    let split = match t.get("axis") {
-        None => None,
-        Some(_) => Some(DockSplit {
-            axis: match string(t, "axis")?.as_str() {
-                "horizontal" => DockAxis::Horizontal,
-                "vertical" => DockAxis::Vertical,
-                _ => return Err(invalid("anchor axis must be horizontal or vertical")),
-            },
-            ratio_per_mille: integer(t, "ratio_per_mille")?,
-            first: match t.get("first") {
-                Some(Value::Boolean(first)) => *first,
-                _ => return Err(invalid("anchor first must be a boolean")),
-            },
-        }),
     };
-    if split.is_none() && (t.contains_key("ratio_per_mille") || t.contains_key("first")) {
-        return Err(invalid("anchor split fields require an axis"));
-    }
-    Ok(RestoreAnchor {
-        widget: string(t, "id")?,
-        peer: string(t, "peer")?,
-        split,
-    })
-}
-
-fn parse_group(value: &Value) -> Result<FloatingGroup, LoadError> {
-    let t = table(value, &["root", "width", "height"])?;
-    Ok(FloatingGroup {
-        root: string(t, "root")?,
-        width: integer(t, "width")?,
-        height: integer(t, "height")?,
-    })
-}
-
-pub(crate) fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
-    let t = table(
-        value,
-        &[
-            "id",
-            "name",
-            "floating",
-            "root",
-            "widgets",
-            "nodes",
-            "floating_groups",
-            "minimized",
-            "anchors",
-        ],
-    )?;
-    let floating = match t.get("floating") {
-        None => false,
-        Some(Value::Boolean(value)) => *value,
-        _ => return Err(invalid("page floating must be a boolean")),
+    let place = match table.get("place") {
+        None => places::first(),
+        Some(place) => StoredPlace::deserialize(place.clone())
+            .map_err(|error| invalid(error.message()))?
+            .into_place()
+            .map_err(invalid)?,
     };
-    Ok(WorkspacePage {
-        id: string(t, "id")?,
-        name: string(t, "name")?,
-        floating,
-        root: optional_string(t, "root")?,
-        minimized: match t.get("minimized") {
-            None => Vec::new(),
-            Some(Value::Array(values)) if values.len() <= MAX_WORKSPACE_WIDGETS => values
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| invalid("minimized entries must be widget IDs"))
-                })
-                .collect::<Result<_, _>>()?,
-            _ => return Err(invalid("page minimized must be a bounded array")),
-        },
-        anchors: array(t, "anchors", MAX_WORKSPACE_WIDGETS)?
-            .iter()
-            .map(parse_anchor)
-            .collect::<Result<_, _>>()?,
-        widgets: array(t, "widgets", MAX_WORKSPACE_WIDGETS)?
-            .iter()
-            .map(parse_widget)
-            .collect::<Result<_, _>>()?,
-        nodes: array(t, "nodes", MAX_NODES)?
-            .iter()
-            .map(parse_node)
-            .collect::<Result<_, _>>()?,
-        floating_groups: array(t, "floating_groups", MAX_WORKSPACE_WIDGETS)?
-            .iter()
-            .map(parse_group)
-            .collect::<Result<_, _>>()?,
-    })
+    Ok((widget, place))
 }

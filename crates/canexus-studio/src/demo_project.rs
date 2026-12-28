@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Project-relative path and content of every bundled file.
-pub(crate) const FILES: [(&str, &[u8]); 7] = [
+pub(crate) const FILES: [(&str, &[u8]); 14] = [
     (
         "canexus.toml",
         include_bytes!("../assets/demo-project/canexus.toml"),
@@ -28,19 +28,47 @@ pub(crate) const FILES: [(&str, &[u8]); 7] = [
     ),
     ("firmware/demo_ecu.elf", crate::virtual_xcp::DEMO_ELF),
     (
-        "canexus/pages/main.toml",
-        include_bytes!("../assets/demo-project/canexus/pages/main.toml"),
+        "canexus/pages/main/page.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/main/page.toml"),
     ),
     (
-        "canexus/pages/xcp.toml",
-        include_bytes!("../assets/demo-project/canexus/pages/xcp.toml"),
+        "canexus/pages/main/signals-b5cc8c5b.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/main/signals-b5cc8c5b.toml"),
+    ),
+    (
+        "canexus/pages/main/trace-3a22587e.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/main/trace-3a22587e.toml"),
+    ),
+    (
+        "canexus/pages/xcp/graphics-0b7f4d2e.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/graphics-0b7f4d2e.toml"),
+    ),
+    (
+        "canexus/pages/xcp/numeric-7c3e9a15.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/numeric-7c3e9a15.toml"),
+    ),
+    (
+        "canexus/pages/xcp/page.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/page.toml"),
+    ),
+    (
+        "canexus/pages/xcp/xcp-array-3f61c8d2.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/xcp-array-3f61c8d2.toml"),
+    ),
+    (
+        "canexus/pages/xcp/xcp-calibration-e2a47c58.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/xcp-calibration-e2a47c58.toml"),
+    ),
+    (
+        "canexus/pages/xcp/xcp-symbols-5149205b.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp/xcp-symbols-5149205b.toml"),
     ),
 ];
 
 /// Version of the bundled demo content. A new version uses a new folder, so
 /// an older demo (with edits the user may want to keep) is never overwritten
 /// and never mixed with firmware the simulated ECU no longer serves.
-const DEMO_VERSION: u32 = 10;
+const DEMO_VERSION: u32 = 11;
 
 /// Default location: `<state dir>/demo-project-v<version>`.
 pub(crate) fn default_dir() -> Option<PathBuf> {
@@ -66,10 +94,17 @@ pub(crate) fn is_outdated(project_file: &Path) -> bool {
 
 /// Writes missing demo files below `dir` and returns its `canexus.toml`.
 ///
-/// Existing files are never overwritten, so edits and saved pages survive;
-/// delete the folder to restore the bundled state.
+/// Existing files are never overwritten, so edits and saved pages survive.
+/// A deleted page or widget stays deleted; delete the folder to restore the
+/// bundled state.
 pub(crate) fn materialize(dir: &Path) -> io::Result<PathBuf> {
-    for (relative, content) in FILES {
+    let manifest = dir.join(FILES[0].0);
+    let exists = manifest.exists();
+    // The manifest comes last: once it is there, the pages are complete.
+    for (relative, content) in FILES.into_iter().rev() {
+        if exists && relative.starts_with("canexus/pages/") {
+            continue;
+        }
         let path = dir.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -84,7 +119,7 @@ pub(crate) fn materialize(dir: &Path) -> io::Result<PathBuf> {
             Err(error) => return Err(error),
         }
     }
-    Ok(dir.join("canexus.toml"))
+    Ok(manifest)
 }
 
 /// Materializes the demo project off the GUI thread.
@@ -155,6 +190,13 @@ mod tests {
         fs::write(dir.join("demo-vehicle.dbc"), "edited").unwrap();
         materialize(&dir).unwrap();
         assert_eq!(fs::read(dir.join("demo-vehicle.dbc")).unwrap(), b"edited");
+        // A deleted widget does not come back, a missing firmware does.
+        let widget = dir.join("canexus/pages/xcp/numeric-7c3e9a15.toml");
+        fs::remove_file(&widget).unwrap();
+        fs::remove_file(dir.join("firmware/demo_ecu.elf")).unwrap();
+        materialize(&dir).unwrap();
+        assert!(!widget.exists());
+        assert!(dir.join("firmware/demo_ecu.elf").exists());
         let ecus = canexus_project::xcp_ecu::ecu_definitions(&project.objects);
         let [Ok(ecu)] = ecus.as_slice() else {
             panic!("one discovered demo ECU expected: {ecus:?}");

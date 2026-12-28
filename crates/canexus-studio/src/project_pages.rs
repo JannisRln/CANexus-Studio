@@ -4863,7 +4863,9 @@ mod tests {
         let model = WorkspaceDefinition::new("analysis".into(), vec![page]).unwrap();
         let mut editor = canexus_project::WorkspaceEdit::open(&file).unwrap();
         editor.save(Some(&model)).unwrap();
-        let page_file = directory.path().join("canexus/pages/analysis.toml");
+        let page_file = directory
+            .path()
+            .join("canexus/pages/analysis/trace-trace-a.toml");
         let original = std::fs::read(&page_file).unwrap();
 
         let (loaded, mut editor) = canexus_project::WorkspaceEdit::open_project(&file).unwrap();
@@ -4905,7 +4907,10 @@ mod tests {
         let report = editor.save_project(&draft).unwrap();
         assert!(report.is_complete());
         assert_eq!(report.files.len(), 1);
-        assert_eq!(report.files[0].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(
+            report.files[0].relative_path,
+            "canexus/pages/analysis/trace-trace-a.toml"
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
     }
 

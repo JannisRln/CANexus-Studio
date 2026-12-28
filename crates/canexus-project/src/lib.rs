@@ -24,7 +24,6 @@ pub mod interactive_generator_binding;
 #[cfg(any(test, feature = "merge-test"))]
 pub mod merge_test;
 pub mod objects;
-mod page_order;
 mod page_storage;
 mod parse;
 mod personal;
@@ -486,12 +485,14 @@ fn open_with_store(
     text: &str,
 ) -> Result<(LoadedProject, page_storage::PageStore), LoadError> {
     let instance = ProjectInstance::new(project_file)?;
-    let (mut definition, diagnostics) = bounded_definition(text)?;
+    let (mut definition, mut diagnostics) = bounded_definition(text)?;
     let pages = page_storage::PageStore::scan(
         project_file,
         definition.discovery.roots(discovery::Kind::Pages),
     )?;
-    definition.workspace = pages.model()?;
+    let (workspace, problems) = pages.open()?;
+    definition.workspace = workspace;
+    diagnostics.extend(problems);
     Ok((
         resolve_definition(instance, definition, diagnostics)?,
         pages,

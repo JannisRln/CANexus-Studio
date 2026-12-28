@@ -8,7 +8,7 @@ Only root `canexus.toml` is mandatory. A project may contain only a manifest and
 
 | Kind | Default directory | File granularity |
 |---|---|---|
-| pages | canexus/pages | one named page (ADR-014) |
+| pages | canexus/pages | one named page as a folder with one file per widget (ADR-014, ADR-015) |
 | ecus | canexus/ecus | one logical ECU |
 | symbols | canexus/symbols | one freely partitioned alias group |
 | metadata | canexus/metadata | one freely partitioned metadata group |

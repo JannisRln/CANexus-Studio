@@ -763,11 +763,18 @@ fn a_reopened_project_keeps_its_rows_and_sends_nothing() {
     let mut bench = bench.reopen();
     assert_eq!(bench.widgets(), std::slice::from_ref(&widget));
     assert_eq!(bench.saved_config(&widget), config);
-    let page = bench.directory.path().join("canexus/pages/test.toml");
-    let text = std::fs::read_to_string(&page).unwrap();
+    let page = bench.directory.path().join("canexus/pages/test");
+    let text = || -> std::collections::BTreeMap<_, _> {
+        let files = std::fs::read_dir(&page).unwrap();
+        files
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+            .collect()
+    };
+    let before = text();
     bench.capture();
     bench.files.save(Some(bench.pages.model())).unwrap();
-    assert_eq!(std::fs::read_to_string(&page).unwrap(), text, "no-op save");
+    assert_eq!(text(), before, "no-op save");
 
     bench.start_measurement();
     bench.frame(&widget, Vec::new());

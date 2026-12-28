@@ -16,7 +16,7 @@ Omit `[discovery]` for the defaults. Each directory is scanned directly for regu
 
 | Kind | Default directory | Contents |
 | --- | --- | --- |
-| pages | canexus/pages | [Existing named page schema](DEV-029-modular-page-storage.md) |
+| pages | canexus/pages | [Named pages](DEV-029-modular-page-storage.md#page-as-a-folder-2026-12-28), one folder each |
 | ecus | canexus/ecus | One logical ECU with optional `elf` and `a2l` resource expressions |
 | symbols | canexus/symbols | An ECU and an `[aliases]` table mapping aliases to symbolic paths |
 | metadata | canexus/metadata | An ECU and a `[metadata]` table with one subtable per symbolic path |

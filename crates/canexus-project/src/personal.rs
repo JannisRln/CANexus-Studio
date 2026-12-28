@@ -438,4 +438,4 @@ fn set_layout(page: &mut WorkspacePage, all: &Places) {
 
 #[cfg(test)]
 #[path = "personal_tests.rs"]
-mod tests;
+pub(crate) mod tests;
