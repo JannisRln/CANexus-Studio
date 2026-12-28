@@ -576,6 +576,67 @@ class EventDecoratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 registry.on_canopen_state(node=wrong)
 
+    def test_pdo_handlers_get_the_values_of_their_objects(self):
+        def described(node, index, channel):
+            return {"node": node, "index": index, "pdo": "TPDO1", "channel": channel}
+
+        # Two objects of node 5 share a frame; node 6 has the same identifier
+        # on the other channel.
+        layout = [["CAN1", 0x185, False, 0, 0, described(5, 0x2000, "CAN1")],
+                  ["CAN1", 0x185, False, 0, 1, described(5, 0x2001, "CAN1")],
+                  ["CAN2", 0x185, False, 0, 0, described(6, 0x2000, "CAN2")]]
+        asked = []
+
+        def watch(selection, channel, first):
+            asked.append((selection["node"], channel, first))
+            return [entry for entry in layout if channel in (None, entry[0])
+                    and all(value in (None, entry[5].get(name))
+                            for name, value in selection.items())]
+
+        def carrier(channel, **values):
+            return {**frame(0x185), "logical_channel": channel, "timestamp_ns": 7, **values}
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            self.assertIsNone(options["on_signal"])
+            options["on_frame"](carrier("CAN1", pdo=[[0, [-2, None]]]))
+            options["on_frame"](carrier("CAN2", pdo=[[0, [9]]]))
+            # Not in the format of a PDO: no value and no event.
+            options["on_frame"](carrier("CAN2"))
+
+        registry, _, namespace = registry_with(None)
+        namespace["run_can_channels"] = consume
+        registry._list_channels = lambda: [{"name": "CAN1"}, {"name": "CAN2"}]
+        registry._watch_objects = watch
+        seen = []
+        registry.on_canopen_pdo(index=0x2000)(
+            lambda sample: seen.append((sample["node"], sample["value"], sample["direction"])))
+        registry.on_canopen_pdo(node=5, channel="CAN1")(
+            lambda sample: seen.append((hex(sample["index"]), sample["value"])))
+        registry.on_message(can_id=0x185, channel="CAN2")(
+            lambda received: seen.append("pdo" in received))
+        registry.run()
+        self.assertEqual(asked, [(None, None, True), (5, "CAN1", False)])
+        self.assertEqual(seen, [(5, -2, "rx"), ("0x2000", -2), ("0x2001", None),
+                                (6, 9, "rx"), False, False])
+        for wrong in ({"node": 128}, {"index": -1}, {"subindex": 256}, {"channel": ""}):
+            with self.assertRaises(ValueError):
+                registry.on_canopen_pdo(**wrong)
+
+    def test_a_pdo_handler_on_a_single_channel_needs_no_names(self):
+        entry = ["CAN1", 0x185, False, 3, 0, {"node": 5}]
+        seen = []
+
+        def consume(**options):
+            self.assertIsNone(options["channel"])
+            options["on_frame"]({**frame(0x185), "timestamp_ns": 1, "pdo": [[3, [4]]]})
+
+        registry, _, _ = registry_with(consume)
+        registry._watch_objects = lambda selection, channel, first: [entry]
+        registry.on_canopen_pdo()(seen.append)
+        registry.run()
+        self.assertEqual(seen, [{"node": 5, "value": 4, "direction": "rx", "timestamp_ns": 1}])
+
     def test_handlers_without_channel_observe_every_channel(self):
         calls = []
 

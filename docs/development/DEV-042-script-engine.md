@@ -734,7 +734,31 @@ def heartbeat_time(transfer):
   client aborts. Transfers with lost frames give none.
 - Only the default SDO connection (580h and 600h plus node) is observed.
 - Frames CANexus sends itself count too and have `direction` `tx`; for an SDO
-  transfer that is the direction of the request. PDO values give no events yet.
+  transfer that is the direction of the request.
+
+**Values of a PDO.** The EDS or DCF assigned to a node in the CANopen Network
+Explorer gives the layout:
+
+```python
+@canexus.on_canopen_pdo(node=5, index=0x6041)
+def statusword(sample):
+    canexus.write(f"{sample['name']}: {sample['value']}")
+```
+
+- The handler is called for each frame that carries the object, received or sent.
+  `node`, `index`, `subindex` and `channel` select; what is left out matches
+  everything. `pdo` names the PDO, such as `TPDO1`; an object in two PDOs gives
+  events for both.
+- `value` is a number or a truth value as the description declares it. It is
+  `None` if the length of the frame or its contents do not fit the description.
+- The values come with the CAN frames of the script and are lost only together
+  with them; `run(on_loss=...)` reports that, as for `on_message`.
+- Without an assigned description of such an object the script stops with
+  `unknown_object`. A script that starts with the measurement waits until the
+  descriptions are read; a description assigned later counts from the next start of
+  the script. Objects a PDO is mapped to at run time are not followed.
+- All objects of one CAN identifier together are limited to 64 values and 16 PDOs
+  (`too_many_objects`).
 
 **Resource use.** The Script Manager shows CPU and memory of every running
 script, read every two seconds. A script is its Python process with the

@@ -1065,7 +1065,8 @@ impl ScriptUi {
             .iter()
             .filter_map(|row| row.run.as_ref())
             .any(|run| run.stopped() && run.busy());
-        if loading || ending || self.saving_references {
+        // Handlers for PDO values need the device descriptions.
+        if loading || ending || self.channels.loading || self.saving_references {
             ctx.request_repaint_after(TICK);
             return;
         }
@@ -2442,6 +2443,7 @@ requests = [[3, 0x22, 0xF1, 0x90], [2, 0x27, 0x01], [3, 0x22, 0x12, 0x34]]
 # A CANopen node; its emergency comes before the bus is known as CANopen.
 node = [(0x705, [0]), (0x085, [0x10, 0x42, 9, 1, 2, 3, 4, 5]), (0x705, [5]), (0x705, [5]),
         (0x605, [0x40, 0x18, 0x10, 1, 0, 0, 0, 0]), (0x585, [0x43, 0x18, 0x10, 1, 0x4F, 1, 0, 0]),
+        (0x185, [0xFE, 0xFF]), (0x185, [1]),
         (0x605, [0x2B, 0x17, 0x10, 0, 0xF4, 1, 0, 0]), (0x585, [0x80, 0x17, 0x10, 0, 2, 0, 1, 6])]
 
 @canexus.on_timer(interval_ms=200)
@@ -2468,6 +2470,11 @@ def emergency(event):
 def vendor(transfer):
     assert transfer["abort"] is None and transfer["duration_ns"] >= 0, transfer
     canexus.write(f"{transfer['operation']} vendor {int.from_bytes(transfer['data'], 'little'):X}")
+
+@canexus.on_canopen_pdo(node=5, index=0x2000)
+def speed(sample):
+    assert sample["subindex"] == 0 and sample["direction"] == "tx", sample
+    canexus.write(f"{sample['pdo']} {sample['name']} {sample['value']} on {sample['channel']}")
 
 @canexus.on_canopen_sdo(channel="Chassis")
 def refused_transfer(transfer):
@@ -2543,8 +2550,18 @@ canexus.run()
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
         ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        // TPDO1 of node 5 on Chassis carries the object 2000h, `Speed`.
+        let devices = crate::canopen_sources::tests::project();
+        let device = crate::canopen_description::binding::DeviceBinding {
+            channel: 1,
+            node: 5,
+            path: "drive.eds".into(),
+        };
+        let mut loader = crate::canopen_sources::CanopenSources::default();
+        crate::canopen_sources::tests::finish(&mut loader, devices.path(), &[device]);
         ui.set_channels(ScriptChannels {
             logical: project.definition.channels.keys().cloned().collect(),
+            pdos: loader.loaded(),
             ..ScriptChannels::default()
         });
         let manager =
@@ -2590,6 +2607,8 @@ canexus.run()
             "7DF answered by 7E8",
             "7E3 ReadDataByIdentifier 22f190 stays open",
             "read vendor 14F",
+            "TPDO1 Speed -2 on Chassis",
+            "TPDO1 Speed None on Chassis",
             "write 1017: Write of read-only object (node)",
             "node 5: None to boot_up",
             "4210 Device temperature 0102030405 Chassis",

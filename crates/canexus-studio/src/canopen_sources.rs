@@ -35,6 +35,7 @@ pub(crate) struct CanopenSources {
     wanted: Option<(PathBuf, Vec<DeviceBinding>)>,
     job: Option<Receiver<Loaded>>,
     refresh: bool,
+    loaded: FrameSources,
 }
 
 impl CanopenSources {
@@ -47,13 +48,24 @@ impl CanopenSources {
         self.job.is_some()
     }
 
+    /// The sources loaded last.
+    pub(crate) fn loaded(&self) -> FrameSources {
+        Arc::clone(&self.loaded)
+    }
+
     /// Starts loading when the assignments changed and returns a finished
     /// result once. A newer request discards an unfinished older one.
     pub(crate) fn update(
         &mut self,
         project: Option<&Path>,
-        mut bindings: Vec<DeviceBinding>,
+        bindings: Vec<DeviceBinding>,
     ) -> Option<Loaded> {
+        let loaded = self.poll(project, bindings)?;
+        self.loaded = Arc::clone(&loaded.sources);
+        Some(loaded)
+    }
+
+    fn poll(&mut self, project: Option<&Path>, mut bindings: Vec<DeviceBinding>) -> Option<Loaded> {
         bindings.sort_by(|a, b| (a.channel, a.node, &a.path).cmp(&(b.channel, b.node, &b.path)));
         bindings.dedup();
         let wanted = project
@@ -210,6 +222,7 @@ pub(crate) mod tests {
         let loaded = finish(&mut loader, dir.path(), &bindings);
         assert_eq!(loaded.sources.len(), 1);
         assert_eq!(loaded.sources[0].can_id().raw(), 0x185);
+        assert_eq!(loader.loaded().len(), 1);
         assert_eq!(loaded.notes.len(), 1, "{:?}", loaded.notes);
         assert!(loaded.notes[0].starts_with("missing.eds node 6"));
 
@@ -223,6 +236,7 @@ pub(crate) mod tests {
         // Closing the project retires the sources without another load.
         let closed = loader.update(None, Vec::new()).unwrap();
         assert!(closed.sources.is_empty() && closed.notes.is_empty());
+        assert!(loader.loaded().is_empty());
         assert!(loader.update(None, Vec::new()).is_none());
     }
 }

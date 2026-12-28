@@ -6,6 +6,7 @@ mod cyclic;
 mod data_transport;
 mod load;
 mod modules;
+mod pdo;
 mod status;
 mod transmit;
 pub(crate) mod values;
@@ -21,6 +22,7 @@ use crate::dbc::{
     DbcCatalog,
 };
 use crate::event::{ChannelId, EventDirection, Observed};
+use crate::measurement::frame_source::FrameSource;
 use crate::script_engine::{
     messages::{MessageQueue, ScriptMessage, ScriptMessageLevel, ScriptMessageStatus},
     preparation::{
@@ -438,6 +440,7 @@ impl Binding {
                     offset: 0,
                     last_poll: None,
                     wanted: false,
+                    pdos: Vec::new(),
                 }),
                 Err(_) => {
                     service.disconnect(client);
@@ -638,7 +641,7 @@ impl Binding {
             "generation": page.generation,
             "logical_channel": page.logical_channel,
             "frames": page.frames.iter().map(|frame| {
-                let mut value = can_json(frame);
+                let mut value = pdo::frame_json(&page.pdos, frame);
                 value["logical_channel"] = json!(page.logical_channel);
                 if let Some(dbc) = &page.dbc {
                     let (signals, omitted) = decode_signals(dbc, frame, query.selected);
@@ -758,6 +761,7 @@ impl Binding {
                 .saturating_sub(began.elapsed());
             if !frames.is_empty() || remaining.is_zero() {
                 let logical_channel = state.channel.name.clone();
+                let pdos = state.pdos.clone();
                 drop(events);
                 drop(service);
                 return Ok(ReceivedCanPage {
@@ -765,6 +769,7 @@ impl Binding {
                     logical_channel,
                     frames,
                     dbc,
+                    pdos,
                     overflow,
                     pending,
                 });
@@ -903,6 +908,7 @@ impl Binding {
                 pending_work |= pending != 0;
                 if !frames.is_empty() {
                     let logical_channel = state.channel.name.clone();
+                    let pdos = state.pdos.clone();
                     let selection = selections
                         .iter()
                         .find(|selection| selection.channel == logical_channel);
@@ -915,7 +921,7 @@ impl Binding {
                         "generation": session.generation().get(),
                         "logical_channel": logical_channel,
                         "frames": frames.iter().map(|frame| {
-                            let mut value = can_json(frame);
+                            let mut value = pdo::frame_json(&pdos, frame);
                             value["logical_channel"] = json!(logical_channel);
                             if let (Some(dbc), Some(selection)) = (&dbc, selection) {
                                 let (signals, omitted) =
@@ -1201,6 +1207,11 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.watch_value(params)
             }
+            "watch_canopen" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.watch_canopen(&params)
+            }
             "read_values" => {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
@@ -1333,6 +1344,8 @@ struct CanEvents {
     last_poll: Option<Instant>,
     // The script asked for this channel at least once.
     wanted: bool,
+    /// PDO layouts whose values the frames carry for the script.
+    pdos: Vec<Arc<dyn FrameSource>>,
 }
 
 // A waiting bridge may hold an Arc temporarily; detach explicitly so close
@@ -1357,6 +1370,7 @@ struct ReceivedCanPage {
     logical_channel: String,
     frames: Vec<Observed<CanFrame>>,
     dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
+    pdos: Vec<Arc<dyn FrameSource>>,
     overflow: u64,
     pending: u64,
 }

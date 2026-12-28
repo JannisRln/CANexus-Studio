@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-042 — PDO values for scripts (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `21f4c945`; PR opened with this change. Owned scope: `script_ipc/pdo.rs`, script SDK, `ScriptChannels` and `CanopenSources::loaded` in Studio. REQ-SCR-005, DEV-DEC-115.
+- Implemented: `canexus.on_canopen_pdo` calls a handler with each value of an object in a PDO, by the EDS or DCF assigned in the CANopen Network Explorer. The values come with the CAN frames of the script. Scripts that start with the measurement wait for the descriptions.
+- Tests: selection by node and object, several channels, a frame that does not fit, two PDOs with one identifier, limits; a real script in a virtual measurement with a loaded EDS.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3453 passed, 0 failed, 76 ignored; Python tests; script tests with real Python.
+- Remaining: writing values (REQ-SCR-010); events of a replay; resource profiles (REQ-SCR-040); real nodes; native Windows check.
+
 ## DEV-042 — SDO transfers for scripts (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4474d8c5`; PR opened with this change. Owned scope: `canexus-plugin-canopen/src/monitor` (`transactions.rs`, `changes.rs`), `script_modules.rs`, script SDK. REQ-SCR-005, DEV-DEC-114.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4474d8c5`; PR #621, merged as `21f4c945` with 15 of 15 checks passed on `d10780b3`, including both native desktop jobs. Owned scope: `canexus-plugin-canopen/src/monitor` (`transactions.rs`, `changes.rs`), `script_modules.rs`, script SDK. REQ-SCR-005, DEV-DEC-114.
 - Implemented: `canexus.on_canopen_sdo` reports every read and write through the default SDO connection of a node, of any client on the bus: object, contents, size, duration, or the abort with its reason and who sent it. Short, segmented and block transfers are followed.
 - Tests: all kinds of transfers, both operations, aborts by both sides, missing frames, block data that look like commands, long contents; a real script in a virtual measurement.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3450 passed, 0 failed, 76 ignored; script tests with real Python.

@@ -47,6 +47,9 @@ _ERROR_HINTS = {
     "ambiguous_value": "several ECUs or source files have a value of this name; "
                        "add ecu=... or file=... (see canexus.values())",
     "too_many_values": "a script can listen to at most 64 measured values",
+    "unknown_object": "no EDS or DCF assigned in the CANopen Network Explorer maps "
+                      "such an object to a PDO",
+    "too_many_objects": "too many objects match; add node=..., index=... or subindex=...",
     "cyclic_ended": "the cyclic message has ended; call send_cyclic again",
 }
 
@@ -663,6 +666,10 @@ def _signal_channels(key):
     return _call("signal_channels", {"can_id": can_id, "extended": extended, "name": name})
 
 
+def _mapped_objects(selection, channel, first):
+    return _call("watch_canopen", {**selection, "channel": channel, "first": first})["objects"]
+
+
 def _channel_params(channel):
     if channel is None:
         return {}
@@ -1149,7 +1156,8 @@ class _EventRegistry:
     observer = None
 
     def __init__(self, list_channels=None, find_signal=None, read_status=None,
-                 watch_values=None, read_values=None, read_modules=None):
+                 watch_values=None, read_values=None, read_modules=None,
+                 watch_objects=None):
         self._handlers = []
         self._running = False
         # Cyclic messages end with the script, so run() may only wait.
@@ -1161,6 +1169,7 @@ class _EventRegistry:
         self._watch_values = watch_values
         self._read_values = read_values
         self._read_modules = read_modules
+        self._watch_objects = watch_objects
 
     def _available(self):
         """Names of all measurement channels, or None if there is no choice."""
@@ -1317,10 +1326,17 @@ class _EventRegistry:
             (name, value) for name, value in wanted.items() if value is not None), None, None)
 
     def _on_canopen(self, kind, node, channel, **others):
-        if node is not None and (type(node) is not int or not 1 <= node <= 127):
-            raise ValueError("node must be 1..127")
+        self._check_object(node, **others)
         _channel_params(channel)
         return self._register_module(kind, {"node": node, "channel": channel, **others})
+
+    @staticmethod
+    def _check_object(node, index=None, subindex=None):
+        if node is not None and (type(node) is not int or not 1 <= node <= 127):
+            raise ValueError("node must be 1..127")
+        for number, limit in ((index, 0xFFFF), (subindex, 0xFF)):
+            if number is not None and (type(number) is not int or not 0 <= number <= limit):
+                raise ValueError("index must be 0..0xFFFF and subindex 0..0xFF")
 
     def on_canopen_state(self, *, node=None, channel=None):
         """Register a handler for boot-ups and state changes of CANopen nodes."""
@@ -1332,10 +1348,12 @@ class _EventRegistry:
 
     def on_canopen_sdo(self, *, node=None, index=None, subindex=None, channel=None):
         """Register a handler for SDO transfers that ended."""
-        for number, limit in ((index, 0xFFFF), (subindex, 0xFF)):
-            if number is not None and (type(number) is not int or not 0 <= number <= limit):
-                raise ValueError("index must be 0..0xFFFF and subindex 0..0xFF")
         return self._on_canopen("canopen_sdo", node, channel, index=index, subindex=subindex)
+
+    def on_canopen_pdo(self, *, node=None, index=None, subindex=None, channel=None):
+        """Register a handler for the values of objects in PDOs."""
+        self._check_object(node, index, subindex)
+        return self._register("pdo", channel, (node, index, subindex), None, None)
 
     def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
                            extended=False, direction="rx"):
@@ -1391,10 +1409,19 @@ class _EventRegistry:
         if channel is None and any(h[0] not in detached and h[1] is None for h in handlers):
             available = self._available()
 
-        def route(handler):
+        # Mapped objects of each PDO handler, by the frame that carries them.
+        mapped = {}
+
+        def route(position, handler):
             kind, name, key = handler[:3]
             if kind in detached:
                 return ()
+            if kind == "pdo":
+                mapped[position] = self._watch_objects(
+                    dict(zip(("node", "index", "subindex"), key)),
+                    name if name is not None else channel, not mapped)
+                if name is None and available is not None:
+                    return tuple(dict.fromkeys(entry[0] for entry in mapped[position]))
             if name is not None or available is None:
                 return (name,)
             if kind in ("signal", "change"):
@@ -1404,7 +1431,7 @@ class _EventRegistry:
                 return found
             return available
 
-        routes = tuple(route(handler) for handler in handlers)
+        routes = tuple(route(i, handler) for i, handler in enumerate(handlers))
         # Callback arguments follow the script, not the number of channels
         # the measurement happens to have.
         loss_by_channel = len(channels) > 1
@@ -1439,6 +1466,14 @@ class _EventRegistry:
         signal_handlers = {}
         for i, handler in enumerate(handlers):
             kind = handler[0]
+            if kind == "pdo":
+                carriers = {}
+                for name, can_id, extended, *place in mapped[i]:
+                    carriers.setdefault(identity(name, (can_id, extended)), []).append(place)
+                for key in carriers:
+                    frame_handlers.setdefault(key, []).append(i)
+                mapped[i] = carriers
+                continue
             index = frame_handlers if kind in ("message", "timeout") else signal_handlers
             for name in routes[i]:
                 index.setdefault(identity(name, handler[2]), []).append(i)
@@ -1479,6 +1514,7 @@ class _EventRegistry:
             key = identity(frame["logical_channel"] if multi else channel,
                            (frame["can_id"], frame["extended"]))
             direction = frame["direction"]
+            pdos = dict(frame.pop("pdo", ()))
             matches = [i for i in frame_handlers.get(key, ())
                        if handlers[i][3] in (None, direction)]
             if not matches:
@@ -1492,6 +1528,15 @@ class _EventRegistry:
                     return
                 if handlers[i][0] == "message":
                     self._invoke(handlers[i][5], frame)
+                elif handlers[i][0] == "pdo":
+                    for number, position, described in mapped[i][key]:
+                        if number not in pdos:
+                            continue  # Another frame format than the PDO.
+                        if stopped():
+                            return
+                        self._invoke(handlers[i][5], {
+                            **described, "value": pdos[number][position],
+                            "direction": direction, "timestamp_ns": frame["timestamp_ns"]})
 
         def dispatch_signal(signal, frame):
             key = identity(frame["logical_channel"] if multi else channel,
@@ -1763,7 +1808,7 @@ class _LoadObserver:
 
 
 _events = _EventRegistry(channels, _signal_channels, _status_changes,
-                         _watch_values, _read_values, _module_events)
+                         _watch_values, _read_values, _module_events, _mapped_objects)
 _load = _LoadObserver(_call)
 
 
@@ -1810,6 +1855,7 @@ sdk.on_uds_unanswered = _events.on_uds_unanswered
 sdk.on_canopen_state = _events.on_canopen_state
 sdk.on_canopen_emergency = _events.on_canopen_emergency
 sdk.on_canopen_sdo = _events.on_canopen_sdo
+sdk.on_canopen_pdo = _events.on_canopen_pdo
 sdk.on_message_timeout = _events.on_message_timeout
 sdk.run = _load.watch(_events.run)
 if not _offline:
