@@ -2887,7 +2887,12 @@ canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
                     sequence: index,
                 },
                 channel: frames[0].channel,
-                timestamp: crate::recording_fixtures::frame(16 * index + 8).timestamp,
+                // The last one comes after the last message.
+                timestamp: crate::recording_fixtures::frame(match index {
+                    1_199 => 20_500,
+                    _ => 16 * index + 8,
+                })
+                .timestamp,
                 direction: frames[0].direction,
                 value: CanBusEvent::StateChange {
                     state: if index % 2 == 0 {

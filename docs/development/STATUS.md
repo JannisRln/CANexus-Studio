@@ -1,8 +1,18 @@
 # Implementation status
 
+## DEV-041, DEV-042 — Bus errors during a replay (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `052a3dca`; PR opened with this change. Owned scope: `replay_bus.rs`, its use in `replay_triggers.rs` and `replay_scripts.rs`. REQ-TX-012, REQ-SCR-003, DEV-DEC-034, DEV-DEC-118.
+- Implemented: the trigger condition **Bus error** fires on the recorded error frames and controller states of a replay, if their time can be compared with the messages.
+- Fixed: states after the last message of a recording, such as a final bus-off, did not reach scripts (since #629).
+- Fixed: the Windows keyboard check gave the seven Tab steps to `Stop` 15 s during a capture, although the hosted runner needs about 2 s per step; it failed on main `3628b04a` (run 52317817810). `Start` and `Stop` now have the same 240 s as the other paths. The limit of 3 s per step is unchanged.
+- Tests: order, a second device clock, a jump, the end of a recording and of a range; triggers of a recording with error frames and a final bus-off; a real script gets 1200 changes, the last one after the last message.
+- Evidence (Linux, local): Clippy; 3471 workspace tests passed, 0 failed, 81 ignored; script tests with a real Python. Not checked: a recording of a real adapter, an MDF4 recording with calibrated bus events, native Windows use.
+- Remaining: DEV-041: bus errors with a real adapter, native GUI evidence. DEV-042: triggers from scripts; state-changing UDS services with their own consent (REQ-SCR-010); resource profiles (REQ-SCR-040).
+
 ## DEV-042 — Timer of `run()` on the time of a replay (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3628b04a`; PR opened with this change. Owned scope: `_explicit_replay` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3628b04a`; PR #630, merged as `052a3dca` with 14 of 14 checks passed on `6d1e34ee`, including both native desktop jobs. Owned scope: `_explicit_replay` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
 - Implemented: `run(on_timer=...)` follows the time of the recording like `@canexus.on_timer`, with frame, signal and batch callbacks, a signal cache or alone.
 - Tests: order with a batch and its frames, without messages, unchanged in a measurement; real scripts with a message callback, a signal callback and a cache get 199 calls of a 100 ms timer between the right messages at full speed.
 - Evidence (Linux, local): Clippy; 3470 workspace tests passed, 0 failed, 81 ignored; script tests with a real Python. Not checked: a recording of a real bus, native Windows use.

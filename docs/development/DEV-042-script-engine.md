@@ -836,8 +836,9 @@ is off at every start of the application, and a measurement takes precedence.
 - `on_channel_state` and `state` of `channels()` follow the recorded states of
   the CAN controllers, as far as their time can be compared with the messages:
   by the clock of the device or the saved calibration of an MDF4 recording.
-  Other states are not reported. After a jump a script gets only the state that
-  holds there.
+  Other states are not reported. States after the last message count too. An
+  open recording keeps its last 4096 bus events, including error frames. After a
+  jump a script gets only the state that holds there.
 - `on_recording` is not called. A request that is still open at the end of the
   recording is not reported as unanswered.
 - A script can read the first eight channels of a recording.

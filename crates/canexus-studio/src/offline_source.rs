@@ -1406,6 +1406,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.window.push_back(frame.observed);
             }
         }
+        if self.engine.state() == ReplayState::Finished {
+            if let Some(triggers) = &mut self.triggers {
+                triggers.finish();
+            }
+            if let Some(scripts) = &mut self.scripts {
+                scripts.finish();
+            }
+        }
         // Rates fall to zero on a silent bus. While due frames still wait, the
         // position is ahead of them and says nothing about silence.
         if next.is_some_and(|due| !due.is_zero()) {
@@ -1593,12 +1601,13 @@ impl OfflineSession {
             xcp_contexts,
         } = opened;
         let wall_hint = source.wall_hint();
-        let states = crate::replay_states::ReplayStates::new(
+        let mut bus = crate::replay_bus::ReplayBus::new(
             &bus_events,
             &bus_event_correlations,
             matches!(source, RecordingSource::Mdf4(_)),
         );
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
+        bus.set_span(player.first_ns, player.first_ns + player.duration_ns);
         player.bus_events = bus_events;
         player.bus_event_correlations = bus_event_correlations;
         if let Err(error) = player.set_xcp_contexts(xcp_contexts) {
@@ -1608,12 +1617,13 @@ impl OfflineSession {
         }
         player.set_signal_feed(signals)?;
         let signal_feed = player.signals.clone();
-        let (replay_triggers, triggers, triggers_enabled) =
+        let (mut replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
+        replay_triggers.set_bus(bus.clone());
         player.set_triggers(replay_triggers);
         let (mut replay_scripts, scripts, scripts_enabled) =
             crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
-        replay_scripts.set_states(states);
+        replay_scripts.set_bus(bus);
         player.set_scripts(replay_scripts);
         let timing = crate::msg_timing::TimingRequest::default();
         player.set_timing(timing.clone());
@@ -2252,6 +2262,87 @@ mod tests {
         assert_eq!(status.bookmarks.len(), 1);
         assert_eq!(status.bookmarks[0].sequence, Some(5));
         assert_eq!(status.engine.time_regressions, 0);
+    }
+
+    #[test]
+    fn recorded_bus_errors_fire_the_triggers_of_a_replay() {
+        use canexus_core::{
+            can::bus_event::{CanBusEvent, CanBusState, CanErrorKind},
+            ingest::BatchBudget,
+            recording::bus_events::BusEventRecorder,
+            trigger::{
+                BusCondition, BusEventMatch, Condition, TriggerAction, TriggerBuilder, TriggerId,
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 20, 1 << 20);
+        let recorder = BusEventRecorder::start(&set, &BatchBudget::new(1_048_576)).unwrap();
+        let error = CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Ack,
+        };
+        let bus_off = CanBusEvent::StateChange {
+            state: CanBusState::BusOff,
+            tec: 0,
+            rec: 0,
+        };
+        // Bus-off comes after the last frame at 19 ms.
+        for (sequence, (at, value)) in [(4, error), (12, error), (25, bus_off)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(recorder.try_submit(Observed {
+                id: canexus_core::event::RawEventId {
+                    source: SourceId::new(1),
+                    sequence: sequence as u64,
+                },
+                channel: frame(0).channel,
+                timestamp: frame(at).timestamp,
+                direction: frame(0).direction,
+                value,
+            }));
+        }
+        recorder.finish(Duration::from_secs(5)).unwrap();
+        let session = OfflineSession::start(open(&set).unwrap()).unwrap();
+        session.set_triggers_enabled(true);
+        let link = session.triggers.clone();
+        for (id, event) in [
+            (1, BusEventMatch::ErrorFrame),
+            (2, BusEventMatch::State(CanBusState::BusOff)),
+        ] {
+            let condition = Condition::Bus(BusCondition::new(event));
+            link.send(crate::trigger_host::TriggerCommand::Add {
+                config: TriggerBuilder::new(TriggerId(id), condition)
+                    .action(TriggerAction::bookmark("bus"))
+                    .build(),
+                enabled: true,
+            })
+            .unwrap();
+        }
+        let wait = |fires: [u64; 2]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = link.status();
+                let seen: Vec<_> = status.rows.iter().map(|row| row.stats.fires).collect();
+                if seen == fires {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{seen:?} instead of {fires:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait([0, 0]);
+        session.set_speed(Speed::Unbounded);
+        session.play();
+        wait([2, 1]);
+        // Only what comes after the new position.
+        session.seek(8_000_000);
+        session.play();
+        wait([1, 1]);
+        // The end of a range is not the end of the recording.
+        session.set_range(Some((0, 15_000_000)));
+        session.seek(0);
+        session.play();
+        wait([2, 0]);
     }
 
     #[test]
