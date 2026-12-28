@@ -826,8 +826,12 @@ is off at every start of the application, and a measurement takes precedence.
   then loses messages or events, which is reported as in a measurement.
 - After a seek or in a loop scripts keep running and the times jump back.
   Unfinished requests and the known node states are forgotten.
-  `on_timer` and `on_message_timeout` follow the clock of the computer, not the
-  recording.
+- `on_timer` and `on_message_timeout` follow the time of the recording, so they
+  run equally often at every speed. The time moves with the messages of all
+  channels: in a pause of the recording what is due runs with the next message.
+  A jump forward counts as a pause; after a jump back or in a loop the timers
+  start again. Between different channels the order is not fixed. Explicit
+  callbacks of `run(on_timer=...)` still follow the clock of the computer.
 - Channel states and the state of a recording are not replayed. A request that
   is still open at the end of the recording is not reported as unanswered.
 - A script can read the first eight channels of a recording.

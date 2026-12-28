@@ -89,6 +89,8 @@ struct Runtime {
     session: SessionHandle,
     status: Arc<ScriptStatus>,
     protocols: Protocols,
+    /// Time of the last frame.
+    last_ns: u64,
     /// What holds the replay: how far it was read and since when no further.
     holds: HashMap<Reader, (u64, Instant)>,
 }
@@ -110,7 +112,6 @@ struct Protocols {
     /// Gap-free number of the next frame; a loss skips one.
     next: u64,
     losses: u64,
-    last_ns: u64,
 }
 
 impl Protocols {
@@ -124,7 +125,6 @@ impl Protocols {
                 .map(|collector| collector.with_listener(uds_listener(status))),
             next: 0,
             losses: 0,
-            last_ns: 0,
         }
     }
 
@@ -141,7 +141,6 @@ impl Protocols {
     fn observe(&mut self, mut event: Observed<CanFrame>, timeline_ns: u64) {
         event.id.sequence = self.next;
         self.next += 1;
-        self.last_ns = timeline_ns;
         let events = std::slice::from_ref(&event);
         self.recognizer.observe(&self.networks, events);
         self.canopen.observe(&self.networks, events);
@@ -294,6 +293,7 @@ impl Runtime {
         let transmit = Arc::new(ScriptTxQueue::new(mpsc::sync_channel(1).0));
         transmit.close();
         let status = Arc::clone(&transmit.status);
+        status.restart_replay();
         let live = LiveService::new(&service, project, session, None)
             .with_scripts(ScriptPort {
                 channels: channels.iter().map(|&channel| (channel, None)).collect(),
@@ -307,6 +307,7 @@ impl Runtime {
             session,
             protocols: Protocols::new(session.generation(), channels, &status),
             status,
+            last_ns: 0,
             holds: HashMap::new(),
         };
         Ok((runtime, live))
@@ -346,7 +347,9 @@ impl Runtime {
     }
 
     fn restart_protocols(&mut self, channels: &[u32]) {
+        self.last_ns = 0;
         self.protocols = Protocols::new(self.session.generation(), channels, &self.status);
+        self.status.restart_replay();
     }
 
     fn feed(&mut self, frames: &[RecordedFrame], gaps: &[usize], channels: &[u32]) {
@@ -357,21 +360,28 @@ impl Runtime {
         let mut gaps = gaps.iter().copied().peekable();
         for (index, frame) in frames.iter().enumerate() {
             // A loop started again.
-            if frame.timeline_ns < self.protocols.last_ns {
+            if frame.timeline_ns < self.last_ns {
                 self.restart_protocols(channels);
             }
+            self.last_ns = frame.timeline_ns;
             if gaps.next_if_eq(&index).is_some() {
                 self.protocols.note_gap();
             }
             let mut event: Observed<CanFrame> = frame.observed;
             // Channels are numbered across all sources of a recording.
             event.id.source = SOURCE;
+            self.status.announce_replay_frame(
+                event.channel,
+                frame.timeline_ns,
+                event.timestamp.elapsed_ns(),
+            );
             // A full budget is counted as a rejection by the session.
             let _ = input.submit(self.session.generation(), event);
             // Without a script nothing listens.
             if self.status.has_listeners() {
                 self.protocols.observe(event, frame.timeline_ns);
             }
+            self.status.set_replay_position(frame.timeline_ns);
         }
     }
 }

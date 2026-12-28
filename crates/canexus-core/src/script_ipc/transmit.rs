@@ -618,6 +618,32 @@ mod tests {
     }
 
     #[test]
+    fn a_script_reads_the_time_of_a_replay_but_not_of_a_measurement() {
+        let rig = Rig::new();
+        let binding = Binding::connect(rig.access(), None).unwrap();
+        let clock = || call(&binding, "replay_clock", json!({})).unwrap();
+        let channel = ChannelId::new(0);
+        rig.status.announce_replay_frame(channel, 1, Some(1));
+        assert_eq!(clock(), Value::Null);
+        rig.status.restart_replay();
+        assert_eq!(clock()["time_ns"], Value::Null);
+        rig.status.announce_replay_frame(channel, 70, Some(100));
+        rig.status.set_replay_position(90);
+        let read = clock();
+        let part = |name: &str| read[name].as_u64().unwrap();
+        assert_eq!(
+            (part("pass"), part("start_ns"), part("time_ns")),
+            (1, 70, 90)
+        );
+        let channels = read["channels"].as_object().unwrap();
+        assert!(channels.values().any(|entry| entry["offset_ns"] == -30));
+        assert!(channels.values().all(|entry| entry["behind"] == false));
+        rig.status.restart_replay();
+        assert_eq!(clock()["pass"], 2);
+        assert_eq!(clock()["start_ns"], Value::Null);
+    }
+
+    #[test]
     fn the_host_sees_how_far_a_script_is_behind() {
         let rig = Rig::new();
         let binding = Binding::connect(rig.access(), None).unwrap();

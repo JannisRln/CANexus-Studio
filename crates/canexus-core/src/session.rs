@@ -193,6 +193,8 @@ pub struct SourceStatus {
     /// Admission, publication and latest rejection. Unrouted counts refer to
     /// events published with no attached receiver.
     pub ingest: IngestStats,
+    /// Accepted observations that no receiver can take yet.
+    pub staged_events: usize,
     /// Inline batch or payload backing rejections caused by shared-budget exhaustion.
     pub budget_rejections: u64,
     /// Valid observations rejected before staging due to payload allocation.
@@ -1088,6 +1090,7 @@ impl<T> State<T> {
                     unrouted_events: producer.unrouted_events,
                     ..producer.ingest.stats()
                 },
+                staged_events: producer.ingest.staged_events(),
                 budget_rejections: producer.budget_rejections,
                 payload_rejections: producer.payload_rejections,
                 last_payload_rejection: producer.last_payload_rejection,

@@ -24,7 +24,7 @@ class Clock:
 def registry_with(run):
     # Load declarations without launching the IPC bootstrap or project code.
     names = {"_EventRegistry", "_channel_params", "_value_selector", "signal_key",
-             "ScriptApiError", "_status_changes"}
+             "ScriptApiError", "_status_changes", "_ReplayTimers"}
     parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
     nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
     namespace = {"run": run, "_ERROR_HINTS": {}, "time": Clock()}
@@ -335,6 +335,54 @@ class EventDecoratorTests(unittest.TestCase):
         registry.run()
         self.assertEqual(events, ["fast", "timeout", "fast", "slow",
                                   "fast", "slow", "fast", "slow", "timeout"])
+
+    def test_timers_follow_the_timeline_of_a_replay(self):
+        events = []
+        ms = 1_000_000
+        clock = {"pass": 1, "start_ns": None, "time_ns": None,
+                 "channels": {"CAN1": {"offset_ns": None, "behind": False}}}
+
+        def position(time_ms, behind=False):
+            clock.update(start_ns=5000 * ms, time_ns=time_ms * ms, channels={
+                "CAN1": {"offset_ns": 4000 * ms, "behind": behind}})
+
+        def message(time_ms, **options):
+            # The recording numbers its time differently than the message.
+            return {**frame(**options), "timestamp_ns": (time_ms - 4000) * ms}
+
+        def consume(**options):
+            tick, receive = options["on_timer"], options["on_frame"]
+            tick()
+            position(5400, behind=True)
+            tick()
+            self.assertEqual(events, [], "messages are waiting")
+            receive(message(5000))
+            receive(message(5090, can_id=0x7))
+            self.assertEqual(events, [])
+            receive(message(5230, can_id=0x7))
+            self.assertEqual(events, ["timer", "timeout", "timer"])
+            receive(message(5240))
+            position(5400)
+            tick()
+            tick()
+            self.assertEqual(events[3:], ["timer", "timeout", "timer"])
+            # A loop starts again; nothing is due for the way back.
+            events.clear()
+            clock["pass"] = 2
+            position(5050)
+            receive(message(5000))
+            tick()
+            self.assertEqual(events, [])
+            position(5100)
+            tick()
+            self.assertEqual(events, ["timer"])
+
+        registry, _, _ = registry_with(consume)
+        registry._read_clock = lambda: dict(clock)
+        registry.on_timer(interval_ms=100)(lambda: events.append("timer"))
+        registry.on_message_timeout(can_id=0x123, timeout_ms=150)(
+            lambda: events.append("timeout"))
+        registry.run()
 
     def test_overflow_restarts_pending_timeout_and_resets_each_run(self):
         timeouts = []
