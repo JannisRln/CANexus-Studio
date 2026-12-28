@@ -1,8 +1,25 @@
 # Implementation status
 
+## DEV-039 — Response time of UDS requests on a busy host (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
+- Failure: the desktop job on Windows failed on main at `6f106d19` ([job](https://github.com/JannisRln/CANexus-Studio/actions/runs/52368367922/job/161977817395)). A script request with a timeout of 50 ms ended with "The request was not seen on the bus" instead of "The ECU did not answer in time".
+- Cause: the timeout started when the adapter had taken the request. If the capture delivered the sent frame later than that, the request counted as not on the bus.
+- Fixed: the timeout starts when the sent request is captured. The wait for it is the timeout of the request, but at least one second.
+- Evidence (Linux, local): Clippy; 3501 workspace tests passed, 81 ignored; a new test with an echo after 700 ms and a timeout of 500 ms. The Windows failure itself was not reproduced locally; the cause is derived from the log and the code.
+
+## DEV-025 — Variables in XCP commands of the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; PR #638. Owned scope: `canexus-signal-engine` `index/address.rs` (new), `xcp_symbols.rs` (new), `project_pages/xcp/address_names.rs` (new), `project_pages/xcp/routes.rs`, `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: the column Interpretation names the variable behind the address of an XCP command, for example `2 bytes from 0x70000000 (engine.engine_speed_rpm)`. The name comes from the ELF file of the ECU in the project.
+- The firmware is read in the background and only when a view shows such an address. It is released one minute after the last use. It starts only while no other firmware is read.
+- There is no name if several variables share the address, if the ECU has the address elsewhere (`[[daq.ranges]]`), or if the ECU does not count its addresses in bytes. A recording is named after the firmware the project has now, also if the ECU had another one then.
+- Evidence (Linux, local): Clippy; 3500 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with the demo ECU: `SHORT_UPLOAD` of the EPK and `WRITE_DAQ` of a measured variable. Not checked: a real ECU, a large firmware, native Windows use.
+- Remaining: names in DAQ data (the lists of the ECU are not followed); names from an A2L file alone.
+
 ## DEV-025 — Editing parameter sets without the ECU (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR opened with this change. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `88854111`; PR #637, merged as `6f106d19` with 8 of 8 checks passed on `b69b558f`. Owned scope: `parameter_set_menu/edit.rs` (new), `parameter_set_menu.rs`, `xcp_dataset.rs`, `project_pages/xcp/parameter_sets.rs`. REQ-XCP-UX-009 (partial).
 - Implemented: "Edit…" in the menu of the parameter sets changes single values, also cells of arrays, and leaves values out. Nothing is sent to the ECU.
 - A new value must fit the type it was saved as and the limits of the project. A converted value or one without a type cannot be edited; the dialog says why.
 - Evidence (Linux, local): Clippy; 3495 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme): wrong value, change, take back, remove and save, then the file compared. Not checked: native Windows use, light theme.

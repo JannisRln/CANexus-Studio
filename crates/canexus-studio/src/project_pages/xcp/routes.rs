@@ -11,8 +11,10 @@ use std::cell::RefCell;
 use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey};
 use canexus_project::xcp_ecu::{self, EcuDefinition};
 
-use super::LoadedProject;
-use crate::xcp_names::XcpNames;
+use eframe::egui;
+
+use super::{address_names, LoadedProject};
+use crate::{project_ui::ProjectUi, xcp_names::XcpNames};
 
 /// CAN route of an ECU on the desktop's channels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,8 +80,9 @@ pub(crate) struct Routes {
 
 impl Routes {
     /// Reads the saved definitions and takes a pending firmware request.
-    pub(crate) fn load(project: Option<&LoadedProject>) -> Self {
-        let Some(project) = project else {
+    pub(crate) fn load(ui: &ProjectUi, ctx: &egui::Context) -> Self {
+        let Some(project) = ui.open_project() else {
+            address_names::keep(&[]);
             return Self::default();
         };
         let routes: Vec<_> = xcp_ecu::ecu_definitions(&project.objects)
@@ -87,6 +90,8 @@ impl Routes {
             .filter_map(Result::ok)
             .filter_map(|ecu| Some((route_of(&ecu, project).ok()?, ecu)))
             .collect();
+        let ids: Vec<_> = routes.iter().map(|(_, ecu)| ecu.id.as_str()).collect();
+        address_names::keep(&ids);
         Self {
             names: routes
                 .iter()
@@ -95,6 +100,7 @@ impl Routes {
                     channel: route.channel,
                     master: route.master,
                     slave: route.slave,
+                    symbols: address_names::symbols(ui, ctx, ecu),
                 })
                 .collect(),
             ecus: routes

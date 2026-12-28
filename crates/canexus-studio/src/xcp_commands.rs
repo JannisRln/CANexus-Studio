@@ -20,7 +20,10 @@ use canexus_core::{
     SourceId,
 };
 
-use crate::xcp_names::{command_name, Route};
+use crate::{
+    xcp_names::{command_name, Route},
+    xcp_symbols::Symbols,
+};
 
 /// Most CONNECT requests that wait for an answer.
 const MAX_REQUESTS: usize = 16;
@@ -271,11 +274,12 @@ pub(crate) fn answer(
     log: &Connections,
     event: &Observed<CanFrame>,
     layout: Option<Layout>,
+    symbols: &Symbols,
 ) -> Option<String> {
     let command = log.command(event)?;
     let request = command.data();
     let mut text = format!("For {}", command_name(*request.first()?));
-    if let Some(parameters) = parameters(request, layout) {
+    if let Some(parameters) = parameters(request, layout, symbols) {
         text = format!("{text}, {parameters}");
     }
     let (&pid, values) = event.value.data().split_first()?;
@@ -298,8 +302,8 @@ pub(crate) fn answer(
 }
 
 /// Parameters of a command in one line; `None` without any, or if the frame is
-/// too short for its command.
-pub(crate) fn parameters(data: &[u8], layout: Option<Layout>) -> Option<String> {
+/// too short for its command. `symbols` names the variables behind addresses.
+pub(crate) fn parameters(data: &[u8], layout: Option<Layout>, symbols: &Symbols) -> Option<String> {
     let word = |a: u8, b: u8| match layout {
         Some(layout) => word(layout.big_endian, a, b).to_string(),
         None => format!("[{a:02X} {b:02X}]"),
@@ -312,9 +316,26 @@ pub(crate) fn parameters(data: &[u8], layout: Option<Layout>) -> Option<String> 
             format!("[{a:02X} {b:02X} {c:02X} {d:02X}]")
         }
     };
-    let address = |extension: u8, bytes: [u8; 4]| match extension {
-        0 => long(bytes),
-        _ => format!("{}, extension {extension}", long(bytes)),
+    let address = |extension: u8, bytes: [u8; 4], count: u8| {
+        let mut text = long(bytes);
+        if extension != 0 {
+            text = format!("{text}, extension {extension}");
+        }
+        // Other elements than bytes have addresses of their own kind.
+        let name = layout
+            .filter(|layout| layout.element == 1)
+            .and_then(|layout| {
+                let address = if layout.big_endian {
+                    u32::from_be_bytes(bytes)
+                } else {
+                    u32::from_le_bytes(bytes)
+                };
+                symbols.name(extension, address, count)
+            });
+        match name {
+            Some(name) => format!("{text} ({name})"),
+            None => text,
+        }
     };
     let amount = |count: u8| match layout.map(|layout| layout.element) {
         Some(1) if count == 1 => "1 byte".to_owned(),
@@ -353,14 +374,14 @@ pub(crate) fn parameters(data: &[u8], layout: Option<Layout>) -> Option<String> 
         [0xf8, _, ..] => "Rest of the seed".to_owned(),
         [0xf7, left, ..] => format!("{left} key bytes"),
         [0xf6, _, _, extension, a, b, c, d, ..] => {
-            format!("To {}", address(extension, [a, b, c, d]))
+            format!("To {}", address(extension, [a, b, c, d], 1))
         }
         [0xf5, count, ..] => amount(count),
         [0xf4, count, _, extension, a, b, c, d, ..] => {
             format!(
                 "{} from {}",
                 amount(count),
-                address(extension, [a, b, c, d])
+                address(extension, [a, b, c, d], count)
             )
         }
         [0xf3, _, _, _, a, b, c, d, ..] => format!("Block size {}", long([a, b, c, d])),
@@ -371,7 +392,7 @@ pub(crate) fn parameters(data: &[u8], layout: Option<Layout>) -> Option<String> 
         }
         [0xee | 0xc9, ref rest @ ..] if !rest.is_empty() => hex(rest),
         [0xed, count, _, extension, a, b, c, d, ..] => {
-            let to = address(extension, [a, b, c, d]);
+            let to = address(extension, [a, b, c, d], count);
             format!("{} to {to}", amount(count)) + &values(count, 8).unwrap_or_default()
         }
         [0xec, shift, a, b, c, d, ..] => {
@@ -399,7 +420,7 @@ pub(crate) fn parameters(data: &[u8], layout: Option<Layout>) -> Option<String> 
                 0xff => String::new(),
                 bit => format!(", bit {bit}"),
             };
-            let from = address(extension, [a, b, c, d]);
+            let from = address(extension, [a, b, c, d], count);
             format!("{} from {from}{bit}", amount(count))
         }
         [0xe0, mode, a, b, c, d, prescaler, priority, ..] => {
@@ -467,6 +488,7 @@ mod tests {
         xcp_names::tests::{frame, routes},
     };
 
+    const NONE: Symbols = Symbols::NONE;
     const LITTLE: Option<Layout> = Some(Layout {
         big_endian: false,
         element: 1,
@@ -536,7 +558,7 @@ mod tests {
             ),
             (&[0xf8, 0, 4], None, "For DAQ"),
         ] {
-            let found = parameters(data, layout);
+            let found = parameters(data, layout, &NONE);
             assert_eq!(found.as_deref(), Some(expected), "{data:02X?}");
         }
         // Without parameters, too short, and STIM data.
@@ -547,8 +569,48 @@ mod tests {
             &[0xdd, 9],
             &[0x01, 2, 3],
         ] {
-            assert_eq!(parameters(data, LITTLE), None, "{data:02X?}");
+            assert_eq!(parameters(data, LITTLE, &NONE), None, "{data:02X?}");
         }
+    }
+
+    #[test]
+    fn addresses_name_their_variable() {
+        let symbols = crate::xcp_symbols::tests::symbols(Vec::new());
+        let text = |data: &[u8], layout| parameters(data, layout, &symbols).unwrap();
+        for (data, expected) in [
+            (
+                [0xf4, 2, 0, 0, 0, 0x20, 0, 0],
+                "2 bytes from 0x00002000 (engineRpm)",
+            ),
+            (
+                [0xf6, 0, 0, 0, 0x14, 0x10, 0, 0],
+                "To 0x00001014 (car.wheels[2].speed)",
+            ),
+            (
+                [0xe1, 0xff, 1, 0, 1, 0x20, 0, 0],
+                "1 byte from 0x00002001 (engineRpm + 1)",
+            ),
+            (
+                [0xf4, 2, 0, 1, 0, 0x20, 0, 0],
+                "2 bytes from 0x00002000, extension 1",
+            ),
+            ([0xf4, 2, 0, 0, 0, 0x90, 0, 0], "2 bytes from 0x00009000"),
+        ] {
+            assert_eq!(text(&data, LITTLE), expected);
+        }
+        assert_eq!(
+            text(&[0xed, 1, 0, 0, 0, 0x20, 0, 0, 7], LITTLE),
+            "1 byte to 0x00002000 (engineRpm): 07"
+        );
+        // The byte order or the unit of the address is another one.
+        assert_eq!(
+            text(&[0xf4, 1, 0, 0, 0, 0, 0x20, 0], BIG_WORDS),
+            "1 element from 0x00002000"
+        );
+        assert_eq!(
+            text(&[0xf4, 2, 0, 0, 0, 0x20, 0, 0], None),
+            "2 elements from [00 20 00 00]"
+        );
     }
 
     /// Every length of every command, which may come from a damaged recording.
@@ -564,9 +626,9 @@ mod tests {
                             big_endian: false,
                             element,
                         };
-                        parameters(&data, Some(layout));
+                        parameters(&data, Some(layout), &NONE);
                     }
-                    parameters(&data, None);
+                    parameters(&data, None, &NONE);
                 }
             }
         }
@@ -629,7 +691,7 @@ mod tests {
             let event = frame(id, data, sequence);
             collector.observe(&log, &[event]);
             let layout = log.layout(&routes()[0], &event);
-            answer(&log, &event, layout)
+            answer(&log, &event, layout, &NONE)
         };
         answers(&mut collector, 0x7f0, &CONNECT);
         answers(&mut collector, 0x7f1, &ANSWER);
@@ -667,7 +729,7 @@ mod tests {
                 big_endian: false,
                 element,
             };
-            let text = answer(&log, &event, Some(layout));
+            let text = answer(&log, &event, Some(layout), &NONE);
             assert_eq!(text.as_deref(), Some(expected));
         }
     }

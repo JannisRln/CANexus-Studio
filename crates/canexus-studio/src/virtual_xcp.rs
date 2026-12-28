@@ -634,6 +634,7 @@ mod tests {
             channel: CHANNEL,
             master: CanId::standard(MASTER_ID).unwrap(),
             slave: CanId::standard(SLAVE_ID).unwrap(),
+            symbols: Default::default(),
         }];
         let transfers = snapshot.lock().unwrap().transfers.clone();
         let view = crate::trace_format::ViewContext {
@@ -1039,6 +1040,7 @@ mod tests {
                 channel: CHANNEL,
                 master: route.master,
                 slave: route.slave,
+                symbols: Default::default(),
             }];
             let transfers = snapshot.lock().unwrap().transfers.clone();
             let view = crate::trace_format::ViewContext {

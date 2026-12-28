@@ -284,7 +284,7 @@ fn binding(
 }
 
 /// Project snapshot for building an index, with the current symbol catalog.
-fn snapshot(opened: &LoadedProject, project: &ProjectUi) -> LoadedProject {
+pub(super) fn snapshot(opened: &LoadedProject, project: &ProjectUi) -> LoadedProject {
     let mut snapshot = opened.clone();
     if let Some(objects) = project.symbol_catalog() {
         snapshot.objects.clone_from(objects);
@@ -293,14 +293,14 @@ fn snapshot(opened: &LoadedProject, project: &ProjectUi) -> LoadedProject {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{
         thread,
         time::{Duration, Instant},
     };
 
-    fn open_demo(dir: &std::path::Path) -> ProjectUi {
+    pub(crate) fn open_demo(dir: &std::path::Path) -> ProjectUi {
         let manifest = crate::demo_project::materialize(dir).unwrap();
         let mut project = ProjectUi::with_store_path(None);
         project.request_open(&manifest.display().to_string());
