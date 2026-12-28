@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — XCP answers in the Trace (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `09875b57`; PR opened with this change. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- Implemented: an XCP answer shows its command and its data in the column Interpretation, for example `For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04`. An error shows the command that failed.
+- An answer belongs to the last command, because an ECU works on one at a time. Without CONNECT, or if frames are missing in between, the answer stays without a command. The last 32768 answers are kept.
+- Evidence (Linux, local): Clippy; 3489 workspace tests passed, 81 ignored; in a virtual measurement every answer of the simulated ECU names the command before it. Not checked: a real ECU, native Windows use.
+- Remaining: symbols for addresses.
+
 ## DEV-025 — XCP command parameters in the Trace (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3df49964`; PR opened with this change. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3df49964`; PR #634, merged as `09875b57` with 7 of 7 checks passed on `d4b88569`. Owned scope: `xcp_commands.rs`, `xcp_names.rs`.
 - Implemented: the column Interpretation shows what an XCP command of a project ECU asks for, for example `4 bytes from 0x70001234` or `DAQ list 1, event 2`. Events of the ECU have names, such as `Event: DAQ overload`. This also works in a replay.
 - The byte order comes from the answer to CONNECT, which the capture or replay worker keeps. Without it, for example after a seek behind CONNECT, address and number bytes stay in brackets as they were sent.
 - Evidence (Linux, local): Clippy; 3486 workspace tests passed, 81 ignored; a virtual measurement with the simulated ECU shows the address of its EPK. Not checked: a real ECU, native Windows use.

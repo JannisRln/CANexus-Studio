@@ -2,9 +2,9 @@
 //!
 //! The project's ECU definitions say which CAN IDs carry XCP. The packet
 //! identifier, the first payload byte, then names the command or the kind of
-//! answer. Commands also show their parameters ([`xcp_commands`]). The meaning
-//! of DAQ data and of a response depends on earlier frames that a Trace page
-//! may not contain, so they are not decoded.
+//! answer. Commands also show their parameters, and answers their command
+//! ([`xcp_commands`]). The meaning of DAQ data depends on earlier frames that a
+//! Trace page may not contain, so it is not decoded.
 
 use std::{ops::Deref, sync::Arc};
 
@@ -77,9 +77,11 @@ impl<'a> Observer<'a> for XcpObserver<'a> {
         let layout = self
             .connections
             .and_then(|connections| connections.layout(route, event));
-        command
-            .then(|| xcp_commands::parameters(event.value.data(), layout))
-            .flatten()
+        if command {
+            xcp_commands::parameters(event.value.data(), layout)
+        } else {
+            xcp_commands::answer(self.connections?, event, layout)
+        }
     }
 }
 
@@ -127,7 +129,7 @@ fn meaning<'a>(routes: &'a [Route], event: &Observed<CanFrame>) -> Option<Meanin
 }
 
 /// Command names of ASAM MCD-1 XCP; the packet identifier selects them.
-const fn command_name(pid: u8) -> &'static str {
+pub(crate) const fn command_name(pid: u8) -> &'static str {
     match pid {
         0xff => "CONNECT",
         0xfe => "DISCONNECT",

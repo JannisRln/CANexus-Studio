@@ -623,6 +623,40 @@ mod tests {
         Loaded,
     }
 
+    /// Whether every answer in `rows` names the command before it, and their
+    /// number.
+    fn answers_follow_their_commands(
+        rows: &[canexus_core::event::Observed<CanFrame>],
+        snapshot: &std::sync::Mutex<crate::capture::Snapshot>,
+    ) -> (bool, usize) {
+        let routes = [crate::xcp_names::Route {
+            ecu: "demo_ecu".into(),
+            channel: CHANNEL,
+            master: CanId::standard(MASTER_ID).unwrap(),
+            slave: CanId::standard(SLAVE_ID).unwrap(),
+        }];
+        let transfers = snapshot.lock().unwrap().transfers.clone();
+        let view = crate::trace_format::ViewContext {
+            xcp: &routes,
+            transfers: Some(&transfers),
+            ..Default::default()
+        };
+        let (mut command, mut all, mut count) = (None, true, 0);
+        for row in rows.iter().filter(|row| row.channel == CHANNEL) {
+            let id = row.value.id();
+            let pid = row.value.data().first().copied();
+            if id == routes[0].master {
+                command = pid.map(crate::xcp_names::command_name);
+            } else if id == routes[0].slave && matches!(pid, Some(0xfe | 0xff)) {
+                let text = crate::trace_observers::detail(&view, row).unwrap_or_default();
+                let named = command.map(|command| format!("For {command}"));
+                all &= named.is_some_and(|named| text.starts_with(&named));
+                count += 1;
+            }
+        }
+        (all, count)
+    }
+
     fn dynamic_daq_against_the_demo_elf(
         source: crate::capture::CaptureSource,
         epk: bool,
@@ -1023,6 +1057,10 @@ mod tests {
                     .is_some_and(|text| text.ends_with(&format!("from 0x{EPK_ADDRESS:08X}"))),
                 "{text:?}"
             );
+        }
+        if layout == Layout::Single && epk {
+            let (expected, count) = answers_follow_their_commands(&rows, &snapshot);
+            assert!(count > 10 && expected, "{count} answers");
         }
         if layout == Layout::Split {
             // List 1 follows the single ODT of list 0 with absolute PID 1.
