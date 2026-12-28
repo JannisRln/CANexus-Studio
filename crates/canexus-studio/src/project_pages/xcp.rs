@@ -2,6 +2,7 @@
 //!
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+pub(crate) mod a2l_limits;
 mod address_names;
 mod array;
 mod blocks;

@@ -1,13 +1,17 @@
 //! A2L (ASAM MCD-2 MC) display text and ECU identity, parsed with `a2lfile`.
 //!
-//! Only long identifiers, the `MOD_PAR` EPK and the XCP event channels
-//! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) are extracted.
+//! Only long identifiers, the `MOD_PAR` EPK, the XCP event channels
+//! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) and the limits of
+//! parameters are extracted.
 //! A2L addresses are never a binding source: symbols are always resolved
 //! from the ELF.
 
 use std::path::Path;
 
-use a2lfile::{A2lObjectName, GenericIfData};
+use a2lfile::{
+    A2lObjectName, AxisDescrAttribute, Characteristic, CharacteristicType, CompuMethod,
+    ConversionType, GenericIfData, Module,
+};
 
 /// Largest accepted A2L file (including resolved `/include` files are not
 /// counted separately; the parser reads them itself).
@@ -52,6 +56,29 @@ impl Event {
     }
 }
 
+/// Why the limits of a parameter are not used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoLimits {
+    /// The file gives none: no numbers in order, or 0 for both.
+    None,
+    /// The file calculates the value with a table, a formula or a function
+    /// that is not linear, or its conversion is missing.
+    Conversion,
+    /// The limits are not those of the whole stored value: text, single bits,
+    /// or a curve or map that is stored together with its axes.
+    Meaning,
+}
+
+/// The limits of one CHARACTERISTIC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    /// The variable from `SYMBOL_LINK`, if the parameter starts there.
+    pub symbol: Option<String>,
+    /// Lowest and highest value as it is stored in the ECU.
+    pub limits: Result<(f64, f64), NoLimits>,
+}
+
 /// Facts the Studio takes from one A2L file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A2l {
@@ -62,6 +89,8 @@ pub struct A2l {
     pub epk: Option<Epk>,
     /// XCP event channels of every module, unique by number, in file order.
     pub events: Vec<Event>,
+    /// Limits of every CHARACTERISTIC, in module order.
+    pub parameters: Vec<Parameter>,
 }
 
 /// Loads an A2L file. The parser detects UTF-8/16/32 and ISO 8859-1 and
@@ -117,6 +146,20 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
                 .descriptions
                 .push((name.to_owned(), description.to_owned()));
         }
+        // Bounded by the entries above.
+        result
+            .parameters
+            .extend(module.characteristic.iter().map(|item| {
+                Parameter {
+                    name: item.get_name().to_owned(),
+                    symbol: item
+                        .symbol_link
+                        .as_ref()
+                        .filter(|link| link.offset == 0 && link.symbol_name.len() <= MAX_NAME)
+                        .map(|link| link.symbol_name.clone()),
+                    limits: stored_limits(module, item),
+                }
+            }));
         for if_data in &module.if_data {
             if let Some(items) = &if_data.ifdata_items {
                 collect_events(items, &mut result.events)?;
@@ -133,6 +176,75 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
         }
     }
     Ok(result)
+}
+
+/// The limits of a parameter as stored values. The file gives them for the
+/// physical value.
+fn stored_limits(module: &Module, item: &Characteristic) -> Result<(f64, f64), NoLimits> {
+    let values_alone = match item.characteristic_type {
+        CharacteristicType::Value | CharacteristicType::ValBlk => true,
+        CharacteristicType::Ascii => false,
+        // Other axes lie between the values.
+        _ => item.axis_descr.iter().all(|axis| {
+            matches!(
+                axis.attribute,
+                AxisDescrAttribute::ComAxis | AxisDescrAttribute::FixAxis
+            )
+        }),
+    };
+    if !values_alone || item.bit_mask.is_some() {
+        return Err(NoLimits::Meaning);
+    }
+    let (lower, upper) = (item.lower_limit, item.upper_limit);
+    if !(lower.is_finite() && upper.is_finite() && lower <= upper) || (lower, upper) == (0.0, 0.0) {
+        return Err(NoLimits::None);
+    }
+    let (scale, offset) = if item.conversion == "NO_COMPU_METHOD" {
+        (1.0, 0.0)
+    } else {
+        module
+            .compu_method
+            .get(&item.conversion)
+            .and_then(to_stored)
+            .ok_or(NoLimits::Conversion)?
+    };
+    let stored = |value: f64| {
+        let value = value * scale + offset;
+        // 100 with a factor of 0.1 is 1000, not 999.999...
+        let whole = value.round();
+        if (value - whole).abs() <= whole.abs().max(1.0) * 1e-9 {
+            whole
+        } else {
+            value
+        }
+    };
+    let (a, b) = (stored(lower), stored(upper));
+    if !(a.is_finite() && b.is_finite()) {
+        return Err(NoLimits::Conversion);
+    }
+    Ok((a.min(b), a.max(b)))
+}
+
+/// Factor and offset from the physical to the stored value.
+fn to_stored(method: &CompuMethod) -> Option<(f64, f64)> {
+    let (scale, offset) = match method.conversion_type {
+        ConversionType::Identical => (1.0, 0.0),
+        // physical = a * stored + b
+        ConversionType::Linear => {
+            let coeffs = method.coeffs_linear.as_ref()?;
+            (1.0 / coeffs.a, -coeffs.b / coeffs.a)
+        }
+        // stored = (a x² + b x + c) / (d x² + e x + f) with x = physical
+        ConversionType::RatFunc => {
+            let coeffs = method.coeffs.as_ref()?;
+            if (coeffs.a, coeffs.d, coeffs.e) != (0.0, 0.0, 0.0) {
+                return None;
+            }
+            (coeffs.b / coeffs.f, coeffs.c / coeffs.f)
+        }
+        _ => return None,
+    };
+    (scale.is_finite() && scale != 0.0 && offset.is_finite()).then_some((scale, offset))
 }
 
 /// A scalar leaf of a generic IF_DATA item, in declaration order.
@@ -312,6 +424,69 @@ mod tests {
   /end MODULE
 /end PROJECT
 "#;
+
+    #[test]
+    fn limits_are_those_of_the_stored_value() {
+        let text = r#"ASAP2_VERSION 1 71
+/begin PROJECT p ""
+  /begin MODULE m ""
+    /begin COMPU_METHOD tenth "" RAT_FUNC "%5.1" "V" COEFFS 0 10 0 0 0 1 /end COMPU_METHOD
+    /begin COMPU_METHOD temp "" LINEAR "%5.1" "C" COEFFS_LINEAR 0.1 -40 /end COMPU_METHOD
+    /begin COMPU_METHOD down "" LINEAR "%5.1" "" COEFFS_LINEAR -2 0 /end COMPU_METHOD
+    /begin COMPU_METHOD same "" IDENTICAL "%5.1" "" /end COMPU_METHOD
+    /begin COMPU_METHOD flat "" LINEAR "%5.1" "" COEFFS_LINEAR 0 1 /end COMPU_METHOD
+    /begin COMPU_METHOD curved "" RAT_FUNC "%5.1" "" COEFFS 1 1 0 0 0 1 /end COMPU_METHOD
+    /begin COMPU_METHOD table "" TAB_VERB "%5.1" "" COMPU_TAB_REF t /end COMPU_METHOD
+    /begin CHARACTERISTIC plain "" VALUE 0 RL 0 NO_COMPU_METHOD -5 100.5 /end CHARACTERISTIC
+    /begin CHARACTERISTIC volt "" VALUE 0 RL 0 tenth 0.3 14.7
+      SYMBOL_LINK "cal.volt" 0 /end CHARACTERISTIC
+    /begin CHARACTERISTIC warm "" VAL_BLK 0 RL 0 temp -40 215
+      SYMBOL_LINK "cal" 4 /end CHARACTERISTIC
+    /begin CHARACTERISTIC turned "" VALUE 0 RL 0 down 0 10 /end CHARACTERISTIC
+    /begin CHARACTERISTIC same "" VALUE 0 RL 0 same 1 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC flat "" VALUE 0 RL 0 flat 1 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC curved "" VALUE 0 RL 0 curved 1 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC words "" VALUE 0 RL 0 table 1 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC lost "" VALUE 0 RL 0 missing 1 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC unset "" VALUE 0 RL 0 same 0 0 /end CHARACTERISTIC
+    /begin CHARACTERISTIC order "" VALUE 0 RL 0 same 2 1 /end CHARACTERISTIC
+    /begin CHARACTERISTIC bits "" VALUE 0 RL 0 same 0 1 BIT_MASK 0x4 /end CHARACTERISTIC
+    /begin CHARACTERISTIC text "" ASCII 0 RL 0 same 0 255 /end CHARACTERISTIC
+    /begin CHARACTERISTIC own "" CURVE 0 RL 0 same 0 9
+      /begin AXIS_DESCR STD_AXIS x same 8 0 9 /end AXIS_DESCR /end CHARACTERISTIC
+    /begin CHARACTERISTIC shared "" CURVE 0 RL 0 same 0 9
+      /begin AXIS_DESCR COM_AXIS x same 8 0 9 AXIS_PTS_REF a /end AXIS_DESCR /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#;
+        let parameters = parse(text).unwrap().parameters;
+        let found: Vec<_> = parameters
+            .iter()
+            .map(|item| (item.name.as_str(), item.limits))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("plain", Ok((-5.0, 100.5))),
+                ("volt", Ok((3.0, 147.0))),
+                ("warm", Ok((0.0, 2550.0))),
+                ("turned", Ok((-5.0, 0.0))),
+                ("same", Ok((1.0, 2.0))),
+                ("flat", Err(NoLimits::Conversion)),
+                ("curved", Err(NoLimits::Conversion)),
+                ("words", Err(NoLimits::Conversion)),
+                ("lost", Err(NoLimits::Conversion)),
+                ("unset", Err(NoLimits::None)),
+                ("order", Err(NoLimits::None)),
+                ("bits", Err(NoLimits::Meaning)),
+                ("text", Err(NoLimits::Meaning)),
+                ("own", Err(NoLimits::Meaning)),
+                ("shared", Ok((0.0, 9.0))),
+            ]
+        );
+        assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
+        assert_eq!(parameters[2].symbol, None, "somewhere inside the variable");
+    }
 
     #[test]
     fn xcp_event_channels_come_from_if_data() {

@@ -628,8 +628,10 @@ mod tests {
         rig.status.restart_replay();
         assert_eq!(clock()["time_ns"], Value::Null);
         rig.status.announce_replay_frame(channel, 70, Some(100));
+        assert_eq!(clock()["submitting"], true);
         rig.status.set_replay_position(90);
         let read = clock();
+        assert_eq!(read["submitting"], false);
         let part = |name: &str| read[name].as_u64().unwrap();
         assert_eq!(
             (part("pass"), part("start_ns"), part("time_ns")),

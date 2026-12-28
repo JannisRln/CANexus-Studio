@@ -29,7 +29,7 @@ column was checked in the code or in the running demo project.
 | Follow pointers online | New: values behind pointers as normal signals, checked during the measurement | Not compared |
 | Value table with one row per signal | New: Numeric Display | Yes |
 | Curves and maps | Formats exist in the Core, no editor | Yes |
-| Units, conversions and limits | Units only as far as known; raw values are written; limits are set in the project | From A2L |
+| Units, conversions and limits | Units only as far as known; raw values are written; limits are set in the project or, new, taken from the A2L file | From A2L |
 | Undo of new values | Yes | Yes |
 | Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
 | Compare two sets | New: list of the differences, without the ECU | Yes |
@@ -39,7 +39,7 @@ column was checked in the code or in the running demo project.
 
 ## Largest remaining gaps, in suggested order
 
-1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
+1. Conversions from A2L, to show and enter physical values (REQ-CAL-011).
 2. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 
 ## Public sources for the Vector tools

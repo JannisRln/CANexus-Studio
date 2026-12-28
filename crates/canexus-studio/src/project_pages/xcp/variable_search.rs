@@ -301,7 +301,13 @@ pub(super) mod tests {
     };
 
     pub(crate) fn open_demo(dir: &std::path::Path) -> ProjectUi {
-        let manifest = crate::demo_project::materialize(dir).unwrap();
+        crate::demo_project::materialize(dir).unwrap();
+        reopen(dir)
+    }
+
+    /// Opens the project in `dir` as it is there.
+    pub(crate) fn reopen(dir: &std::path::Path) -> ProjectUi {
+        let manifest = dir.join("canexus.toml");
         let mut project = ProjectUi::with_store_path(None);
         project.request_open(&manifest.display().to_string());
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -340,7 +340,7 @@ class EventDecoratorTests(unittest.TestCase):
         events = []
         ms = 1_000_000
         clock = {"pass": 1, "start_ns": None, "time_ns": None,
-                 "channels": {"CAN1": {"offset_ns": None, "behind": False}}}
+                 "submitting": False, "channels": {"CAN1": {"offset_ns": None, "behind": False}}}
 
         def position(time_ms, behind=False):
             clock.update(start_ns=5000 * ms, time_ns=time_ms * ms, channels={
@@ -366,6 +366,14 @@ class EventDecoratorTests(unittest.TestCase):
             tick()
             tick()
             self.assertEqual(events[3:], ["timer", "timeout", "timer"])
+            # Read before the host has told its position: no way back.
+            clock["submitting"] = True
+            receive(message(5450))
+            tick()
+            clock["submitting"] = False
+            position(5450)
+            tick()
+            self.assertEqual(events[6:], [])
             # A loop starts again; nothing is due for the way back.
             events.clear()
             clock["pass"] = 2
@@ -388,7 +396,7 @@ class EventDecoratorTests(unittest.TestCase):
         events = []
         ms = 1_000_000
         clock = {"pass": 1, "start_ns": 5000 * ms, "time_ns": None,
-                 "channels": {"CAN1": {"offset_ns": 4000 * ms, "behind": False}}}
+                 "submitting": False, "channels": {"CAN1": {"offset_ns": 4000 * ms, "behind": False}}}
 
         def message(time_ms):
             return {**frame(), "timestamp_ns": (time_ms - 4000) * ms}
