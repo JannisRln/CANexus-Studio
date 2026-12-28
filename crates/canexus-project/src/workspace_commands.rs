@@ -544,7 +544,10 @@ fn split_beside(
     Ok(())
 }
 
-fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstance, LoadError> {
+pub(crate) fn detach_widget(
+    page: &mut WorkspacePage,
+    index: usize,
+) -> Result<WidgetInstance, LoadError> {
     let instance = page.widgets.remove(index);
     page.anchors
         .retain(|anchor| anchor.widget != instance.id && anchor.peer != instance.id);

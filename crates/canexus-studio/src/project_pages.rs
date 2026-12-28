@@ -302,6 +302,10 @@ pub(crate) struct Views {
     pub(crate) canopen: CanopenPreferences,
 }
 
+mod contracts;
+mod personal;
+pub(crate) use contracts::Contracts;
+use personal::{PersonalChanges, PersonalState};
 mod j1939;
 mod placement;
 mod xcp;
@@ -352,6 +356,8 @@ pub(crate) struct Binding {
     view: View,
     // Preserve the exact provider payload unless its decoded settings change.
     baseline: String,
+    /// Differs from the project default for this person.
+    personal: bool,
 }
 
 impl Binding {
@@ -431,7 +437,7 @@ impl Binding {
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string(value).map_err(|error| error.to_string())
+    canexus_project::widget_payload::encode(value)
 }
 
 fn decode<T: Default + for<'de> Deserialize<'de>>(configuration: &str) -> Result<T, String> {
@@ -733,6 +739,7 @@ fn projected_binding(
         instance,
         view,
         baseline,
+        personal: false,
     })
 }
 
@@ -1411,6 +1418,12 @@ pub(crate) enum PageAction {
     J1939Diagnostics(String, OpenDiagnostics),
     /// Ask for a widget name or a delete confirmation; changes nothing yet.
     Dialog(WidgetDialog),
+    /// Make the personal view of this page the default for everybody.
+    PublishView(String),
+    /// Give up the personal view of a page.
+    ResetPage(String),
+    /// Give up the personal view of a widget.
+    ResetWidget(String),
 }
 
 /// Modal widget dialogs, shown once per frame by the main window.
@@ -1647,6 +1660,7 @@ fn widget_more_entries(
     ui: &mut egui::Ui,
     widget: &WidgetInstance,
     minimized: bool,
+    personal: bool,
 ) -> Option<PageAction> {
     let mut action = None;
     if minimized
@@ -1682,6 +1696,18 @@ fn widget_more_entries(
         }));
         ui.close();
     }
+    if ui
+        .add_enabled(
+            personal,
+            icon_button(ToolbarIcon::Reset, "Reset to project default"),
+        )
+        .on_hover_text("Discard your own position and view settings of this widget")
+        .on_disabled_hover_text("This widget shows the project default")
+        .clicked()
+    {
+        action = Some(PageAction::ResetWidget(widget.id.clone()));
+        ui.close();
+    }
     ui.separator();
     if ui
         .add(icon_button(ToolbarIcon::Delete, "Delete widget…"))
@@ -1702,6 +1728,7 @@ fn widget_more_entries(
 fn minimized_toolbar(
     ui: &mut egui::Ui,
     page: &WorkspacePage,
+    personal: &PersonalChanges,
     sending: &ActiveJobs,
 ) -> Option<PageAction> {
     if page.minimized.is_empty() {
@@ -1728,7 +1755,7 @@ fn minimized_toolbar(
                             action = Some(PageAction::RestoreWidget(widget.id.clone()));
                         }
                         ds::form_context_menu(&chip, |ui| {
-                            if let Some(chosen) = widget_more_entries(ui, widget, true) {
+                            if let Some(chosen) = widget_more_entries(ui, widget, true, personal.widget(id)) {
                                 action = Some(chosen);
                             }
                         });
@@ -2039,6 +2066,7 @@ fn page_menu(
     page: &WorkspacePage,
     model: &WorkspaceDefinition,
     windows: &WindowPlacement,
+    personal: &PersonalChanges,
 ) -> Option<PageAction> {
     let draft_id = ui.make_persistent_id(("page-menu-draft", &page.id));
     let mut draft = ui
@@ -2137,6 +2165,10 @@ fn page_menu(
             .on_disabled_hover_text("Unsupported widget provider or workspace limit reached");
         },
     );
+    ui.separator();
+    if let Some(chosen) = personal::page_entries(ui, page, personal) {
+        action = Some(chosen);
+    }
     ui.separator();
     if let Some(command) = window_menu(ui, &page.id, windows) {
         action = Some(PageAction::Window(command));
@@ -2271,7 +2303,9 @@ pub(crate) fn widget_chrome(
             true,
         );
         egui::Popup::menu(&more).show(|ui| {
-            if let Some(chosen) = widget_more_entries(ui, &binding.instance, false) {
+            if let Some(chosen) =
+                widget_more_entries(ui, &binding.instance, false, binding.personal)
+            {
                 action = Some(WidgetChromeAction::Page(chosen));
             }
         });
@@ -2364,7 +2398,9 @@ pub(crate) fn widget_header_actions(
                 "Rename, duplicate, move or delete this widget",
             );
             egui::Popup::menu(&more).show(|ui| {
-                if let Some(chosen) = widget_more_entries(ui, &binding.instance, false) {
+                if let Some(chosen) =
+                    widget_more_entries(ui, &binding.instance, false, binding.personal)
+                {
                     action = Some(WidgetChromeAction::Page(chosen));
                 }
             });
@@ -2389,6 +2425,7 @@ pub(crate) struct ProjectPages {
     /// J1939 widgets with their answers by widget ID, while a page is rebuilt
     /// or the widget is hidden.
     j1939: HashMap<String, J1939Widget>,
+    personal: PersonalState,
 }
 
 fn capture_projection(
@@ -2433,6 +2470,7 @@ fn capture_projection(
             instance,
             view,
             baseline,
+            personal: false,
         });
     }
     for binding in &mut bindings {
@@ -2544,6 +2582,7 @@ impl ProjectPages {
                 windows,
                 detached,
                 j1939: HashMap::new(),
+                personal: PersonalState::default(),
             },
             projection.layout,
             views,
@@ -2957,13 +2996,6 @@ impl ProjectPages {
         !self.unconfigured
     }
 
-    pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
-        match saved {
-            Some(saved) => self.unconfigured || !self.model.same_portable_layout(saved),
-            None => !self.unconfigured,
-        }
-    }
-
     pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {
         if self.unconfigured {
             return if layout.root.is_none() && layout.floating.is_empty() {
@@ -3240,7 +3272,7 @@ impl ProjectPages {
     ) -> Result<(Layout<Panel>, Views), String> {
         let unconfigured = saved.is_none();
         let model = match saved {
-            Some(model) => model,
+            Some(model) => self.personalized(&model),
             None => unconfigured_workspace()?,
         };
         self.install_model(model, self.windows.clone(), unconfigured)
@@ -3390,7 +3422,9 @@ impl ProjectPages {
         }
         let page = active_page(&self.model);
         page_actions_menu(ui, &page.name, |ui| {
-            if let Some(chosen) = page_menu(ui, page, &self.model, &self.windows) {
+            if let Some(chosen) =
+                page_menu(ui, page, &self.model, &self.windows, &self.personal.changes)
+            {
                 *action = Some(chosen);
             }
             if detached {
@@ -3468,9 +3502,13 @@ impl ProjectPages {
                                         }
                                     }
                                     ds::form_context_menu(&tab, |ui| {
-                                        if let Some(action) =
-                                            page_menu(ui, page, &self.model, &self.windows)
-                                        {
+                                        if let Some(action) = page_menu(
+                                            ui,
+                                            page,
+                                            &self.model,
+                                            &self.windows,
+                                            &self.personal.changes,
+                                        ) {
                                             window_action = Some(action);
                                         }
                                     });
@@ -3491,7 +3529,12 @@ impl ProjectPages {
             });
         });
         if self.has_root_pages() {
-            if let Some(chosen) = minimized_toolbar(ui, active_page(&self.model), sending) {
+            if let Some(chosen) = minimized_toolbar(
+                ui,
+                active_page(&self.model),
+                &self.personal.changes,
+                sending,
+            ) {
                 window_action = Some(chosen);
             }
         }
@@ -3752,6 +3795,7 @@ impl DetachedPage {
         ui: &mut egui::Ui,
         model: &WorkspaceDefinition,
         windows: &WindowPlacement,
+        personal: &PersonalChanges,
         _native: &[NativeWidgetType],
         sending: &ActiveJobs,
     ) -> Option<PageAction> {
@@ -3802,7 +3846,7 @@ impl DetachedPage {
                                     }
                                     ds::form_context_menu(&tab, |ui| {
                                         if let Some(command) =
-                                            page_menu(ui, tab_page, model, windows)
+                                            page_menu(ui, tab_page, model, windows, personal)
                                         {
                                             action = Some(command);
                                         }
@@ -3829,7 +3873,7 @@ impl DetachedPage {
                             ui.close();
                         }
                         ui.separator();
-                        if let Some(command) = page_menu(ui, page, model, windows) {
+                        if let Some(command) = page_menu(ui, page, model, windows, personal) {
                             action = Some(command);
                         }
                     });
@@ -3846,7 +3890,7 @@ impl DetachedPage {
                 });
             });
         });
-        if let Some(chosen) = minimized_toolbar(ui, page, sending) {
+        if let Some(chosen) = minimized_toolbar(ui, page, personal, sending) {
             action = Some(chosen);
         }
         action
@@ -4850,7 +4894,11 @@ mod tests {
         assert_eq!(std::fs::read(&page_file).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
 
+        // A filter is personal, the Trace mode is the project's.
         views.extras[0].1.preferences.chronological.id = "123".into();
+        pages.capture(&layout, &views).unwrap();
+        assert!(!pages.dirty(saved.as_ref()));
+        views.extras[0].1.fixed = true;
         pages.capture(&layout, &views).unwrap();
         assert!(pages.dirty(saved.as_ref()));
         draft.workspace = Some(pages.model().clone());
@@ -4999,7 +5047,9 @@ mod tests {
         view.numeric_precision = Some(5);
         pages.capture(&layout, &views).unwrap();
         let widgets = &pages.model().pages()[0].widgets;
-        assert!(widgets[0].configuration.contains("\"numeric_precision\":5"));
+        assert!(widgets[0]
+            .configuration
+            .contains("\"numeric_precision\": 5"));
         assert!(widgets[1].configuration.is_empty());
         assert_eq!(widgets[2], unknown);
     }
@@ -5358,7 +5408,10 @@ mod tests {
         let mut page = sample_project_workspace().unwrap().pages()[0].clone();
         let context = egui::Context::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            assert!(minimized_toolbar(ui, &page, &ActiveJobs::new()).is_none());
+            assert!(
+                minimized_toolbar(ui, &page, &PersonalChanges::default(), &ActiveJobs::new())
+                    .is_none()
+            );
         });
         output.textures_delta.clear();
         let mut workspace = WorkspaceDefinition::new(page.id.clone(), vec![page]).unwrap();
@@ -5370,7 +5423,10 @@ mod tests {
         page = workspace.pages()[0].clone();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             let top = ui.cursor().top();
-            assert!(minimized_toolbar(ui, &page, &ActiveJobs::new()).is_none());
+            assert!(
+                minimized_toolbar(ui, &page, &PersonalChanges::default(), &ActiveJobs::new())
+                    .is_none()
+            );
             assert!(ui.cursor().top() > top);
         });
         output.textures_delta.clear();
@@ -5383,7 +5439,9 @@ mod tests {
         let texts = |sending: &ActiveJobs| {
             let context = egui::Context::default();
             let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                assert!(minimized_toolbar(ui, &page, sending).is_none());
+                assert!(
+                    minimized_toolbar(ui, &page, &PersonalChanges::default(), sending).is_none()
+                );
             });
             output.textures_delta.clear();
             let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {

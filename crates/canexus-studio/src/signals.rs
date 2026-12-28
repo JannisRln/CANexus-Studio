@@ -1909,6 +1909,10 @@ impl SignalWorkspace {
             .expect("project Graphics initialized");
         graphics.update_active(active, keep);
         for (panel, preferences) in views {
+            // A view that was reset or merged replaces the settings shown.
+            graphics
+                .instances
+                .retain(|view| view.panel != panel || view.preferences() == preferences);
             if !graphics.instances.iter().any(|view| view.panel == panel) {
                 graphics
                     .instances

@@ -136,12 +136,14 @@ fn roundtrip_and_independent_instances() {
     let changed = edited(&original, |config| config.messages[0].period_ms = 25);
     edit.save(Some(&changed)).unwrap();
     let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
-    let widgets = &loaded.pages()[0].widgets;
-    assert_eq!(
-        GeneratorConfig::from_widget(&widgets[0]).unwrap().messages[0].period_ms,
-        25
-    );
-    assert_eq!(GeneratorConfig::from_widget(&widgets[1]).unwrap(), config);
+    // A saved page has its own widget order.
+    let saved = |index: usize| {
+        let id = &original.pages()[0].widgets[index].id;
+        let mut widgets = loaded.pages()[0].widgets.iter();
+        GeneratorConfig::from_widget(widgets.find(|widget| widget.id == *id).unwrap()).unwrap()
+    };
+    assert_eq!(saved(0).messages[0].period_ms, 25);
+    assert_eq!(saved(1), config);
     assert_eq!(
         fs::read(page_path(dir.path(), "body")).unwrap(),
         body_before

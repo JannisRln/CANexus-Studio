@@ -8,6 +8,7 @@
 //! components at discovery and again immediately before opening.
 
 mod channel_map;
+pub mod contract;
 mod dbc_folder;
 mod definition;
 mod diagnostic;
@@ -20,13 +21,20 @@ pub mod generator_sequence;
 mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
+#[cfg(any(test, feature = "merge-test"))]
+pub mod merge_test;
 pub mod objects;
+mod page_order;
 mod page_storage;
 mod parse;
+mod personal;
+mod personal_files;
+mod places;
 mod plugin_requirements;
 mod project_folders;
 mod revision;
 pub mod trigger_definition;
+pub mod widget_payload;
 mod workspace;
 mod workspace_commands;
 mod workspace_save;
@@ -48,9 +56,9 @@ pub use channel_map::{
     MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
 };
 pub use definition::{
-    ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition, ResourceKind,
-    MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN,
-    SCHEMA_VERSION,
+    insert_reference, ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition,
+    ResourceKind, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND,
+    MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use elf_artifact::{
@@ -63,6 +71,7 @@ pub use parse::{
     parse_definition, valid_channel_name, validate_channel_definitions, DATA_BITRATE_RANGE,
     NOMINAL_BITRATE_RANGE,
 };
+pub use personal::{PersonalChange, PersonalView, Provider};
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,

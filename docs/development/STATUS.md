@@ -16,6 +16,25 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-025 — Personal view and declared settings, ADR-015 stages 1 and 2 (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner approval of ADR-015: start with stages 1 and 2); branch `claude/friendly-brahmagupta-b227f5`; PR #639. Owned scope: `canexus-project` (`contract.rs`, `places.rs`, `personal.rs`, `personal_files.rs`, `merge_test.rs`, `widget_payload.rs`), Studio `project_pages/contracts.rs`, `project_pages/personal.rs`, personal store in `project_ui.rs`. REQ-GIT-016, REQ-GIT-018, REQ-GIT-020 and REQ-GIT-021 (built-in widgets), DEV-DEC-129.
+- Implemented: own layout, columns, sorting and filters are kept in `canexus/local` and never change a project file; **Save view as project default** with a list of the changes; reset for a page and a widget ([rules](DEV-029-modular-page-storage.md#personal-view-2026-12-28)).
+- Corrected: settings of an open Trace or plot were not replaced when edits of someone else were merged into the page.
+- Tests: 1500 random layouts divide into project and personal part and show the same again; 1000 personal views on a default changed meanwhile; foreign and unreadable files; read-only project; all 26 built-in widget kinds declare every setting and pass the merge test; a complete run in the application (change, restart, save, publish, reset).
+- Merge test, 171 pairs of independent changes in the 15 kinds that save settings: 27 conflicts, all between neighbouring lines and mostly in lists; no lost change and no unreadable result.
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3512 passed, 0 failed, 81 ignored. Manual (Xvfb, software GL, demo project): moved widget and hidden XCP frames, restart, menus, publishing; `git status` stays empty until publishing.
+- Remaining: stage 3 (a page as a folder, places instead of the tree): two published layout changes of one page still conflict as before. Filter groups with their on/off state are project settings. No action to take a view over from another checkout, no personal pages, no choice for a writable folder shared by several people. Contract in the plugin SDK (stage 5). Native Windows check, CI.
+
+## DEV-029 / DEV-025 — Project files that merge well (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; PR #639. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-127, DEV-DEC-128.
+- Implemented: lasting names of dock nodes and insertion by name; one line per widget setting and per list entry, display settings saved with their signal, one line per DBC file and script ([rules](DEV-029-modular-page-storage.md#text-form-for-version-control-2026-12-28)). Two sessions on one checkout combine independent settings of a widget.
+- Corrected: saving `canexus.toml` changed Windows line endings, so that the whole file was shown as changed.
+- Tests: real Git branches with independent settings of one widget, added DBC files, one-line differences, Windows line endings, comments; a removed signal does not move the display settings of another one.
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
+- Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) solves this with stage 3. Native Windows check.
+
 ## DEV-039 — Response time of UDS requests on a busy host (2026-12-28)
 
 - In Progress; owner/session: Claude Code session (repair of a failure on main); branch `claude/eloquent-albattani-bf1k73`; base `6f106d19`; part of PR #638, merged as `b3850a57`; the Windows desktop job passed on `4be55737`. Owned scope: `canexus-plugin-uds` `session.rs` and its tests.
@@ -1066,6 +1085,7 @@ Linux isolated core workspace (same sources and locked dependency versions), Rus
 - In Progress; owner/session: XCP ECU creation; branch `feat/DEV-025-add-xcp-ecu`; refreshed base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Scope: XCP creation dialog, shared project object draft and focused tests; REQ-XCP-UX-002/017/018 and REQ-GIT-011/012 partial. Reuse DEV-029 object publication; no transport authorization or dependency changes.
 - Implemented native Add ECU in XCP setup and Session Manager; portable ID, optional ELF/A2L, optional Classic-CAN logical route, typed parser validation, manual connection default. Shared ObjectEdit is staged in memory and published only by Save Project, with duplicate/no-clobber checks. Added focused draft parsing and save/discard/reopen tests. Newly referenced firmware requires explicit project reload; the existing session route remains independently configured and authorized. Local Rust and network checkout unavailable; exact-head workspace/native CI required. No manual GUI/hardware evidence or status promotion.
 - Initial Windows/Linux CI [50042590645](https://github.com/JannisRln/CANexus-Studio/actions/runs/50042590645) failed formatting only; applied the exact rustfmt diagnostic in `ecu_create.rs`. Fresh exact-candidate checks required.
+
 ## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures, Core XCP scalar integer codec reuse; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.

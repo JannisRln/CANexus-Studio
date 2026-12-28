@@ -3,7 +3,8 @@
 use crate::{
     discovery::{Discovery, Kind},
     page_storage::{
-        directory, invalid, merge_value, parse_edit, patch_table, publish_text, writer_lock,
+        directory, edited_text, invalid, merge_value, parse_edit, patch_table, publish_text,
+        writer_lock,
     },
     read_project_text,
     trigger_definition::{TriggerDefinition, MAX_TRIGGERS},
@@ -239,13 +240,7 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
     let mut doc = parse_edit(disk)?;
     let generated = render(&after)?;
     patch_table(doc.as_table_mut(), generated.as_table(), &before, &after);
-    let mut text = doc.to_string();
-    if disk.starts_with('\u{feff}') {
-        text.insert(0, '\u{feff}')
-    }
-    if disk.contains("\r\n") && !disk.replace("\r\n", "").contains('\n') {
-        text = text.replace("\r\n", "\n").replace('\n', "\r\n")
-    }
+    let text = edited_text(disk, &doc);
     if parse(&text).map_err(edit)? != after {
         return Err(edit("object edit did not round-trip"));
     }
@@ -622,6 +617,36 @@ impl PersonalPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_named_entry_is_inserted_by_name() {
+        let base = concat!(
+            "id = \"ecu\"\nbitrate = 1\n\n",
+            "[metadata.b] # keep\nmin = 1\n\n# about f\n[metadata.f]\nmin = 1\n\n",
+            "[daq.rates]\n\"b\" = 1 # fast\n\"f\" = 2\n",
+        );
+        let mut draft = parse(base).unwrap();
+        let limits: Table = "min = 2".parse().unwrap();
+        draft["metadata"]
+            .as_table_mut()
+            .unwrap()
+            .insert("d".into(), Value::Table(limits));
+        draft["daq"]["rates"]
+            .as_table_mut()
+            .unwrap()
+            .insert("d".into(), Value::Integer(3));
+        // Fields of the format itself are not sorted.
+        draft.insert("a_field".into(), Value::Integer(1));
+        assert_eq!(
+            merge(base, &draft, base).unwrap(),
+            concat!(
+                "id = \"ecu\"\nbitrate = 1\na_field = 1\n\n",
+                "[metadata.b] # keep\nmin = 1\n\n[metadata.d]\nmin = 2\n\n",
+                "# about f\n[metadata.f]\nmin = 1\n\n",
+                "[daq.rates]\n\"b\" = 1 # fast\nd = 3\n\"f\" = 2\n",
+            )
+        );
+    }
 
     #[test]
     fn a_changed_row_of_an_array_is_one_changed_line() {
