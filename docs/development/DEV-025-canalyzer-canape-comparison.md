@@ -14,7 +14,8 @@ column was checked in the code or in the running demo project.
 | Decoded names and signals in the row | Yes, by DBC | Yes |
 | Protocol names for calibration traffic | New: XCP frames of project ECUs show the ECU and the packet, for example `demo_ecu SHORT_UPLOAD` | Yes, with a description file |
 | Address, length and data of an XCP command | New: for example `4 bytes from 0x70001234`, with the byte order from the answer to CONNECT | Partly |
-| Symbol at the address, data of an XCP answer | No | Partly |
+| Command and data of an XCP answer | New: for example `For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04` | Partly |
+| Symbol at the address | No | Partly |
 | Compare two frames, statistics | Comparison reference, Bus Statistics | Detail, difference and statistics views |
 | Several independent views, filter groups | Yes | Yes |
 
@@ -39,7 +40,7 @@ column was checked in the code or in the running demo project.
 1. Conversions, and limits from A2L, for calibration (REQ-CAL-011).
 2. Parameter sets: editing and merging offline (REQ-CAL-007, REQ-XCP-UX-009).
 3. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
-4. XCP answers in the Trace bound to their command, and symbols for addresses.
+4. Symbols for the addresses of XCP commands in the Trace.
 
 ## Public sources for the Vector tools
 

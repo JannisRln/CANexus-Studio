@@ -1,11 +1,18 @@
-//! Parameters of XCP commands in the Trace (DEV-025).
+//! Parameters of XCP commands and the commands of answers in the Trace
+//! (DEV-025).
 //!
 //! Only the answer to CONNECT says in which byte order an ECU sends addresses
 //! and list numbers. The capture or replay worker sees every frame and keeps
 //! that answer; a Trace page alone may not contain it. Without the answer the
 //! bytes are shown as they are.
+//!
+//! An ECU works on one command at a time, so an answer belongs to the last
+//! command. CONNECT and its answer show which two CAN IDs belong together.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use canexus_core::{
     can::{CanFrame, CanId},
@@ -13,12 +20,16 @@ use canexus_core::{
     SourceId,
 };
 
-use crate::xcp_names::Route;
+use crate::xcp_names::{command_name, Route};
 
 /// Most CONNECT requests that wait for an answer.
 const MAX_REQUESTS: usize = 16;
 /// Most answers kept; an equal one of the same ECU is not kept again.
 const MAX_ANSWERS: usize = 256;
+/// Most connections whose commands are followed.
+const MAX_PAIRS: usize = 16;
+/// Most answers bound to a command; needs about 4 MiB when full.
+const MAX_BOUND: usize = 32_768;
 
 /// What an ECU said about its messages in its answer to CONNECT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,9 +54,43 @@ struct Answer {
 /// views. Which IDs carry XCP is decided by the view, so a definition that is
 /// added later also applies to earlier frames.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Connections(Arc<Mutex<Vec<Answer>>>);
+pub(crate) struct Connections(Arc<Mutex<Log>>);
+
+type FrameKey = (SourceId, u64);
+
+#[derive(Debug, Default)]
+struct Log {
+    answers: Vec<Answer>,
+    /// The command by the frame that answers it.
+    commands: HashMap<FrameKey, CanFrame>,
+    /// Oldest first.
+    order: VecDeque<FrameKey>,
+}
 
 impl Connections {
+    fn lock(&self) -> MutexGuard<'_, Log> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bind(&self, answer: FrameKey, command: CanFrame) {
+        let mut log = self.lock();
+        // A replay loop sees the same frame again.
+        if log.commands.insert(answer, command).is_none() {
+            log.order.push_back(answer);
+        }
+        if log.order.len() > MAX_BOUND {
+            if let Some(oldest) = log.order.pop_front() {
+                log.commands.remove(&oldest);
+            }
+        }
+    }
+
+    /// The command that the answer `event` belongs to, if both were seen.
+    fn command(&self, event: &Observed<CanFrame>) -> Option<CanFrame> {
+        let key = (event.id.source, event.id.sequence);
+        self.lock().commands.get(&key).copied()
+    }
+
     fn latest(answers: &[Answer], of: &Answer) -> Option<Layout> {
         answers
             .iter()
@@ -59,8 +104,8 @@ impl Connections {
     }
 
     fn add(&self, answer: Answer) {
-        let mut answers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if Self::latest(&answers, &answer) == Some(answer.layout) {
+        let answers = &mut self.lock().answers;
+        if Self::latest(answers, &answer) == Some(answer.layout) {
             return;
         }
         if answers.len() == MAX_ANSWERS {
@@ -71,7 +116,6 @@ impl Connections {
 
     /// The layout that `route` uses at `event`, if its CONNECT was seen.
     pub(crate) fn layout(&self, route: &Route, event: &Observed<CanFrame>) -> Option<Layout> {
-        let answers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let at = Answer {
             source: event.id.source,
             channel: event.channel,
@@ -83,7 +127,7 @@ impl Connections {
                 element: 1,
             },
         };
-        Self::latest(&answers, &at)
+        Self::latest(&self.lock().answers, &at)
     }
 }
 
@@ -91,7 +135,18 @@ impl Connections {
 /// same; it only matters on the IDs of a project ECU.
 #[derive(Debug, Default)]
 pub(crate) struct Collector {
-    requests: Vec<(SourceId, ChannelId, CanId)>,
+    requests: Vec<(SourceId, ChannelId, CanFrame)>,
+    pairs: Vec<Pair>,
+}
+
+/// Two CAN IDs that a CONNECT connected.
+#[derive(Debug)]
+struct Pair {
+    source: SourceId,
+    channel: ChannelId,
+    master: CanId,
+    slave: CanId,
+    last: Option<CanFrame>,
 }
 
 impl Collector {
@@ -101,17 +156,35 @@ impl Collector {
             let sender = (event.id.source, event.channel, event.value.id());
             // The next command ends the wait. Later answers of the ECU can
             // contain data that looks like an answer to CONNECT.
-            self.requests.retain(|request| *request != sender);
+            self.requests
+                .retain(|(source, channel, frame)| (*source, *channel, frame.id()) != sender);
+            self.follow(log, event);
             if data.first() != Some(&0xff) {
                 continue;
             }
             if let Some(layout) = connect_answer(data) {
                 let (source, channel, slave) = sender;
-                for &(_, _, master) in self
+                for &(_, _, request) in self
                     .requests
                     .iter()
                     .filter(|request| (request.0, request.1) == (source, channel))
                 {
+                    let master = request.id();
+                    self.pairs.retain(|pair| {
+                        (pair.source, pair.channel, pair.master, pair.slave)
+                            != (source, channel, master, slave)
+                    });
+                    if self.pairs.len() == MAX_PAIRS {
+                        self.pairs.remove(0);
+                    }
+                    self.pairs.push(Pair {
+                        source,
+                        channel,
+                        master,
+                        slave,
+                        last: Some(request),
+                    });
+                    log.bind((source, event.id.sequence), request);
                     log.add(Answer {
                         source,
                         channel,
@@ -125,14 +198,36 @@ impl Collector {
                 if self.requests.len() == MAX_REQUESTS {
                     self.requests.remove(0);
                 }
-                self.requests.push(sender);
+                self.requests.push((sender.0, sender.1, event.value));
             }
         }
     }
 
-    /// The answers to earlier requests may be missing.
+    /// Notes commands and binds answers on the connected IDs.
+    fn follow(&mut self, log: &Connections, event: &Observed<CanFrame>) {
+        let id = event.value.id();
+        for pair in &mut self.pairs {
+            if (pair.source, pair.channel) != (event.id.source, event.channel) {
+                continue;
+            }
+            match event.value.data() {
+                [0xc0..=0xff, ..] if id == pair.master => pair.last = Some(event.value),
+                [0xfe | 0xff, ..] if id == pair.slave => {
+                    if let Some(command) = pair.last {
+                        log.bind((event.id.source, event.id.sequence), command);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Commands or answers may be missing.
     pub(crate) fn interrupt(&mut self) {
         self.requests.clear();
+        for pair in &mut self.pairs {
+            pair.last = None;
+        }
     }
 }
 
@@ -169,6 +264,37 @@ const fn word(big_endian: bool, a: u8, b: u8) -> u16 {
     } else {
         u16::from_le_bytes([a, b])
     }
+}
+
+/// What the ECU answered to which command; `None` if its command was not seen.
+pub(crate) fn answer(
+    log: &Connections,
+    event: &Observed<CanFrame>,
+    layout: Option<Layout>,
+) -> Option<String> {
+    let command = log.command(event)?;
+    let request = command.data();
+    let mut text = format!("For {}", command_name(*request.first()?));
+    if let Some(parameters) = parameters(request, layout) {
+        text = format!("{text}, {parameters}");
+    }
+    let (&pid, values) = event.value.data().split_first()?;
+    if pid != 0xff {
+        return Some(text);
+    }
+    let values = match *request {
+        // Uploads can have fill bytes before and after their elements.
+        [0xf4 | 0xf5, count, ..] => layout.and_then(|layout| {
+            let element = usize::from(layout.element);
+            let values = values.get(element - 1..)?;
+            Some(&values[..values.len().min(usize::from(count) * element)])
+        }),
+        _ => Some(values),
+    };
+    Some(match values {
+        Some(values) if !values.is_empty() => format!("{text}: {}", hex(values)),
+        _ => text,
+    })
 }
 
 /// Parameters of a command in one line; `None` without any, or if the frame is
@@ -479,12 +605,86 @@ mod tests {
         assert_eq!(text(1), "Normal mode");
         assert_eq!(text(4), "4 bytes from 0x70001234");
         assert_eq!(text(6), "4 bytes from 0x70001234");
-        assert_eq!(detail(&view, &frames[3]), None);
+        assert_eq!(text(3), "For CONNECT, Normal mode: 05 01 08 00 08 01 01");
+        assert_eq!(
+            text(5),
+            "For SHORT_UPLOAD, 4 bytes from 0x70001234: 05 00 08 08"
+        );
 
         // The same frames again, as in a replay loop, add nothing.
         collector.restart();
         collector.observe(&frames);
-        assert_eq!(log.xcp.0.lock().unwrap().len(), 1);
+        assert_eq!(log.xcp.lock().answers.len(), 1);
+        assert_eq!(log.xcp.lock().order.len(), 2);
+        assert_eq!(text(0), "4 elements from [70 00 12 34]");
+    }
+
+    #[test]
+    fn answers_name_their_command_until_frames_are_missing() {
+        let log = Connections::default();
+        let mut collector = Collector::default();
+        let mut sequence = 0;
+        let mut answers = |collector: &mut Collector, id, data: &[u8]| {
+            sequence += 1;
+            let event = frame(id, data, sequence);
+            collector.observe(&log, &[event]);
+            let layout = log.layout(&routes()[0], &event);
+            answer(&log, &event, layout)
+        };
+        answers(&mut collector, 0x7f0, &CONNECT);
+        answers(&mut collector, 0x7f1, &ANSWER);
+        answers(&mut collector, 0x7f0, &[0xf0, 2, 0xaa, 0xbb]);
+        // DAQ data and events between command and answer.
+        assert_eq!(answers(&mut collector, 0x7f1, &[0, 1, 2]), None);
+        assert_eq!(answers(&mut collector, 0x7f1, &[0xfd, 5]), None);
+        let refused = answers(&mut collector, 0x7f1, &[0xfe, 0x24]);
+        assert_eq!(refused.as_deref(), Some("For DOWNLOAD, 2 bytes: AA BB"));
+        answers(&mut collector, 0x7f0, &[0xfd]);
+        let status = answers(&mut collector, 0x7f1, &[0xff, 0x40, 0]);
+        assert_eq!(status.as_deref(), Some("For GET_STATUS: 40 00"));
+        answers(&mut collector, 0x7f0, &UPLOAD);
+        collector.interrupt();
+        assert_eq!(answers(&mut collector, 0x7f1, &[0xff, 1, 2, 3, 4]), None);
+        // The connection itself is still known.
+        answers(&mut collector, 0x7f0, &UPLOAD);
+        let text = answers(&mut collector, 0x7f1, &[0xff, 1, 2, 3, 4]);
+        let expected = "For SHORT_UPLOAD, 4 bytes from 0x70001234: 01 02 03 04";
+        assert_eq!(text.as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn uploads_leave_out_fill_bytes() {
+        let log = Connections::default();
+        let event = frame(0x7f1, &[0xff, 0, 0, 0, 1, 2, 3, 4], 1);
+        let command = frame(0x7f0, &[0xf5, 1], 0).value;
+        log.bind((event.id.source, event.id.sequence), command);
+        for (element, expected) in [
+            (1, "For UPLOAD, 1 byte: 00"),
+            (2, "For UPLOAD, 1 element: 00 00"),
+            (4, "For UPLOAD, 1 element: 01 02 03 04"),
+        ] {
+            let layout = Layout {
+                big_endian: false,
+                element,
+            };
+            let text = answer(&log, &event, Some(layout));
+            assert_eq!(text.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_oldest_bound_answers_are_dropped() {
+        let log = Connections::default();
+        let command = frame(0x7f0, &UPLOAD, 0).value;
+        for sequence in 0..=MAX_BOUND as u64 {
+            log.bind((SourceId::new(1), sequence), command);
+        }
+        let log = log.lock();
+        assert_eq!(
+            (log.commands.len(), log.order.len()),
+            (MAX_BOUND, MAX_BOUND)
+        );
+        assert_eq!(log.order[0].1, 1);
     }
 
     #[test]
@@ -497,7 +697,7 @@ mod tests {
         collector.observe(&log, &[other]);
         collector.interrupt();
         collector.observe(&log, &[frame(0x7f1, &ANSWER, 3)]);
-        assert!(log.0.lock().unwrap().is_empty());
+        assert!(log.lock().answers.is_empty());
     }
 
     #[test]
@@ -515,6 +715,7 @@ mod tests {
             );
         }
         assert_eq!(collector.requests.len(), MAX_REQUESTS);
-        assert_eq!(log.0.lock().unwrap().len(), MAX_ANSWERS);
+        assert_eq!(log.lock().answers.len(), MAX_ANSWERS);
+        assert_eq!(collector.pairs.len(), MAX_PAIRS);
     }
 }
