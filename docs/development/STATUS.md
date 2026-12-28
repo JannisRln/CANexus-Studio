@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-039 — UDS on the usual 29-bit identifiers (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0330a0b3`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `canexus-plugin-isotp/src/monitor.rs`. REQ-DIAG-004, REQ-SCR-005.
+- Implemented: requests on 18DAxxF1 are matched with the answers on 18DAF1xx for every ECU of the channel, also in several frames. Before, one such pair had to be entered by hand. Requests to all ECUs on 18DB33F1 are matched with the answer of each ECU. `Monitor::add` lets the ISO-TP monitor follow an identifier from its first frame on.
+- Limit: 128 streams for these identifiers, one per channel, direction and identifier; about 60 ECUs on one channel. Further ones keep the names of single frames.
+- Tests: long answer with another ECU in between, functional requests of both sizes at a time, another tester address, 256 ECUs at once, limits of the monitor.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3428 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays two ECUs; Trace, "Seen on CAN 1" with the VIN of a segmented answer and the script events show all four exchanges.
+- Remaining: requests without an answer; SecurityAccess UI; real ECU; native Windows check.
+
 ## DEV-039 — Answers to functional UDS requests (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR #617, merged as `0330a0b3` with 6 of 6 checks passed on `06386821`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
 - Implemented: a request to all ECUs of a channel (7DF) is matched with the answer of every ECU. Each one is an exchange of its own in the Trace, under "Seen on CAN" in the Diagnostics panel and in `canexus.on_uds`. A request to one ECU goes first if both are open; TesterPresent without an answer leaves open requests alone.
 - Tests: two requests for the same service at a time, response pending, keep-alive in between, a segmented frame on 7DF; a real script that asks the simulated ECU.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3425 passed, 0 failed, 75 ignored; script tests with real Python. The Diagnostics panel was not looked at.

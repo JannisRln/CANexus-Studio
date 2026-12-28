@@ -143,6 +143,8 @@ pub struct Monitor {
     source: SourceId,
     streams: Vec<Stream>,
     index: HashMap<Key, usize>,
+    /// What further streams may still allocate for payloads.
+    unused_budget: usize,
     last_sequence: Option<u64>,
     last_time: Option<Duration>,
     subscription: Option<(SubscriptionId, u64)>,
@@ -163,72 +165,89 @@ impl Monitor {
         if configs.is_empty() || configs.len() > MAX_STREAMS || payload_budget == 0 {
             return Err(Error::InvalidLimits);
         }
-        let mut total = 0usize;
-        for (i, config) in configs.iter().enumerate() {
-            if config.capacity == 0 || config.capacity > MAX_PAYLOAD || config.timeout.is_zero() {
-                return Err(Error::InvalidLimits);
-            }
-            total = total
-                .checked_add(config.capacity)
-                .ok_or(Error::PayloadBudget)?;
-            if total > payload_budget {
-                return Err(Error::PayloadBudget);
-            }
-            if configs[..i].iter().any(|other| {
-                other.channel == config.channel
-                    && other.direction == config.direction
-                    && other.id == config.id
-                    && (other.addressing == config.addressing
-                        || other.addressing == Addressing::Normal
-                        || config.addressing == Addressing::Normal)
-            }) {
-                return Err(Error::AmbiguousStream);
-            }
-        }
-
-        let mut streams = Vec::with_capacity(configs.len());
-        let mut index = HashMap::with_capacity(configs.len());
-        for (i, config) in configs.iter().copied().enumerate() {
-            let instance = Isotp::create(Config {
-                route: Route {
-                    source,
-                    channel: config.channel,
-                    direction: config.direction,
-                },
-                mode: Mode::Passive {
-                    id: config.id,
-                    addressing: config.addressing,
-                    capacity: config.capacity,
-                },
-            })
-            .map_err(|error| Error::Open(OpenError::Factory(error)))?;
-            streams.push(Stream {
-                instance,
-                config,
-                first: None,
-                last_data: Duration::ZERO,
-            });
-            index.insert(
-                (
-                    config.channel,
-                    config.direction,
-                    config.id,
-                    prefix(config.addressing),
-                ),
-                i,
-            );
-        }
-        Ok(Self {
+        let mut monitor = Self {
             generation,
             source,
-            streams,
-            index,
+            streams: Vec::with_capacity(configs.len()),
+            index: HashMap::with_capacity(configs.len()),
+            unused_budget: payload_budget,
             last_sequence: None,
             last_time: None,
             subscription: None,
             loss_through: None,
             closed: false,
+        };
+        for config in configs {
+            monitor.add(*config)?;
+        }
+        Ok(monitor)
+    }
+
+    /// Starts to follow one more stream from the next frame on, for owners
+    /// that learn the identifiers from the traffic. The limits of
+    /// [`Self::new`] hold for all streams together; an error changes nothing.
+    pub fn add(&mut self, config: StreamConfig) -> Result<StreamId, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if self.streams.len() == MAX_STREAMS
+            || config.capacity == 0
+            || config.capacity > MAX_PAYLOAD
+            || config.timeout.is_zero()
+        {
+            return Err(Error::InvalidLimits);
+        }
+        let unused_budget = self
+            .unused_budget
+            .checked_sub(config.capacity)
+            .ok_or(Error::PayloadBudget)?;
+        if self.streams.iter().any(|Stream { config: other, .. }| {
+            other.channel == config.channel
+                && other.direction == config.direction
+                && other.id == config.id
+                && (other.addressing == config.addressing
+                    || other.addressing == Addressing::Normal
+                    || config.addressing == Addressing::Normal)
+        }) {
+            return Err(Error::AmbiguousStream);
+        }
+        let instance = Isotp::create(Config {
+            route: Route {
+                source: self.source,
+                channel: config.channel,
+                direction: config.direction,
+            },
+            mode: Mode::Passive {
+                id: config.id,
+                addressing: config.addressing,
+                capacity: config.capacity,
+            },
         })
+        .map_err(|error| Error::Open(OpenError::Factory(error)))?;
+        let i = self.streams.len();
+        self.streams.push(Stream {
+            instance,
+            config,
+            first: None,
+            last_data: Duration::ZERO,
+        });
+        self.index.insert(
+            (
+                config.channel,
+                config.direction,
+                config.id,
+                prefix(config.addressing),
+            ),
+            i,
+        );
+        self.unused_budget = unused_budget;
+        Ok(StreamId(i))
+    }
+
+    /// Whether a stream with normal addressing has this identifier.
+    #[must_use]
+    pub fn follows(&self, channel: ChannelId, direction: EventDirection, id: CanId) -> bool {
+        self.index.contains_key(&(channel, direction, id, None))
     }
 
     fn check(&self, generation: Generation, now: Duration) -> Result<(), Error> {
