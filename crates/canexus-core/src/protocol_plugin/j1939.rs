@@ -828,6 +828,8 @@ impl Monitor {
         })
     }
 
+    /// Reserved and fill bytes should be 0xFF, but the announced length says
+    /// which bytes count. Other values do not lose the message.
     fn control<'a>(
         &mut self,
         event: &'a Observed<CanFrame>,
@@ -870,7 +872,7 @@ impl Monitor {
                         && count <= transfer.max_block
                         && u16::from(count) <= packets + 1 - start
                 };
-                if transfer.pgn != pgn || data[3..5] != [0xff, 0xff] || !valid_window {
+                if transfer.pgn != pgn || !valid_window {
                     return Err(self.reject(key, Error::InvalidControl, event));
                 }
                 if count != 0 {
@@ -892,7 +894,6 @@ impl Monitor {
                     || transfer.phase != Phase::AwaitAck
                     || usize::from(u16::from_le_bytes([data[1], data[2]])) != transfer.length
                     || usize::from(data[3]) != transfer.length.div_ceil(7)
-                    || data[4] != 0xff
                 {
                     return Err(self.reject(key, Error::InvalidControl, event));
                 }
@@ -932,7 +933,7 @@ impl Monitor {
         let data = event.value.data();
         let length = usize::from(u16::from_le_bytes([data[1], data[2]]));
         let phase = match data[0] {
-            0x20 if key.1 == 255 && data[4] == 0xff => Phase::Bam,
+            0x20 if key.1 == 255 => Phase::Bam,
             0x10 if key.1 < 254 && key.0 != key.1 && data[4] != 0 => Phase::AwaitCts,
             _ => {
                 self.interrupt(key, Interruption::Fault(Error::InvalidTransport), None);
@@ -999,9 +1000,6 @@ impl Monitor {
         }
         let remaining = transfer.length - transfer.payload.len();
         let count = remaining.min(7);
-        if data[1 + count..].iter().any(|&byte| byte != 0xff) {
-            return Err(self.reject(key, Error::InvalidPayload, event));
-        }
         transfer.payload.extend_from_slice(&data[1..1 + count]);
         transfer.next += 1;
         transfer.last_time = now;

@@ -46,7 +46,7 @@ use crate::{
         },
         signal::{
             DbcByteOrder, DbcDecodeError, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness,
-            DbcValueType,
+            DbcValueType, MAX_DBC_PAYLOAD_BYTES,
         },
         DbcSource, DbcSourceId,
     },
@@ -58,7 +58,7 @@ pub const MAX_DBC_TEXT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MESSAGES: usize = 16_384;
 /// Longest supported message in bytes: the longest J1939 transport message.
 /// One above 64 bytes never fits one CAN frame.
-pub const MAX_MESSAGE_BYTES: u16 = 1785;
+pub const MAX_MESSAGE_BYTES: u16 = MAX_DBC_PAYLOAD_BYTES;
 /// Maximum number of signals in one message (one per bit of a 64-byte frame).
 pub const MAX_SIGNALS_PER_MESSAGE: usize = 512;
 /// Maximum number of named value tables in one resource.
@@ -1549,7 +1549,7 @@ fn finish_message(pending: PendingMessage, diagnostics: &mut Diagnostics) -> Dbc
         };
         let problem = if entry.problem.is_some() {
             entry.problem
-        } else if u16::from(entry.signal.layout.required_bytes()) > length {
+        } else if entry.signal.layout.required_bytes() > length {
             Some((entry.line, DbcDiagnosticKind::SignalOutOfMessage))
         } else {
             match entry.signal.layout.with_value_type(value_type) {
@@ -1775,10 +1775,6 @@ fn finish_message(pending: PendingMessage, diagnostics: &mut Diagnostics) -> Dbc
 }
 
 fn report_overlaps(id: CanId, signals: &[(DbcSignal, usize)], diagnostics: &mut Diagnostics) {
-    let maps: Vec<[u64; 8]> = signals
-        .iter()
-        .map(|(signal, _)| signal.layout.occupied_bits())
-        .collect();
     let hops = |start: usize| {
         let mut chain = Vec::new();
         let mut current = start;
@@ -1799,7 +1795,7 @@ fn report_overlaps(id: CanId, signals: &[(DbcSignal, usize)], diagnostics: &mut 
                 diagnostics.truncated = true;
                 return;
             }
-            if maps[a].iter().zip(&maps[b]).all(|(x, y)| x & y == 0) {
+            if !signals[a].0.layout.overlaps(signals[b].0.layout) {
                 continue;
             }
             let mut exclusive = false;
@@ -1937,8 +1933,6 @@ fn parse_signal_body(name: &str, body: &str) -> Result<DbcSignal, DbcDiagnosticK
         .ok()
         .filter(|&bits| bits <= 64)
         .ok_or(DbcDiagnosticKind::SignalTooWide)?;
-    // J1939 files declare signals beyond the longest CAN payload for
-    // transport-protocol messages.
     let layout =
         DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness).map_err(|error| {
             match error {

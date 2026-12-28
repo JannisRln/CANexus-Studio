@@ -151,16 +151,16 @@ pub struct DbcPhysicalValue {
 pub enum DbcDecodeError {
     /// Integer signal length must be between one and 64 bits.
     InvalidLength,
-    /// The signal extends beyond a 64-byte CAN FD payload.
+    /// The signal extends beyond [`MAX_DBC_PAYLOAD_BYTES`].
     OutOfFrame,
     /// Remote frames do not contain signal values.
     RemoteFrame,
     /// The observation is shorter than the signal requires.
     TruncatedPayload {
         /// Minimum payload length needed for this layout.
-        required: u8,
+        required: u16,
         /// Actual number of data bytes in the observation.
-        actual: u8,
+        actual: u16,
     },
     /// A factor or offset was NaN or infinite.
     NonFiniteConversion,
@@ -188,6 +188,10 @@ pub enum DbcEncodeError {
     WrongValueType,
 }
 
+/// Longest logical payload of a DBC message: a J1939 transport message. Longer
+/// than one CAN frame.
+pub const MAX_DBC_PAYLOAD_BYTES: u16 = 1785;
+
 /// Validated integer signal geometry, independent of a particular DBC parser.
 ///
 /// Validation takes place at construction. Extraction only reads the frame's
@@ -199,11 +203,12 @@ pub struct DbcSignalLayout {
     byte_order: DbcByteOrder,
     signedness: DbcSignedness,
     value_type: DbcValueType,
-    required_bytes: u8,
+    required_bytes: u16,
 }
 
 impl DbcSignalLayout {
-    /// Validates a DBC start bit and integer width against the CAN FD limit.
+    /// Validates a DBC start bit and integer width against
+    /// [`MAX_DBC_PAYLOAD_BYTES`].
     ///
     /// For Motorola, the start bit is converted to a linear MSB-first index;
     /// following bits cross byte boundaries towards increasing byte indices.
@@ -216,7 +221,7 @@ impl DbcSignalLayout {
         if !(1..=64).contains(&bit_length) {
             return Err(DbcDecodeError::InvalidLength);
         }
-        if start_bit >= 512 {
+        if start_bit >= MAX_DBC_PAYLOAD_BYTES * 8 {
             return Err(DbcDecodeError::OutOfFrame);
         }
         let first_bit = match byte_order {
@@ -224,7 +229,7 @@ impl DbcSignalLayout {
             DbcByteOrder::Motorola => start_bit / 8 * 8 + (7 - start_bit % 8),
         };
         let last_bit = first_bit + u16::from(bit_length) - 1;
-        if last_bit >= 512 {
+        if last_bit >= MAX_DBC_PAYLOAD_BYTES * 8 {
             return Err(DbcDecodeError::OutOfFrame);
         }
         Ok(Self {
@@ -233,7 +238,7 @@ impl DbcSignalLayout {
             byte_order,
             signedness,
             value_type: DbcValueType::Integer,
-            required_bytes: (last_bit / 8 + 1) as u8,
+            required_bytes: last_bit / 8 + 1,
         })
     }
 
@@ -285,8 +290,34 @@ impl DbcSignalLayout {
         self.byte_order
     }
 
-    /// Returns a bitmap of occupied payload bits; bit `n` of byte `b` is
-    /// index `b * 8 + n` (wire bit order, independent of byte order).
+    /// Reports whether both signals use a common payload bit.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        let first = self.first_byte().max(other.first_byte());
+        let last = self.required_bytes.min(other.required_bytes);
+        (first..last).any(|byte| self.bits_in_byte(byte) & other.bits_in_byte(byte) != 0)
+    }
+
+    const fn first_byte(self) -> u16 {
+        self.first_bit / 8
+    }
+
+    /// Occupied bits of one payload byte in wire bit order.
+    fn bits_in_byte(self, byte: u16) -> u8 {
+        let end = self.first_bit + u16::from(self.bit_length);
+        let low = self.first_bit.max(byte * 8);
+        let high = end.min(byte * 8 + 8);
+        (low..high).fold(0, |bits, position| {
+            bits | match self.byte_order {
+                DbcByteOrder::Intel => 1 << (position % 8),
+                DbcByteOrder::Motorola => 0x80 >> (position % 8),
+            }
+        })
+    }
+
+    /// Returns a bitmap of the payload bits occupied within one CAN frame of up
+    /// to 64 bytes; bit `n` of byte `b` is index `b * 8 + n` (wire bit order,
+    /// independent of byte order). Bits beyond are not included.
     #[must_use]
     pub fn occupied_bits(self) -> [u64; 8] {
         let mut map = [0u64; 8];
@@ -296,14 +327,16 @@ impl DbcSignalLayout {
                 DbcByteOrder::Intel => position,
                 DbcByteOrder::Motorola => position / 8 * 8 + (7 - position % 8),
             };
-            map[usize::from(bit / 64)] |= 1 << (bit % 64);
+            if let Some(word) = map.get_mut(usize::from(bit / 64)) {
+                *word |= 1 << (bit % 64);
+            }
         }
         map
     }
 
     /// Returns the minimum number of actual payload bytes needed.
     #[must_use]
-    pub const fn required_bytes(self) -> u8 {
+    pub const fn required_bytes(self) -> u16 {
         self.required_bytes
     }
 
@@ -375,7 +408,7 @@ impl DbcSignalLayout {
         if data.len() < usize::from(self.required_bytes) {
             return Err(DbcDecodeError::TruncatedPayload {
                 required: self.required_bytes,
-                actual: data.len() as u8,
+                actual: u16::try_from(data.len()).unwrap_or(u16::MAX),
             });
         }
 
@@ -648,12 +681,15 @@ mod tests {
                 );
             }
             assert_eq!(
-                DbcSignalLayout::new(512, 1, order, DbcSignedness::Unsigned),
+                DbcSignalLayout::new(14_280, 1, order, DbcSignedness::Unsigned),
                 Err(DbcDecodeError::OutOfFrame)
             );
         }
-        for (start, order) in [(511, DbcByteOrder::Intel), (504, DbcByteOrder::Motorola)] {
-            assert_eq!(unsigned(start, 1, order).required_bytes(), 64);
+        for (start, order) in [
+            (14_279, DbcByteOrder::Intel),
+            (14_272, DbcByteOrder::Motorola),
+        ] {
+            assert_eq!(unsigned(start, 1, order).required_bytes(), 1785);
             assert_eq!(
                 DbcSignalLayout::new(start, 2, order, DbcSignedness::Unsigned),
                 Err(DbcDecodeError::OutOfFrame)
@@ -668,6 +704,50 @@ mod tests {
             unsigned(455, 64, DbcByteOrder::Motorola).decode(&frame),
             Ok(DbcRawValue::Unsigned(u64::MAX))
         );
+    }
+
+    #[test]
+    fn overlap_agrees_with_the_occupied_bits_and_works_beyond_a_frame() {
+        let orders = [DbcByteOrder::Intel, DbcByteOrder::Motorola];
+        let layouts: Vec<_> = (0..40)
+            .flat_map(|start| [1, 3, 8, 13].map(|length| (start, length)))
+            .flat_map(|(start, length)| orders.map(|order| unsigned(start, length, order)))
+            .collect();
+        for a in &layouts {
+            for b in &layouts {
+                let common = a.occupied_bits()[0] & b.occupied_bits()[0] != 0;
+                assert_eq!(a.overlaps(*b), common, "{a:?} {b:?}");
+            }
+        }
+        // The same bits, 1000 bytes later.
+        let far = unsigned(8003, 8, DbcByteOrder::Motorola);
+        assert_eq!(far.occupied_bits(), [0; 8]);
+        assert!(far.overlaps(unsigned(8000, 4, DbcByteOrder::Intel)));
+        assert!(!far.overlaps(unsigned(8004, 4, DbcByteOrder::Intel)));
+    }
+
+    #[test]
+    fn reads_and_writes_the_last_bytes_of_a_transport_message() {
+        for (start, order) in [
+            (14_264, DbcByteOrder::Intel),
+            (14_271, DbcByteOrder::Motorola),
+        ] {
+            let layout = unsigned(start, 16, order);
+            let mut payload = [0; 1785];
+            let raw = DbcRawValue::Unsigned(0x1234);
+            layout
+                .write(&mut payload, DbcSignalRaw::Integer(raw))
+                .unwrap();
+            assert_eq!(payload.iter().filter(|byte| **byte != 0).count(), 2);
+            assert_eq!(layout.decode_payload(&payload), Ok(raw));
+            assert_eq!(
+                layout.decode_payload(&payload[..300]),
+                Err(DbcDecodeError::TruncatedPayload {
+                    required: 1785,
+                    actual: 300,
+                })
+            );
+        }
     }
 
     #[test]
