@@ -30,6 +30,7 @@
 //! and statements about them are skipped without a diagnostic.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
@@ -633,7 +634,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     let mut first_invalid_message = None;
     let mut attribute_statements: Vec<(usize, AttributeStatement)> = Vec::new();
 
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = plain_backslashes(text.strip_prefix('\u{feff}').unwrap_or(text));
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = line_index + 1;
         let trimmed = raw_line.trim();
@@ -1427,6 +1428,61 @@ fn parse_value_entries(tokens: &[String]) -> Result<(Vec<(i64, String)>, usize),
         }
     }
     Ok((entries, unsupported))
+}
+
+/// Doubles every backslash in a string that is meant as a character.
+///
+/// Only `\"` and `\\` are escapes. Tools that know no escapes also write a
+/// path such as `"C:\tools"`, and one that ends with a backslash: `"C:\"`. The
+/// quote of the latter ends the string if it ends the statement as well:
+/// nothing but `;` follows on the line, and the next line starts a statement.
+fn plain_backslashes(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut plain = String::with_capacity(text.len() + 64);
+    let mut quoted = false;
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if !quoted && line.trim_start().starts_with("//") {
+            plain.push_str(line);
+            continue;
+        }
+        let mut characters = line.char_indices().peekable();
+        while let Some((index, character)) = characters.next() {
+            plain.push(character);
+            if character == '"' {
+                quoted = !quoted;
+            }
+            if !quoted || character != '\\' {
+                continue;
+            }
+            match characters.peek() {
+                Some((_, '"')) if line[index + 2..].trim() == ";" && starts_statement(&lines) => {
+                    plain.push('\\');
+                }
+                Some(&(_, next @ ('"' | '\\'))) => {
+                    plain.push(next);
+                    characters.next();
+                }
+                _ => plain.push('\\'),
+            }
+        }
+    }
+    Cow::Owned(plain)
+}
+
+/// Whether the next line with text starts a statement, or there is none.
+fn starts_statement(lines: &std::str::SplitInclusive<'_, char>) -> bool {
+    lines
+        .clone()
+        .find_map(|line| line.split_whitespace().next())
+        .is_none_or(|word| {
+            let mut letters = word.trim_end_matches(':').bytes();
+            word.starts_with("//")
+                || word == "VERSION"
+                || (word.contains('_') && letters.all(|b| b.is_ascii_uppercase() || b == b'_'))
+        })
 }
 
 pub(crate) fn unquote(token: &str) -> Option<String> {
