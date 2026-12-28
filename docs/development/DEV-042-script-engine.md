@@ -681,7 +681,8 @@ def vin(exchange):
   out of the events.
 - Recognized are all services of ISO 14229-1 on the identifiers 7E0–7EF and on the
   route chosen for a request in the Diagnostics panel. A request to all
-  ECUs (7DF) gives one event for each ECU that answers, with `request_id` 0x7DF. A
+  ECUs gives one event for each ECU that answers, with `request_id` 0x7DF or
+  0x18DB33F1. The 29-bit identifiers 18DAxxF1 and 18DAF1xx need no setup. A
   request without an answer and exchanges with lost frames give no event.
 - The host keeps the last 1024 events of all protocols, at most 4 MiB. A script
   that was blocked for longer gets a warning in the Write Console with the number

@@ -5,7 +5,7 @@
 use crate::names::{payload, Label, Stage};
 use crate::{transaction::Tracker, Catalog, Exchange, Route};
 use canexus_core::{
-    can::CanFrame,
+    can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     session::Generation,
     uds::DEFAULT_MAX_PAYLOAD,
@@ -78,7 +78,7 @@ impl Completions {
         if route.request == route.response
             || [route.request, route.response]
                 .iter()
-                .any(|id| !id.is_extended() && (0x7df..=0x7ef).contains(&id.raw()))
+                .any(|id| Route::usual(route.channel, *id).is_some() || functional(*id))
         {
             return false;
         }
@@ -177,6 +177,9 @@ pub struct Collector {
     generation: Generation,
     source: SourceId,
     monitors: Vec<Monitor>,
+    /// Usual 29-bit identifiers. There are too many to prepare for all, so
+    /// a stream starts with the first frame of its identifier.
+    extended: Monitor,
     custom: Option<(Route, Monitor)>,
     log: Completions,
     tracker: Tracker,
@@ -186,18 +189,28 @@ pub struct Collector {
     listener: Option<Listener>,
 }
 
+/// Whether requests with this identifier go to every ECU.
+fn functional(id: CanId) -> bool {
+    Route::all_ecus(ChannelId::new(0), id.is_extended()).is_some_and(|all| all.request == id)
+}
+
+fn stream(channel: ChannelId, direction: EventDirection, id: CanId) -> StreamConfig {
+    StreamConfig {
+        channel,
+        direction,
+        id,
+        addressing: Addressing::Normal,
+        capacity: DEFAULT_MAX_PAYLOAD,
+        timeout: Duration::from_secs(1),
+    }
+}
+
 fn streams(route: Route) -> impl Iterator<Item = StreamConfig> {
     [route.request, route.response]
         .into_iter()
         .flat_map(move |id| {
-            [EventDirection::Rx, EventDirection::Tx].map(|direction| StreamConfig {
-                channel: route.channel,
-                direction,
-                id,
-                addressing: Addressing::Normal,
-                capacity: DEFAULT_MAX_PAYLOAD,
-                timeout: Duration::from_secs(1),
-            })
+            [EventDirection::Rx, EventDirection::Tx]
+                .map(|direction| stream(route.channel, direction, id))
         })
 }
 impl Collector {
@@ -235,6 +248,7 @@ impl Collector {
             return None;
         }
         let mut routes = Vec::new();
+        let mut extended = Vec::new();
         for channel in channels {
             for i in 0..8 {
                 routes.extend(streams(Route::conventional(channel, i)?));
@@ -242,18 +256,22 @@ impl Collector {
             // Request and answer have the same identifier here: one stream
             // for each direction.
             routes.extend(streams(Route::all_ecus(channel, false)?).take(2));
+            extended.extend(streams(Route::all_ecus(channel, true)?).take(2));
         }
         let monitors = routes
             .chunks(MAX_STREAMS)
             .map(|chunk| Monitor::new(generation, source, chunk, MAX_STREAMS * DEFAULT_MAX_PAYLOAD))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
+        let budget = MAX_STREAMS * DEFAULT_MAX_PAYLOAD;
+        let extended = Monitor::new(generation, source, &extended, budget).ok()?;
         let catalog = Arc::new(catalog);
         log.0.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog.clone();
         Some(Self {
             generation,
             source,
             monitors,
+            extended,
             custom: None,
             log,
             catalog,
@@ -274,6 +292,7 @@ impl Collector {
         for monitor in self
             .monitors
             .iter_mut()
+            .chain([&mut self.extended])
             .chain(self.custom.iter_mut().map(|(_, m)| m))
         {
             let _ = monitor.notify_loss(self.generation, |_| {});
@@ -306,7 +325,6 @@ impl Collector {
                 .map(|m| (r, m))
             });
         }
-        let functional = canexus_core::can::CanId::standard(0x7df);
         for event in events {
             if event.id.source != self.source
                 || self.previous.is_some_and(|p| event.id.sequence <= p)
@@ -322,16 +340,24 @@ impl Collector {
             }
             self.previous = Some(event.id.sequence);
             let id = event.value.id();
-            let standard = (!id.is_extended() && (0x7e0..=0x7ef).contains(&id.raw()))
-                .then(|| Route::conventional(event.channel, (id.raw() & 7) as u16))
-                .flatten();
-            let endpoint = standard.or_else(|| {
+            let usual = Route::usual(event.channel, id);
+            if usual.is_some()
+                && id.is_extended()
+                && !self.extended.follows(event.channel, event.direction, id)
+            {
+                // Without a free stream the frames keep their own names only.
+                let _ = self
+                    .extended
+                    .add(stream(event.channel, event.direction, id));
+            }
+            let endpoint = usual.or_else(|| {
                 custom
                     .filter(|r| r.channel == event.channel && (id == r.request || id == r.response))
             });
             for monitor in self
                 .monitors
                 .iter_mut()
+                .chain([&mut self.extended])
                 .chain(self.custom.iter_mut().map(|(_, m)| m))
             {
                 let result = monitor.observe(self.generation, event, now, |notice| {
@@ -344,7 +370,7 @@ impl Collector {
                             ..
                         } = notice
                         {
-                            if first.id == current.id && Some(id) == functional {
+                            if first.id == current.id && functional(id) {
                                 self.tracker.functional(event, data, now);
                             }
                         }
@@ -366,7 +392,7 @@ impl Collector {
                             self.tracker.frame(route, current.id, first.map(|p| p.id));
                             if let (Some(first), Outcome::Complete { data, .. }) = (first, outcome)
                             {
-                                if first.id != current.id || standard.is_none() {
+                                if first.id != current.id || usual.is_none() {
                                     let stage = if first.id == current.id {
                                         Stage::Single
                                     } else {
@@ -424,7 +450,7 @@ mod tests {
 
     /// What a listener gets for frames that arrive 1 ns apart from 1 on:
     /// request and response identifier, service, payloads and time.
-    fn listened(frames: &[(u16, &[u8])]) -> (Vec<Seen>, Completions) {
+    fn listened(frames: &[(u32, &[u8])]) -> (Vec<Seen>, Completions) {
         let source = SourceId::new(1);
         let channel = ChannelId::new(0);
         let session = CaptureSession::start(
@@ -472,7 +498,9 @@ mod tests {
                 ),
                 direction: EventDirection::Rx,
                 value: CanFrame::new(
-                    CanId::standard(*id).unwrap(),
+                    u16::try_from(*id)
+                        .map_or_else(|_| CanId::extended(*id), CanId::standard)
+                        .unwrap(),
                     CanFrameFlags::CLASSIC,
                     data.len() as u8,
                     data,
@@ -588,6 +616,82 @@ mod tests {
     }
 
     #[test]
+    fn usual_29_bit_identifiers_need_no_setup() {
+        let vin = &[0x22, 0xf1, 0x90];
+        let (seen, log) = listened(&[
+            (0x18da_10f1, &[3, 0x22, 0xf1, 0x90]),
+            (0x18da_f110, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
+            (0x18da_10f1, &[0x30, 0, 0]),
+            // Another ECU in between, and one that starts with a rest.
+            (0x18da_28f1, &[2, 0x3e, 0]),
+            (0x18da_f133, &[0x21, 1, 2, 3]),
+            (0x18da_f110, &[0x21, 4, 5, 6]),
+            (0x18da_f128, &[2, 0x7e, 0]),
+            // To all: ISO 15765-4 has one identifier for each size.
+            (0x7df, &[2, 0x3e, 0]),
+            (0x18db_33f1, &[3, 0x22, 0xf1, 0x90]),
+            (0x18da_f1fe, &[4, 0x62, 0xf1, 0x90, 1]),
+            (0x18da_f128, &[3, 0x7f, 0x22, 0x31]),
+            (0x18da_f128, &[4, 0x62, 0xf1, 0x90, 1]),
+            (0x7e8, &[2, 0x7e, 0]),
+            // Another tester address is no usual one.
+            (0x18da_10f9, &[2, 0x3e, 0]),
+            (0x18da_f910, &[2, 0x7e, 0]),
+        ]);
+        assert_eq!(
+            seen,
+            [
+                (
+                    0x18da_10f1,
+                    0x18da_f110,
+                    0x22,
+                    bytes(vin, &[0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]),
+                    6
+                ),
+                (
+                    0x18da_28f1,
+                    0x18da_f128,
+                    0x3e,
+                    bytes(&[0x3e, 0], &[0x7e, 0]),
+                    7
+                ),
+                (
+                    0x18db_33f1,
+                    0x18da_f1fe,
+                    0x22,
+                    bytes(vin, &[0x62, 0xf1, 0x90, 1]),
+                    10
+                ),
+                (
+                    0x18db_33f1,
+                    0x18da_f128,
+                    0x22,
+                    bytes(vin, &[0x7f, 0x22, 0x31]),
+                    11
+                ),
+                (0x7df, 0x7e8, 0x3e, bytes(&[0x3e, 0], &[0x7e, 0]), 13),
+            ]
+        );
+        assert_eq!(log.recent(ChannelId::new(0)).len(), 5);
+    }
+
+    #[test]
+    fn more_29_bit_identifiers_than_streams_do_no_harm() {
+        let mut frames: Vec<(u32, &[u8])> = Vec::new();
+        for ecu in 0..=0xff {
+            frames.push((0x18da_00f1 | ecu << 8, &[2, 0x3e, 0]));
+            frames.push((0x18da_f100 | ecu, &[2, 0x7e, 0]));
+        }
+        frames.push((0x7e0, &[2, 0x3e, 0]));
+        frames.push((0x7e8, &[2, 0x7e, 0]));
+        let (seen, _) = listened(&frames);
+        // Two streams wait for requests to all ECUs, two serve each ECU.
+        assert_eq!(seen.len(), (MAX_STREAMS - 2) / 2 + 1);
+        assert_eq!(seen[62].1, 0x18da_f13e);
+        assert_eq!(seen[63].1, 0x7e8);
+    }
+
+    #[test]
     fn completion_requires_an_unbroken_stream_on_the_same_channel() {
         let source = SourceId::new(1);
         let channel = ChannelId::new(0);
@@ -690,9 +794,21 @@ mod tests {
         assert!(log.exchange(&answer(21)).is_none());
         let custom = Route {
             channel,
-            request: CanId::extended(0x18da10f1).unwrap(),
-            response: CanId::extended(0x18daf110).unwrap(),
+            request: CanId::extended(0x18da_10f9).unwrap(),
+            response: CanId::extended(0x18da_f910).unwrap(),
         };
+        // Usual identifiers have their fixed partner.
+        for (extended, request) in [(true, 0x18da_10f1), (true, 0x18db_33f1), (false, 0x7e1)] {
+            let request = if extended {
+                CanId::extended(request)
+            } else {
+                CanId::standard(request as u16)
+            };
+            assert!(!log.configure(Route {
+                request: request.unwrap(),
+                ..custom
+            }));
+        }
         assert!(log.configure(custom));
         let probe = CanFrame::new(
             custom.request,

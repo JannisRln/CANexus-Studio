@@ -1,18 +1,17 @@
 # Implementation status
 
-## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
+## DEV-039 — UDS on the usual 29-bit identifiers (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `0330a0b8`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
-- Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
-- Also (owner request on 2026-12-28): a symbol in front of every variable for the kind of its type, and columns for address and size where there is room. Arrays are named by element type and dimensions, unnamed structures, unions and enums by their typedef. The cache format of the symbol index is now 7; an older cache is built again.
-- Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
-- Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing; kind, name and size of 13 types; symbols and sizes also behind a pointer; columns of a narrow list.
-- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3437 passed, 0 failed, 76 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard; the symbols with a compiled C firmware of all kinds of types, light and dark. With 410,000 entries a page loads in 13 to 77 ms (median) in the worker ([times](DEV-045-signal-engine.md#times-of-the-symbol-explorer-2026-12-28)).
-- Remaining: CI, native Windows check, very large owner firmware.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0330a0b3`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`, `observer.rs`), `canexus-plugin-isotp/src/monitor.rs`. REQ-DIAG-004, REQ-SCR-005.
+- Implemented: requests on 18DAxxF1 are matched with the answers on 18DAF1xx for every ECU of the channel, also in several frames. Before, one such pair had to be entered by hand. Requests to all ECUs on 18DB33F1 are matched with the answer of each ECU. `Monitor::add` lets the ISO-TP monitor follow an identifier from its first frame on.
+- Limit: 128 streams for these identifiers, one per channel, direction and identifier; about 60 ECUs on one channel. Further ones keep the names of single frames.
+- Tests: long answer with another ECU in between, functional requests of both sizes at a time, another tester address, 256 ECUs at once, limits of the monitor.
+- Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3428 passed, 0 failed, 75 ignored. Virtual session under Xvfb (light): a script plays two ECUs; Trace, "Seen on CAN 1" with the VIN of a segmented answer and the script events show all four exchanges.
+- Remaining: requests without an answer; SecurityAccess UI; real ECU; native Windows check.
 
 ## DEV-039 — Answers to functional UDS requests (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR opened with this change. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ed55709e`; PR #617, merged as `0330a0b3` with 6 of 6 checks passed on `06386821`, including both native desktop jobs. Owned scope: `canexus-plugin-uds` (`transaction.rs`, `capture.rs`). REQ-DIAG-004, REQ-SCR-005.
 - Implemented: a request to all ECUs of a channel (7DF) is matched with the answer of every ECU. Each one is an exchange of its own in the Trace, under "Seen on CAN" in the Diagnostics panel and in `canexus.on_uds`. A request to one ECU goes first if both are open; TesterPresent without an answer leaves open requests alone.
 - Tests: two requests for the same service at a time, response pending, keep-alive in between, a segmented frame on 7DF; a real script that asks the simulated ECU.
 - Evidence (Linux, local): Clippy with `-D warnings`; full workspace test run, 3425 passed, 0 failed, 75 ignored; script tests with real Python. The Diagnostics panel was not looked at.
@@ -102,6 +101,16 @@
 - Cause: the check on main after #604 (`a38aa101`) was cancelled after 30 minutes ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/52174184057)). Its build never found a cache, because the key contained its own job name, and took 28 minutes. Three of the recovery cases had passed by then.
 - Corrected: the job reads the release cache of the desktop job ([rules](CI.md)). Its limit is 45 minutes, so that a build without a cache fits. No check was removed.
 - Result: the PR run found the cache and built in 5 min 36 s with all four recovery cases passed; the check on main (`ef3c438e`) passed after 8 minutes.
+
+## DEV-025 / DEV-029 / DEV-045 — Symbol Explorer as one endless list (2026-12-27)
+
+- In Progress; owner/session: Claude Code session (owner request: no pages, no jumping, whole names in List); branch `claude/zealous-lamport-t5quxz`; base `0a07c5bb`; PR #618. Owned scope: Studio `project_pages/xcp/{explorer,explorer/scroll,symbol_index}.rs`, `TreeRequest::reveal` and `SearchOptions::around` in `canexus-signal-engine`. DEV-DEC-112.
+- Implemented: one list scrolls through all entries and keeps its place while it is searched, filtered, opened and resized ([rules](DEV-025-029-symbol-explorer.md#search-and-identity)). List shows whole names; the "Filtered tree" column is removed.
+- Also (owner request on 2026-12-28): a symbol in front of every variable for the kind of its type, and columns for address and size where there is room. Arrays are named by element type and dimensions, unnamed structures, unions and enums by their typedef. The cache format of the symbol index is now 7; an older cache is built again.
+- Corrected: the results disappeared during every search and every opening of a row, which moved everything below them.
+- Tests: the engine finds a page around a tree row and a ranked result, also when it is not listed; the widget scrolls through 1001 entries, and keeps its place after a search with and without a choice, after deleting text, opening, filtering, changing the view and resizing; kind, name and size of 13 types; symbols and sizes also behind a pointer; columns of a narrow list.
+- Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build of all test targets and project state passed; workspace tests 3437 passed, 0 failed, 76 ignored. Looked at under Xvfb with a firmware of 1098 variables, by mouse and keyboard; the symbols with a compiled C firmware of all kinds of types, light and dark. With 410,000 entries a page loads in 13 to 77 ms (median) in the worker ([times](DEV-045-signal-engine.md#times-of-the-symbol-explorer-2026-12-28)).
+- Remaining: CI, native Windows check, very large owner firmware.
 
 ## DEV-029 — Project problems with a remedy (2026-12-27)
 
