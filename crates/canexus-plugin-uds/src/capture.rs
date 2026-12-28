@@ -114,7 +114,11 @@ impl Completions {
         if h.transactions.len() >= 256 {
             if let Some(old) = h.transactions.pop_front() {
                 for id in &old.frames {
-                    h.index.remove(&(*id, old.route.channel));
+                    // Exchanges of one request to all ECUs share its frame.
+                    let key = (*id, old.route.channel);
+                    if h.index.get(&key).is_some_and(|x| Arc::ptr_eq(x, &old)) {
+                        h.index.remove(&key);
+                    }
                 }
             }
         }
@@ -235,6 +239,9 @@ impl Collector {
             for i in 0..8 {
                 routes.extend(streams(Route::conventional(channel, i)?));
             }
+            // Request and answer have the same identifier here: one stream
+            // for each direction.
+            routes.extend(streams(Route::all_ecus(channel, false)?).take(2));
         }
         let monitors = routes
             .chunks(MAX_STREAMS)
@@ -299,6 +306,7 @@ impl Collector {
                 .map(|m| (r, m))
             });
         }
+        let functional = canexus_core::can::CanId::standard(0x7df);
         for event in events {
             if event.id.source != self.source
                 || self.previous.is_some_and(|p| event.id.sequence <= p)
@@ -327,7 +335,21 @@ impl Collector {
                 .chain(self.custom.iter_mut().map(|(_, m)| m))
             {
                 let result = monitor.observe(self.generation, event, now, |notice| {
-                    let Some(route) = endpoint else { return };
+                    let Some(route) = endpoint else {
+                        // Only a single frame can address all ECUs.
+                        if let Notice::Frame {
+                            current,
+                            first: Some(first),
+                            result: Ok(Outcome::Complete { data, .. }),
+                            ..
+                        } = notice
+                        {
+                            if first.id == current.id && Some(id) == functional {
+                                self.tracker.functional(event, data, now);
+                            }
+                        }
+                        return;
+                    };
                     match notice {
                         Notice::Reset { .. } | Notice::Frame { result: Err(_), .. } => {
                             self.tracker.drop_route(route)
@@ -339,7 +361,7 @@ impl Collector {
                             ..
                         } => {
                             if route.request == id && first == Some(current) {
-                                self.tracker.drop_route(route);
+                                self.tracker.restart(route);
                             }
                             self.tracker.frame(route, current.id, first.map(|p| p.id));
                             if let (Some(first), Outcome::Complete { data, .. }) = (first, outcome)
@@ -398,8 +420,11 @@ mod tests {
         },
     };
 
-    #[test]
-    fn a_listener_gets_the_payloads_except_secrets() {
+    type Seen = (u32, u32, u8, Option<(Vec<u8>, Vec<u8>)>, u64);
+
+    /// What a listener gets for frames that arrive 1 ns apart from 1 on:
+    /// request and response identifier, service, payloads and time.
+    fn listened(frames: &[(u16, &[u8])]) -> (Vec<Seen>, Completions) {
         let source = SourceId::new(1);
         let channel = ChannelId::new(0);
         let session = CaptureSession::start(
@@ -413,24 +438,61 @@ mod tests {
             &[source],
         )
         .unwrap();
-        let seen: Arc<Mutex<Vec<_>>> = Arc::default();
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let sink = Arc::clone(&seen);
+        let log = Completions::default();
         let mut collector = Collector::new(
             session.input().generation(),
             source,
             [channel].into_iter(),
-            Completions::default(),
+            log.clone(),
         )
         .unwrap()
         .with_listener(Box::new(move |completed| {
             let payloads = completed.payloads;
             sink.lock().unwrap().push((
+                completed.exchange.route.request.raw(),
+                completed.exchange.route.response.raw(),
                 completed.service,
                 payloads.map(|(request, response)| (request.to_vec(), response.to_vec())),
                 completed.timestamp.ticks,
             ));
         }));
-        let frames: [(u16, &[u8]); 17] = [
+        let events: Vec<_> = (1..)
+            .zip(frames)
+            .map(|(sequence, (id, data))| Observed {
+                id: RawEventId { source, sequence },
+                channel,
+                timestamp: EventTimestamp::new(
+                    sequence,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1, 1).unwrap(),
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                direction: EventDirection::Rx,
+                value: CanFrame::new(
+                    CanId::standard(*id).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    data.len() as u8,
+                    data,
+                )
+                .unwrap(),
+            })
+            .collect();
+        collector.observe(&events, Duration::ZERO);
+        session.stop();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        (seen, log)
+    }
+
+    fn bytes(request: &[u8], response: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        Some((request.to_vec(), response.to_vec()))
+    }
+
+    #[test]
+    fn a_listener_gets_the_payloads_except_secrets() {
+        let (seen, _) = listened(&[
             (0x7e0, &[3, 0x22, 0xf1, 0x90]),
             (0x7e8, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
             (0x7e0, &[0x30, 0, 0]),
@@ -449,49 +511,80 @@ mod tests {
             (0x7e0, &[2, 0x29, 8]),
             (0x7e8, &[3, 0x69, 8, 0]),
             (0x7e0, &[3, 0x28, 0x83, 1]),
-        ];
-        let events: Vec<_> = (1..)
-            .zip(frames)
-            .map(|(sequence, (id, data))| Observed {
-                id: RawEventId { source, sequence },
-                channel,
-                timestamp: EventTimestamp::new(
-                    sequence,
-                    ClockDomainId::new(1),
-                    TimestampResolution::new(1, 1).unwrap(),
-                    TimestampOrigin::Synthetic,
-                    TimestampQuality::Uncorrelated,
-                ),
-                direction: EventDirection::Rx,
-                value: CanFrame::new(
-                    CanId::standard(id).unwrap(),
-                    CanFrameFlags::CLASSIC,
-                    data.len() as u8,
-                    data,
-                )
-                .unwrap(),
-            })
-            .collect();
-        collector.observe(&events, Duration::ZERO);
+        ]);
+        let vin = bytes(&[0x22, 0xf1, 0x90], &[0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]);
         assert_eq!(
-            *seen.lock().unwrap(),
+            seen,
             [
+                (0x7e0, 0x7e8, 0x22, vin, 4),
+                (0x7e0, 0x7e8, 0x27, None, 6),
                 (
-                    0x22,
-                    Some((
-                        vec![0x22, 0xf1, 0x90],
-                        vec![0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]
-                    )),
-                    4
+                    0x7e0,
+                    0x7e8,
+                    0x10,
+                    bytes(&[0x10, 3], &[0x7f, 0x10, 0x22]),
+                    9
                 ),
-                (0x27, None, 6),
-                (0x10, Some((vec![0x10, 3], vec![0x7f, 0x10, 0x22])), 9),
-                (0x36, Some((vec![0x36, 0x81, 0xaa], vec![0x76, 0x81])), 12),
-                (0x37, Some((vec![0x37], vec![0x77])), 14),
-                (0x29, None, 16),
+                (
+                    0x7e0,
+                    0x7e8,
+                    0x36,
+                    bytes(&[0x36, 0x81, 0xaa], &[0x76, 0x81]),
+                    12
+                ),
+                (0x7e0, 0x7e8, 0x37, bytes(&[0x37], &[0x77]), 14),
+                (0x7e0, 0x7e8, 0x29, None, 16),
             ]
         );
-        session.stop();
+    }
+
+    #[test]
+    fn every_ecu_answers_a_functional_request_for_itself() {
+        let (seen, log) = listened(&[
+            // To one ECU, still open when all are asked for the same.
+            (0x7e1, &[3, 0x22, 0xf1, 0x95]),
+            (0x7df, &[3, 0x22, 0xf1, 0x90]),
+            (0x7e8, &[3, 0x7f, 0x22, 0x78]),
+            (0x7e9, &[4, 0x62, 0xf1, 0x90, 1]),
+            (0x7e9, &[4, 0x62, 0xf1, 0x95, 2]),
+            // A keep-alive to all does not disturb open requests.
+            (0x7e2, &[2, 0x11, 1]),
+            (0x7df, &[2, 0x3e, 0x80]),
+            (0x7ea, &[2, 0x51, 1]),
+            (0x7e8, &[4, 0x62, 0xf1, 0x90, 3]),
+            (0x7df, &[2, 0x3e, 0]),
+            (0x7eb, &[4, 0x62, 0xf1, 0x90, 4]),
+            // A request to all has one frame; this is something else.
+            (0x7df, &[0x10, 9, 0x22, 0xf1, 0x90, 0xf1, 0x91, 0xf1]),
+        ]);
+        let vin = &[0x22, 0xf1, 0x90];
+        assert_eq!(
+            seen,
+            [
+                (0x7df, 0x7e9, 0x22, bytes(vin, &[0x62, 0xf1, 0x90, 1]), 4),
+                (
+                    0x7e1,
+                    0x7e9,
+                    0x22,
+                    bytes(&[0x22, 0xf1, 0x95], &[0x62, 0xf1, 0x95, 2]),
+                    5
+                ),
+                (0x7e2, 0x7ea, 0x11, bytes(&[0x11, 1], &[0x51, 1]), 8),
+                (0x7df, 0x7e8, 0x22, bytes(vin, &[0x62, 0xf1, 0x90, 3]), 9),
+            ]
+        );
+        let recent = log.recent(ChannelId::new(0));
+        assert_eq!(recent.len(), 4);
+        assert_eq!((recent[0].elapsed_ns, recent[0].pending), (Some(7), 1));
+        assert_eq!((recent[3].elapsed_ns, recent[3].pending), (Some(2), 0));
+        assert_eq!(
+            recent[3]
+                .frames
+                .iter()
+                .map(|id| id.sequence)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
     }
 
     #[test]
