@@ -82,6 +82,34 @@ Pages of an earlier version are not converted (DEV-DEC-041). The bundled demo pr
 
 Tests: `page_storage_tests.rs` (200 random layouts saved and opened, 300 random mixtures of file versions, limits, interruptions, conflict limits with real Git merges), `tests/version_control.rs`, `tests/page_storage.rs`.
 
+## Adaptation to the room (2026-12-28)
+
+[ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 4; REQ-GIT-019, DEV-DEC-131. Implemented in Studio `area_fit.rs`, used by `craft_next_host.rs` for the main window, further page windows and floating groups.
+
+**Room.** A page needs the sum of what its widgets need: each kind states characters and lines (`Builtin::least` in `project_pages.rs`), a line is a table row of the chosen density. Larger text, a denser page and a smaller window are therefore the same case.
+
+**Adapting.**
+
+1. A divider stops where one side would get less than its widgets need.
+2. If the sides do not fit beside each other, one of them becomes tabs of the neighbour it touches. Of all folds that help, the one that hides the least area is taken, and again until the page fits.
+3. The larger of both is in front. A tab the user selects stays in front until the program ends; a widget that is added or opened by a command comes to the front.
+4. With enough room the page is shown exactly as stored.
+
+**What a change in the adapted view means.** The stored layout stays complete in memory; the shown one is derived from it. After each change the folds are undone in reverse order:
+
+| Action in the adapted view | Result in the full layout |
+|---|---|
+| Select another tab | none |
+| Move a divider | the same divider |
+| Drag a folded tab out | the widget stays where it was dropped |
+| Drop a widget on the group | it joins the widget that stayed at its place |
+
+**Text size.** `View > Text size`, the application settings, and Ctrl with `+`, `-` and `0` offer 90 to 200 %. It scales text and controls and is kept with the other appearance settings of the user, not in the project.
+
+**Tests.** 2000 random pages in five window sizes: every group has room, or only one is left; undoing gives the stored layout exactly. 2000 random moves in an adapted view lose no widget. The X11 workflow of CI enlarges the text and shrinks the window, saves, returns, and compares the project files and the personal view. Time to adapt in a debug build, worst of 20: 0.2 ms for 12 widgets, 21 ms for 64, 246 ms for the limit of 256; it runs only when the page, the window or the text size changes.
+
+**Not covered.** Widgets with wide toolbars still cut off their content below the size they need for it; the stated sizes are chosen for the main content. The menu bar and status bar are not part of the page.
+
 ## Personal view (2026-12-28)
 
 [ADR-015](../requirements/30-adr-015-versionable-projects.md), stages 1 and 2; REQ-GIT-016, REQ-GIT-018, DEV-DEC-129.

@@ -1,4 +1,5 @@
 mod access_panel;
+mod area_fit;
 mod build_identity;
 mod bus_stats;
 mod bus_stats_panel;
@@ -1362,28 +1363,44 @@ impl DockContent<Panel> for Panels<'_> {
     }
 }
 
-impl craft_next_host::TabIcons for Panels<'_> {
+/// Widget kind that a panel outside project pages stands for.
+fn panel_kind(panel: &Panel) -> &'static str {
+    match panel {
+        Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
+        Panel::Inspector => "builtin.inspector",
+        Panel::Diagnostics => "builtin.diagnostics",
+        Panel::Canopen => "builtin.canopen",
+        Panel::Signals => "builtin.signals",
+        Panel::Plot => "builtin.graphics",
+        Panel::Send => "builtin.send",
+        Panel::Trigger => "builtin.trigger",
+        Panel::BusStatistics => "builtin.bus_statistics",
+        Panel::AccessAudit => "builtin.access_audit",
+        Panel::ProjectWidget(_) => "",
+    }
+}
+
+impl craft_next_host::PanelFacts for Panels<'_> {
     fn tab_icon(&self, panel: &Panel) -> ToolbarIcon {
-        if let Some(binding) = self
-            .project_bindings
+        self.binding(panel).map_or_else(
+            || project_pages::widget_icon(panel_kind(panel)),
+            project_pages::Binding::icon,
+        )
+    }
+
+    fn least_text(&self, panel: &Panel) -> [u16; 2] {
+        self.binding(panel).map_or_else(
+            || project_pages::least_text(panel_kind(panel)),
+            project_pages::Binding::least_text,
+        )
+    }
+}
+
+impl Panels<'_> {
+    fn binding(&self, panel: &Panel) -> Option<&project_pages::Binding> {
+        self.project_bindings
             .as_deref()
             .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel))
-        {
-            return binding.icon();
-        }
-        project_pages::widget_icon(match panel {
-            Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
-            Panel::Inspector => "builtin.inspector",
-            Panel::Diagnostics => "builtin.diagnostics",
-            Panel::Canopen => "builtin.canopen",
-            Panel::Signals => "builtin.signals",
-            Panel::Plot => "builtin.graphics",
-            Panel::Send => "builtin.send",
-            Panel::Trigger => "builtin.trigger",
-            Panel::BusStatistics => "builtin.bus_statistics",
-            Panel::AccessAudit => "builtin.access_audit",
-            Panel::ProjectWidget(_) => "",
-        })
     }
 }
 
@@ -6296,6 +6313,12 @@ impl App {
                             ui.close();
                         }
                     });
+                    ds::menu(ui, "Text size", |ui| {
+                        if design_system::text_scale_choices(ui) {
+                            self.shell_preferences.remember_appearance(ui.ctx());
+                            ui.close();
+                        }
+                    });
                     ds::menu(ui, "Toolbars", |ui| self.toolbar_settings(ui));
                     if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true)
                         .clicked()
@@ -6383,6 +6406,12 @@ impl App {
                 self.theme_menu(ui);
                 ds::menu(ui, "Density", |ui| {
                     if design_system::density_choices(ui) {
+                        self.shell_preferences.remember_appearance(ui.ctx());
+                        ui.close();
+                    }
+                });
+                ds::menu(ui, "Text size", |ui| {
+                    if design_system::text_scale_choices(ui) {
                         self.shell_preferences.remember_appearance(ui.ctx());
                         ui.close();
                     }
@@ -9028,6 +9057,7 @@ impl App {
             )
         {
             if let Some(panel) = shown_panel(id).filter(|panel| self.layout.contains(panel)) {
+                self.next_dock.reveal(panel);
                 if let Err(error) = self
                     .layout
                     .apply_with_permissions(Action::Activate { panel }, panel_permissions)
@@ -9564,6 +9594,7 @@ impl App {
                 }
             }
             command_palette::Action::ShowWidget(panel) => {
+                self.next_dock.reveal(panel);
                 if let Err(error) = self
                     .layout
                     .apply_with_permissions(Action::Activate { panel }, panel_permissions)
@@ -10020,6 +10051,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
+        if design_system::text_scale_keys(ui.ctx()) {
+            self.shell_preferences.remember_appearance(ui.ctx());
+        }
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
         }
