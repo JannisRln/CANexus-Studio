@@ -21,6 +21,7 @@ mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
 pub mod objects;
+mod page_order;
 mod page_storage;
 mod parse;
 mod plugin_requirements;
@@ -49,9 +50,9 @@ pub use channel_map::{
     MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
 };
 pub use definition::{
-    ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition, ResourceKind,
-    MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN,
-    SCHEMA_VERSION,
+    insert_reference, ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition,
+    ResourceKind, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND,
+    MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use elf_artifact::{

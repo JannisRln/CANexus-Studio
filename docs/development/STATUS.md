@@ -2,12 +2,12 @@
 
 ## DEV-029 / DEV-025 — Project files that merge well (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; no PR yet. Owned scope: `canexus-project` (`widget_payload.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-113.
-- Implemented: one line per widget setting and per list entry, display settings saved with their signal, one line per DBC file and script ([rules](DEV-029-modular-page-storage.md#text-form-for-version-control-2026-12-28)). Two sessions on one checkout combine independent settings of a widget.
+- In Progress; owner/session: Claude Code session (owner request: improve how projects can be versioned); branch `claude/friendly-brahmagupta-b227f5`; base `0330a0bf`; no PR yet. Owned scope: `canexus-project` (`widget_payload.rs`, `page_order.rs`, text form in `workspace.rs`, `page_storage.rs`, `objects.rs`, `workspace_save.rs`), saved form of `PlotPreferences` in `plot.rs`, bundled demo pages. REQ-GIT-003, REQ-GIT-006, REQ-GIT-008, DEV-DEC-117, DEV-DEC-118.
+- Implemented: lasting names of dock nodes and insertion by name; one line per widget setting and per list entry, display settings saved with their signal, one line per DBC file and script ([rules](DEV-029-modular-page-storage.md#text-form-for-version-control-2026-12-28)). Two sessions on one checkout combine independent settings of a widget.
 - Corrected: saving `canexus.toml` changed Windows line endings, so that the whole file was shown as changed.
 - Tests: real Git branches with independent settings of one widget, added DBC files, one-line differences, Windows line endings, comments; a removed signal does not move the display settings of another one.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3436 passed, 0 failed, 75 ignored.
-- Remaining: two layout changes on one page still conflict (about 70 % of random pairs), and about 1 % merge without a conflict into a page that does not open; a merge on the page model is proposed. The GUI was not looked at; native Windows check.
+- Remaining: two layout changes on one page still conflict (47 % of random pairs, 71 % before), and 1 to 2 % merge without a conflict into a page that does not open; [ADR-015](../requirements/30-adr-015-versionable-projects.md) proposes the architecture for this and awaits owner approval; no further storage change before that. The GUI was not looked at; native Windows check.
 
 ## DEV-039 — Answers to functional UDS requests (2026-12-28)
 

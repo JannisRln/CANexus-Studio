@@ -619,6 +619,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_named_entry_is_inserted_by_name() {
+        let base = concat!(
+            "id = \"ecu\"\nbitrate = 1\n\n",
+            "[metadata.b] # keep\nmin = 1\n\n# about f\n[metadata.f]\nmin = 1\n\n",
+            "[daq.rates]\n\"b\" = 1 # fast\n\"f\" = 2\n",
+        );
+        let mut draft = parse(base).unwrap();
+        let limits: Table = "min = 2".parse().unwrap();
+        draft["metadata"]
+            .as_table_mut()
+            .unwrap()
+            .insert("d".into(), Value::Table(limits));
+        draft["daq"]["rates"]
+            .as_table_mut()
+            .unwrap()
+            .insert("d".into(), Value::Integer(3));
+        // Fields of the format itself are not sorted.
+        draft.insert("a_field".into(), Value::Integer(1));
+        assert_eq!(
+            merge(base, &draft, base).unwrap(),
+            concat!(
+                "id = \"ecu\"\nbitrate = 1\na_field = 1\n\n",
+                "[metadata.b] # keep\nmin = 1\n\n[metadata.d]\nmin = 2\n\n",
+                "# about f\n[metadata.f]\nmin = 1\n\n",
+                "[daq.rates]\n\"b\" = 1 # fast\nd = 3\n\"f\" = 2\n",
+            )
+        );
+    }
+
+    #[test]
     fn a_changed_row_of_an_array_is_one_changed_line() {
         let table = |cell: i64| -> Table {
             format!("list = [1, 2]\n[arrays.map]\nvalues = [[1, 2], [3, {cell}]]\n[arrays.deep]\nvalues = [[[1], [2]]]")

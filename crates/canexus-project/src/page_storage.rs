@@ -548,8 +548,10 @@ impl PageStore {
             let mut page = page.clone();
             clear_tab_selection(&mut page);
             let name = PathBuf::from(format!("{}.toml", page.id));
-            let source = sources.get(&page.id).unwrap_or(&page.id);
-            let text = match self.files.get(source) {
+            let source = sources.get(&page.id).unwrap_or(&page.id).clone();
+            let saved = self.files.get(&source);
+            crate::page_order::arrange(&mut page, saved.map(|old| &old.page));
+            let text = match saved {
                 Some(old) if old.page == page && old.order == order => old.text.clone(),
                 Some(old) => edit_page(&name, old, &page, order)?,
                 None => write_page_toml(&page, order),
@@ -560,7 +562,7 @@ impl PageStore {
             let mut file = decode(&name, text)?;
             file.root = self
                 .files
-                .get(source)
+                .get(&source)
                 .map_or_else(|| self.roots[0].clone(), |f| f.root.clone());
             if file.page != page || file.order != order {
                 return Err(invalid(&name, "page round-trip failed").into());
@@ -954,6 +956,37 @@ fn edit_page(
     Ok(edited)
 }
 
+/// Tables with one entry per name chosen by the user, without own order.
+const SORTED_TABLES: [&str; 4] = ["contracts", "metadata", "rates", "values"];
+
+/// Adds an entry before the first greater name. Existing entries keep their
+/// order, comments and form. Two people who add different entries then
+/// usually change different places of the file.
+pub(crate) fn insert_sorted(target: &mut toml_edit::Table, name: &str, mut item: Item) {
+    let later: Vec<String> = target
+        .iter()
+        .map(|(key, _)| key.to_owned())
+        .skip_while(|key| key.as_str() < name)
+        .collect();
+    let position = later
+        .first()
+        .and_then(|key| target.get(key))
+        .and_then(Item::as_table)
+        .and_then(toml_edit::Table::position);
+    if let (Some(table), Some(position)) = (item.as_table_mut(), position) {
+        // Tables of the same position are written in the order of the keys.
+        table.set_position(Some(position));
+    }
+    let later: Vec<_> = later
+        .iter()
+        .filter_map(|key| target.remove_entry(key))
+        .collect();
+    target.insert(name, item);
+    for (key, item) in later {
+        target.insert_formatted(&key, item);
+    }
+}
+
 pub(crate) fn patch_table(
     target: &mut toml_edit::Table,
     replacement: &toml_edit::Table,
@@ -978,6 +1011,13 @@ pub(crate) fn patch_table(
                 item.as_table(),
             ) {
                 patch_table(old, new, a, b);
+                if SORTED_TABLES.contains(&key.as_str()) {
+                    for name in b.keys().filter(|name| !a.contains_key(*name)) {
+                        if let Some(entry) = old.remove(name) {
+                            insert_sorted(old, name, entry);
+                        }
+                    }
+                }
                 continue;
             }
             if let (Some(a), Some(b), Some(old), Some(new)) = (

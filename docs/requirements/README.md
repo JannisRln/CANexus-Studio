@@ -45,6 +45,7 @@
 
 28. [ADR-013 — Project pages and widget instances](28-adr-013-project-pages-widgets.md)
 29. [ADR-014 — Modular Git-friendly project storage](29-adr-014-modular-project-storage.md)
+30. [ADR-015 — Projects that several people can version (Proposed)](30-adr-015-versionable-projects.md)
 
 ## Confirmed requirements since v0.5
 

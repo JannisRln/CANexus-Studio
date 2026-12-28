@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{value, Item, Table, TableLike};
 
-use crate::page_storage::{edited_text, parse_edit, writer_lock, PageStore};
+use crate::page_storage::{edited_text, insert_sorted, parse_edit, writer_lock, PageStore};
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
@@ -929,7 +929,7 @@ fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSa
 
 /// Update individual fields instead of regenerating the entire channel section.
 /// Retained tables, keys, comments and unchanged numeric/string spelling keep
-/// their original decoration. New channel names are appended in sorted order.
+/// their original decoration. New channels are inserted by name.
 fn edit_channels(
     original: &str,
     current: &BTreeMap<String, ChannelDefinition>,
@@ -952,6 +952,7 @@ fn edit_channels(
         for name in current.keys().filter(|name| !desired.contains_key(*name)) {
             section.remove(name);
         }
+        let mut added = Vec::new();
         for (name, channel) in desired {
             if let Some(previous) = current.get(name) {
                 if previous == channel {
@@ -982,7 +983,14 @@ fn edit_channels(
                 if let Some(rate) = channel.data_bitrate {
                     fields.insert("data_bitrate", value(i64::from(rate)));
                 }
-                section.insert(name, Item::Table(fields));
+                added.push((name, Item::Table(fields)));
+            }
+        }
+        for (name, item) in added {
+            if let Some(section) = document["channels"].as_table_mut() {
+                insert_sorted(section, name, item);
+            } else if let Some(section) = document["channels"].as_table_like_mut() {
+                section.insert(name, item);
             }
         }
     }

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use canexus_project::{
-    load, widget_payload, DockNode, ProjectSaveDraft, WidgetInstance, WorkspaceDefinition,
-    WorkspaceEdit, WorkspacePage,
+    load, widget_payload, ChannelDefinition, ChannelKind, DockAxis, DockNode, ProjectSaveDraft,
+    WidgetInstance, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
 };
 
 const ROOT: &str = concat!(
@@ -310,4 +310,117 @@ fn an_unchanged_list_keeps_its_form() {
         project.changed_lines(),
         ["+dbc = [", "+    \"base.dbc\",", "+]"]
     );
+}
+
+/// Docks a widget beside the group of `peer`. All nodes are numbered anew,
+/// as the desktop does on every capture.
+fn dock(project: &Project, id: &str, peer: &str) {
+    project.edit(|draft| {
+        let (active, mut pages) = draft.workspace.take().unwrap().into_parts();
+        let page = &mut pages[0];
+        let mut widget = page.widgets[0].clone();
+        widget.id = id.into();
+        page.widgets.push(widget);
+        let group = page
+            .nodes
+            .iter()
+            .position(|node| matches!(node, DockNode::Tabs { widgets, .. } if widgets[0] == peer))
+            .unwrap();
+        let mut old = page.nodes[group].clone();
+        let DockNode::Tabs { id: name, .. } = &mut old else {
+            unreachable!()
+        };
+        let place = std::mem::replace(name, "old".into());
+        page.nodes[group] = DockNode::Split {
+            id: place,
+            axis: DockAxis::Vertical,
+            ratio_per_mille: 500,
+            first: "old".into(),
+            second: "new".into(),
+        };
+        page.nodes.push(old);
+        page.nodes.push(DockNode::Tabs {
+            id: "new".into(),
+            widgets: vec![id.into()],
+            active: 0,
+        });
+        let names: Vec<String> = page.nodes.iter().map(|node| node.id().into()).collect();
+        let rename = |id: &mut String| {
+            let index = names.iter().position(|name| name == id).unwrap();
+            *id = format!("node-{index}");
+        };
+        for node in &mut page.nodes {
+            match node {
+                DockNode::Tabs { id, .. } => rename(id),
+                DockNode::Split {
+                    id, first, second, ..
+                } => [id, first, second].into_iter().for_each(rename),
+            }
+        }
+        page.root.iter_mut().for_each(rename);
+        draft.workspace = Some(WorkspaceDefinition::new(active, pages).unwrap());
+    });
+}
+
+#[test]
+fn widgets_docked_at_different_groups_merge() {
+    let project = Project::new();
+    dock(&project, "f-plot", "trace-1");
+    dock(&project, "p-values", "f-plot");
+    git(project.dir.path(), &["commit", "-am", "layout"]);
+    let output = project.merge(
+        |project| dock(project, "a-left", "trace-1"),
+        |project| dock(project, "k-right", "p-values"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        project.read("canexus/pages/main.toml")
+    );
+    let loaded = load(&project.manifest()).unwrap();
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let workspace = loaded.definition.workspace.unwrap();
+    let page = &workspace.pages()[0];
+    assert_eq!(page.widgets.len(), 5);
+    // Each new widget is beside the one it was docked to.
+    let group = |widget: &str| {
+        let holds = |node: &&DockNode| matches!(node, DockNode::Tabs { widgets, .. } if widgets[0] == widget);
+        page.nodes.iter().find(holds).unwrap().id().to_owned()
+    };
+    for (peer, added) in [("trace-1", "a-left"), ("p-values", "k-right")] {
+        let (peer, added) = (group(peer), group(added));
+        assert!(page.nodes.iter().any(|node| matches!(
+            node,
+            DockNode::Split { first, second, .. } if *first == peer && *second == added
+        )));
+    }
+}
+
+#[test]
+fn channels_added_at_different_places_merge() {
+    let add = |name: &'static str| {
+        move |project: &Project| {
+            project.edit(|draft| {
+                let channel = ChannelDefinition {
+                    kind: ChannelKind::Can,
+                    bitrate: 250_000,
+                    data_bitrate: None,
+                };
+                draft
+                    .channels
+                    .as_mut()
+                    .unwrap()
+                    .insert(name.into(), channel);
+            });
+        }
+    };
+    let project = Project::new();
+    let output = project.merge(add("body"), add("powertrain"));
+    let text = project.read("canexus.toml");
+    assert!(output.status.success(), "{text}");
+    let loaded = load(&project.manifest()).unwrap();
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let names: Vec<_> = loaded.definition.channels.keys().collect();
+    assert_eq!(names, ["body", "can1", "can2", "powertrain"]);
+    assert!(text.find("[channels.body]").unwrap() < text.find("[channels.can1]").unwrap());
 }

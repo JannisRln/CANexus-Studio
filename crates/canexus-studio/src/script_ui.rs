@@ -1427,7 +1427,7 @@ impl ScriptUi {
             )
             .clicked()
             {
-                references.push(expression.into());
+                canexus_project::insert_reference(&mut references, expression.into());
                 self.new_reference.clear();
                 edited = true;
             }

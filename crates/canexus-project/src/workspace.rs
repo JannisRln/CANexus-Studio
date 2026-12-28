@@ -255,7 +255,8 @@ impl WorkspaceDefinition {
     }
 
     /// Compares the portable layout without current page or tab selection and
-    /// without node IDs: the desktop names the dock nodes anew on every capture.
+    /// without node IDs and widget order: the desktop names the dock nodes anew
+    /// on every capture, and a saved page has its own order.
     #[must_use]
     pub fn same_portable_layout(&self, other: &Self) -> bool {
         self.pages.len() == other.pages.len()
@@ -266,6 +267,8 @@ impl WorkspaceDefinition {
                 clear_tab_selection(&mut b);
                 name_nodes_by_position(&mut a);
                 name_nodes_by_position(&mut b);
+                a.widgets.sort_by(|a, b| a.id.cmp(&b.id));
+                b.widgets.sort_by(|a, b| a.id.cmp(&b.id));
                 a == b
             })
     }

@@ -80,15 +80,14 @@ impl Navigation {
                 continue;
             };
             for node in &mut page.nodes {
+                // A page file names its nodes itself, so only the widgets count.
                 if let DockNode::Tabs {
-                    id,
-                    widgets,
-                    active,
+                    widgets, active, ..
                 } = node
                 {
-                    if let Some(index) = tabs
-                        .get(id)
-                        .and_then(|selected| widgets.iter().position(|widget| widget == selected))
+                    if let Some(index) = widgets
+                        .iter()
+                        .position(|widget| tabs.values().any(|selected| selected == widget))
                     {
                         *active = index;
                     }
@@ -217,6 +216,34 @@ mod tests {
             minimized: Vec::new(),
             anchors: Vec::new(),
         }
+    }
+
+    #[test]
+    fn selected_tab_is_found_when_the_saved_page_names_its_nodes_otherwise() {
+        let model = |node: &str, active: usize| {
+            let mut page = page("one");
+            page.root = Some(node.into());
+            page.widgets = ["left", "right"]
+                .map(|id| canexus_project::WidgetInstance {
+                    id: id.into(),
+                    kind: "builtin.trace".into(),
+                    title: id.into(),
+                    configuration_version: 1,
+                    configuration: String::new(),
+                })
+                .into();
+            page.nodes = vec![DockNode::Tabs {
+                id: node.into(),
+                widgets: vec!["left".into(), "right".into()],
+                active,
+            }];
+            WorkspaceDefinition::new("one".into(), vec![page]).unwrap()
+        };
+        let navigation = Navigation::from_workspace(&model("node-0", 1));
+        assert_eq!(
+            navigation.apply(&model("tabs-left", 0)),
+            model("tabs-left", 1)
+        );
     }
 
     #[test]

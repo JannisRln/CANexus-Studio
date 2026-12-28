@@ -2677,15 +2677,13 @@ fn is_discovered_dbc(project: &LoadedProject, path: &str) -> bool {
         .any(|resource| resource.expression == path)
 }
 
-/// Editable DBC library: saved references, then files found in the project
+/// Editable DBC library: saved references and files found in the project
 /// folder.
 fn library_draft(project: &LoadedProject) -> ProjectDbcConfiguration {
     let mut dbcs = project.definition.dbcs();
-    dbcs.library.extend(
-        project
-            .discovered_dbcs()
-            .map(|resource| resource.expression.clone()),
-    );
+    for resource in project.discovered_dbcs() {
+        canexus_project::insert_reference(&mut dbcs.library, resource.expression.clone());
+    }
     dbcs
 }
 
@@ -3510,7 +3508,7 @@ mod tests {
             load(&file).unwrap().definition.dbcs().library,
             ["dbc/b.dbc"]
         );
-        assert_eq!(ui.dbc_draft.library, ["dbc/b.dbc", "a.dbc"]);
+        assert_eq!(ui.dbc_draft.library, ["a.dbc", "dbc/b.dbc"]);
 
         // "Reload DBCs" picks up a file added while the project is open.
         fs::write(dir.path().join("dbc/c.dbc"), DEMO_DBC).unwrap();
@@ -3520,7 +3518,7 @@ mod tests {
             assert!(Instant::now() < deadline, "reload timed out");
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(ui.dbc_draft.library, ["dbc/b.dbc", "a.dbc", "dbc/c.dbc"]);
+        assert_eq!(ui.dbc_draft.library, ["a.dbc", "dbc/b.dbc", "dbc/c.dbc"]);
         assert_eq!(ui.take_saved_dbcs().unwrap().len(), 3);
         assert!(!ui.configuration_dirty());
     }

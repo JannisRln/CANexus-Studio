@@ -70,6 +70,17 @@ pub struct ProjectDbcConfiguration {
     pub assignments: BTreeMap<String, Vec<String>>,
 }
 
+/// Adds a reference to a list without own order, such as the DBC library or
+/// the scripts: before the first greater one, so that two people rarely add
+/// at the same place of the file. Existing entries keep their order.
+pub fn insert_reference(list: &mut Vec<String>, reference: String) {
+    let index = list
+        .iter()
+        .position(|entry| *entry > reference)
+        .unwrap_or(list.len());
+    list.insert(index, reference);
+}
+
 impl ProjectDbcConfiguration {
     /// Assigns a known resource at the lowest channel priority.
     pub fn assign(&mut self, channel: &str, path: &str) {
