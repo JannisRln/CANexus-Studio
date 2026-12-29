@@ -35,7 +35,7 @@ impl Target {
         match self {
             Self::Widget(_, s) => Evidence {
                 path: s.label(),
-                unit: Some(s.unit.clone()),
+                unit: s.unit.clone(),
                 expected: s.expected.clone(),
                 ..Default::default()
             },
@@ -73,6 +73,8 @@ pub(super) struct Explorer {
     elements_of: Option<(usize, bool)>,
     /// Compiler of the focused row.
     compiler: Option<String>,
+    /// Compilation unit of the details, as the firmware names it.
+    source: Option<String>,
     /// Values below the focused row for the current elements.
     values: Option<Result<Values, String>>,
     /// Place of the list among all entries.
@@ -255,6 +257,7 @@ impl Explorer {
         self.elements.clear();
         self.elements_of = None;
         self.compiler = None;
+        self.source = None;
         self.values = None;
     }
     /// Values the focused row adds to a display. Choosing another row starts
@@ -274,10 +277,9 @@ impl Explorer {
                         _ => format!("0-{}", length - 1),
                     })
                     .collect();
-                self.compiler = page.rows[id]
-                    .selection
-                    .as_ref()
-                    .and_then(|selection| page.index.compiler_of(selection));
+                let selection = page.rows[id].selection.as_ref();
+                self.compiler = selection.and_then(|s| page.index.compiler_of(s));
+                self.source = selection.and_then(|s| page.index.source_of(s));
                 self.values = None;
             }
             if self.values.is_none() {
@@ -597,7 +599,7 @@ impl XcpView {
             if let Some(selection) = &row.selection {
                 ui.label(format!(
                     "{} · {} · {}",
-                    selection.unit,
+                    page.index.source_of(selection).unwrap_or_default(),
                     row.ty,
                     page.index
                         .owners
@@ -1858,9 +1860,7 @@ impl Explorer {
                 fact(ui, "Size", &size_label(row));
             }
             fact(ui, "Unit", &extra.unit);
-            if let Some(s) = &row.selection {
-                fact(ui, "Source", &s.unit);
-            }
+            fact(ui, "Source", self.source.as_deref().unwrap_or_default());
             fact(ui, "Compiler", self.compiler.as_deref().unwrap_or_default());
             if row.level > 0 {
                 fact(ui, "Address", address(row));

@@ -53,4 +53,6 @@ can_id = 1000
 signal = "BatteryCurrent"
 ```
 
+An ECU variable has `kind = "xcp"`, `ecu` and `signal` ([names of variables](../requirements/xcp-project-storage-contract.md#names-of-variables-2026-12-29-dev-dec-143)).
+
 `kind` is `dbc`, `xcp`, `canopen` or `computed` (with the `id` of the other signal). A file with a wrong formula does not keep the project from opening.

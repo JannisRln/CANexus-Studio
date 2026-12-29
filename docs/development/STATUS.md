@@ -195,9 +195,19 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-044 — ECU variables saved by name, independent of the build (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts when the ELF changes; proposal approved); branch `claude/friendly-brahmagupta-b227f5`; base `4060547f`. Owned scope: `canexus-firmware-debug` `selector.rs`, Core `measurement/xcp.rs`, `canexus-project` `computed_definition.rs`, Studio `project_pages/xcp.rs`, `xcp/routes.rs`, `xcp/signal_list.rs`, `xcp/symbol_index.rs`, `signals.rs`. REQ-GIT-012, REQ-GIT-015, REQ-XCP-UX-014, DEV-DEC-143.
+- Found with real GCC builds and `git merge`: a signal saved with the ELF of one person was missing in the ELF of another one, because the build folder was part of its name; a new channel changed 12 signal lines in 3 files and conflicted with a signal added by someone else.
+- Implemented: plots, value displays, the Calibration Table, computed signals and XCP tools save ECU and variable only ([format](../requirements/xcp-project-storage-contract.md#names-of-variables-2026-12-29-dev-dec-143)). Firmware and route come from the ECU definition. **Use current firmware** is gone, because a changed firmware or route applies at once. The Symbol Explorer names the source file of a variable.
+- Tests: two builds of the same sources in different folders and on different systems save the same text and find each other's variables; an ambiguous name is refused; the names survive the file; a changed ECU changes no saved widget.
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3689 passed, 0 failed, 83 ignored. Tried in the running app (Xvfb, demo project): measuring, the ELF replaced by another build, measuring again and saving changed no project file; a variable added to a plot is one new line.
+- Saved signals of older projects have to be added again (no migration before the first release). The demo project gets a new folder.
+- Remaining: channels are still numbers in other settings; address ranges and the EPK address are still fixed numbers; a personal ELF path; native Windows by hand.
+
 ## DEV-029 — Project check finds personal files in Git, ADR-015 stage 5 (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `cbb1af75`. Owned scope: `canexus-cli` `project_cli.rs`, `DiagnosticCode`. REQ-GIT-016, REQ-GIT-022 (project check only).
+- In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `cbb1af75`; PR #661, merged as `d489ae44`; all nine Windows/Linux jobs passed on the PR and on main. Owned scope: `canexus-cli` `project_cli.rs`, `DiagnosticCode`. REQ-GIT-016, REQ-GIT-022 (project check only).
 - Implemented: `canexus-cli project check` reports files of `canexus/local` that Git tracks as errors; `--strict` returns 1 for warnings, too ([use in a hook or CI](DEV-029-project-loader.md#cli-canexus-cli-project-check-path)). Missing neighbours, duplicate widgets and folders without a widget were reported before.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3649 passed, 0 failed, 83 ignored. Tried with the demo project and as a pre-commit hook with the project in a subfolder: a commit with a personal file is refused.
 - Remaining: the check does not read the settings of widgets, so an unreadable filter group is only shown in the application. Merge driver.

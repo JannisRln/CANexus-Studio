@@ -19,7 +19,7 @@ use canexus_project::computed_definition::{ComputedDefinition, ComputedInput, Db
 
 use crate::{
     plot::{ComputedBinding, DbcSignalBinding, SignalBinding},
-    project_pages::{portable_path, Routes},
+    project_pages::portable_path,
     signal_store::SeriesMeta,
 };
 
@@ -213,31 +213,6 @@ impl ComputedSignals {
             .collect()
     }
 
-    /// Gives ECU signals in formulas their current identity. Returns whether
-    /// the signals have to be checked again.
-    pub(crate) fn follow_routes(&mut self, routes: &Routes) -> bool {
-        let mut changed = Vec::new();
-        for entry in &self.entries {
-            let mut definition = entry.definition.clone();
-            for input in definition.inputs.values_mut() {
-                if let ComputedInput::Xcp(binding) = input {
-                    let current = binding.resolve().and_then(|key| routes.follow(&key));
-                    if let Some(current) = current {
-                        *binding = current.binding();
-                    }
-                }
-            }
-            if definition != entry.definition {
-                changed.push(definition);
-            }
-        }
-        let any = !changed.is_empty();
-        for definition in changed {
-            self.put(definition);
-        }
-        any
-    }
-
     /// Checks every signal and prepares the usable ones for the decoder.
     pub(crate) fn check(&mut self, resolve: Resolve<'_>) {
         let definitions: Vec<_> = self.entries.iter().map(|e| &e.definition).collect();
@@ -328,9 +303,7 @@ fn binding_of(input: &ComputedInput, directory: &Path) -> SignalBinding {
 fn short_name(input: &ComputedInput) -> String {
     match input {
         ComputedInput::Dbc(dbc) => dbc.signal.clone(),
-        ComputedInput::Xcp(xcp) => xcp
-            .resolve()
-            .map_or_else(String::new, |key| key.name().to_owned()),
+        ComputedInput::Xcp(xcp) => xcp.symbol().path(),
         ComputedInput::Canopen(signal) => signal.name.clone(),
         ComputedInput::Computed { id } => id.clone(),
     }

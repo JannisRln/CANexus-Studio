@@ -14,7 +14,7 @@ use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use toml::{Table, Value};
 
-use super::{routes, MAX_SELECTIONS};
+use super::MAX_SELECTIONS;
 use crate::{
     project_ui::ProjectUi,
     toolbar_icons::{icon_button, ToolbarIcon},
@@ -413,19 +413,6 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
         ecu,
         (!measuring).then_some("Start the measurement first."),
     );
-    let firmware = saved.as_ref().and_then(|saved| saved.elf.as_deref());
-    let outdated = |signal: &Measured| Some(signal.key.artifact()) != firmware;
-    if signals.iter().any(outdated)
-        && ui
-            .add(icon_button(ToolbarIcon::Refresh, "Use current firmware"))
-            .on_hover_text(
-                "Take over the firmware of the ECU setup for the signals of open pages, by exact name",
-            )
-            .clicked()
-    {
-        routes::use_current_firmware(ecu);
-        ui.ctx().request_repaint();
-    }
     ui.separator();
     let gap = ui.spacing().item_spacing.x;
     let height = ui.spacing().interact_size.y;
@@ -472,13 +459,6 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
                 egui::Label::new(egui::RichText::new(&places).small().weak()).truncate(),
             )
             .on_hover_text(places);
-            if outdated(signal) {
-                components::status(ui, StatusKind::Warning, "Not measured: other firmware")
-                    .on_hover_text(format!(
-                        "Added for {}. Choose Use current firmware, or remove it.",
-                        signal.key.artifact()
-                    ));
-            }
         });
         ui.separator();
     }

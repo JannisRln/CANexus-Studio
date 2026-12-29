@@ -7111,7 +7111,7 @@ impl App {
         }
         // Shown signals follow a changed XCP route of their ECU.
         let routes = project_pages::Routes::load(&self.project, ctx);
-        self.signals.follow_routes(&routes);
+        self.signals.follow_routes(routes.ecus());
         // The Trace names the XCP frames of these ECUs.
         for trace in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -7148,12 +7148,7 @@ impl App {
         }
         if let Some(pages) = &self.project_pages {
             for (place, preferences) in pages.displays_outside(&panels) {
-                let mut signals = self.signals.measured_signals(&preferences);
-                for key in &mut signals {
-                    if let Some(current) = routes.follow(key) {
-                        *key = current;
-                    }
-                }
+                let signals = self.signals.measured_signals(&preferences);
                 shown.extend(signals.iter().cloned());
                 places.push((place, signals));
             }

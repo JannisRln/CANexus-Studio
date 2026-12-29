@@ -50,6 +50,7 @@ use crate::{
         sample_text, BindingDisplay, ComputedBinding, DbcSignalBinding, PlotPreferences, PlotState,
         SignalBinding, SignalDisplay,
     },
+    project_pages::EcuRoutes,
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
         MAX_OBJECTS, MAX_SELECTED,
@@ -463,7 +464,7 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
 
 fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> {
     if let Some(key) = key.as_xcp() {
-        return Some(SignalBinding::Xcp(key.binding()));
+        return Some(SignalBinding::Xcp(key.reference()?));
     }
     if let Some(key) = key.as_canopen() {
         return Some(SignalBinding::Canopen(key.signal().clone()));
@@ -479,12 +480,16 @@ fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> 
     binding_for(slot, key)
 }
 
-fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesMeta> {
+fn resolve_binding(
+    slots: &[DbcSlot],
+    ecus: &EcuRoutes,
+    binding: &SignalBinding,
+) -> Option<SeriesMeta> {
     let dbc = match binding {
         SignalBinding::Dbc(dbc) => dbc,
         SignalBinding::Xcp(xcp) => {
             return Some(SeriesMeta {
-                key: xcp.resolve()?.into_object(),
+                key: ecus.key(xcp)?.into_object(),
                 message_name: "XCP".into(),
                 unit: String::new(),
                 labels: Vec::new(),
@@ -662,6 +667,7 @@ impl ProjectGraphics {
         panel: Panel,
         targets: &[Target],
         slots: &[DbcSlot],
+        ecus: &EcuRoutes,
     ) -> Result<Vec<SignalBinding>, &'static str> {
         if targets.is_empty() || targets.len() > MAX_RULES {
             return Err("Invalid selection size.");
@@ -677,7 +683,7 @@ impl ProjectGraphics {
             .instances
             .iter()
             .flat_map(|view| &view.bindings)
-            .filter_map(|binding| resolve_binding(slots, binding).map(|meta| meta.key))
+            .filter_map(|binding| resolve_binding(slots, ecus, binding).map(|meta| meta.key))
             .collect();
         for target in targets {
             let dbc = target.dbc.as_ref().ok_or("Select DBC signals only.")?;
@@ -692,7 +698,7 @@ impl ProjectGraphics {
                 extended: target.extended,
                 signal: signal.clone(),
             });
-            let meta = resolve_binding(slots, &binding)
+            let meta = resolve_binding(slots, ecus, &binding)
                 .ok_or("Signal resource is missing or ambiguous.")?;
             let key = meta.key.as_dbc().ok_or("Select DBC signals only.")?;
             let message_matches = slots
@@ -721,6 +727,7 @@ impl ProjectGraphics {
         panel: Panel,
         binding: &SignalBinding,
         slots: &[DbcSlot],
+        ecus: &EcuRoutes,
         catalog: &[SeriesMeta],
     ) -> Result<Vec<SignalBinding>, &'static str> {
         let view = self
@@ -737,7 +744,7 @@ impl ProjectGraphics {
             .instances
             .iter()
             .flat_map(|view| &view.bindings)
-            .filter_map(|binding| resolve_binding(slots, binding).map(|meta| meta.key))
+            .filter_map(|binding| resolve_binding(slots, ecus, binding).map(|meta| meta.key))
             .collect();
         keys.insert(meta.key.clone());
         let mut bindings = view.bindings.clone();
@@ -752,7 +759,7 @@ impl ProjectGraphics {
 
     /// Reconcile the union once, not once per paint. Shared selections retain
     /// their original sample rings until their final consumer is removed.
-    fn reconcile(&mut self, slots: &[DbcSlot], hub: Option<&SignalHub>) {
+    fn reconcile(&mut self, slots: &[DbcSlot], ecus: &EcuRoutes, hub: Option<&SignalHub>) {
         let mut wanted = Vec::<SeriesMeta>::new();
         let mut keys = HashSet::new();
         let mut requests = Vec::new();
@@ -773,7 +780,7 @@ impl ProjectGraphics {
                 .retain(|binding, _| view.bindings.contains(binding));
             view.plot.order.clear();
             for binding in &view.bindings {
-                if let Some(meta) = resolve_binding(slots, binding) {
+                if let Some(meta) = resolve_binding(slots, ecus, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_OBJECTS {
                         if view.resolved.insert(meta.key.clone()) {
                             view.plot.order.push(meta.key.clone());
@@ -857,6 +864,8 @@ pub struct SignalWorkspace {
     hub: Option<SignalHub>,
     startup_error: Option<String>,
     library: DbcLibrary,
+    /// Firmware and route of the project's ECUs, for their saved signals.
+    ecus: EcuRoutes,
     /// New samples are expected: the measurement is running.
     measuring: bool,
     load_job: Option<DbcLoadJob>,
@@ -951,6 +960,7 @@ impl SignalWorkspace {
             hub,
             startup_error,
             library: DbcLibrary::default(),
+            ecus: EcuRoutes::default(),
             load_job: None,
             project_ids: HashSet::new(),
             project_entries: HashMap::new(),
@@ -1293,7 +1303,7 @@ impl SignalWorkspace {
         }
         self.check_computed();
         if let Some(graphics) = &mut self.project_graphics {
-            graphics.reconcile(self.library.slots(), self.hub.as_ref());
+            graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
         } else {
             self.resolve_pending_bindings();
         }
@@ -1301,11 +1311,11 @@ impl SignalWorkspace {
 
     fn resolve_pending_bindings(&mut self) {
         let Some(hub) = &self.hub else { return };
-        let slots = self.library.slots();
+        let (slots, ecus) = (self.library.slots(), &self.ecus);
         let plot = &mut self.plot;
         let display = &mut self.pending_display;
         self.pending_bindings.retain(|binding| {
-            let Some(meta) = resolve_binding(slots, binding) else {
+            let Some(meta) = resolve_binding(slots, ecus, binding) else {
                 return true;
             };
             let key = meta.key.clone();
@@ -1353,7 +1363,7 @@ impl SignalWorkspace {
                                 view.bindings.retain(|candidate| candidate != &binding);
                             }
                         }
-                        graphics.reconcile(self.library.slots(), self.hub.as_ref());
+                        graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
                     } else if let Some(hub) = &self.hub {
                         hub.with_state(|state| state.deselect(&key));
                         self.plot
@@ -1457,7 +1467,7 @@ impl SignalWorkspace {
                 }
                 view.bindings.push(binding);
             }
-            graphics.reconcile(self.library.slots(), self.hub.as_ref());
+            graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
             self.message = None;
             return;
         }
@@ -1642,11 +1652,12 @@ impl SignalWorkspace {
     /// Finds the signal of a formula, with its unit if that is known.
     fn computed_input(
         slots: &[DbcSlot],
+        ecus: &EcuRoutes,
         frames: &FrameSources,
         units: &[(SignalKey, String)],
         binding: &SignalBinding,
     ) -> Option<SeriesMeta> {
-        let mut meta = resolve_binding(slots, binding)?;
+        let mut meta = resolve_binding(slots, ecus, binding)?;
         if meta.key.as_xcp().is_some() {
             if let Some((_, unit)) = units.iter().find(|(key, _)| *key == meta.key) {
                 meta.unit.clone_from(unit);
@@ -1659,10 +1670,11 @@ impl SignalWorkspace {
     }
 
     fn check_computed(&mut self) {
-        let (slots, frames) = (self.library.slots(), &self.frame_sources);
+        let (slots, ecus) = (self.library.slots(), &self.ecus);
+        let frames = &self.frame_sources;
         let units = &self.computed_units;
         self.computed
-            .check(&|binding| Self::computed_input(slots, frames, units, binding));
+            .check(&|binding| Self::computed_input(slots, ecus, frames, units, binding));
         if let Some(editor) = &mut self.computed_editor {
             editor.outdated = true;
         }
@@ -1674,7 +1686,7 @@ impl SignalWorkspace {
 
     /// ECU signals that a display needs, also through computed signals.
     pub(crate) fn measured_signals(&self, preferences: &PlotPreferences) -> Vec<XcpSignalKey> {
-        let mut signals = preferences.xcp_signals();
+        let mut signals = preferences.xcp_signals(&self.ecus);
         for binding in &preferences.bindings {
             if let SignalBinding::Computed(signal) = binding {
                 let key = computed_signals::meta(&signal.computed, "").key;
@@ -1705,10 +1717,11 @@ impl SignalWorkspace {
         let Some(editor) = &mut self.computed_editor else {
             return;
         };
-        let (slots, frames) = (self.library.slots(), &self.frame_sources);
+        let (slots, ecus) = (self.library.slots(), &self.ecus);
+        let frames = &self.frame_sources;
         let units = &self.computed_units;
         let answer = editor.show(ctx, &mut self.computed, &|binding| {
-            Self::computed_input(slots, frames, units, binding)
+            Self::computed_input(slots, ecus, frames, units, binding)
         });
         if answer.pick {
             self.picker_request = Some(PickerTarget::Formula);
@@ -2185,11 +2198,11 @@ impl SignalWorkspace {
                         .channel
                         .is_none_or(|channel| channel == event.channel.get())
             }
-            SignalBinding::Xcp(xcp) => xcp.resolve().is_some_and(|key| {
+            SignalBinding::Xcp(xcp) => self.ecus.key(xcp).is_some_and(|key| {
                 key.response_id() == event.value.id() && key.channel() == event.channel
             }),
             SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
-                let key = resolve_binding(&[], binding).map(|meta| meta.key);
+                let key = resolve_binding(&[], &self.ecus, binding).map(|meta| meta.key);
                 self.hub.as_ref().zip(key).is_some_and(|(hub, key)| {
                     hub.with_state(|state| {
                         let time = state.time_for_selected_event(event, |other| *other == key);
@@ -2354,7 +2367,7 @@ impl SignalWorkspace {
                     .push(GraphicsInstance::new(panel, preferences));
             }
         }
-        graphics.reconcile(self.library.slots(), self.hub.as_ref());
+        graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
     }
 
     pub(crate) fn update_project_graphics(
@@ -2366,7 +2379,7 @@ impl SignalWorkspace {
             let before = graphics.instances.len();
             graphics.update_active(active, keep);
             if before != graphics.instances.len() {
-                graphics.reconcile(self.library.slots(), self.hub.as_ref());
+                graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
             }
         }
     }
@@ -2379,7 +2392,7 @@ impl SignalWorkspace {
         if let Some(graphics) = &mut self.project_graphics {
             if graphics.inputs != inputs {
                 graphics.inputs = inputs;
-                graphics.reconcile(self.library.slots(), self.hub.as_ref());
+                graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
             }
         }
     }
@@ -2487,7 +2500,7 @@ impl SignalWorkspace {
             .project_graphics
             .as_ref()
             .ok_or("Project measurement widgets are unavailable.")?
-            .drop_bindings(panel, targets, self.library.slots())?;
+            .drop_bindings(panel, targets, self.library.slots(), &self.ecus)?;
         self.install_graphics_bindings(panel, bindings)
     }
 
@@ -2517,7 +2530,7 @@ impl SignalWorkspace {
         self.project_graphics
             .as_ref()
             .ok_or("Project measurement widgets are unavailable.")?
-            .drop_catalog_binding(panel, binding, self.library.slots(), &catalog)
+            .drop_catalog_binding(panel, binding, self.library.slots(), &self.ecus, &catalog)
     }
 
     /// The bindings of `panel` with `new` appended (duplicates skipped).
@@ -2593,52 +2606,26 @@ impl SignalWorkspace {
         panel: Panel,
         key: &canexus_core::measurement::xcp::XcpSignalKey,
     ) -> Result<(), &'static str> {
-        let removed = key.binding();
+        let removed = key.reference();
         let bindings = self
             .appended_bindings(panel, &[])?
             .into_iter()
-            .filter(|binding| !matches!(binding, SignalBinding::Xcp(xcp) if *xcp == removed))
+            .filter(|binding| !matches!(binding, SignalBinding::Xcp(xcp) if Some(xcp) == removed.as_ref()))
             .collect();
         self.install_graphics_bindings(panel, bindings)
     }
 
-    /// Gives shown ECU signals their current identity, keeping their order,
-    /// visibility and scale. Returns whether something changed.
-    pub(crate) fn follow_routes(&mut self, routes: &crate::project_pages::Routes) -> bool {
-        if self.computed.follow_routes(routes) {
-            self.check_computed();
+    /// Takes over the firmware and route of the ECUs. Shown signals keep
+    /// their saved name, order, visibility and scale.
+    pub(crate) fn follow_routes(&mut self, ecus: &EcuRoutes) {
+        if self.ecus == *ecus {
+            return;
         }
-        let Some((graphics, hub)) = self.project_graphics.as_mut().zip(self.hub.as_ref()) else {
-            return false;
-        };
-        let mut changed = false;
-        for view in &mut graphics.instances {
-            for index in 0..view.bindings.len() {
-                let SignalBinding::Xcp(binding) = &view.bindings[index] else {
-                    continue;
-                };
-                let Some(current) = binding.resolve().and_then(|key| routes.follow(&key)) else {
-                    continue;
-                };
-                let current = SignalBinding::Xcp(current.binding());
-                let old = view.bindings[index].clone();
-                changed = true;
-                if let Some(display) = view.display.remove(&old) {
-                    view.display.entry(current.clone()).or_insert(display);
-                }
-                view.bindings[index] = current;
-            }
-            let mut seen = Vec::new();
-            view.bindings.retain(|binding| {
-                let new = !seen.contains(binding);
-                seen.push(binding.clone());
-                new
-            });
+        self.ecus = ecus.clone();
+        self.check_computed();
+        if let Some((graphics, hub)) = self.project_graphics.as_mut().zip(self.hub.as_ref()) {
+            graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
         }
-        if changed {
-            graphics.reconcile(self.library.slots(), Some(hub));
-        }
-        changed
     }
 
     /// Moves (or copies) a shown signal to another plot or value display,
@@ -2679,7 +2666,7 @@ impl SignalWorkspace {
             target.bindings = bindings;
         }
         // One pass over both displays keeps the samples of the moved signal.
-        graphics.reconcile(self.library.slots(), Some(hub));
+        graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
         Ok(())
     }
 
@@ -2700,7 +2687,7 @@ impl SignalWorkspace {
             .ok_or("Destination widget is no longer available.")?;
         if view.bindings != bindings {
             view.bindings = bindings;
-            graphics.reconcile(self.library.slots(), Some(hub));
+            graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
         }
         Ok(())
     }
@@ -2754,7 +2741,7 @@ impl SignalWorkspace {
                             .ok_or("Project measurement widgets are unavailable.")
                             .and_then(|graphics| {
                                 graphics
-                                    .drop_bindings(panel, targets, self.library.slots())
+                                    .drop_bindings(panel, targets, self.library.slots(), &self.ecus)
                                     .map(|_| ())
                             })
                     }
@@ -2766,7 +2753,12 @@ impl SignalWorkspace {
                                 .ok_or("Project measurement widgets are unavailable.")
                                 .and_then(|graphics| {
                                     graphics
-                                        .drop_bindings(panel, &targets, self.library.slots())
+                                        .drop_bindings(
+                                            panel,
+                                            &targets,
+                                            self.library.slots(),
+                                            &self.ecus,
+                                        )
                                         .map(|_| ())
                                 })
                         })
@@ -2941,7 +2933,7 @@ impl SignalWorkspace {
             graphics.navigation_target = Some(panel);
         }
         if changed {
-            graphics.reconcile(self.library.slots(), Some(hub));
+            graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
         }
         request
     }
@@ -3668,6 +3660,20 @@ mod tests {
         library
     }
 
+    /// A saved ECU signal and the route of its ECU.
+    fn ecu_signal() -> (SignalBinding, EcuRoutes) {
+        let key: canexus_core::measurement::xcp::XcpSignalBinding =
+            serde_json::from_value(serde_json::json!({
+                "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+                "master": 1536, "slave": 1537, "extended": false,
+                "root": "speed", "scope": []
+            }))
+            .unwrap();
+        let key = key.resolve().unwrap();
+        let saved = SignalBinding::Xcp(key.reference().unwrap());
+        (saved, EcuRoutes::of(&key))
+    }
+
     fn rows_for(library: &DbcLibrary, query: &str) -> Vec<Row> {
         build_rows(
             library.slots(),
@@ -3720,7 +3726,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             panic!("a DBC signal binds to its DBC");
         };
         assert_eq!(binding.signal, "WheelSpeed");
-        assert!(resolve_binding(slots, &found[0].binding).is_some());
+        assert!(resolve_binding(slots, &EcuRoutes::default(), &found[0].binding).is_some());
         // Every token must match: unit and message name together.
         let (both, _) = dbc_candidates(slots, "km/h body", 64);
         assert_eq!(both.len(), 1);
@@ -4023,13 +4029,8 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
 
     #[test]
     fn saved_xcp_binding_is_shared_and_unavailable_without_verified_acquisition() {
-        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
-            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
-            "master": 1536, "slave": 1537, "extended": false,
-            "root": "speed", "unit": "main.c", "scope": []
-        }))
-        .unwrap();
-        let meta = resolve_binding(&[], &binding).unwrap();
+        let (binding, ecus) = ecu_signal();
+        let meta = resolve_binding(&[], &ecus, &binding).unwrap();
         let mut saved = PlotPreferences::default();
         saved.bindings.push(binding);
         let encoded = serde_json::to_string(&saved).unwrap();
@@ -4037,6 +4038,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let decoded: PlotPreferences = serde_json::from_str(&encoded).unwrap();
         assert_eq!(saved, decoded);
         let mut workspace = SignalWorkspace::new();
+        workspace.follow_routes(&ecus);
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
         workspace.install_project_graphics(
@@ -4110,7 +4112,12 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let loaded = eds::finish(&mut loader, dir.path(), &device);
         let meta = loaded.sources[0].signals()[0].clone();
         let binding = binding_for_key(&[], &meta.key).unwrap();
-        assert_eq!(resolve_binding(&[], &binding).unwrap().key, meta.key);
+        assert_eq!(
+            resolve_binding(&[], &EcuRoutes::default(), &binding)
+                .unwrap()
+                .key,
+            meta.key
+        );
         assert!(binding.label().contains("drive.eds"));
 
         let mut workspace = SignalWorkspace::new();
@@ -4195,7 +4202,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             "name": "Statusword"
         }))
         .unwrap();
-        let meta = resolve_binding(&[], &binding).unwrap();
+        let meta = resolve_binding(&[], &EcuRoutes::default(), &binding).unwrap();
         for query in [
             "status",
             "6041",
@@ -4218,13 +4225,8 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         };
         use std::time::{Duration, Instant};
 
-        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
-            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
-            "master": 1536, "slave": 1537, "extended": false,
-            "root": "speed", "unit": "main.c", "scope": []
-        }))
-        .unwrap();
-        let meta = resolve_binding(&[], &binding).unwrap();
+        let (binding, ecus) = ecu_signal();
+        let meta = resolve_binding(&[], &ecus, &binding).unwrap();
         let binding_key = meta.key.as_xcp().unwrap().clone();
         let acquisition = Arc::new(XcpAcquisition::new(
             7,
@@ -4239,6 +4241,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         ));
         acquisition.activate();
         let mut workspace = SignalWorkspace::new();
+        workspace.follow_routes(&ecus);
         workspace.load_demo_blocking();
         workspace.select_by_name("Throttle");
         let a = Panel::ProjectWidget(1);
@@ -4469,13 +4472,8 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let mut workspace = SignalWorkspace::new();
         let panel = Panel::ProjectWidget(4);
         workspace.install_project_graphics(Vec::new(), Vec::new(), |_| true, false);
-        let binding: SignalBinding = serde_json::from_value(serde_json::json!({
-            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
-            "master": 1536, "slave": 1537, "extended": false,
-            "root": "speed", "unit": "main.c", "scope": []
-        }))
-        .unwrap();
-        let meta = resolve_binding(&[], &binding).unwrap();
+        let (binding, ecus) = ecu_signal();
+        let meta = resolve_binding(&[], &ecus, &binding).unwrap();
         let key = meta.key.as_xcp().unwrap().clone();
         // Both axes may have the same input.
         workspace.show_inputs(vec![(panel, key.clone()), (panel, key.clone())]);
@@ -4809,7 +4807,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         state.set_dbc(workspace.library.snapshot());
         let mut keys = HashSet::new();
         for binding in &bindings {
-            let meta = resolve_binding(slots, binding).unwrap();
+            let meta = resolve_binding(slots, &EcuRoutes::default(), binding).unwrap();
             assert_eq!(binding_for_key(slots, &meta.key).as_ref(), Some(binding));
             keys.insert(meta.key.clone());
             state.select(meta).unwrap();

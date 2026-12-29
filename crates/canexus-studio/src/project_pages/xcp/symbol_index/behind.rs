@@ -64,7 +64,7 @@ impl Index {
         }
         let meta = self.signals().metadata(self.id(id)).ok()?;
         (!meta.local && !meta.expandable)
-            .then(|| Selection::from_key(meta.selector?, None))?
+            .then(|| self.selection(&meta))?
             .map(|selection| (selection, meta.depth, 0))
     }
 

@@ -1417,7 +1417,7 @@ mod tests {
             |start| vec![ElementMap::new(start, 64, 0, 0, AddressGranularity::Byte).unwrap()];
         let variable = |name: &str| Selection {
             root: name.to_owned(),
-            unit: "main.c".to_owned(),
+            unit: Some("main.c".to_owned()),
             ecu: Some("ecu".to_owned()),
             ..Selection::default()
         };

@@ -64,7 +64,7 @@ pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{
     EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray,
 };
-pub(crate) use routes::Routes;
+pub(crate) use routes::{EcuRoutes, Routes};
 pub(crate) use signal_list::{
     is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,
     Place as SignalPlace,
@@ -96,24 +96,86 @@ fn workers() -> &'static AtomicUsize {
 
 /// Exact logical selector, never an address or artifact-local DIE ID.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "StoredSelection", into = "StoredSelection")]
 struct Selection {
     root: String,
-    unit: String,
+    /// Only if several compilation units define the name.
+    unit: Option<String>,
+    scope: Vec<String>,
+    steps: Vec<Step>,
+    ecu: Option<String>,
+    expected: Option<ScalarFacts>,
+}
+
+/// Saved form of [`Selection`]; the variable as in [`metadata::StoredSymbol`].
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     scope: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecu: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected: Option<ScalarFacts>,
 }
 
+impl From<Selection> for StoredSelection {
+    fn from(selection: Selection) -> Self {
+        let metadata::StoredSymbol {
+            signal,
+            root,
+            scope,
+            steps,
+            unit,
+        } = (&selection.key()).into();
+        Self {
+            signal,
+            root,
+            scope,
+            steps,
+            unit,
+            ecu: selection.ecu,
+            expected: selection.expected,
+        }
+    }
+}
+
+impl TryFrom<StoredSelection> for Selection {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredSelection) -> Result<Self, Self::Error> {
+        let symbol = metadata::StoredSymbol {
+            signal: stored.signal,
+            root: stored.root,
+            scope: stored.scope,
+            steps: stored.steps,
+            unit: stored.unit,
+        };
+        let key = SymbolKey::try_from(symbol)?;
+        Ok(Self {
+            root: key.root,
+            unit: key.unit,
+            scope: key.scope.unwrap_or_default(),
+            steps: key.steps,
+            ecu: stored.ecu,
+            expected: stored.expected,
+        })
+    }
+}
+
 impl Selection {
     fn key(&self) -> SymbolKey {
         SymbolKey {
             root: self.root.clone(),
-            unit: Some(self.unit.clone()),
+            unit: self.unit.clone(),
             scope: Some(self.scope.clone()),
             steps: self.steps.clone(),
         }
@@ -125,7 +187,7 @@ impl Selection {
         }
         let result = Self {
             root: key.root,
-            unit: key.unit?,
+            unit: key.unit,
             scope: key.scope?,
             steps: key.steps,
             ecu,
@@ -136,6 +198,14 @@ impl Selection {
 
     fn label(&self) -> String {
         path_text(&self.scope, &self.root, &self.steps)
+    }
+
+    /// Whether this variable is of another compilation unit than `unit`. A
+    /// name that only one unit defines has none.
+    fn other_unit(&self, unit: &str) -> bool {
+        self.unit
+            .as_deref()
+            .is_some_and(|own| !metadata::names_unit(own, unit) && !metadata::names_unit(unit, own))
     }
 
     fn compatible(&self, facts: &ScalarFacts) -> Result<(), String> {
@@ -193,7 +263,7 @@ fn resolution_reason(error: metadata::ResolutionError) -> String {
             "No fixed address: the firmware only declares this variable here, keeps it on the stack or in a register, or it was optimized out".into()
         }
         E::AmbiguousVariable => {
-            "Several variables have this name, file and scope · cannot tell them apart".into()
+            "Several variables have this name · choose the one you mean again".into()
         }
         E::NotAPointer => "This is no longer a pointer with a plain address".into(),
         E::Opaque(opaque) => opaque.to_string(),
@@ -433,7 +503,7 @@ fn plot_binding(
     artifact: &str,
     selection: &Selection,
 ) -> Result<crate::plot::SignalBinding, String> {
-    use canexus_core::measurement::xcp::XcpSignalKey;
+    use canexus_core::measurement::xcp::XcpSignalReference;
     let ecu = selection
         .ecu
         .as_deref()
@@ -446,19 +516,11 @@ fn plot_binding(
     if definition.elf.as_deref() != Some(artifact) {
         return Err(format!("ECU {ecu} uses another firmware."));
     }
-    let route =
-        routes::route_of(&definition, project).map_err(|error| format!("{ecu}: {error}"))?;
-    let ecu_key = canexus_core::xcp::sessions::EcuKey::new(ecu).map_err(|_| "Invalid ECU ID")?;
-    let key = XcpSignalKey::new(
-        artifact.to_owned(),
-        Some(ecu_key),
-        route.channel,
-        route.master,
-        route.slave,
-        selection.key(),
-    )
-    .ok_or("Invalid measurement object")?;
-    Ok(crate::plot::SignalBinding::Xcp(key.binding()))
+    routes::route_of(&definition, project).map_err(|error| format!("{ecu}: {error}"))?;
+    let ecu = canexus_core::xcp::sessions::EcuKey::new(ecu).map_err(|_| "Invalid ECU ID")?;
+    let signal =
+        XcpSignalReference::new(ecu, selection.key()).ok_or("Invalid measurement object")?;
+    Ok(crate::plot::SignalBinding::Xcp(signal))
 }
 
 /// ECU column text: the binding's own ECU, never the current context.
@@ -545,7 +607,20 @@ pub(super) struct XcpView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     context_ecus: Vec<String>,
     #[serde(skip)]
+    from_ecu: FromEcu,
+    #[serde(skip)]
     runtime: Rc<RefCell<Runtime>>,
+}
+
+/// CAN route as [`XcpView`] keeps it: channel, master, slave, 29-bit IDs.
+type ViewRoute = (u32, String, String, bool);
+
+/// What the definition of the chosen ECU says. A widget uses these values
+/// but does not save them.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FromEcu {
+    route: Option<ViewRoute>,
+    artifact: Option<String>,
 }
 
 /// Validated widths and DAQ plan shared from the draft card to the readiness card.
@@ -595,6 +670,7 @@ impl Default for XcpView {
             context_mode: None,
             context_ecu: None,
             context_ecus: Vec::new(),
+            from_ecu: FromEcu::default(),
             runtime: Rc::default(),
         }
     }
@@ -865,6 +941,71 @@ impl XcpView {
             page: page.to_owned(),
             context,
         })
+    }
+
+    fn view_route(&self) -> ViewRoute {
+        (
+            self.channel,
+            self.request_id.clone(),
+            self.response_id.clone(),
+            self.extended,
+        )
+    }
+
+    fn set_view_route(&mut self, route: Option<ViewRoute>) {
+        (
+            self.channel,
+            self.request_id,
+            self.response_id,
+            self.extended,
+        ) = route.unwrap_or_default();
+    }
+
+    /// Takes the route and firmware of the chosen ECU from its definition,
+    /// except where the user has set another one here.
+    fn follow_ecu(&mut self, project: Option<&LoadedProject>) {
+        let now = match (self.effective_context(), project) {
+            (Effective::Single { ecu, .. }, Some(project)) => {
+                canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .find(|definition| definition.id == ecu)
+                    .map(|definition| FromEcu {
+                        route: routes::route_of(&definition, project).ok().map(|route| {
+                            (
+                                route.channel.get(),
+                                format!("{:X}", route.master.raw()),
+                                format!("{:X}", route.slave.raw()),
+                                route.master.is_extended(),
+                            )
+                        }),
+                        artifact: definition.elf,
+                    })
+                    .unwrap_or_default()
+            }
+            _ => FromEcu::default(),
+        };
+        let route = self.view_route();
+        let unset = self.request_id.is_empty() && self.response_id.is_empty();
+        if self.from_ecu.route.as_ref() == Some(&route) || (unset && now.route.is_some()) {
+            self.set_view_route(now.route.clone());
+        }
+        if self.artifact.is_none() || self.artifact == self.from_ecu.artifact {
+            self.artifact.clone_from(&now.artifact);
+        }
+        self.from_ecu = now;
+    }
+
+    /// The configuration to save: without what the ECU definition says.
+    pub(super) fn portable(&self) -> Self {
+        let mut saved = self.clone();
+        if self.from_ecu.route.as_ref() == Some(&self.view_route()) {
+            saved.set_view_route(None);
+        }
+        if self.artifact == self.from_ecu.artifact {
+            saved.artifact = None;
+        }
+        saved
     }
 
     /// Adopt newer page edits before drawing; join or switch slots as needed.
@@ -1427,6 +1568,7 @@ impl XcpView {
         project: &mut ProjectUi,
         tx: Option<&crate::capture::TxLink>,
     ) {
+        self.follow_ecu(project.open_project());
         self.link_before(page);
         if matches!(self.runtime.borrow().tab, Tab::Symbols) {
             use_index(&self.runtime, ui.ctx());
@@ -2433,7 +2575,9 @@ impl XcpView {
                                                 ui.label(binding_ecu_label(
                                                     selection, &effective, &known,
                                                 ));
-                                                ui.label(&selection.unit);
+                                                ui.label(
+                                                    selection.unit.as_deref().unwrap_or_default(),
+                                                );
                                                 match facts[index] {
                                                     Some(Ok(fact)) => ui.label(fact.layout_label()),
                                                     Some(Err(error)) => ui.label(error),
@@ -2973,7 +3117,7 @@ mod tests {
         view.artifact = Some("firmware.elf".into());
         view.selected.push(Selection {
             root: "speed".into(),
-            unit: "motor.c".into(),
+            unit: Some("motor.c".into()),
             scope: Vec::new(),
             ..Default::default()
         });
@@ -3027,7 +3171,7 @@ mod tests {
         // repair in the same section, without a separate widget.
         view.selected.push(Selection {
             root: "renamed_away".into(),
-            unit: "motor.c".into(),
+            unit: Some("motor.c".into()),
             scope: Vec::new(),
             ..Default::default()
         });
@@ -3072,7 +3216,6 @@ mod tests {
         let panel = crate::Panel::ProjectWidget(1);
         let selection = Selection {
             root: "speed".into(),
-            unit: "motor.c".into(),
             ..Default::default()
         };
         let key = XcpSignalKey::new(
@@ -3495,6 +3638,142 @@ mod tests {
         );
     }
 
+    /// Two people build the same sources in their own folders and with their
+    /// own changes. What one saves, the other finds and would save the same.
+    #[test]
+    fn saved_variables_do_not_depend_on_who_built_the_firmware() {
+        use canexus_signal_engine::fixture::{encoding, Fixture, Item};
+
+        let build = |folder: &str, separator: &str, shift: u64| {
+            let mut firmware = Fixture::default();
+            let ty = firmware.base("short unsigned int", 2, encoding::UNSIGNED);
+            let record = firmware.record("ENGINE_T", &[("speed", ty), ("load", ty)]);
+            for (file, address) in [("main.c", 0x1000), ("can.c", 0x2000), ("lin.c", 0x3000)] {
+                let unit = firmware.unit(&[folder, "src", file].join(separator));
+                // Defined in one file, used in all of them.
+                firmware.units[unit].items.push(Item::Extern {
+                    name: "engine".into(),
+                    ty: record,
+                    address: (file == "main.c").then_some(0x100 + shift),
+                });
+                if file != "main.c" {
+                    firmware.variable(unit, "counter", ty, Some(address + shift));
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = dir.path().join("canexus.toml");
+            let text = "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n";
+            std::fs::write(&manifest, text).unwrap();
+            std::fs::write(dir.path().join("firmware.elf"), firmware.elf()).unwrap();
+            let project = canexus_project::load(&manifest).unwrap();
+            (dir, project)
+        };
+        let saved = |project: &LoadedProject, filter: &str| {
+            let request = Request {
+                artifact: "firmware.elf".into(),
+                filter: filter.into(),
+                view: symbol_index::View {
+                    access: symbol_index::Access::Scalar,
+                    ..Default::default()
+                },
+                offset: 0,
+                limit: symbol_index::WINDOW,
+                around: None,
+                selected: Vec::new(),
+            };
+            let page = inspect(project, request).unwrap();
+            let mut found: Vec<_> = page
+                .candidates
+                .iter()
+                .map(|row| {
+                    let selection = row.selection.clone().unwrap();
+                    let text = serde_json::to_string(&selection).unwrap();
+                    let read: Selection = serde_json::from_str(&text).unwrap();
+                    assert_eq!(read, selection);
+                    (text, page.index.row(row.id).unwrap().address)
+                })
+                .collect();
+            found.sort();
+            (page.index.clone(), found)
+        };
+        let (_anna, first) = build("/home/anna/ecu", "/", 0);
+        let (_ben, second) = build("D:\\work\\ecu", "\\", 0x40);
+        let (_, speed) = saved(&first, "engine.speed");
+        assert_eq!(
+            speed,
+            [(r#"{"signal":"engine.speed"}"#.into(), "0x100".into())]
+        );
+        assert_eq!(
+            saved(&second, "engine.speed").1,
+            [(r#"{"signal":"engine.speed"}"#.into(), "0x140".into())]
+        );
+        // Two files have a variable of this name: the file name tells them
+        // apart, the folder of the build does not matter.
+        let (_, counters) = saved(&first, "counter");
+        let texts = [
+            r#"{"signal":"counter","unit":"can.c"}"#,
+            r#"{"signal":"counter","unit":"lin.c"}"#,
+        ];
+        assert_eq!(
+            counters.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            texts
+        );
+        let (index, others) = saved(&second, "counter");
+        assert_eq!(
+            others.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            texts
+        );
+        for (text, address) in texts.iter().zip(["0x2040", "0x3040"]) {
+            let selection: Selection = serde_json::from_str(text).unwrap();
+            let resolved = metadata::resolve(index.catalog(), &selection.key()).unwrap();
+            assert_eq!(format!("0x{:X}", resolved.address_candidate()), address);
+        }
+        // Without the file it is not clear which one is meant: never guess.
+        let any: Selection = serde_json::from_str(r#"{"signal":"counter"}"#).unwrap();
+        assert!(matches!(
+            metadata::resolve(index.catalog(), &any.key()),
+            Err(metadata::ResolutionError::AmbiguousVariable)
+        ));
+    }
+
+    #[test]
+    fn a_widget_takes_route_and_firmware_of_its_ecu_without_saving_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |channel: &str, elf: &str| {
+            let text = "schema_version = 1\n[project]\nname = \"p\"\n[resources]\nelf = [\"a.elf\", \"b.elf\"]\n\
+                 [channels.a]\ntype = \"can\"\nbitrate = 500000\n[channels.b]\ntype = \"can\"\nbitrate = 500000\n";
+
+            std::fs::write(dir.path().join("canexus.toml"), text).unwrap();
+            std::fs::create_dir_all(dir.path().join("canexus/ecus")).unwrap();
+            let ecu = format!(
+                "schema_version = 1\nid = \"motor\"\nelf = \"{elf}\"\n[transport]\nkind = \"xcp_can\"\n\
+                 channel = \"{channel}\"\nmaster_id = 0x600\nslave_id = 0x601\nextended = false\ntimeout_ms = 1000\n"
+            );
+            std::fs::write(dir.path().join("canexus/ecus/motor.toml"), ecu).unwrap();
+            canexus_project::load(&dir.path().join("canexus.toml")).unwrap()
+        };
+        let mut view = XcpView {
+            context_mode: Some(ContextKind::Explicit),
+            context_ecu: Some("motor".into()),
+            ..XcpView::default()
+        };
+        let saved = serde_json::to_string(&view.portable()).unwrap();
+        view.follow_ecu(Some(&write("a", "a.elf")));
+        assert_eq!(view.view_route(), (0, "600".into(), "601".into(), false));
+        assert_eq!(view.artifact.as_deref(), Some("a.elf"));
+        assert_eq!(serde_json::to_string(&view.portable()).unwrap(), saved);
+        view.follow_ecu(Some(&write("b", "b.elf")));
+        assert_eq!(view.view_route(), (1, "600".into(), "601".into(), false));
+        assert_eq!(view.artifact.as_deref(), Some("b.elf"));
+        assert_eq!(serde_json::to_string(&view.portable()).unwrap(), saved);
+        // A route set here is kept, and saved.
+        view.request_id = "700".into();
+        view.follow_ecu(Some(&write("a", "a.elf")));
+        assert_eq!(view.request_id, "700");
+        assert_eq!(view.portable().request_id, "700");
+        assert_eq!(view.portable().artifact, None);
+    }
+
     #[test]
     fn header_globals_frequent_statics_and_enums_are_measurable() {
         use canexus_signal_engine::fixture::{encoding, Fixture, Item, Ty};
@@ -3568,7 +3847,9 @@ mod tests {
         let row = &page.candidates[0];
         assert_eq!(row.facts.as_ref().unwrap().bytes, 4);
         let selection = row.selection.as_ref().unwrap();
-        assert_eq!(selection.unit, "file40.c");
+        // The only definition of the name, so no file is needed to tell it.
+        assert_eq!(selection.unit, None);
+        assert_eq!(page.index.source_of(selection).as_deref(), Some("file40.c"));
         assert_eq!(page.index.row(row.id).unwrap().address, "0x2000");
         let labels: Vec<_> = value_labels(page.index.catalog(), selection)
             .into_iter()
@@ -3662,7 +3943,7 @@ mod tests {
         let project = canexus_project::load(&manifest).unwrap();
         let selection = Selection {
             root: "speed".into(),
-            unit: "motor.c".into(),
+            unit: Some("motor.c".into()),
             scope: Vec::new(),
             ..Default::default()
         };
@@ -3720,7 +4001,7 @@ mod tests {
         let project = canexus_project::load(&manifest).unwrap();
         let selection = Selection {
             root: "speed".into(),
-            unit: "motor.c".into(),
+            unit: Some("motor.c".into()),
             scope: Vec::new(),
             ..Default::default()
         };
@@ -3774,7 +4055,9 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.name == "control::motor.speed"));
-        assert_eq!(page.candidates[0].selection.as_ref(), Some(&selection));
+        // The name is enough here, but a unit from an earlier build is found.
+        let shown = page.candidates[0].selection.as_ref().unwrap();
+        assert_eq!((shown.root.as_str(), &shown.unit), ("speed", &None));
         // A replaced artifact is refused under the original project snapshot.
         let mut bytes = fixture::dwarf_fixture(0x3000);
         bytes.push(0);
@@ -3959,7 +4242,7 @@ mod tests {
     fn saved_draft_has_logical_identity_only_and_rejects_duplicate_selectors() {
         let selection = Selection {
             root: "speed".into(),
-            unit: "motor.c".into(),
+            unit: Some("motor.c".into()),
             scope: vec!["motor".into()],
             ..Default::default()
         };
@@ -4011,7 +4294,7 @@ mod tests {
         // An existing binding keeps its ECU when the context changes.
         view.selected.push(Selection {
             root: "rpm".into(),
-            unit: "engine.c".into(),
+            unit: Some("engine.c".into()),
             ecu: Some("motor".into()),
             ..Default::default()
         });
@@ -4053,7 +4336,7 @@ mod tests {
         let mut view = XcpView::default();
         view.selected.push(Selection {
             root: "rpm".into(),
-            unit: "engine.c".into(),
+            unit: Some("engine.c".into()),
             ecu: Some("with space".into()),
             ..Default::default()
         });

@@ -1643,7 +1643,7 @@ mod tests {
     fn only_changed_settings_are_saved() {
         let encode = |view: &ArrayView| serde_json::to_string(view).unwrap();
         assert_eq!(encode(&ArrayView::default()), "{}");
-        let text = r#"{"array":{"root":"map","unit":"a.c","scope":[],"ecu":"ecu"},"columns":4,"hex":true}"#;
+        let text = r#"{"array":{"signal":"map","unit":"a.c","ecu":"ecu"},"columns":4,"hex":true}"#;
         let view: ArrayView = serde_json::from_str(text).unwrap();
         assert!(view.valid() && view.shown().len() == 1);
         assert_eq!(encode(&view), text);
@@ -1716,7 +1716,7 @@ mod tests {
         let routes = Routes::load(&project, &egui::Context::default());
         let variable = |root: &str| Selection {
             root: root.into(),
-            unit: "demo_ecu.c".into(),
+            unit: Some("demo_ecu.c".into()),
             ecu: Some("demo_ecu".into()),
             ..Selection::default()
         };

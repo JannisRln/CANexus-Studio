@@ -69,7 +69,7 @@ impl Evidence {
         if self
             .unit
             .as_ref()
-            .is_some_and(|cu| row.selection.as_ref().is_none_or(|s| &s.unit != cu))
+            .is_some_and(|cu| row.selection.as_ref().is_none_or(|s| s.other_unit(cu)))
         {
             return Err("Different compilation unit");
         }
@@ -85,7 +85,7 @@ impl Evidence {
             if self
                 .unit
                 .as_ref()
-                .is_some_and(|cu| row.selection.as_ref().is_some_and(|s| &s.unit != cu))
+                .is_some_and(|cu| row.selection.as_ref().is_some_and(|s| s.other_unit(cu)))
             {
                 cost += 128;
             }
