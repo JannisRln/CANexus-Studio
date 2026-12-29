@@ -880,3 +880,48 @@ mod objects {
         steps(&store, &less);
     }
 }
+
+fn events(events: &[(i64, &str)]) -> String {
+    let entry =
+        |(id, name): &(i64, &str)| format!("\n[[daq.events]]\nid = {id}\nname = \"{name}\"\n");
+    events.iter().map(entry).collect()
+}
+
+/// The text after the event channels of `[daq]` were replaced.
+fn with_events(text: &str, list: &[(i64, &str)]) -> String {
+    let before: Table = text.parse().unwrap();
+    let mut after = before.clone();
+    let list: Table = events(list).parse().unwrap();
+    let list = list["daq"]["events"].clone();
+    let daq = after["daq"].as_table_mut().unwrap();
+    daq.insert("events".into(), list);
+    let generated = parse_edit(&toml::to_string(&after).unwrap()).unwrap();
+    let mut document = parse_edit(text).unwrap();
+    patch_table(document.as_table_mut(), &generated, &before, &after);
+    let edited = document.to_string();
+    assert_eq!(edited.parse::<Table>().unwrap(), after, "{edited}");
+    edited
+}
+
+#[test]
+fn new_and_replaced_tables_stand_together_at_their_place() {
+    let head = "id = \"ecu\"\n\n[transport]\nchannel = \"a\"\n\n\
+                # Measuring.\n[daq]\nstart = \"manual\"\n";
+    let ranges = "\n# Writing.\n[[daq.ranges]]\nlength = 1\n";
+    let rates = "\n[daq.rates]\nspeed = 1\n";
+    let (fast, slow) = ((2, "1 ms"), (1, "10 ms"));
+
+    // The first ones come behind the other DAQ settings.
+    let plain = format!("{head}{ranges}");
+    assert_eq!(
+        with_events(&plain, &[fast, slow]),
+        format!("{plain}{}", events(&[fast, slow]))
+    );
+    // Later ones stand where the old ones did; known ones keep comments.
+    let slow = format!("\n# The slow one.{}", events(&[slow]));
+    let old = format!("{head}{}{slow}{ranges}{rates}", events(&[(0, "a")]));
+    assert_eq!(
+        with_events(&old, &[fast, (1, "10 ms")]),
+        format!("{head}{}{slow}{ranges}{rates}", events(&[fast]))
+    );
+}

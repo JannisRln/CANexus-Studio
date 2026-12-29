@@ -79,14 +79,24 @@ impl Load {
 
 /// Time between two events from the name of a rate: `10 ms`, `100ms sync`,
 /// `500 us`, `1 s`. ECUs without such names have no estimate.
-pub(super) fn period_seconds(name: &str) -> Option<f64> {
-    let start = name.find(|letter: char| letter.is_ascii_digit())?;
-    let rest = &name[start..];
-    let end = rest
-        .find(|letter: char| !letter.is_ascii_digit() && letter != '.')
-        .unwrap_or(rest.len());
-    let number: f64 = rest[..end].trim_end_matches('.').parse().ok()?;
-    let unit = rest[end..].trim_start();
+pub(in super::super) fn period_seconds(name: &str) -> Option<f64> {
+    let mut rest = name;
+    while let Some(start) = rest.find(|letter: char| letter.is_ascii_digit()) {
+        rest = &rest[start..];
+        let end = rest
+            .find(|letter: char| !letter.is_ascii_digit() && letter != '.')
+            .unwrap_or(rest.len());
+        if let Some(seconds) = seconds(&rest[..end], &rest[end..]) {
+            return Some(seconds);
+        }
+        rest = &rest[end..];
+    }
+    None
+}
+
+fn seconds(number: &str, unit: &str) -> Option<f64> {
+    let number: f64 = number.trim_end_matches('.').parse().ok()?;
+    let unit = unit.trim_start();
     let length = unit
         .find(|letter: char| !letter.is_alphabetic())
         .unwrap_or(unit.len());
@@ -173,6 +183,7 @@ mod tests {
             ("10 ms", Some(0.01)),
             ("100ms time synchronous", Some(0.1)),
             ("Task 500 us", Some(0.0005)),
+            ("Core1 task 2 (5 ms)", Some(0.005)),
             ("2.5 ms", Some(0.0025)),
             ("1 s", Some(1.0)),
             ("Segment 10", None),

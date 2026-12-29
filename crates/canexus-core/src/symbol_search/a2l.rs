@@ -1,7 +1,8 @@
 //! A2L (ASAM MCD-2 MC) display text and ECU identity, parsed with `a2lfile`.
 //!
 //! Only long identifiers, the `MOD_PAR` EPK, the XCP event channels
-//! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) and the limits,
+//! and CAN identifiers (`IF_DATA XCP` › `EVENT`, `XCP_ON_CAN`, read through
+//! the file's A2ML) and the limits,
 //! conversions, texts and axes of variables are extracted.
 //! A2L addresses are never a binding source: symbols are always resolved
 //! from the ELF.
@@ -59,6 +60,26 @@ impl Event {
         let (cycle, unit) = self.cycle?;
         (cycle != 0 && unit <= 9).then(|| u64::from(cycle) * 10_u64.pow(u32::from(unit)))
     }
+}
+
+/// Most CAN routes taken from one A2L file.
+pub const MAX_ROUTES: usize = 64;
+
+/// How the ECU is reached with XCP on CAN (`IF_DATA XCP` › `XCP_ON_CAN`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanRoute {
+    /// `TRANSPORT_LAYER_INSTANCE`, if declared.
+    pub name: Option<String>,
+    /// `CAN_ID_MASTER` without its flags: requests to the ECU.
+    pub master: u32,
+    /// `CAN_ID_SLAVE` without its flags: answers of the ECU.
+    pub slave: u32,
+    /// Both identifiers have 29 bits.
+    pub extended: bool,
+    /// `BAUDRATE` in bit/s, if declared.
+    pub bitrate: Option<u32>,
+    /// The route uses CAN FD frames.
+    pub fd: bool,
 }
 
 /// Why the limits of a parameter are not used.
@@ -182,6 +203,8 @@ pub struct A2l {
     pub epk: Option<Epk>,
     /// XCP event channels of every module, unique by number, in file order.
     pub events: Vec<Event>,
+    /// Different CAN routes of every module, in file order.
+    pub routes: Vec<CanRoute>,
     /// Facts of every CHARACTERISTIC, AXIS_PTS and MEASUREMENT, in module
     /// order.
     pub parameters: Vec<Parameter>,
@@ -274,7 +297,7 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
             }));
         for if_data in &module.if_data {
             if let Some(items) = &if_data.ifdata_items {
-                collect_events(items, &mut result.events)?;
+                collect(items, &mut result)?;
             }
         }
         if result.epk.is_none() {
@@ -780,8 +803,78 @@ fn event(data: &GenericIfData) -> Option<Event> {
     })
 }
 
-/// Finds every `EVENT` block below a generic IF_DATA item.
-fn collect_events(data: &GenericIfData, events: &mut Vec<Event>) -> Result<(), String> {
+/// The first leaf behind `tag` below a generic IF_DATA item.
+fn tagged<'a>(data: &'a GenericIfData, tag: &str) -> Option<Leaf<'a>> {
+    match data {
+        GenericIfData::TaggedStruct(tags) | GenericIfData::TaggedUnion(tags) => {
+            if let Some(item) = tags.get(tag).and_then(|items| items.first()) {
+                let mut found = Vec::new();
+                leaves(&item.data, &mut found);
+                return found.into_iter().next();
+            }
+            let mut inner = tags.values().flatten();
+            inner.find_map(|item| tagged(&item.data, tag))
+        }
+        GenericIfData::Struct(_, _, items)
+        | GenericIfData::Sequence(items)
+        | GenericIfData::Array(items)
+        | GenericIfData::Block { items, .. } => items.iter().find_map(|item| tagged(item, tag)),
+        _ => None,
+    }
+}
+
+/// Whether `tag` stands below a generic IF_DATA item, also without a value.
+fn has_tag(data: &GenericIfData, tag: &str) -> bool {
+    match data {
+        GenericIfData::TaggedStruct(tags) | GenericIfData::TaggedUnion(tags) => {
+            tags.contains_key(tag) || tags.values().flatten().any(|item| has_tag(&item.data, tag))
+        }
+        GenericIfData::Struct(_, _, items)
+        | GenericIfData::Sequence(items)
+        | GenericIfData::Array(items)
+        | GenericIfData::Block { items, .. } => items.iter().any(|item| has_tag(item, tag)),
+        _ => false,
+    }
+}
+
+/// Reads one `XCP_ON_CAN`; `None` without two usable identifiers.
+fn route(data: &GenericIfData) -> Option<CanRoute> {
+    /// Bit 31 of an identifier: 29 bits. Bit 30: a CAN FD frame.
+    const EXTENDED: u32 = 1 << 31;
+    const FD: u32 = 1 << 30;
+    let number = |tag| match tagged(data, tag) {
+        Some(Leaf::Number(value)) => u32::try_from(value).ok(),
+        _ => None,
+    };
+    let id = |tag| {
+        let stored = number(tag)?;
+        let id = stored & !(EXTENDED | FD);
+        let extended = stored & EXTENDED != 0 || id > 0x7ff;
+        (id <= 0x1fff_ffff).then_some((id, extended, stored & FD != 0))
+    };
+    let (master, extended, master_fd) = id("CAN_ID_MASTER")?;
+    let (slave, slave_extended, slave_fd) = id("CAN_ID_SLAVE")?;
+    if master == slave || extended != slave_extended {
+        return None;
+    }
+    let name = match tagged(data, "TRANSPORT_LAYER_INSTANCE") {
+        Some(Leaf::Text(name)) if name.len() <= MAX_NAME => Some(name.trim()),
+        _ => None,
+    };
+    Some(CanRoute {
+        name: name
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+            .map(str::to_owned),
+        master,
+        slave,
+        extended,
+        bitrate: number("BAUDRATE").filter(|bitrate| *bitrate > 0),
+        fd: master_fd || slave_fd || has_tag(data, "CAN_FD"),
+    })
+}
+
+/// Finds every `EVENT` and `XCP_ON_CAN` block below a generic IF_DATA item.
+fn collect(data: &GenericIfData, result: &mut A2l) -> Result<(), String> {
     match data {
         GenericIfData::TaggedStruct(tags) | GenericIfData::TaggedUnion(tags) => {
             let mut tagged: Vec<_> = tags.iter().collect();
@@ -791,6 +884,7 @@ fn collect_events(data: &GenericIfData, events: &mut Vec<Event>) -> Result<(), S
                 for item in items {
                     if tag == "EVENT" {
                         if let Some(event) = event(&item.data) {
+                            let events = &mut result.events;
                             if events.len() >= MAX_EVENTS {
                                 return Err("A2L event limit exceeded".into());
                             }
@@ -798,9 +892,18 @@ fn collect_events(data: &GenericIfData, events: &mut Vec<Event>) -> Result<(), S
                                 events.push(event);
                             }
                         }
-                    } else {
-                        collect_events(&item.data, events)?;
+                        continue;
                     }
+                    if tag == "XCP_ON_CAN" {
+                        let routes = &mut result.routes;
+                        if let Some(route) = route(&item.data) {
+                            if routes.len() < MAX_ROUTES && !routes.contains(&route) {
+                                routes.push(route);
+                            }
+                        }
+                    }
+                    // A transport can have event channels of its own.
+                    collect(&item.data, result)?;
                 }
             }
         }
@@ -809,7 +912,7 @@ fn collect_events(data: &GenericIfData, events: &mut Vec<Event>) -> Result<(), S
         | GenericIfData::Array(items)
         | GenericIfData::Block { items, .. } => {
             for item in items {
-                collect_events(item, events)?;
+                collect(item, result)?;
             }
         }
         _ => {}
@@ -1239,6 +1342,67 @@ mod tests {
             ]
         );
         assert_eq!(a2l.events[0].short_name.as_deref(), Some("100_ms"));
+    }
+
+    #[test]
+    fn can_routes_are_read_from_xcp_on_can() {
+        let a2ml = r#"
+          block "XCP_ON_CAN" struct {
+            struct {
+              uint;
+              taggedstruct {
+                "CAN_ID_BROADCAST" ulong;
+                "CAN_ID_MASTER" ulong;
+                "CAN_ID_SLAVE" ulong;
+                "BAUDRATE" ulong;
+                block "CAN_FD" struct { taggedstruct { "MAX_DLC" uint; }; };
+              };
+            };
+            taggedstruct { "TRANSPORT_LAYER_INSTANCE" char[101]; };
+          };"#;
+        let file = |blocks: &str| {
+            let text = XCP
+                .replace(
+                    "          taggedstruct {\n            block \"DAQ\"",
+                    &format!("          taggedstruct {{\n({a2ml}\n)*;\n            block \"DAQ\"")
+                        .replace("};\n)*;", "})*;"),
+                )
+                .replace(
+                    "    /end IF_DATA\n",
+                    &format!("{blocks}\n    /end IF_DATA\n"),
+                );
+            parse(&text).unwrap()
+        };
+        let block = |body: &str| format!("/begin XCP_ON_CAN 0x0100 {body} /end XCP_ON_CAN");
+        let route = |name: Option<&str>, master, slave, extended, bitrate, fd| CanRoute {
+            name: name.map(str::to_owned),
+            master,
+            slave,
+            extended,
+            bitrate,
+            fd,
+        };
+        let standard =
+            "CAN_ID_BROADCAST 0x100 CAN_ID_MASTER 0x7F0 CAN_ID_SLAVE 0x7F1 BAUDRATE 500000";
+        let extended = "CAN_ID_MASTER 0x98DAF100 CAN_ID_SLAVE 0x98DA00F1 \
+                        /begin CAN_FD MAX_DLC 64 /end CAN_FD TRANSPORT_LAYER_INSTANCE \"Bench\"";
+        let found = file(&[standard, extended, standard].map(block).join("\n"));
+        assert_eq!(
+            found.routes,
+            [
+                route(None, 0x7f0, 0x7f1, false, Some(500_000), false),
+                route(Some("Bench"), 0x18da_f100, 0x18da_00f1, true, None, true),
+            ]
+        );
+        assert_eq!(found.events.len(), 3, "the events are still found");
+        // Not both, the same or of different kinds.
+        for body in [
+            "CAN_ID_MASTER 0x7F0",
+            "CAN_ID_MASTER 0x7F0 CAN_ID_SLAVE 0x7F0",
+            "CAN_ID_MASTER 0x7F0 CAN_ID_SLAVE 0x98DA00F1",
+        ] {
+            assert_eq!(file(&block(body)).routes, [], "{body}");
+        }
     }
 
     /// Optional local check against a proprietary A2L; never committed.

@@ -1529,6 +1529,51 @@ pub(crate) fn insert_sorted(target: &mut toml_edit::Table, name: &str, mut item:
     }
 }
 
+/// Tables of an item in the order in which they are written, if their
+/// positions are the same.
+fn each_table(item: &mut Item, visit: &mut impl FnMut(&mut toml_edit::Table)) {
+    fn walk(table: &mut toml_edit::Table, visit: &mut impl FnMut(&mut toml_edit::Table)) {
+        visit(table);
+        for (_, item) in table.iter_mut() {
+            each_table(item, visit);
+        }
+    }
+    match item {
+        Item::Table(table) => walk(table, visit),
+        Item::ArrayOfTables(tables) => tables.iter_mut().for_each(|table| walk(table, visit)),
+        _ => {}
+    }
+}
+
+/// Writes all tables of an item together at one place. Positions from
+/// another document mean nothing here: they spread the tables over the file.
+fn place(item: &mut Item, position: isize) {
+    each_table(item, &mut |table| {
+        if table.position().is_some() {
+            table.set_position(Some(position));
+        }
+    });
+}
+
+/// The place of the first table of an item.
+fn first_position(item: &mut Item) -> Option<isize> {
+    let mut first = None;
+    each_table(item, &mut |table| first = first.or(table.position()));
+    first
+}
+
+/// Adds an entry behind everything the table has.
+fn insert_last(target: &mut toml_edit::Table, key: &str, mut item: Item) {
+    let mut last = target.position();
+    for (_, item) in target.iter_mut() {
+        each_table(item, &mut |table| last = last.max(table.position()));
+    }
+    if let Some(last) = last {
+        place(&mut item, last);
+    }
+    target.insert(key, item);
+}
+
 pub(crate) fn patch_table(
     target: &mut toml_edit::Table,
     replacement: &toml_edit::Table,
@@ -1546,6 +1591,7 @@ pub(crate) fn patch_table(
             continue;
         };
         if let Some(existing) = target.get_mut(key) {
+            let position = first_position(existing);
             if let (Some(a), Some(b), Some(old), Some(new)) = (
                 before.get(key).and_then(Value::as_table),
                 value.as_table(),
@@ -1573,7 +1619,7 @@ pub(crate) fn patch_table(
                 if a.len() == b.len()
                     && a.iter()
                         .zip(b)
-                        .all(|(a, b)| identity(a).is_some() && identity(a) == identity(b))
+                        .all(|(a, b)| entry_key(a).is_some() && entry_key(a) == entry_key(b))
                 {
                     for (((old, new), a), b) in old.iter_mut().zip(new.iter()).zip(a).zip(b) {
                         if let (Some(a), Some(b)) = (a.as_table(), b.as_table()) {
@@ -1583,17 +1629,18 @@ pub(crate) fn patch_table(
                     continue;
                 }
                 // Structural edits retain the complete decorated table for
-                // each unchanged identity. Reuse positions from the generated
-                // sequence so serialized ordering follows the requested model.
-                if a.iter().all(|value| identity(value).is_some())
-                    && b.iter().all(|value| identity(value).is_some())
+                // each unchanged identity. All stand where the first one was,
+                // in the order of the requested model.
+                if a.iter().all(|value| entry_key(value).is_some())
+                    && b.iter().all(|value| entry_key(value).is_some())
                 {
                     let mut tables = toml_edit::ArrayOfTables::new();
                     for (index, new_table) in new.iter().enumerate() {
                         let desired = &b[index];
                         let mut entry = new_table.clone();
-                        if let Some(index) =
-                            a.iter().position(|old| identity(old) == identity(desired))
+                        if let Some(index) = a
+                            .iter()
+                            .position(|old| entry_key(old) == entry_key(desired))
                         {
                             if let Some(old_table) = old.get(index) {
                                 entry = old_table.clone();
@@ -1602,14 +1649,14 @@ pub(crate) fn patch_table(
                                 {
                                     patch_table(&mut entry, new_table, a, b);
                                 }
-                                if let Some(position) = new_table.position() {
-                                    entry.set_position(Some(position));
-                                }
                             }
                         }
                         tables.push(entry);
                     }
                     *old = tables;
+                    if let Some(position) = position {
+                        place(existing, position);
+                    }
                     continue;
                 }
             }
@@ -1628,8 +1675,11 @@ pub(crate) fn patch_table(
                 *new.decor_mut() = old.decor().clone();
             }
             *existing = updated;
+            if let Some(position) = position {
+                place(existing, position);
+            }
         } else {
-            target.insert(key, item.clone());
+            insert_last(target, key, item.clone());
         }
     }
 }
@@ -1671,6 +1721,14 @@ fn patch_lines(
 fn identity(value: &Value) -> Option<&str> {
     let table = value.as_table()?;
     table.get("id").or_else(|| table.get("root"))?.as_str()
+}
+
+/// What tells the entries of a list apart when their text is edited; event
+/// channels have numbers.
+fn entry_key(value: &Value) -> Option<&Value> {
+    let table = value.as_table()?;
+    let key = table.get("id").or_else(|| table.get("root"))?;
+    (key.is_str() || key.is_integer()).then_some(key)
 }
 
 pub(crate) fn publish_text(

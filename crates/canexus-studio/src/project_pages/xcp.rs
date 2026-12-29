@@ -11,6 +11,7 @@ pub(crate) mod calibration;
 pub(crate) mod conversion_dialog;
 mod dynamic;
 mod ecu_create;
+mod ecu_from_a2l;
 mod ecu_setup;
 mod explorer;
 pub(crate) mod from_a2l;

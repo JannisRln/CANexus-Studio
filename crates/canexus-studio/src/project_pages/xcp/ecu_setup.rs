@@ -5,7 +5,6 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use canexus_core::symbol_search::a2l;
 use canexus_project::{xcp_ecu, MAX_NAME_LEN};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
@@ -13,6 +12,7 @@ use toml::{Table, Value};
 
 use super::{
     ecu_create::{self, ResourceField},
+    ecu_from_a2l::{Current, EcuFromA2l, Ids, Taken},
     signal_list,
 };
 use crate::{
@@ -84,10 +84,7 @@ struct Form {
     events: Vec<xcp_ecu::DaqEvent>,
     /// Event channel per signal path; other signals use `event`.
     rates: std::collections::BTreeMap<String, u16>,
-    /// Event channels being read from the A2L off the GUI thread.
-    a2l_events: Option<A2lEvents>,
-    /// Result of the last A2L import.
-    a2l_note: Option<(StatusKind, String)>,
+    from_a2l: EcuFromA2l,
     /// Dialog for the place of the ELF on this computer.
     local_elf: FilePicker,
     /// RAM ranges being read from the ELF off the GUI thread.
@@ -109,22 +106,6 @@ fn ranges_from_elf(found: Vec<(u64, u64)>) -> Vec<Range> {
             ecu_start: String::new(),
         })
         .collect()
-}
-
-type A2lEvents = std::sync::mpsc::Receiver<Result<Vec<a2l::Event>, String>>;
-
-/// Rates from A2L event channels, in file order, at most
-/// [`xcp_ecu::MAX_DAQ_EVENTS`]; the second value tells whether some were left out.
-fn rates_from_a2l(events: &[a2l::Event]) -> (Vec<xcp_ecu::DaqEvent>, bool) {
-    let rates = events
-        .iter()
-        .take(xcp_ecu::MAX_DAQ_EVENTS)
-        .map(|event| xcp_ecu::DaqEvent {
-            id: event.number,
-            name: event.name.chars().take(64).collect(),
-        })
-        .collect();
-    (rates, events.len() > xcp_ecu::MAX_DAQ_EVENTS)
 }
 
 fn hex(value: impl Into<u64>) -> String {
@@ -199,8 +180,7 @@ impl Form {
                 .collect(),
             events: ecu.daq.events.clone(),
             rates: ecu.daq.rates.clone(),
-            a2l_events: None,
-            a2l_note: None,
+            from_a2l: EcuFromA2l::default(),
             local_elf: FilePicker::default(),
             elf_ranges: None,
             elf_note: None,
@@ -230,6 +210,40 @@ impl Form {
         } else {
             self.rates = current.daq.rates;
             self.original = table.clone();
+        }
+    }
+
+    /// What the A2L file is compared with.
+    fn current(&self, bitrate: Option<u32>) -> Current<'_> {
+        let id = |text| u32::try_from(parse_hex("", text).ok()?).ok();
+        let ids = || {
+            Some(Ids {
+                master: id(&self.master)?,
+                slave: id(&self.slave)?,
+                extended: self.extended,
+            })
+        };
+        let default = self.event.trim().parse().ok();
+        Current {
+            ids: ids().filter(|_| self.can),
+            rates: &self.events,
+            used: self.rates.values().copied().chain(default).collect(),
+            bitrate,
+        }
+    }
+
+    fn take(&mut self, taken: Taken, channels: &[String]) {
+        if let Some(ids) = taken.ids {
+            self.can = true;
+            self.master = hex(ids.master);
+            self.slave = hex(ids.slave);
+            self.extended = ids.extended;
+            if let ([only], true) = (channels, self.channel.is_empty()) {
+                self.channel.clone_from(only);
+            }
+        }
+        if let Some(rates) = taken.rates {
+            self.events = rates;
         }
     }
 
@@ -507,6 +521,12 @@ impl EcuSetup {
             return;
         };
         let channels: Vec<String> = opened.definition.channels.keys().cloned().collect();
+        let bitrates: BTreeMap<String, u32> = opened
+            .definition
+            .channels
+            .iter()
+            .map(|(name, channel)| (name.clone(), channel.bitrate))
+            .collect();
         let directory = opened.instance.context().project_dir().to_owned();
         let tables = project.xcp_ecu_tables();
         self.sync(project, &tables);
@@ -610,9 +630,18 @@ impl EcuSetup {
             busy: project.workspace_busy(),
             change: None,
         };
-        form_ui(ui, form, &mut local, &channels, &directory, &shown, |ui| {
-            signal_list::connection_test(ui, &id, hint);
-        });
+        let bitrate = bitrates.get(&form.channel).copied();
+        form_ui(
+            ui,
+            form,
+            &mut local,
+            (&channels, bitrate),
+            &directory,
+            &shown,
+            |ui| {
+                signal_list::connection_test(ui, &id, hint);
+            },
+        );
         if let Some(path) = local.change {
             let expression = form.elf.value.trim().to_owned();
             if let Err(error) = project.set_local_elf(expression, path) {
@@ -692,72 +721,10 @@ fn event_label(events: &[xcp_ecu::DaqEvent], id: u16) -> String {
 
 /// Rates: named event channels, the default rate and the rate per signal.
 /// Each rate in use becomes one DAQ list on the ECU.
-fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &std::path::Path) {
-    if let Some(receiver) = &form.a2l_events {
-        match receiver.try_recv() {
-            Ok(Ok(events)) => {
-                form.a2l_events = None;
-                let (rates, truncated) = rates_from_a2l(&events);
-                form.a2l_note = Some(if rates.is_empty() {
-                    (
-                        StatusKind::Warning,
-                        "The A2L declares no XCP event channels.".into(),
-                    )
-                } else {
-                    let count = rates.len();
-                    form.events = rates;
-                    (
-                        StatusKind::Success,
-                        if truncated {
-                            format!(
-                                "{count} event channels taken from the A2L (the first {count})."
-                            )
-                        } else {
-                            format!("{count} event channels taken from the A2L.")
-                        },
-                    )
-                });
-            }
-            Ok(Err(error)) => {
-                form.a2l_events = None;
-                form.a2l_note = Some((StatusKind::Error, format!("A2L: {error}")));
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => form.a2l_events = None,
-        }
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Rates").on_hover_text(
-            "Event channels of the ECU (A2L EVENT), e.g. its 1 ms, 10 ms and 100 ms tasks. Each rate in use is measured as its own DAQ list (at most 8 at once).",
-        );
-        let a2l = form.a2l.value.trim().to_owned();
-        if form.a2l_events.is_some() {
-            ui.spinner();
-            ui.small("Reading A2L…");
-        } else if ui
-            .add_enabled(
-                !a2l.is_empty(),
-                crate::toolbar_icons::icon_button(ToolbarIcon::Refresh, "Rates from A2L"),
-            )
-            .on_hover_text("Replace the rates with the XCP event channels declared in the A2L")
-            .on_disabled_hover_text("Choose the A2L of this ECU first")
-            .clicked()
-        {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let path = directory.join(&a2l);
-            std::thread::spawn(move || {
-                let _ = sender.send(a2l::load(&path).map(|a2l| a2l.events));
-            });
-            form.a2l_events = Some(receiver);
-            form.a2l_note = None;
-        }
-    });
-    if let Some((kind, note)) = &form.a2l_note {
-        components::status(ui, *kind, note);
-    }
+fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String]) {
+    ui.label("Rates").on_hover_text(
+        "Event channels of the ECU, e.g. its 1 ms, 10 ms and 100 ms tasks. “CAN IDs and rates from A2L” above fills them. Each rate in use is measured as its own DAQ list.",
+    );
     let mut remove = None;
     for (index, event) in form.events.iter_mut().enumerate() {
         ui.horizontal(|ui| {
@@ -1074,7 +1041,7 @@ fn form_ui(
     ui: &mut egui::Ui,
     form: &mut Form,
     local: &mut LocalElf,
-    channels: &[String],
+    (channels, bitrate): (&[String], Option<u32>),
     directory: &std::path::Path,
     shown: &[String],
     connection_test: impl FnOnce(&mut egui::Ui),
@@ -1098,6 +1065,12 @@ fn form_ui(
         local_elf_ui(ui, &mut form.local_elf, local, directory);
         if let Err(error) = form.a2l.show(ui, directory, "A2L", "Choose A2L", &["a2l"]) {
             form.error = Some(error);
+        }
+        let mut from_a2l = std::mem::take(&mut form.from_a2l);
+        let taken = from_a2l.show(ui, directory, form.a2l.value.trim(), &form.current(bitrate));
+        form.from_a2l = from_a2l;
+        if let Some(taken) = taken {
+            form.take(taken, channels);
         }
     });
     ui.add_space(4.0);
@@ -1232,7 +1205,7 @@ fn form_ui(
         .on_hover_text(
             "With the measurement: DAQ starts when the measurement starts and retries while the ECU does not answer. Manually: start it from the ECU chip in the status bar.",
         );
-            rates_ui(ui, form, shown, directory);
+            rates_ui(ui, form, shown);
             egui::Grid::new("ecu-setup-daq")
                 .num_columns(4)
                 .show(ui, |ui| {
@@ -1462,33 +1435,38 @@ mod tests {
     }
 
     #[test]
-    fn a2l_event_channels_become_rates() {
-        let event = |number: u16, name: &str| a2l::Event {
-            number,
-            name: name.into(),
-            short_name: None,
-            cycle: Some((10, 6)),
-        };
-        let (rates, truncated) =
-            rates_from_a2l(&[event(0, "100ms time synchronous"), event(2, "1ms")]);
-        assert!(!truncated);
-        assert_eq!(
-            rates,
-            [
-                xcp_ecu::DaqEvent {
-                    id: 0,
-                    name: "100ms time synchronous".into()
-                },
-                xcp_ecu::DaqEvent {
+    fn facts_of_the_a2l_file_become_the_route_and_rates() {
+        let mut form = form();
+        form.can = false;
+        form.channel.clear();
+        let used = form.current(None).used;
+        assert!(used.contains(&2), "{used:?}");
+        form.take(
+            Taken {
+                ids: Some(Ids {
+                    master: 0x18da_f100,
+                    slave: 0x18da_00f1,
+                    extended: true,
+                }),
+                rates: Some(vec![xcp_ecu::DaqEvent {
                     id: 2,
-                    name: "1ms".into()
-                },
-            ]
+                    name: "1 ms".into(),
+                }]),
+            },
+            &["can1".to_owned()],
         );
-        let many: Vec<_> = (0..300).map(|n| event(n, "e")).collect();
-        let (rates, truncated) = rates_from_a2l(&many);
-        assert!(truncated);
-        assert_eq!(rates.len(), xcp_ecu::MAX_DAQ_EVENTS);
+        let text = toml::to_string(&form.table().unwrap()).unwrap();
+        let ecu = xcp_ecu::parse_ecu("demo_ecu", &text).unwrap();
+        let route = ecu.transport.unwrap();
+        assert_eq!(route.channel, "can1", "the only channel");
+        assert_eq!(
+            (route.master_id, route.slave_id),
+            (0x18da_f100, 0x18da_00f1)
+        );
+        assert!(route.extended);
+        assert_eq!(ecu.daq.events.len(), 1);
+        assert_eq!(ecu.daq.event_of("engine.engine_speed_rpm"), Some(2));
+        assert_eq!(form.current(None).ids.unwrap().master, 0x18da_f100);
     }
 
     #[test]

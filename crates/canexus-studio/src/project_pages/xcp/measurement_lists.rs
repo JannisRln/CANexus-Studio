@@ -41,7 +41,7 @@ use crate::project_ui::ProjectUi;
 mod load;
 mod ui;
 
-pub(super) use load::{bus, load, Bus, Load};
+pub(super) use load::{bus, load, period_seconds, Bus, Load};
 pub(crate) use ui::{add_menu, dialogs};
 pub(super) use ui::{choose, new_list, table, Choice};
 

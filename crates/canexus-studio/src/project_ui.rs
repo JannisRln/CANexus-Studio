@@ -487,6 +487,27 @@ pub struct ProjectUi {
     scan_error: Option<String>,
 }
 
+/// Files that the ECU files name.
+const FIRMWARE: [ResourceKind; 2] = [ResourceKind::Elf, ResourceKind::A2l];
+
+/// The firmware files of one kind that the project and its ECUs name, in the
+/// order in which a project is opened.
+fn firmware_files(project: &LoadedProject, kind: ResourceKind) -> Vec<String> {
+    let listed = project.definition.resources.get(&kind);
+    let mut files = listed.cloned().unwrap_or_default();
+    let ecus = canexus_project::xcp_ecu::ecu_definitions(&project.objects);
+    for ecu in ecus.into_iter().filter_map(Result::ok) {
+        let file = match kind {
+            ResourceKind::Elf => ecu.elf,
+            _ => ecu.a2l,
+        };
+        if let Some(file) = file.filter(|file| !files.contains(file)) {
+            files.push(file);
+        }
+    }
+    files
+}
+
 impl ProjectUi {
     /// Creates an empty control using the per-user channel-map store.
     #[must_use]
@@ -587,6 +608,7 @@ impl ProjectUi {
             || self.job.is_some()
             || self.workspace_save.is_some()
             || self.dbc_reload.is_some()
+            || self.local_elf.is_some()
             || self.navigation_busy()
             || self.scripts.borrow().pending_reference_edit()
             || self.channels.is_busy()
@@ -1154,8 +1176,36 @@ impl ProjectUi {
         Ok(())
     }
 
-    /// Takes over the ELF files, and nothing else, of the project as read
-    /// again: other files keep their revision, and drafts stay.
+    /// Reads the firmware files again if the saved ECUs name others than
+    /// those that are open.
+    fn refresh_firmware(&mut self) {
+        let Some(project) = &self.open else {
+            return;
+        };
+        let known = |kind, expression: &String| {
+            let mut open = project.resources.iter();
+            open.any(|file| file.kind == kind && file.expression == *expression)
+        };
+        if FIRMWARE
+            .iter()
+            .all(|&kind| firmware_files(project, kind).iter().all(|e| known(kind, e)))
+        {
+            return;
+        }
+        let file = project.instance.project_file().to_path_buf();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let started = thread::Builder::new()
+            .name("project-firmware".into())
+            .spawn(move || {
+                let _ = sender.send(canexus_project::load(&file).map_err(|e| e.to_string()));
+            });
+        if started.is_ok() {
+            self.local_elf = Some(receiver);
+        }
+    }
+
+    /// Takes over the ELF files and new A2L files, and nothing else, of the
+    /// project as read again: other files keep their revision, and drafts stay.
     fn poll_local_elf(&mut self) {
         let Some(receiver) = &self.local_elf else {
             return;
@@ -1169,36 +1219,50 @@ impl ProjectUi {
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.workspace_message = Some(format!("Firmware of this computer: {error}"));
+                self.workspace_message = Some(format!("Firmware files: {error}"));
                 return;
             }
         };
         let Some(project) = &mut self.open else {
             return;
         };
-        let resources = &loaded.resources;
-        for resource in &mut project.resources {
-            if resource.kind != ResourceKind::Elf {
-                continue;
-            }
-            // The project files can have changed on disk; those stay as open.
-            if let Some(new) = resources
+        for kind in FIRMWARE {
+            // The project files can have changed on disk; which files belong
+            // to the project stays as open.
+            let find = |resources: &[ResolvedResource], expression: &str| {
+                let mut files = resources.iter();
+                files
+                    .find(|file| file.kind == kind && file.expression == expression)
+                    .cloned()
+            };
+            let files: Vec<_> = firmware_files(project, kind)
                 .iter()
-                .find(|new| new.kind == resource.kind && new.expression == resource.expression)
-            {
-                let index = resource.index;
-                *resource = new.clone();
-                resource.index = index;
-            }
+                .enumerate()
+                .filter_map(|(index, expression)| {
+                    let open = find(&project.resources, expression);
+                    let read = find(&loaded.resources, expression);
+                    let file = match kind {
+                        ResourceKind::Elf => read.or(open),
+                        _ => open.or(read),
+                    };
+                    file.map(|file| ResolvedResource { index, ..file })
+                })
+                .collect();
+            project.resources.retain(|file| file.kind != kind);
+            project.resources.extend(files);
         }
-        let is_elf = |diagnostic: &Diagnostic| {
+        project
+            .resources
+            .sort_by_key(|file| (file.kind, file.index));
+        let is_firmware = |diagnostic: &Diagnostic| {
             diagnostic.key_path.starts_with("resources.elf[")
+                || diagnostic.key_path.starts_with("resources.a2l[")
                 || diagnostic.code == canexus_project::DiagnosticCode::LocalFirmware
         };
-        project.diagnostics.retain(|diagnostic| !is_elf(diagnostic));
+        project.diagnostics.retain(|entry| !is_firmware(entry));
         project
             .diagnostics
-            .extend(loaded.diagnostics.into_iter().filter(is_elf));
+            .extend(loaded.diagnostics.into_iter().filter(is_firmware));
         for monitor in self.xcp_monitors.get_mut().drain(..) {
             monitor.invalidate();
         }
@@ -1825,6 +1889,7 @@ impl ProjectUi {
                 };
                 self.set_manifest_baseline(&editor);
                 self.workspace_edit = Some(editor);
+                self.refresh_firmware();
                 message
             }
             Some((editor, submitted, Err(error), _)) => {
@@ -4064,7 +4129,27 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), manifest);
         assert!(ui.open_project().unwrap().objects.files().contains_key(&id));
         assert!(load(&file).unwrap().objects.files().contains_key(&id));
-        assert!(ui.stage_new_xcp_ecu(id.1, draft()).is_err());
+        assert!(ui.stage_new_xcp_ecu(id.1.clone(), draft()).is_err());
+
+        // Firmware files that the saved ECU names are there at once.
+        fs::write(dir.path().join("engine.elf"), "elf").unwrap();
+        let mut edited = draft();
+        edited.insert("elf".into(), "engine.elf".into());
+        edited.insert("a2l".into(), "engine.a2l".into());
+        ui.stage_xcp_ecu_edit(id.1, edited).unwrap();
+        ui.request_project_save(None).unwrap();
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        let open = ui.open_project().unwrap();
+        // Windows can name the folder of the test in another way.
+        let read = load(open.instance.project_file()).unwrap();
+        assert_eq!(open.resources, read.resources);
+        assert_eq!(open.resources.len(), 2);
+        assert_eq!(open.diagnostics, read.diagnostics, "the A2L is missing");
     }
 
     #[test]
