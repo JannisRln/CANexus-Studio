@@ -1046,7 +1046,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
-    timing_choice: &'a mut msg_timing::TimeoutChoice,
+    timing_choice: &'a mut msg_timing::TimingChoice,
     write_console: &'a mut write_console::Host,
     generators: &'a mut generator_panel::GeneratorHost,
     /// Generator rows a trigger may start, while its form is open.
@@ -5477,8 +5477,8 @@ struct App {
     /// Start of the measurement and the time it has run, kept after Stop.
     measurement_time: Option<(Instant, Duration)>,
     developer_diagnostics_open: bool,
-    /// Timeout policy of the live message timing table (DEV-032).
-    timing_choice: msg_timing::TimeoutChoice,
+    /// Timeout policy and shown period of the message timing table (DEV-032).
+    timing_choice: msg_timing::TimingChoice,
     recording: recording_ui::RecordingUi,
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
@@ -6229,7 +6229,7 @@ impl App {
             replay_stats: None,
             measurement_time: None,
             developer_diagnostics_open: false,
-            timing_choice: msg_timing::TimeoutChoice::default(),
+            timing_choice: msg_timing::TimingChoice::default(),
             recording: recording_ui::RecordingUi::new(),
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
@@ -10306,8 +10306,10 @@ impl eframe::App for App {
         }
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
-            capture
-                .configure_message_timing(self.signals.dbc_library().slots(), self.timing_choice);
+            capture.configure_message_timing(
+                self.signals.dbc_library().slots(),
+                self.timing_choice.timeout,
+            );
             self.bus_stats = capture.bus_statistics();
             if let Some((started, elapsed)) = &mut self.measurement_time {
                 if !capture.is_stopping() {
@@ -10321,7 +10323,10 @@ impl eframe::App for App {
         }
         self.replay_stats = self
             .recording
-            .offline_statistics(self.signals.dbc_library().slots(), self.timing_choice)
+            .offline_statistics(
+                self.signals.dbc_library().slots(),
+                self.timing_choice.timeout,
+            )
             .filter(|_| self.capture.is_none());
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
@@ -10336,6 +10341,10 @@ impl eframe::App for App {
         let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
         if let Some(change) = self.recording.tick(self.capture.is_some()) {
             self.apply_view_change(change);
+        }
+        let replay = self.replay_stats.as_mut();
+        for stats in replay.into_iter().chain([&mut self.bus_stats]) {
+            stats.timing.period = self.timing_choice.period;
         }
         // Decode either the live capture or the open replay, never both.
         let project_changed = if let Some(dbcs) = self.project.poll() {

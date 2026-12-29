@@ -2302,7 +2302,7 @@ pub(super) mod tests {
         assert_eq!(row.observations, 3, "frames 0, 256 and 512");
         let periods = row.periods.unwrap();
         assert!((periods.mean_ns - 256e6).abs() < 1.0);
-        assert!((row.mean_error_ns.unwrap() - 6e6).abs() < 1.0);
+        assert!((row.mean_error_ns(crate::msg_timing::Period::Start).unwrap() - 6e6).abs() < 1.0);
         // The newest channel-0 frame (598 ms) is 86 ms after the last 0x100,
         // within 1.5 x 250 ms.
         assert_eq!(

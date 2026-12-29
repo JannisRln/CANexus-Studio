@@ -5,6 +5,8 @@
 //! Create a new monitor on session change or replay seek. This is observation
 //! evidence, not proof that an unobserved frame was never transmitted.
 
+mod recent;
+
 use std::{collections::HashMap, time::Duration};
 
 use crate::{
@@ -13,6 +15,8 @@ use crate::{
     statistics::traffic::TrafficChannel,
     time::{EventTimestamp, TimestampQuality},
 };
+
+pub use recent::RecentTiming;
 
 /// Identity of one observed message stream within a measurement session.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -90,6 +94,19 @@ impl PeriodStatistics {
         self.squared_deviation += delta * (ns - self.mean_ns);
     }
 
+    /// Adds the periods of `other` as if they had been observed here.
+    fn merge(&mut self, other: Self) {
+        let count = self.count.saturating_add(other.count);
+        let delta = other.mean_ns - self.mean_ns;
+        let share = other.count as f64 / count as f64;
+        self.minimum_ns = self.minimum_ns.min(other.minimum_ns);
+        self.maximum_ns = self.maximum_ns.max(other.maximum_ns);
+        self.squared_deviation +=
+            other.squared_deviation + delta * delta * self.count as f64 * share;
+        self.mean_ns += delta * share;
+        self.count = count;
+    }
+
     /// Population standard deviation of observed periods.
     #[must_use]
     pub fn jitter_stddev_ns(self) -> f64 {
@@ -154,14 +171,17 @@ impl MessageTiming {
         self.discontinuities = self.discontinuities.saturating_add(1);
     }
 
-    fn observe(&mut self, timestamp: EventTimestamp) {
+    /// Counts a frame; returns the period that ended with it.
+    fn observe(&mut self, timestamp: EventTimestamp) -> Option<f64> {
         self.observations = self.observations.saturating_add(1);
         if timestamp.quality == TimestampQuality::Discontinuous {
             self.fence();
-            return;
+            return None;
         }
+        let mut period = None;
         if let Some(last) = self.last {
-            if let Some(ns) = delta_ns(timestamp, last) {
+            period = delta_ns(timestamp, last);
+            if let Some(ns) = period {
                 match &mut self.periods {
                     Some(periods) => periods.add(ns),
                     None => self.periods = Some(PeriodStatistics::first(ns)),
@@ -171,6 +191,7 @@ impl MessageTiming {
             }
         }
         self.last = Some(timestamp);
+        period
     }
 }
 
@@ -187,12 +208,16 @@ fn delta_ns(now: EventTimestamp, earlier: EventTimestamp) -> Option<f64> {
 
 /// Message monitor for one analysis consumer, sized by its configured keys.
 ///
-/// Only construction and [`add`](Self::add) allocate. Observing an unselected ID does
-/// not insert a key, and observing a selected message neither allocates nor
-/// copies its payload. Counts saturate at u64::MAX.
+/// Only construction, [`add`](Self::add) and, with [windows](Self::with_windows),
+/// the first frame of a stream allocate. Observing an unselected ID does
+/// not insert a key, and observing a selected message does not copy its
+/// payload. Counts saturate at u64::MAX.
 pub struct MessageTimingMonitor {
     indices: HashMap<MessageKey, usize>,
     rows: Vec<MessageTiming>,
+    windows: Vec<Duration>,
+    /// Per row one ring for each window; empty until its first frame.
+    recent: Vec<Box<[recent::Window]>>,
 }
 
 impl MessageTimingMonitor {
@@ -204,11 +229,30 @@ impl MessageTimingMonitor {
         let mut monitor = Self {
             indices: HashMap::with_capacity(configs.len()),
             rows: Vec::with_capacity(configs.len()),
+            windows: Vec::new(),
+            recent: Vec::with_capacity(configs.len()),
         };
         for &config in configs {
             monitor.add(config)?;
         }
         Ok(monitor)
+    }
+
+    /// Also keeps the statistics of these last durations for every stream,
+    /// see [`recent`](Self::recent). To be called before the first frame.
+    #[must_use]
+    pub fn with_windows(mut self, windows: &[Duration]) -> Self {
+        self.windows = windows.to_vec();
+        self
+    }
+
+    /// Statistics of row `row` in window `window` before `now`, a time of the
+    /// stream's own clock. Empty without a frame in it, for an unknown window
+    /// and for a time that cannot be compared.
+    #[must_use]
+    pub fn recent(&self, row: usize, window: usize, now: EventTimestamp) -> RecentTiming {
+        let window = self.recent.get(row).and_then(|windows| windows.get(window));
+        window.map_or_else(RecentTiming::default, |window| window.at(now))
     }
 
     /// Adds one stream after the existing ones, which keep their statistics.
@@ -230,6 +274,7 @@ impl MessageTimingMonitor {
             periods: None,
             last: None,
         });
+        self.recent.push(Box::default());
         Ok(())
     }
 
@@ -238,7 +283,17 @@ impl MessageTimingMonitor {
         let Some(&index) = self.indices.get(&MessageKey::from_observation(event)) else {
             return false;
         };
-        self.rows[index].observe(event.timestamp);
+        let period = self.rows[index].observe(event.timestamp);
+        if !self.windows.is_empty() && event.timestamp.quality != TimestampQuality::Discontinuous {
+            let recent = &mut self.recent[index];
+            if recent.is_empty() {
+                let windows = self.windows.iter();
+                *recent = windows.map(|&length| recent::Window::new(length)).collect();
+            }
+            for window in recent.iter_mut() {
+                window.observe(event.timestamp, period);
+            }
+        }
         true
     }
 
@@ -336,6 +391,93 @@ mod tests {
         assert_eq!(row.timeout_state(timestamp(45)), TimeoutState::WithinLimit);
         assert_eq!(row.timeout_state(timestamp(46)), TimeoutState::Exceeded);
         assert_eq!(row.timeout_state(timestamp(29)), TimeoutState::Unknown);
+    }
+
+    #[test]
+    fn a_window_holds_exactly_the_last_frames() {
+        const WINDOW: Duration = Duration::from_millis(1000);
+        let mut monitor = MessageTimingMonitor::new(&[config()])
+            .unwrap()
+            .with_windows(&[WINDOW]);
+        assert_eq!(monitor.recent(0, 0, timestamp(0)), RecentTiming::default());
+        // Irregular periods of 1 to 40 ms over many windows.
+        let mut times = vec![5_u64];
+        let mut state = 7_u64;
+        while *times.last().unwrap() < 9_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            times.push(times.last().unwrap() + 1 + (state >> 33) % 40);
+        }
+        for (count, &ticks) in times.iter().enumerate() {
+            monitor.observe(&event(ticks));
+            // 20 slots of 50 ms, counted from the first frame.
+            let from = (ticks - 5) / 50;
+            let shown: Vec<_> = (0..=count)
+                .filter(|&n| (times[n] - 5) / 50 + 20 > from)
+                .collect();
+            let recent = monitor.recent(0, 0, timestamp(ticks));
+            assert_eq!(recent.observations, shown.len() as u64);
+            let periods: Vec<_> = shown
+                .iter()
+                .filter(|&&n| n > 0)
+                .map(|&n| (times[n] - times[n - 1]) as f64 * 1e6)
+                .collect();
+            let Some(statistics) = recent.periods else {
+                assert!(periods.is_empty());
+                continue;
+            };
+            let count = periods.len() as f64;
+            let mean = periods.iter().sum::<f64>() / count;
+            let variance = periods.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / count;
+            assert_eq!(statistics.count, periods.len() as u64);
+            assert!((statistics.mean_ns - mean).abs() < 1e-3);
+            assert!((statistics.jitter_stddev_ns() - variance.sqrt()).abs() < 1e-3);
+            let bounds = periods.iter().fold((f64::MAX, 0.0_f64), |(low, high), &p| {
+                (low.min(p), high.max(p))
+            });
+            assert_eq!((statistics.minimum_ns, statistics.maximum_ns), bounds);
+        }
+        // A stream that stopped leaves the window; its totals stay.
+        let last = *times.last().unwrap();
+        assert!(monitor.recent(0, 0, timestamp(last + 900)).observations > 0);
+        assert_eq!(
+            monitor.recent(0, 0, timestamp(last + 1_100)).observations,
+            0
+        );
+        assert_eq!(monitor.rows()[0].observations, times.len() as u64);
+        assert_eq!(
+            monitor.recent(0, 1, timestamp(last)),
+            RecentTiming::default()
+        );
+        assert_eq!(
+            monitor.recent(1, 0, timestamp(last)),
+            RecentTiming::default()
+        );
+    }
+
+    #[test]
+    fn a_window_starts_again_with_another_or_earlier_clock() {
+        let mut monitor = MessageTimingMonitor::new(&[config()])
+            .unwrap()
+            .with_windows(&[Duration::from_secs(1)]);
+        for ticks in [0, 10, 20, 30] {
+            monitor.observe(&event(ticks));
+        }
+        // The replay starts its loop again in the same slot.
+        monitor.observe(&event(0));
+        monitor.observe(&event(12));
+        let recent = monitor.recent(0, 0, timestamp(12));
+        assert_eq!(recent.observations, 2);
+        assert_eq!(recent.periods.unwrap().mean_ns, 12e6);
+        let mut other = timestamp(12);
+        other.domain = ClockDomainId::new(2);
+        assert_eq!(monitor.recent(0, 0, other), RecentTiming::default());
+        // No period spans a loss, but the frames before it still count.
+        monitor.mark_gap();
+        monitor.observe(&event(500));
+        let recent = monitor.recent(0, 0, timestamp(500));
+        assert_eq!((recent.observations, recent.periods.unwrap().count), (3, 1));
     }
 
     #[test]

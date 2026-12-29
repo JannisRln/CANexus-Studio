@@ -11,7 +11,7 @@ use canexus_core::{
     statistics::message_timing::TimeoutState,
 };
 
-use crate::msg_timing::{self, TimeoutChoice, TimingRow, TimingSnapshot};
+use crate::msg_timing::{self, Period, TimeoutChoice, TimingRow, TimingSnapshot};
 
 const NONE: &str = "\u{2014}";
 
@@ -58,11 +58,19 @@ pub(crate) fn details(
     let row = stream(timing, event)?;
     let ms = |ns| msg_timing::ms_text(ns);
     let nanos = |time: std::time::Duration| time.as_nanos() as f64;
+    let period = timing.map_or(Period::Start, |timing| timing.period);
+    let measured = row.measured(period);
     let mut lines = vec![("Cycle (DBC)", ms(row.expected.map(nanos)))];
+    if period != Period::Start {
+        lines.push(("Period", period.label().to_owned()));
+    }
     lines.push((
         "Measured",
-        row.periods.map_or_else(
-            || "Needs a second frame".to_owned(),
+        measured.periods.map_or_else(
+            || match measured.observations {
+                0 => "No frame".to_owned(),
+                _ => "Needs a second frame".to_owned(),
+            },
             |periods| {
                 format!(
                     "{} ({} to {})",
@@ -73,8 +81,9 @@ pub(crate) fn details(
             },
         ),
     ));
-    if let Some(periods) = row.periods {
-        lines.push(("Deviation", msg_timing::deviation_text(row.mean_error_ns)));
+    if let Some(periods) = measured.periods {
+        let deviation = row.mean_error_ns(period);
+        lines.push(("Deviation", msg_timing::deviation_text(deviation)));
         lines.push(("Jitter (\u{3c3})", ms(Some(periods.jitter_stddev_ns()))));
     }
     let policy = timing.and_then(|timing| timing.policy);
@@ -101,7 +110,7 @@ pub(crate) fn details(
         1 => ", 1 gap".to_owned(),
         gaps => format!(", {gaps} gaps"),
     };
-    lines.push(("Received", format!("{}{gaps}", row.observations)));
+    lines.push(("Received", format!("{}{gaps}", measured.observations)));
     Ok(lines)
 }
 
@@ -175,7 +184,7 @@ mod tests {
             observations,
             discontinuities: 0,
             periods: None,
-            mean_error_ns: None,
+            recent: Default::default(),
             state,
         }
     }

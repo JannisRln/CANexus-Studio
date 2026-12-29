@@ -14,7 +14,10 @@ use eframe::egui;
 use crate::{
     bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot, ChannelStats},
     capture::Snapshot,
-    msg_timing::{self, TimeoutChoice, TimingColumn, TimingRow, TimingSnapshot, TimingSort},
+    msg_timing::{
+        self, Period, TimeoutChoice, TimingChoice, TimingColumn, TimingRow, TimingSnapshot,
+        TimingSort,
+    },
 };
 use canexus_core::statistics::message_timing::TimeoutState;
 
@@ -81,14 +84,14 @@ fn load_fraction(load: Option<f64>) -> Option<f32> {
 }
 
 /// Draws the panel. `capture` carries the session-level loss counters.
-/// `timing_choice` is the timeout policy of the message timing table; the
-/// host forwards a change to the capture.
+/// `timing_choice` belongs to the message timing table; the host forwards a
+/// change to the capture and to `stats`.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
-    timing_choice: &mut TimeoutChoice,
+    timing_choice: &mut TimingChoice,
 ) {
     design_system::native_scope(ui, |ui| {
         show_contents(ui, stats, capture, capture_active, timing_choice);
@@ -100,7 +103,7 @@ fn show_contents(
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
-    timing_choice: &mut TimeoutChoice,
+    timing_choice: &mut TimingChoice,
 ) {
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -470,7 +473,7 @@ fn ordered_timing_rows<'a>(
         .iter()
         .filter(|row| msg_timing::row_matches(row, query))
         .collect();
-    msg_timing::order_rows(&mut rows, sort);
+    msg_timing::order_rows(&mut rows, sort, timing.period);
     rows
 }
 
@@ -491,7 +494,7 @@ fn message_timing(
     ui: &mut egui::Ui,
     timing: &TimingSnapshot,
     capture_active: bool,
-    choice: &mut TimeoutChoice,
+    choice: &mut TimingChoice,
 ) {
     crate::project_ui::section_label(
         ui,
@@ -504,16 +507,31 @@ fn message_timing(
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Timeout:");
         egui::ComboBox::from_id_salt("message-timing-timeout")
-            .selected_text(choice.label())
+            .selected_text(choice.timeout.label())
             .show_ui(ui, |ui| {
                 for option in TimeoutChoice::ALL {
-                    ui.selectable_value(choice, option, option.label());
+                    ui.selectable_value(&mut choice.timeout, option, option.label());
                 }
             })
             .response
             .labelled_by(label.id)
             .on_hover_text(
                 "Limit after the last received frame; a change restarts the statistics.",
+            );
+        let label = ui.label("Period:");
+        egui::ComboBox::from_id_salt("message-timing-period")
+            .selected_text(choice.period.label())
+            .show_ui(ui, |ui| {
+                for option in Period::ALL {
+                    ui.selectable_value(&mut choice.period, option, option.label());
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(
+                "Frames that count for Received, the periods and the jitter, here and in the \
+                 Trace. The last seconds end with the newest frame of the channel. A change \
+                 keeps the statistics.",
             );
     });
     let (kind, text) = timing_status(timing, capture_active);
@@ -615,7 +633,7 @@ fn message_timing(
                 }
                 ui.end_row();
                 for row in rows {
-                    timing_row(ui, row);
+                    timing_row(ui, row, timing.period);
                     ui.end_row();
                 }
             });
@@ -681,18 +699,19 @@ fn timing_tsv(timing: &TimingSnapshot, query: &str, sort: TimingSort) -> String 
     let mut text = TIMING_HEADERS.join("\t");
     text.push_str("\tDBC\tGaps\n");
     for row in rows {
-        let periods = row.periods;
+        let measured = row.measured(timing.period);
+        let periods = measured.periods;
         let cells = [
             msg_timing::channel_text(row.channel),
             row.name.to_string(),
             msg_timing::id_text(row.id),
             msg_timing::ms_text(row.expected.map(|cycle| cycle.as_nanos() as f64)),
-            row.observations.to_string(),
+            measured.observations.to_string(),
             msg_timing::ms_text(periods.map(|p| p.mean_ns)),
             msg_timing::ms_text(periods.map(|p| p.minimum_ns)),
             msg_timing::ms_text(periods.map(|p| p.maximum_ns)),
             msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())),
-            msg_timing::deviation_text(row.mean_error_ns),
+            msg_timing::deviation_text(row.mean_error_ns(timing.period)),
             msg_timing::state_text(row).to_owned(),
             row.dbc.to_string(),
             row.discontinuities.to_string(),
@@ -703,20 +722,21 @@ fn timing_tsv(timing: &TimingSnapshot, query: &str, sort: TimingSort) -> String 
     text
 }
 
-fn timing_row(ui: &mut egui::Ui, row: &TimingRow) {
+fn timing_row(ui: &mut egui::Ui, row: &TimingRow, period: Period) {
     ui.label(msg_timing::channel_text(row.channel));
     ui.label(&*row.name)
         .on_hover_text(format!("Defined in {}", row.dbc));
     ui.monospace(msg_timing::id_text(row.id));
-    let periods = row.periods;
+    let measured = row.measured(period);
+    let periods = measured.periods;
     for text in [
         msg_timing::ms_text(row.expected.map(|cycle| cycle.as_nanos() as f64)),
-        row.observations.to_string(),
+        measured.observations.to_string(),
         msg_timing::ms_text(periods.map(|p| p.mean_ns)),
         msg_timing::ms_text(periods.map(|p| p.minimum_ns)),
         msg_timing::ms_text(periods.map(|p| p.maximum_ns)),
         msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())),
-        msg_timing::deviation_text(row.mean_error_ns),
+        msg_timing::deviation_text(row.mean_error_ns(period)),
     ] {
         components::table_number(ui, text);
     }
@@ -833,9 +853,13 @@ mod tests {
                     };
                     let mut output = context.run_ui(input, |ui| {
                         let parent_fill = ui.visuals().panel_fill;
-                        let mut choice = TimeoutChoice::Cycles150;
+                        let mut choice = TimingChoice {
+                            timeout: TimeoutChoice::Cycles150,
+                            period: Period::Last10,
+                        };
+                        let before = choice;
                         show(ui, &stats, &capture, true, &mut choice);
-                        assert_eq!(choice, TimeoutChoice::Cycles150);
+                        assert_eq!(choice, before);
                         assert_eq!(ui.visuals().panel_fill, parent_fill);
                     });
                     output.textures_delta.clear();
@@ -844,6 +868,26 @@ mod tests {
         }
         assert_eq!(stats.channels[0].rx_total, 100);
         assert_eq!(capture.receiver_loss, 1);
+    }
+
+    /// Statistics of a single period.
+    fn one_period(ms: u64) -> canexus_core::statistics::message_timing::PeriodStatistics {
+        use canexus_core::statistics::message_timing::{
+            MessageKey, MessageTimingMonitor, TimingConfig,
+        };
+        let mut event = crate::recording_fixtures::frame(0);
+        let config = TimingConfig {
+            key: MessageKey::from_observation(&event),
+            expected_period: None,
+            timeout: None,
+        };
+        let mut monitor = MessageTimingMonitor::new(&[config]).unwrap();
+        monitor.observe(&event);
+        let resolution = event.timestamp.resolution;
+        event.timestamp.ticks +=
+            ms * 1_000_000 * resolution.denominator() / resolution.numerator_ns();
+        monitor.observe(&event);
+        monitor.rows()[0].periods.unwrap()
     }
 
     fn timing_fixture() -> TimingSnapshot {
@@ -860,7 +904,7 @@ mod tests {
             observations,
             discontinuities: 0,
             periods: None,
-            mean_error_ns: None,
+            recent: Default::default(),
             state,
         };
         TimingSnapshot {
@@ -878,6 +922,7 @@ mod tests {
             loss_fences: 1,
             untimed_channels: false,
             replay: false,
+            period: Period::Start,
         }
     }
 
@@ -928,8 +973,8 @@ mod tests {
         let mut timing = timing_fixture();
         let mut rows = timing.rows.to_vec();
         // Fine: mean deviation +2 ms, Late: -1 ms, Missing: none.
-        rows[0].mean_error_ns = Some(2e6);
-        rows[2].mean_error_ns = Some(-1e6);
+        rows[0].periods = Some(one_period(12));
+        rows[2].periods = Some(one_period(9));
         timing.rows = rows.into();
         let names = |sort| {
             visible_timing_rows(&timing, "", sort)
@@ -1107,7 +1152,7 @@ mod tests {
             };
             let context = egui::Context::default();
             let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                let mut timing = TimeoutChoice::default();
+                let mut timing = TimingChoice::default();
                 show(ui, &stats, &Snapshot::default(), false, &mut timing);
             });
             output.textures_delta.clear();
