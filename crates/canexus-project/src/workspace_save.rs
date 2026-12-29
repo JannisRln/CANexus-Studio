@@ -10,6 +10,7 @@ use toml_edit::{value, Item, Table, TableLike};
 
 use crate::page_storage::{edited_text, insert_sorted, parse_edit, writer_lock, PageStore};
 
+use crate::conflicts::Resolver;
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
     ChannelDefinition, ConflictChoices, FileConflict, LoadError, LoadedProject,
@@ -145,6 +146,9 @@ pub struct ProjectFileOutcome {
 pub struct ProjectSaveReport {
     /// Outcome of the combined channel and script manifest edit.
     pub manifest: WorkspaceSaveOutcome,
+    /// Whether the manifest on disk has values that this session does not know,
+    /// because they were changed outside of it. A reload adopts them.
+    pub manifest_stale: bool,
     /// Actual changed-file publication attempts, in publication order.
     /// No-op files and externally refreshed files are not included.
     pub files: Vec<ProjectFileOutcome>,
@@ -155,6 +159,19 @@ pub struct ProjectSaveReport {
     pub dbc_project: Option<LoadedProject>,
     /// Outcome of the page publication, including conflicts or partial writes.
     pub pages: Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
+}
+
+/// Everything a save publishes, checked before the first write.
+struct PreparedSave {
+    /// Manifest on disk.
+    current: String,
+    /// Manifest as this session knows it.
+    edited: String,
+    /// Manifest to write.
+    target: String,
+    manifest_stale: bool,
+    script_project: Option<LoadedProject>,
+    dbc_project: Option<LoadedProject>,
 }
 
 impl ProjectSaveReport {
@@ -244,10 +261,10 @@ impl WorkspaceEdit {
         self.pages.resolve(choices);
     }
 
-    /// Checks the pages of a draft against the files on disk, without writing.
+    /// Checks a draft against the files on disk like a save, without writing.
     pub fn check(&self, draft: &ProjectSaveDraft) -> Result<(), WorkspaceSaveError> {
-        self.pages
-            .preflight_locked(&self.path, draft.workspace.as_ref())
+        let _lock = writer_lock(&self.path)?;
+        self.prepare(draft).map(|_| ())
     }
 
     /// The page files this session has read or written last.
@@ -360,7 +377,12 @@ impl WorkspaceEdit {
     /// on every result, never replace it with a stale clone. External writers
     /// that ignore the lock can still race publication. External changes to
     /// root formatting alone are retained if the full TOML model is unchanged.
-    /// Semantic root changes still require explicit reload.
+    ///
+    /// Values of the manifest that were changed on disk stay there and are not
+    /// taken into this session; [`ProjectSaveReport::manifest_stale`] says so.
+    /// The same value changed on both sides is one of the
+    /// [`WorkspaceSaveError::Conflicts`]. Other page or object folders still
+    /// require an explicit reload.
     pub fn save_project(
         &mut self,
         draft: &ProjectSaveDraft,
@@ -378,19 +400,61 @@ impl WorkspaceEdit {
         ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
     ) -> Result<ProjectSaveReport, WorkspaceSaveError> {
         let _lock = writer_lock(&self.path)?;
+        let PreparedSave {
+            current,
+            edited,
+            target,
+            manifest_stale,
+            script_project,
+            dbc_project,
+        } = self.prepare(draft)?;
+        let mut files = Vec::new();
+        // The baseline is what this session knows. Values that only the file
+        // has stay a difference to it, so that the next save merges again and
+        // the manifest watch goes on reporting them.
+        let manifest = if target == current {
+            if read_project_text(&self.path)? != current {
+                return Err(WorkspaceSaveError::Conflict);
+            }
+            self.original = edited;
+            WorkspaceSaveOutcome::Unchanged
+        } else {
+            Self::publish_manifest(&self.path, &current, &target)?;
+            self.original = edited;
+            files.push(ProjectFileOutcome {
+                relative_path: self.manifest_name(),
+                result: Ok(ProjectFileAction::Updated),
+            });
+            WorkspaceSaveOutcome::Updated
+        };
+        let pages = save_pages(self, draft.workspace.as_ref(), &mut files);
+        Ok(ProjectSaveReport {
+            manifest,
+            manifest_stale,
+            files,
+            script_project,
+            dbc_project,
+            pages,
+        })
+    }
+
+    /// Builds and checks everything a save would publish, without writing.
+    fn prepare(&self, draft: &ProjectSaveDraft) -> Result<PreparedSave, WorkspaceSaveError> {
         let current = read_project_text(&self.path)?;
-        if current != self.original
+        let manifest_stale = current != self.original
             && !matches!(
                 (manifest_table(&self.original), manifest_table(&current)),
                 (Ok(before), Ok(after)) if before == after
-            )
-        {
-            return Err(WorkspaceSaveError::Conflict);
-        }
+            );
         let dirty = self.dirty_state(draft)?;
         // Patch the actual disk text, retaining independent formatting edits.
+        // If somebody else changed values, patch the opened text and merge.
         // Do not advance the editor baseline until preflight has succeeded.
-        let mut edited = current.clone();
+        let mut edited = if manifest_stale {
+            self.original.clone()
+        } else {
+            current.clone()
+        };
         if let Some(channels) = draft
             .channels
             .as_ref()
@@ -427,35 +491,58 @@ impl WorkspaceEdit {
         } else {
             None
         };
-        self.pages
-            .preflight_locked(&self.path, draft.workspace.as_ref())?;
-        let mut files = Vec::new();
-        let manifest = if edited == current {
-            if read_project_text(&self.path)? != current {
-                return Err(WorkspaceSaveError::Conflict);
-            }
-            self.original = current;
-            WorkspaceSaveOutcome::Unchanged
+        let target = if manifest_stale {
+            self.merge_manifest(&edited, &current)
         } else {
-            Self::publish_manifest(&self.path, &current, &edited)?;
-            self.original = edited;
-            files.push(ProjectFileOutcome {
-                relative_path: self.path.file_name().map_or_else(
-                    || "canexus.toml".into(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                result: Ok(ProjectFileAction::Updated),
-            });
-            WorkspaceSaveOutcome::Updated
+            Ok(edited.clone())
         };
-        let pages = save_pages(self, draft.workspace.as_ref(), &mut files);
-        Ok(ProjectSaveReport {
-            manifest,
-            files,
+        let pages = self
+            .pages
+            .preflight_locked(&self.path, draft.workspace.as_ref());
+        let target = match (target, pages) {
+            (Ok(target), Ok(())) => target,
+            // One question for everything that is open.
+            (Err(WorkspaceSaveError::Conflicts(mut found)), pages) => {
+                if let Err(WorkspaceSaveError::Conflicts(more)) = pages {
+                    found.extend(more);
+                }
+                return Err(WorkspaceSaveError::Conflicts(found));
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
+        Ok(PreparedSave {
+            current,
+            edited,
+            target,
+            manifest_stale,
             script_project,
             dbc_project,
-            pages,
         })
+    }
+
+    /// Applies the own changes to a manifest that somebody else changed.
+    fn merge_manifest(&self, edited: &str, current: &str) -> Result<String, WorkspaceSaveError> {
+        // Other folders mean other pages and objects than the opened ones.
+        if parse_definition(current)?.0.discovery != parse_definition(&self.original)?.0.discovery {
+            return Err(WorkspaceSaveError::Conflict);
+        }
+        if edited == self.original {
+            return Ok(current.to_owned());
+        }
+        let mut resolver = Resolver::new(self.pages.choices());
+        resolver.path = self.manifest_name();
+        let desired = manifest_table(edited)?;
+        let merged = crate::objects::merge(&self.original, &desired, current, &mut resolver)?;
+        resolver.finish()?;
+        load_str_with_pages(&self.path, &merged, self.workspace.clone())?;
+        Ok(merged)
+    }
+
+    fn manifest_name(&self) -> String {
+        self.path.file_name().map_or_else(
+            || "canexus.toml".into(),
+            |name| name.to_string_lossy().into_owned(),
+        )
     }
 
     /// Saves independently discovered pages; never rewrites the manifest.
@@ -464,6 +551,9 @@ impl WorkspaceEdit {
         workspace: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let _lock = writer_lock(&self.path)?;
+        if read_project_text(&self.path)? != self.original {
+            return Err(WorkspaceSaveError::Conflict);
+        }
         self.save_workspace_locked(workspace, &mut Vec::new())
     }
 
@@ -472,9 +562,6 @@ impl WorkspaceEdit {
         workspace: Option<&WorkspaceDefinition>,
         files: &mut Vec<ProjectFileOutcome>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
-        if read_project_text(&self.path)? != self.original {
-            return Err(WorkspaceSaveError::Conflict);
-        }
         let outcome = self.pages.save_locked(&self.path, workspace, files)?;
         self.workspace = self.pages.model()?;
         if let (Some(saved), Some(draft)) = (&mut self.workspace, workspace) {
@@ -1276,6 +1363,7 @@ mod script_reference_tests {
 #[cfg(test)]
 mod project_save_tests {
     use super::*;
+    use crate::Keep;
     use crate::{ChannelKind, WorkspacePage};
 
     const ROOT: &str = concat!(
@@ -1386,20 +1474,20 @@ mod project_save_tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
 
-        // External correction is not a local edit. The current root conflict
-        // contract refuses publication until an explicit reload succeeds.
+        // External correction is not a local edit. It stays in the file, and
+        // this session goes on without it until an explicit reload.
         let corrected = manifest.replace("build/firmware.elf", "build/new.elf");
         fs::write(&path, &corrected).unwrap();
         draft.workspace = Some(page("Local draft"));
         let page_path = directory.path().join("canexus/pages/analysis/page.toml");
-        let original_page = fs::read(&page_path).unwrap();
-        assert!(matches!(
-            editor.save_project(&draft),
-            Err(WorkspaceSaveError::Conflict)
-        ));
-        assert_eq!(fs::read(&page_path).unwrap(), original_page);
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete() && report.manifest_stale);
+        assert!(fs::read_to_string(&page_path)
+            .unwrap()
+            .contains("Local draft"));
         assert_eq!(fs::read_to_string(&path).unwrap(), corrected);
-        assert!(editor.dirty_state(&draft).unwrap().is_dirty());
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        assert!(editor.manifest_watch().changed().unwrap());
 
         let reloaded = editor.discard_draft().unwrap();
         let resource = reloaded
@@ -1618,7 +1706,8 @@ mod project_save_tests {
             scripts: None,
             dbcs: None,
         };
-        let external = ROOT.replace("42", "43");
+        // Other folders would mean other pages.
+        let external = format!("{ROOT}[discovery]\npages = ['views']\n");
         fs::write(&path, &external).unwrap();
         assert!(matches!(
             editor.save_project(&draft),
@@ -1627,6 +1716,106 @@ mod project_save_tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
         assert!(editor.dirty_state(&draft).unwrap().is_dirty());
         assert!(!directory.path().join("canexus").exists());
+
+        // Independent values are kept beside the own ones.
+        let external = ROOT.replace("42", "43");
+        assert_ne!(external, ROOT);
+        fs::write(&path, &external).unwrap();
+        let watch = editor.manifest_watch();
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete() && report.manifest_stale);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("43") && saved.contains("500000"), "{saved}");
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        // What only the file has is still reported, and the next save keeps it.
+        assert!(watch.changed().unwrap());
+        assert!(editor.manifest_watch().changed().unwrap());
+        let report = editor.save_project(&draft).unwrap();
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn the_same_channel_setting_changed_twice_is_a_choice() {
+        for keep in [Keep::Mine, Keep::Disk] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("canexus.toml");
+            fs::write(&path, ROOT).unwrap();
+            let mut editor = WorkspaceEdit::open(&path).unwrap();
+            let start = ProjectSaveDraft {
+                workspace: Some(page("Start")),
+                channels: Some(channels(500_000)),
+                scripts: None,
+                dbcs: None,
+            };
+            editor.save_project(&start).unwrap();
+            let page_path = directory.path().join("canexus/pages/analysis/page.toml");
+            for (path, old, new) in [
+                (&path, "500000", "125000"),
+                (&page_path, "Start", "External"),
+            ] {
+                let text = fs::read_to_string(path).unwrap();
+                assert!(text.contains(old));
+                fs::write(path, text.replace(old, new)).unwrap();
+            }
+            let draft = ProjectSaveDraft {
+                workspace: Some(page("Mine")),
+                channels: Some(channels(250_000)),
+                ..start
+            };
+            let Err(WorkspaceSaveError::Conflicts(found)) = editor.save_project(&draft) else {
+                panic!("no conflict");
+            };
+            let fields: Vec<_> = found.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                fields,
+                [
+                    "canexus.toml: channels.Drive.bitrate",
+                    "canexus/pages/analysis/page.toml: name"
+                ]
+            );
+            let mut choices = ConflictChoices::default();
+            for conflict in found {
+                choices.choose(conflict, keep);
+            }
+            editor.resolve(choices);
+            let report = editor.save_project(&draft).unwrap();
+            assert!(report.is_complete());
+            assert_eq!(
+                editor.manifest_watch().changed().unwrap(),
+                keep == Keep::Disk
+            );
+            let loaded = crate::load(&path).unwrap().definition;
+            let mine = keep == Keep::Mine;
+            assert_eq!(
+                loaded.channels["Drive"].bitrate,
+                if mine { 250_000 } else { 125_000 }
+            );
+            let name = if mine { "Mine" } else { "External" };
+            assert_eq!(loaded.workspace.unwrap().pages()[0].name, name);
+        }
+    }
+
+    #[test]
+    fn a_dbc_for_a_channel_that_was_deleted_on_disk_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['a.dbc']\n[channels.CAN1]\ntype = 'can'\nbitrate = 500000\n[channels.CAN2]\ntype = 'can'\nbitrate = 250000\n";
+        fs::write(&path, text).unwrap();
+        fs::write(dir.path().join("a.dbc"), "").unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        draft.dbcs.as_mut().unwrap().assign("CAN2", "a.dbc");
+
+        let without_channel = &text[..text.find("[channels.CAN2]").unwrap()];
+        fs::write(&path, without_channel).unwrap();
+        let Err(WorkspaceSaveError::Conflicts(found)) = editor.save_project(&draft) else {
+            panic!("no conflict");
+        };
+        assert_eq!(found[0].to_string(), "canexus.toml: channels.CAN2");
+        assert_eq!((found.len(), &found[0].disk), (1, &None));
+        assert_eq!(fs::read_to_string(&path).unwrap(), without_channel);
+        assert!(editor.dirty_state(&draft).unwrap().dbcs);
     }
 
     #[test]

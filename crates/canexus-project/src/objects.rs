@@ -242,7 +242,7 @@ impl Catalog {
     }
 }
 
-fn parse(text: &str) -> Result<Table, toml::de::Error> {
+pub(crate) fn parse(text: &str) -> Result<Table, toml::de::Error> {
     text.trim_start_matches('\u{feff}').parse()
 }
 
@@ -252,7 +252,7 @@ fn edit(e: impl std::fmt::Display) -> Error {
 }
 
 /// Apply only the changed fields to the latest disk document.
-fn merge(
+pub(crate) fn merge(
     base: &str,
     draft: &Table,
     disk: &str,

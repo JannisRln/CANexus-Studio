@@ -658,6 +658,10 @@ impl PageStore {
 
     /// Validates the complete proposed page graph without publishing files.
     /// The caller must hold the cooperating project writer lock.
+    pub(crate) fn choices(&self) -> &ConflictChoices {
+        &self.choices
+    }
+
     pub(crate) fn resolve(&mut self, choices: ConflictChoices) {
         self.choices = choices;
     }

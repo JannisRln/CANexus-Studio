@@ -3,9 +3,9 @@
 ## DEV-029 — Choose between values changed here and on disk (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `canexus-project` `conflicts.rs` (new), merge in `page_storage.rs`, `objects.rs`, `widget_payload.rs`, `interactive_generator.rs`; Studio `project_ui/conflicts.rs` (new), project save in `project_ui.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-167.
-- Changed: a save that finds the same value changed in a file and here [lists all such values](DEV-029-modular-page-storage.md#values-changed-on-both-sides-2026-12-29) and lets the user choose for each one. Before, it named only the first one, and the only way on was to discard all unsaved changes.
+- Changed: a save that finds the same value changed in a file and here [lists all such values](DEV-029-modular-page-storage.md#values-changed-on-both-sides-2026-12-29) and lets the user choose for each one. Before, it named only the first one, and the only way on was to discard all unsaved changes. A changed `canexus.toml` is merged as well instead of refusing every save.
 - Evidence (Linux, local): EVIDENCE In the running app (Xvfb, dark, demo project): the title of a page and the name and unit of a computed signal changed on both sides, decided differently, saved and shown. Only by tests: deleted pages and widgets, the order of the pages. Not checked: native Windows use.
-- Remaining for REQ-GIT-006: merge `canexus.toml` as well.
+- Remaining for REQ-GIT-006: nothing known on the agent side; owner acceptance is open.
 
 ## DEV-029 — Notice when project files change on disk (2026-12-29)
 

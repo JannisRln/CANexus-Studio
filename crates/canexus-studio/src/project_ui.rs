@@ -1483,7 +1483,7 @@ impl ProjectUi {
                 let objects = symbols.as_ref().map(ObjectEdit::preview).transpose();
                 let result = match objects {
                     Ok(_) => editor.save_project(&draft),
-                    // Ask for the pages in the same question.
+                    // Ask for the manifest and the pages in the same question.
                     Err(WorkspaceSaveError::Conflicts(mut found)) => {
                         if let Err(WorkspaceSaveError::Conflicts(pages)) = editor.check(&draft) {
                             found.extend(pages);
@@ -1923,6 +1923,7 @@ impl ProjectUi {
                     }
                 };
                 self.set_manifest_baseline(&editor);
+                self.manifest_changed = Ok(report.manifest_stale);
                 self.workspace_edit = Some(editor);
                 self.set_files_baseline();
                 message
@@ -3566,12 +3567,14 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
+        // Nothing of the manifest was changed here: it stays as it is on disk.
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(ui.manifest_stale());
         assert_eq!(fs::read_to_string(&file).unwrap(), semantic);
     }
 
     #[test]
-    fn missing_elf_and_clean_root_conflict_do_not_prevent_reload_or_close() {
+    fn missing_elf_and_an_external_root_change_do_not_prevent_reload_or_close() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("canexus.toml");
         let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['build/firmware.elf']\n";
@@ -3602,8 +3605,9 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
-        assert!(ui.save_unavailable().is_some());
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(ui.manifest_stale());
+        assert!(ui.save_unavailable().is_none());
         assert!(!ui.configuration_dirty());
         assert!(!ui.save_recovery_required());
 
