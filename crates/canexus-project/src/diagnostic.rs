@@ -44,6 +44,8 @@ pub enum DiagnosticCode {
     PageConflict,
     /// A page file that is not shown. It is kept.
     UnusedPageFile,
+    /// A personal file that Git tracks, so that everybody gets it.
+    PersonalFileInGit,
 }
 
 /// One finding about a project file, tied to a key path such as

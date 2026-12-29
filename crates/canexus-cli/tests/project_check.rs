@@ -284,3 +284,68 @@ fn linked_resource_is_followed() {
     assert!(text.contains("a.dbc [present]"), "{text}");
     assert!(text.contains("ok.dbc [present]"), "{text}");
 }
+
+fn git(dir: &Dir, arguments: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(arguments)
+        .current_dir(&dir.0)
+        .output()
+        .expect("Git starts");
+    assert!(output.status.success(), "{arguments:?}: {}", err(&output));
+}
+
+/// REQ-GIT-016: personal files that somebody forced into Git are an error.
+#[test]
+fn personal_files_in_git_are_reported() {
+    let dir = Dir::new();
+    dir.write("a.dbc", "");
+    let sub = dir.0.join("ecu/canexus/local/pages");
+    fs::create_dir_all(&sub).unwrap();
+    dir.write("ecu/canexus/local/.gitignore", "*\n");
+    dir.write("ecu/canexus/local/pages/main.toml", "schema_version = 1\n");
+    let file = dir.write(
+        "ecu/canexus.toml",
+        "schema_version = 1\n[project]\nname = \"demo\"\n",
+    );
+    // Without a repository, and as long as Git ignores the folder.
+    assert_eq!(check(&file).status.code(), Some(0));
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    let output = check(&file);
+    assert_eq!(output.status.code(), Some(0), "{}", out(&output));
+    git(&dir, &["add", "-f", "ecu/canexus/local/pages"]);
+    let output = check(&file);
+    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    let text = out(&output);
+    let line = "error personal-file-in-git canexus/local/pages/main.toml: ";
+    assert!(text.contains(line), "{text}");
+    // The advice works.
+    let advice = ["rm", "-q", "-r", "--cached", "ecu/canexus/local"];
+    git(&dir, &advice);
+    assert_eq!(check(&file).status.code(), Some(0));
+    assert!(sub.join("main.toml").is_file());
+}
+
+#[test]
+fn strict_fails_on_a_warning() {
+    let dir = Dir::new();
+    let file = dir.write(
+        "canexus.toml",
+        "schema_version = 1\nextra = 1\n[project]\nname = \"demo\"\n",
+    );
+    assert_eq!(check(&file).status.code(), Some(0));
+    let strict = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+            .args(["project", "check"])
+            .arg(path)
+            .arg("--strict")
+            .output()
+            .unwrap()
+    };
+    let output = strict(&file);
+    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    dir.write("a.dbc", "");
+    let clean = dir.write("canexus.toml", CLEAN);
+    assert_eq!(strict(&clean).status.code(), Some(0));
+}

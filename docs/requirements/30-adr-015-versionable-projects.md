@@ -96,7 +96,7 @@ The least important neighbour is the one with the smallest area: the person who 
 - `git clean -fdx` deletes it, also what is ignored. The user documentation has to say so.
 - If the project folder is read-only, the personal level goes to the user profile. Several people on one writable network folder still share it; a choice for that case is open.
 - **Nothing with permission or safety meaning is read from it.** A project folder can come from someone else. Hardware mapping, plugin trust, TX permission and credentials stay in the user profile.
-- If its files were added to Git by force, the project check reports it.
+- If its files were added to Git by force, `canexus-cli project check` reports it.
 
 ## Contract for widgets and plugins
 
@@ -214,4 +214,4 @@ Each stage is usable alone. The state of the work is in [STATUS](../development/
 2. **Personal level:** `canexus/local/`, separate default layout, reset. Largest effect on daily work.
 3. **Page as folder, places instead of the tree:** always opens, docking without conflicts.
 4. **Adaptation** to screen and text size.
-5. **Objects, plugins, profiles, merge driver and project check.** Objects as files exist since 2026-12-29, first for the filter groups of a Trace. The contract has to be in the public plugin SDK before its first release.
+5. **Objects, plugins, profiles, merge driver and project check.** Objects as files exist since 2026-12-29, first for the filter groups of a Trace; the project check reports personal files in Git since the same day. The contract has to be in the public plugin SDK before its first release.

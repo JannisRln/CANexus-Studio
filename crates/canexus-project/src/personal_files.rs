@@ -20,7 +20,7 @@ use crate::places::StoredPlace;
 use crate::workspace::{valid_id, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS};
 use crate::{input, read_project_text, valid_page_name, LoadError};
 
-const LOCAL: &str = "canexus/local";
+pub const LOCAL: &str = "canexus/local";
 const PAGES: &str = "canexus/local/pages";
 const SCHEMA_VERSION: u32 = 1;
 const MAX_SETTINGS: usize = 512;
