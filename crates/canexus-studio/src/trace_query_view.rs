@@ -1046,8 +1046,7 @@ mod tests {
 
     #[test]
     fn snapshots_without_a_history_source_fall_back_to_the_page_path() {
-        // Offline replay windows and the empty start state have neither an
-        // archive nor a probe.
+        // The empty start state has neither an archive nor a probe.
         let controls = id_filter("100");
         let mut snapshot = Snapshot::default();
         let mut view = ViewQuery::default();

@@ -414,10 +414,10 @@ fn replay_joins_frames_only_without_gaps_and_jumps() {
     let payload = found.completed_by(&events[2]).unwrap();
     assert_eq!(payload, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
-    // The last message of a pass is known before the next pass repeats it.
+    // The views only show the pass that runs.
     let mut frames = vec![Some(frame(1, 0, 0x18FE_F121, &[0; 8]))];
     frames.extend(broadcast(2, 50).map(Some));
-    let last = frames[3].unwrap();
+    let first = frames[0].unwrap();
     let mut player = replay(frames, 5);
     player.set_loop(Duration::ZERO, true);
     player.play(Duration::ZERO);
@@ -426,9 +426,7 @@ fn replay_joins_frames_only_without_gaps_and_jumps() {
         player.poll(Duration::ZERO);
     }
     let snapshot = player.snapshot(Default::default());
-    let passes = snapshot.rows.iter().filter(|row| **row == last).count();
-    let shown = dbc_message_name(&set, Some(&snapshot.transfers), &last);
-    assert_eq!((passes, shown), (1, Some("EngineConfig")));
+    assert_eq!(*snapshot.rows, [first]);
 
     // Started in the middle of the transfer: the time before is read too.
     let mut player = replay(recorded.clone(), 8);

@@ -147,7 +147,7 @@ impl BusEventView {
         controls: &ModeControls,
     ) -> BusRows<'a> {
         let descending = controls.descending;
-        let offline = snapshot.replay_page_probe.is_some();
+        let offline = snapshot.replay;
         self.time_merge_blocked = false;
         let all = &snapshot.bus_events.events;
         let time_candidate = if !offline && self.merges(mode, controls) {
@@ -1282,29 +1282,27 @@ mod tests {
             generation: 1,
         };
         let mut snapshot = snapshot_with(&frames, &events, 0, 1);
-        snapshot.original_provenance = Arc::new(
-            frames
-                .iter()
-                .map(|frame| {
-                    (
-                        (frame.id, frame.channel),
-                        OriginalProvenance {
-                            id: RawEventId {
-                                source: frame.id.source,
-                                sequence: frame.id.sequence,
-                            },
-                            channel: frame.channel,
-                            timestamp: frame.timestamp,
-                            reference,
-                            reference_bounds_ns: (
-                                i128::from(frame.timestamp.ticks),
-                                i128::from(frame.timestamp.ticks),
-                            ),
+        snapshot.original_provenance = frames
+            .iter()
+            .map(|frame| {
+                (
+                    (frame.id, frame.channel),
+                    OriginalProvenance {
+                        id: RawEventId {
+                            source: frame.id.source,
+                            sequence: frame.id.sequence,
                         },
-                    )
-                })
-                .collect(),
-        );
+                        channel: frame.channel,
+                        timestamp: frame.timestamp,
+                        reference,
+                        reference_bounds_ns: (
+                            i128::from(frame.timestamp.ticks),
+                            i128::from(frame.timestamp.ticks),
+                        ),
+                    },
+                )
+            })
+            .collect();
         snapshot.bus_event_correlations = Arc::new(
             [(
                 (events[0].id, events[0].channel),

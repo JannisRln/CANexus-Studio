@@ -48,6 +48,7 @@ mod recording_ui;
 mod replay_bus;
 mod replay_scripts;
 mod replay_triggers;
+mod replay_window;
 mod script_modules;
 mod script_tx;
 mod script_ui;
@@ -1445,7 +1446,7 @@ fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option
     }
     Some(if snapshot.cleared != 0 {
         "View cleared. New frames appear here."
-    } else if snapshot.replay_page_probe.is_some() {
+    } else if snapshot.replay {
         "The recording is open. Press Play to show its frames."
     } else if snapshot.probe.is_some() {
         "Waiting for the first frame."

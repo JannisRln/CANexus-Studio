@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-032 — Filters and Fixed mode cover a recording (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MERGEBASE`; PR opened with this change. Owned scope: `replay_window.rs` (new), `offline_source.rs`, `ingest.rs` (`SharedBatch::from_events`), `extra_trace.rs`. REQ-CAN-007, REQ-TRACE-047 (partial), DEV-DEC-137.
+- Implemented: with an opened recording, filters, sorting, Fixed mode and the export of the history cover all kept frames, at most 262,144. Before, they covered the page on screen.
+- Evidence (Linux, local): Clippy; 3613 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with a 45 s recording of the demo ECU: Fixed mode, a data filter over 48,070 frames, a jump and playing with the filter. Not checked: a large recording, a recording of another program, native Windows use, light theme.
+- Remaining: frames further back than the kept ones without a jump.
+
 ## DEV-032 — A recording shows its data without playing (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c0ff3d7f`; PR opened with this change. Owned scope: `recording/replay.rs`, `measurement/runtime.rs` (`missing_since`), `offline_source.rs`, `recording_ui.rs`, `recording_ui/replay.rs`. REQ-PLOT-004 (partial), DEV-DEC-136.
