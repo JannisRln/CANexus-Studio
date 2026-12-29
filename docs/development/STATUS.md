@@ -2,15 +2,15 @@
 
 ## DEV-025 — Frame Difference for whole messages (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2a0b3c76`; PR #681. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
 - Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) compares whole J1939 transfers and whole diagnostic requests with their answers.
 - Fixed: in a Trace with few rows the horizontal scroll bar lay on the last row and took its clicks. It now has its own space below the rows.
-- Evidence (Linux, local): EVIDENCE
+- Evidence (Linux, local): Clippy; 3824 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, two short recordings): a changed value in the last packet of a J1939 broadcast, seen from the first packets; two reads of a software version with an answer in several frames; the last row of the Trace selected with one click. Not checked: native Windows use, a measurement with hardware.
 - Remaining for REQ-TRACE-055: the column "vs Reference" compares single frames; ISO-TP other than UDS; detached windows and Windows by hand.
 
 ## DEV-029 — Merge driver for Git (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8dafccb9`; PR #680. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8dafccb9`; PR #680, merged as `2a0b3c76` with 10 of 10 checks passed on `0df99d42`. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
 - Added: [`canexus-cli project merge`](DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29) merges project files by value where Git alone finds a conflict, and marks only the values that contradict each other. `--setup` registers it in a clone.
 - Fixed: a new alias, input of a computed signal or value label was written at the end of its table instead of by name, so that two people who each added one always got a conflict in Git.
 - Evidence (Linux, local): Clippy; 3821 workspace tests passed, 86 ignored. Merges in real Git repositories, also with a space and a quote in the paths. Not checked: Windows by hand; the tests run there in CI.
