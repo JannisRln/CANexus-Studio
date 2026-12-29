@@ -88,6 +88,10 @@ impl DynamicPlan {
             lists,
         })
     }
+    /// Route the plan was made for, with the identity the ECU must prove.
+    pub(crate) fn route(&self) -> Probe {
+        self.route
+    }
     pub(crate) fn current(&self) -> bool {
         self.monitor.is_current()
     }

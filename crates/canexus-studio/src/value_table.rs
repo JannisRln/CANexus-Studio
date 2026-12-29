@@ -723,7 +723,7 @@ fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     }
     if row.key.as_xcp().is_some_and(is_unreadable) {
         lines.push(
-            "Not measured: outside the readable address ranges of the ECU. Add its range in the ECU setup."
+            "Not measured: outside the RAM of the firmware or the address ranges entered in the ECU setup. Enter its range there."
                 .to_owned(),
         );
     }

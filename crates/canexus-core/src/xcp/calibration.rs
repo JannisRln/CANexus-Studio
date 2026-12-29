@@ -231,6 +231,8 @@ pub enum WriteBlock {
     TooLarge,
     /// The plan was prepared without an identity check of the ECU.
     IdentityUnchecked,
+    /// The address map only permits measuring ([`MemoryMap::writable`]).
+    MeasureOnly,
 }
 
 impl std::fmt::Display for WriteBlock {
@@ -242,6 +244,9 @@ impl std::fmt::Display for WriteBlock {
             Self::TooLarge => "Larger than one XCP write on Classic CAN (6 bytes)",
             Self::IdentityUnchecked => {
                 "The ECU setup has no firmware identity check, which writing requires"
+            }
+            Self::MeasureOnly => {
+                "Measured only: writing needs an address range entered in the ECU setup"
             }
         })
     }
@@ -988,7 +993,8 @@ impl<'a> CalibrationSession<'a> {
         writable: &[(u64, u64)],
     ) -> Result<Target, WriteBlock> {
         let target = self.target(symbol, true).map_err(|error| match error {
-            Error::WriteDenied => WriteBlock::ReadOnly,
+            Error::WriteDenied if self.declared_constant(symbol) => WriteBlock::ReadOnly,
+            Error::WriteDenied => WriteBlock::MeasureOnly,
             Error::UnsupportedType | Error::Codec(_) => WriteBlock::UnsupportedType,
             _ => WriteBlock::NotMapped,
         })?;
@@ -1010,6 +1016,12 @@ impl<'a> CalibrationSession<'a> {
             return Err(WriteBlock::TooLarge);
         }
         Ok(target)
+    }
+
+    fn declared_constant(&self, symbol: &SymbolRef) -> bool {
+        self.definitions
+            .resolve(self.catalog.get(), symbol)
+            .is_ok_and(|resolved| resolved.read_only())
     }
 
     /// Whether one symbol can be measured with the configured address maps,

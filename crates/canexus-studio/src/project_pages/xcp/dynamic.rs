@@ -150,8 +150,12 @@ pub(super) struct Key {
     pub(super) revision: FileRevision,
     pub(super) artifact: String,
     pub(super) selected: Vec<Selection>,
+    /// Without an identity, the plan takes the EPK the ELF declares, see
+    /// [`Self::epk_extension`]; the plan's own route has it.
     pub(super) route: Probe,
-    pub(super) mapping: Vec<ElementMap>,
+    /// Address extension of an EPK whose place comes from the ELF.
+    pub(super) epk_extension: Option<u8>,
+    pub(super) memory: Memory,
     pub(super) ieee: bool,
     /// Event channel per selection (measurement rate), `None` for a polled
     /// selection; empty measures every selection in one list on the route's
@@ -195,12 +199,83 @@ pub(super) fn group_lists(
         .collect()
 }
 
-/// Read-only address map of an ECU definition (`[daq] ranges`).
-pub(super) fn ecu_ranges(
+/// Memory of the ECU that a plan may use.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Memory {
+    /// Somebody entered these ranges. They permit measuring and, together
+    /// with the other checks of every variable, writing.
+    Entered(Vec<ElementMap>),
+    /// The writable memory the ELF allocates, at the addresses of the ELF.
+    /// It follows every new build and permits only measuring.
+    Firmware,
+}
+
+impl Memory {
+    /// The address maps of the plan for the firmware in `elf`.
+    fn maps(&self, elf: &[u8]) -> Result<Vec<MemoryMap>, String> {
+        let (mappings, writable) = match self {
+            Self::Entered(mappings) => (mappings.clone(), true),
+            Self::Firmware => (firmware_memory(elf)?, false),
+        };
+        Ok(mappings
+            .into_iter()
+            .map(|mapping| MemoryMap {
+                mapping,
+                readable: true,
+                // Whether a variable can be written is decided per variable:
+                // not constant, in writable memory of the ELF, and only with
+                // a verified identity.
+                writable,
+            })
+            .collect())
+    }
+}
+
+/// The writable memory of an ELF at the same addresses in the ECU. XCP has 32
+/// address bits, so memory above them is left out.
+fn firmware_memory(elf: &[u8]) -> Result<Vec<ElementMap>, String> {
+    let ranges = canexus_core::xcp::identity::elf_writable_ranges(elf)
+        .map_err(|e| format!("ELF memory: {e:?}"))?;
+    let maps: Vec<_> = join_ranges(ranges, MAX_FIRMWARE_RANGES)
+        .into_iter()
+        .filter_map(|(start, length)| {
+            let address = u32::try_from(start).ok()?;
+            ElementMap::new(start, length, 0, address, AddressGranularity::Byte).ok()
+        })
+        .collect();
+    if maps.is_empty() {
+        return Err(
+            "The ELF allocates no writable memory. Enter the address ranges in the ECU setup."
+                .into(),
+        );
+    }
+    Ok(maps)
+}
+
+/// Most ranges taken from an ELF, which can have one per output section.
+const MAX_FIRMWARE_RANGES: usize = 64;
+
+/// Joins neighbouring ranges (start and length, ascending) across the
+/// smallest gaps until at most `most` are left. Only ELF variables are ever
+/// read, so a range that also covers a gap admits nothing in the gap.
+pub(super) fn join_ranges(mut found: Vec<(u64, u64)>, most: usize) -> Vec<(u64, u64)> {
+    while found.len() > most.max(1) {
+        let gap = |i: usize| found[i + 1].0 - (found[i].0 + found[i].1);
+        let at = (0..found.len() - 1)
+            .min_by_key(|&i| gap(i))
+            .expect("more than one range");
+        let (start, length) = found.remove(at + 1);
+        found[at].1 = start + length - found[at].0;
+    }
+    found
+}
+
+/// Memory of an ECU definition (`[daq] ranges`).
+pub(super) fn ecu_memory(
     ranges: &[canexus_project::xcp_ecu::DaqRange],
-) -> Result<Vec<ElementMap>, &'static str> {
+) -> Result<Memory, &'static str> {
     if ranges.is_empty() {
-        return Err("Add the readable address ranges of this ECU: ECU setup, RAM from ELF.");
+        return Ok(Memory::Firmware);
     }
     ranges
         .iter()
@@ -219,7 +294,8 @@ pub(super) fn ecu_ranges(
             )
             .map_err(|_| "A range is empty or overflows the address space.")
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(Memory::Entered)
 }
 
 /// Progress of an off-thread plan preparation.
@@ -332,13 +408,21 @@ impl Key {
     }
 
     fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, Problem> {
-        let expected = self.route.identity.ok_or("Choose an ECU identity check")?;
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF load: {e:?}"))?;
         if elf.revision() != self.revision {
             return Err("ELF revision changed. Inspect it again.".into());
         }
+        let expected = match (self.route.identity, self.epk_extension) {
+            (Some(expected), None) => expected,
+            (None, Some(extension)) => firmware_epk(elf.bytes(), extension)?,
+            _ => return Err("Choose an ECU identity check".into()),
+        };
+        let route = Probe {
+            identity: Some(expected),
+            ..self.route
+        };
         let (contract, identity) = match expected {
             Expected::BuildId { kind, .. } => {
                 if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
@@ -372,18 +456,7 @@ impl Key {
             super::scalar_facts(catalog.borrow_dependent(), selection)?;
             super::resolution::check_ecu(project, &self.artifact, selection)?;
         }
-        let maps: Vec<_> = self
-            .mapping
-            .iter()
-            .map(|&mapping| MemoryMap {
-                mapping,
-                readable: true,
-                // Whether a variable can be written is decided per variable:
-                // not constant, in writable memory of the ELF, and only with
-                // a verified identity.
-                writable: true,
-            })
-            .collect();
+        let maps = self.memory.maps(elf.bytes())?;
         let session = CalibrationSession::new_prepared(
             elf.bytes(),
             catalog.borrow_dependent(),
@@ -478,7 +551,7 @@ impl Key {
             .map_err(|e| format!("ELF verification: {e:?}"))?;
         if self.events.is_empty() {
             return Ok(DynamicPlan::new(
-                self.route,
+                route,
                 prepared,
                 elf.monitor(),
                 descriptors,
@@ -504,13 +577,22 @@ impl Key {
             "A variable without a rate is larger than 7 bytes and cannot be polled on Classic CAN. Set a rate or remove it."
         })?;
         Ok(DynamicPlan::grouped(
-            self.route,
+            route,
             prepared,
             elf.monitor(),
             descriptors,
             lists,
         ))
     }
+}
+
+/// The identity check with the EPK that the ELF declares.
+fn firmware_epk(elf: &[u8], extension: u8) -> Result<Expected, String> {
+    let epk = canexus_core::xcp::identity::automatic_epk(elf).map_err(|unclear| {
+        format!("{unclear}. Enter the EPK address and length in the ECU setup.")
+    })?;
+    Expected::epk(epk.address, extension, epk.bytes.len())
+        .ok_or_else(|| "The EPK length must be 1–128 bytes.".into())
 }
 
 /// Largest XCP command and response on Classic CAN.
@@ -696,7 +778,8 @@ impl Setup {
             artifact: view.artifact.clone()?,
             selected: view.selected.clone(),
             route,
-            mapping,
+            epk_extension: None,
+            memory: Memory::Entered(mapping),
             ieee: self.mapping.ieee,
             events: Vec::new(),
             meanings: view
@@ -874,7 +957,8 @@ mod tests {
                 exclusive_confirmed: false,
                 allocation_confirmed: false,
             },
-            mapping: ecu_ranges(&ecu.daq.ranges).unwrap(),
+            epk_extension: None,
+            memory: ecu_memory(&ecu.daq.ranges).unwrap(),
             ieee: true,
             events: vec![None, None],
             meanings: Vec::new(),
@@ -918,6 +1002,68 @@ mod tests {
     }
 
     #[test]
+    fn memory_and_epk_of_the_firmware_permit_measuring_but_not_writing() {
+        use canexus_core::{can::CanId, event::ChannelId, xcp::calibration::WriteBlock};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = crate::demo_project::materialize(dir.path()).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let ecu = canexus_project::xcp_ecu::ecu_definitions(&project.objects)
+            .into_iter()
+            .find_map(Result::ok)
+            .unwrap();
+        let artifact = ecu.elf.clone().unwrap();
+        let index = artifact_index(&project, &artifact).unwrap();
+        let variable = |name: &str| Selection {
+            root: name.into(),
+            unit: Some("demo_ecu.c".into()),
+            ecu: Some(ecu.id.clone()),
+            ..Default::default()
+        };
+        let mut key = Key {
+            generation: 1,
+            revision: ElfArtifact::load(&project, index, MAX_ELF_BYTES)
+                .unwrap()
+                .revision(),
+            artifact,
+            selected: vec![variable("cal_fan_on_temp_c")],
+            route: Probe {
+                generation: 1,
+                source: crate::capture::SOURCE,
+                channel: ChannelId::new(0),
+                master: CanId::standard(0x7f0).unwrap(),
+                slave: CanId::standard(0x7f1).unwrap(),
+                mode: Mode::Poll(0),
+                identity: None,
+                exclusive_confirmed: false,
+                allocation_confirmed: false,
+            },
+            epk_extension: Some(3),
+            memory: ecu_memory(&[]).unwrap(),
+            ieee: true,
+            events: vec![None],
+            meanings: Vec::new(),
+            blocks: Vec::new(),
+        };
+        let plan = key.prepare(&project).unwrap();
+        assert_eq!(plan.route().identity, Expected::epk(0x8000_0014, 3, 32));
+        assert_eq!(plan.write_type(1), Some(Err(WriteBlock::MeasureOnly)));
+        // Entered numbers permit both.
+        key.memory = ecu_memory(&ecu.daq.ranges).unwrap();
+        let plan = key.prepare(&project).unwrap();
+        assert!(matches!(plan.write_type(1), Some(Ok(_))));
+        // A constant is not in the RAM of the ELF.
+        key.memory = Memory::Firmware;
+        key.selected = vec![variable("cal_idle_rpm")];
+        assert_eq!(
+            key.prepare(&project).unwrap_err(),
+            Problem::Unreadable(key.selected.clone())
+        );
+        // Without a check nothing is prepared.
+        key.epk_extension = None;
+        assert!(key.prepare(&project).is_err());
+    }
+
+    #[test]
     fn preparation_checks_build_and_mapping_and_revokes_on_owner_drop() {
         use canexus_core::{can::CanId, event::ChannelId, xcp::daq::ListSpec};
         let dir = tempfile::tempdir().unwrap();
@@ -957,7 +1103,15 @@ mod tests {
                 scope: Vec::new(),
                 ..Default::default()
             }],
-            mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
+            epk_extension: None,
+            memory: Memory::Entered(vec![ElementMap::new(
+                0x2000,
+                64,
+                2,
+                0x100,
+                AddressGranularity::Byte,
+            )
+            .unwrap()]),
             ieee: false,
             events: Vec::new(),
             meanings: Vec::new(),
@@ -982,8 +1136,14 @@ mod tests {
         assert!(plan.current());
         drop(setup);
         assert!(!plan.current());
-        key.mapping =
-            vec![ElementMap::new(0x3000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()];
+        key.memory = Memory::Entered(vec![ElementMap::new(
+            0x3000,
+            64,
+            2,
+            0x100,
+            AddressGranularity::Byte,
+        )
+        .unwrap()]);
         assert_eq!(
             key.prepare(&project).unwrap_err(),
             Problem::Unreadable(key.selected.clone()),

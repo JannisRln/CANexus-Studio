@@ -449,4 +449,7 @@ fn epk_candidate_is_found_in_read_only_flash_of_the_tricore_demo_elf() {
     assert_eq!(candidate.bytes.len(), 32);
     assert!(candidate.bytes.starts_with(b"CANEXUS-DEMO-TC3XX 1.0.0"));
     assert!(canexus_core::xcp::identity::find_epk_candidate(b"not an elf").is_none());
+    let automatic = canexus_core::xcp::identity::automatic_epk;
+    assert_eq!(automatic(elf), Ok(candidate));
+    assert!(automatic(b"not an elf").is_err());
 }

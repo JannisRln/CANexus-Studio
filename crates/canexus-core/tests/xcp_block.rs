@@ -35,6 +35,15 @@ fn variable(root: &str) -> SymbolKey {
 }
 
 fn plan(ranges: &[(u32, u64)], identity: DaqIdentity, blocks: &[SymbolKey]) -> PreparedDaq {
+    plan_with(true, ranges, identity, blocks)
+}
+
+fn plan_with(
+    writable: bool,
+    ranges: &[(u32, u64)],
+    identity: DaqIdentity,
+    blocks: &[SymbolKey],
+) -> PreparedDaq {
     let catalog = Catalog::parse(ELF, Limits::default()).unwrap();
     let maps: Vec<_> = ranges
         .iter()
@@ -42,7 +51,7 @@ fn plan(ranges: &[(u32, u64)], identity: DaqIdentity, blocks: &[SymbolKey]) -> P
             mapping: ElementMap::new(start.into(), length, 0, start, AddressGranularity::Byte)
                 .unwrap(),
             readable: true,
-            writable: true,
+            writable,
         })
         .collect();
     let session = CalibrationSession::new_prepared(
@@ -151,6 +160,16 @@ fn shape_type_and_access_come_from_the_firmware() {
         (flash.len(), flash.write()),
         (32, Err(WriteBlock::ReadOnly))
     );
+    // Memory that only permits measuring is read, not written.
+    let measured = plan_with(
+        false,
+        ALL,
+        epk(),
+        &[variable("cal_boost_curve_hpa"), variable("epk")],
+    );
+    let write = |block| measured.block(block).unwrap().write();
+    assert_eq!(write(0), Err(WriteBlock::MeasureOnly));
+    assert_eq!(write(1), Err(WriteBlock::ReadOnly));
     // A structure is shown as its bytes; they cannot be written.
     let bytes = plan.block(4).unwrap();
     assert_eq!((bytes.len(), bytes.raw()), (8, true));

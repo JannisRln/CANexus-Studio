@@ -184,21 +184,106 @@ pub struct EpkCandidate {
 /// (case-insensitive) and that lies wholly inside read-only ELF memory
 /// (see [`elf_read_only_bytes`](canexus_firmware_debug::elf::elf_read_only_bytes)).
 ///
-/// This is only a proposal for the operator; the comparison still requires
-/// an explicit choice. Shorter names win, then lower addresses, so `epk`
+/// This is only a proposal for the operator; [`automatic_epk`] is the
+/// stricter rule for a check without a confirmed address. Shorter names win, then lower addresses, so `epk`
 /// is preferred over `epk_backup`. Malformed symbol tables yield `None`.
 #[must_use]
 pub fn find_epk_candidate(elf: &[u8]) -> Option<EpkCandidate> {
+    epk_candidates(elf)
+        .into_iter()
+        .min_by_key(|candidate| (candidate.name.len(), candidate.address))
+}
+
+/// Shortest text that identifies a firmware without a confirmed address.
+const MIN_AUTOMATIC_EPK_TEXT: usize = 8;
+
+impl EpkCandidate {
+    /// Whether the bytes are a text that can tell firmwares apart: printable
+    /// ASCII with at least [`MIN_AUTOMATIC_EPK_TEXT`] characters, padded with
+    /// zeros or blanks. A constant such as `epk_length` is not one.
+    fn is_text(&self) -> bool {
+        let end = self
+            .bytes
+            .iter()
+            .rposition(|byte| !matches!(byte, 0 | b' '))
+            .map_or(0, |last| last + 1);
+        end >= MIN_AUTOMATIC_EPK_TEXT
+            && self.bytes[..end]
+                .iter()
+                .all(|byte| matches!(byte, b' '..=b'~'))
+    }
+}
+
+/// Why the ELF does not tell where its EPK is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EpkUnclear {
+    /// No read-only text whose name contains "epk".
+    Missing,
+    /// Several texts are equally likely.
+    Ambiguous(Vec<String>),
+}
+
+impl std::fmt::Display for EpkUnclear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(
+                f,
+                "The ELF has no read-only text of at least {MIN_AUTOMATIC_EPK_TEXT} characters \
+                 with \"epk\" in its name"
+            ),
+            Self::Ambiguous(names) => write!(
+                f,
+                "The ELF has several texts that may be the EPK: {}",
+                names.join(", ")
+            ),
+        }
+    }
+}
+
+/// The EPK of an ELF for an identity check whose address nobody entered.
+///
+/// The check protects writing into an ECU, so nothing is guessed here: the
+/// EPK must be a text ([`EpkCandidate::is_text`]), and one name must be
+/// shorter than all others.
+///
+/// # Errors
+/// If the ELF has no such text or several.
+pub fn automatic_epk(elf: &[u8]) -> Result<EpkCandidate, EpkUnclear> {
+    only_epk(epk_candidates(elf))
+}
+
+fn only_epk(mut candidates: Vec<EpkCandidate>) -> Result<EpkCandidate, EpkUnclear> {
+    candidates.retain(EpkCandidate::is_text);
+    // One object can have several symbols, for example an alias.
+    candidates.sort_by_key(|candidate| (candidate.name.len(), candidate.address));
+    candidates.dedup_by_key(|candidate| (candidate.address, candidate.bytes.len()));
+    let shortest = candidates.first().ok_or(EpkUnclear::Missing)?.name.len();
+    candidates.retain(|candidate| candidate.name.len() == shortest);
+    match candidates.pop() {
+        Some(only) if candidates.is_empty() => Ok(only),
+        last => Err(EpkUnclear::Ambiguous(
+            candidates
+                .into_iter()
+                .chain(last)
+                .map(|candidate| format!("{} at 0x{:08X}", candidate.name, candidate.address))
+                .collect(),
+        )),
+    }
+}
+
+/// All sized data objects with "epk" in their name in read-only memory.
+fn epk_candidates(elf: &[u8]) -> Vec<EpkCandidate> {
     use canexus_firmware_debug::symbols::{Catalog, Limits, Location, SymbolKind};
-    let catalog = Catalog::parse(
+    let Ok(catalog) = Catalog::parse(
         elf,
         Limits {
             max_entries: 1 << 20,
             max_name_bytes: 256,
             max_total_name_bytes: 64 << 20,
         },
-    )
-    .ok()?;
+    ) else {
+        return Vec::new();
+    };
     catalog
         .symbols()
         .iter()
@@ -222,12 +307,46 @@ pub fn find_epk_candidate(elf: &[u8]) -> Option<EpkCandidate> {
                 bytes: bytes.to_vec(),
             })
         })
-        .min_by_key(|candidate| (candidate.name.len(), candidate.address))
+        .collect()
 }
 
 #[cfg(test)]
 mod epk_tests {
     use super::*;
+
+    #[test]
+    fn an_automatic_epk_is_the_only_text_with_the_shortest_name() {
+        let object = |name: &str, address, bytes: &[u8]| EpkCandidate {
+            name: name.into(),
+            address,
+            bytes: bytes.to_vec(),
+        };
+        let epk = object("epk", 0x100, b"MOTOR 1.0.0\0\0");
+        let choose = |all: &[&EpkCandidate]| only_epk(all.iter().copied().cloned().collect());
+        assert_eq!(choose(&[]), Err(EpkUnclear::Missing));
+        assert_eq!(choose(&[&epk]), Ok(epk.clone()));
+        let backup = object("epk_backup", 0x80, b"MOTOR 1.0.0");
+        assert_eq!(choose(&[&backup, &epk]), Ok(epk.clone()));
+        // Neither a number nor an empty or short text tells builds apart.
+        for bytes in [
+            &[32, 0, 0, 0][..],
+            &[0; 32],
+            b"        ",
+            b"V1",
+            &[0xff; 32],
+        ] {
+            let other = object("epk", 0x200, bytes);
+            assert_eq!(choose(&[&other]), Err(EpkUnclear::Missing), "{bytes:?}");
+            assert_eq!(choose(&[&other, &epk]), Ok(epk.clone()));
+        }
+        // Two names for one object are one EPK, two objects are not.
+        let alias = object("EPK", 0x100, b"MOTOR 1.0.0\0\0");
+        assert!(choose(&[&epk, &alias]).is_ok());
+        let boot = object("Epk", 0x300, b"BOOTLOADER 2");
+        let unclear = choose(&[&epk, &boot, &backup]).unwrap_err();
+        assert!(matches!(&unclear, EpkUnclear::Ambiguous(names) if names.len() == 2));
+        assert!(unclear.to_string().contains("Epk at 0x00000300"));
+    }
 
     #[test]
     fn epk_comparison_is_exact_and_bounded() {
