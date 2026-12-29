@@ -39,7 +39,7 @@ column was checked in the code or in the running demo project.
 
 ## Largest remaining gaps, in suggested order
 
-1. Texts from A2L tables and a dialog for own conversions (REQ-CAL-011).
+1. Texts from A2L tables and conversions that are not linear (REQ-CAL-011).
 2. Curves and maps stored together with their axes, fixed axes, and the
    operating point in a map (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 

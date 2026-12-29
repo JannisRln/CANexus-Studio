@@ -90,6 +90,11 @@ pub(super) fn converted_inside(ecu: &str, path: &str) -> bool {
     STATE.with_borrow(|state| state.conversions.inside(ecu, path))
 }
 
+/// Path of the entry with the conversion of `path`, or where a new one goes.
+pub(super) fn conversion_place(ecu: &str, path: &str) -> String {
+    STATE.with_borrow(|state| state.conversions.place(ecu, path).to_owned())
+}
+
 /// Conversion of a parameter; `Err` if the stored one cannot be used.
 pub(crate) fn conversion_of_path(ecu: &str, path: &str) -> Option<Result<Conversion, Unreadable>> {
     STATE.with_borrow(|state| {

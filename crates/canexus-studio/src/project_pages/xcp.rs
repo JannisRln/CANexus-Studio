@@ -6,6 +6,7 @@ mod address_names;
 mod array;
 mod blocks;
 pub(crate) mod calibration;
+pub(crate) mod conversion_dialog;
 mod dynamic;
 mod ecu_create;
 mod ecu_setup;

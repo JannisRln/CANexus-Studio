@@ -33,7 +33,7 @@ use crate::{
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
         calibration::{self, Entry},
-        from_a2l, is_unreadable, limits,
+        conversion_dialog, from_a2l, is_unreadable, limits,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
@@ -732,6 +732,15 @@ fn row_menu(
             ui.close();
         }
         ui.separator();
+    }
+    if let Some((key, ecu)) = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?))) {
+        if ui
+            .add(icon_button(ToolbarIcon::Edit, "Unit and conversion…"))
+            .clicked()
+        {
+            conversion_dialog::open(ecu.as_str(), key.name(), current);
+            ui.close();
+        }
     }
     if ui
         .add_enabled(row.valid, icon_button(ToolbarIcon::Copy, "Copy value"))

@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     blocks::{self, Block, ElementLimits},
     calibration::{state_text, state_text_as},
-    limits,
+    conversion_dialog, limits,
     measure::ShownArray,
     parameter_sets::Cells,
     variable_search::{searchable_ecus, VariableSearch},
@@ -529,7 +529,7 @@ impl ArrayView {
                 });
             }
             ds::form_menu(ui, "View", |ui| {
-                design_system::native_scope(ui, |ui| self.view_menu(ui, ready));
+                design_system::native_scope(ui, |ui| self.view_menu(ui, key, ready));
             });
         });
     }
@@ -599,7 +599,7 @@ impl ArrayView {
         chosen
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui, ready: Option<&Ready>) {
+    fn view_menu(&mut self, ui: &mut egui::Ui, key: &Selection, ready: Option<&Ready>) {
         ui.set_min_width(220.0);
         let settings = &mut self.settings;
         let info = ready.map(|ready| &ready.info);
@@ -642,6 +642,13 @@ impl ArrayView {
             ds::numeric_field(ui, "Values per row", edit)
                 .on_hover_text("0 follows the declaration of the array");
         });
+        if let (true, Some(ecu)) = (info.is_some_and(|info| !info.raw()), &key.ecu) {
+            ui.separator();
+            if ds::button(ui, ButtonKind::Quiet, "Unit and conversion…", true).clicked() {
+                conversion_dialog::open(ecu, &key.label(), None);
+                ui.close();
+            }
+        }
     }
 }
 

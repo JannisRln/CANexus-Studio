@@ -2144,6 +2144,12 @@ impl PlotState {
             ui.weak(&entry.unit);
         }
         ui.separator();
+        if let Some((key, ecu)) = entry.key.as_xcp().and_then(|key| Some((key, key.ecu()?))) {
+            if ds::button(ui, ButtonKind::Quiet, "Unit and conversion…", true).clicked() {
+                crate::project_pages::conversion_dialog::open(ecu.as_str(), key.name(), None);
+                ui.close();
+            }
+        }
         if let Some((id, _)) = entry.sample {
             if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true).clicked() {
                 self.inspection = self.data_generation.map(|generation| (generation, id));

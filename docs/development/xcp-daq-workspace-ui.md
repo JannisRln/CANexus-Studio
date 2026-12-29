@@ -99,6 +99,11 @@ The XCP Workspace page and the demo project contain one.
    show what will be written.
    A conversion is `factor`, `offset` and `unit` in the entry of the parameter
    in `canexus/metadata`: physical = stored × factor + offset.
+   **Unit and conversion…** changes it, or removes it. It is in the row menu of
+   this table and of a Numeric Display, in the menu of a plotted signal and in
+   **View** of an XCP Array. The dialog shows what becomes of the ECU value. All
+   elements of an array share one conversion, unless an element has its own in
+   the project file.
    Plots, value displays and scripts get the physical value of
    a variable with a conversion (DEV-DEC-124). The column **Raw** of a Numeric
    Display and `raw` in a script are the stored value. A change of a conversion
