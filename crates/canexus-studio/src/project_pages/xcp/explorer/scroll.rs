@@ -126,7 +126,7 @@ impl Explorer {
     fn needs_parents(&self, search: &str) -> bool {
         search.is_empty()
             && self.view.tree(search)
-            && !self.view.only_favorites
+            && self.view.only.is_none()
             && self.view.access == Access::All
     }
 
@@ -369,7 +369,10 @@ impl Explorer {
 
     fn nothing_found(&mut self, ui: &mut egui::Ui, page: &Page, actions: &mut Actions) {
         if page.hidden_locals == 0 {
-            ui.label(if page.index.complete {
+            let only = page.request.view.only.as_ref();
+            ui.label(if only.is_some_and(|names| names.is_empty()) {
+                "No favorites yet. The menu of a variable adds it."
+            } else if page.index.complete {
                 "No matches. Check the search mode and filters."
             } else {
                 "No matches in the discoverable hierarchy. Check the qualified path and array indices."

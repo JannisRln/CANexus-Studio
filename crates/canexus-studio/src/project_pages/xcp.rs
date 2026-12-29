@@ -3395,6 +3395,18 @@ mod tests {
             result
         };
 
+        // Favorites are found by name, also in an index with other rows.
+        let names = ["wheels", "wheels[0].speed", "gone"].map(str::to_owned);
+        let mut request = page("").request;
+        request.view.only = Some(std::sync::Arc::new(names.into()));
+        let favorites = inspect(&project, request).unwrap();
+        let found: Vec<_> = favorites
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(found, ["wheels", "wheels[0].speed"]);
+
         // Several elements of one member, by range and singly.
         assert_eq!(
             values("speed", "wheels[*].speed", &["0-1, 3"])

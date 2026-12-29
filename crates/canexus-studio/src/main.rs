@@ -75,6 +75,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod symbol_favorites;
 mod system_diagnostics;
 mod trace_bookmarks;
 mod trace_bus_events;
@@ -6282,6 +6283,9 @@ impl App {
             app.signals
                 .keep_favorites_in(directory.join("signal-favorites"));
             app.trace_presets.keep_in(directory.join("trace-presets"));
+            app.project
+                .symbol_favorites_mut()
+                .keep_in(directory.join("symbol-favorites"));
             let problem = app
                 .trace
                 .bookmarks
@@ -10745,6 +10749,7 @@ impl eframe::App for App {
             self.signals.set_project_dbc_overrides(disabled);
         }
         self.trace_presets.follow(self.project.open_project());
+        self.project.follow_symbol_favorites();
         self.signals.poll();
         self.signals.set_measuring(capture_running);
         self.update_canopen_sources();
