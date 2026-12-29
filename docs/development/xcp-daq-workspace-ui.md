@@ -186,7 +186,8 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
 6. **Write** sends the changed elements only and reads them back. The line
    above the grid shows the result, and for the active cell the reason if its
    value was not written.
-7. **Limits** sets one allowed range for all elements, in stored values.
+7. **Limits** sets one allowed range for all elements, in the unit of the array
+   (stored values for a reciprocal conversion).
    **View** has hexadecimal numbers, stored values, colors by value, a chart of
    the selected row and the number of values per row.
 8. **Parameter sets** is the menu of the
@@ -217,7 +218,9 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    A2L** also takes the inputs (`InputQuantity`).
 10. If the project has a conversion of the array, the cells, the chart and the
    tooltips show the values in their unit (DEV-DEC-123). The line above the grid
-   names the calculation. Typed, calculated and pasted values are in this unit
+   names the calculation. **Limits** are in this unit too and are saved as
+   stored values; those of a reciprocal stay stored values. **Axes > From A2L**
+   also takes missing limits of the values. Typed, calculated and pasted values are in this unit
    too and become the nearest stored value. **View > Stored values** switches
    back to the values as the ECU has them. Hexadecimal numbers are always stored
    values, and so are 64 bit integers and arrays in which single elements have

@@ -406,6 +406,11 @@ pub(super) fn take_array_conversion(ecu: &str, path: &str, facts: &Facts) -> boo
     matches!(take_conversion(ecu, path, path, facts, true), Step::Taken)
 }
 
+/// [`take_array_conversion`] for the limits.
+pub(super) fn take_array_limits(ecu: &str, path: &str, facts: &Facts) -> bool {
+    matches!(take_limits(ecu, path, path, facts), Step::Taken)
+}
+
 /// `Err(None)`: different ones for one variable.
 type FoundLimits = Result<(f64, f64), Option<NoLimits>>;
 /// `Err`: different ones for one variable.

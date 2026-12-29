@@ -1,11 +1,11 @@
 //! How the XCP Array shows and takes its values: as stored, or converted to
 //! the unit of the parameter (REQ-CAL-011).
 //!
-//! New values, limits, the comparison with a set and the transfer always have
+//! New values, saved limits, the comparison with a set and the transfer always have
 //! stored values. Only text that is shown or typed is converted.
 
 use canexus_core::xcp::scalar::{RawValue, ScalarType};
-use canexus_project::xcp_conversions::Conversion;
+use canexus_project::{xcp_conversions::Conversion, xcp_limits::Limits};
 use canexus_studio::design_system::components::StatusKind;
 
 use super::{
@@ -106,6 +106,63 @@ impl Numbers {
 
     pub(super) fn unit(&self) -> &str {
         &self.unit
+    }
+
+    /// The conversion of limits that are shown or typed. Between two limits of
+    /// a reciprocal can be 0, so its limits stay stored values.
+    fn limit_conversion(&self) -> Option<&Conversion> {
+        self.conversion()
+            .filter(|conversion| !conversion.reciprocal)
+    }
+
+    /// What typed limits are in, in words.
+    pub(super) fn describe_limits(&self) -> Option<String> {
+        if self.conversion().is_some() && self.limit_conversion().is_none() {
+            return Some("In stored values".to_owned());
+        }
+        (!self.unit.is_empty()).then(|| format!("In {}", self.unit))
+    }
+
+    /// The lowest and the highest shown value that `limits` allow.
+    pub(super) fn shown_limits(&self, limits: Limits) -> [String; 2] {
+        let text = |limit: Option<f64>| match (limit, self.limit_conversion()) {
+            (None, _) => String::new(),
+            (Some(limit), None) => limit.to_string(),
+            (Some(limit), Some(conversion)) => {
+                limits::physical_number(conversion, RawValue::Float64Bits(limit.to_bits()))
+            }
+        };
+        let mut shown = [text(limits.min), text(limits.max)];
+        if self.limits_turn() {
+            shown.reverse();
+        }
+        shown
+    }
+
+    /// `limits` with another lowest or highest shown value. The other side
+    /// stays exactly as it is.
+    pub(super) fn with_limit(&self, limits: Limits, highest: bool, shown: Option<f64>) -> Limits {
+        let stored = shown.and_then(|shown| match self.limit_conversion() {
+            None => Some(shown),
+            Some(conversion) => limits::stored_text(conversion, ScalarType::Float64, shown)
+                .parse()
+                .ok(),
+        });
+        if highest == self.limits_turn() {
+            Limits {
+                min: stored,
+                ..limits
+            }
+        } else {
+            Limits {
+                max: stored,
+                ..limits
+            }
+        }
+    }
+
+    fn limits_turn(&self) -> bool {
+        self.limit_conversion().is_some_and(Conversion::falls)
     }
 
     /// What the values are, in words.
@@ -339,6 +396,60 @@ mod tests {
         for stored in [-32768, -1, 0, 7, 32767] {
             let text = shown.exact(value(stored));
             assert_eq!(shown.parse(&text), Ok(value(stored)), "{text}");
+        }
+    }
+
+    #[test]
+    fn limits_are_shown_and_typed_in_the_unit() {
+        let range = |min, max| Limits { min, max };
+        let shown = numbers(
+            I16,
+            "[metadata.map]\nfactor = 0.1\noffset = -40\nunit = \"°C\"\n",
+        );
+        assert_eq!(shown.describe_limits().as_deref(), Some("In °C"));
+        let limits = range(Some(100.0), Some(1300.0));
+        assert_eq!(shown.shown_limits(limits), ["-30", "90"]);
+        assert_eq!(
+            shown.with_limit(limits, true, Some(89.9)),
+            range(Some(100.0), Some(1299.0))
+        );
+        assert_eq!(
+            shown.with_limit(limits, false, Some(-40.0)),
+            range(Some(0.0), Some(1300.0))
+        );
+        assert_eq!(
+            shown.with_limit(limits, false, None),
+            range(None, Some(1300.0))
+        );
+        assert_eq!(shown.shown_limits(range(None, Some(400.0))), ["", "0"]);
+
+        // The highest value is the lowest stored one.
+        let falling = numbers(I16, "[metadata.map]\nfactor = -2\n");
+        let limits = range(Some(5.0), None);
+        assert_eq!(falling.shown_limits(limits), ["", "-10"]);
+        assert_eq!(
+            falling.with_limit(limits, false, Some(-20.0)),
+            range(Some(5.0), Some(10.0))
+        );
+        assert_eq!(
+            falling.with_limit(limits, true, Some(-8.0)),
+            range(Some(4.0), None)
+        );
+
+        // As stored: chosen by the user, without a calculation, or a reciprocal.
+        for (entry, text) in [
+            ("unit = \"rpm\"", Some("In rpm")),
+            ("min = 1", None),
+            ("reciprocal = true\nfactor = 60", Some("In stored values")),
+        ] {
+            let stored = numbers(I16, &format!("[metadata.map]\n{entry}\n"));
+            assert_eq!(stored.describe_limits().as_deref(), text);
+            let limits = range(Some(1.0), Some(300.0));
+            assert_eq!(stored.shown_limits(limits), ["1", "300"]);
+            assert_eq!(
+                stored.with_limit(limits, true, Some(20.0)),
+                range(Some(1.0), Some(20.0))
+            );
         }
     }
 
