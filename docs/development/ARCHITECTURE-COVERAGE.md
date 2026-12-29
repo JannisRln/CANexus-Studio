@@ -8,7 +8,8 @@
 | --- | --- | --- | --- |
 | REQ-PLOT-001 | `plot.rs`: independent physical scales, manual/auto limits, visibility, shared toolbar; existing pan/zoom/cursors | `manual_and_automatic_y_ranges_reject_invalid_spans`; existing view and cursor tests; native mixed-unit/DPI tests outstanding | Partial, branch tests pending |
 | REQ-PLOT-004/005 | Existing shared live/replay feed and original-sample statistics; invalid-run-aware decimation | `decimated_column_never_connects_across_an_invalid_sample`, `live_and_recorded_replay_have_identical_measurements_and_raw_identity` | Partial, branch tests pending |
-| REQ-SIG-001/002/013 | `signals.rs`: actual DBC catalog and incremental virtual tree; no new module or derived-signal runtime | Existing search, row-cap and decoder tests; multi-module/derived-signal acceptance remains open | Partial |
+| REQ-SIG-001/002 | `signals.rs`: actual DBC catalog and incremental virtual tree; no new module | Existing search, row-cap and decoder tests; multi-module acceptance remains open | Partial |
+| REQ-SIG-013 | Core `measurement/formula.rs`, `measurement/runtime/computed.rs`; `computed_signals.rs`; [rules](DEV-044-computed-signals.md) | `xcp_and_bus_values_meet_in_the_order_of_their_times`, `a_missing_or_old_input_gives_no_value`, `live_offline.rs`; Python-computed signals open | Partial |
 | REQ-SIG-006/009 (Proposed) | Existing typed drop/keyboard target; explicit Numeric source, validity and age, per-instance precision | `explorer_drop_is_atomic_and_scoped_to_the_destination`, `numeric_precision_is_bounded_and_invalid_values_are_not_numbers` | Proposed; no promotion |
 | REQ-UX-016/017/025/026; ADR-013/014 | Existing independent instance IDs and typed selection/Inspector; no schema or host change | `project_graphics_share_decoder_but_not_bindings_or_view_state`, missing-binding tests; combined #374/#379 native save/detach acceptance open | Partial |
 

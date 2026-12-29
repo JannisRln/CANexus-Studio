@@ -1,0 +1,56 @@
+# DEV-044 · Computed signals
+
+REQ-SIG-013, formula part ([DEV-DEC-142](DECISIONS.md)). Signals computed by Python are open.
+
+## Use
+
+**New computed signal…** in the Signal Explorer opens the editor: name, unit, the signals of the formula and the formula. **+ Signal** adds a DBC signal, an ECU variable or another computed signal and writes its name where the cursor is; the name can be changed. Like any other signal, a computed one is shown in Graphics and Numeric Display, during a measurement and in a recording.
+
+Errors are shown below the formula and in the Signal Explorer: a wrong formula with the position, a missing signal, and a formula that needs its own value, with the path. Different units in a sum or comparison are a warning, because units are free text (`km/h`, `kph`).
+
+## Formula
+
+- Operators: `+ - * / % ^`, comparisons `< <= > >= == !=` (1 or 0), `and`, `or`, `not`, brackets
+- Functions: `if(condition, then, else)`, `min(…)`, `max(…)`, `abs`, `sqrt`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pow(x, y)`, `floor`, `ceil`, `round`
+- Constant `pi`; angles in radians; numbers with a decimal point
+
+The formula uses physical values. Limits: 4096 bytes and 16 signals per formula, 64 measured signals also through others, 256 computed signals per project.
+
+## Values, times and quality
+
+- A new value appears whenever one of the signals has one, at its time, with the last value of the others. Values of one time give one result.
+- While a signal is invalid, older than three of its DBC cycle times or no longer measured, the result is invalid, stale or unavailable. A division by zero and every other result that is not a finite number is invalid. No old result is repeated.
+- A gap of the recording or capture is also a gap of the result.
+- A DBC loaded for all channels gives one result per channel; a signal that exists on one channel only counts for all of them.
+- XCP values of a running measurement arrive after the frames that carried them. A formula with both kinds therefore waits 0.1 s. A recording has all values in order and gives the same results.
+- In a recording, XCP values end where the master stopped the measurement or disconnected. If the ECU only fell silent, its last value counts until the next XCP connection.
+- The decode thread computes; a formula never delays the capture. The needed signals are measured and decoded even if no widget shows them.
+- A changed formula is computed again from the values that are still kept.
+
+## Saved with the project
+
+One file per signal, `canexus/computed/<id>.toml`. Renaming a signal does not change its file.
+
+```toml
+schema_version = 1
+id = "battery-power"
+name = "Battery power"
+unit = "W"
+formula = "BatteryVoltage * BatteryCurrent"
+
+[inputs.BatteryVoltage]
+kind = "dbc"
+path = "demo-vehicle.dbc"
+channel = 0
+can_id = 1000
+signal = "BatteryVoltage"
+
+[inputs.BatteryCurrent]
+kind = "dbc"
+path = "demo-vehicle.dbc"
+channel = 0
+can_id = 1000
+signal = "BatteryCurrent"
+```
+
+`kind` is `dbc`, `xcp`, `canopen` or `computed` (with the `id` of the other signal). A file with a wrong formula does not keep the project from opening.

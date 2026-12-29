@@ -1,6 +1,7 @@
 //! Offline, independently versioned project objects (REQ-GIT-011–015).
 //! Only explicit saves publish files. Nothing here opens a device or runs user code.
 use crate::{
+    computed_definition::{ComputedDefinition, MAX_COMPUTED},
     discovery::{Discovery, Kind},
     page_storage::{
         directory, edited_text, invalid, merge_value, parse_edit, patch_table, publish_text,
@@ -112,6 +113,7 @@ impl Catalog {
         let instance = ProjectInstance::new(project)?;
         let mut owners = BTreeSet::new();
         let mut triggers = 0;
+        let mut computed = 0;
         let mut bytes = 0;
         for (id, file) in &self.0 {
             let path = Path::new(&file.root).join(format!("{}.toml", id.1));
@@ -139,6 +141,14 @@ impl Catalog {
                     return Err(bad("too many triggers"));
                 }
                 TriggerDefinition::decode(&id.1, &file.text).map_err(|e| invalid(&path, e))?;
+                continue;
+            }
+            if id.0 == Kind::Computed {
+                computed += 1;
+                if computed > MAX_COMPUTED {
+                    return Err(bad("too many computed signals"));
+                }
+                ComputedDefinition::decode(&id.1, &file.text).map_err(|e| invalid(&path, e))?;
                 continue;
             }
             if id.0 == Kind::Ecus {

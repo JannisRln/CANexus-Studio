@@ -120,6 +120,7 @@ pub(crate) fn numeric_rows(
         let name = match meta.key.as_xcp() {
             Some(key) if !several_ecus => key.name().to_owned(),
             Some(key) => format!("{} · {}", ecu_name(key), key.name()),
+            None if meta.key.as_computed().is_some() => state.signal_name(&meta.key),
             None => format!("{}.{}", meta.message_name, state.signal_name(&meta.key)),
         };
         let unit = xcp

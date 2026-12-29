@@ -1,15 +1,23 @@
 # Implementation status
 
+## DEV-044 — Computed signals by formula (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3534fbfc`; PR #662. Owned scope: Core `measurement/formula.rs` (new), `measurement/runtime/computed.rs` (new), `measurement.rs`, `measurement/runtime.rs`, `measurement/xcp.rs`, `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs`; Project `computed_definition.rs` (new), `discovery.rs`, `objects.rs`; Studio `computed_signals.rs`, `computed_signals/editor.rs` (new), `signals.rs`, `signal_picker.rs`, `plot.rs`, `value_table.rs`, `project_ui.rs`, `offline_source.rs`, `demo-project-v18`. REQ-SIG-013 (partial), DEV-DEC-142.
+- Added: [computed signals](DEV-044-computed-signals.md) from DBC signals, ECU variables, CANopen signals and other computed signals, with unit, time and quality. Created in the Signal Explorer, saved with the project, shown in Graphics and Numeric Display, live and in recordings.
+- The demo project shows one, `Battery power`. It gets a new folder.
+- Evidence (Linux, local): Clippy; 3684 workspace tests passed, 83 ignored. The tests record the demo vehicle as PCAPNG and MDF4 and compare five computed signals live and in the replay, one of them over other computed ones. In the running app (Xvfb): created and changed signals from DBC and XCP, a wrong formula, a missing signal and different units; saved, measured, recorded and replayed; dark and light. Not checked: a loaded bus, a real adapter or ECU, native Windows use.
+- Remaining for REQ-SIG-013: signals computed by Python. Triggers and scripts cannot use computed signals yet.
+
 ## DEV-013 / DEV-031 — An interrupted MDF4 recording opens too (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d489ae44`; PR #660. Owned scope: Core `recording/mdf4/index.rs`, `recording/mdf4/provenance.rs`; Studio `offline_source.rs`. REQ-LOG-004 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d489ae44`; PR #660, merged as `3534fbfc` with 16 of 16 checks passed on `1d93bb68`. Owned scope: Core `recording/mdf4/index.rs`, `recording/mdf4/provenance.rs`; Studio `offline_source.rs`. REQ-LOG-004 (partial).
 - Changed: an MDF4 recording without a completion marker opens directly, with its original times, bus events and XCP values, up to the last complete frame or the first missing segment. Before, only single files could be copied with **Recover recording**, without all of that. Warnings say what is missing.
 - Unchanged: the CLI and the index cache take only completed MDF4 recordings.
 - Evidence (Linux, local, with `d489ae44` merged): Clippy; 3655 workspace tests passed, 83 ignored. In the running app (Xvfb, dark) the process was killed during an MDF4 recording; after a restart it opened with 15 s of frames and all XCP curves. Not checked: a power loss, native Windows use.
 
 ## DEV-013 — An interrupted recording opens with its XCP values (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `37eb12cc`; PR #660. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/log.rs` (new), `recording/segments.rs`, `recording/bus_events.rs`, `recording.rs`; Studio `recording_controller.rs`, `recording_controller/context_log.rs` (new), `offline_source.rs`, `recording_ui.rs`, `trace_bookmarks.rs`. REQ-LOG-004, REQ-TRACE-020, REQ-MEAS-028 (partial). DEV-DEC-141.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `37eb12cc`; PR #660, merged as `3534fbfc` with 16 of 16 checks passed on `1d93bb68`. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/log.rs` (new), `recording/segments.rs`, `recording/bus_events.rs`, `recording.rs`; Studio `recording_controller.rs`, `recording_controller/context_log.rs` (new), `offline_source.rs`, `recording_ui.rs`, `trace_bookmarks.rs`. REQ-LOG-004, REQ-TRACE-020, REQ-MEAS-028 (partial). DEV-DEC-141.
 - Fixed: if CANexus ended during a recording, or the disk was full, the recording had no XCP layouts, and its XCP values were lost although the packets were recorded. The layouts and pointer changes are now written during the recording, at most half a second late.
 - Changed: an interrupted PCAPNG recording opens directly, including the segment that was being written. Before, that segment had to be copied with **Recover recording** first, which kept neither the bus events nor the XCP layouts. Warnings say that the recording is incomplete.
 - Changed: a segment chosen in **Open recording…** opens its whole recording, not that one file without the other segments and the XCP values. The file dialog also shows unfinished (`.partial`) segments.

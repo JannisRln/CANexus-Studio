@@ -426,8 +426,8 @@ fn file_names_are_portable_and_unique() {
         ("con", "trigger-con"),
         ("Ä", "trigger"),
     ] {
-        assert_eq!(file_id(name, &taken), id);
+        assert_eq!(file_id(name, "trigger", &taken), id);
     }
-    let long = file_id(&"x".repeat(64), &taken);
+    let long = file_id(&"x".repeat(64), "trigger", &taken);
     assert!(valid_page_name(&long) && long.len() == 48);
 }

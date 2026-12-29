@@ -1,0 +1,19 @@
+schema_version = 1
+id = "battery-power"
+name = "Battery power"
+unit = "W"
+formula = "BatteryVoltage * BatteryCurrent"
+
+[inputs.BatteryVoltage]
+kind = "dbc"
+path = "demo-vehicle.dbc"
+channel = 0
+can_id = 1000
+signal = "BatteryVoltage"
+
+[inputs.BatteryCurrent]
+kind = "dbc"
+path = "demo-vehicle.dbc"
+channel = 0
+can_id = 1000
+signal = "BatteryCurrent"

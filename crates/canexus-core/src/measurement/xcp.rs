@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     hash::{Hash, Hasher},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -252,6 +252,8 @@ pub struct XcpAcquisition {
     generation: u64,
     descriptors: Arc<[XcpSignalDescriptor]>,
     active: AtomicBool,
+    /// Timeline time of its end in a recording, `u64::MAX` without one.
+    ended_ns: AtomicU64,
 }
 
 impl XcpAcquisition {
@@ -264,6 +266,7 @@ impl XcpAcquisition {
             generation,
             descriptors,
             active: AtomicBool::new(false),
+            ended_ns: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -287,6 +290,17 @@ impl XcpAcquisition {
     /// Revokes future publication before releasing the protocol context.
     pub fn retire(&self) {
         self.active.store(false, Ordering::Release);
+    }
+
+    /// Notes where a recording shows the end of this acquisition. It stays
+    /// active, because playback can return to an earlier time.
+    pub(super) fn end_at(&self, timeline_ns: u64) {
+        self.ended_ns.fetch_min(timeline_ns, Ordering::AcqRel);
+    }
+
+    /// Timeline time from which on a recording has no values of it.
+    pub(super) fn ended_ns(&self) -> Option<u64> {
+        Some(self.ended_ns.load(Ordering::Acquire)).filter(|&ns| ns != u64::MAX)
     }
 
     /// Whether this acquisition may still publish observations.

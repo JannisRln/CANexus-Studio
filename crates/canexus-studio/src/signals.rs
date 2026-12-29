@@ -9,7 +9,7 @@
 //! Decoding runs on the store's own thread ([`crate::signal_store`]); this
 //! module only reads small per-frame snapshots from it.
 
-use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
+use crate::toolbar_icons::{compact_icon, icon_button, small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -40,14 +40,15 @@ use canexus_studio::design_system::{
 use eframe::egui;
 
 use crate::{
+    computed_signals::{self, editor::Editor, ComputedSignals},
     dbc_library::{
         shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot,
         SignalDoc, MAX_DBC_FILES,
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
-        SignalDisplay,
+        sample_text, BindingDisplay, ComputedBinding, DbcSignalBinding, PlotPreferences, PlotState,
+        SignalBinding, SignalDisplay,
     },
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
@@ -362,7 +363,7 @@ pub(crate) struct DbcCandidate {
     pub signal: String,
     pub message: String,
     pub unit: String,
-    /// DBC file name (or label), telling duplicate signals apart.
+    /// Channel and DBC file name (or label), telling duplicate signals apart.
     pub source: String,
     pub binding: SignalBinding,
 }
@@ -385,7 +386,7 @@ pub(crate) fn dbc_candidates(
     let mut by_message = Vec::new();
     let mut total = 0;
     for slot in slots {
-        let source = slot.entry.path.as_deref().map_or_else(
+        let mut source = slot.entry.path.as_deref().map_or_else(
             || slot.entry.label.clone(),
             |path| {
                 path.file_name().map_or_else(
@@ -394,6 +395,10 @@ pub(crate) fn dbc_candidates(
                 )
             },
         );
+        // A file assigned to several channels has each signal once per channel.
+        if slot.scope != ChannelScope::All {
+            source = format!("{} · {source}", slot.scope.label());
+        }
         for message_ref in slot.entry.messages.iter() {
             let fields = message_fields(message_ref);
             let message_tokens = token_mask(&tokens, fields.iter().map(String::as_str));
@@ -463,6 +468,11 @@ fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> 
     if let Some(key) = key.as_canopen() {
         return Some(SignalBinding::Canopen(key.signal().clone()));
     }
+    if let Some(key) = key.as_computed() {
+        return Some(SignalBinding::Computed(ComputedBinding {
+            computed: key.id.clone(),
+        }));
+    }
     let slot = slots
         .iter()
         .find(|slot| Some(slot.entry.id) == key.dbc_source())?;
@@ -490,6 +500,10 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
                 labels: Vec::new(),
                 color: 0,
             });
+        }
+        // The decoder knows its unit and whether it exists.
+        SignalBinding::Computed(signal) => {
+            return Some(computed_signals::meta(&signal.computed, ""));
         }
     };
     let id = dbc.can_id()?;
@@ -881,9 +895,22 @@ pub struct SignalWorkspace {
     pending_bindings: Vec<SignalBinding>,
     pending_display: HashMap<SignalBinding, SignalDisplay>,
     project_graphics: Option<ProjectGraphics>,
-    /// Plot or value display whose "+ Signal" button was pressed.
-    picker_request: Option<Panel>,
+    /// Plot, value display or formula whose "+ Signal" button was pressed.
+    picker_request: Option<PickerTarget>,
     link: FrameLink,
+    computed: ComputedSignals,
+    computed_editor: Option<Editor>,
+    /// The XCP catalog the computed signals were checked with.
+    computed_units: Vec<(SignalKey, String)>,
+}
+
+/// Where the signal picker adds a signal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PickerTarget {
+    /// A plot or value display.
+    Panel(Panel),
+    /// The open formula editor.
+    Formula,
 }
 
 /// How long a plot that was just opened may take to receive a sample.
@@ -956,6 +983,9 @@ impl SignalWorkspace {
             project_graphics: None,
             picker_request: None,
             link: FrameLink::Idle,
+            computed: ComputedSignals::default(),
+            computed_editor: None,
+            computed_units: Vec::new(),
         }
     }
 
@@ -1261,6 +1291,7 @@ impl SignalWorkspace {
                 state.retain_dbcs(|id| loaded.contains(&id));
             });
         }
+        self.check_computed();
         if let Some(graphics) = &mut self.project_graphics {
             graphics.reconcile(self.library.slots(), self.hub.as_ref());
         } else {
@@ -1558,7 +1589,8 @@ impl SignalWorkspace {
                         }
                     });
                     let hint = "Acquire and bind this measurement";
-                    match catalog_row(ui, &meta, &detail, hint, latest, drag) {
+                    let name = meta.key.name();
+                    match catalog_row(ui, name, &meta, &detail, hint, latest, drag) {
                         Some(true) => selected.push(meta),
                         Some(false) => removed.push(Action::Deselect(meta.key)),
                         None => {}
@@ -1573,6 +1605,242 @@ impl SignalWorkspace {
         matches
     }
 
+    /// Follows the computed signals of the open project and returns the changes
+    /// made here. Call it every frame and report each change with
+    /// [`Self::computed_accepted`].
+    pub(crate) fn follow_computed<'a>(
+        &mut self,
+        project: Option<&Path>,
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<computed_signals::Change> {
+        if project.is_none() {
+            self.computed_editor = None;
+        }
+        let changed = self.computed.take_over(project, files);
+        let units = |state: &crate::signal_store::StoreState| -> Vec<_> {
+            let catalog = state.xcp_catalog().into_iter();
+            catalog.map(|meta| (meta.key, meta.unit)).collect()
+        };
+        // Units of ECU signals are known once they were measured.
+        let units = self
+            .hub
+            .as_ref()
+            .filter(|_| !self.computed.entries().is_empty() || self.computed_editor.is_some())
+            .map(|hub| hub.with_state(|state| units(state)))
+            .unwrap_or_default();
+        if changed || units != self.computed_units {
+            self.computed_units = units;
+            self.check_computed();
+        }
+        self.computed.changes()
+    }
+
+    pub(crate) fn computed_accepted(&mut self, id: &str, result: Result<(), String>) {
+        self.computed.accepted(id, result);
+    }
+
+    /// Finds the signal of a formula, with its unit if that is known.
+    fn computed_input(
+        slots: &[DbcSlot],
+        frames: &FrameSources,
+        units: &[(SignalKey, String)],
+        binding: &SignalBinding,
+    ) -> Option<SeriesMeta> {
+        let mut meta = resolve_binding(slots, binding)?;
+        if meta.key.as_xcp().is_some() {
+            if let Some((_, unit)) = units.iter().find(|(key, _)| *key == meta.key) {
+                meta.unit.clone_from(unit);
+            }
+        } else if meta.key.as_canopen().is_some() {
+            let mut signals = frames.iter().flat_map(|source| source.signals());
+            return signals.find(|known| known.key == meta.key).cloned();
+        }
+        Some(meta)
+    }
+
+    fn check_computed(&mut self) {
+        let (slots, frames) = (self.library.slots(), &self.frame_sources);
+        let units = &self.computed_units;
+        self.computed
+            .check(&|binding| Self::computed_input(slots, frames, units, binding));
+        if let Some(editor) = &mut self.computed_editor {
+            editor.outdated = true;
+        }
+        self.revision += 1;
+        if let Some(hub) = &self.hub {
+            hub.with_state(|state| state.set_computed(Arc::clone(self.computed.set())));
+        }
+    }
+
+    /// ECU signals that a display needs, also through computed signals.
+    pub(crate) fn measured_signals(&self, preferences: &PlotPreferences) -> Vec<XcpSignalKey> {
+        let mut signals = preferences.xcp_signals();
+        for binding in &preferences.bindings {
+            if let SignalBinding::Computed(signal) = binding {
+                let key = computed_signals::meta(&signal.computed, "").key;
+                let sources = self.computed.set().sources(&key).iter();
+                signals.extend(sources.filter_map(|key| key.as_xcp().cloned()));
+            }
+        }
+        let mut seen = HashSet::new();
+        signals.retain(|key| seen.insert(key.clone()));
+        signals
+    }
+
+    /// Computed signals that match a search, all without one.
+    pub(crate) fn computed_candidates(&self, query: &str) -> Vec<&computed_signals::Entry> {
+        let query = tokens(query);
+        let entries = self.computed.entries().iter();
+        entries
+            .filter(|entry| {
+                let own = &entry.definition;
+                let texts = [&own.name, &own.unit, &own.formula, &own.id].map(String::as_str);
+                token_mask(&query, texts) == full_mask(query.len())
+            })
+            .collect()
+    }
+
+    /// Draws the open editor of a computed signal.
+    pub(crate) fn show_computed_editor(&mut self, ctx: &egui::Context) {
+        let Some(editor) = &mut self.computed_editor else {
+            return;
+        };
+        let (slots, frames) = (self.library.slots(), &self.frame_sources);
+        let units = &self.computed_units;
+        let answer = editor.show(ctx, &mut self.computed, &|binding| {
+            Self::computed_input(slots, frames, units, binding)
+        });
+        if answer.pick {
+            self.picker_request = Some(PickerTarget::Formula);
+        }
+        if answer.close {
+            self.computed_editor = None;
+        }
+        if answer.changed {
+            self.check_computed();
+        }
+    }
+
+    /// Title and present signals of a target of the picker.
+    pub(crate) fn picker_target(
+        &self,
+        target: PickerTarget,
+    ) -> Option<(String, Vec<SignalBinding>)> {
+        match target {
+            PickerTarget::Panel(panel) => self.graphics_bindings(panel),
+            PickerTarget::Formula => {
+                let editor = self.computed_editor.as_ref()?;
+                let inputs = editor.inputs();
+                let inputs = inputs.map(|input| self.computed.binding_of(input));
+                Some(("the formula".to_owned(), inputs.collect()))
+            }
+        }
+    }
+
+    /// Adds a signal chosen in the picker.
+    pub(crate) fn picker_add(
+        &mut self,
+        target: PickerTarget,
+        binding: SignalBinding,
+    ) -> Result<(), String> {
+        match target {
+            PickerTarget::Panel(panel) => self
+                .add_project_bindings(panel, &[binding])
+                .map_err(str::to_owned),
+            PickerTarget::Formula => {
+                let editor = self.computed_editor.as_mut();
+                let editor = editor.ok_or("The formula is no longer open")?;
+                editor.add(&self.computed, &binding)
+            }
+        }
+    }
+
+    /// The computed signal whose formula is open.
+    pub(crate) fn edited_formula(&self) -> Option<&str> {
+        self.computed_editor.as_ref()?.id()
+    }
+
+    /// Lists the computed signals of the project.
+    fn show_computed_signals(&mut self, ui: &mut egui::Ui, latest: &Live) -> usize {
+        if !self.computed.project_open() {
+            return 0;
+        }
+        let shown = self.computed_candidates(&self.search);
+        let matches = shown.len();
+        if matches == 0 && !self.search.trim().is_empty() {
+            return 0;
+        }
+        let data_generation = self.data_generation().unwrap_or_default();
+        let mut open = None;
+        let mut change = None;
+        egui::CollapsingHeader::new("Computed signals")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ds::button(ui, ButtonKind::Secondary, "New computed signal…", true)
+                        .on_hover_text("Calculate a signal from others with a formula")
+                        .clicked()
+                    {
+                        open = Some(Editor::new());
+                    }
+                    if let Some(error) = &self.computed.error {
+                        let text = format!("Not saved in the project: {error}");
+                        ds::status(ui, StatusKind::Error, &text);
+                    }
+                });
+                for entry in shown {
+                    let own = &entry.definition;
+                    let meta = entry.meta();
+                    let drag = DragPayload::Measurement {
+                        binding: entry.binding(),
+                        generation: self.project_generation,
+                        revision: self.revision,
+                        data_generation,
+                    };
+                    ui.push_id(&own.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let label = format!("Change {}", own.name);
+                            if compact_icon(ui, ToolbarIcon::Edit, &label, &label).clicked() {
+                                open = Some(Editor::open(own));
+                            }
+                            let hint = "Show this signal in the measurement widget";
+                            let detail = format!("= {}", own.formula.replace('\n', " "));
+                            let row = catalog_row(
+                                ui,
+                                &own.name,
+                                &meta,
+                                &detail,
+                                hint,
+                                latest,
+                                Some(drag),
+                            );
+                            if let Some(selected) = row {
+                                change = Some((selected, meta));
+                            }
+                        });
+                        if let Some(error) = &entry.check.error {
+                            ds::status(ui, StatusKind::Error, error);
+                        }
+                        if let Some(warning) = &entry.check.warning {
+                            ds::status(ui, StatusKind::Warning, warning);
+                        }
+                    });
+                }
+            });
+        if open.is_some() {
+            self.computed_editor = open;
+        }
+        match change {
+            Some((true, meta)) => {
+                let binding = binding_for_key(self.library.slots(), &meta.key);
+                self.select_meta(meta, binding);
+            }
+            Some((false, meta)) => self.apply(vec![Action::Deselect(meta.key)]),
+            None => {}
+        }
+        matches
+    }
+
     /// Replaces the passive frame sources, such as CANopen PDO mappings.
     /// Saved bindings stay and resolve against the new sources.
     pub(crate) fn set_frame_sources(&mut self, sources: FrameSources, notes: Vec<String>) {
@@ -1581,7 +1849,7 @@ impl SignalWorkspace {
         match hub.with_state(|state| state.set_frame_sources(Arc::clone(&sources))) {
             Ok(()) => {
                 self.frame_sources = sources;
-                self.revision += 1;
+                self.check_computed();
             }
             Err(error) => self
                 .frame_notes
@@ -1644,7 +1912,8 @@ impl SignalWorkspace {
                                 };
                                 let detail = object_address(key);
                                 let hint = "Show this object in the measurement widget";
-                                match catalog_row(ui, meta, &detail, hint, latest, Some(drag)) {
+                                let (name, drag) = (meta.key.name(), Some(drag));
+                                match catalog_row(ui, name, meta, &detail, hint, latest, drag) {
                                     Some(true) => selected.push(meta.clone()),
                                     Some(false) => {
                                         removed.push(Action::Deselect(meta.key.clone()));
@@ -1699,8 +1968,9 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        let provider_matches =
-            self.show_xcp_signals(ui, &latest) + self.show_canopen_signals(ui, &latest);
+        let provider_matches = self.show_computed_signals(ui, &latest)
+            + self.show_xcp_signals(ui, &latest)
+            + self.show_canopen_signals(ui, &latest);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -1918,8 +2188,8 @@ impl SignalWorkspace {
             SignalBinding::Xcp(xcp) => xcp.resolve().is_some_and(|key| {
                 key.response_id() == event.value.id() && key.channel() == event.channel
             }),
-            SignalBinding::Canopen(signal) => {
-                let key = CanopenSignalKey::new(signal.clone()).map(CanopenSignalKey::into_object);
+            SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
+                let key = resolve_binding(&[], binding).map(|meta| meta.key);
                 self.hub.as_ref().zip(key).is_some_and(|(hub, key)| {
                     hub.with_state(|state| {
                         let time = state.time_for_selected_event(event, |other| *other == key);
@@ -2234,12 +2504,13 @@ impl SignalWorkspace {
         }
         let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
         let catalog = hub.with_state(|state| {
-            (state.data_generation() == data_generation).then(|| {
-                if matches!(binding, SignalBinding::Canopen(_)) {
-                    state.frame_catalog()
-                } else {
-                    state.xcp_catalog()
+            (state.data_generation() == data_generation).then(|| match binding {
+                SignalBinding::Canopen(_) => state.frame_catalog(),
+                SignalBinding::Computed(_) => {
+                    let entries = self.computed.entries().iter();
+                    entries.map(computed_signals::Entry::meta).collect()
                 }
+                SignalBinding::Dbc(_) | SignalBinding::Xcp(_) => state.xcp_catalog(),
             })
         });
         let catalog = catalog.ok_or("Measurement session changed; select the signals again.")?;
@@ -2281,7 +2552,7 @@ impl SignalWorkspace {
     /// Adds measurement bindings to a project plot or value display, for
     /// example ELF variables chosen in the Symbol Explorer.
     /// The plot or value display whose "+ Signal" button was pressed.
-    pub(crate) fn take_picker_request(&mut self) -> Option<Panel> {
+    pub(crate) fn take_picker_request(&mut self) -> Option<PickerTarget> {
         self.picker_request.take()
     }
 
@@ -2334,6 +2605,9 @@ impl SignalWorkspace {
     /// Gives shown ECU signals their current identity, keeping their order,
     /// visibility and scale. Returns whether something changed.
     pub(crate) fn follow_routes(&mut self, routes: &crate::project_pages::Routes) -> bool {
+        if self.computed.follow_routes(routes) {
+            self.check_computed();
+        }
         let Some((graphics, hub)) = self.project_graphics.as_mut().zip(self.hub.as_ref()) else {
             return false;
         };
@@ -2661,7 +2935,7 @@ impl SignalWorkspace {
             }
         }
         if add {
-            self.picker_request = Some(panel);
+            self.picker_request = Some(PickerTarget::Panel(panel));
         }
         if request.is_some() {
             graphics.navigation_target = Some(panel);
@@ -2770,6 +3044,7 @@ impl SignalWorkspace {
 /// selection when the user changed it.
 fn catalog_row(
     ui: &mut egui::Ui,
+    name: &str,
     meta: &SeriesMeta,
     detail: &str,
     hint: &str,
@@ -2781,7 +3056,6 @@ fn catalog_row(
     ui.horizontal_wrapped(|ui| {
         let mut checked = selected;
         let checkbox = ds::checkbox(ui, &mut checked, "").on_hover_text(hint);
-        let name = meta.key.name();
         checkbox
             .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
         if checkbox.changed() {

@@ -19,6 +19,8 @@ use crate::{
 const CONNECT: u8 = 0xff;
 const DISCONNECT: u8 = 0xfe;
 const SHORT_UPLOAD: u8 = 0xf4;
+const START_STOP_DAQ_LIST: u8 = 0xde;
+const START_STOP_SYNCH: u8 = 0xdd;
 const RESPONSE: u8 = 0xff;
 const ERROR: u8 = 0xfe;
 /// The ECU was busy; the session reads again in the next round.
@@ -101,6 +103,15 @@ impl Poll {
             }
         })
     }
+}
+
+/// Whether this command of the master ends the measurement: it connects anew,
+/// disconnects or stops lists. A changed selection starts with a new context.
+pub(super) fn ends(command: &[u8]) -> bool {
+    matches!(
+        command,
+        [CONNECT | DISCONNECT, ..] | [START_STOP_DAQ_LIST, 0, ..] | [START_STOP_SYNCH, 0 | 2, ..]
+    )
 }
 
 /// Follows the reads of one context.

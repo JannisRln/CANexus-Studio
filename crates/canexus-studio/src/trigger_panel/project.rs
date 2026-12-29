@@ -384,8 +384,9 @@ impl Names<'_> {
     }
 }
 
-/// A file name for a trigger, from its name.
-fn file_id(name: &str, taken: &BTreeSet<&str>) -> String {
+/// A file name for an object, from its name. `kind` starts one that would not
+/// be valid otherwise.
+pub(crate) fn file_id(name: &str, kind: &str, taken: &BTreeSet<&str>) -> String {
     let mut stem = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
@@ -397,7 +398,7 @@ fn file_id(name: &str, taken: &BTreeSet<&str>) -> String {
     stem.truncate(48);
     let mut stem = stem.trim_end_matches('-').to_owned();
     if !valid_page_name(&stem) {
-        stem = format!("trigger-{stem}").trim_end_matches('-').to_owned();
+        stem = format!("{kind}-{stem}").trim_end_matches('-').to_owned();
     }
     let mut id = stem.clone();
     let mut number = 1;
@@ -552,7 +553,8 @@ impl TriggerPanel {
                 let defs = self.defs.iter().filter_map(|def| def.file.as_deref());
                 let seen = self.files.seen.iter().flatten().map(|(id, _)| id.as_str());
                 let changes = self.files.changes.keys().map(String::as_str);
-                file_id(&def.draft.name, &defs.chain(seen).chain(changes).collect())
+                let taken = defs.chain(seen).chain(changes).collect();
+                file_id(&def.draft.name, "trigger", &taken)
             });
             match names.save(&id, &def.draft, def.enabled) {
                 Ok(saved) => {

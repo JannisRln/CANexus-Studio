@@ -55,8 +55,10 @@ use crate::{
 };
 
 pub mod catalog;
+pub mod computed;
 mod transfers;
 use catalog::{build_catalog, DbcSet, FrameMatch};
+use computed::{ComputedSet, Held};
 
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
@@ -180,6 +182,11 @@ impl SeriesMeta {
                     .map_or(0, |canopen| canopen.retained_bytes()),
             )
             .saturating_add(
+                self.key
+                    .as_computed()
+                    .map_or(0, |computed| computed.id.capacity()),
+            )
+            .saturating_add(
                 self.labels
                     .capacity()
                     .saturating_mul(std::mem::size_of::<DbcValueEntry>()),
@@ -218,6 +225,10 @@ pub struct Series {
     /// Input frames were lost since the last stored sample: the next one is
     /// preceded by an explicit gap marker (ADR-008 acceptance case 11).
     gap_pending: bool,
+    /// Different for every series of a store.
+    serial: u64,
+    /// Only of a computed signal: what it has taken from its inputs.
+    held: Vec<Held>,
 }
 
 impl Series {
@@ -248,6 +259,8 @@ impl Series {
             route,
             started: Instant::now(),
             gap_pending: false,
+            serial: 0,
+            held: Vec::new(),
         })
     }
 
@@ -463,13 +476,25 @@ type ViewRegistry = Registry<SignalKey, ConsumerId>;
 #[derive(Debug)]
 pub struct StoreState {
     views: ViewRegistry,
+    /// The first `visible` ones are chosen by views, the others are inputs of
+    /// computed signals.
     selection: Vec<SeriesMeta>,
+    visible: usize,
+    computed: Arc<ComputedSet>,
+    /// Changes with every accepted replacement of `computed`.
+    computed_revision: u64,
+    /// Kept inputs may allow values that were not computed yet.
+    computed_open: bool,
     series: Vec<Series>,
+    /// Series created so far.
+    serials: u64,
     capacity: usize,
     history_bytes: usize,
     counters: Counters,
     origin: Option<(ClockDomainId, u64)>,
     newest_t: Option<f64>,
+    /// Like `newest_t`, but of frames only.
+    newest_frame_t: Option<f64>,
     last_frame: Option<Instant>,
     revision: u64,
     data_generation: u64,
@@ -503,12 +528,18 @@ impl StoreState {
         Some(Self {
             views: Registry::new(4096, MAX_OBJECTS),
             selection: Vec::new(),
+            visible: 0,
+            computed: Arc::default(),
+            computed_revision: 0,
+            computed_open: false,
             series: Vec::new(),
+            serials: 0,
             capacity: capacity.clamp(1, SAMPLE_CAPACITY),
             history_bytes,
             counters: Counters::default(),
             origin: None,
             newest_t: None,
+            newest_frame_t: None,
             last_frame: None,
             revision: 0,
             data_generation: 0,
@@ -560,15 +591,15 @@ impl StoreState {
         }
         self.views
             .replace(requests, |_| Some(Capabilities::passive()), |_| true)?;
-        self.series.retain(|s| counts.contains_key(&s.meta.key));
-        self.selection.retain(|s| counts.contains_key(&s.key));
-        for series in &mut self.series {
-            series.route = Series::bind_views(&mut series.delivery, &series.meta.key, &self.views)?;
-        }
+        self.retain_visible(|key| counts.contains_key(key));
         for meta in wanted {
             if !self.is_selected(&meta.key) {
-                self.select(meta).map_err(|_| PlanError::Capacity)?;
+                self.add_visible(meta).map_err(|_| PlanError::Capacity)?;
             }
+        }
+        self.settle_inputs();
+        for series in &mut self.series {
+            series.route = Series::bind_views(&mut series.delivery, &series.meta.key, &self.views)?;
         }
         self.revision += 1;
         Ok(())
@@ -586,8 +617,17 @@ impl StoreState {
     pub fn clear_views(&mut self) {
         self.views = Registry::new(4096, MAX_OBJECTS);
         self.selection.clear();
+        self.visible = 0;
         self.series.clear();
         self.revision += 1;
+    }
+
+    /// Keeps the views' signals that `keep` accepts. The caller settles the
+    /// inputs of computed signals afterwards.
+    fn retain_visible(&mut self, keep: impl Fn(&SignalKey) -> bool) {
+        self.selection.truncate(self.visible);
+        self.selection.retain(|meta| keep(&meta.key));
+        self.visible = self.selection.len();
     }
 
     /// Consume a single view notification without removing shared history.
@@ -644,6 +684,9 @@ impl StoreState {
     pub fn object_available(&self, key: &SignalKey) -> bool {
         if key.as_canopen().is_some() {
             return self.frame_source(key).is_some();
+        }
+        if key.as_computed().is_some() {
+            return self.computed_available(key);
         }
         key.as_xcp().is_none_or(|key| {
             self.xcp.as_ref().is_some_and(|acquisition| {
@@ -714,32 +757,44 @@ impl StoreState {
     /// The latest-value freshness, including provider retirement.
     #[must_use]
     pub fn freshness(&self, series: &Series) -> Freshness {
+        if series.meta.key.as_computed().is_some() {
+            return self.computed_freshness(&series.meta.key, series.bus);
+        }
         if self.object_available(&series.meta.key) {
-            // Allow two missed updates before a cyclic DBC goes stale.
-            // Aperiodic sources and DAQ events without a declared cadence
-            // have no implicit deadline. Retirement still takes precedence.
-            let deadline = series
-                .meta
-                .key
-                .as_dbc()
-                .and_then(|dbc| {
-                    self.dbc
-                        .iter()
-                        .find(|slot| slot.entry.id == dbc.dbc)?
-                        .entry
-                        .frame_message(dbc.message)?
-                        .cycle_time
-                })
-                .or_else(|| {
-                    series.meta.key.as_canopen()?;
-                    self.frame_source(&series.meta.key)?.period()
-                })
-                .filter(|period| !period.is_zero())
-                .map_or(f64::INFINITY, |period| period.as_secs_f64() * 3.0);
+            let deadline = self.update_deadline(&series.meta.key);
             classify(self.effective_age(series), deadline)
         } else {
             Freshness::Unavailable
         }
+    }
+
+    /// Longest time between two updates of a signal in seconds.
+    fn update_deadline(&self, key: &SignalKey) -> f64 {
+        if key.as_computed().is_some() {
+            // Each input causes a value, so the fastest one sets the pace.
+            let sources = self.computed.sources(key).iter();
+            return sources
+                .map(|source| self.update_deadline(source))
+                .fold(f64::INFINITY, f64::min);
+        }
+        // Allow two missed updates before a cyclic DBC goes stale.
+        // Aperiodic sources and DAQ events without a declared cadence
+        // have no implicit deadline. Retirement still takes precedence.
+        key.as_dbc()
+            .and_then(|dbc| {
+                self.dbc
+                    .iter()
+                    .find(|slot| slot.entry.id == dbc.dbc)?
+                    .entry
+                    .frame_message(dbc.message)?
+                    .cycle_time
+            })
+            .or_else(|| {
+                key.as_canopen()?;
+                self.frame_source(key)?.period()
+            })
+            .filter(|period| !period.is_zero())
+            .map_or(f64::INFINITY, |period| period.as_secs_f64() * 3.0)
     }
 
     /// Name of a selected signal for display. A series whose DBC matches its
@@ -747,6 +802,9 @@ impl StoreState {
     /// which tells the senders of the same signal apart.
     #[must_use]
     pub fn signal_name(&self, key: &SignalKey) -> String {
+        if let Some(signal) = self.computed.get(key) {
+            return signal.name.clone();
+        }
         let name = key.name();
         let by_group = key.as_dbc().filter(|dbc| {
             self.dbc
@@ -765,7 +823,7 @@ impl StoreState {
     /// Selected signals, whether or not data has been observed yet.
     #[must_use]
     pub fn selection(&self) -> &[SeriesMeta] {
-        &self.selection
+        &self.selection[..self.visible]
     }
 
     /// Time of an exact retained decoded event, restricted to its message and bus.
@@ -784,6 +842,9 @@ impl StoreState {
         self.series
             .iter()
             .filter(|series| {
+                if series.meta.key.as_computed().is_some() {
+                    return includes(&series.meta.key);
+                }
                 includes(&series.meta.key)
                     && series.bus.source == event.id.source.get()
                     && series.bus.channel == event.channel.get()
@@ -827,7 +888,7 @@ impl StoreState {
     /// Whether `key` is selected.
     #[must_use]
     pub fn is_selected(&self, key: &SignalKey) -> bool {
-        self.selection.iter().any(|meta| &meta.key == key)
+        self.selection().iter().any(|meta| &meta.key == key)
     }
 
     /// Age of the latest sample of `series` relative to the newest frame
@@ -862,17 +923,44 @@ impl StoreState {
     }
 
     /// Selects a signal for decoding.
-    pub fn select(&mut self, mut meta: SeriesMeta) -> Result<(), SelectError> {
+    pub fn select(&mut self, meta: SeriesMeta) -> Result<(), SelectError> {
+        self.add_visible(meta)?;
+        self.settle_inputs();
+        Ok(())
+    }
+
+    /// Gives the first series of `key` its color and the other buses free ones.
+    fn recolor(&mut self, key: &SignalKey, color: usize) {
+        let own: Vec<usize> = (0..self.series.len())
+            .filter(|index| &self.series[*index].meta.key == key)
+            .collect();
+        for (nth, index) in own.into_iter().enumerate() {
+            let free = |slot: &usize| self.series.iter().all(|s| s.meta.color != *slot);
+            self.series[index].meta.color = match nth {
+                0 => color,
+                _ => (0..MAX_SERIES).find(free).unwrap_or(0),
+            };
+        }
+    }
+
+    fn add_visible(&mut self, mut meta: SeriesMeta) -> Result<(), SelectError> {
         if self.is_selected(&meta.key) {
             return Err(SelectError::Duplicate);
         }
-        if self.selection.len() >= MAX_OBJECTS || !meta.fits_budget() {
+        if self.visible >= MAX_OBJECTS || !meta.fits_budget() {
             return Err(SelectError::LimitReached);
         }
+        if let Some(signal) = self.computed.get(&meta.key) {
+            meta.unit.clone_from(&signal.meta.unit);
+        }
+        let used = self.selection();
         meta.color = (0..MAX_OBJECTS)
-            .find(|slot| self.selection.iter().all(|other| other.color != *slot))
+            .find(|slot| used.iter().all(|other| other.color != *slot))
             .unwrap_or(0);
-        self.selection.push(meta);
+        // It may have been an input of a computed signal until now.
+        self.recolor(&meta.key, meta.color);
+        self.selection.insert(self.visible, meta);
+        self.visible += 1;
         self.added += 1;
         self.revision += 1;
         Ok(())
@@ -880,21 +968,21 @@ impl StoreState {
 
     /// Removes a signal with all its per-bus series.
     pub fn deselect(&mut self, key: &SignalKey) {
-        let before = self.selection.len();
-        self.selection.retain(|meta| &meta.key != key);
-        self.series.retain(|series| &series.meta.key != key);
-        if self.selection.len() != before {
+        if self.is_selected(key) {
+            self.retain_visible(|kept| kept != key);
+            self.settle_inputs();
             self.revision += 1;
         }
     }
 
     /// Removes every signal of a DBC that is no longer loaded.
     pub fn retain_dbcs(&mut self, loaded: impl Fn(u64) -> bool) {
-        let before = self.selection.len();
+        let before = self.visible;
         let keep = |key: &SignalKey| key.dbc_source().is_none_or(|id| loaded(id.get()));
-        self.selection.retain(|meta| keep(&meta.key));
+        self.retain_visible(keep);
+        self.settle_inputs();
         self.series.retain(|series| keep(&series.meta.key));
-        if self.selection.len() != before {
+        if self.visible != before {
             self.revision += 1;
         }
     }
@@ -942,6 +1030,7 @@ impl StoreState {
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
+        self.newest_frame_t = None;
         self.last_frame = None;
     }
 
@@ -980,6 +1069,8 @@ impl StoreState {
             self.xcp.as_ref()?.generation()
         } else if key.as_canopen().is_some() {
             self.frame_revision
+        } else if key.as_computed().is_some() {
+            self.computed_revision
         } else {
             self.artifact_revision
         };
@@ -1002,8 +1093,10 @@ impl StoreState {
             let removed = series.delivery.set_single_route_capacity(quota);
             self.counters.evicted_samples = self.counters.evicted_samples.saturating_add(removed);
         }
-        self.series
-            .push(Series::new(meta, bus, quota, qualified, &self.views)?);
+        let mut series = Series::new(meta, bus, quota, qualified, &self.views)?;
+        self.serials += 1;
+        series.serial = self.serials;
+        self.series.push(series);
         Some(self.series.len() - 1)
     }
 
@@ -1211,6 +1304,7 @@ impl StoreState {
                 PushOutcome::OutOfOrder => self.counters.out_of_order += 1,
             }
         }
+        self.compute(false);
     }
 }
 
@@ -1320,6 +1414,7 @@ impl Decoder {
                 t
             };
             state.newest_t = Some(state.newest_t.map_or(t, |newest| newest.max(t)));
+            state.newest_frame_t = Some(state.newest_frame_t.map_or(t, |newest| newest.max(t)));
             let frame = &event.value;
             if frame.flags().remote {
                 continue;
@@ -1368,6 +1463,7 @@ impl Decoder {
             };
             store_outcomes(state, &origin, (dbc_id, targets), (outcomes, frame.data()));
         }
+        state.compute(false);
     }
 }
 
@@ -2181,6 +2277,10 @@ fn run_worker(shared: &Shared) {
     let mut continuity = Continuity::default();
     while !shared.shutdown.load(Ordering::SeqCst) {
         let Some(chunk) = shared.queue.pop_timeout(Duration::from_millis(50)) else {
+            let mut state = lock(&shared.state);
+            if state.computed_waits() {
+                state.compute(true);
+            }
             continue;
         };
         let mut state = lock(&shared.state);

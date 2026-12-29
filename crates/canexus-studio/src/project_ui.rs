@@ -723,12 +723,7 @@ impl ProjectUi {
 
     /// Triggers by the name of their file, unsaved edits included.
     pub(crate) fn triggers(&self) -> impl Iterator<Item = (&str, &str)> {
-        let files = self.symbol_catalog().map(SymbolCatalog::files);
-        files
-            .into_iter()
-            .flatten()
-            .filter(|(id, _)| id.0 == ObjectKind::Triggers)
-            .map(|(id, file)| (id.1.as_str(), file.text.as_str()))
+        self.objects_of(ObjectKind::Triggers)
     }
 
     /// Stage a new or changed trigger, or its deletion with `None`.
@@ -741,6 +736,32 @@ impl ProjectUi {
             return Err("finish the pending project operation first".into());
         }
         self.stage_object(ObjectId(ObjectKind::Triggers, id.to_owned()), table)
+    }
+
+    /// Computed signals by the name of their file, unsaved edits included.
+    pub(crate) fn computed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.objects_of(ObjectKind::Computed)
+    }
+
+    /// Stage a new or changed computed signal, or its deletion with `None`.
+    pub(crate) fn stage_computed(
+        &mut self,
+        id: &str,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("finish the pending project operation first".into());
+        }
+        self.stage_object(ObjectId(ObjectKind::Computed, id.to_owned()), table)
+    }
+
+    fn objects_of(&self, kind: ObjectKind) -> impl Iterator<Item = (&str, &str)> {
+        let files = self.symbol_catalog().map(SymbolCatalog::files);
+        files
+            .into_iter()
+            .flatten()
+            .filter(move |(id, _)| id.0 == kind)
+            .map(|(id, file)| (id.1.as_str(), file.text.as_str()))
     }
 
     /// Stage one shared object or, with `None`, its deletion. The saved
@@ -1100,14 +1121,18 @@ impl ProjectUi {
     }
 
     /// Whether an unsaved change could affect a running measurement. Limits,
-    /// parameter sets and triggers apply as soon as they are entered and are only
-    /// written to their files, so they can be saved at any time.
+    /// parameter sets, triggers and computed signals apply as soon as they are
+    /// entered and are only written to their files, so they can be saved at any
+    /// time.
     pub(crate) fn save_needs_stop(&self) -> bool {
         let objects = self.symbol_draft.as_ref().is_some_and(|(edit, _)| {
             edit.drafts().keys().any(|id| {
                 !matches!(
                     id.0,
-                    ObjectKind::Calibration | ObjectKind::Metadata | ObjectKind::Triggers
+                    ObjectKind::Calibration
+                        | ObjectKind::Metadata
+                        | ObjectKind::Triggers
+                        | ObjectKind::Computed
                 )
             })
         });
