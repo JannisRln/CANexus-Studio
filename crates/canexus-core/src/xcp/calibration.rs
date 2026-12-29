@@ -425,6 +425,20 @@ impl PreparedDaq {
             .decode_sample(bytes))
     }
 
+    /// Every signal that a session may read with [`Self::poll`], with its
+    /// address and extension unless it is behind a pointer.
+    #[must_use]
+    pub fn polls(&self) -> Vec<(super::daq::Entry, Option<(u32, u8)>)> {
+        let fixed = self.polled.iter().filter_map(|&id| {
+            let mapped = self.polled_target(id).ok()?.mapped;
+            Some((id, Some((mapped.address(), mapped.extension()))))
+        });
+        fixed
+            .chain(self.indirect().map(|id| (id, None)))
+            .filter_map(|(id, address)| Some((self.entry(id)?, address)))
+            .collect()
+    }
+
     /// The type a target is written as, or why it cannot be written. This
     /// grants no permission: ECU protection and the live session decide.
     pub fn write_type(&self, id: u64) -> Option<Result<super::scalar::ScalarType, WriteBlock>> {

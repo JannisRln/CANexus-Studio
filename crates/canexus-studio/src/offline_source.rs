@@ -479,7 +479,16 @@ pub(crate) fn open_recording_in(
     let mut opened = open_recording_source(path, temp_parent, cancel, progress)?;
     if path.is_dir() {
         match load_contexts(path) {
-            Ok(contexts) => opened.xcp_contexts = contexts,
+            Ok(contexts) => {
+                if contexts.iter().any(|context| context.changes_cut) {
+                    opened.warnings.push(
+                        "Pointers changed too often to record every change; values behind \
+                         pointers end early"
+                            .into(),
+                    );
+                }
+                opened.xcp_contexts = contexts;
+            }
             Err(error) => opened.warnings.push(format!(
                 "XCP DAQ decode context unreadable ({error}); XCP measurements are not replayed"
             )),
@@ -1508,7 +1517,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 },
             ));
             if let Some(decoder) = &mut self.xcp {
-                for frame in &self.scratch[start..] {
+                let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+                while gaps.next_if(|&gap| gap < start).is_some() {}
+                for (index, frame) in self.scratch.iter().enumerate().skip(start) {
+                    if gaps.next_if_eq(&index).is_some() {
+                        decoder.note_gap();
+                    }
                     decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
                 }
                 for (batch, timeline) in decoder.take_batches() {

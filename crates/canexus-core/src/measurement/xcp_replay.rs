@@ -15,10 +15,17 @@
 //! The decoder repeats the live decoding rule exactly: absolute ODT PIDs
 //! over all lists of the acquisition (one list per event channel), the
 //! optional ECU timestamp on the first ODT of a list, and fields in
-//! acknowledged entry order. Unexpected or truncated packets are counted and skipped,
+//! acknowledged entry order. Values the session read with SHORT_UPLOAD are
+//! taken from the recorded responses ([`polls`]). Unexpected or truncated packets are counted and skipped,
 //! never decoded with a guessed layout.
 
+mod polls;
+
+use polls::Polls;
+pub use polls::{AddressChange, ContextPlace, ContextPoll};
+
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
@@ -36,7 +43,7 @@ use crate::{
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalBinding, XcpSignalDescriptor},
-        MeasurementObservation, MeasurementReading, XcpDaqOrigin,
+        MeasurementObservation, XcpDaqOrigin,
     },
     xcp::{
         daq::{self, EcuTimestamp, ResolutionInfo},
@@ -49,7 +56,7 @@ use crate::{
 use canexus_firmware_debug::types::BitSlice;
 
 /// Version of the serialized context.
-pub const CONTEXT_VERSION: u32 = 2;
+pub const CONTEXT_VERSION: u32 = 3;
 /// Companion file name inside a recording run directory.
 pub const CONTEXT_FILE: &str = "xcp-daq-contexts.jsonl";
 /// Most contexts kept for one recording.
@@ -57,7 +64,10 @@ pub const MAX_CONTEXTS: usize = 256;
 /// Most entries over all ODTs of one context.
 pub const MAX_ENTRIES: usize = 4096;
 /// Largest accepted companion file.
-pub const MAX_CONTEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Most address changes of one context. A pointer that changes with every
+/// check reaches it after about five hours.
+pub const MAX_ADDRESS_CHANGES: usize = 200_000;
 /// Most decoded samples held per context before they are counted as dropped.
 pub const MAX_PENDING_SAMPLES: usize = 4096;
 /// Room for the texts of one context, so that [`MAX_CONTEXTS`] fit the file.
@@ -209,13 +219,19 @@ pub struct ContextEntry {
     /// Bitfield inside the scalar: lowest bit of the loaded integer, width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bits: Option<(u8, u8)>,
-    /// The pointer that leads to this signal changed, so the ECU still sends
-    /// the value of an object the signal no longer refers to.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub moved: bool,
 }
 
 impl ContextEntry {
+    fn of(entry: &daq::Entry, tables: &mut Vec<Points>) -> Self {
+        Self {
+            signal: entry.signal,
+            scalar: entry.codec.kind().into(),
+            byte_order: entry.codec.order().into(),
+            conversion: ContextConversion::of(&entry.conversion, tables),
+            bits: entry.codec.bits().map(|bits| (bits.shift(), bits.width())),
+        }
+    }
+
     fn entry(self, tables: &[Points]) -> Result<daq::Entry, ContextError> {
         let mut codec = Codec::new(self.scalar.into(), self.byte_order.into());
         if let Some((shift, width)) = self.bits {
@@ -238,8 +254,6 @@ impl ContextEntry {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextTimestamp {
-    /// Byte order of the ECU connection.
-    pub byte_order: ContextByteOrder,
     /// GET_DAQ_RESOLUTION_INFO timestamp mode (size and unit).
     pub timestamp_mode: u8,
     /// GET_DAQ_RESOLUTION_INFO ticks per unit.
@@ -323,14 +337,29 @@ pub struct XcpDaqDecodeContext {
     pub slave: u32,
     /// Whether both identifiers are 29-bit.
     pub extended: bool,
-    /// Original capture sequence of the slave START response, or of the frame
-    /// that showed that a signal has [`ContextEntry::moved`].
+    /// Byte order of the ECU connection.
+    pub byte_order: ContextByteOrder,
+    /// Original capture sequence of the slave START response, or of the last
+    /// response before the first read if no list was started.
     pub from_sequence: u64,
     /// Negotiated ECU timestamp format, present when any list carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<ContextTimestamp>,
     /// Started lists in START order, with disjoint PID ranges.
     pub lists: Vec<ContextList>,
+    /// Signals that are read with SHORT_UPLOAD, always or once their pointer
+    /// changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polls: Vec<ContextPoll>,
+    /// Places of the signals behind pointers, in capture order. From a change
+    /// after `from_sequence` on, the lists still send the value of an object
+    /// the signal no longer refers to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<AddressChange>,
+    /// There were more changes than [`MAX_ADDRESS_CHANGES`]. Signals behind
+    /// pointers have no values after the last one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_cut: bool,
     /// Signals referenced by one-based entry index.
     pub signals: Vec<ContextSignal>,
     /// Conversion tables of the entries.
@@ -385,8 +414,11 @@ pub struct LiveDaq<'a> {
     pub byte_order: ByteOrder,
     pub resolution: Option<ResolutionInfo>,
     pub descriptors: &'a [XcpSignalDescriptor],
-    /// Signals whose pointer changed since the lists were configured.
-    pub moved: &'a [u64],
+    /// Signals of the plan that may be read with SHORT_UPLOAD, with their
+    /// address unless it is behind a pointer.
+    pub polls: Vec<(daq::Entry, Option<(u32, u8)>)>,
+    /// Places of the signals behind pointers since the session began.
+    pub changes: Vec<AddressChange>,
     pub build_identity: Option<&'a [u8]>,
 }
 
@@ -397,23 +429,12 @@ pub struct LiveList<'a> {
     pub entries: &'a [Vec<daq::Entry>],
 }
 
-fn context_odts(
-    entries: &[Vec<daq::Entry>],
-    moved: &[u64],
-    tables: &mut Vec<Points>,
-) -> Vec<Vec<ContextEntry>> {
+fn context_odts(entries: &[Vec<daq::Entry>], tables: &mut Vec<Points>) -> Vec<Vec<ContextEntry>> {
     entries
         .iter()
         .map(|odt| {
             odt.iter()
-                .map(|entry| ContextEntry {
-                    signal: entry.signal,
-                    scalar: entry.codec.kind().into(),
-                    byte_order: entry.codec.order().into(),
-                    conversion: ContextConversion::of(&entry.conversion, tables),
-                    bits: entry.codec.bits().map(|bits| (bits.shift(), bits.width())),
-                    moved: moved.contains(&entry.signal),
-                })
+                .map(|entry| ContextEntry::of(entry, tables))
                 .collect()
         })
         .collect()
@@ -421,7 +442,7 @@ fn context_odts(
 
 impl XcpDaqDecodeContext {
     /// Captures the exact acknowledged layout of a running acquisition.
-    pub fn capture(live: &LiveDaq<'_>) -> Result<Self, ContextError> {
+    pub fn capture(live: LiveDaq<'_>) -> Result<Self, ContextError> {
         let mut labels_left = MAX_LABEL_BYTES;
         let mut tables = Vec::new();
         let context = Self {
@@ -431,11 +452,11 @@ impl XcpDaqDecodeContext {
             master: live.master.raw(),
             slave: live.slave.raw(),
             extended: live.master.is_extended(),
+            byte_order: live.byte_order.into(),
             from_sequence: live.from_sequence,
             timestamp: if live.lists.iter().any(|list| list.spec.timestamp) {
                 let resolution = live.resolution.ok_or(ContextError::Timestamp)?;
                 Some(ContextTimestamp {
-                    byte_order: live.byte_order.into(),
                     timestamp_mode: resolution.timestamp_mode,
                     timestamp_ticks: resolution.timestamp_ticks,
                 })
@@ -450,9 +471,19 @@ impl XcpDaqDecodeContext {
                     event: list.spec.event,
                     first_pid: list.first_pid,
                     timestamped: list.spec.timestamp,
-                    odts: context_odts(list.entries, live.moved, &mut tables),
+                    odts: context_odts(list.entries, &mut tables),
                 })
                 .collect(),
+            polls: live
+                .polls
+                .iter()
+                .map(|(entry, address)| ContextPoll {
+                    entry: ContextEntry::of(entry, &mut tables),
+                    address: *address,
+                })
+                .collect(),
+            changes: live.changes,
+            changes_cut: false,
             signals: live
                 .descriptors
                 .iter()
@@ -468,6 +499,26 @@ impl XcpDaqDecodeContext {
                 .map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect()),
         };
         context.prepare().map(|_| context)
+    }
+
+    /// Adds places that the running session found after the capture. Past
+    /// [`MAX_ADDRESS_CHANGES`] every signal behind a pointer ends instead of
+    /// being shown with a value of an unknown object.
+    pub fn follow(&mut self, changes: &[AddressChange]) {
+        let Some(first) = changes.first().filter(|_| !self.changes_cut) else {
+            return;
+        };
+        if self.changes.len() + changes.len() <= MAX_ADDRESS_CHANGES {
+            self.changes.extend_from_slice(changes);
+            return;
+        }
+        self.changes_cut = true;
+        let indirect = self.polls.iter().filter(|poll| poll.address.is_none());
+        self.changes.extend(indirect.map(|poll| AddressChange {
+            sequence: first.sequence,
+            signal: poll.entry.signal,
+            place: ContextPlace::Unread,
+        }));
     }
 
     fn route(&self) -> Result<(CanId, CanId), ContextError> {
@@ -496,7 +547,8 @@ impl XcpDaqDecodeContext {
             .iter()
             .flat_map(|list| &list.odts)
             .map(Vec::len)
-            .sum();
+            .sum::<usize>()
+            + self.polls.len();
         let overlapping = self.lists.iter().enumerate().any(|(i, list)| {
             let end = usize::from(list.first_pid) + list.odts.len();
             self.lists[..i].iter().any(|other| {
@@ -506,7 +558,8 @@ impl XcpDaqDecodeContext {
                         && usize::from(other.first_pid) < end)
             })
         });
-        if self.lists.is_empty()
+        if entries == 0
+            || self.changes.len() > MAX_ADDRESS_CHANGES + MAX_ENTRIES
             || self.lists.len() > MAX_LISTS
             || overlapping
             || self.lists.iter().any(|list| {
@@ -522,6 +575,7 @@ impl XcpDaqDecodeContext {
                 .lists
                 .iter()
                 .flat_map(|list| list.odts.iter().flatten())
+                .chain(self.polls.iter().map(|poll| &poll.entry))
                 .any(|entry| {
                     entry.signal == 0
                         || usize::try_from(entry.signal).map_or(true, |s| s > self.signals.len())
@@ -576,12 +630,44 @@ impl XcpDaqDecodeContext {
                 return Err(ContextError::Identity);
             }
         }
+        let polls = self
+            .polls
+            .iter()
+            .map(|poll| Ok((poll.entry.entry(&self.tables)?, poll.address)))
+            .collect::<Result<_, _>>()?;
+        // The latest entry wins, so the first change of a signal remains.
+        let displaced: HashMap<_, _> = self
+            .changes
+            .iter()
+            .rev()
+            .filter(|change| change.sequence > self.from_sequence)
+            .map(|change| (change.signal, change.sequence))
+            .collect();
+        let listed: HashSet<_> = self
+            .lists
+            .iter()
+            .flat_map(|list| list.odts.iter().flatten())
+            .map(|entry| entry.signal)
+            .collect();
+        let since = |signal| {
+            if listed.contains(&signal) {
+                displaced.get(&signal).copied()
+            } else {
+                Some(self.from_sequence)
+            }
+        };
+        let start = self.from_sequence;
+        let polls = Polls::new(self.byte_order, start, since, polls, &self.changes)?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Ok(Prepared {
             source: SourceId::new(self.source),
             channel: ChannelId::new(self.channel),
+            master,
             slave,
+            byte_order: self.byte_order,
             from_sequence: self.from_sequence,
+            polls,
+            displaced,
             timestamp: self.timestamp,
             lists: self
                 .lists
@@ -595,11 +681,7 @@ impl XcpDaqDecodeContext {
                         odts: list
                             .odts
                             .iter()
-                            .map(|odt| {
-                                odt.iter()
-                                    .map(|entry| Ok((entry.entry(&self.tables)?, entry.moved)))
-                                    .collect()
-                            })
+                            .map(|odt| odt.iter().map(|entry| entry.entry(&self.tables)).collect())
                             .collect::<Result<_, _>>()?,
                     })
                 })
@@ -619,8 +701,13 @@ impl XcpDaqDecodeContext {
 struct Prepared {
     source: SourceId,
     channel: ChannelId,
+    master: CanId,
     slave: CanId,
+    byte_order: ContextByteOrder,
     from_sequence: u64,
+    polls: Polls,
+    /// Signals the lists no longer measure, with the sequence that showed it.
+    displaced: HashMap<u64, u64>,
     timestamp: Option<ContextTimestamp>,
     lists: Vec<PreparedList>,
     acquisition: Arc<XcpAcquisition>,
@@ -635,7 +722,7 @@ struct PreparedList {
     event: u16,
     first_pid: u8,
     timestamped: bool,
-    odts: Vec<Vec<(daq::Entry, bool)>>,
+    odts: Vec<Vec<daq::Entry>>,
 }
 
 impl Drop for Prepared {
@@ -646,9 +733,13 @@ impl Drop for Prepared {
 
 impl Prepared {
     fn matches(&self, frame: &Observed<CanFrame>) -> bool {
+        let id = match frame.direction {
+            EventDirection::Tx => self.master,
+            EventDirection::Rx => self.slave,
+        };
         frame.id.source == self.source
             && frame.channel == self.channel
-            && frame.value.id() == self.slave
+            && frame.value.id() == id
             && frame.id.sequence >= self.from_sequence
     }
 
@@ -670,7 +761,7 @@ impl Prepared {
                     return false;
                 };
                 let Some(decoded) =
-                    EcuTimestamp::decode(raw, timestamp.byte_order.into(), timestamp.resolution())
+                    EcuTimestamp::decode(raw, self.byte_order.into(), timestamp.resolution())
                 else {
                     return false;
                 };
@@ -680,13 +771,20 @@ impl Prepared {
         };
         let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         let mut decoded = Vec::with_capacity(group.len());
-        for (entry, moved) in group {
+        let sequence = frame.id.sequence;
+        for entry in group {
             let end = offset + entry.codec.kind().bytes();
             let Some(field) = bytes.get(offset..end) else {
                 return false;
             };
+            offset = end;
+            let displaced = self.displaced.get(&entry.signal);
+            if displaced.is_some_and(|&since| sequence > since) {
+                // A value of the object the signal referred to before.
+                continue;
+            }
             let index = (entry.signal - 1) as usize;
-            let Some(mut observation) = daq_observation(
+            let Some(observation) = daq_observation(
                 frame,
                 XcpDaqOrigin {
                     list: list.list,
@@ -699,21 +797,33 @@ impl Prepared {
             ) else {
                 return false;
             };
-            if *moved {
-                observation.reading = MeasurementReading::Invalid;
-            }
             decoded.push((index, observation));
-            offset = end;
         }
         for sample in decoded {
-            if self.pending.len() == MAX_PENDING_SAMPLES {
-                self.dropped = self.dropped.saturating_add(1);
-            } else {
-                self.pending.push(sample);
-                self.timeline.push(timeline_ns);
-            }
+            self.push(sample, timeline_ns);
         }
         true
+    }
+
+    fn push(&mut self, sample: (usize, MeasurementObservation), timeline_ns: u64) {
+        if self.pending.len() == MAX_PENDING_SAMPLES {
+            self.dropped = self.dropped.saturating_add(1);
+        } else {
+            self.pending.push(sample);
+            self.timeline.push(timeline_ns);
+        }
+    }
+
+    /// Takes the answer to a command. Returns false if it does not fit.
+    fn respond(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) -> bool {
+        let mut values = Vec::new();
+        let fits = self.polls.response(frame, |signal, observation| {
+            values.push(((signal - 1) as usize, observation));
+        });
+        for value in values {
+            self.push(value, timeline_ns);
+        }
+        fits
     }
 
     fn take(&mut self, announce: bool) -> Option<(XcpBatch, Vec<u64>)> {
@@ -738,7 +848,8 @@ impl Prepared {
 pub struct ReplayCounters {
     /// DTO packets decoded into samples.
     pub decoded_packets: u64,
-    /// DTO packets on a context route that did not match its layout.
+    /// DTO packets on a context route that did not match its layout, and
+    /// responses that did not match their request.
     pub rejected_packets: u64,
 }
 
@@ -771,11 +882,11 @@ impl XcpReplayDecoder {
     }
 
     /// Offers one replayed frame with its recording-relative timeline time.
-    /// Non-DTO frames, transmit echoes and frames before any context of
-    /// their route are ignored.
+    /// Frames before any context of their route are ignored, and so are
+    /// commands that do not read a signal.
     pub fn offer(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) {
         let bytes = frame.value.data();
-        if frame.direction != EventDirection::Rx || bytes.is_empty() || bytes[0] > 0xfb {
+        if bytes.is_empty() {
             return;
         }
         let Some(context) = self
@@ -786,10 +897,24 @@ impl XcpReplayDecoder {
         else {
             return;
         };
-        if context.decode(frame, timeline_ns) {
+        if frame.direction == EventDirection::Tx {
+            context.polls.request(frame.id.sequence, bytes);
+        } else if bytes[0] > 0xfb {
+            if !context.respond(frame, timeline_ns) {
+                self.counters.rejected_packets += 1;
+            }
+        } else if context.decode(frame, timeline_ns) {
             self.counters.decoded_packets += 1;
         } else {
             self.counters.rejected_packets += 1;
+        }
+    }
+
+    /// Notes that frames may be missing before the next one, so that a
+    /// response is never taken as the answer to another request.
+    pub fn note_gap(&mut self) {
+        for context in &mut self.contexts {
+            context.polls.interrupt();
         }
     }
 
@@ -814,6 +939,7 @@ impl XcpReplayDecoder {
             context.pending.clear();
             context.timeline.clear();
             context.dropped = 0;
+            context.polls.restart();
         }
     }
 
@@ -894,7 +1020,7 @@ mod tests {
     use crate::{
         can::CanFrameFlags,
         event::RawEventId,
-        measurement::MeasurementScalar,
+        measurement::{MeasurementReading, MeasurementScalar},
         time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
@@ -918,8 +1044,8 @@ mod tests {
             slave: 0x601,
             extended: false,
             from_sequence,
+            byte_order: ContextByteOrder::Little,
             timestamp: timestamp.then_some(ContextTimestamp {
-                byte_order: ContextByteOrder::Little,
                 timestamp_mode: 0x62, // 2 bytes, unit code 6
                 timestamp_ticks: 1,
             }),
@@ -938,7 +1064,6 @@ mod tests {
                             offset: 10.0,
                         },
                         bits: None,
-                        moved: false,
                     }],
                     vec![ContextEntry {
                         signal: 2,
@@ -946,7 +1071,6 @@ mod tests {
                         byte_order: ContextByteOrder::Little,
                         conversion: ContextConversion::Identity,
                         bits: None,
-                        moved: false,
                     }],
                 ],
             }],
@@ -967,6 +1091,9 @@ mod tests {
                         .into(),
                 },
             ],
+            polls: Vec::new(),
+            changes: Vec::new(),
+            changes_cut: false,
             tables: Vec::new(),
             build_identity: Some("0a1b".into()),
         }
@@ -1100,7 +1227,6 @@ mod tests {
                 byte_order: ContextByteOrder::Little,
                 conversion: ContextConversion::Identity,
                 bits: None,
-                moved: false,
             }]],
         });
         c.lists[0].odts.pop();
@@ -1271,32 +1397,212 @@ mod tests {
         assert!(matches!(context.prepare(), Err(ContextError::Signal)));
     }
 
-    #[test]
-    fn a_moved_signal_has_no_value_while_the_others_continue() {
-        let mut moved = context(100, false);
-        moved.lists[0].odts[0][0].moved = true;
-        let line = serde_json::to_string(&moved).unwrap();
-        assert_eq!(line.matches("moved").count(), 1);
-        let mut decoder = XcpReplayDecoder::new(vec![context(0, false), moved]).unwrap();
+    /// [`context`] whose first signal is behind a pointer and whose second one
+    /// is polled at a fixed address.
+    fn polled_context(changes: &[(u64, u64, ContextPlace)]) -> XcpDaqDecodeContext {
+        let mut context = context(100, false);
+        let entries = context.lists[0].odts.clone();
+        context.lists[0].odts.pop();
+        context.polls = vec![
+            ContextPoll {
+                entry: entries[0][0],
+                address: None,
+            },
+            ContextPoll {
+                entry: entries[1][0],
+                address: Some((0x2000, 1)),
+            },
+        ];
+        context.changes = changes.iter().copied().map(Into::into).collect();
+        context
+    }
+
+    /// Raw values, `None` for a sample without one, by signal index.
+    fn replayed(
+        context: &XcpDaqDecodeContext,
+        frames: &[(u64, u16, &[u8])],
+    ) -> Vec<(usize, Option<f64>)> {
+        let line = serde_json::to_string(context).unwrap();
+        let context: XcpDaqDecodeContext = serde_json::from_str(&line).unwrap();
+        let mut decoder = XcpReplayDecoder::new(vec![context]).unwrap();
         decoder.take_batches();
-        for (sequence, data) in [(50, &[4, 40, 0][..]), (150, &[4, 40, 0]), (151, &[5, 7])] {
-            decoder.offer(&frame(sequence, 0x601, data, EventDirection::Rx), 0);
+        for &(sequence, id, data) in frames {
+            let direction = if id == 0x600 {
+                EventDirection::Tx
+            } else {
+                EventDirection::Rx
+            };
+            decoder.offer(&frame(sequence, id, data, direction), 0);
         }
-        let readings: Vec<_> = decoder
+        assert_eq!(decoder.counters().rejected_packets, 0);
+        decoder
             .take_batches()
             .iter()
             .flat_map(|(batch, _)| batch.samples.clone())
-            .map(|(index, observation)| (index, observation.reading.raw()))
-            .collect();
+            .map(|(index, observation)| (index, observation.reading.raw().map(|raw| raw.as_f64())))
+            .collect()
+    }
+
+    #[test]
+    fn a_signal_behind_a_changed_pointer_continues_with_the_polled_values() {
+        let context = polled_context(&[
+            (90, 1, ContextPlace::At(0x1000, 0)),
+            (150, 1, ContextPlace::At(0x1010, 0)),
+            (160, 1, ContextPlace::Lost),
+        ]);
+        let read = |address: u8| [0xf4, 2, 0, 0, address, 0x10, 0, 0];
+        let frames: &[(u64, u16, &[u8])] = &[
+            (110, 0x601, &[4, 40, 0]),
+            // A written value is read back; the list measures it.
+            (111, 0x600, &read(0)),
+            (112, 0x601, &[0xff, 45, 0]),
+            // The pointer itself: no signal is at its address.
+            (149, 0x600, &[0xf4, 4, 0, 0, 0, 0x30, 0, 0]),
+            (150, 0x601, &[0xff, 0x10, 0x10, 0, 0]),
+            // The list still sends the old object.
+            (151, 0x601, &[4, 41, 0]),
+            (152, 0x600, &read(0x10)),
+            (153, 0x601, &[4, 41, 0]),
+            (154, 0x601, &[0xff, 50, 0]),
+            // An answer to nothing, and a read of the old address.
+            (155, 0x601, &[0xff, 51, 0]),
+            (156, 0x600, &read(0)),
+            (157, 0x601, &[0xff, 52, 0]),
+            // The pointer now leads nowhere.
+            (159, 0x600, &[0xf4, 4, 0, 0, 0, 0x30, 0, 0]),
+            (160, 0x601, &[0xff, 0, 0, 0, 0]),
+            (161, 0x601, &[4, 41, 0]),
+        ];
         assert_eq!(
-            readings,
-            [
-                (0, Some(MeasurementScalar::Unsigned(40))),
-                (0, None),
-                (1, Some(MeasurementScalar::Signed(7))),
-            ]
+            replayed(&context, frames),
+            [(0, Some(40.0)), (0, Some(50.0)), (0, None)]
         );
-        assert_eq!(decoder.counters().rejected_packets, 0);
+    }
+
+    #[test]
+    fn a_polled_signal_is_replayed_without_any_list() {
+        let mut context = polled_context(&[]);
+        context.lists.clear();
+        const READ: &[u8] = &[0xf4, 1, 0, 1, 0, 0x20, 0, 0];
+        let frames: &[(u64, u16, &[u8])] = &[
+            (101, 0x600, READ),
+            (102, 0x601, &[0xff, 0xfe, 0, 0]),
+            // Busy: read again. An event is not the answer.
+            (103, 0x600, READ),
+            (104, 0x601, &[0xfe, 0x10]),
+            (105, 0x600, READ),
+            (106, 0x601, &[0xfd, 1]),
+            (107, 0x601, &[0xff, 3]),
+            // Refused: no value.
+            (108, 0x600, READ),
+            (109, 0x601, &[0xfe, 0x24]),
+            // Another extension, another size, another session.
+            (110, 0x600, &[0xf4, 1, 0, 0, 0, 0x20, 0, 0]),
+            (111, 0x601, &[0xff, 9]),
+            (112, 0x600, &[0xf4, 2, 0, 1, 0, 0x20, 0, 0]),
+            (113, 0x601, &[0xff, 9, 9]),
+            (114, 0x600, &[0xff, 0]),
+            (115, 0x601, &[0xff, 0, 0, 8, 8, 0, 1, 1]),
+            (116, 0x600, READ),
+            (117, 0x601, &[0xff, 9]),
+        ];
+        assert_eq!(
+            replayed(&context, frames),
+            [(1, Some(-2.0)), (1, Some(3.0)), (1, None)]
+        );
+    }
+
+    #[test]
+    fn a_response_after_a_gap_or_jump_answers_nothing() {
+        let mut decoder = XcpReplayDecoder::new(vec![polled_context(&[])]).unwrap();
+        decoder.take_batches();
+        let request = frame(
+            101,
+            0x600,
+            &[0xf4, 1, 0, 1, 0, 0x20, 0, 0],
+            EventDirection::Tx,
+        );
+        let response = |data: &[u8]| frame(102, 0x601, data, EventDirection::Rx);
+        decoder.offer(&request, 0);
+        decoder.note_gap();
+        decoder.offer(&response(&[0xff, 1]), 0);
+        decoder.offer(&request, 0);
+        decoder.clear();
+        decoder.offer(&response(&[0xff, 1]), 0);
+        assert!(decoder.take_batches().is_empty());
+        // Too short for the signal.
+        decoder.offer(&request, 0);
+        decoder.offer(&response(&[0xff]), 0);
+        assert!(decoder.take_batches().is_empty());
+        assert_eq!(decoder.counters().rejected_packets, 1);
+        decoder.offer(&request, 0);
+        decoder.offer(&response(&[0xff, 1]), 0);
+        assert_eq!(decoder.take_batches()[0].0.samples.len(), 1);
+    }
+
+    #[test]
+    fn signals_at_one_address_are_read_in_turn() {
+        let mut context = polled_context(&[(90, 1, ContextPlace::At(0x2000, 1))]);
+        context.lists.clear();
+        context.polls[1].entry.scalar = ContextScalar::U16;
+        const READ: &[u8] = &[0xf4, 2, 0, 1, 0, 0x20, 0, 0];
+        let frames: &[(u64, u16, &[u8])] = &[
+            (101, 0x600, READ),
+            (102, 0x601, &[0xff, 1, 0]),
+            (103, 0x600, READ),
+            (104, 0x601, &[0xff, 2, 0]),
+            (105, 0x600, READ),
+            (106, 0x601, &[0xff, 3, 0]),
+        ];
+        assert_eq!(
+            replayed(&context, frames),
+            [(0, Some(1.0)), (1, Some(2.0)), (0, Some(3.0))]
+        );
+    }
+
+    #[test]
+    fn too_many_address_changes_end_the_values_instead_of_guessing() {
+        let mut context = polled_context(&[(90, 1, ContextPlace::At(0x1000, 0))]);
+        let change = |sequence| AddressChange {
+            sequence,
+            signal: 1,
+            place: ContextPlace::At(0x1000, 0),
+        };
+        let many: Vec<_> = (0..MAX_ADDRESS_CHANGES as u64 - 1)
+            .map(|n| change(200 + n))
+            .collect();
+        context.follow(&many);
+        assert!(!context.changes_cut);
+        assert_eq!(context.changes.len(), MAX_ADDRESS_CHANGES);
+        let end = 200 + many.len() as u64;
+        context.follow(&[change(end)]);
+        context.follow(&[change(end + 10)]);
+        assert!(context.changes_cut);
+        assert_eq!(context.changes.len(), MAX_ADDRESS_CHANGES + 1);
+        const READ: &[u8] = &[0xf4, 2, 0, 0, 0, 0x10, 0, 0];
+        let frames: &[(u64, u16, &[u8])] = &[
+            (end - 1, 0x600, READ),
+            (end, 0x601, &[0xff, 1, 0]),
+            (end + 1, 0x600, READ),
+            (end + 2, 0x601, &[0xff, 2, 0]),
+        ];
+        assert_eq!(replayed(&context, frames), [(0, Some(1.0))]);
+        // The largest context fits the companion file.
+        let line = serde_json::to_string(&context).unwrap();
+        assert!((line.len() as u64) < MAX_CONTEXT_FILE_BYTES);
+    }
+
+    #[test]
+    fn changes_must_be_in_order_and_belong_to_a_signal_behind_a_pointer() {
+        let at = ContextPlace::At(0x1000, 0);
+        for changes in [
+            &[(90, 1, at), (80, 1, at)][..],
+            &[(90, 2, at)],
+            &[(90, 3, at)],
+        ] {
+            let decoder = XcpReplayDecoder::new(vec![polled_context(changes)]);
+            assert_eq!(decoder.err(), Some(ContextError::Layout));
+        }
     }
 
     type Mutation = fn(&mut XcpDaqDecodeContext);
