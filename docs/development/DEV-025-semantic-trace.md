@@ -27,7 +27,7 @@ Fixed Semantic adds **Age (s)** and **Status** (column order: Sequence, Name, In
 - Status shows the DEV-032 message timing state of the row's stream (channel, identifier, frame format): **Timeout**, **OK** or **Unknown (gap)**, only when a timeout is configured in Bus Statistics → Message timing. Without a configured timeout, for unknown streams, and while the view is frozen or paged back (the timing reflects the live position), it shows "—". Measured cycles alone never raise a warning (REQ-TRACE-063). Text carries the state; error and warning colors only reinforce it.
 - Both are Fixed-only, presentation columns: neither sortable nor filterable. Widths persist like other columns and are serialized only when changed.
 
-Tests: `trace_profile::tests::ages_compare_only_within_one_continuous_clock`, `status_reports_only_configured_timing`, and the extended cell and column tests below.
+Tests: `trace_profile::tests::ages_compare_only_within_one_continuous_clock`, `trace_timing::tests::status_reports_only_configured_timing`, and the extended cell and column tests below.
 
 ### Verification
 
@@ -346,3 +346,16 @@ Branch `claude/charming-dijkstra-xjhjuw`, DEV-025/DEV-026, REQ-TRACE-074 partial
 Limits: a plugin activated later starts with the last 16384 frames; play a longer recording again to color it completely. Plugins end with the measurement, so its very last frames can stay without an answer. A minimized window that does not draw passes no frames. A plugin judges a frame once, so it cannot change an earlier one.
 
 SDK: `canexus_trace_observer.h`, C example `trace-observer` and `trace_observe` in the Rust helper crate.
+
+## Message timing of a frame (2026-12-29)
+
+REQ-TRACE-070. The Inspector has a section **Message timing** for the selected frame, and the tooltip of a Status cell shows the same (`trace_timing.rs`):
+
+- cycle time of the DBC, measured mean, shortest and longest period, mean deviation, jitter, timeout state with its limit and rule, received frames and gaps;
+- or the reason why there are none: no cycle time in the DBC, a transmitted frame, nothing measured yet, a frozen or paged-back view.
+
+The values are those of the Bus Statistics table (DEV-032), for a measurement and for a replay; the Trace calculates nothing. They describe the message since the start of the measurement, not the selected frame. View filters do not change them. A channel that falls completely silent keeps its last state, as in Bus Statistics.
+
+A transmitted frame no longer takes the state of the received message with the same ID.
+
+Tests: `trace_timing::tests`, `dbc_cycle_times_become_rows_with_period_statistics`.

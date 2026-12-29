@@ -109,7 +109,8 @@ pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> Quer
         filters: controls.parse_filters().unwrap(),
         sort: controls.sort,
         descending: controls.descending,
-        need_delta: controls.sort == Column::Delta,
+        then: controls.then.clone(),
+        need_delta: controls.sort_place(Column::Delta).is_some(),
         max_results: cap,
         keep_last: false,
         first_visible: 0,
@@ -138,11 +139,37 @@ fn brute_force(
     let filters = controls.parse_filters().unwrap();
     let ctx = ViewContext::default();
     let mut rows = project_rows(events.iter(), mode);
-    if mode == TraceMode::Chronological && controls.sort == Column::Delta {
+    if mode == TraceMode::Chronological && controls.sort_place(Column::Delta).is_some() {
         crate::trace_projection::annotate_same_id_deltas(&mut rows, &mut Default::default());
     }
     rows.retain(|row| filters.matches(row, &ctx));
     let first = |row: &TraceRow<'_>| row.first_sequence;
+    // The least important order first; every later sort keeps it for equal rows.
+    rows.sort_by_key(first);
+    if controls.descending {
+        rows.reverse();
+    }
+    let levels: Vec<_> = controls.sort_columns().collect();
+    for level in levels.iter().rev().filter(|_| !controls.then.is_empty()) {
+        rows.sort_by(|a, b| {
+            let order = match level.column {
+                Column::Data => a.event.value.data().cmp(b.event.value.data()),
+                Column::Sequence if mode == TraceMode::Fixed => first(a).cmp(&first(b)),
+                column => numeric_sort_key(column, a).cmp(&numeric_sort_key(column, b)),
+            };
+            if level.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+    }
+    if !controls.then.is_empty() {
+        return rows
+            .iter()
+            .map(|row| (row.event.id.sequence, row.first_sequence, row.count))
+            .collect();
+    }
     match controls.sort {
         Column::Data => rows.sort_by(|a, b| {
             (a.event.value.data(), first(a)).cmp(&(b.event.value.data(), first(b)))
@@ -269,6 +296,67 @@ fn fixed_query_aggregates_the_whole_history_not_one_page() {
     let page = fetch_page(&result, &source, 0, 2048, &CancelToken::new()).unwrap();
     assert_eq!(page.stats.iter().map(|stat| stat.count).sum::<u64>(), count);
     assert!(page.stats.iter().any(|stat| stat.cycle_ticks.is_some()));
+}
+
+#[test]
+fn further_sort_columns_order_the_rows_the_ones_before_leave_equal() {
+    let count = 6_000;
+    let events: Vec<_> = (0..count).map(traffic).collect();
+    let source = archive_source(history_of(count, 128));
+    let level = |column, descending| SortLevel { column, descending };
+    let cases = [
+        (level(Column::Channel, false), vec![level(Column::Id, true)]),
+        (level(Column::Id, true), vec![level(Column::Data, false)]),
+        (
+            level(Column::Data, false),
+            vec![level(Column::Dir, true), level(Column::Sequence, true)],
+        ),
+        (
+            level(Column::Format, true),
+            vec![level(Column::Dlc, true), level(Column::Data, true)],
+        ),
+        (
+            level(Column::Channel, true),
+            vec![level(Column::Name, false)],
+        ),
+    ];
+    for (primary, then) in cases {
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            let view = controls(|c| {
+                c.sort_only(primary.column, primary.descending);
+                c.then.clone_from(&then);
+            });
+            let expected = brute_force(&events, mode, &view);
+            // All rows, and the first ones of a full result. The cap of a
+            // Fixed view also limits its messages.
+            let caps: &[usize] = if mode == TraceMode::Fixed {
+                &[10_000]
+            } else {
+                &[10_000, 50]
+            };
+            for &cap in caps {
+                let result = run(request(spec(mode, &view, cap), source.clone())).unwrap();
+                let shown = all_pages(&result, &source);
+                let first: Vec<_> = expected.iter().take(cap).map(|row| row.0).collect();
+                let shown: Vec<_> = shown.iter().map(|row| row.0).collect();
+                assert_eq!(shown, first, "{mode:?} {primary:?} {then:?}");
+            }
+        }
+    }
+    let view = controls(|c| {
+        c.sort_only(Column::Id, false);
+        c.cycle_sort(Column::Delta);
+    });
+    let query = spec(TraceMode::Chronological, &view, 10_000);
+    let result = run(request(query, source.clone())).unwrap();
+    let expected = brute_force(&events, TraceMode::Chronological, &view);
+    assert_eq!(
+        all_pages(&result, &source)
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        expected.iter().map(|row| row.0).collect::<Vec<_>>()
+    );
 }
 
 #[test]

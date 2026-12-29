@@ -276,6 +276,21 @@ pub(crate) struct ModePreferences {
     pub(crate) signal: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
+    /// Further sort columns; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) then: Vec<SortLevel>,
+}
+
+/// Most columns a view sorts by at once (REQ-TRACE-007).
+pub(crate) const MAX_SORT_COLUMNS: usize = 3;
+
+/// A further sort column: it orders the rows that are equal in those before.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SortLevel {
+    pub(crate) column: Column,
+    #[serde(default)]
+    pub(crate) descending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -328,6 +343,7 @@ impl Default for ModePreferences {
             signal: String::new(),
             sort: Column::Sequence,
             descending: false,
+            then: Vec::new(),
         }
     }
 }
@@ -467,6 +483,7 @@ impl From<&ModeControls> for ModePreferences {
             signal: controls.signal.clone(),
             sort: controls.sort,
             descending: controls.descending,
+            then: controls.then.clone(),
         }
     }
 }
@@ -493,6 +510,7 @@ impl ModePreferences {
             signal: self.signal,
             sort: self.sort,
             descending: self.descending,
+            then: self.then,
             // Follow is transient and intentionally remains as the user currently set it.
             follow,
             groups: FilterGroups::default(),
@@ -501,6 +519,10 @@ impl ModePreferences {
             hide_xcp: false,
             observers: Default::default(),
         };
+        // A file can hold what the header never makes.
+        for level in std::mem::take(&mut controls.then) {
+            controls.append_sort(level);
+        }
     }
 }
 
@@ -562,6 +584,9 @@ pub(crate) struct ModeControls {
     pub(crate) signal: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
+    /// Further sort columns. None while sorted by the sequence, which leaves
+    /// no equal rows; no column twice.
+    pub(crate) then: Vec<SortLevel>,
     pub(crate) follow: bool,
     pub(crate) groups: FilterGroups,
     /// XCP routes that name frames; set by the host, never saved.
@@ -605,6 +630,7 @@ impl Default for ModeControls {
             signal: String::new(),
             sort: Column::Sequence,
             descending: false,
+            then: Vec::new(),
             follow: true,
             groups: FilterGroups::starter(),
             xcp: XcpNames::default(),
@@ -615,6 +641,67 @@ impl Default for ModeControls {
 }
 
 impl ModeControls {
+    /// Sorts by one column alone.
+    pub(crate) fn sort_only(&mut self, column: Column, descending: bool) {
+        self.sort = column;
+        self.descending = descending;
+        self.then.clear();
+    }
+
+    /// All sort columns, the most important one first.
+    pub(crate) fn sort_columns(&self) -> impl Iterator<Item = SortLevel> + '_ {
+        let first = SortLevel {
+            column: self.sort,
+            descending: self.descending,
+        };
+        std::iter::once(first).chain(self.then.iter().copied())
+    }
+
+    /// Place of the column among the sort columns from 0, and whether it
+    /// sorts descending.
+    pub(crate) fn sort_place(&self, column: Column) -> Option<(usize, bool)> {
+        let mut columns = self.sort_columns().enumerate();
+        let (place, level) = columns.find(|(_, level)| level.column == column)?;
+        Some((place, level.descending))
+    }
+
+    /// Adds a further sort column if it can order equal rows.
+    fn append_sort(&mut self, level: SortLevel) {
+        let full = 1 + self.then.len() >= MAX_SORT_COLUMNS;
+        let ordered = self
+            .sort_columns()
+            .any(|before| before.column == Column::Sequence);
+        if !full && !ordered && level.column.sortable() && self.sort_place(level.column).is_none() {
+            self.then.push(level);
+        }
+    }
+
+    /// Adds the column as a further one, then turns it around, then takes it
+    /// out again. The capture order is no sort column that one can add to.
+    pub(crate) fn cycle_sort(&mut self, column: Column) {
+        match self.sort_place(column) {
+            None if self.sort == Column::Sequence => self.sort_only(column, false),
+            None => self.append_sort(SortLevel {
+                column,
+                descending: false,
+            }),
+            Some((0, false)) => self.descending = true,
+            Some((place, false)) => self.then[place - 1].descending = true,
+            Some((0, true)) => {
+                if self.then.is_empty() {
+                    self.sort_only(Column::Sequence, false);
+                } else {
+                    let next = self.then.remove(0);
+                    self.sort = next.column;
+                    self.descending = next.descending;
+                }
+            }
+            Some((place, true)) => {
+                self.then.remove(place - 1);
+            }
+        }
+    }
+
     pub(crate) fn clear_filters(&mut self) {
         self.sequence.clear();
         self.time_ms.clear();
@@ -1597,6 +1684,41 @@ mod tests {
             assert_eq!(controls.column_filter_error(column), None);
         }
         assert_eq!(controls.column_filter_error(Column::Format), None);
+    }
+
+    #[test]
+    fn several_sort_columns_are_saved_and_a_wrong_list_is_reduced() {
+        let mut controls = ModeControls::default();
+        let saved = |controls: &ModeControls| {
+            serde_json::to_value(ModePreferences::from(controls)).unwrap()
+        };
+        assert!(saved(&controls).get("then").is_none());
+        controls.sort_only(Column::Id, true);
+        controls.cycle_sort(Column::Data);
+        controls.cycle_sort(Column::Data);
+        let mut value = saved(&controls);
+        assert_eq!(
+            value["then"],
+            serde_json::json!([{"column": "data", "descending": true}])
+        );
+        let load = |value: &serde_json::Value| {
+            let preferences: ModePreferences = serde_json::from_value(value.clone()).unwrap();
+            let mut restored = ModeControls::default();
+            preferences.restore_into(&mut restored);
+            restored
+        };
+        assert_eq!(load(&value).then, controls.then);
+        // Twice the same column, one without an order, and one too many.
+        value["then"] = serde_json::json!([
+            {"column": "id"}, {"column": "status"}, {"column": "dlc"},
+            {"column": "name"}, {"column": "data"}
+        ]);
+        let columns = load(&value);
+        let columns: Vec<_> = columns.sort_columns().map(|level| level.column).collect();
+        assert_eq!(columns, [Column::Id, Column::Dlc, Column::Name]);
+        // The sequence alone already orders every row.
+        value["sort"] = "sequence".into();
+        assert!(load(&value).then.is_empty());
     }
 
     #[test]

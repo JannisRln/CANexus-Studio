@@ -9,13 +9,11 @@ use canexus_core::plugin_host::trace_view::{self, Field, Source};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    statistics::message_timing::TimeoutState,
     time::{EventTimestamp, TimestampQuality},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::dbc_library::DbcSlot;
-use crate::msg_timing::TimingSnapshot;
 use crate::trace_controls::Column;
 use crate::trace_projection::TraceMode;
 use crate::trace_signals::{decode_frame, decode_transfer, FrameSignals};
@@ -750,34 +748,6 @@ fn same_clock(a: &EventTimestamp, b: &EventTimestamp) -> bool {
     a.domain == b.domain && a.resolution == b.resolution
 }
 
-/// Status cell of a Fixed Semantic row: the configured message timing state
-/// of the DEV-032 table, or a dash when no timeout applies or the view does
-/// not show the live position (`timing` is `None`).
-pub(crate) fn timing_status(
-    timing: Option<&TimingSnapshot>,
-    event: &Observed<CanFrame>,
-) -> &'static str {
-    let Some(timing) = timing else {
-        return "\u{2014}";
-    };
-    let id = event.value.id();
-    let format = event.value.flags().format;
-    let channel = event.channel.get();
-    let Some(row) = timing
-        .rows
-        .iter()
-        .find(|row| row.channel == channel && row.id == id && row.format == format)
-    else {
-        return "\u{2014}";
-    };
-    match row.state {
-        TimeoutState::Exceeded => "Timeout",
-        TimeoutState::WithinLimit => "OK",
-        TimeoutState::Unknown if row.observations > 0 => "Unknown (gap)",
-        _ => "\u{2014}",
-    }
-}
-
 /// Host column drawing a plugin descriptor field (REQ-TRACE-067).
 pub(crate) const fn field_column(field: Field) -> Column {
     match field {
@@ -1271,53 +1241,6 @@ mod tests {
         let bounded = AgeReference::from_timestamps(&many);
         assert_eq!(bounded.age_ns(&many[0]), Some(0));
         assert_eq!(bounded.age_ns(&many[39]), None);
-    }
-
-    #[test]
-    fn status_reports_only_configured_timing() {
-        use crate::msg_timing::{TimingRow, TimingSnapshot};
-        let event = frame(256, &[0; 8], CanFrameFlags::CLASSIC);
-        let row = |state, observations| TimingRow {
-            channel: 0,
-            name: Arc::from("Engine"),
-            dbc: Arc::from("demo"),
-            id: event.value.id(),
-            format: canexus_core::can::CanFormat::Classic,
-            expected: Some(std::time::Duration::from_millis(10)),
-            timeout: Some(std::time::Duration::from_millis(15)),
-            observations,
-            discontinuities: 0,
-            periods: None,
-            mean_error_ns: None,
-            state,
-        };
-        let snapshot = |row: TimingRow| TimingSnapshot {
-            rows: vec![row].into(),
-            ..TimingSnapshot::default()
-        };
-        assert_eq!(timing_status(None, &event), "\u{2014}");
-        assert_eq!(
-            timing_status(Some(&TimingSnapshot::default()), &event),
-            "\u{2014}"
-        );
-        let cases = [
-            (TimeoutState::Exceeded, 3, "Timeout"),
-            (TimeoutState::WithinLimit, 3, "OK"),
-            (TimeoutState::Unknown, 3, "Unknown (gap)"),
-            (TimeoutState::Unknown, 0, "\u{2014}"),
-            (TimeoutState::Disabled, 3, "\u{2014}"),
-        ];
-        for (state, observations, expected) in cases {
-            let timing = snapshot(row(state, observations));
-            assert_eq!(timing_status(Some(&timing), &event), expected, "{state:?}");
-        }
-        // Another channel or frame format is another stream.
-        let mut other = row(TimeoutState::Exceeded, 3);
-        other.format = canexus_core::can::CanFormat::Fd;
-        assert_eq!(timing_status(Some(&snapshot(other)), &event), "\u{2014}");
-        let mut other = row(TimeoutState::Exceeded, 3);
-        other.channel = 1;
-        assert_eq!(timing_status(Some(&snapshot(other)), &event), "\u{2014}");
     }
 
     #[test]
