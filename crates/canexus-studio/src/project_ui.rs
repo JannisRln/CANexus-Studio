@@ -4144,7 +4144,9 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(ui.workspace_message(), Some("Project saved"));
-        let (open, read) = (ui.open_project().unwrap(), load(&file).unwrap());
+        let open = ui.open_project().unwrap();
+        // Windows can name the folder of the test in another way.
+        let read = load(open.instance.project_file()).unwrap();
         assert_eq!(open.resources, read.resources);
         assert_eq!(open.resources.len(), 2);
         assert_eq!(open.diagnostics, read.diagnostics, "the A2L is missing");
