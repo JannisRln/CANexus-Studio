@@ -933,8 +933,9 @@ impl PlotState {
     }
 
     /// Moves a pinned cursor only when the exact raw event is retained.
-    /// No nearest-time or foreign-clock approximation is allowed.
-    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) {
+    /// No nearest-time or foreign-clock approximation is allowed. Returns
+    /// whether it was.
+    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) -> bool {
         hub.with_state(|state| {
             self.sync_generation(state.data_generation());
             let time = if self.selection.is_some() {
@@ -959,7 +960,13 @@ impl PlotState {
                 self.pinned_event = None;
                 self.link_status = Some("Exact decoded sample is not retained.".to_owned());
             }
-        });
+            time.is_some()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_frame(&self) -> Option<RawEventId> {
+        self.pinned_event
     }
 
     /// Takes an explicit Inspector request if its dataset is still current.

@@ -1,7 +1,7 @@
 //! J1939 widgets on project pages: opening Diagnostics for an ECU and keeping
 //! the answers of a widget while its page is rebuilt.
 
-use canexus_project::{DockNode, WorkspaceCommand, WorkspacePage};
+use canexus_project::WorkspaceCommand;
 use craft_ui::docking::Layout;
 
 use super::{
@@ -122,7 +122,7 @@ impl ProjectPages {
         for page in &mut pages {
             if let Some(widget) = page.widgets.iter_mut().find(|widget| widget.id == id) {
                 widget.configuration.clone_from(&configuration);
-                bring_to_front(page, &id);
+                super::reveal::bring_to_front(page, &id);
             }
         }
         let model = model
@@ -132,25 +132,12 @@ impl ProjectPages {
     }
 }
 
-/// Selects the tab of `widget` in its group.
-fn bring_to_front(page: &mut WorkspacePage, widget: &str) {
-    for node in &mut page.nodes {
-        if let DockNode::Tabs {
-            widgets, active, ..
-        } = node
-        {
-            if let Some(index) = widgets.iter().position(|id| id == widget) {
-                *active = index;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{active_page, empty_page, fresh_id, tabs_of, widget};
     use super::*;
     use crate::j1939_widgets::{J1939View, NETWORK_KIND};
+    use canexus_project::DockNode;
 
     struct Fixture {
         pages: ProjectPages,

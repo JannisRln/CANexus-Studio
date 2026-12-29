@@ -201,7 +201,9 @@ impl ExtraTrace {
             self.active = false;
         }
     }
-    pub(crate) fn sync(&mut self, raw: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
+    /// Starts anew if the data changed while the view was not shown. A jump to
+    /// a frame needs this first, or the next sync would undo it.
+    pub(crate) fn catch_up(&mut self, raw: &Snapshot) {
         if self.epoch.is_some_and(|epoch| epoch != raw.epoch) {
             // Another recording resets the view when it is opened.
             if raw.replay.is_some() {
@@ -211,6 +213,9 @@ impl ExtraTrace {
             }
         }
         self.epoch = Some(raw.epoch);
+    }
+    pub(crate) fn sync(&mut self, raw: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
+        self.catch_up(raw);
         self.active = true;
         self.trace.refresh_unseen(self.frozen.is_some(), raw);
         if self.frozen.is_some() {
@@ -255,10 +260,7 @@ impl ExtraTrace {
         self.frozen.is_some()
     }
     pub(crate) fn can_page_for_plot(&self) -> bool {
-        self.trace.mode == TraceMode::Chronological
-            && !self.is_frozen()
-            && !self.has_query()
-            && !crate::has_active_filters(&self.trace)
+        !self.is_frozen() && !self.has_query() && shows_every_frame(&self.trace)
     }
 
     pub(crate) fn select_exact_plot_sample(&mut self, id: RawEventId) -> bool {
@@ -296,6 +298,11 @@ impl ExtraTrace {
         self.frozen = None;
     }
 }
+/// Whether the view can go to any retained frame.
+pub(crate) fn shows_every_frame(trace: &Trace) -> bool {
+    trace.mode == TraceMode::Chronological && !crate::has_active_filters(trace)
+}
+
 impl Drop for ExtraTrace {
     fn drop(&mut self) {
         self.trace.query.reset();
