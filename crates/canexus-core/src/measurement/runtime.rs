@@ -496,6 +496,29 @@ struct XcpTargets {
     series: Vec<usize>,
 }
 
+/// Most clocks followed on an axis of the caller; frames of others have no
+/// known time.
+const MAX_TIMELINES: usize = 64;
+
+/// Largest change of the offset between a clock and the axis. Beyond it, as in
+/// a file joined from several, the offset does not hold for every frame.
+const TIMELINE_TOLERANCE_NS: i128 = 1_000_000;
+
+/// Relation of the clock of a channel to the axis of the caller.
+#[derive(Debug)]
+struct TimelineClock {
+    channel: ChannelId,
+    domain: ClockDomainId,
+    /// Axis minus clock; `None` once it changed.
+    offset_ns: Option<i128>,
+}
+
+impl TimelineClock {
+    fn is_of(&self, event: &Observed<CanFrame>) -> bool {
+        self.channel == event.channel && self.domain == event.timestamp.domain
+    }
+}
+
 /// Mutable store contents guarded by the hub's mutex.
 ///
 /// The *selection* names signals (DBC, message, name). A series is created
@@ -523,6 +546,8 @@ pub struct StoreState {
     history_bytes: usize,
     counters: Counters,
     origin: Option<(ClockDomainId, u64)>,
+    /// Clocks of the frames on an axis given by the caller.
+    timelines: Vec<TimelineClock>,
     newest_t: Option<f64>,
     /// Timestamp of the last sample or frame, for its clock.
     newest_stamp: Option<EventTimestamp>,
@@ -577,6 +602,7 @@ impl StoreState {
             history_bytes,
             counters: Counters::default(),
             origin: None,
+            timelines: Vec::new(),
             newest_t: None,
             newest_stamp: None,
             newest_frame_t: None,
@@ -925,6 +951,42 @@ impl StoreState {
             })
     }
 
+    /// Time of any frame on the axis of the samples, also of one without a
+    /// decoded signal. `None` if its clock was not seen yet, is another one
+    /// than that of the samples, or does not run evenly with the axis.
+    #[must_use]
+    pub fn time_of_frame(&self, event: &Observed<CanFrame>) -> Option<f64> {
+        let ns = event.timestamp.elapsed_ns()?;
+        let domain = event.timestamp.domain;
+        if let Some((origin, start)) = self.origin {
+            let relative = (origin == domain).then(|| ns.checked_sub(start));
+            return relative.flatten().map(|ns| ns as f64 / 1e9);
+        }
+        let mut clocks = self.timelines.iter();
+        let clock = clocks.find(|clock| clock.is_of(event))?;
+        let time = i128::from(ns) + clock.offset_ns?;
+        (time >= 0).then_some(time as f64 / 1e9)
+    }
+
+    /// Learns how the clock of a frame relates to the axis of the caller.
+    fn note_timeline(&mut self, event: &Observed<CanFrame>, timeline_ns: u64) {
+        let Some(ns) = event.timestamp.elapsed_ns() else {
+            return;
+        };
+        let offset = i128::from(timeline_ns) - i128::from(ns);
+        let mut clocks = self.timelines.iter_mut();
+        if let Some(clock) = clocks.find(|clock| clock.is_of(event)) {
+            let even = |known: &i128| (known - offset).abs() <= TIMELINE_TOLERANCE_NS;
+            clock.offset_ns = clock.offset_ns.filter(even);
+        } else if self.timelines.len() < MAX_TIMELINES {
+            self.timelines.push(TimelineClock {
+                channel: event.channel,
+                domain: event.timestamp.domain,
+                offset_ns: Some(offset),
+            });
+        }
+    }
+
     /// Counters excluding the queue drop count (owned by the hub).
     #[must_use]
     pub fn counters(&self) -> Counters {
@@ -1077,6 +1139,7 @@ impl StoreState {
         self.xcp = None;
         self.counters = Counters::default();
         self.origin = None;
+        self.timelines.clear();
         self.newest_t = None;
         self.newest_stamp = None;
         self.script_signals.clear();
@@ -1506,6 +1569,7 @@ impl Decoder {
         }
         for (position, event) in events.iter().enumerate() {
             let t = if let Some(ns) = timeline_ns.and_then(|times| times.get(position)) {
+                state.note_timeline(event, *ns);
                 *ns as f64 / 1e9
             } else {
                 let Some(t) = state.project_time(event.timestamp) else {
@@ -2998,6 +3062,51 @@ mod tests {
         assert_eq!(series.samples()[0].t, 0.1);
         assert_eq!(series.samples()[1].t, 0.11);
         assert_eq!(state.newest_time(), Some(0.11));
+    }
+
+    #[test]
+    fn any_frame_has_a_time_on_the_axis_of_the_samples() {
+        let (mut state, _library, dbc) = demo_state(16);
+        let id = CanId::standard(0x123).unwrap();
+        select(&mut state, &dbc, id, "Throttle");
+        let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[2, 0]).unwrap();
+        let unknown = CanId::standard(0x7).unwrap();
+        let unknown = CanFrame::new(unknown, CanFrameFlags::CLASSIC, 0, &[]).unwrap();
+        let mut decoder = Decoder::default();
+        assert_eq!(state.time_of_frame(&observed(unknown, 0, 5, 9)), None);
+        decoder.process(&mut state, &[observed(frame, 0, 100, 0)]);
+        let time = |state: &StoreState, channel, ms| {
+            state.time_of_frame(&observed(unknown, channel, ms, 9))
+        };
+        assert_eq!(
+            time(&state, 1, 350),
+            Some(0.25),
+            "one clock for all channels"
+        );
+        assert_eq!(time(&state, 0, 99), None, "before the start of the axis");
+
+        // A recording: the axis is given for each frame.
+        state.reset_data();
+        assert_eq!(time(&state, 0, 7_005), None);
+        let first = observed(frame, 0, 7_000, 0);
+        let other = observed(unknown, 1, 7_000, 1);
+        decoder.process_timed(
+            &mut state,
+            &[first, other],
+            Some(&[100_000_000, 400_000_000]),
+        );
+        assert_eq!(time(&state, 0, 7_005), Some(0.105));
+        assert_eq!(time(&state, 0, 6_950), Some(0.05), "earlier frames too");
+        assert_eq!(time(&state, 1, 7_005), Some(0.405));
+        assert_eq!(time(&state, 2, 7_005), None, "clock not seen yet");
+        // The clock of channel 0 starts again, as in a joined file.
+        decoder.process_timed(
+            &mut state,
+            &[observed(frame, 0, 10, 2)],
+            Some(&[500_000_000]),
+        );
+        assert_eq!(time(&state, 0, 7_005), None);
+        assert_eq!(time(&state, 1, 7_005), Some(0.405));
     }
 
     #[test]

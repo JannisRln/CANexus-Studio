@@ -3815,7 +3815,9 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Show in Graphics")
                                     .on_hover_text(
                                         "Move the cursor of a Graphics widget with a signal \
-                                         of this message to this frame, also on another page",
+                                         of this message to this frame, also on another page. \
+                                         Without one, move the cursor of another Graphics \
+                                         widget to the time of the frame.",
                                     )
                                     .clicked()
                                 {
@@ -10203,21 +10205,30 @@ impl App {
     /// Shows a frame of a Trace in a plot with one of its signals. A plot
     /// behind another tab or on another page is brought into view.
     fn show_frame_in_plot(&mut self, event: &Observed<CanFrame>) {
-        let shown = self.signals.plot_for_frame(event);
+        let mut shown = self.signals.plot_for_frame(event);
+        let elsewhere = self.project_pages.as_ref().filter(|_| shown.is_none());
+        let other = elsewhere.and_then(|pages| {
+            pages.plot_with(|binding| self.signals.binding_shows(binding, event))
+        });
+        // Without a signal of the message, any plot can show the time.
+        let by_time = shown.is_none() && other.is_none();
+        if by_time {
+            shown = self.signals.plot_for_time();
+        }
         let widget = self.project_pages.as_ref().and_then(|pages| {
             match shown {
                 // Also a plot in a window of its own.
                 Some(panel) if !self.layout.contains(&panel) => None,
                 Some(panel) if trace_panel_visible(&self.layout, panel) => None,
                 Some(panel) => pages.widget_of(panel).map(str::to_owned),
-                None => pages.plot_with(|binding| self.signals.binding_shows(binding, event)),
+                None => other.or_else(|| pages.plot_with(|_| true)),
             }
         });
         let panel = match widget {
             Some(widget) => self.reveal_widget(&widget),
             None => shown,
         };
-        self.signals.focus_frame_in(panel, event);
+        self.signals.focus_frame_in(panel, event, by_time);
         if let Some(notice) = self.signals.frame_notice(event.id) {
             if let Some(trace) = self.selected_trace_mut() {
                 trace.tools.notify(notice.to_owned());
@@ -13923,11 +13934,13 @@ mod tests {
         app.show_frame_in_plot(&request);
         assert_eq!(active_page(&app), "measurement");
         assert_eq!(app.signals.frame_notice(event.id), None);
-        // Nothing shows the other message: the page stays and says so.
+        // Nothing shows the other message: the same plot shows its time.
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "analysis".into(),
+        });
         app.show_frame_in_plot(&other);
         assert_eq!(active_page(&app), "measurement");
-        assert!(app.signals.frame_notice(other.id).is_some());
-        assert_eq!(app.signals.frame_notice(event.id), None);
+        assert_eq!(app.signals.frame_notice(other.id), None);
     }
 
     #[test]

@@ -967,6 +967,8 @@ enum FrameLink {
         /// Data in which the plot already shows the sample. A paused replay
         /// delivers its samples again when another page brings new signals.
         shown_in: Option<u64>,
+        /// No sample is expected, only the time.
+        by_time: bool,
     },
     NoPlot(RawEventId),
 }
@@ -2309,7 +2311,7 @@ impl SignalWorkspace {
     /// Why the frame was not shown in a plot.
     pub(crate) fn frame_notice(&self, frame: RawEventId) -> Option<&'static str> {
         matches!(self.link, FrameLink::NoPlot(id) if id == frame)
-            .then_some("No Graphics widget shows a signal of this frame.")
+            .then_some("There is no Graphics widget with signals.")
     }
 
     /// Whether a signal comes from messages like this frame.
@@ -2343,19 +2345,8 @@ impl SignalWorkspace {
     /// Plot on the shown pages for this frame: one with the decoded sample,
     /// otherwise one with a signal of such messages.
     pub(crate) fn plot_for_frame(&self, event: &Observed<CanFrame>) -> Option<Panel> {
-        let (graphics, hub) = self.project_graphics.as_ref().zip(self.hub.as_ref())?;
-        let on_page = graphics
-            .active
-            .iter()
-            .filter(|(_, _, kind)| kind.is_plot())
-            .map(|(panel, _, _)| *panel);
-        let target = graphics.target;
-        let (first, others): (Vec<_>, Vec<_>) = on_page.partition(|panel| Some(*panel) == target);
-        let views: Vec<_> = first
-            .into_iter()
-            .chain(others)
-            .filter_map(|panel| graphics.instances.iter().find(|view| view.panel == panel))
-            .collect();
+        let hub = self.hub.as_ref()?;
+        let views = self.shown_plots();
         let sampled = views.iter().find(|view| {
             hub.with_state(|state| {
                 let time = state.time_for_selected_event(event, |key| view.resolved.contains(key));
@@ -2371,21 +2362,54 @@ impl SignalWorkspace {
         sampled.or_else(subscribed).map(|view| view.panel)
     }
 
-    /// Moves the cursor of a plot to the decoded sample of a frame. A plot
-    /// that has just been opened gets some time to receive it. Without project
-    /// pages there is only one plot.
-    pub(crate) fn focus_frame_in(&mut self, panel: Option<Panel>, event: &Observed<CanFrame>) {
+    /// Plot with signals on the shown pages, for the time of a frame.
+    pub(crate) fn plot_for_time(&self) -> Option<Panel> {
+        let views = self.shown_plots();
+        let filled = views.iter().find(|view| !view.bindings.is_empty());
+        filled.map(|view| view.panel)
+    }
+
+    /// Plots on the shown pages, first the target of new signals.
+    fn shown_plots(&self) -> Vec<&GraphicsInstance> {
+        let Some(graphics) = &self.project_graphics else {
+            return Vec::new();
+        };
+        let on_page = graphics
+            .active
+            .iter()
+            .filter(|(_, _, kind)| kind.is_plot())
+            .map(|(panel, _, _)| *panel);
+        let target = graphics.target;
+        let (first, others): (Vec<_>, Vec<_>) = on_page.partition(|panel| Some(*panel) == target);
+        first
+            .into_iter()
+            .chain(others)
+            .filter_map(|panel| graphics.instances.iter().find(|view| view.panel == panel))
+            .collect()
+    }
+
+    /// Moves the cursor of a plot to the decoded sample of a frame, or with
+    /// `by_time` only to its time. A plot that has just been opened gets some
+    /// time to receive the sample; without one the time is enough, too.
+    /// Without project pages there is only one plot.
+    pub(crate) fn focus_frame_in(
+        &mut self,
+        panel: Option<Panel>,
+        event: &Observed<CanFrame>,
+        by_time: bool,
+    ) {
         self.link = match (panel, &self.project_graphics) {
             (Some(panel), Some(_)) => FrameLink::Waiting {
                 panel,
                 event: *event,
                 until: Instant::now() + FRAME_LINK_WAIT,
                 shown_in: None,
+                by_time,
             },
             (None, Some(_)) => FrameLink::NoPlot(event.id),
             (_, None) => {
                 if let Some(hub) = &self.hub {
-                    self.plot.focus_frame(hub, event);
+                    self.plot.focus_frame(hub, event, true);
                 }
                 FrameLink::Idle
             }
@@ -2399,6 +2423,7 @@ impl SignalWorkspace {
             event,
             until,
             shown_in,
+            by_time,
         } = self.link
         else {
             return;
@@ -2414,12 +2439,13 @@ impl SignalWorkspace {
         let expired = Instant::now() >= until;
         let generation = hub.with_state(|state| state.data_generation());
         if shown_in != Some(generation) {
-            let shown = view.plot.focus_frame(hub, &event);
+            let shown = view.plot.focus_frame(hub, &event, by_time || expired);
             self.link = FrameLink::Waiting {
                 panel,
                 event,
                 until,
                 shown_in: shown.then_some(generation),
+                by_time,
             };
         }
         if expired {
@@ -4227,7 +4253,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             .iter()
             .find(|event| workspace.plot_for_frame(event) == Some(panel))
             .unwrap();
-        workspace.focus_frame_in(Some(panel), &event);
+        workspace.focus_frame_in(Some(panel), &event, false);
         workspace.poll_frame_link(&ctx);
         assert_eq!(shown(&workspace), Some(event.id));
 

@@ -952,7 +952,15 @@ impl PlotState {
     /// Moves a pinned cursor only when the exact raw event is retained.
     /// No nearest-time or foreign-clock approximation is allowed. Returns
     /// whether it was.
-    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) -> bool {
+    ///
+    /// With `by_time`, the time of the frame is enough if no sample comes from
+    /// it.
+    pub fn focus_frame(
+        &mut self,
+        hub: &SignalHub,
+        event: &Observed<CanFrame>,
+        by_time: bool,
+    ) -> bool {
         hub.with_state(|state| {
             self.sync_generation(state.data_generation());
             let time = if self.selection.is_some() {
@@ -960,22 +968,29 @@ impl PlotState {
             } else {
                 state.time_for_event(event)
             };
+            let exact = time.is_some();
+            let time = time.or_else(|| state.time_of_frame(event).filter(|_| by_time));
             if let Some(time) = time {
                 let view = self.resolve_view(data_extent(state, self));
                 let span = view.1 - view.0;
                 self.follow = false;
                 self.view = Some((time - span / 2.0, time + span / 2.0));
                 self.pinned_t = Some(time);
-                self.pinned_event = Some(event.id);
-                self.link_status = Some(format!(
-                    "Linked raw source {} / sequence {}",
-                    event.id.source.get(),
-                    event.id.sequence
-                ));
+                self.pinned_event = exact.then_some(event.id);
+                let (source, sequence) = (event.id.source.get(), event.id.sequence);
+                self.link_status = Some(if exact {
+                    format!("Linked raw source {source} / sequence {sequence}")
+                } else {
+                    format!("Time of raw source {source} / sequence {sequence}; no sample of it")
+                });
             } else {
                 self.pinned_t = None;
                 self.pinned_event = None;
-                self.link_status = Some("Exact decoded sample is not retained.".to_owned());
+                self.link_status = Some(if by_time {
+                    "The time of this frame is not known in this plot.".to_owned()
+                } else {
+                    "Exact decoded sample is not retained.".to_owned()
+                });
             }
             time.is_some()
         })
@@ -4086,10 +4101,20 @@ mod tests {
         let replay_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
         assert_eq!(replay_frame.measurements[0].statistics, Some(live_stats));
         let event = frame(356);
-        plot.focus_frame(&hub, &event);
+        plot.focus_frame(&hub, &event, false);
         assert_eq!(plot.pinned_event, Some(event.id));
         let linked = hub.with_state(|state| build_frame(state, &plot, 20, plot.pinned_t));
         assert_eq!(linked.legend[0].sample.map(|(id, _)| id), Some(event.id));
+        // Another message at the same time has no sample here, only a time.
+        let time = plot.pinned_t.unwrap();
+        let mut other = event;
+        let id = canexus_core::can::CanId::standard(0x7).unwrap();
+        other.value = canexus_core::can::CanFrame::new(id, event.value.flags(), 0, &[]).unwrap();
+        assert!(!plot.focus_frame(&hub, &other, false));
+        assert_eq!(plot.pinned_t, None);
+        assert!(plot.focus_frame(&hub, &other, true));
+        assert!((plot.pinned_t.unwrap() - time).abs() < 1e-9);
+        assert_eq!(plot.pinned_event, None);
         assert_eq!(hub.counters().queue_dropped_frames, 0);
     }
 }
