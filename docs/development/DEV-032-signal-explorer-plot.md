@@ -29,3 +29,19 @@ First increment of DBC import -> decoding -> signal store -> plot in the egui de
 - Decimation scans at most the ring capacity per series per frame (outside the store lock); a block min/max pyramid would make it independent of history.
 - No history before a signal is selected; no second cursor, no per-signal axes with ticks; selection and plot state are not persisted.
 - Messages are enumerated by scanning `BO_` lines; a core iterator would remove this.
+
+## Favorites and recently used signals (2026-12-29)
+
+REQ-SIG-004 (favorites), REQ-SIG-012; [DEV-DEC-155](DECISIONS.md). The star of a signal makes it a favorite.
+
+- The star is in the Signal Explorer (DBC, CANopen, computed signals and ECU variables that are measured) and in every **+ Signal** list, there also for all variables of an ECU.
+- The Signal Explorer lists the favorites above everything else, with their values. The search applies to them too. They can be shown and dragged like any other signal.
+- **+ Signal** has the choice **Favorites**: the favorites, then the last 20 signals added to a display, a formula or a trigger.
+- A favorite that the project does not have now, for example because its database is switched off, stays in the list and says so.
+- Each project has its own lists. They are a file in the state directory of the user (`signal-favorites`), never in the project. Two windows with the same project do not overwrite each other's favorites. At most 500 favorites.
+
+Not included: the favorites of the Symbol Explorer and of the CANopen object list, which still last only until the project is closed; favorite messages.
+
+The Numeric Display and the Calibration Table show their signals in the order of the project. Before, the order after opening a project depended on which file was loaded first.
+
+Code: `signal_favorites.rs`, `signals/favorites.rs`, `signal_picker.rs`, `project_record.rs`. Tests: `signal_favorites::tests`, `favorites_and_used_signals_are_offered_while_the_project_has_them`, `a_j1939_signal_from_the_trace_binds_the_observed_sender`, `explorer_drop_is_atomic_and_scoped_to_the_destination`.

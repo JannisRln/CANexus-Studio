@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-032 — Favorite and recently used signals (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `signal_favorites.rs`, `signals/favorites.rs`, `project_record.rs` (new), `signals.rs`, `signal_picker.rs`, `value_table.rs`, `script_ui/preferences.rs`. REQ-SIG-004, REQ-SIG-012 (partial), DEV-DEC-155.
+- Added: a star makes a signal a [favorite](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29). The Signal Explorer lists the favorites first, and **+ Signal** offers them together with the signals used last. Kept for the user per project, outside of the project.
+- Fixed: Numeric Display and Calibration Table showed their signals after opening a project in the order in which the files were loaded, not in the saved one.
+- Evidence (Linux, local): Clippy; 3748 workspace tests passed, 86 ignored. In the running app (Xvfb, light and dark, demo vehicle and ECU): stars on a DBC signal, an ECU variable and a computed signal, shown from the favorites, the last used signals, kept after a restart, the order of a Numeric Display after opening. Not checked: CANopen signals in the running app, native Windows use.
+- Remaining: the favorites of the Symbol Explorer and of the CANopen object list are not kept.
+
 ## DEV-025 — Keyboard shortcuts can be changed; macros (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4d2df13e`; PR #670. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `macros.rs`, `macros/editor.rs` (new), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-004, REQ-CMD-001/002/003/005 (partial), DEV-DEC-153/154.

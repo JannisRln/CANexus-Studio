@@ -43,6 +43,8 @@ pub enum ToolbarIcon {
     Properties,
     Plugin,
     Pin,
+    Star,
+    StarFilled,
     Maximize,
     Restore,
     Copy,
@@ -691,6 +693,35 @@ pub fn paint_icon(
                 (6.0, 2.0),
                 (2.0, 2.0),
             ]);
+        }
+        ToolbarIcon::Star | ToolbarIcon::StarFilled => {
+            // Tips and inner corners in turn, clockwise from the top.
+            let corners: [(f32, f32); 10] = std::array::from_fn(|index| {
+                let angle = index as f32 * std::f32::consts::PI / 5.0;
+                let radius = if index % 2 == 0 { 7.5 } else { 3.2 };
+                (radius * angle.sin(), 0.5 - radius * angle.cos())
+            });
+            if icon == ToolbarIcon::StarFilled {
+                let fill = |points: Vec<egui::Pos2>| {
+                    let none = egui::Stroke::NONE;
+                    painter.add(egui::Shape::convex_polygon(points, stroke.color, none));
+                };
+                fill(
+                    corners
+                        .iter()
+                        .skip(1)
+                        .step_by(2)
+                        .copied()
+                        .map(point)
+                        .collect(),
+                );
+                for tip in (0..10).step_by(2) {
+                    let ends = [(tip + 9) % 10, tip, tip + 1];
+                    fill(ends.map(|index| point(corners[index])).to_vec());
+                }
+            }
+            line(&corners);
+            line(&[corners[9], corners[0]]);
         }
         ToolbarIcon::Pin => {
             line(&[(-4.0, -7.0), (4.0, -7.0)]);

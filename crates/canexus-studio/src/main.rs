@@ -43,6 +43,7 @@ mod plot;
 mod plugin_ui;
 mod project_navigation;
 mod project_pages;
+mod project_record;
 mod project_start;
 mod project_ui;
 mod property_inspector;
@@ -67,6 +68,7 @@ mod sequence_model;
 mod sequence_panel;
 mod service_link;
 mod shell_preferences;
+mod signal_favorites;
 mod signal_picker;
 mod signal_store;
 mod signals;
@@ -6387,6 +6389,8 @@ impl App {
         // and preview runs, which have no layout path.
         app.comparison_trace.bookmarks = Rc::clone(&app.trace.bookmarks);
         if let Some(directory) = app.layout_path.as_deref().and_then(Path::parent) {
+            app.signals
+                .keep_favorites_in(directory.join("signal-favorites"));
             let problem = app
                 .trace
                 .bookmarks
