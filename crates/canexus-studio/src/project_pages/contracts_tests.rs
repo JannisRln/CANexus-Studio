@@ -172,19 +172,25 @@ fn j1939() -> (Value, Vec<(String, Apply)>) {
     (json!({}), changes)
 }
 
+/// An axis or an input of the XCP Array.
+fn variable(root: &str) -> Value {
+    json!({"root": root, "unit": "a.c", "scope": []})
+}
+
 fn array() -> (Value, Vec<(String, Apply)>) {
-    let base = json!({"array": {"root": "map", "unit": "a.c", "scope": []}});
+    // An input can only be chosen for an axis.
+    let base = json!({
+        "column_axis": variable("speed"),
+        "array": variable("map"),
+        "row_axis": variable("load"),
+    });
     let changes = vec![
         set("live", json!(true)),
         set("array.root", json!("other")),
-        set(
-            "column_axis",
-            json!({"root": "speed", "unit": "a.c", "scope": []}),
-        ),
-        set(
-            "row_axis",
-            json!({"root": "load", "unit": "a.c", "scope": []}),
-        ),
+        set("column_axis.root", json!("speed_2")),
+        set("row_axis.root", json!("load_2")),
+        set("column_input", variable("speed_now")),
+        set("row_input", variable("load_now")),
         set("columns", json!(8)),
         set("hex", json!(true)),
         set("stored", json!(true)),
@@ -261,7 +267,7 @@ fn changes_of_the_built_in_widgets_merge() {
             "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration" => (json(plot()), 3),
             "builtin.canopen" => (json(canopen()), 2),
             NETWORK_KIND | DIAGNOSTICS_KIND => (json(j1939()), 1),
-            // Periodic reading and the axis of the rows both follow the array.
+            // Periodic reading and the input of the rows both follow the row axis.
             "builtin.xcp.array" => (json(array()), 1),
             GENERATOR_KIND => (generator(), 0),
             kind if kind.starts_with("builtin.xcp.") => (json(xcp()), 2),
@@ -283,6 +289,18 @@ fn changes_of_the_built_in_widgets_merge() {
         .len();
         assert_eq!(settings == 0, changes.is_empty(), "{}", entry.kind);
     }
+}
+
+/// One user adds the axis of the columns, another one that of the rows.
+#[test]
+fn new_axes_of_an_array_merge() {
+    let base = json!({ "array": variable("map") });
+    let changes = [
+        set("column_axis", variable("speed")),
+        set("row_axis", variable("load")),
+    ];
+    let report = report("builtin.xcp.array", &base.to_string(), &changes);
+    assert!(report.wrong.is_empty() && report.conflicts.is_empty());
 }
 
 /// Field names that a widget reads at `path`, from its own error message.

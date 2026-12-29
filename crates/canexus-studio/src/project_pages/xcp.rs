@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{capture::Snapshot, project_ui::ProjectUi};
 
-pub(crate) use array::ArrayView;
+pub(crate) use array::{set_input_values, ArrayInput, ArrayView, InputValue};
 pub(crate) use ecu_setup::EcuSetup;
 pub(crate) use measure::{
     EcuMeasurements, Inputs as MeasureInputs, Request as MeasureRequest, ShownArray,

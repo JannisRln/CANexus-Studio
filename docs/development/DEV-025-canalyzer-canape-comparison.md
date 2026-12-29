@@ -28,7 +28,7 @@ column was checked in the code or in the running demo project.
 | Change parameters online | New: Calibration Table for scalars, XCP Array for arrays | Yes |
 | Follow pointers online | New: values behind pointers as normal signals, checked during the measurement | Not compared |
 | Value table with one row per signal | New: Numeric Display | Yes |
-| Curves and maps | New: XCP Array with axes, units and a chart of one row; no 3D view, no interpolation at the operating point | Yes |
+| Curves and maps | New: XCP Array with axes, units, the operating point and a chart of one row; no 3D view | Yes |
 | Units, conversions and limits | New: unit, factor and offset in the project, set there or taken from the A2L file, used by plots, displays, tables and maps; limits likewise. Texts instead of numbers, also from the A2L file. Only linear conversions | From A2L |
 | Undo of new values | Yes | Yes |
 | Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
@@ -40,8 +40,8 @@ column was checked in the code or in the running demo project.
 ## Largest remaining gaps, in suggested order
 
 1. Conversions that are not linear (REQ-CAL-011).
-2. Curves and maps stored together with their axes, fixed axes, and the
-   operating point in a map (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
+2. Curves and maps stored together with their axes, and fixed axes
+   (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 
 ## Public sources for the Vector tools
 

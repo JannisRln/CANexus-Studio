@@ -27,6 +27,7 @@ use canexus_core::{
         frame_source::{CanopenSignalKey, FrameSource, FrameSources},
         service::ConsumerId,
         subscriptions::{DeliveryMode, Request, RequestedRate},
+        xcp::XcpSignalKey,
         MeasurementObjectKey as SignalKey,
     },
 };
@@ -612,6 +613,8 @@ impl GraphicsInstance {
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
     active: Vec<(Panel, String, DisplayKind)>,
+    /// Signals other open widgets need, for example an operating point.
+    inputs: Vec<(Panel, XcpSignalKey)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
 }
@@ -785,6 +788,32 @@ impl ProjectGraphics {
                 let settings = view.display.get(binding).copied().unwrap_or_default();
                 view.plot.set_display_settings(key, settings);
             }
+        }
+        for (panel, key) in &self.inputs {
+            let Panel::ProjectWidget(id) = *panel else {
+                continue;
+            };
+            let key = key.clone().into_object();
+            if !keys.contains(&key) {
+                if keys.len() >= MAX_OBJECTS {
+                    continue;
+                }
+                keys.insert(key.clone());
+                wanted.push(SeriesMeta {
+                    key: key.clone(),
+                    message_name: "XCP".into(),
+                    unit: String::new(),
+                    labels: Vec::new(),
+                    color: 0,
+                });
+            }
+            requests.push(Request {
+                owner: ConsumerId::Widget(u64::from(id)),
+                key,
+                rate: RequestedRate::Passive,
+                delivery: DeliveryMode::Latest,
+                delivery_hz: None,
+            });
         }
         if let Some(hub) = hub {
             hub.with_state(|state| {
@@ -1934,6 +1963,37 @@ impl SignalWorkspace {
                 graphics.reconcile(self.library.slots(), self.hub.as_ref());
             }
         }
+    }
+
+    /// Signals that open widgets without a signal list need.
+    pub(crate) fn show_inputs(&mut self, mut inputs: Vec<(Panel, XcpSignalKey)>) {
+        let mut seen = HashSet::new();
+        // Both axes of a widget may have the same input.
+        inputs.retain(|input| seen.insert(input.clone()));
+        if let Some(graphics) = &mut self.project_graphics {
+            if graphics.inputs != inputs {
+                graphics.inputs = inputs;
+                graphics.reconcile(self.library.slots(), self.hub.as_ref());
+            }
+        }
+    }
+
+    /// Latest valid value of a signal from [`Self::show_inputs`].
+    pub(crate) fn input_value(
+        &self,
+        key: &XcpSignalKey,
+    ) -> Option<crate::project_pages::InputValue> {
+        self.hub.as_ref()?.with_state(|state| {
+            let mut series = state.series().iter();
+            let series = series.find(|series| series.meta.key.as_xcp() == Some(key))?;
+            let sample = series.latest().filter(|sample| sample.valid())?;
+            let unit = state.xcp_unit(key).unwrap_or_default().to_owned();
+            Some(crate::project_pages::InputValue {
+                value: sample.value(),
+                unit,
+                current: state.freshness(series) == Freshness::Fresh,
+            })
+        })
     }
 
     pub(crate) fn leave_project_graphics(&mut self) {
@@ -3955,6 +4015,30 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 numeric_rows(state, &keys, Some(0))[0].value == "2 (Ready to start)"
             })
         });
+    }
+
+    #[test]
+    fn an_operating_point_subscribes_only_while_it_is_shown() {
+        let mut workspace = SignalWorkspace::new();
+        let panel = Panel::ProjectWidget(4);
+        workspace.install_project_graphics(Vec::new(), Vec::new(), |_| true, false);
+        let binding: SignalBinding = serde_json::from_value(serde_json::json!({
+            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+            "master": 1536, "slave": 1537, "extended": false,
+            "root": "speed", "unit": "main.c", "scope": []
+        }))
+        .unwrap();
+        let meta = resolve_binding(&[], &binding).unwrap();
+        let key = meta.key.as_xcp().unwrap().clone();
+        // Both axes may have the same input.
+        workspace.show_inputs(vec![(panel, key.clone()), (panel, key.clone())]);
+        assert_eq!(workspace.selected_count(), 1);
+        workspace.hub.as_ref().unwrap().with_state(|state| {
+            assert!(state.view_contains(ConsumerId::Widget(4), &meta.key));
+        });
+        assert_eq!(workspace.input_value(&key), None);
+        workspace.show_inputs(Vec::new());
+        assert_eq!(workspace.selected_count(), 0);
     }
 
     #[test]

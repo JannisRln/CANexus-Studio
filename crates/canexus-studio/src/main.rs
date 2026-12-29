@@ -7111,6 +7111,26 @@ impl App {
                 places.push((place, signals));
             }
         }
+        // Inputs of operating points are measured like shown signals.
+        let inputs = self
+            .project_pages
+            .as_ref()
+            .map(|pages| pages.xcp_array_inputs(&routes))
+            .unwrap_or_default();
+        for input in &inputs {
+            shown.push(input.key.clone());
+            places.push((input.place.clone(), vec![input.key.clone()]));
+        }
+        self.signals.show_inputs(
+            inputs
+                .iter()
+                .filter_map(|input| Some((input.panel?, input.key.clone())))
+                .collect(),
+        );
+        project_pages::set_input_values(inputs.into_iter().filter_map(|input| {
+            let value = self.signals.input_value(&input.key)?;
+            Some((input, value))
+        }));
         // The Symbol Explorer offers the destinations and lists the signals.
         project_pages::set_graphics_targets(targets);
         project_pages::set_measured_signals(places);

@@ -82,6 +82,11 @@ impl VariableSearch {
         }
     }
 
+    /// Whether it searches single values.
+    pub(super) fn finds_values(&self) -> bool {
+        !self.aggregates
+    }
+
     /// The ECU searched, if any.
     pub(crate) fn ecu(&self) -> Option<&str> {
         self.ecu.as_deref()
@@ -245,6 +250,36 @@ impl VariableSearch {
             .collect()
     }
 
+    /// The shown single values: path, type and what to measure, or why that
+    /// is not possible.
+    pub(super) fn values(&self) -> Vec<(String, String, Result<Selection, String>)> {
+        let Some(page) = &self.page else {
+            return Vec::new();
+        };
+        let selection = |id: usize| {
+            let row = &page.rows[id];
+            row.facts.as_ref().map_err(Clone::clone)?;
+            let mut selection = row
+                .selection
+                .clone()
+                .ok_or("Choose one array element, for example name[0]")?;
+            selection.ecu = page.request.view.ecu.clone();
+            Ok(selection)
+        };
+        page.candidates
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|candidate| {
+                let row = &page.rows[candidate.id];
+                (
+                    candidate.name.clone(),
+                    row.ty.clone(),
+                    selection(candidate.id),
+                )
+            })
+            .collect()
+    }
+
     /// The array or structure with exactly the searched path; `None` while
     /// the search runs.
     pub(super) fn aggregate(&self, path: &str) -> Option<Result<Selection, String>> {
@@ -254,16 +289,22 @@ impl VariableSearch {
         if let Some(message) = &self.message {
             return Some(Err(message.clone()));
         }
-        let mut found = self
-            .aggregates()
-            .into_iter()
-            .filter(|(name, _, _)| name == path);
-        let first = found.next();
-        Some(match (first, found.next()) {
-            (None, _) => Err("no array of this name in the firmware".into()),
-            (Some(_), Some(_)) => Err("several arrays of this name in the firmware".into()),
-            (Some((_, _, selection)), None) => selection.map_err(str::to_owned),
-        })
+        let arrays = self.aggregates().into_iter();
+        let found = arrays.map(|(name, _, selection)| (name, selection.map_err(str::to_owned)));
+        Some(only(path, found, "array"))
+    }
+
+    /// Like [`Self::aggregate`] for a single value.
+    pub(super) fn value(&self, path: &str) -> Option<Result<Selection, String>> {
+        if self.busy() {
+            return None;
+        }
+        if let Some(message) = &self.message {
+            return Some(Err(message.clone()));
+        }
+        let values = self.values().into_iter();
+        let found = values.map(|(name, _, selection)| (name, selection));
+        Some(only(path, found, "value"))
     }
 
     /// The shown results, at most [`MAX_RESULTS`].
@@ -283,6 +324,20 @@ impl VariableSearch {
                 }
             })
             .collect()
+    }
+}
+
+/// The one result with exactly this path.
+fn only(
+    path: &str,
+    found: impl Iterator<Item = (String, Result<Selection, String>)>,
+    what: &str,
+) -> Result<Selection, String> {
+    let mut found = found.filter(|(name, _)| name == path);
+    match (found.next(), found.next()) {
+        (None, _) => Err(format!("no {what} of this name in the firmware")),
+        (Some(_), Some(_)) => Err(format!("several {what}s of this name in the firmware")),
+        (Some((_, selection)), None) => selection,
     }
 }
 

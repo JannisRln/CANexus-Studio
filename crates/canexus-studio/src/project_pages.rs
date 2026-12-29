@@ -343,10 +343,10 @@ mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
 pub(crate) use xcp::{
     calibration, conversion_dialog, from_a2l, is_unreadable, limits, parameter_sets,
-    release_idle_indices, searchable_ecus, set_graphics_targets, set_measured_signals,
-    take_graphics_additions, take_setup_request, take_signal_removals, EcuMeasurements, EcuSetup,
-    MeasureInputs, MeasureRequest, Routes, ShownArray, SignalPlace, VariableSearch,
-    MAX_VARIABLE_RESULTS,
+    release_idle_indices, searchable_ecus, set_graphics_targets, set_input_values,
+    set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
+    ArrayInput, EcuMeasurements, EcuSetup, InputValue, MeasureInputs, MeasureRequest, Routes,
+    ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 use xcp::{ArrayView, XcpView};
 
@@ -2963,6 +2963,41 @@ impl ProjectPages {
                 None => decode::<ArrayView>(&widget.configuration)
                     .map(|view| view.shown())
                     .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Signals of the operating points of the XCP Array widgets on every page.
+    pub(crate) fn xcp_array_inputs(&self, routes: &Routes) -> Vec<ArrayInput> {
+        let open: HashMap<&str, &Binding> = self
+            .bindings
+            .iter()
+            .chain(self.detached.iter().flat_map(|page| &page.bindings))
+            .map(|binding| (binding.instance.id.as_str(), binding))
+            .collect();
+        self.model
+            .pages()
+            .iter()
+            .flat_map(|page| page.widgets.iter().map(move |widget| (page, widget)))
+            .filter(|(_, widget)| widget.kind == "builtin.xcp.array")
+            .flat_map(|(page, widget)| {
+                let place = SignalPlace {
+                    title: widget.title.clone(),
+                    page: Some(page.name.clone()),
+                    // The signal list cannot remove an input.
+                    panel: None,
+                };
+                match open.get(widget.id.as_str()) {
+                    Some(Binding {
+                        view: View::XcpArray(view),
+                        panel,
+                        ..
+                    }) => view.inputs(&place, Some(*panel), routes),
+                    Some(_) => Vec::new(),
+                    None => decode::<ArrayView>(&widget.configuration)
+                        .map(|view| view.inputs(&place, None, routes))
+                        .unwrap_or_default(),
+                }
             })
             .collect()
     }

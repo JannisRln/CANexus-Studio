@@ -169,6 +169,7 @@ pub(super) struct Content<'a> {
     /// Axis of the columns and of the rows.
     pub(super) columns: Option<&'a Axis>,
     pub(super) rows: Option<&'a Axis>,
+    pub(super) point: Option<&'a super::Point>,
 }
 
 impl Content<'_> {
@@ -437,6 +438,7 @@ impl Grid {
         }
         self.edit_field(ui, id, origin, metrics, content, block);
         self.headers(ui, visible, origin, metrics, content, rows, columns);
+        operating_point(ui, visible, area, origin, metrics, content);
     }
 
     /// Row and column headers, which stay in view.
@@ -906,6 +908,51 @@ impl Metrics {
     }
 }
 
+/// A mark at the header for each input, a faint line and a ring where both
+/// meet, so that the numbers stay readable.
+fn operating_point(
+    ui: &egui::Ui,
+    visible: egui::Rect,
+    area: egui::Rect,
+    origin: egui::Pos2,
+    metrics: &Metrics,
+    content: &Content<'_>,
+) {
+    const MARK: f32 = 5.0;
+    let Some(point) = content.point else {
+        return;
+    };
+    let color = super::point_color(&theme_for(ui.visuals()), content);
+    let faint = egui::Stroke::new(1.0, color.gamma_multiply(0.35));
+    let first = metrics.cell_rect(origin, 0, 0).center();
+    let x = |column: f32| first.x + metrics.cell.x * column;
+    let y = |row: f32| first.y + metrics.cell.y * row;
+    // The headers stay at the edge of the visible part.
+    let cells =
+        egui::Rect::from_min_max(visible.min + metrics.header, area.max).intersect(ui.clip_rect());
+    let painter = ui.painter_at(cells);
+    let mark = |tip: egui::Pos2, back: egui::Vec2| {
+        let side = back.rot90();
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, tip + back + side, tip + back - side],
+            color,
+            egui::Stroke::NONE,
+        ));
+    };
+    if let Some(x) = point.columns.as_ref().and_then(|input| input.at).map(x) {
+        painter.vline(x, cells.y_range(), faint);
+        mark(egui::pos2(x, cells.top() + MARK), egui::vec2(0.0, -MARK));
+    }
+    if let Some(y) = point.rows.as_ref().and_then(|input| input.at).map(y) {
+        painter.hline(cells.x_range(), y, faint);
+        mark(egui::pos2(cells.left() + MARK, y), egui::vec2(-MARK, 0.0));
+    }
+    if let Some((column, row)) = point.position(content.shape.rows()) {
+        let center = egui::pos2(x(column), y(row));
+        painter.circle_stroke(center, 6.0, egui::Stroke::new(2.0, color));
+    }
+}
+
 /// Rows or columns that are visible between two offsets.
 fn span(from: f32, to: f32, size: f32, count: u32) -> std::ops::Range<u32> {
     let first = ((from / size).floor().max(0.0) as u32).saturating_sub(1);
@@ -962,6 +1009,7 @@ mod tests {
                 reference: None,
                 columns: None,
                 rows: None,
+                point: None,
             };
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

@@ -199,6 +199,13 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    values. The headers then show the points of the axis and the chart is to scale. An axis needs one number for each column or row; otherwise the line
    above the grid says why it is not used. The unit and conversion of the points
    come from the project, see [Calibration Table](#calibration-table).
+   **Input** below an axis assigns the variable the ECU looks up on it, for
+   example the engine speed (DEV-DEC-126). It is measured like a shown signal.
+   A mark at each header and a ring show the operating point in the grid, a line
+   shows it in the chart. The line above the grid has the inputs and the value
+   at this point, linear between the values of the ECU; the ECU may calculate it
+   in another way. An input in another unit than its axis is not placed. **From
+   A2L** also takes the inputs (`InputQuantity`).
 10. If the project has a conversion of the array, the cells, the chart and the
    tooltips show the values in their unit (DEV-DEC-123). The line above the grid
    names the calculation. Typed, calculated and pasted values are in this unit
