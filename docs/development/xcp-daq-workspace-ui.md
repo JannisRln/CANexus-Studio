@@ -89,9 +89,9 @@ The XCP Workspace page and the demo project contain one.
    **From A2L** takes missing limits, conversions, units and texts of the shown
    parameters from the A2L file of the ECU. Your own entries stay. A Numeric
    Display has the same button, without the limits. Limits apply
-   to the stored values, so they are converted to them; this needs a linear
-   or reciprocal conversion in the A2L file. The hint of the message lists what was not taken
-   and why.
+   to the stored values, so they are converted to them; this needs a linear or
+   reciprocal conversion or an interpolated table in the A2L file. The hint of
+   the message lists what was not taken and why.
    The column **Physical** shows the value in its unit if a parameter has a
    conversion. In a narrow table it is in the hint of the ECU value. ECU value,
    new value, limits and parameter sets are stored values.
@@ -103,6 +103,10 @@ The XCP Workspace page and the demo project contain one.
    With `reciprocal = true` it is factor / stored + offset, for example a speed
    the ECU stores as the time of one turn (DEV-DEC-133). A stored 0 then has no
    physical value.
+   `table = [[stored, physical], ...]` gives points instead, for example of a
+   temperature sensor (DEV-DEC-135). Between them is a straight line. Outside the
+   table is no physical value: tables and arrays show "outside", a measured
+   value is "invalid" and a plot has a gap. A physical value that several stored ones share cannot be entered.
    **Unit, conversion, texts…** changes it, or removes it. It is in the row menu of
    this table and of a Numeric Display, in the menu of a plotted signal and in
    **View** of an XCP Array. The dialog shows what becomes of the ECU value. All
@@ -187,7 +191,7 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    above the grid shows the result, and for the active cell the reason if its
    value was not written.
 7. **Limits** sets one allowed range for all elements, in the unit of the array
-   (stored values for a reciprocal conversion).
+   (stored values for a reciprocal conversion or a table).
    **View** has hexadecimal numbers, stored values, colors by value, a chart of
    the selected row and the number of values per row.
 8. **Parameter sets** is the menu of the
@@ -221,7 +225,7 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
 10. If the project has a conversion of the array, the cells, the chart and the
    tooltips show the values in their unit (DEV-DEC-123). The line above the grid
    names the calculation. **Limits** are in this unit too and are saved as
-   stored values; those of a reciprocal stay stored values. **Axes > From A2L**
+   stored values; those of a reciprocal or a table stay stored values. **Axes > From A2L**
    also takes missing limits of the values. Typed, calculated and pasted values are in this unit
    too and become the nearest stored value. **View > Stored values** switches
    back to the values as the ECU has them. Hexadecimal numbers are always stored

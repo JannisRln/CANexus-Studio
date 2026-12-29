@@ -29,7 +29,7 @@ column was checked in the code or in the running demo project.
 | Follow pointers online | New: values behind pointers as normal signals, checked during the measurement | Not compared |
 | Value table with one row per signal | New: Numeric Display | Yes |
 | Curves and maps | New: XCP Array with axes, units, the operating point and a chart of one row; no 3D view | Yes |
-| Units, conversions and limits | New: unit, factor and offset in the project, set there or taken from the A2L file, used by plots, displays, tables and maps; limits likewise. Texts instead of numbers, also from the A2L file. Linear conversions and reciprocals, no conversion tables | From A2L |
+| Units, conversions and limits | New: unit, factor and offset in the project, set there or taken from the A2L file, used by plots, displays, tables and maps; limits likewise. Texts instead of numbers, also from the A2L file. Linear conversions, reciprocals and interpolated tables | From A2L |
 | Undo of new values | Yes | Yes |
 | Parameter sets | New: save, compare with the ECU and enter as new values, for scalars and arrays | Yes |
 | Compare two sets | New: list of the differences, without the ECU | Yes |
@@ -39,7 +39,7 @@ column was checked in the code or in the running demo project.
 
 ## Largest remaining gaps, in suggested order
 
-1. Conversions with a table or another formula (REQ-CAL-011).
+1. Conversions with another formula or a table of single values (REQ-CAL-011).
 2. An optional 3D view of maps (REQ-CAL-005, P2).
 
 ## Public sources for the Vector tools

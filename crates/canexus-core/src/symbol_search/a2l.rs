@@ -16,7 +16,7 @@ use a2lfile::{
     SymbolLink,
 };
 
-use crate::xcp::scalar::ScalarType;
+use crate::xcp::{metadata::Points, scalar::ScalarType};
 
 /// Largest accepted A2L file (including resolved `/include` files are not
 /// counted separately; the parser reads them itself).
@@ -66,8 +66,9 @@ impl Event {
 pub enum NoLimits {
     /// The file gives none: no numbers in order, or 0 for both.
     None,
-    /// The file calculates the value with a table, a formula or a function
-    /// that is neither linear nor a reciprocal, or its conversion is missing.
+    /// The file calculates the value with a formula, a table of single values
+    /// or a function that is neither linear nor a reciprocal, or its
+    /// conversion is missing.
     Conversion,
     /// The limits are not those of the whole stored value: text, single bits,
     /// or a curve or map that is stored together with its axes.
@@ -77,9 +78,11 @@ pub enum NoLimits {
 }
 
 /// The physical value of a stored one: `stored * factor + offset`, or
-/// `factor / stored + offset`.
+/// `factor / stored + offset`, or between the points of a table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scale {
+    /// Used instead of the other numbers.
+    pub table: Option<Points>,
     pub reciprocal: bool,
     pub factor: f64,
     pub offset: f64,
@@ -93,7 +96,9 @@ impl Scale {
     }
 
     fn physical(&self, stored: f64) -> f64 {
-        if self.reciprocal {
+        if let Some(table) = &self.table {
+            table.physical(stored)
+        } else if self.reciprocal {
             self.factor / stored + self.offset
         } else {
             stored * self.factor + self.offset
@@ -532,6 +537,21 @@ fn conversion(module: &Module, name: &str) -> Option<Scale> {
                 return None;
             }
         }
+        ConversionType::TabIntp => {
+            let table = &method.compu_tab_ref.as_ref()?.conversion_table;
+            let mut points: Vec<_> = module
+                .compu_tab
+                .get(table)?
+                .tab_entry
+                .iter()
+                .map(|entry| [entry.in_val, entry.out_val])
+                .collect();
+            points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            Scale {
+                table: Some(points.try_into().ok()?),
+                ..linear(1.0, 0.0)
+            }
+        }
         _ => return None,
     };
     scale.valid().then_some(scale)
@@ -539,6 +559,7 @@ fn conversion(module: &Module, name: &str) -> Option<Scale> {
 
 fn linear(factor: f64, offset: f64) -> Scale {
     Scale {
+        table: None,
         reciprocal: false,
         factor,
         // No negative zero.
@@ -630,13 +651,7 @@ fn stored_limits(module: &Module, values: &Values<'_>) -> Result<(f64, f64), NoL
         return Err(NoLimits::None);
     }
     let scale = conversion(module, values.conversion).ok_or(NoLimits::Conversion)?;
-    let stored = |value: f64| {
-        let part = value - scale.offset;
-        let value = if scale.reciprocal {
-            scale.factor / part
-        } else {
-            part / scale.factor
-        };
+    let whole = |value: f64| {
         // 100 with a factor of 0.1 is 1000, not 999.999...
         let whole = value.round();
         if (value - whole).abs() <= whole.abs().max(1.0) * 1e-9 {
@@ -644,6 +659,20 @@ fn stored_limits(module: &Module, values: &Values<'_>) -> Result<(f64, f64), NoL
         } else {
             value
         }
+    };
+    if let Some(table) = &scale.table {
+        // Values outside the table have no physical one that is allowed.
+        let range = table.stored_range(lower, upper);
+        let [min, max] = range.ok_or(NoLimits::Conversion)?;
+        return Ok((whole(min), whole(max)));
+    }
+    let stored = |value: f64| {
+        let part = value - scale.offset;
+        whole(if scale.reciprocal {
+            scale.factor / part
+        } else {
+            part / scale.factor
+        })
     };
     let (mut a, mut b) = (stored(lower), stored(upper));
     if scale.reciprocal {
@@ -864,6 +893,11 @@ mod tests {
     /begin COMPU_METHOD table "" TAB_VERB "%5.1" "" COMPU_TAB_REF t /end COMPU_METHOD
     /begin COMPU_METHOD period "" RAT_FUNC "%5.1" "rpm" COEFFS 0 0 60000000 0 1 0 /end COMPU_METHOD
     /begin COMPU_METHOD shifted "" RAT_FUNC "%5.1" "" COEFFS 0 2 1 0 1 0 /end COMPU_METHOD
+    /begin COMPU_METHOD sensor "" TAB_INTP "%5.1" "C" COMPU_TAB_REF sensor /end COMPU_METHOD
+    /begin COMPU_TAB sensor "" TAB_INTP 3 0 150 200 50 1000 -40 DEFAULT_VALUE_NUMERIC 0 /end COMPU_TAB
+    /begin COMPU_METHOD turns "" TAB_INTP "%5.1" "C" COMPU_TAB_REF turns /end COMPU_METHOD
+    /begin COMPU_TAB turns "" TAB_INTP 3 0 1 2 5 10 4 /end COMPU_TAB
+    /begin COMPU_METHOD steps "" TAB_NOINTP "%5.1" "C" COMPU_TAB_REF sensor /end COMPU_METHOD
     /begin CHARACTERISTIC plain "" VALUE 0 RL 0 NO_COMPU_METHOD -5 100.5 /end CHARACTERISTIC
     /begin CHARACTERISTIC volt "" VALUE 0 RL 0 tenth 0.3 14.7
       SYMBOL_LINK "cal.volt" 0 /end CHARACTERISTIC
@@ -888,6 +922,11 @@ mod tests {
     /begin CHARACTERISTIC from_0 "" VALUE 0 RL 0 period 0 6000 /end CHARACTERISTIC
     /begin CHARACTERISTIC around_0 "" VALUE 0 RL 0 period -1 6000 /end CHARACTERISTIC
     /begin CHARACTERISTIC shifted "" VALUE 0 RL 0 shifted 1 6000 /end CHARACTERISTIC
+    /begin CHARACTERISTIC sensor "" VALUE 0 RL 0 sensor -40 100 /end CHARACTERISTIC
+    /begin CHARACTERISTIC beyond "" VALUE 0 RL 0 sensor -100 300 /end CHARACTERISTIC
+    /begin CHARACTERISTIC never "" VALUE 0 RL 0 sensor 200 300 /end CHARACTERISTIC
+    /begin CHARACTERISTIC turns "" VALUE 0 RL 0 turns 1 4 /end CHARACTERISTIC
+    /begin CHARACTERISTIC steps "" VALUE 0 RL 0 steps 1 4 /end CHARACTERISTIC
   /end MODULE
 /end PROJECT
 "#;
@@ -918,6 +957,11 @@ mod tests {
                 ("from_0", Ok((10_000.0, f64::INFINITY))),
                 ("around_0", Err(NoLimits::Conversion)),
                 ("shifted", Err(NoLimits::Conversion)),
+                ("sensor", Ok((100.0, 1000.0))),
+                ("beyond", Ok((0.0, 1000.0))),
+                ("never", Err(NoLimits::Conversion)),
+                ("turns", Err(NoLimits::Conversion)),
+                ("steps", Err(NoLimits::Conversion)),
             ]
         );
         let scales: Vec<_> = parameters
@@ -942,11 +986,18 @@ mod tests {
                 ("speed", (6e7, 0.0), "rpm"),
                 ("from_0", (6e7, 0.0), "rpm"),
                 ("around_0", (6e7, 0.0), "rpm"),
+                ("sensor", (1.0, 0.0), "C"),
+                ("beyond", (1.0, 0.0), "C"),
+                ("never", (1.0, 0.0), "C"),
             ]
         );
         let reciprocal =
             |item: &Parameter| item.scale.as_ref().is_some_and(|scale| scale.reciprocal);
         assert_eq!(parameters.iter().filter(|item| reciprocal(item)).count(), 3);
+        let sensor = parameters.iter().find(|item| item.name == "sensor");
+        let table = sensor.unwrap().scale.as_ref().unwrap().table.as_ref();
+        let points = [[0.0, 150.0], [200.0, 50.0], [1000.0, -40.0]];
+        assert_eq!(table.unwrap().as_slice(), points);
         assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
         assert_eq!(parameters[2].symbol, None, "somewhere inside the variable");
     }

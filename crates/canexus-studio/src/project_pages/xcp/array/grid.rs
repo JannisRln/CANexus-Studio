@@ -137,6 +137,8 @@ impl Marked {
 struct Editor {
     index: u32,
     text: String,
+    /// The text the field was opened with, if it stands for the value.
+    known: Option<String>,
     /// What the text means, also if the unit changes meanwhile.
     numbers: Numbers,
     /// Different for each edit, so the text cursor starts at the end.
@@ -831,7 +833,7 @@ impl Grid {
         self.edits += 1;
         let index = self.marked.cursor;
         let id = ui.scope_id().with(("array-edit", self.edits));
-        let text = typed.unwrap_or_else(|| {
+        let known = typed.is_none().then(|| {
             block
                 .shown(index)
                 .map(|value| content.numbers.exact(value))
@@ -841,7 +843,8 @@ impl Grid {
         self.reveal = true;
         self.editor = Some(Editor {
             index,
-            text,
+            text: typed.or_else(|| known.clone()).unwrap_or_default(),
+            known,
             numbers: content.numbers.clone(),
             id,
             shown: false,
@@ -906,7 +909,9 @@ impl Grid {
         if escape {
             return;
         }
-        if editor.text.trim().is_empty() {
+        if editor.known.as_ref() == Some(&editor.text) {
+            // Nothing was typed.
+        } else if editor.text.trim().is_empty() {
             // An empty field takes the new value back.
             block.edit([(editor.index, None)]);
         } else {

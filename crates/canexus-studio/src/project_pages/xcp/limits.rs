@@ -236,8 +236,8 @@ pub(super) fn refusal_in(
     };
     let below = limits.min.filter(|&min| number < bound(min));
     let limit = below.or_else(|| limits.max.filter(|&max| number > bound(max)))?;
-    // A negative factor or a reciprocal turns the order. A reciprocal has
-    // none across 0.
+    // A negative factor, a reciprocal or a falling table turns the order. A
+    // reciprocal has none across 0.
     let turned = conversion.is_some_and(Conversion::falls);
     let across =
         conversion.is_some_and(|conversion| conversion.reciprocal && limit * number <= 0.0);
@@ -249,7 +249,7 @@ pub(super) fn refusal_in(
         "Below"
     };
     let limit = match conversion {
-        // 0 has no reciprocal.
+        // 0 has no reciprocal, and a table ends.
         Some(conversion) if !conversion.to_physical(limit).is_finite() => {
             format!("{limit} of the stored value")
         }
@@ -272,7 +272,15 @@ pub(crate) fn text(limits: Limits) -> String {
 /// The conversion in words, for hints.
 pub(crate) fn formula(conversion: &Conversion) -> String {
     let mut text = "stored value".to_owned();
-    if conversion.reciprocal {
+    if let Some(table) = &conversion.table {
+        let [first, last] = table.ends();
+        text = format!(
+            "table of {} points from {} to {}",
+            table.as_slice().len(),
+            first[1],
+            last[1]
+        );
+    } else if conversion.reciprocal {
         text = format!("{} / stored value", conversion.factor);
     } else if conversion.factor != 1.0 {
         text.push_str(&format!(" × {}", conversion.factor));
@@ -287,9 +295,15 @@ pub(crate) fn formula(conversion: &Conversion) -> String {
     text
 }
 
+/// Shown instead of a physical value outside the table.
+pub(super) const OUTSIDE: &str = "outside";
+
 /// The physical value with its unit.
 pub(crate) fn physical_text(conversion: &Conversion, stored: RawValue) -> String {
     let text = physical_number(conversion, stored);
+    if text == OUTSIDE {
+        return "outside the table".to_owned();
+    }
     if conversion.unit.is_empty() {
         text
     } else {
@@ -298,7 +312,7 @@ pub(crate) fn physical_text(conversion: &Conversion, stored: RawValue) -> String
 }
 
 /// The physical value. Digits that only come from the calculation are cut, so
-/// that 903 with a factor of 0.1 is 90.3.
+/// that 903 with a factor of 0.1 is 90.3. [`OUTSIDE`] a table is none.
 pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> String {
     if conversion.is_identity() {
         return stored.to_string();
@@ -315,15 +329,17 @@ pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> Stri
     let digits = match stored {
         RawValue::Float32Bits(_) => 6.0,
         // A quotient never ends.
-        _ if conversion.reciprocal => 9.0,
+        _ if !conversion.is_linear() => 9.0,
         _ => 13.0,
     };
     let physical = conversion.to_physical(number);
     let whole = !matches!(stored, RawValue::Float32Bits(_) | RawValue::Float64Bits(_));
-    if conversion.reciprocal && whole {
+    if physical.is_nan() && conversion.table.is_some() {
+        return OUTSIDE.to_owned();
+    }
+    if !conversion.is_linear() && whole {
         // Enough to tell the value from its neighbours.
-        let step = conversion.factor.abs() / (number * number);
-        return cut(physical, step, 1.0).to_string();
+        return cut(physical, conversion.step(number), 1.0).to_string();
     }
     let summand = physical - conversion.offset;
     cut(physical, conversion.offset.abs().max(summand.abs()), digits).to_string()
@@ -333,10 +349,10 @@ pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> Stri
 /// outside the type, which the parser of the type refuses.
 pub(crate) fn stored_text(conversion: &Conversion, kind: ScalarType, physical: f64) -> String {
     let stored = conversion.to_stored(physical);
-    let size = if conversion.reciprocal {
-        stored.abs()
-    } else {
+    let size = if conversion.is_linear() {
         physical.abs().max(conversion.offset.abs()) / conversion.factor.abs()
+    } else {
+        stored.abs()
     };
     let text = match kind {
         #[allow(clippy::cast_possible_truncation)]
@@ -345,11 +361,13 @@ pub(crate) fn stored_text(conversion: &Conversion, kind: ScalarType, physical: f
         // First cut, so that 0.49999999999999994 is not less than a half.
         _ => format!("{:.0}", cut(stored, size, 13.0).round() + 0.0),
     };
-    // A stored 0 has no reciprocal; no type takes this text.
-    if conversion.reciprocal && matches!(text.as_str(), "0" | "-0") {
-        return "inf".to_owned();
+    // A stored 0 has no reciprocal, and a table ends; no type takes this text.
+    let possible = |stored| conversion.to_physical(stored).is_finite();
+    if conversion.is_linear() || text.parse().is_ok_and(possible) {
+        text
+    } else {
+        "inf".to_owned()
     }
-    text
 }
 
 /// Cuts `value` to the digits it can have as a sum with a summand of `size`.
@@ -505,6 +523,7 @@ mod tests {
             factor: 6e7,
             offset: 0.0,
             unit: "rpm".into(),
+            ..Conversion::default()
         };
         let long = ScalarType::Unsigned(Width::Four);
         assert_eq!(formula(&speed), "60000000 / stored value in rpm");
@@ -545,6 +564,52 @@ mod tests {
         assert_eq!(
             refused.as_deref(),
             Some("Beyond the limit 0 of the stored value")
+        );
+    }
+
+    #[test]
+    fn a_table_is_shown_typed_and_limited() {
+        use canexus_core::xcp::scalar::Width;
+        // A sensor, which ends with a flat part.
+        let points = [
+            [100.0, 150.0],
+            [300.0, 20.0],
+            [900.0, -40.0],
+            [950.0, -40.0],
+        ];
+        let sensor = Conversion {
+            table: Some(points.to_vec().try_into().unwrap()),
+            unit: "°C".into(),
+            ..Conversion::default()
+        };
+        let word = ScalarType::Unsigned(Width::Two);
+        assert_eq!(formula(&sensor), "table of 4 points from 150 to -40 in °C");
+        let shown = |stored| physical_text(&sensor, RawValue::Unsigned(stored));
+        assert_eq!(shown(300), "20 °C");
+        assert_eq!(shown(301), "19.9 °C");
+        assert_eq!(shown(920), "-40 °C");
+        assert_eq!(shown(99), "outside the table");
+        assert_eq!(stored_text(&sensor, word, 20.03), "300");
+        // Outside, and more than one stored value.
+        for physical in [150.1, -40.0, -41.0] {
+            for kind in [word, ScalarType::Float32, ScalarType::Float64] {
+                assert!(kind.parse(&stored_text(&sensor, kind, physical)).is_err());
+            }
+        }
+        for stored in 100..900 {
+            let number = physical_number(&sensor, RawValue::Unsigned(stored));
+            let typed = stored_text(&sensor, word, number.parse().unwrap());
+            assert_eq!(typed, stored.to_string(), "{number}");
+        }
+        let limits = Some(Ok(Limits {
+            min: Some(300.0),
+            max: Some(1000.0),
+        }));
+        let refused = |stored| refusal_in(limits, RawValue::Unsigned(stored), Some(&sensor));
+        assert_eq!(refused(299).as_deref(), Some("Above the limit 20 °C"));
+        assert_eq!(
+            refused(1001).as_deref(),
+            Some("Below the limit 1000 of the stored value")
         );
     }
 

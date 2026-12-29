@@ -1,14 +1,22 @@
 # Implementation status
 
+## DEV-025 — Conversion tables (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR opened with this change. Owned scope: Core `xcp/metadata/points.rs`, `metadata::Conversion`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`; `canexus-project` `xcp_conversions.rs`; Studio `conversion_dialog.rs`, `limits.rs`, `array/numbers.rs`. REQ-CAL-011 (partial), DEV-DEC-135.
+- Implemented: a conversion can be a table of points with straight lines between them, typed or pasted in the dialog or taken from the A2L file (`TAB_INTP`) together with the limits. Plots, displays, calibration tables, arrays, recordings and replays use it. Outside the table is no physical value, and values that cannot be told apart are refused.
+- Fixed: the file with the XCP layouts of a recording could grow beyond the size that is read again, which made all of them unusable. A new layout that does not fit is refused instead. Pressing Enter in an array cell without typing leaves the value as it is.
+- Evidence (Linux, local): Clippy; 3606 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a table typed in the dialog, the plot, the value display, the saved project and the recorded table. The replay and the A2L file were only tested by tests. Not checked: a real ECU or A2L file, native Windows use, light theme.
+- Remaining: tables of single values (`TAB_NOINTP`) and general formulas.
+
 ## DEV-025 — A large map follows the operating point (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MERGEBASE`; PR opened with this change. Owned scope: `project_pages/xcp/array/grid.rs`, `array.rs`, `contracts.rs`. REQ-CAL-003, REQ-CAL-009 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR opened with this change. Owned scope: `project_pages/xcp/array/grid.rs`, `array.rs`, `contracts.rs`. REQ-CAL-003, REQ-CAL-009 (partial).
 - Implemented: "View > Follow the operating point" of an XCP Array scrolls to the cells around the point when it moves to others. It does not scroll while a cell is edited, while the mouse is pressed or after the measurement. The setting is personal and off at first.
 - Evidence (Linux, local): Clippy; 3598 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a map with three visible rows followed the load up and down. Not checked: a real ECU, native Windows use, light theme.
 
 ## DEV-025 — Limits of a whole array in its unit (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `342385cf`; PR opened with this change. Owned scope: `project_pages/xcp/array.rs`, `array/numbers.rs`, `array/from_a2l.rs`, `from_a2l.rs`. REQ-CAL-011 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `342385cf`; PR #652, merged as `8aa36803` with 6 of 6 checks passed on `0733a74b`. Owned scope: `project_pages/xcp/array.rs`, `array/numbers.rs`, `array/from_a2l.rs`, `from_a2l.rs`. REQ-CAL-011 (partial).
 - Implemented: the limits of an XCP Array are shown and typed in the unit of its values. The project keeps them as stored values. "From A2L" takes them if the project has none. The limits of a reciprocal conversion stay stored values, because 0 can be between them.
 - Evidence (Linux, local): Clippy; 3597 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: limits from the file, another maximum, a refused value, saving. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
 

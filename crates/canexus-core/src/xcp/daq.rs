@@ -11,7 +11,7 @@ use crate::{can::CanFrame, event::Observed};
 use super::{
     can_host::{Notice, Outcome},
     can_transport::{self, CanEndpoint},
-    metadata::{Conversion, ConversionError, Metadata},
+    metadata::{Conversion, ConversionError},
     scalar::{Codec, CodecError, RawValue},
     AddressGranularity, ByteOrder, ConnectionInfo, State, UnsolicitedKind,
 };
@@ -194,7 +194,7 @@ pub enum Reply {
 
 /// One scalar entry in exact ECU ODT order. Identity is session-local, not
 /// an ELF address; the owner maps it to a stable logical measurement object.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub signal: u64,
     pub codec: Codec,
@@ -211,12 +211,9 @@ impl Entry {
             .and_then(|value| self.codec.exact_number(value))
             .map_err(ValueError::Codec)
             .and_then(|value| {
-                Metadata {
-                    conversion: self.conversion,
-                    ..Metadata::default()
-                }
-                .physical(value)
-                .map_err(ValueError::Conversion)
+                self.conversion
+                    .physical(value)
+                    .map_err(ValueError::Conversion)
             });
         Sample {
             signal: self.signal,
@@ -419,11 +416,7 @@ impl<'a> Decoder<'a> {
                     let bytes = entry.codec.kind().bytes();
                     if bytes > usize::from(resolution.max_entry_size)
                         || !bytes.is_multiple_of(usize::from(resolution.daq_granularity))
-                        || !(Metadata {
-                            conversion: entry.conversion,
-                            ..Metadata::default()
-                        })
-                        .is_valid()
+                        || !entry.conversion.is_valid()
                     {
                         return Err(Error::InvalidEntry);
                     }

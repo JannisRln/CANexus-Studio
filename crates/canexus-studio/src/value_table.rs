@@ -1374,7 +1374,12 @@ fn physical_field(
     };
     let number = |value: RawValue| limits::physical_number(conversion, value);
     let draft = entry.parsed().and_then(Result::ok);
-    let draft = draft.map_or_else(String::new, number);
+    let draft = draft.map_or_else(String::new, |value| {
+        // Not finite outside a table.
+        Some(number(value))
+            .filter(|text| text.parse::<f64>().is_ok())
+            .unwrap_or_default()
+    });
     let hint = row.exact.map_or_else(String::new, number);
     let hover = format!(
         "New value{}. The nearest stored value is entered; it is written only with Write.\n{}",

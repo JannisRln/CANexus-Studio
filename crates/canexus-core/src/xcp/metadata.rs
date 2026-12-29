@@ -4,6 +4,8 @@
 //! module performs no file I/O, path expansion, generation or ECU access.
 //! ELF/DWARF remains authoritative for structural facts.
 
+mod points;
+
 use super::dwarf::{Catalog, Fact, Kind};
 pub use canexus_firmware_debug::pointer::{
     is_plain, pointee, resolve_path, target_types, Opaque, TargetType,
@@ -12,6 +14,7 @@ pub use canexus_firmware_debug::selector::{
     path_text, resolve, resolve_root, Cursor, ResolutionError, Resolved, Step, SymbolKey,
 };
 use canexus_firmware_debug::selector::{text_valid, MAX_NAME};
+pub use points::{Points, PointsError, MAX_POINTS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -71,18 +74,52 @@ struct AliasFile {
     symbols: Vec<AliasRecord>,
 }
 
-/// Physical = raw * scale + offset, or scale / raw + offset. No quantization or write authorization.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+/// Physical = raw * scale + offset, scale / raw + offset, or from a table. No quantization or write authorization.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Conversion {
     Identity {},
     Linear { scale: f64, offset: f64 },
     Reciprocal { scale: f64, offset: f64 },
+    Table { points: Points },
 }
 
 impl Default for Conversion {
     fn default() -> Self {
         Self::Identity {}
+    }
+}
+
+impl Conversion {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Identity {} | Self::Table { .. } => true,
+            Self::Linear { scale, offset } | Self::Reciprocal { scale, offset } => {
+                scale.is_finite() && *scale != 0.0 && offset.is_finite()
+            }
+        }
+    }
+
+    /// Converts a numeric observation. Values without a physical one, such as
+    /// a raw 0 of a reciprocal or one outside a table, are not finite.
+    pub fn physical(&self, raw: f64) -> Result<f64, ConversionError> {
+        if !self.is_valid() {
+            return Err(ConversionError::InvalidMetadata);
+        }
+        if !raw.is_finite() {
+            return Err(ConversionError::NonFinite);
+        }
+        let value = match self {
+            Self::Identity {} => raw,
+            Self::Linear { scale, offset } => raw * scale + offset,
+            Self::Reciprocal { scale, offset } => scale / raw + offset,
+            Self::Table { points } => points.physical(raw),
+        };
+        if !value.is_finite() {
+            return Err(ConversionError::NonFinite);
+        }
+        Ok(value)
     }
 }
 
@@ -260,12 +297,7 @@ impl Metadata {
             && self.min.is_none_or(f64::is_finite)
             && self.max.is_none_or(f64::is_finite)
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
-            && match self.conversion {
-                Conversion::Identity {} => true,
-                Conversion::Linear { scale, offset } | Conversion::Reciprocal { scale, offset } => {
-                    scale.is_finite() && scale != 0.0 && offset.is_finite()
-                }
-            }
+            && self.conversion.is_valid()
     }
 
     /// Converts a numeric observation. Out-of-limit readings remain visible.
@@ -273,19 +305,7 @@ impl Metadata {
         if !self.is_valid() {
             return Err(ConversionError::InvalidMetadata);
         }
-        if !raw.is_finite() {
-            return Err(ConversionError::NonFinite);
-        }
-        let value = match self.conversion {
-            Conversion::Identity {} => raw,
-            Conversion::Linear { scale, offset } => raw * scale + offset,
-            // A raw 0 has no physical value.
-            Conversion::Reciprocal { scale, offset } => scale / raw + offset,
-        };
-        if !value.is_finite() {
-            return Err(ConversionError::NonFinite);
-        }
-        Ok(value)
+        self.conversion.physical(raw)
     }
 
     /// Computes a candidate raw number, after validating physical limits.
@@ -301,10 +321,11 @@ impl Metadata {
         {
             return Err(ConversionError::OutsidePhysicalLimits);
         }
-        let value = match self.conversion {
+        let value = match &self.conversion {
             Conversion::Identity {} => physical,
             Conversion::Linear { scale, offset } => (physical - offset) / scale,
             Conversion::Reciprocal { scale, offset } => scale / (physical - offset),
+            Conversion::Table { points } => points.stored(physical),
         };
         if !value.is_finite() {
             return Err(ConversionError::NonFinite);

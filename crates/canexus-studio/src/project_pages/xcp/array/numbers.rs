@@ -109,10 +109,11 @@ impl Numbers {
     }
 
     /// The conversion of limits that are shown or typed. Between two limits of
-    /// a reciprocal can be 0, so its limits stay stored values.
+    /// a reciprocal can be 0, and limits can be outside a table, so both keep
+    /// stored values.
     fn limit_conversion(&self) -> Option<&Conversion> {
         self.conversion()
-            .filter(|conversion| !conversion.reciprocal)
+            .filter(|conversion| conversion.is_linear())
     }
 
     /// What typed limits are in, in words.
@@ -199,16 +200,22 @@ impl Numbers {
 
     pub(super) fn with_unit(&self, value: RawValue) -> String {
         let text = self.text(value);
-        if self.unit.is_empty() {
+        if text == limits::OUTSIDE {
+            "outside the table".to_owned()
+        } else if self.unit.is_empty() {
             text
         } else {
             format!("{text} {}", self.unit)
         }
     }
 
-    /// Text that gives the same stored value if it is typed again.
+    /// Text that gives the same stored value if it is typed again, unless
+    /// others of a table share it. Empty outside a table.
     pub(super) fn exact(&self, value: RawValue) -> String {
         let text = self.text(value);
+        if text == limits::OUTSIDE {
+            return String::new();
+        }
         match self.conversion() {
             Some(conversion) if self.parse(&text) != Ok(value) => {
                 conversion.to_physical(values::number(value)).to_string()
@@ -237,6 +244,9 @@ impl Numbers {
     /// Characters a cell has room for.
     pub(super) fn width(&self) -> usize {
         const MAX: usize = 11;
+        if self.conversion().is_some_and(|c| c.table.is_some()) {
+            return limits::OUTSIDE.len() + 1;
+        }
         let Some((min, max)) = self.kind.integer_range().filter(|_| self.converts) else {
             return values::width(self.kind, self.hex);
         };
@@ -285,12 +295,15 @@ impl Numbers {
         let stored = current.ok_or("read the values first")?;
         let operand = decimal(operand)?;
         let now = conversion.to_physical(values::number(stored));
+        if now.is_nan() {
+            return Err("the value is outside the table".into());
+        }
         if operation == Operation::Multiply {
             return self.nearest(conversion, now * operand);
         }
         let new = self.nearest(conversion, now + operand)?;
         if new == stored && operand != 0.0 {
-            if conversion.reciprocal {
+            if !conversion.is_linear() {
                 return Err("less than half a step of the stored value".into());
             }
             return Err(format!(
@@ -308,6 +321,16 @@ impl Numbers {
         }
         let text = limits::stored_text(conversion, self.kind, physical);
         self.kind.parse(&text).map_err(|error| {
+            if let Some(table) = &conversion.table {
+                let mut ends = table.ends().map(|end| end[1]);
+                ends.sort_by(f64::total_cmp);
+                let [min, max] = ends;
+                return if (min..=max).contains(&physical) {
+                    "no single stored value of this type has it".into()
+                } else {
+                    format!("the table goes from {min} to {max}{}", self.suffix())
+                };
+            }
             let Some((min, max)) = self.kind.integer_range() else {
                 return values::parse_problem(error, self.kind);
             };
@@ -335,10 +358,10 @@ impl Numbers {
     }
 }
 
-/// Decimals of the step and the offset; `None` for more than 4 and for a
-/// reciprocal, which has no step.
+/// Decimals of the step and the offset; `None` for more than 4 and without a
+/// step.
 fn decimals(conversion: &Conversion) -> Option<usize> {
-    if conversion.reciprocal {
+    if !conversion.is_linear() {
         return None;
     }
     [conversion.factor, conversion.offset]
@@ -504,6 +527,36 @@ mod tests {
             assert_eq!(shown.parse(&shown.exact(value(stored))), Ok(value(stored)));
         }
         assert_eq!(shown.width(), "0.915541".len());
+    }
+
+    #[test]
+    fn a_table_has_an_end_and_flat_parts() {
+        use Operation::{Add, Multiply};
+        let shown = numbers(
+            ScalarType::Unsigned(Width::Two),
+            "[metadata.map]\ntable = [[10, 150], [110, 50], [200, 50]]\nunit = \"°C\"\n",
+        );
+        let value = RawValue::Unsigned;
+        assert_eq!(shown.with_unit(value(20)), "140 °C");
+        assert_eq!(shown.with_unit(value(9)), "outside the table");
+        assert_eq!(shown.text(value(9)), "outside");
+        assert_eq!(shown.number(value(9)), None);
+        assert_eq!(shown.exact(value(9)), "");
+        assert_eq!(shown.fitted(value(201), shown.width()), "outside");
+        assert_eq!(shown.parse("140.4"), Ok(value(20)));
+        let outside = Err("the table goes from 50 to 150 °C".to_owned());
+        assert_eq!(shown.parse("151"), outside);
+        assert_eq!(shown.parse("0"), outside);
+        let shared = Err("no single stored value of this type has it".to_owned());
+        assert_eq!(shown.parse("50"), shared);
+        let run =
+            |stored, operation, operand| shown.calculate(operation, operand, Some(value(stored)));
+        assert_eq!(run(20, Multiply, "0.5"), Ok(value(90)));
+        assert_eq!(run(20, Add, "10"), Ok(value(10)));
+        assert_eq!(run(20, Add, "11"), outside);
+        let none = Err("the value is outside the table".to_owned());
+        assert_eq!(run(9, Add, "1"), none);
+        assert_eq!(shown.describe_limits().as_deref(), Some("In stored values"));
     }
 
     #[test]
