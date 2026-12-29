@@ -419,6 +419,8 @@ pub(super) struct Facts {
     /// Paths of the arrays with the points of the columns and rows. `Err`:
     /// different ones for one variable.
     pub(super) axes: Result<[Option<String>; 2], ()>,
+    /// Measured variables that choose the place on the axes.
+    pub(super) inputs: Result<[Option<String>; 2], ()>,
 }
 
 /// The facts by the path a variable has here. Those of a parameter count more
@@ -433,10 +435,11 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
             .as_ref()
             .map(|texts| texts.iter().cloned().collect());
         let texts = Ok(texts.filter(xcp_labels::valid));
-        let axes = Ok(parameter
-            .axes
-            .each_ref()
-            .map(|axis| axis.as_deref().map(subscripts)));
+        let paths = |names: &[Option<String>; 2]| {
+            Ok(names.each_ref().map(|name| name.as_deref().map(subscripts)))
+        };
+        let axes = paths(&parameter.axes);
+        let inputs = paths(&parameter.inputs);
         match found.entry(path) {
             Entry::Vacant(entry) => {
                 entry.insert(Facts {
@@ -445,6 +448,7 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                     scale,
                     texts,
                     axes,
+                    inputs,
                 });
             }
             Entry::Occupied(mut entry) => {
@@ -463,6 +467,9 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                 }
                 if known.axes != axes {
                     known.axes = Err(());
+                }
+                if known.inputs != inputs {
+                    known.inputs = Err(());
                 }
             }
         }
@@ -534,6 +541,7 @@ pub(super) mod tests {
                 unit: if name == "y" { "V" } else { "A" }.into(),
             }),
             axes: [Some(format!("{name}._1_")), None],
+            inputs: [None, None],
         }
     }
 

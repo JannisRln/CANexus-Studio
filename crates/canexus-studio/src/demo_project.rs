@@ -68,7 +68,7 @@ pub(crate) const FILES: [(&str, &[u8]); 14] = [
 /// Version of the bundled demo content. A new version uses a new folder, so
 /// an older demo (with edits the user may want to keep) is never overwritten
 /// and never mixed with firmware the simulated ECU no longer serves.
-const DEMO_VERSION: u32 = 15;
+const DEMO_VERSION: u32 = 16;
 
 /// Default location: `<state dir>/demo-project-v<version>`.
 pub(crate) fn default_dir() -> Option<PathBuf> {

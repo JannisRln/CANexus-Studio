@@ -107,6 +107,8 @@ const XCP_ARRAY: &[Setting<'static>] = &[
     Setting::project("column_axis", Shape::Atomic, "Axes"),
     Setting::project("array", Shape::Atomic, "Array"),
     Setting::project("row_axis", Shape::Atomic, "Axes"),
+    Setting::project("column_input", Shape::Atomic, "Operating point"),
+    Setting::project("row_input", Shape::Atomic, "Operating point"),
     Setting::project("live", Shape::Value, "Periodic reading"),
     Setting::personal("columns", "Values per row"),
     Setting::personal("hex", "Number format"),

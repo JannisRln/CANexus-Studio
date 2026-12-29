@@ -3,12 +3,14 @@
 //! Values, new values and transfers belong to the array and live in
 //! [`super::blocks`]; the project stores only what is shown and how. Rows and
 //! columns follow the declaration in the firmware. Nothing is inferred about
-//! axes or units (REQ-XCP-UX-009); the user chooses the [axes].
+//! axes or units (REQ-XCP-UX-009); the user chooses the [axes] and the inputs
+//! of the operating [point].
 
 mod axes;
 mod from_a2l;
 mod grid;
 mod numbers;
+mod point;
 mod sets;
 mod values;
 
@@ -40,7 +42,7 @@ use super::{
     measure::ShownArray,
     parameter_sets::Cells,
     variable_search::{searchable_ecus, VariableSearch},
-    Selection,
+    Routes, Selection, SignalPlace,
 };
 use crate::{
     parameter_set_menu::{Chooser, Current},
@@ -48,11 +50,14 @@ use crate::{
     send_engine::xcp::WriteState,
     toolbar_icons::ToolbarIcon,
     value_table::limit_field,
+    Panel,
 };
 use axes::Axis;
 use from_a2l::{Outcome, Transfer};
 use grid::{Content, Grid, Shape};
 use numbers::Numbers;
+use point::Point;
+pub(crate) use point::{set_input_values, ArrayInput, InputValue};
 use values::Operation;
 
 /// A wider chart only flattens the curve.
@@ -71,11 +76,17 @@ struct Settings {
     /// other axis behind it, so that Git merges changes of both.
     #[serde(skip_serializing_if = "Option::is_none")]
     column_axis: Option<Selection>,
+    /// Measured variable that chooses the column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_input: Option<Selection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     array: Option<Selection>,
     /// Array with the points of the rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     row_axis: Option<Selection>,
+    /// Measured variable that chooses the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_input: Option<Selection>,
     /// Values per row; 0 follows the array.
     #[serde(skip_serializing_if = "is_default")]
     columns: u32,
@@ -134,6 +145,15 @@ enum Role {
     Array,
     Columns,
     Rows,
+    /// The measured variable that chooses the column or the row.
+    ColumnInput,
+    RowInput,
+}
+
+impl Role {
+    const fn is_input(self) -> bool {
+        matches!(self, Self::ColumnInput | Self::RowInput)
+    }
 }
 
 /// Number of points the column and the row axis need. `None` where an axis
@@ -174,6 +194,33 @@ impl ArrayView {
             .collect()
     }
 
+    /// The measured variables of the operating point, with their signals.
+    pub(crate) fn inputs(
+        &self,
+        place: &SignalPlace,
+        panel: Option<Panel>,
+        routes: &Routes,
+    ) -> Vec<ArrayInput> {
+        let settings = &self.settings;
+        // An input without its axis has no place.
+        [
+            (&settings.column_axis, &settings.column_input),
+            (&settings.row_axis, &settings.row_input),
+        ]
+        .into_iter()
+        .filter(|(axis, _)| settings.array.is_some() && axis.is_some())
+        .filter_map(|(_, input)| {
+            let selection = input.clone()?;
+            Some(ArrayInput {
+                place: place.clone(),
+                panel,
+                key: routes.signal(&selection)?,
+                selection,
+            })
+        })
+        .collect()
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, project: &ProjectUi) {
         let runtime = Rc::clone(&self.runtime);
         let mut runtime = runtime.borrow_mut();
@@ -187,6 +234,8 @@ impl ArrayView {
                         if self.settings.array.as_ref() != Some(&array) {
                             self.settings.column_axis = None;
                             self.settings.row_axis = None;
+                            self.settings.column_input = None;
+                            self.settings.row_input = None;
                             runtime.transfer = None;
                             runtime.transferred = None;
                         }
@@ -195,6 +244,8 @@ impl ArrayView {
                     }
                     Role::Columns => self.settings.column_axis = Some(array),
                     Role::Rows => self.settings.row_axis = Some(array),
+                    Role::ColumnInput => self.settings.column_input = Some(array),
+                    Role::RowInput => self.settings.row_input = Some(array),
                 }
                 runtime.picker = None;
             } else if !open {
@@ -309,6 +360,10 @@ impl ArrayView {
             ]
         }
         .map(|(axis, count)| Some(Axis::load(axis.as_ref()?, key, count?, read_axes)));
+        let point = Point::load([
+            (columns.as_ref(), self.settings.column_input.as_ref()),
+            (rows.as_ref(), self.settings.row_input.as_ref()),
+        ]);
         let content = Content {
             shape,
             dimensions: info.dimensions(),
@@ -320,6 +375,7 @@ impl ArrayView {
             reference: reference.as_deref(),
             columns: columns.as_ref(),
             rows: rows.as_ref(),
+            point: point.as_ref(),
         };
         if content.writable {
             operations(ui, runtime, &content, block);
@@ -346,7 +402,7 @@ impl ArrayView {
             block,
             self.settings.live,
         );
-        axis_line(ui, &content);
+        axis_line(ui, &content, block);
         if let Some((kind, text)) = &runtime.transferred {
             // Success shows in the headers.
             if *kind != StatusKind::Success {
@@ -363,6 +419,8 @@ impl ArrayView {
                 Role::Array => continue,
                 Role::Columns => &mut self.settings.column_axis,
                 Role::Rows => &mut self.settings.row_axis,
+                Role::ColumnInput => &mut self.settings.column_input,
+                Role::RowInput => &mut self.settings.row_input,
             };
             place.get_or_insert(axis);
         }
@@ -383,6 +441,8 @@ impl ArrayView {
         let empty: Vec<_> = [
             (Role::Columns, self.settings.column_axis.is_none()),
             (Role::Rows, rows && self.settings.row_axis.is_none()),
+            (Role::ColumnInput, self.settings.column_input.is_none()),
+            (Role::RowInput, rows && self.settings.row_input.is_none()),
         ]
         .into_iter()
         .filter_map(|(role, empty)| empty.then_some(role))
@@ -412,8 +472,10 @@ impl ArrayView {
             })
             .inner;
         if button
-            .on_hover_text("Take missing axes and the units of the axes and values from the A2L file of the ECU")
-            .on_disabled_hover_text("The axes and the unit of the values are set")
+            .on_hover_text(
+                "Take missing axes, their inputs and the units from the A2L file of the ECU",
+            )
+            .on_disabled_hover_text("The axes, their inputs and the unit of the values are set")
             .clicked()
         {
             runtime.transferred = None;
@@ -545,14 +607,21 @@ impl ArrayView {
             [] => return None,
         };
         let mut chosen = None;
-        for (role, label, count, axis) in [
+        for ([role, input_role], label, count, axis, input) in [
             (
-                Role::Columns,
+                [Role::Columns, Role::ColumnInput],
                 "Columns",
                 Some(columns),
                 &mut self.settings.column_axis,
+                &mut self.settings.column_input,
             ),
-            (Role::Rows, "Rows", rows, &mut self.settings.row_axis),
+            (
+                [Role::Rows, Role::RowInput],
+                "Rows",
+                rows,
+                &mut self.settings.row_axis,
+                &mut self.settings.row_input,
+            ),
         ] {
             let Some(count) = count else {
                 continue;
@@ -585,6 +654,36 @@ impl ArrayView {
                     .clicked()
                 {
                     *axis = None;
+                }
+            });
+            if axis.is_none() {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Input");
+                let name = input
+                    .as_ref()
+                    .map_or_else(|| "Choose signal…".to_owned(), Selection::label);
+                let button = ds::button(ui, ButtonKind::Secondary, &name, true).on_hover_text(
+                    "Choose the variable the ECU looks up on this axis. It is measured and shows the operating point.",
+                );
+                button
+                    .clone()
+                    .accessible_name(format!("Input of the {label} axis: {name}"));
+                if button.clicked() {
+                    chosen = Some(input_role);
+                }
+                if input.is_some()
+                    && ds::bare_icon_button(
+                        ui,
+                        ToolbarIcon::Close,
+                        &format!("No input of the {label} axis"),
+                        true,
+                    )
+                    .on_hover_text("Do not show an operating point")
+                    .clicked()
+                {
+                    *input = None;
                 }
             });
         }
@@ -895,7 +994,7 @@ fn footer(
 }
 
 /// Names of the axes and why one is not used.
-fn axis_line(ui: &mut egui::Ui, content: &Content<'_>) {
+fn axis_line(ui: &mut egui::Ui, content: &Content<'_>, block: &Block) {
     if content.columns.is_none() && content.rows.is_none() {
         return;
     }
@@ -914,6 +1013,21 @@ fn axis_line(ui: &mut egui::Ui, content: &Content<'_>) {
                 }
                 (None, None) => {
                     ui.weak(format!("{label}: {} · not read yet", axis.name));
+                }
+            }
+        }
+        if let Some(point) = content.point {
+            ui.separator();
+            if let Some(value) = point.value(content, block) {
+                ui.label(format!("≈ {value}")).on_hover_text(
+                    "Value at the operating point, linear between the values of the ECU. The ECU may calculate it in another way.",
+                );
+            }
+            for input in [&point.columns, &point.rows].into_iter().flatten() {
+                if input.problem {
+                    ds::status(ui, StatusKind::Warning, &input.text);
+                } else {
+                    ui.weak(&input.text);
                 }
             }
         }
@@ -1191,6 +1305,20 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
         line(&held, tokens.outline);
     }
     line(&shown, tokens.primary);
+    if let Some(at) = content
+        .point
+        .and_then(|point| point.columns.as_ref()?.at)
+        .filter(|_| indices.len() > 1)
+    {
+        let before = (at as usize).min(indices.len() - 2);
+        let from = x(before);
+        let at = from + (x(before + 1) - from) * (at - before as f32);
+        let color = point_color(&tokens, content);
+        painter.line_segment(
+            [egui::pos2(at, plot.top()), egui::pos2(at, plot.bottom())],
+            egui::Stroke::new(2.0, color),
+        );
+    }
     let dot = |at: usize, index: &u32| {
         if let Some(value) = shown(index) {
             let center = point(at, value);
@@ -1237,6 +1365,15 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
     clicked.then_some(index)
 }
 
+/// Color of the operating point; paler for values that are not current.
+fn point_color(tokens: &ThemeTokens, content: &Content<'_>) -> egui::Color32 {
+    if content.point.is_some_and(|point| point.current) {
+        tokens.tertiary
+    } else {
+        tokens.outline
+    }
+}
+
 /// Search for the array to show.
 #[derive(Debug)]
 struct Picker {
@@ -1249,7 +1386,11 @@ struct Picker {
 impl Picker {
     fn new(project: &ProjectUi, ecu: Option<String>, role: Role) -> Self {
         let ecus = searchable_ecus(project);
-        let mut search = VariableSearch::for_aggregates();
+        let mut search = if role.is_input() {
+            VariableSearch::default()
+        } else {
+            VariableSearch::for_aggregates()
+        };
         search.set_ecu(
             ecu.filter(|id| ecus.iter().any(|known| known.id == *id))
                 .or_else(|| Some(ecus.first()?.id.clone())),
@@ -1277,6 +1418,8 @@ impl Picker {
             Role::Array => "Choose array",
             Role::Columns => "Choose axis of the columns",
             Role::Rows => "Choose axis of the rows",
+            Role::ColumnInput => "Choose input of the column axis",
+            Role::RowInput => "Choose input of the row axis",
         })
         .id(id)
         .open(&mut open)
@@ -1323,10 +1466,18 @@ impl Picker {
         }
         let response = ui.add(
             ds::line_edit(&mut self.query)
-                .hint_text("Name or path of an array or structure")
+                .hint_text(if self.role.is_input() {
+                    "Name or path of a variable"
+                } else {
+                    "Name or path of an array or structure"
+                })
                 .desired_width(f32::INFINITY),
         );
-        response.clone().accessible_name("Search arrays");
+        response.clone().accessible_name(if self.role.is_input() {
+            "Search variables"
+        } else {
+            "Search arrays"
+        });
         if std::mem::take(&mut self.focus) {
             response.request_focus();
         }
@@ -1339,10 +1490,24 @@ impl Picker {
                 ui.label("Searching the firmware…");
             });
         }
-        let found = self.search.aggregates();
+        let found = if self.role.is_input() {
+            self.search.values()
+        } else {
+            let arrays = self.search.aggregates().into_iter();
+            arrays
+                .map(|(path, ty, selection)| (path, ty, selection.map_err(str::to_owned)))
+                .collect()
+        };
         if found.is_empty() {
             if !self.search.busy() && self.search.message.is_none() {
-                ds::empty_state(ui, "No arrays or structures match.");
+                ds::empty_state(
+                    ui,
+                    match self.role {
+                        role if !role.is_input() => "No arrays or structures match.",
+                        _ if self.query.trim().is_empty() => "Type a part of the name.",
+                        _ => "No variables match.",
+                    },
+                );
             }
             return None;
         }
@@ -1360,9 +1525,13 @@ impl Picker {
             .show(ui, |ui| {
                 for (path, ty, selection) in found {
                     ui.horizontal(|ui| {
-                        let button =
-                            ds::button(ui, ButtonKind::Secondary, "Show", selection.is_ok());
-                        button.clone().accessible_name(format!("Show {path}"));
+                        let verb = if self.role == Role::Array {
+                            "Show"
+                        } else {
+                            "Use"
+                        };
+                        let button = ds::button(ui, ButtonKind::Secondary, verb, selection.is_ok());
+                        button.clone().accessible_name(format!("{verb} {path}"));
                         match selection {
                             Ok(selection) => {
                                 if button.clicked() {
@@ -1387,6 +1556,7 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_pages::xcp::variable_search::tests::open_demo;
 
     #[test]
     fn colored_cells_stay_readable_in_both_themes() {
@@ -1476,5 +1646,40 @@ mod tests {
             "1 value written · verified"
         );
         assert_eq!(describe(&info), "unsigned 16 bit, 8 values");
+    }
+
+    #[test]
+    fn inputs_are_measured_while_their_axis_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = open_demo(dir.path());
+        let routes = Routes::load(&project, &egui::Context::default());
+        let variable = |root: &str| Selection {
+            root: root.into(),
+            unit: "demo_ecu.c".into(),
+            ecu: Some("demo_ecu".into()),
+            ..Selection::default()
+        };
+        let place = SignalPlace {
+            title: "Map".into(),
+            page: None,
+            panel: None,
+        };
+        let mut view = ArrayView::default();
+        view.settings.array = Some(variable("cal_ignition_map_ddeg"));
+        view.settings.column_input = Some(variable("vehicle_speed_kmh"));
+        view.settings.row_input = Some(variable("battery_voltage_v"));
+        let names = |view: &ArrayView| -> Vec<String> {
+            let inputs = view.inputs(&place, None, &routes);
+            let names = inputs.iter().map(|input| input.key.name().to_owned());
+            names.collect()
+        };
+        assert!(names(&view).is_empty());
+        view.settings.column_axis = Some(variable("cal_speed_axis_rpm"));
+        assert_eq!(names(&view), ["vehicle_speed_kmh"]);
+        view.settings.row_axis = Some(variable("cal_load_axis_pct"));
+        assert_eq!(names(&view), ["vehicle_speed_kmh", "battery_voltage_v"]);
+        // An ECU that is not in the project cannot be measured.
+        view.settings.row_input.as_mut().unwrap().ecu = Some("other".into());
+        assert_eq!(names(&view), ["vehicle_speed_kmh"]);
     }
 }

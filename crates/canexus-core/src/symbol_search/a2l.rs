@@ -105,6 +105,9 @@ pub struct Parameter {
     /// or map with common axes. Columns and rows are those of the declaration
     /// `map[rows][columns]`.
     pub axes: [Option<String>; 2],
+    /// Measured variables that choose the place on these axes, in the same
+    /// order.
+    pub inputs: [Option<String>; 2],
 }
 
 /// Facts the Studio takes from one A2L file.
@@ -307,18 +310,24 @@ fn parameter(
         scale: scale(module, &values),
         texts,
         axes: [None, None],
+        inputs: [None, None],
     }
 }
 
 impl Parameter {
-    fn with_axes(self, axes: [Option<String>; 2]) -> Self {
-        Self { axes, ..self }
+    fn with_axes(self, [axes, inputs]: [[Option<String>; 2]; 2]) -> Self {
+        Self {
+            axes,
+            inputs,
+            ..self
+        }
     }
 }
 
-/// The variables of the common axes, for the columns and rows of the array.
-fn axes(module: &Module, item: &Characteristic) -> [Option<String>; 2] {
-    let variable = |axis: Option<&AxisDescr>| {
+/// The variables of the common axes and the input quantities of all axes, for
+/// the columns and rows of the array.
+fn axes(module: &Module, item: &Characteristic) -> [[Option<String>; 2]; 2] {
+    let points = |axis: Option<&AxisDescr>| {
         let axis = axis.filter(|axis| axis.attribute == AxisDescrAttribute::ComAxis)?;
         let points = module
             .axis_pts
@@ -330,10 +339,31 @@ fn axes(module: &Module, item: &Characteristic) -> [Option<String>; 2] {
                 .to_owned()
         })
     };
-    let x = || variable(item.axis_descr.first());
-    let y = || variable(item.axis_descr.get(1));
+    let input = |axis: Option<&AxisDescr>| {
+        let input = module.measurement.get(&axis?.input_quantity)?;
+        // A symbol that is not the whole variable has no name here.
+        match &input.symbol_link {
+            Some(link) => start_of(Some(link)).map(str::to_owned),
+            None => Some(input.get_name().to_owned()),
+        }
+    };
+    let (first, second) = (item.axis_descr.first(), item.axis_descr.get(1));
+    let ordered = |[x, y]: [Option<String>; 2]| ordered(module, item, x, y);
+    [
+        ordered([points(first), points(second)]),
+        ordered([input(first), input(second)]),
+    ]
+}
+
+/// The facts of the x and the y axis for the columns and rows of the array.
+fn ordered(
+    module: &Module,
+    item: &Characteristic,
+    x: Option<String>,
+    y: Option<String>,
+) -> [Option<String>; 2] {
     match item.characteristic_type {
-        CharacteristicType::Curve => [x(), None],
+        CharacteristicType::Curve => [x, None],
         CharacteristicType::Map => {
             let order = module
                 .record_layout
@@ -342,9 +372,9 @@ fn axes(module: &Module, item: &Characteristic) -> [Option<String>; 2] {
                 .map(|values| values.index_mode);
             match order {
                 // The next value is that of the next x.
-                Some(IndexMode::RowDir) => [x(), y()],
+                Some(IndexMode::RowDir) => [x, y],
                 // The next value is that of the next y.
-                Some(IndexMode::ColumnDir) => [y(), x()],
+                Some(IndexMode::ColumnDir) => [y, x],
                 _ => [None, None],
             }
         }
@@ -773,6 +803,8 @@ mod tests {
     /begin AXIS_PTS load "" 0 NO_INPUT_QUANTITY a 0 NO_COMPU_METHOD 6 0 100 /end AXIS_PTS
     /begin AXIS_PTS steps "" 0 NO_INPUT_QUANTITY a 0 NO_COMPU_METHOD 6 0 100
       DEPOSIT DIFFERENCE /end AXIS_PTS
+    /begin MEASUREMENT in_n "" UWORD NO_COMPU_METHOD 0 0 0 9 SYMBOL_LINK "engine.speed" 0 /end MEASUREMENT
+    /begin MEASUREMENT in_load "" UBYTE NO_COMPU_METHOD 0 0 0 9 /end MEASUREMENT
     MAPS
   /end MODULE
 /end PROJECT
@@ -785,7 +817,7 @@ mod tests {
                          FIX_AXIS_PAR 0 1 6 /end AXIS_DESCR\n"
                         .to_owned(),
                     name => format!(
-                        "/begin AXIS_DESCR COM_AXIS q NO_COMPU_METHOD 6 0 9 \
+                        "/begin AXIS_DESCR COM_AXIS in_{name} NO_COMPU_METHOD 6 0 9 \
                          AXIS_PTS_REF {name} /end AXIS_DESCR\n"
                     ),
                 })
@@ -832,8 +864,20 @@ mod tests {
                 ("n", None, None),
                 ("load", None, None),
                 ("steps", None, None),
+                ("in_n", None, None),
+                ("in_load", None, None),
             ]
         );
+        // The inputs are ordered like the axes; the others are unknown.
+        let input = |at: usize| {
+            let [columns, rows] = &parameters[at].inputs;
+            (columns.as_deref(), rows.as_deref())
+        };
+        assert_eq!(input(0), (Some("engine.speed"), Some("in_load")));
+        assert_eq!(input(1), (Some("in_load"), Some("engine.speed")));
+        assert_eq!(input(2), (None, None));
+        assert_eq!(input(4), (Some("in_load"), None));
+        assert_eq!(input(6), (None, None));
         // An axis has limits and a conversion like a parameter.
         assert_eq!(parameters[9].limits, Ok((0.0, 32_000.0)));
         assert_eq!(parameters[9].symbol.as_deref(), speed);

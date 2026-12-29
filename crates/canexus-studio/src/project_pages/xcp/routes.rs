@@ -8,12 +8,14 @@
 
 use std::cell::RefCell;
 
-use canexus_core::{can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey};
+use canexus_core::{
+    can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey, xcp::sessions::EcuKey,
+};
 use canexus_project::xcp_ecu::{self, EcuDefinition};
 
 use eframe::egui;
 
-use super::{address_names, LoadedProject};
+use super::{address_names, LoadedProject, Selection};
 use crate::{project_ui::ProjectUi, xcp_names::XcpNames};
 
 /// CAN route of an ECU on the desktop's channels.
@@ -116,6 +118,20 @@ impl Routes {
         &self.names
     }
 
+    /// Where a variable of the current firmware is measured.
+    pub(super) fn signal(&self, selection: &Selection) -> Option<XcpSignalKey> {
+        let ecu = selection.ecu.as_deref()?;
+        let (_, elf, route) = self.ecus.iter().find(|(id, ..)| id == ecu)?;
+        XcpSignalKey::new(
+            elf.clone(),
+            Some(EcuKey::new(ecu).ok()?),
+            route.channel,
+            route.master,
+            route.slave,
+            selection.key(),
+        )
+    }
+
     /// The identity `key` should have now, if it differs.
     pub(crate) fn follow(&self, key: &XcpSignalKey) -> Option<XcpSignalKey> {
         let ecu = key.ecu()?;
@@ -138,7 +154,7 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canexus_core::xcp::{metadata::SymbolKey, sessions::EcuKey};
+    use canexus_core::xcp::metadata::SymbolKey;
 
     fn key(elf: &str, channel: u32, extended: bool) -> XcpSignalKey {
         let id = |raw: u16| {

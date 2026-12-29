@@ -45,7 +45,7 @@ use crate::{
     measurement::{
         frame_source::{FrameSource, FrameSources, MAX_FRAME_SIGNALS, MAX_FRAME_SOURCES},
         history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
-        xcp::{XcpAcquisition, XcpBatch},
+        xcp::{XcpAcquisition, XcpBatch, XcpSignalKey},
         MeasurementKey, MeasurementObjectKey as SignalKey, MeasurementObservation,
         MeasurementReading, MeasurementSample, MeasurementScalar, MeasurementSessionId,
         MeasurementSourceId, ReplaySessionId, SampleProvenance,
@@ -598,6 +598,14 @@ impl StoreState {
     #[must_use]
     pub fn series(&self) -> &[Series] {
         &self.series
+    }
+
+    /// Unit of a signal in the current ECU measurement.
+    #[must_use]
+    pub fn xcp_unit(&self, key: &XcpSignalKey) -> Option<&str> {
+        let descriptors = self.xcp.as_ref()?.descriptors();
+        let descriptor = descriptors.iter().find(|found| found.key == *key)?;
+        Some(&descriptor.unit)
     }
 
     /// Metadata from the existing verified XCP acquisition, never inferred

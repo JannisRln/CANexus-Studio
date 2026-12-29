@@ -1,8 +1,18 @@
 # Implementation status
 
+## DEV-025 — Operating point in curves and maps (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea486859`; PR opened with this change. Owned scope: `project_pages/xcp/array/point.rs` (new), `array.rs`, `array/axes.rs`, `array/grid.rs`, `array/from_a2l.rs`, `variable_search.rs`, `routes.rs`, `symbol_search/a2l.rs`, `signals.rs` (inputs), `demo-project-v16`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-126.
+- Implemented: each axis of an XCP Array can have a measured variable as input. Marks at the headers and a ring show the operating point in the grid and a line shows it in the chart, with the value between the points. "From A2L" takes the inputs the file names.
+- The inputs are measured with the shown signals, also if no display has them. After the measurement the last point stays in a pale color.
+- The ignition map of the demo has engine speed and throttle position as inputs. The demo project gets a new folder.
+- Fixed on the way: if the measurement was stopped while a recording ran, the recording was complete but had no `xcp-daq-contexts.jsonl`, so its replay had no XCP values. The capture cleared the contexts before the window finished the recording. The recording now keeps those of its capture (`recording_controller.rs`, DEV-044, REQ-MEAS-028). Recordings that were saved without them stay without XCP values.
+- Evidence (Linux, local): Clippy; 3587 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: map with both inputs, one input, chart, removing and choosing an input, an input in another unit, stopping the measurement, and a curve whose axis, input and unit came from a small A2L file. Also a replay of a recording. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: scrolling a large map to the point, curves and maps stored together with their axes, fixed axes.
+
 ## DEV-025 — Texts instead of numbers for measured variables (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bf4ad398`; PR opened with this change. Owned scope: `canexus-project` `xcp_labels.rs` (new), `symbol_search/a2l.rs`, `measurement/xcp_replay.rs`, `project_pages/xcp/from_a2l.rs`, `limits.rs`, `dynamic.rs`, `measure.rs`, `conversion_dialog.rs`, `value_table.rs`, `demo-project-v15`. REQ-CAL-011 (partial), DEV-DEC-125.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `bf4ad398`; PR #648, merged as `ea486859` with 10 of 10 checks passed on `18b879f8`. Owned scope: `canexus-project` `xcp_labels.rs` (new), `symbol_search/a2l.rs`, `measurement/xcp_replay.rs`, `project_pages/xcp/from_a2l.rs`, `limits.rs`, `dynamic.rs`, `measure.rs`, `conversion_dialog.rs`, `value_table.rs`, `demo-project-v15`. REQ-CAL-011 (partial), DEV-DEC-125.
 - Implemented: a variable can have texts for its stored values. "From A2L" takes them from the tables of the file, and the dialog "Unit, conversion, texts…" edits them. Value displays, plots and scripts use them; without them the names of the firmware stay.
 - The Calibration Table offers the texts beside the new value. Choosing one enters its value, which is written only with Write. Values outside the limits or the type cannot be chosen.
 - "From A2L" is now also in the Numeric Display and knows the measurements of the file, not only its parameters. There it takes no limits.

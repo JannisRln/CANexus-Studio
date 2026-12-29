@@ -141,6 +141,25 @@ impl Axis {
             .unwrap_or(0)
     }
 
+    /// Where `value` is: the point before it and the share of the way to the
+    /// next one. Beyond the ends it is at the end, and the second is `true`.
+    pub(super) fn locate(&self, value: f64) -> Option<(f32, bool)> {
+        let (first, last) = (*self.points.first()?, *self.points.last()?);
+        if !self.rising() || !value.is_finite() {
+            return None;
+        }
+        if value <= first {
+            return Some((0.0, value < first));
+        }
+        if value >= last {
+            return Some(((self.points.len() - 1) as f32, value > last));
+        }
+        let next = self.points.partition_point(|point| *point <= value);
+        let (from, to) = (self.points[next - 1], self.points[next]);
+        let share = (value / 2.0 - from / 2.0) / (to / 2.0 - from / 2.0);
+        Some(((next - 1) as f32 + share as f32, false))
+    }
+
     /// Place of each point, 0 to 1. `None` if the points do not rise.
     pub(super) fn places(&self) -> Option<Vec<f32>> {
         let (first, last) = (*self.points.first()?, *self.points.last()?);
@@ -156,11 +175,11 @@ impl Axis {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::project_pages::xcp::blocks::tests::{block, key, prepared};
 
-    fn axis(values: &[i64], count: u32) -> Axis {
+    pub(in super::super) fn axis(values: &[i64], count: u32) -> Axis {
         let key = key("cal_boost_curve_hpa");
         let block = block(
             Some(prepared("cal_boost_curve_hpa")),

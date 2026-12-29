@@ -140,7 +140,12 @@ impl RecordingTap {
         self.observed_bus_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
         lock(&self.channels).clear();
-        *lock(&self.daq_contexts) = DaqContexts::default();
+        // The capture may end before the window stops the recording, which then
+        // still needs the contexts of its own capture.
+        let contexts = std::mem::take(&mut *lock(&self.daq_contexts));
+        if let Some(recorder) = lock(&self.recorder).as_mut() {
+            recorder.daq_contexts.get_or_insert(contexts);
+        }
         self.awaiting_first_frame.store(false, Ordering::SeqCst);
     }
 
@@ -416,6 +421,8 @@ struct ActiveRecorder {
     bus_events: Option<BusEventRecorder>,
     filter: CanRecordingFilter,
     capture_error: Option<String>,
+    /// XCP DAQ contexts of its capture, once that has ended.
+    daq_contexts: Option<DaqContexts>,
 }
 
 impl ActiveRecorder {
@@ -1112,6 +1119,7 @@ impl RecordingController {
                                 generation,
                                 writer,
                                 capture_error: None,
+                                daq_contexts: None,
                             })
                         });
                 *lock(&slot) = Some(outcome);
@@ -1139,6 +1147,8 @@ impl RecordingController {
             return;
         };
         let directory = directory.clone();
+        // Before the recorder: a capture that ends in between gives them to it.
+        let (daq_contexts, daq_error) = self.tap.daq_contexts();
         let recorder = self.tap.take();
         self.telemetry.stop(Instant::now());
         let Some(mut recorder) = recorder else {
@@ -1152,7 +1162,10 @@ impl RecordingController {
         let last = Counters::sample(&recorder.writer);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
-        let (daq_contexts, daq_error) = self.tap.daq_contexts();
+        let (daq_contexts, daq_error) = match recorder.daq_contexts.take() {
+            Some(ended) => (ended.contexts, ended.error),
+            None => (daq_contexts, daq_error),
+        };
         let run_directory = directory.clone();
         let spawned = thread::Builder::new()
             .name("recording-finalize".into())
@@ -1866,6 +1879,35 @@ mod tests {
         assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
         let directory = view.directory.unwrap();
         assert!(directory.join("recording.complete").exists());
+        assert_eq!(load_contexts(&directory).unwrap(), vec![context]);
+    }
+
+    /// The capture ends before the window notices it and stops the recording.
+    #[test]
+    fn a_recording_keeps_its_xcp_contexts_when_the_capture_ends_first() {
+        use canexus_core::measurement::xcp_replay::load_contexts;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 4096);
+        start_recording(&mut controller, &rig);
+        wait_until("some frames", || controller.view().counters.frames >= 4);
+        let context = crate::recording_fixtures::xcp_context(3);
+        rig.tap.note_daq_context(Ok(context.clone()));
+        rig.finish();
+        rig.tap.reset_epoch();
+        // The next capture must not add its own.
+        rig.tap.reset_epoch();
+        rig.tap
+            .note_daq_context(Ok(crate::recording_fixtures::xcp_context(9)));
+        rig.tap.reset_epoch();
+        controller.stop();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+        let directory = view.directory.unwrap();
         assert_eq!(load_contexts(&directory).unwrap(), vec![context]);
     }
 

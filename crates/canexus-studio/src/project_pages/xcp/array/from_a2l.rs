@@ -102,10 +102,25 @@ impl Transfer {
             return None;
         };
         while let Some(next) = left.first() {
+            let input = next.role.is_input();
+            if input != search.finds_values() {
+                **search = if input {
+                    VariableSearch::default()
+                } else {
+                    VariableSearch::for_aggregates()
+                };
+                search.set_ecu(Some(self.ecu.clone()));
+            }
             search.update(project, ctx, &next.path);
-            match search.aggregate(&next.path)? {
+            let found = if input {
+                search.value(&next.path)?
+            } else {
+                search.aggregate(&next.path)?
+            };
+            match found {
                 Ok(selection) => {
                     if let Some(facts) = &next.facts {
+                        // Also of an input: both need the same unit.
                         from_a2l::take_array_conversion(&self.ecu, &next.path, facts);
                     }
                     self.found.push((next.role, selection));
@@ -139,18 +154,25 @@ impl Transfer {
             .axes
             .clone()
             .map_err(|()| format!("The A2L file has different axes for {}", self.path))?;
-        let wanted: Vec<_> = [(Role::Columns, columns), (Role::Rows, rows)]
-            .into_iter()
-            .filter(|(role, _)| self.roles.contains(role))
-            .filter_map(|(role, path)| {
-                let path = path?;
-                Some(Wanted {
-                    role,
-                    facts: paths.remove(&path),
-                    path,
-                })
+        // Different inputs of one array are no reason to take no axes.
+        let [column, row] = facts.inputs.clone().unwrap_or_default();
+        let wanted: Vec<_> = [
+            (Role::Columns, columns),
+            (Role::Rows, rows),
+            (Role::ColumnInput, column),
+            (Role::RowInput, row),
+        ]
+        .into_iter()
+        .filter(|(role, _)| self.roles.contains(role))
+        .filter_map(|(role, path)| {
+            let path = path?;
+            Some(Wanted {
+                role,
+                facts: paths.remove(&path),
+                path,
             })
-            .collect();
+        })
+        .collect();
         let converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
         if wanted.is_empty() && !converted {
             return Err(if self.roles.is_empty() {
@@ -205,7 +227,7 @@ mod tests {
                 .iter()
                 .map(|axis| {
                     format!(
-                        "/begin AXIS_DESCR COM_AXIS q NO_COMPU_METHOD 8 0 9 \
+                        "/begin AXIS_DESCR COM_AXIS in_{axis} NO_COMPU_METHOD 8 0 9 \
                          AXIS_PTS_REF {axis} /end AXIS_DESCR\n"
                     )
                 })
@@ -220,6 +242,11 @@ mod tests {
             axis("N", "cal_speed_axis_rpm"),
             axis("L", "cal_load_axis_pct"),
             axis("X", "not_there"),
+            "/begin MEASUREMENT in_N \"\" UWORD NO_COMPU_METHOD 0 0 0 9\n\
+             SYMBOL_LINK \"engine.engine_speed_rpm\" 0 /end MEASUREMENT\n\
+             /begin MEASUREMENT in_L \"\" UBYTE NO_COMPU_METHOD 0 0 0 9\n\
+             SYMBOL_LINK \"engine.throttle_pct\" 0 /end MEASUREMENT\n"
+                .into(),
             map("cal_ignition_map_ddeg", "MAP", &["N", "L"]),
             map("cal_boost_curve_hpa", "CURVE", &["X"]),
             map("cal_injector_trim", "VAL_BLK", &[]),
@@ -249,6 +276,21 @@ mod tests {
         limits::update(&project);
         let conversion = limits::conversion_of_path("demo_ecu", "cal_speed_axis_rpm");
         assert_eq!(conversion.unwrap().unwrap().unit, "rpm");
+
+        // The measured variables of the axes, after the arrays.
+        let all = [Role::Columns, Role::Rows, Role::ColumnInput, Role::RowInput];
+        let outcome = transfer(&project, "cal_ignition_map_ddeg", &all);
+        let names: Vec<_> = axes(&outcome).into_iter().map(|(_, name)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "cal_speed_axis_rpm",
+                "cal_load_axis_pct",
+                "engine.engine_speed_rpm",
+                "engine.throttle_pct",
+            ]
+        );
+        assert_eq!(outcome.kind, StatusKind::Success);
 
         // Only what is still empty.
         let outcome = transfer(&project, "cal_ignition_map_ddeg", &[Role::Rows]);
