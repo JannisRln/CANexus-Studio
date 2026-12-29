@@ -670,8 +670,8 @@ project by their name, for example `canexus.on_value("Battery power")`:
   signal are no longer measured. The script does not start their measurement.
 - If an ECU variable has the same name, the script stops with
   `ambiguous_value`; `ecu="..."` names the variable.
-- A handler first gets the value of now, if there is one, then every new one, at
-  most about 0.15 s late. In a replay
+- A handler first gets the value of now, if there is one, then every new one,
+  usually within 0.15 s. In a replay
   it gets every value at every speed.
 - A script that sets a signal and listens to a formula of it gets its own
   values back.

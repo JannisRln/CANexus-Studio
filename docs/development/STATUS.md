@@ -5,8 +5,7 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `@@BASE@@`; PR #N. Owned scope: Core `script_ipc/computed.rs` (new), `script_ipc/values.rs`, `script_ipc/signals.rs`, `script_ipc/backlog.rs`, `measurement/runtime/watch.rs`, `measurement/runtime/script.rs`, `script_engine/worker.py`, `script_engine/canexus.pyi`; Studio `replay_scripts.rs`, `replay_triggers.rs`, `offline_source.rs`. DEV-DEC-149. REQ-SCR-017.
 - Added: scripts read [computed signals](DEV-042-script-engine.md) with `canexus.on_value`, `value` and `values`, during a measurement and in a replay. With a trigger on a signal that the script sets, a script can define its own triggers.
 - Fixed: when a replay started its loop again, triggers on measured values and `on_value` missed the values of the last messages before that, up to 512 messages at full speed.
-- Evidence (Linux, local): @@EV@@ Not checked: native Windows use by hand.
-
+- Evidence (Linux, local): Clippy; 3716 workspace tests passed, 86 ignored; the ignored tests of the script engine (74 in total) and the Script Manager (23) passed with CPython 3.13. They run a real Python worker: a signal nobody shows, an ECU variable of the same name, and all 10000 values of a recording at full speed, twice. A replay in a loop fires the same triggers in every pass. In the running app (Xvfb, light): a script reported the sign changes of `Battery power` during a measurement of the demo ECU, and with the same times and values in seven loop passes at full speed. Not checked: a loaded bus, a real ECU or adapter, native Windows use.
 
 ## DEV-041 — Triggers on measured values (2026-12-29)
 
