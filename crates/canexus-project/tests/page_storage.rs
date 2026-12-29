@@ -269,12 +269,171 @@ fn overlapping_field_and_delete_edit_conflicts_leave_files_intact() {
     let error = right
         .save(Some(&model(vec![page(A, "Right"), page(B, "B")])))
         .unwrap_err();
-    assert!(matches!(error, WorkspaceSaveError::Edit(_)));
+    assert!(matches!(error, WorkspaceSaveError::Conflicts(_)), "{error}");
     assert!(deleting.save(Some(&model(vec![page(B, "B")]))).is_err());
     assert_eq!(
         fs::read_to_string(page_path(dir.path(), A)).unwrap(),
         before
     );
+}
+
+/// REQ-GIT-006: all conflicts of a save are listed with both values, and are
+/// decided one by one.
+#[test]
+fn conflicts_are_listed_together_and_decided_one_by_one() {
+    use canexus_project::{ConflictChoices, FileConflict, Keep};
+
+    let widget = |title: &str, configuration: &str| {
+        let mut page = page(A, "A");
+        page.root = Some("tabs".into());
+        page.nodes.push(DockNode::Tabs {
+            id: "tabs".into(),
+            widgets: vec!["w1".into()],
+            active: 0,
+        });
+        page.widgets.push(WidgetInstance {
+            id: "w1".into(),
+            kind: "test".into(),
+            title: title.into(),
+            configuration_version: 1,
+            configuration: configuration.into(),
+        });
+        page
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let start = model(vec![
+        widget("Start", r#"{"rate":10,"unit":"s"}"#),
+        page(B, "B"),
+        page(C, "C"),
+    ]);
+    WorkspaceEdit::open(&manifest)
+        .unwrap()
+        .save(Some(&start))
+        .unwrap();
+    let mut other = WorkspaceEdit::open(&manifest).unwrap();
+    let mut mine = WorkspaceEdit::open(&manifest).unwrap();
+    // The other side deletes a page that is renamed here, and changes values.
+    other
+        .save(Some(&model(vec![
+            widget("Other", r#"{"rate":20,"unit":"ms"}"#),
+            page(C, "C from disk"),
+        ])))
+        .unwrap();
+    let before = fs::read_to_string(page_path(dir.path(), C)).unwrap();
+    let draft = model(vec![
+        widget("Mine", r#"{"rate":30,"unit":"s"}"#),
+        page(B, "B renamed"),
+        page(C, "C"),
+    ]);
+    let conflicts = |edit: &mut WorkspaceEdit| -> Vec<FileConflict> {
+        match edit.save(Some(&draft)).unwrap_err() {
+            WorkspaceSaveError::Conflicts(conflicts) => conflicts,
+            error => panic!("{error}"),
+        }
+    };
+    let found = conflicts(&mut mine);
+    let shown: Vec<_> = found
+        .iter()
+        .map(|conflict| {
+            let short = |text: &Option<String>| text.clone().unwrap_or("-".into());
+            (
+                conflict.field.as_str(),
+                short(&conflict.mine),
+                short(&conflict.disk),
+            )
+        })
+        .collect();
+    assert_eq!(found[0].path, format!("canexus/pages/{B}"));
+    assert_eq!((shown[0].0, shown[0].2.as_str()), ("", "-"));
+    assert!(shown[0].1.contains("B renamed"));
+    assert_eq!(
+        shown[1..],
+        [
+            ("configuration.rate", "30".into(), "20".into()),
+            ("title", "\"Mine\"".into(), "\"Other\"".into()),
+        ]
+    );
+
+    let mut choices = ConflictChoices::default();
+    choices.choose(found[0].clone(), Keep::Mine);
+    choices.choose(found[1].clone(), Keep::Mine);
+    mine.resolve(choices.clone());
+    // Nothing is written while one is open.
+    assert_eq!(conflicts(&mut mine), found[2..]);
+    assert!(!page_path(dir.path(), B).exists());
+
+    choices.choose(found[2].clone(), Keep::Disk);
+    mine.resolve(choices);
+    mine.save(Some(&draft)).unwrap();
+    let saved = load(&manifest).unwrap().definition.workspace.unwrap();
+    let names: Vec<_> = saved
+        .pages()
+        .iter()
+        .map(|page| page.name.as_str())
+        .collect();
+    assert_eq!(names, ["A", "B renamed", "C from disk"]);
+    let widget = &saved.pages()[0].widgets[0];
+    assert_eq!(widget.title, "Other");
+    assert!(
+        widget.configuration.contains("\"rate\": 30"),
+        "{}",
+        widget.configuration
+    );
+    assert!(widget.configuration.contains("\"unit\": \"ms\""));
+    assert_eq!(
+        fs::read_to_string(page_path(dir.path(), C)).unwrap(),
+        before
+    );
+
+    // A decision does not count for a value that nobody has seen.
+    let mut late = WorkspaceEdit::open(&manifest).unwrap();
+    let edited = |name: &str| {
+        let mut pages = saved.pages().to_vec();
+        pages[2].name = name.into();
+        model(pages)
+    };
+    let mut other = WorkspaceEdit::open(&manifest).unwrap();
+    other.save(Some(&edited("first"))).unwrap();
+    let Err(WorkspaceSaveError::Conflicts(seen)) = late.save(Some(&edited("mine"))) else {
+        panic!("no conflict");
+    };
+    let mut choices = ConflictChoices::default();
+    choices.choose(seen[0].clone(), Keep::Mine);
+    late.resolve(choices);
+    other.save(Some(&edited("second"))).unwrap();
+    assert!(late.save(Some(&edited("mine"))).is_err());
+}
+
+#[test]
+fn a_new_order_of_the_pages_on_both_sides_is_one_decision() {
+    use canexus_project::{ConflictChoices, Keep};
+
+    let order = |ids: [&str; 3]| model(ids.map(|id| page(id, id)).to_vec());
+    for (keep, expected) in [(Keep::Mine, [C, A, B]), (Keep::Disk, [B, A, C])] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = init(dir.path());
+        WorkspaceEdit::open(&manifest)
+            .unwrap()
+            .save(Some(&order([A, B, C])))
+            .unwrap();
+        let mut other = WorkspaceEdit::open(&manifest).unwrap();
+        let mut mine = WorkspaceEdit::open(&manifest).unwrap();
+        other.save(Some(&order([B, A, C]))).unwrap();
+        let draft = order([C, A, B]);
+        let Err(WorkspaceSaveError::Conflicts(found)) = mine.save(Some(&draft)) else {
+            panic!("no conflict");
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].mine, Some([C, A, B].join(", ")));
+        let mut choices = ConflictChoices::default();
+        choices.choose(found[0].clone(), keep);
+        mine.resolve(choices);
+        mine.save(Some(&draft)).unwrap();
+        let saved = load(&manifest).unwrap().definition.workspace.unwrap();
+        let ids: Vec<_> = saved.pages().iter().map(|page| page.id.as_str()).collect();
+        assert_eq!(ids, expected);
+    }
 }
 
 #[test]

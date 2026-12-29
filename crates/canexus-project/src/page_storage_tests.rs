@@ -235,7 +235,7 @@ fn two_sessions_combine_layout_changes_of_different_widgets() {
     .unwrap();
     left.save(&project, Some(&both)).unwrap();
     let error = right.save(&project, Some(&moved)).unwrap_err().to_string();
-    assert!(error.contains("page other: conflicting"), "{error}");
+    assert!(error.ends_with("canexus/pages/other"), "{error}");
     assert!(sound(&project).same_portable_layout(&both));
 }
 
@@ -267,9 +267,14 @@ fn the_same_place_changed_twice_is_a_conflict() {
         file: "test-w1".into(),
     };
     let base = file(place(Side::Left, 300));
-    let merge = |a: Place, b: Place| merge_file(&key, &base, &file(a), &file(b));
+    let choices = ConflictChoices::default();
+    let merge = |a: Place, b: Place| {
+        let mut resolver = Resolver::new(&choices);
+        let merged = merge_file(&key, &base, &file(a), &file(b), None, &mut resolver)?;
+        resolver.finish().map(|()| merged)
+    };
     let error = merge(place(Side::Right, 300), place(Side::Left, 400)).unwrap_err();
-    assert!(error.to_string().contains("page.place"), "{error}");
+    assert!(error.to_string().ends_with(": place"), "{error}");
     let same = place(Side::Top, 1);
     assert_eq!(
         merge(same.clone(), same.clone()).unwrap().content,
@@ -817,20 +822,27 @@ mod objects {
         let mut three = two.clone();
         two.save(&project, Some(&workspace(&[("b", "{}".into())])))
             .unwrap();
-        let error = three
-            .save(
-                &project,
-                Some(&start(&[
-                    ("engine-1", &renamed),
-                    ("brake-2", ENGINE),
-                    ("c", ENGINE),
-                ])),
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("trace-a/filters/c.toml"),
-            "{error}"
-        );
+        // The widget is kept or dropped with all its objects.
+        let draft = start(&[("engine-1", &renamed), ("brake-2", ENGINE), ("c", ENGINE)]);
+        let Err(WorkspaceSaveError::Conflicts(found)) = three.save(&project, Some(&draft)) else {
+            panic!("no conflict");
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, "canexus/pages/main/trace-a.toml");
+        assert_eq!(found[0].disk, None);
+        for (keep, widgets) in [(Keep::Disk, 1), (Keep::Mine, 2)] {
+            let mut choices = ConflictChoices::default();
+            choices.choose(found[0].clone(), keep);
+            let mut session = three.clone();
+            session.resolve(choices);
+            session.save(&project, Some(&draft)).unwrap();
+            // The other widget has taken the place in the meantime.
+            let saved = model(&PageStore::read(&project).unwrap());
+            assert_eq!(saved.pages()[0].widgets.len(), widgets);
+            if keep == Keep::Mine {
+                assert_eq!(names(&saved, 0).len(), 3);
+            }
+        }
     }
 
     #[test]

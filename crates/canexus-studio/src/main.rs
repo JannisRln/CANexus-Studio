@@ -1272,7 +1272,7 @@ impl DockContent<Panel> for Panels<'_> {
                 } else if self.project_bindings.as_deref().is_some_and(|bindings| {
                     bindings
                         .iter()
-                        .any(|binding| binding.panel() == *panel && binding.is_inspector())
+                        .any(|binding| binding.panel() == *panel && binding.follows_trace())
                 }) {
                     self.show_inspector(ui, *panel);
                 } else if let Some(binding) =
@@ -1595,18 +1595,25 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
-    /// Render the same Inspector for standalone and portable widget instances.
+    /// Render the same Inspector for standalone and portable widget instances,
+    /// or a Frame Difference, which follows a Trace in the same way.
     fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
         canexus_studio::design_system::native_scope(ui, |ui| {
             ui.push_id(panel, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.inspector_body(ui, panel));
+                let bindings = self.project_bindings.as_deref().unwrap_or_default();
+                let mut bindings = bindings.iter();
+                if bindings.any(|binding| binding.panel() == panel && binding.is_difference()) {
+                    self.inspector_body(ui, panel, true);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.inspector_body(ui, panel, false));
+                }
             });
         });
     }
 
-    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel) {
+    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel, difference: bool) {
         use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
         use property_inspector::FramePin;
 
@@ -1620,12 +1627,18 @@ impl Panels<'_> {
             |bindings| {
                 bindings
                     .iter()
-                    .filter(|binding| binding.is_trace() || binding.database_view().is_some())
+                    .filter(|binding| {
+                        binding.is_trace() || (!difference && binding.database_view().is_some())
+                    })
                     .map(|binding| (binding.panel(), binding.title()))
                     .collect()
             },
         );
-        let followed = *self.inspector_source;
+        let mut followed = *self.inspector_source;
+        // The selection of a Database is no frame.
+        if difference && !choices.iter().any(|(source, _)| *source == followed) {
+            followed = choices.first().map_or(followed, |(source, _)| *source);
+        }
         let state = self.inspector_states.entry(panel).or_default();
         ds::chrome(ui, ds::ChromeKind::WidgetToolbar, |ui| {
             let selected = state.local_source.map_or("Follow selection", |source| {
@@ -1650,8 +1663,15 @@ impl Panels<'_> {
         });
         let source = state.source(followed);
         let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
-            ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
-            ds::empty_state(ui, "Choose an available Trace or Database on this page.");
+            ds::status(ui, StatusKind::Warning, "Source unavailable");
+            ds::empty_state(
+                ui,
+                if difference {
+                    "Choose an available Trace on this page."
+                } else {
+                    "Choose an available Trace or Database on this page."
+                },
+            );
             return;
         };
         if let Some(view) = self.project_bindings.as_deref().and_then(|bindings| {
@@ -1690,6 +1710,11 @@ impl Panels<'_> {
             timing: (!frozen).then_some(&self.bus_stats.timing),
             ..ViewContext::default()
         };
+        if difference {
+            let all = &mut state.show_unchanged;
+            inspector_diff::widget(ui, source, trace, snapshot, &view, all);
+            return;
+        }
         // Source frame of a multi-frame message chosen in the Inspector.
         let mut jump = None;
         if let Some(pin) = state.pin {
@@ -1797,7 +1822,7 @@ impl Panels<'_> {
                     .bookmarks
                     .borrow_mut()
                     .action_button(ui, source, &event, rel);
-                inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                inspector_diff::show(ui, &mut trace.diff_reference, &event, &view);
                 if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
                 {
                     self.signals.request_frame(&event);
@@ -3875,7 +3900,8 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Set as comparison reference")
                                     .on_hover_text(
                                         "Compare frames of this message with this exact \
-                                         frame in the vs Reference column and the Inspector",
+                                         frame in the vs Reference column, the Inspector and \
+                                         the widget Frame Difference",
                                     )
                                     .clicked()
                                 {
@@ -7388,6 +7414,7 @@ impl App {
         project_pages::limits::apply(&mut self.project);
         project_pages::parameter_sets::apply(&mut self.project);
         project_pages::measurement_lists::dialogs(ctx);
+        self.project.conflict_dialog(ctx);
         project_pages::measurement_lists::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,
@@ -7426,6 +7453,7 @@ impl App {
         // Without room for everything, details that Bus Statistics and the
         // tooltips have as well give way, so that the project stays readable.
         let narrow = self.project_first && ui.available_width() < STATUS_FULL_WIDTH;
+        let project_dirty = self.project.changed_on_disk() && self.project_workspace_dirty();
         // Measurement counters must not wrap and move every docked panel.
         stable_status_strip(ui, "measurement-status", |ui| {
             if self.project_first {
@@ -7622,8 +7650,24 @@ impl App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            self.project
-                .status(ui, self.signals.project_dbc_count(), narrow);
+            let locked = if self.project_locked() {
+                Some("Stop measurement and recording, and close replay, before reloading.")
+            } else if project_dirty {
+                Some(
+                    "Save or discard your changes before reloading. Saving keeps both when the \
+                     changed files and your changes set different things.",
+                )
+            } else if self.project.workspace_busy() || self.project.navigation_busy() {
+                Some("Wait for the current project operation.")
+            } else {
+                None
+            };
+            if self
+                .project
+                .status(ui, self.signals.project_dbc_count(), narrow, locked)
+            {
+                self.project.request_reload();
+            }
             self.spill.status(ui, self.recording.directory());
             if self.project_first {
                 if let Some(message) = &self.layout_message {
@@ -8693,10 +8737,7 @@ impl App {
                 );
             }
             SetupSection::Project => {
-                let locked = self.capture.is_some()
-                    && (self.project_first || self.source_choice == SourceChoice::Vector)
-                    || self.project_first
-                        && (self.recording.is_active() || self.recording.is_offline_open());
+                let locked = self.project_locked();
                 if locked {
                     ds::notification(ui, StatusKind::Info, "Project is locked", |ui| {
                         ui.label(
@@ -8744,6 +8785,14 @@ impl App {
                     .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
             }
         }
+    }
+
+    /// Whether opening, reloading or closing a project must wait for the
+    /// measurement, recording or replay.
+    fn project_locked(&self) -> bool {
+        self.capture.is_some() && (self.project_first || self.source_choice == SourceChoice::Vector)
+            || self.project_first
+                && (self.recording.is_active() || self.recording.is_offline_open())
     }
 
     /// Whether channel edits must wait for the measurement, recording or replay.
@@ -10811,7 +10860,12 @@ impl eframe::App for App {
         if let Some(disabled) = self.project.take_dbc_overrides() {
             self.signals.set_project_dbc_overrides(disabled);
         }
-        self.trace_presets.follow(self.project.open_project());
+        self.trace_presets
+            .follow(self.project.open_project(), self.project.trace_presets());
+        for (id, table) in self.trace_presets.take_shared_changes() {
+            let result = self.project.stage_trace_preset(&id, table);
+            self.trace_presets.shared_accepted(result);
+        }
         self.project.follow_symbol_favorites();
         self.canopen.follow_favorites(self.project.open_project());
         self.signals.poll();
@@ -10908,7 +10962,7 @@ impl eframe::App for App {
                 && (visible(*panel)
                     || pages.is_some_and(|pages| {
                         pages.bindings.iter().any(|binding| {
-                            binding.is_inspector()
+                            binding.follows_trace()
                                 && visible(binding.panel())
                                 && self
                                     .inspector_states

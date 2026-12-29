@@ -15,6 +15,20 @@ ADR-013/014 and accepted REQ-UX-015/016/017/019/023/025/026/027 govern the desig
 - Graphics/Numeric use the explicit destination widget, not the Explorer's currently chosen target; the keyboard batch action uses the existing target selector. The new drop zone, status and action use the common native V2 component APIs. Existing portable Graphics configuration capture remains the only persistence route.
 - No new global theme, design tokens, docking implementation, storage format or public plugin ABI. #379 owns the actual mandatory Craft-next host/RootEnv cutover. Until that is merged, use the shared native compatibility adapters inside the qualified current host; reconcile the targeted registry/body hunks with #377/#379.
 
+## Frame Difference (2026-12-29)
+
+REQ-TRACE-055, [DEV-DEC-165](DECISIONS.md). The widget **Frame Difference** (`builtin.trace_difference`) compares two frames of the same message: the comparison reference of a Trace and its selected frame. It can be docked, detached and added several times like the Inspector.
+
+- **Source** is the same choice as in the Inspector: the Trace of the last selection on the page, or a fixed one. So it moves with the selection, together with the Inspector.
+- The reference is set in the widget, in the row menu of the Trace or in the Inspector, and is the one of the column "vs Reference". In the Fixed view the selected message always shows its newest frame.
+- It shows sequence, time and the time between both, the bytes below each other, and the signals with both values and the difference. Changed values are bold and colored. Unchanged rows of bytes and unchanged signals are hidden until **Show unchanged** is on; the headings always give the number of changes.
+- A signal that only one of the frames has, as with multiplexing, counts as changed; the reason is in the tooltip of the dash.
+- Frames of another source, channel, message, direction or format are not compared.
+- The Inspector keeps the comparison as a section with the same display.
+- Reference and **Show unchanged** are not saved.
+
+`inspector_diff.rs`; tests `signals_of_both_frames_are_compared_by_name`, `widgets_with_their_own_settings_can_be_added_twice_to_a_page`. Open: comparing whole messages of several frames (ISO-TP, J1939).
+
 ## Reference and deviations
 
 Inspected the actual `docs/design/reference-screens/png_live_can_trace_dark/screen.png` (includes a compact Property Inspector) and `png_design_system_showcase/screen.png` and the canonical DESIGN.md/README paths. The current frame property groups retain authoritative observed-frame fields rather than inventing the mockup's cycle/ECU/database values; decoded DBC metadata is still presented through the existing signal section. Full DBC object inspector and editable configuration adapters remain outstanding. Shared component styling is scoped; native visual comparison, keyboard and accessibility qualification are still required. No standalone Inspector-specific reference screen exists in the imported index.

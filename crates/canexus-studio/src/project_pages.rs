@@ -92,6 +92,9 @@ impl Builtin {
 /// Catalog submenu of the XCP tool widgets and the XCP page template.
 const XCP_GROUP: &str = "XCP";
 
+/// Comparison of the selected frame with a reference frame.
+const DIFFERENCE_KIND: &str = "builtin.trace_difference";
+
 /// Display participation is opt-in and does not establish a data route.
 const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.trace", "Trace")
@@ -104,6 +107,7 @@ const CATALOG: &[Builtin] = &[
     .least(36, 6),
     Builtin::new("builtin.database", "Database"),
     Builtin::new("builtin.inspector", "Inspector"),
+    Builtin::new(DIFFERENCE_KIND, "Frame Difference").least(32, 8),
     Builtin::new("builtin.graphics", "Graphics")
         .in_measurement()
         .least(36, 9),
@@ -149,6 +153,7 @@ fn search_words(kind: &str) -> &'static str {
     match kind {
         "builtin.trace" => "messages frames log",
         "builtin.database" => "dbc messages",
+        DIFFERENCE_KIND => "compare diff reference trace",
         "builtin.graphics" => "plot chart curve oscilloscope",
         "builtin.numeric" => "value data gauge",
         "builtin.canopen" => "nmt sdo pdo eds dcf heartbeat emergency",
@@ -173,6 +178,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
         "builtin.database" => ToolbarIcon::Table,
         "builtin.inspector" => ToolbarIcon::Properties,
+        DIFFERENCE_KIND => ToolbarIcon::Columns,
         "builtin.graphics" => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
@@ -380,6 +386,7 @@ enum View {
     Canopen(CanopenPreferences),
     Stateless,
     Inspector,
+    Difference,
     MeasurementConfiguration,
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
@@ -439,6 +446,15 @@ impl Binding {
 
     pub(crate) fn is_inspector(&self) -> bool {
         matches!(self.view, View::Inspector)
+    }
+
+    pub(crate) fn is_difference(&self) -> bool {
+        matches!(self.view, View::Difference)
+    }
+
+    /// Whether it shows the selected frame of a Trace.
+    pub(crate) fn follows_trace(&self) -> bool {
+        self.is_inspector() || self.is_difference()
     }
 
     pub(crate) fn is_trace(&self) -> bool {
@@ -535,6 +551,17 @@ impl Home {
             directory: project.instance.context().project_dir().to_path_buf(),
             channels: ChannelNames::of(project),
         }
+    }
+
+    /// How the project saves the path of one of its files.
+    pub(crate) fn stored(&self, path: &Path) -> Result<PathBuf, String> {
+        let relative = path.strip_prefix(&self.directory);
+        portable_path(relative.map_err(|_| "The file is outside this project")?)
+    }
+
+    /// The path of a file from a saved one.
+    pub(crate) fn opened(&self, path: &Path) -> Result<PathBuf, String> {
+        Ok(self.directory.join(portable_path(path)?))
     }
 
     /// Whether folder and channels are still those of the project.
@@ -648,7 +675,7 @@ fn decode_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             let files = std::mem::take(&mut value.objects).filters;
-            let opened = |path: &Path| Ok(home.directory.join(portable_path(path)?));
+            let opened = |path: &Path| home.opened(path);
             value.preferences.groups.put_files(files, &opened);
             value.validate()?;
             // Match the live renderer's normalization before taking its projection
@@ -669,6 +696,8 @@ fn decode_view(
         "builtin.database" => Err("Database does not accept instance settings".into()),
         "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
+        DIFFERENCE_KIND if config.is_empty() => Ok(View::Difference),
+        DIFFERENCE_KIND => Err("Frame Difference does not accept instance settings".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, home)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, home)?)),
         "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, home)?)),
@@ -721,10 +750,10 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
             let mut value = value.as_ref().clone();
             value.validate()?;
             let stored = |path: &Path| {
-                let relative = path.strip_prefix(&home.directory).map_err(|_| {
-                    "Trace uses a DBC outside this project; remove that filter binding before saving"
-                })?;
-                portable_path(relative)
+                if !path.starts_with(&home.directory) {
+                    return Err("Trace uses a DBC outside this project; remove that filter binding before saving".into());
+                }
+                home.stored(path)
             };
             value.objects.filters = value.preferences.groups.take_files(&stored)?;
             encode(&value)
@@ -747,6 +776,7 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
         | View::WriteConsole
         | View::Stateless
         | View::Inspector
+        | View::Difference
         | View::MeasurementConfiguration
         | View::Database(_)
         | View::Unavailable(_) => Ok(String::new()),
@@ -805,6 +835,7 @@ fn projected_binding(
         | View::MeasurementConfiguration
         | View::Database(_)
         | View::Inspector
+        | View::Difference
         | View::Xcp(_)
         | View::XcpArray(_)
         | View::J1939(_)
@@ -1446,6 +1477,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
     match widget.kind.as_str() {
         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
         "builtin.inspector"
+        | DIFFERENCE_KIND
         | "builtin.graphics"
         | "builtin.numeric"
         | "builtin.xcp.calibration"
@@ -2916,7 +2948,7 @@ impl ProjectPages {
             visible(panel)
                 || (page.layout.contains(&panel)
                     && page.bindings.iter().any(|binding| {
-                        binding.is_inspector()
+                        binding.follows_trace()
                             && visible(binding.panel)
                             && inspectors
                                 .get(&binding.panel)
@@ -4257,6 +4289,7 @@ mod tests {
             GENERATOR_KIND,
             NETWORK_KIND,
             DIAGNOSTICS_KIND,
+            DIFFERENCE_KIND,
             "builtin.graphics",
         ] {
             let (mut pages, _, _) =

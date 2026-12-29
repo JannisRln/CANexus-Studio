@@ -20,13 +20,13 @@ use std::{
 use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
-    valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    DiagnosticCode, FileRevision, LoadedProject, ManifestWatch, PersonalView,
-    ProjectDbcConfiguration, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
-    ResolvedResource, ResourceChange, ResourceKind, ResourceRevision, ResourceStatus,
-    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
-    WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
-    MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind,
+    ConflictChoices, Diagnostic, DiagnosticCode, FileRevision, LoadedProject, ManifestWatch,
+    PersonalView, ProjectDbcConfiguration, ProjectFileChange, ProjectFileOutcome,
+    ProjectFilesWatch, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange,
+    ResourceKind, ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
+    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -40,7 +40,9 @@ use eframe::egui;
 use canexus_project::load;
 
 mod channels;
+mod conflicts;
 mod database;
+mod disk_changes;
 mod problems;
 pub(crate) use channels::ChannelSetupContext;
 pub(crate) use database::DatabaseViewState;
@@ -332,12 +334,14 @@ impl ProjectJob {
 struct ResourceScanResult {
     changes: Vec<ResourceChange>,
     manifest_changed: Result<bool, String>,
+    files_changed: Result<Vec<ProjectFileChange>, String>,
 }
 
 /// A single in-flight scan tagged with the project and manifest baselines.
 struct ResourceScanJob {
     generation: u64,
     manifest: Arc<ManifestWatch>,
+    files: Arc<ProjectFilesWatch>,
     receiver: mpsc::Receiver<ResourceScanResult>,
 }
 
@@ -345,23 +349,28 @@ impl ResourceScanJob {
     fn start(
         watch: Arc<ResourceWatch>,
         manifest: Arc<ManifestWatch>,
+        files: Arc<ProjectFilesWatch>,
         generation: u64,
     ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let baseline = Arc::clone(&manifest);
+        let watched = Arc::clone(&files);
         thread::Builder::new()
             .name("project-resource-scan".into())
             .spawn(move || {
                 let changes = watch.scan();
                 let manifest_changed = baseline.changed().map_err(|error| error.to_string());
+                let files_changed = watched.scan().map_err(|error| error.to_string());
                 let _ = sender.send(ResourceScanResult {
                     changes,
                     manifest_changed,
+                    files_changed,
                 });
             })?;
         Ok(Self {
             generation,
             manifest,
+            files,
             receiver,
         })
     }
@@ -446,6 +455,10 @@ pub struct ProjectUi {
     workspace_merge: Option<WorkspaceMerge>,
     retry_workspace: Option<Option<WorkspaceDefinition>>,
     save_files: Vec<ProjectFileOutcome>,
+    /// Asks what to keep of values that were also changed on disk.
+    conflicts: Option<conflicts::ConflictDialog>,
+    /// Decisions of the save that is being repeated.
+    conflict_choices: ConflictChoices,
     workspace_merge_pending: bool,
     save_recovery_required: bool,
     save_reload_required: bool,
@@ -477,6 +490,8 @@ pub struct ProjectUi {
     watch: Option<Arc<ResourceWatch>>,
     manifest_watch: Option<Arc<ManifestWatch>>,
     manifest_changed: Result<bool, String>,
+    files_watch: Option<Arc<ProjectFilesWatch>>,
+    files_changed: Result<Vec<ProjectFileChange>, String>,
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
     symbol_favorites: crate::symbol_favorites::SymbolFavorites,
@@ -561,6 +576,8 @@ impl ProjectUi {
             workspace_merge: None,
             retry_workspace: None,
             save_files: Vec::new(),
+            conflicts: None,
+            conflict_choices: ConflictChoices::default(),
             workspace_merge_pending: false,
             save_recovery_required: false,
             save_reload_required: false,
@@ -588,6 +605,8 @@ impl ProjectUi {
             watch: None,
             manifest_watch: None,
             manifest_changed: Ok(false),
+            files_watch: None,
+            files_changed: Ok(Vec::new()),
             scan_job: None,
             watch_generation: 0,
             symbol_favorites: Default::default(),
@@ -792,6 +811,23 @@ impl ProjectUi {
             return Err("finish the pending project operation first".into());
         }
         self.stage_object(ObjectId(ObjectKind::Computed, id.to_owned()), table)
+    }
+
+    /// Trace presets by the name of their file, unsaved edits included.
+    pub(crate) fn trace_presets(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.objects_of(ObjectKind::TracePresets)
+    }
+
+    /// Stage a new or changed Trace preset, or its deletion with `None`.
+    pub(crate) fn stage_trace_preset(
+        &mut self,
+        id: &str,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("finish the pending project operation first".into());
+        }
+        self.stage_object(ObjectId(ObjectKind::TracePresets, id.to_owned()), table)
     }
 
     fn objects_of(&self, kind: ObjectKind) -> impl Iterator<Item = (&str, &str)> {
@@ -1116,9 +1152,33 @@ impl ProjectUi {
         !matches!(self.manifest_changed, Ok(false))
     }
 
+    /// Whether files of the open project differ from what is open.
+    pub(crate) fn changed_on_disk(&self) -> bool {
+        self.manifest_stale()
+            || !self.changes.is_empty()
+            || !self.files_changed.as_ref().is_ok_and(Vec::is_empty)
+    }
+
     fn set_manifest_baseline(&mut self, editor: &WorkspaceEdit) {
         self.manifest_watch = Some(Arc::new(editor.manifest_watch()));
         self.manifest_changed = Ok(false);
+    }
+
+    /// Forgets the question of a save of another project.
+    fn clear_conflicts(&mut self) {
+        self.conflicts = None;
+        self.conflict_choices = ConflictChoices::default();
+    }
+
+    /// Takes the pages and objects of the open project as the state to which
+    /// the files on disk are compared. Call it after opening and after a save.
+    fn set_files_baseline(&mut self) {
+        self.files_watch = self
+            .open
+            .as_ref()
+            .zip(self.workspace_edit.as_ref())
+            .map(|(project, editor)| Arc::new(ProjectFilesWatch::new(project, editor)));
+        self.files_changed = Ok(Vec::new());
     }
 
     pub(crate) fn workspace_busy(&self) -> bool {
@@ -1318,9 +1378,9 @@ impl ProjectUi {
     }
 
     /// Whether an unsaved change could affect a running measurement. Limits,
-    /// parameter sets, triggers and computed signals apply as soon as they are
-    /// entered and are only written to their files, so they can be saved at any
-    /// time.
+    /// parameter sets, triggers, computed signals and Trace presets apply as
+    /// soon as they are entered and are only written to their files, so they can
+    /// be saved at any time.
     pub(crate) fn save_needs_stop(&self) -> bool {
         let objects = self.symbol_draft.as_ref().is_some_and(|(edit, _)| {
             edit.drafts().keys().any(|id| {
@@ -1330,6 +1390,7 @@ impl ProjectUi {
                         | ObjectKind::Metadata
                         | ObjectKind::Triggers
                         | ObjectKind::Computed
+                        | ObjectKind::TracePresets
                 )
             })
         });
@@ -1461,8 +1522,14 @@ impl ProjectUi {
         if let Some(reason) = self.save_unavailable() {
             return Err(reason);
         }
-        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| edit.clone());
+        let choices = self.conflict_choices.clone();
+        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| {
+            let mut edit = edit.clone();
+            edit.resolve(choices.clone());
+            edit
+        });
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        editor.resolve(choices);
         let draft = ProjectSaveDraft {
             workspace: self.retry_workspace.clone().unwrap_or(model),
             channels: self
@@ -1477,11 +1544,18 @@ impl ProjectUi {
             .spawn(move || {
                 // Detect symbol conflicts before publishing even the manifest.
                 // The second check at publication handles intervening edits.
-                let result = symbols
-                    .as_ref()
-                    .map(ObjectEdit::preview)
-                    .transpose()
-                    .and_then(|_| editor.save_project(&draft));
+                let objects = symbols.as_ref().map(ObjectEdit::preview).transpose();
+                let result = match objects {
+                    Ok(_) => editor.save_project(&draft),
+                    // Ask for the manifest and the pages in the same question.
+                    Err(WorkspaceSaveError::Conflicts(mut found)) => {
+                        if let Err(WorkspaceSaveError::Conflicts(pages)) = editor.check(&draft) {
+                            found.extend(pages);
+                        }
+                        Err(WorkspaceSaveError::Conflicts(found))
+                    }
+                    Err(error) => Err(error),
+                };
                 let published = if result.as_ref().is_ok_and(ProjectSaveReport::is_complete) {
                     symbols.map(|mut edit| {
                         let status = edit.save();
@@ -1790,6 +1864,25 @@ impl ProjectUi {
         self.workspace_merge_pending = false;
     }
 
+    /// Asks what to keep if the last save found values that were also changed
+    /// on disk, and saves again with the decisions.
+    pub(crate) fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.conflicts.take() else {
+            return;
+        };
+        match dialog.show(ctx) {
+            conflicts::Decision::Open => self.conflicts = Some(dialog),
+            conflicts::Decision::Cancel => self.conflict_choices = ConflictChoices::default(),
+            conflicts::Decision::Save => {
+                dialog.decide(&mut self.conflict_choices);
+                if let Err(error) = self.request_project_save(dialog.workspace) {
+                    self.save_status = StatusKind::Error;
+                    self.workspace_message = Some(format!("Unable to save project: {error}"));
+                }
+            }
+        }
+    }
+
     fn poll_workspace_save(&mut self) {
         let Some(receiver) = &self.workspace_save else {
             return;
@@ -1800,6 +1893,12 @@ impl ProjectUi {
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.workspace_save = None;
+        if !matches!(
+            &result,
+            Some((_, _, Err(WorkspaceSaveError::Conflicts(_)), _))
+        ) {
+            self.conflict_choices = ConflictChoices::default();
+        }
         self.workspace_message = Some(match result {
             Some((editor, submitted, Ok(report), symbols)) => {
                 if let Some(channels) = submitted.channels {
@@ -1888,8 +1987,23 @@ impl ProjectUi {
                     }
                 };
                 self.set_manifest_baseline(&editor);
+                self.manifest_changed = Ok(report.manifest_stale);
                 self.workspace_edit = Some(editor);
                 self.refresh_firmware();
+                self.set_files_baseline();
+                message
+            }
+            Some((editor, submitted, Err(WorkspaceSaveError::Conflicts(found)), _)) => {
+                self.workspace_edit = Some(editor);
+                self.save_status = StatusKind::Warning;
+                let message = match found.len() {
+                    1 => "Project not saved: 1 value was changed here and on disk".into(),
+                    count => {
+                        format!("Project not saved: {count} values were changed here and on disk")
+                    }
+                };
+                let dialog = conflicts::ConflictDialog::new(found, submitted.workspace);
+                self.conflicts = Some(dialog);
                 message
             }
             Some((editor, submitted, Err(error), _)) => {
@@ -2079,6 +2193,7 @@ impl ProjectUi {
             self.dbc_message = None;
             self.saved_dbcs = None;
             self.retry_workspace = None;
+            self.clear_conflicts();
             self.save_files.clear();
             self.workspace_message = None;
             self.workspace_merge = None;
@@ -2104,6 +2219,7 @@ impl ProjectUi {
             self.watch = None;
             self.manifest_watch = None;
             self.manifest_changed = Ok(false);
+            self.set_files_baseline();
             self.changes.clear();
             self.scan_error = None;
             crate::tx_service::project_facts().publish(None);
@@ -2129,6 +2245,7 @@ impl ProjectUi {
                     self.workspace_edit = Some(editor);
                     self.script_draft = None;
                     self.retry_workspace = None;
+                    self.clear_conflicts();
                     self.save_files.clear();
                     self.workspace_message = warning;
                     self.navigation = navigation;
@@ -2166,6 +2283,7 @@ impl ProjectUi {
                     self.symbol_draft = None;
                     self.symbol_generation = self.symbol_generation.wrapping_add(1);
                     self.open = Some(project);
+                    self.set_files_baseline();
                     self.publish_facts();
                     return Some(dbcs);
                 }
@@ -2243,6 +2361,11 @@ impl ProjectUi {
                                 .manifest_watch
                                 .as_ref()
                                 .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest));
+                        let same_files = self.workspace_save.is_none()
+                            && self
+                                .files_watch
+                                .as_ref()
+                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.files));
                         if same_manifest {
                             self.manifest_changed = result.manifest_changed;
                             if self.manifest_stale() {
@@ -2252,6 +2375,9 @@ impl ProjectUi {
                             } else {
                                 self.apply_elf_scan(&mut result.changes);
                             }
+                        }
+                        if same_files {
+                            self.files_changed = result.files_changed;
                         }
                         self.changes = result
                             .changes
@@ -2275,13 +2401,16 @@ impl ProjectUi {
         if self.job.is_some() || self.workspace_save.is_some() || now < self.next_scan {
             return;
         }
-        let (Some(watch), Some(manifest)) = (&self.watch, &self.manifest_watch) else {
+        let (Some(watch), Some(manifest), Some(files)) =
+            (&self.watch, &self.manifest_watch, &self.files_watch)
+        else {
             return;
         };
         self.next_scan = now + RESOURCE_SCAN_INTERVAL;
         match ResourceScanJob::start(
             Arc::clone(watch),
             Arc::clone(manifest),
+            Arc::clone(files),
             self.watch_generation,
         ) {
             Ok(job) => self.scan_job = Some(job),
@@ -2454,7 +2583,7 @@ impl ProjectUi {
                 });
                 self.apply_selection(can_change_project && ui.is_enabled(), open, create, None);
                 ui.add_space(Spacing::GutterMd.points());
-                self.status(ui, 0, false);
+                let _ = self.status(ui, 0, false, None);
                 if let Some(warning) = &self.recent.warning {
                     ds::status(ui, StatusKind::Warning, warning);
                 }
@@ -2917,8 +3046,16 @@ impl ProjectUi {
     /// Keep project identity, background progress and stale-resource warnings
     /// visible independently of the project editor.
     ///
-    /// `narrow` leaves the number of databases to the tooltip.
-    pub fn status(&self, ui: &mut egui::Ui, project_dbcs: usize, narrow: bool) {
+    /// `narrow` leaves the number of databases to the tooltip. `reload_locked`
+    /// says why the project cannot be reloaded now. Returns whether to reload it.
+    #[must_use]
+    pub fn status(
+        &self,
+        ui: &mut egui::Ui,
+        project_dbcs: usize,
+        narrow: bool,
+        reload_locked: Option<&str>,
+    ) -> bool {
         if let Some(job) = &self.job {
             ui.spinner();
             ui.label(format!("Opening {}", job.label));
@@ -2950,36 +3087,22 @@ impl ProjectUi {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
         }
-        if !self.changes.is_empty() {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!(
-                    "{} project resource(s) changed since opening. Reload project to apply updated files; existing DBC interpretations may be stale.",
-                    self.changes.len()
-                ),
-            );
-        }
         if let Some(error) = &self.scan_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        match &self.manifest_changed {
-            Ok(true) => {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Project configuration changed on disk. Reload to apply changes; local drafts are retained.",
-                );
-            }
-            Err(error) => {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!("Cannot inspect the project configuration: {error}"),
-                );
-            }
-            Ok(false) => {}
-        }
+        let reload = self.open.as_ref().is_some_and(|project| {
+            disk_changes::DiskChanges::new(
+                project,
+                &self.manifest_changed,
+                &self.files_changed,
+                &self.changes,
+            )
+            .show(ui, reload_locked)
+        });
         if self.watch.is_some() {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
         }
+        reload
     }
 }
 
@@ -3509,12 +3632,14 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
+        // Nothing of the manifest was changed here: it stays as it is on disk.
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(ui.manifest_stale());
         assert_eq!(fs::read_to_string(&file).unwrap(), semantic);
     }
 
     #[test]
-    fn missing_elf_and_clean_root_conflict_do_not_prevent_reload_or_close() {
+    fn missing_elf_and_an_external_root_change_do_not_prevent_reload_or_close() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("canexus.toml");
         let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['build/firmware.elf']\n";
@@ -3545,8 +3670,9 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
-        assert!(ui.save_unavailable().is_some());
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(ui.manifest_stale());
+        assert!(ui.save_unavailable().is_none());
         assert!(!ui.configuration_dirty());
         assert!(!ui.save_recovery_required());
 
@@ -4774,6 +4900,94 @@ mod tests {
     }
 
     #[test]
+    fn files_changed_outside_are_named_and_a_reload_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        fs::write(&file, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let scan = |ui: &mut ProjectUi| {
+            ui.next_scan = Instant::now();
+            ui.poll_resource_scan(Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.scan_job.is_some() {
+                ui.poll_resource_scan(Instant::now());
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Whether the notice is there, and whether a click on its button counts.
+        let bar = |ui: &ProjectUi, locked: Option<&str>| {
+            let context = egui::Context::default();
+            let mut button = None;
+            let (mut shown, mut reload) = (false, false);
+            for pressed in [None, None, Some(true), Some(false)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 60.0),
+                    )),
+                    ..Default::default()
+                };
+                if let (Some(pos), Some(pressed)) = (button, pressed) {
+                    input.events = vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                }
+                let mut output = context.run_ui(input, |view| {
+                    view.horizontal(|view| reload |= ui.status(view, 0, false, locked));
+                });
+                output.textures_delta.clear();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        match text.galley.text() {
+                            "Reload project" => button = Some(rect.center()),
+                            "1 project file changed on disk" => shown = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (shown, reload)
+        };
+        scan(&mut ui);
+        assert!(!ui.changed_on_disk());
+        assert_eq!(bar(&ui, None), (false, false));
+
+        let page = dir.path().join("canexus/pages/shared");
+        fs::create_dir_all(&page).unwrap();
+        fs::write(
+            page.join("page.toml"),
+            "schema_version = 1\nname = \"Shared\"\n",
+        )
+        .unwrap();
+        scan(&mut ui);
+        assert!(ui.changed_on_disk());
+        assert!(!ui.configuration_dirty());
+        assert!(!ui.manifest_stale(), "pages do not touch the XCP artifacts");
+        assert_eq!(bar(&ui, Some("Stop first")), (true, false));
+        assert_eq!(bar(&ui, None), (true, true));
+
+        ui.request_reload();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!ui.changed_on_disk());
+        let workspace = ui.open_project().unwrap().definition.workspace.clone();
+        assert_eq!(workspace.unwrap().pages()[0].name, "Shared");
+    }
+
+    #[test]
     fn externally_changed_elf_reference_revokes_tracked_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
@@ -4893,6 +5107,7 @@ mod tests {
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
         let old_manifest = Arc::clone(ui.manifest_watch.as_ref().unwrap());
+        let old_files = Arc::clone(ui.files_watch.as_ref().unwrap());
 
         let edited = format!("{original}# external comment\n");
         fs::write(&file, &edited).unwrap();
@@ -4911,15 +5126,18 @@ mod tests {
             .send(ResourceScanResult {
                 changes: Vec::new(),
                 manifest_changed: Ok(true),
+                files_changed: Err("old".into()),
             })
             .unwrap();
         ui.scan_job = Some(ResourceScanJob {
             generation: ui.watch_generation,
             manifest: old_manifest,
+            files: old_files,
             receiver,
         });
         ui.poll_resource_scan(Instant::now());
         assert!(!ui.manifest_stale());
+        assert!(!ui.changed_on_disk());
         assert!(!ui.configuration_dirty());
         assert_eq!(fs::read_to_string(&file).unwrap(), edited);
     }
@@ -4936,22 +5154,25 @@ mod tests {
         let old_generation = ui.watch_generation;
         let old_watch = Arc::clone(ui.watch.as_ref().unwrap());
         let old_manifest = Arc::clone(ui.manifest_watch.as_ref().unwrap());
+        let old_files = Arc::clone(ui.files_watch.as_ref().unwrap());
         open(&mut ui, &mut signals, &fb);
         let (sender, receiver) = mpsc::sync_channel(1);
         sender
             .send(ResourceScanResult {
                 changes: old_watch.scan(),
                 manifest_changed: Ok(true),
+                files_changed: Err("old".into()),
             })
             .unwrap();
         ui.scan_job = Some(ResourceScanJob {
             generation: old_generation,
             manifest: old_manifest,
+            files: old_files,
             receiver,
         });
         ui.poll_resource_scan(Instant::now());
         assert!(ui.changes.is_empty());
-        assert!(!ui.manifest_stale());
+        assert!(!ui.changed_on_disk());
         assert_eq!(ui.open_project().unwrap().definition.name, "b");
         assert_eq!(signals.dbc_library().slots()[0].entry.label, "b.dbc");
     }

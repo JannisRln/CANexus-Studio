@@ -46,6 +46,8 @@ impl FramePin {
 pub(crate) struct InspectorState {
     pub(crate) local_source: Option<Panel>,
     pub(crate) pin: Option<FramePin>,
+    /// A Frame Difference shows unchanged bytes and signals too.
+    pub(crate) show_unchanged: bool,
 }
 
 impl InspectorState {

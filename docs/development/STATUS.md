@@ -1,14 +1,40 @@
 # Implementation status
 
+## DEV-029 — Choose between values changed here and on disk (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b0f89db8`; PR #679. Owned scope: `canexus-project` `conflicts.rs` (new), merge in `page_storage.rs`, `objects.rs`, `widget_payload.rs`, `interactive_generator.rs`; Studio `project_ui/conflicts.rs` (new), project save in `project_ui.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-167.
+- Changed: a save that finds the same value changed in a file and here [lists all such values](DEV-029-modular-page-storage.md#values-changed-on-both-sides-2026-12-29) and lets the user choose for each one. Before, it named only the first one, and the only way on was to discard all unsaved changes. A changed `canexus.toml` is merged as well instead of refusing every save.
+- Evidence (Linux, local): Clippy; 3812 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, demo project): the title of a page and the name and unit of a computed signal changed on both sides, decided differently, saved and shown; a page renamed here and saved while a bitrate in `canexus.toml` had changed on disk, with both kept. Only by tests: deleted pages and widgets, the order of the pages. Not checked: native Windows use.
+- Remaining for REQ-GIT-006: nothing known on the agent side; owner acceptance is open.
+
+## DEV-029 — Notice when project files change on disk (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-168.
+- Added: the status bar names [pages, objects and new DBC files that changed outside of CANexus](DEV-029-modular-page-storage.md#changes-from-outside-2026-12-29), for example by `git pull`, and has a button to reload the project. Before, only `canexus.toml` and the listed resources were watched, and the reload was only in the setup.
+- Evidence (Linux, local): Clippy; 3801 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, demo project): a page and an ECU file changed outside; the button locked during a measurement and with an unsaved page; saving kept the page name from outside and the own new page; the reload; a page file with conflict markers. Not checked: a network drive, native Windows use.
+
+## DEV-025 — Frame Difference as a widget (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
+- Added: the widget [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) with bytes and signals of the reference and the selected frame side by side. The section of the Inspector has the same display instead of lines of text.
+- Evidence (Linux, local): Clippy; 3793 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): CAN FD and Classic frames in both views, following the selection, jump to the reference, still there after saving and a restart; the section of the Inspector.
+- Remaining for REQ-TRACE-055: whole messages of several frames; detached windows and Windows by hand.
+
+## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
+- Added: [presets in the project](DEV-008-trace-presets.md#shared-with-the-project), one file each, with channel names and relative DBC paths. The menu lists them apart from the own ones.
+- Evidence (Linux, local): Clippy; 3792 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): an own preset shared, saved, applied after a restart; a file with an unknown entry shown with the reason, then deleted and saved during a measurement. Filter groups in a shared preset only by tests. Not checked: native Windows use.
+
 ## DEV-032 — From any frame of the Trace to its time in a plot (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678, merged as `4e702ed2` with 11 of 11 checks passed on `46953ebe`. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
 - Changed: "Show in Graphics" and "Show exact frame in Plot" [go to the time of the frame](DEV-032-desktop-record-replay.md#trace-and-graphics-on-different-pages-2026-12-29) if no Graphics widget shows a signal of its message, or if the sample is no longer kept. Before, the Trace only said that there is none.
 - Evidence (Linux, local): Clippy; 3790 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): a transmitted frame without a DBC message, to a plot of ECU variables on another page during a measurement. A replay only by tests. Not checked: real hardware with several clocks, native Windows use.
 
 ## DEV-032 — Message timing of a section of the Trace (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678, merged as `4e702ed2` with 11 of 11 checks passed on `46953ebe`. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
 - Changed: Bus Statistics can show the timing of all messages [between two selected frames](DEV-032-message-timing.md#a-section-of-the-trace-2026-12-29) of the Trace. With the periods since the start and of the last 10 or 60 seconds, this covers the windowed measurements of REQ-TRACE-041 in code.
 - Evidence (Linux, local): Clippy; 3789 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): two sections during a measurement with counts that match their length, another timeout, the section after Stop, back to the measurement. Not checked in the running app: a replay, a section on disk (both only by tests), DBC messages with a cycle time in a section; real hardware, native Windows use.
 
@@ -30,7 +56,6 @@
 - Added: [presets](DEV-008-trace-presets.md) in the menu of a Trace keep its columns, filters and colors, each if wanted, for the other Traces of the project and the next start. They replace the presets of the Classic columns, which a project did not keep.
 - Changed: a `workspace-layout.json` with the earlier column presets is no longer read (pre-release, DEV-DEC-041).
 - Evidence (Linux, local): Clippy; 3781 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): saving, replacing, applying and deleting; a preset with a filter group applied after a restart to a Trace without that group. Not checked: row colors and a second Trace in the running app, native Windows use, the installed-app X11 tests.
-- Remaining for REQ-TRACE-028: sharing a preset with the project.
 
 ## DEV-008 / DEV-039 — Filters that keep whole messages; diagnostics in a replay (2026-12-29)
 
@@ -60,7 +85,6 @@
 - Added: a star makes a signal a [favorite](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29). The Signal Explorer lists the favorites first, and **+ Signal** offers them together with the signals used last. Kept for the user per project, outside of the project.
 - Fixed: Numeric Display and Calibration Table showed their signals after opening a project in the order in which the files were loaded, not in the saved one.
 - Evidence (Linux, local): Clippy; 3748 workspace tests passed, 86 ignored. In the running app (Xvfb, light and dark, demo vehicle and ECU): stars on a DBC signal, an ECU variable and a computed signal, shown from the favorites, the last used signals, kept after a restart, the order of a Numeric Display after opening. Not checked: CANopen signals in the running app, native Windows use.
-- Remaining: the favorites of the Symbol Explorer and of the CANopen object list are not kept.
 
 ## DEV-025 — Keyboard shortcuts can be changed; macros (2026-12-29)
 
