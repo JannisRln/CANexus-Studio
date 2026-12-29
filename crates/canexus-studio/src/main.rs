@@ -1272,7 +1272,7 @@ impl DockContent<Panel> for Panels<'_> {
                 } else if self.project_bindings.as_deref().is_some_and(|bindings| {
                     bindings
                         .iter()
-                        .any(|binding| binding.panel() == *panel && binding.is_inspector())
+                        .any(|binding| binding.panel() == *panel && binding.follows_trace())
                 }) {
                     self.show_inspector(ui, *panel);
                 } else if let Some(binding) =
@@ -1595,18 +1595,25 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
-    /// Render the same Inspector for standalone and portable widget instances.
+    /// Render the same Inspector for standalone and portable widget instances,
+    /// or a Frame Difference, which follows a Trace in the same way.
     fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
         canexus_studio::design_system::native_scope(ui, |ui| {
             ui.push_id(panel, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.inspector_body(ui, panel));
+                let bindings = self.project_bindings.as_deref().unwrap_or_default();
+                let mut bindings = bindings.iter();
+                if bindings.any(|binding| binding.panel() == panel && binding.is_difference()) {
+                    self.inspector_body(ui, panel, true);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.inspector_body(ui, panel, false));
+                }
             });
         });
     }
 
-    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel) {
+    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel, difference: bool) {
         use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
         use property_inspector::FramePin;
 
@@ -1620,12 +1627,18 @@ impl Panels<'_> {
             |bindings| {
                 bindings
                     .iter()
-                    .filter(|binding| binding.is_trace() || binding.database_view().is_some())
+                    .filter(|binding| {
+                        binding.is_trace() || (!difference && binding.database_view().is_some())
+                    })
                     .map(|binding| (binding.panel(), binding.title()))
                     .collect()
             },
         );
-        let followed = *self.inspector_source;
+        let mut followed = *self.inspector_source;
+        // The selection of a Database is no frame.
+        if difference && !choices.iter().any(|(source, _)| *source == followed) {
+            followed = choices.first().map_or(followed, |(source, _)| *source);
+        }
         let state = self.inspector_states.entry(panel).or_default();
         ds::chrome(ui, ds::ChromeKind::WidgetToolbar, |ui| {
             let selected = state.local_source.map_or("Follow selection", |source| {
@@ -1650,8 +1663,15 @@ impl Panels<'_> {
         });
         let source = state.source(followed);
         let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
-            ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
-            ds::empty_state(ui, "Choose an available Trace or Database on this page.");
+            ds::status(ui, StatusKind::Warning, "Source unavailable");
+            ds::empty_state(
+                ui,
+                if difference {
+                    "Choose an available Trace on this page."
+                } else {
+                    "Choose an available Trace or Database on this page."
+                },
+            );
             return;
         };
         if let Some(view) = self.project_bindings.as_deref().and_then(|bindings| {
@@ -1690,6 +1710,11 @@ impl Panels<'_> {
             timing: (!frozen).then_some(&self.bus_stats.timing),
             ..ViewContext::default()
         };
+        if difference {
+            let all = &mut state.show_unchanged;
+            inspector_diff::widget(ui, source, trace, snapshot, &view, all);
+            return;
+        }
         // Source frame of a multi-frame message chosen in the Inspector.
         let mut jump = None;
         if let Some(pin) = state.pin {
@@ -1797,7 +1822,7 @@ impl Panels<'_> {
                     .bookmarks
                     .borrow_mut()
                     .action_button(ui, source, &event, rel);
-                inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                inspector_diff::show(ui, &mut trace.diff_reference, &event, &view);
                 if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
                 {
                     self.signals.request_frame(&event);
@@ -3875,7 +3900,8 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Set as comparison reference")
                                     .on_hover_text(
                                         "Compare frames of this message with this exact \
-                                         frame in the vs Reference column and the Inspector",
+                                         frame in the vs Reference column, the Inspector and \
+                                         the widget Frame Difference",
                                     )
                                     .clicked()
                                 {
@@ -10913,7 +10939,7 @@ impl eframe::App for App {
                 && (visible(*panel)
                     || pages.is_some_and(|pages| {
                         pages.bindings.iter().any(|binding| {
-                            binding.is_inspector()
+                            binding.follows_trace()
                                 && visible(binding.panel())
                                 && self
                                     .inspector_states

@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-025 — Frame Difference as a widget (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
+- Added: the widget [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) with bytes and signals of the reference and the selected frame side by side. The section of the Inspector has the same display instead of lines of text.
+- Evidence (Linux, local): Clippy; 3793 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): CAN FD and Classic frames in both views, following the selection, jump to the reference, still there after saving and a restart; the section of the Inspector.
+- Remaining for REQ-TRACE-055: whole messages of several frames; detached windows and Windows by hand.
+
 ## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
