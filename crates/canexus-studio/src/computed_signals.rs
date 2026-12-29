@@ -267,7 +267,7 @@ impl ComputedSignals {
     }
 
     /// The input for a signal, or why a formula of the project cannot use it.
-    fn input_of(&self, binding: &SignalBinding) -> Result<ComputedInput, String> {
+    pub(crate) fn input_of(&self, binding: &SignalBinding) -> Result<ComputedInput, String> {
         Ok(match binding {
             SignalBinding::Dbc(dbc) => {
                 let path = dbc.path.as_deref();
@@ -335,7 +335,7 @@ fn binding_of(input: &ComputedInput, home: &Home) -> SignalBinding {
 }
 
 /// Name of a signal without its place.
-fn short_name(input: &ComputedInput) -> String {
+pub(crate) fn short_name(input: &ComputedInput) -> String {
     match input {
         ComputedInput::Dbc(dbc) => dbc.signal.clone(),
         ComputedInput::Xcp(xcp) => xcp.symbol().path(),

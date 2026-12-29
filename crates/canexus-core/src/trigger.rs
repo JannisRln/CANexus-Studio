@@ -2,8 +2,8 @@
 //! (REQ-TX-011, REQ-TX-012, REQ-TX-013).
 //!
 //! The host feeds observed CAN frames ([`TriggerEngine::on_frame`]), error
-//! frames and controller state changes ([`TriggerEngine::on_bus_event`]) and
-//! time ([`TriggerEngine::on_time`]). The engine evaluates configured triggers in
+//! frames and controller state changes ([`TriggerEngine::on_bus_event`]),
+//! measured values ([`TriggerEngine::on_value`]) and time ([`TriggerEngine::on_time`]). The engine evaluates configured triggers in
 //! insertion order and returns [`TriggerOutput`]s: firings with typed
 //! [`TriggerAction`]s and completed [`TriggerSnapshot`]s. It never performs a
 //! side effect; actions that need authorization carry that requirement and
@@ -53,13 +53,14 @@ pub use action::{LoggingTargetId, RequiredAuthorization, ScriptId, TriggerAction
 pub use capture::{CaptureConfig, SnapshotFlags, TriggerSnapshot};
 pub use condition::{
     BusCondition, BusEventMatch, CompareOp, Condition, DataMatch, FrameCondition, IdMatch,
-    SignalCondition, SignalTest, TimeCondition, MAX_COUNT, MAX_DATA_MATCH_BYTES,
+    SignalCondition, SignalTest, TimeCondition, ValueCondition, MAX_COUNT, MAX_DATA_MATCH_BYTES,
 };
 
 use crate::{
     can::{bus_event::CanBusEvent, CanFrame},
     event::Observed,
-    time::ClockDomainId,
+    measurement::runtime::watch::WatchedValue,
+    time::{ClockDomainId, EventTimestamp},
     SourceId,
 };
 use capture::{build_snapshot, Entry, Pending, Ring};
@@ -243,9 +244,9 @@ pub struct TriggerFiring {
     pub trigger: TriggerId,
     /// 1-based firing count of this trigger.
     pub sequence: u64,
-    /// Engine time.
+    /// Engine time, or the time of the causing value.
     pub at: Duration,
-    /// Causing frame, if any.
+    /// Causing frame, if any; for a value the message that carried it.
     pub event: Option<crate::event::RawEventId>,
     /// Causing bus event, if any.
     pub bus_event: Option<Observed<CanBusEvent>>,
@@ -291,6 +292,8 @@ pub struct EngineStats {
     pub frames: u64,
     /// Bus events fed.
     pub bus_events: u64,
+    /// Measured values fed.
+    pub values: u64,
     /// Time moved backwards and was clamped.
     pub time_regressions: u64,
     /// Frames from another clock domain or without elapsed time.
@@ -579,7 +582,7 @@ impl TriggerEngine {
             observed: *observed,
             missing_before: missing,
         };
-        self.run(Some(entry), None)
+        self.run(Some(entry), None, None)
     }
 
     /// Feeds one observed bus event. `now` is the current engine time by the
@@ -593,17 +596,34 @@ impl TriggerEngine {
         now: Duration,
     ) -> Vec<TriggerOutput> {
         self.stats.bus_events += 1;
-        let ts = observed.timestamp;
-        if self.domain.is_none() && self.epoch.is_none() {
-            self.provisional = Some(ts.domain);
-        }
-        let own_clock = self.domain.or(self.provisional) == Some(ts.domain);
-        let at = ts
-            .elapsed_ns()
-            .filter(|_| own_clock)
-            .map_or(now, Duration::from_nanos);
+        let at = self.own_time(observed.timestamp).unwrap_or(now);
         self.advance(self.now.max(at));
-        self.run(None, Some(observed))
+        self.run(None, Some(observed), None)
+    }
+
+    /// Feeds one value of a measured signal. `now` is the current engine time
+    /// by the host's estimate.
+    ///
+    /// Values are decoded beside the frames and reach the host after them, so
+    /// a condition that joins both sees the frame first. The firing names the
+    /// message and the time of the value; everything else counts from the
+    /// time at which it arrived.
+    pub fn on_value(&mut self, value: &WatchedValue, now: Duration) -> Vec<TriggerOutput> {
+        self.stats.values += 1;
+        let at = self.own_time(value.timestamp).map_or(now, |at| at.min(now));
+        self.advance(self.now.max(at));
+        self.run(None, None, Some((value, at)))
+    }
+
+    /// The time in engine time, if it is of the clock of the engine.
+    fn own_time(&mut self, time: EventTimestamp) -> Option<Duration> {
+        if self.domain.is_none() && self.epoch.is_none() {
+            self.provisional = Some(time.domain);
+        }
+        let own_clock = self.domain.or(self.provisional) == Some(time.domain);
+        time.elapsed_ns()
+            .filter(|_| own_clock)
+            .map(Duration::from_nanos)
     }
 
     /// Current engine time.
@@ -639,7 +659,7 @@ impl TriggerEngine {
     /// timeouts).
     pub fn on_time(&mut self, now: Duration) -> Vec<TriggerOutput> {
         self.advance(now);
-        self.run(None, None)
+        self.run(None, None, None)
     }
 
     /// Completes all pending snapshots as incomplete (for example at
@@ -675,6 +695,7 @@ impl TriggerEngine {
         &mut self,
         entry: Option<Entry>,
         bus: Option<&Observed<CanBusEvent>>,
+        value: Option<(&WatchedValue, Duration)>,
     ) -> Vec<TriggerOutput> {
         let now = self.now;
         let epoch = self.epoch.unwrap_or(now);
@@ -708,6 +729,7 @@ impl TriggerEngine {
                 epoch,
                 frame: entry.as_ref().map(|e| &e.observed),
                 bus,
+                value: value.map(|(value, _)| value),
                 signal_decode_errors: 0,
                 cache: &mut cache,
             };
@@ -717,7 +739,7 @@ impl TriggerEngine {
             let edge = o.pulse || (o.level && !t.prev_level);
             t.prev_level = o.level;
             if edge {
-                fire(t, now, entry.as_ref(), bus, &mut out);
+                fire(t, now, entry.as_ref(), bus, value, &mut out);
             }
             if let Some(e) = entry {
                 t.ring.push(e);
@@ -751,6 +773,7 @@ fn fire(
     now: Duration,
     entry: Option<&Entry>,
     bus: Option<&Observed<CanBusEvent>>,
+    value: Option<(&WatchedValue, Duration)>,
     out: &mut Vec<TriggerOutput>,
 ) {
     if t.disarmed {
@@ -800,8 +823,11 @@ fn fire(
     out.push(TriggerOutput::Fired(TriggerFiring {
         trigger: t.id,
         sequence,
-        at: now,
-        event: entry.map(|e| e.observed.id),
+        at: value.map_or(now, |(_, at)| at),
+        event: match value {
+            Some((value, _)) => value.event_id,
+            None => entry.map(|e| e.observed.id),
+        },
         bus_event: bus.copied(),
         actions: t.actions.clone(),
         snapshot: disposition,

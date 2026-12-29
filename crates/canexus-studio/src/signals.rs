@@ -32,6 +32,7 @@ use canexus_core::{
         MeasurementObjectKey as SignalKey,
     },
 };
+use canexus_project::computed_definition::ComputedInput;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
@@ -57,6 +58,7 @@ use crate::{
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
+    trigger_model::ValueSignal,
     Panel,
 };
 
@@ -911,6 +913,8 @@ pub struct SignalWorkspace {
     computed_editor: Option<Editor>,
     /// The XCP catalog the computed signals were checked with.
     computed_units: Vec<(SignalKey, String)>,
+    /// A signal is chosen for a trigger, or was and is not taken yet.
+    trigger_pick: Option<Option<ValueSignal>>,
 }
 
 /// Where the signal picker adds a signal.
@@ -920,6 +924,8 @@ pub(crate) enum PickerTarget {
     Panel(Panel),
     /// The open formula editor.
     Formula,
+    /// The condition of a trigger being edited.
+    Trigger,
 }
 
 /// How long a plot that was just opened may take to receive a sample.
@@ -996,6 +1002,7 @@ impl SignalWorkspace {
             computed: ComputedSignals::default(),
             computed_editor: None,
             computed_units: Vec::new(),
+            trigger_pick: None,
         }
     }
 
@@ -1748,6 +1755,10 @@ impl SignalWorkspace {
                 let inputs = inputs.map(|input| self.computed.binding_of(input));
                 Some(("the formula".to_owned(), inputs.collect()))
             }
+            PickerTarget::Trigger => {
+                let open = matches!(self.trigger_pick, Some(None));
+                open.then(|| ("the trigger".to_owned(), Vec::new()))
+            }
         }
     }
 
@@ -1766,7 +1777,79 @@ impl SignalWorkspace {
                 let editor = editor.ok_or("The formula is no longer open")?;
                 editor.add(&self.computed, &binding)
             }
+            PickerTarget::Trigger => {
+                let signal = self.value_signal(&self.computed.input_of(&binding)?)?;
+                self.trigger_pick = Some(Some(signal));
+                Ok(())
+            }
         }
+    }
+
+    /// Opens the picker for a condition of a trigger, or closes it.
+    pub(crate) fn pick_for_trigger(&mut self, open: bool) {
+        self.trigger_pick = open.then_some(None);
+        if open {
+            self.picker_request = Some(PickerTarget::Trigger);
+        }
+    }
+
+    /// The signal chosen for a trigger, once.
+    pub(crate) fn take_trigger_signal(&mut self) -> Option<ValueSignal> {
+        self.trigger_pick.take_if(|pick| pick.is_some()).flatten()
+    }
+
+    /// A saved signal of a trigger, or why it cannot be used.
+    pub(crate) fn value_signal(&self, input: &ComputedInput) -> Result<ValueSignal, String> {
+        let (name, meta) = match input {
+            ComputedInput::Computed { id } => {
+                let mut entries = self.computed.entries().iter();
+                let entry = entries.find(|entry| &entry.definition.id == id);
+                let entry = entry.ok_or("The computed signal does not exist")?;
+                let name = entry.definition.name.clone();
+                if entry.check.error.is_some() {
+                    return Err(format!("The computed signal {name} has no value"));
+                }
+                (name, entry.meta())
+            }
+            other => {
+                let binding = self.computed.binding_of(other);
+                let (slots, ecus) = (self.library.slots(), &self.ecus);
+                let name = computed_signals::short_name(other);
+                // Units of ECU variables are known only while they are
+                // measured; a trigger does not start again for them.
+                let meta = Self::computed_input(slots, ecus, &self.frame_sources, &[], &binding);
+                let meta = meta.ok_or_else(|| format!("The project has no signal {name}"))?;
+                (name, meta)
+            }
+        };
+        Ok(ValueSignal {
+            input: input.clone(),
+            name,
+            meta,
+        })
+    }
+
+    /// ECU variables behind signals of the store.
+    pub(crate) fn measured_sources(&self, keys: &[&SignalKey]) -> Vec<XcpSignalKey> {
+        let mut signals = Vec::new();
+        for key in keys {
+            signals.extend(key.as_xcp().cloned());
+            let sources = self.computed.set().sources(key).iter();
+            signals.extend(sources.filter_map(|key| key.as_xcp().cloned()));
+        }
+        signals
+    }
+
+    /// CANopen signals that match a search.
+    pub(crate) fn canopen_candidates(&self, query: &str) -> Vec<&SeriesMeta> {
+        let query = tokens(query);
+        let mut found = Vec::new();
+        for source in self.frame_sources.iter() {
+            let id = format!("0x{:X}", source.can_id().raw());
+            let signals = source.signals().iter();
+            found.extend(signals.filter(|meta| canopen_matches(meta, &id, &query)));
+        }
+        found
     }
 
     /// The computed signal whose formula is open.
@@ -4130,6 +4213,28 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             false,
         );
         workspace.set_frame_sources(loaded.sources, loaded.notes);
+        // The picker finds it, also for a trigger.
+        for (query, found) in [("", true), ("speed 0x185", true), ("rpdo", false)] {
+            let candidates = workspace.canopen_candidates(query);
+            assert_eq!(candidates.iter().any(|m| m.key == meta.key), found);
+        }
+        assert!(workspace.picker_target(PickerTarget::Trigger).is_none());
+        workspace.pick_for_trigger(true);
+        assert_eq!(workspace.take_picker_request(), Some(PickerTarget::Trigger));
+        assert!(workspace.picker_target(PickerTarget::Trigger).is_some());
+        assert_eq!(workspace.take_trigger_signal(), None);
+        workspace
+            .picker_add(PickerTarget::Trigger, binding.clone())
+            .unwrap();
+        let chosen = workspace.take_trigger_signal().unwrap();
+        assert_eq!(chosen.meta.key, meta.key);
+        assert_eq!(workspace.take_trigger_signal(), None);
+        assert_eq!(
+            workspace.value_signal(&chosen.input),
+            Ok(chosen),
+            "as saved in a project"
+        );
+
         let (generation, revision) = workspace.selection_scope();
         let bindings = workspace
             .measurement_drop_bindings(

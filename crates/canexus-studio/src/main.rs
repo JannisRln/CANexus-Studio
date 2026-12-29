@@ -7154,6 +7154,20 @@ impl App {
                 places.push((place, signals));
             }
         }
+        // A trigger that is on needs its signals also without a display.
+        for (name, keys) in self.trigger.measured() {
+            let signals = self.signals.measured_sources(&keys);
+            if signals.is_empty() {
+                continue;
+            }
+            shown.extend(signals.iter().cloned());
+            let place = project_pages::SignalPlace {
+                title: format!("Trigger {name}"),
+                page: None,
+                panel: None,
+            };
+            places.push((place, signals));
+        }
         // Inputs of operating points are measured like shown signals.
         let inputs = self
             .project_pages
@@ -10797,6 +10811,21 @@ impl eframe::App for App {
             self.trigger_last = Some(link.clone());
         }
         let changes = self
+            .signals
+            .follow_computed(self.project.open_project(), self.project.computed());
+        for (id, table) in changes {
+            let result = self.project.stage_computed(&id, table);
+            self.signals.computed_accepted(&id, result);
+        }
+        if self.trigger.take_pick_request() {
+            self.signals.pick_for_trigger(true);
+        } else if !self.trigger.is_picking() {
+            self.signals.pick_for_trigger(false);
+        }
+        if let Some(signal) = self.signals.take_trigger_signal() {
+            self.trigger.picked(signal);
+        }
+        let changes = self
             .project
             .open_project()
             .map(|project| {
@@ -10806,6 +10835,7 @@ impl eframe::App for App {
                         self.signals.dbc_library().slots(),
                     ),
                     generators: &mut self.generators,
+                    values: &|input| self.signals.value_signal(input),
                 };
                 self.trigger
                     .follow_project(self.project.triggers(), &mut names)
@@ -10814,13 +10844,6 @@ impl eframe::App for App {
         for (id, table) in changes {
             let result = self.project.stage_trigger(&id, table);
             self.trigger.change_accepted(&id, result);
-        }
-        let changes = self
-            .signals
-            .follow_computed(self.project.open_project(), self.project.computed());
-        for (id, table) in changes {
-            let result = self.project.stage_computed(&id, table);
-            self.signals.computed_accepted(&id, result);
         }
         // Trigger actions reach the worker and the recorder even while the
         // Send and Trigger tabs are hidden.

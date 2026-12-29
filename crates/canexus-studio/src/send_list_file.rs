@@ -310,9 +310,9 @@ fn render_step(step: &StepDraft, names: &HashMap<RowId, &str>) -> Result<StepOut
                     out.condition = Some("signal");
                     out.signal = Some(signal.signal.clone());
                     out.channel = Some(signal.channel);
-                    out.test = Some(test_name(signal.test));
-                    out.op = Some(op_name(signal.op));
-                    out.value = Some(signal.value_text.clone());
+                    out.test = Some(test_name(signal.test.kind));
+                    out.op = Some(op_name(signal.test.op));
+                    out.value = Some(signal.test.value_text.clone());
                 }
                 _ => return Err("only frame and signal conditions can be saved".to_owned()),
             }
@@ -444,7 +444,7 @@ fn check_sequence(sequence: &SequenceDraft) -> Result<(), String> {
                     }
                     LeafDraft::Signal(signal) => {
                         check_text(&signal.signal, "signal name")?;
-                        check_text(&signal.value_text, "value")
+                        check_text(&signal.test.value_text, "value")
                     }
                     _ => Err("only frame and signal conditions can be waited for".to_owned()),
                 }),
@@ -764,7 +764,7 @@ fn decode_step(entry: &mut Entry, rows: &HashMap<String, RowId>) -> Result<StepD
                     let mut signal = SignalDraft::default();
                     signal.signal = entry.str_req("signal")?;
                     signal.channel = entry.u32_or("channel", 0)?;
-                    signal.test = match entry.str_req("test")?.as_str() {
+                    signal.test.kind = match entry.str_req("test")?.as_str() {
                         "compare" => SignalTestKind::Compare,
                         "rising" => SignalTestKind::Rising,
                         "falling" => SignalTestKind::Falling,
@@ -772,12 +772,12 @@ fn decode_step(entry: &mut Entry, rows: &HashMap<String, RowId>) -> Result<StepD
                         other => return Err(format!("unknown test \"{other}\"")),
                     };
                     let op = entry.str_opt("op")?.unwrap_or_else(|| ">".to_owned());
-                    signal.op = COMPARE_OPS
+                    signal.test.op = COMPARE_OPS
                         .iter()
                         .find(|(_, text)| *text == op)
                         .map(|(op, _)| *op)
                         .ok_or_else(|| format!("unknown operator \"{op}\""))?;
-                    signal.value_text = entry.str_req("value")?;
+                    signal.test.value_text = entry.str_req("value")?;
                     LeafDraft::Signal(signal)
                 }
                 other => return Err(format!("unknown condition \"{other}\"")),
@@ -1041,9 +1041,9 @@ mod tests {
         let mut signal = SignalDraft::default();
         signal.signal = "Speed".into();
         signal.channel = 1;
-        signal.test = SignalTestKind::Crossing;
-        signal.op = CompareOp::Le;
-        signal.value_text = "12.5".into();
+        signal.test.kind = SignalTestKind::Crossing;
+        signal.test.op = CompareOp::Le;
+        signal.test.value_text = "12.5".into();
         let mut seq = SequenceDraft::new(1);
         seq.name = "Everything".into();
         seq.steps = vec![

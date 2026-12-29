@@ -12,6 +12,9 @@
 //! and Notify run in the host; InvokeScript is forwarded to the UI thread and
 //! starts a project script under the Script Manager's own gates.
 //!
+//! Measured values are joined with the frames by their time, so a replay gives
+//! the same firings at every speed.
+//!
 //! The engine clock follows the frame timestamps only (no wall-clock ticks),
 //! so time conditions advance with replayed frames, independent of the
 //! replay speed and not while paused. A position jump backwards (seek, stop,
@@ -34,14 +37,18 @@ use canexus_core::{
 use crate::{
     capture::{TriggerEnds, TriggerLink},
     replay_bus::ReplayBus,
+    signal_store::SignalFeed,
     trigger_actions::SCRIPT_QUEUE_LIMIT,
-    trigger_host::{EffectKind, ScriptRequest, TriggerHost},
+    trigger_host::{values::MeasuredValues, EffectKind, ScriptRequest, TriggerHost},
 };
 
 /// Panel commands applied per worker pass.
 const COMMAND_BATCH: usize = 64;
 /// Minimum interval between published statuses.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Longest wait for the store to decode the frames of one step.
+const VALUE_WAIT: Duration = Duration::from_secs(1);
 
 /// Trigger evaluation owned by the replay worker.
 pub(crate) struct ReplayTriggers {
@@ -55,6 +62,12 @@ pub(crate) struct ReplayTriggers {
     bus: ReplayBus,
     bus_events: Vec<Observed<CanBusEvent>>,
     last_publish: Option<Instant>,
+    values: MeasuredValues,
+    signals: Option<SignalFeed>,
+    /// Start of the recording on the axis of the frames.
+    first_ns: u64,
+    /// The store read frames that are not played for the triggers.
+    skipped: bool,
 }
 
 impl ReplayTriggers {
@@ -74,8 +87,37 @@ impl ReplayTriggers {
             bus: ReplayBus::default(),
             bus_events: Vec::new(),
             last_publish: None,
+            values: MeasuredValues::default(),
+            signals: None,
+            first_ns: 0,
+            skipped: false,
         };
         (runtime, link, enabled)
+    }
+
+    /// Sets the store that decodes the replayed frames, which counts the time
+    /// from `first_ns` on.
+    pub(crate) fn set_signals(&mut self, feed: Option<&SignalFeed>, first_ns: u64) {
+        self.values = MeasuredValues::new(feed.and_then(SignalFeed::watch));
+        self.signals = feed.cloned();
+        self.first_ns = first_ns;
+    }
+
+    /// Call it before the store gets frames, `played` or only for the views.
+    pub(crate) fn prepare(&mut self, played: bool) {
+        if played && std::mem::take(&mut self.skipped) && self.values.is_used() {
+            self.take_values();
+            self.values.taken.clear();
+        }
+        self.skipped |= !played;
+    }
+
+    /// Waits for the values of all frames the store got.
+    fn take_values(&mut self) {
+        if let Some(feed) = &self.signals {
+            feed.drain(VALUE_WAIT);
+        }
+        self.values.take(&mut self.host);
     }
 
     /// Sets the error frames and controller states the recording contains.
@@ -127,8 +169,18 @@ impl ReplayTriggers {
             self.host.restart_evaluation();
             self.bus.restart();
         }
+        if self.values.is_used() {
+            self.take_values();
+        }
+        let values = std::mem::take(&mut self.values.taken);
+        let mut values = values.as_slice();
+        // The store starts again where the recording does.
+        let pass = frames
+            .windows(2)
+            .rposition(|pair| pair[1].timeline_ns < pair[0].timeline_ns)
+            .map_or(0, |last| last + 1);
         self.scratch.clear();
-        for frame in frames {
+        for (index, frame) in frames.iter().enumerate() {
             if self
                 .last_timeline
                 .is_some_and(|last| frame.timeline_ns < last)
@@ -154,10 +206,21 @@ impl ReplayTriggers {
                 self.scratch.clear();
                 self.feed_bus();
             }
+            if index >= pass {
+                let t = frame.timeline_ns.saturating_sub(self.first_ns) as f64 / 1e9;
+                let before = values.partition_point(|value| value.t < t);
+                if before > 0 {
+                    self.host.feed(&self.scratch, Duration::ZERO);
+                    self.scratch.clear();
+                    self.host.feed_values(&values[..before], Duration::ZERO);
+                    values = &values[before..];
+                }
+            }
             self.scratch.push(frame.observed);
         }
         self.host.feed(&self.scratch, Duration::ZERO);
         self.scratch.clear();
+        self.host.feed_values(values, Duration::ZERO);
     }
 
     /// Applies panel commands, dispatches the effects of firings and
@@ -169,6 +232,8 @@ impl ReplayTriggers {
                 Err(_) => break,
             }
         }
+        let enabled = self.enabled.load(Ordering::Acquire);
+        self.values.follow(&self.host, enabled);
         for effect in self.host.take_effects() {
             match effect.kind {
                 EffectKind::StartTx(_) => {
