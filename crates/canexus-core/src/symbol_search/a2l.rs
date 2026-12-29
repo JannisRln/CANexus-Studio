@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use a2lfile::{
     A2lObjectName, AxisDescr, AxisDescrAttribute, AxisPts, Characteristic, CharacteristicType,
-    CompuMethod, ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Measurement,
-    Module, PhysUnit, SymbolLink,
+    ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Measurement, Module, PhysUnit,
+    SymbolLink,
 };
 
 /// Largest accepted A2L file (including resolved `/include` files are not
@@ -63,7 +63,7 @@ pub enum NoLimits {
     /// The file gives none: no numbers in order, or 0 for both.
     None,
     /// The file calculates the value with a table, a formula or a function
-    /// that is not linear, or its conversion is missing.
+    /// that is neither linear nor a reciprocal, or its conversion is missing.
     Conversion,
     /// The limits are not those of the whole stored value: text, single bits,
     /// or a curve or map that is stored together with its axes.
@@ -72,13 +72,29 @@ pub enum NoLimits {
     Texts,
 }
 
-/// The physical value of a stored one: `stored * factor + offset`.
+/// The physical value of a stored one: `stored * factor + offset`, or
+/// `factor / stored + offset`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scale {
+    pub reciprocal: bool,
     pub factor: f64,
     pub offset: f64,
     /// Empty if the file names none.
     pub unit: String,
+}
+
+impl Scale {
+    fn valid(&self) -> bool {
+        self.factor.is_finite() && self.factor != 0.0 && self.offset.is_finite()
+    }
+
+    fn physical(&self, stored: f64) -> f64 {
+        if self.reciprocal {
+            self.factor / stored + self.offset
+        } else {
+            stored * self.factor + self.offset
+        }
+    }
 }
 
 /// Most texts taken for one variable.
@@ -113,9 +129,10 @@ pub struct Parameter {
     pub measured: bool,
     /// The variable from `SYMBOL_LINK`, if the parameter starts there.
     pub symbol: Option<String>,
-    /// Lowest and highest value as it is stored in the ECU.
+    /// Lowest and highest value as it is stored in the ECU. Infinite for a
+    /// physical limit that no stored value of a reciprocal has.
     pub limits: Result<(f64, f64), NoLimits>,
-    /// `None` if the whole stored value has no linear conversion.
+    /// `None` if the whole stored value has another conversion or none.
     pub scale: Option<Scale>,
     /// Texts of stored values (`TAB_VERB`), ascending by value. `None` if
     /// there are none or too many.
@@ -374,7 +391,7 @@ fn fixed(module: &Module, axis: &AxisDescr) -> Option<AxisPoints> {
         .into_iter()
         // 3 * 0.1 is 0.3 and not 0.30000000000000004.
         .map(|value| {
-            let physical = value * scale.factor + scale.offset;
+            let physical = scale.physical(value);
             let rounded: f64 = format!("{physical:.12e}").parse().ok()?;
             rounded.is_finite().then_some(rounded)
         })
@@ -446,12 +463,51 @@ fn ordered<T>(
     }
 }
 
-/// Factor and offset from the physical to the stored value.
-fn conversion(module: &Module, name: &str) -> Option<(f64, f64)> {
+/// The conversion a method describes, without the unit.
+fn conversion(module: &Module, name: &str) -> Option<Scale> {
     if name == "NO_COMPU_METHOD" {
-        return Some((1.0, 0.0));
+        return Some(linear(1.0, 0.0));
     }
-    to_stored(module.compu_method.get(name)?)
+    let method = module.compu_method.get(name)?;
+    let scale = match method.conversion_type {
+        ConversionType::Identical => linear(1.0, 0.0),
+        // physical = a * stored + b
+        ConversionType::Linear => {
+            let coeffs = method.coeffs_linear.as_ref()?;
+            linear(coeffs.a, coeffs.b)
+        }
+        // stored = (a x² + b x + c) / (d x² + e x + f) with x = physical
+        ConversionType::RatFunc => {
+            let c = method.coeffs.as_ref()?;
+            if (c.a, c.d) != (0.0, 0.0) {
+                return None;
+            }
+            if c.e == 0.0 {
+                // Divided once, so that the inverse of 10 is 0.1.
+                let (scale, offset) = (c.b / c.f, c.c / c.f);
+                linear(1.0 / scale, -offset / scale)
+            } else if c.b == 0.0 {
+                Scale {
+                    reciprocal: true,
+                    ..linear(c.c / c.e, -c.f / c.e)
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    scale.valid().then_some(scale)
+}
+
+fn linear(factor: f64, offset: f64) -> Scale {
+    Scale {
+        reciprocal: false,
+        factor,
+        // No negative zero.
+        offset: offset + 0.0,
+        unit: String::new(),
+    }
 }
 
 fn scale(module: &Module, values: &Values<'_>) -> Option<Scale> {
@@ -459,29 +515,15 @@ fn scale(module: &Module, values: &Values<'_>) -> Option<Scale> {
         return None;
     }
     let method = module.compu_method.get(values.conversion);
-    let (factor, offset) = match method {
-        // The numbers of the file, not twice the reciprocal of them.
-        Some(method) if method.conversion_type == ConversionType::Linear => {
-            to_stored(method)?;
-            let coeffs = method.coeffs_linear.as_ref()?;
-            (coeffs.a, coeffs.b)
-        }
-        _ => {
-            let (scale, offset) = conversion(module, values.conversion)?;
-            // No negative zero.
-            (1.0 / scale, 0.0 - offset / scale)
-        }
-    };
     let unit = values
         .unit
         .map(|own| own.unit.as_str())
         .or(method.map(|method| method.unit.as_str()))
         .unwrap_or_default()
         .trim();
-    (factor.is_finite() && factor != 0.0 && offset.is_finite()).then(|| Scale {
-        factor,
-        offset,
+    Some(Scale {
         unit: unit.to_owned(),
+        ..conversion(module, values.conversion)?
     })
 }
 
@@ -550,9 +592,14 @@ fn stored_limits(module: &Module, values: &Values<'_>) -> Result<(f64, f64), NoL
     if !(lower.is_finite() && upper.is_finite() && lower <= upper) || (lower, upper) == (0.0, 0.0) {
         return Err(NoLimits::None);
     }
-    let (scale, offset) = conversion(module, values.conversion).ok_or(NoLimits::Conversion)?;
+    let scale = conversion(module, values.conversion).ok_or(NoLimits::Conversion)?;
     let stored = |value: f64| {
-        let value = value * scale + offset;
+        let part = value - scale.offset;
+        let value = if scale.reciprocal {
+            scale.factor / part
+        } else {
+            part / scale.factor
+        };
         // 100 with a factor of 0.1 is 1000, not 999.999...
         let whole = value.round();
         if (value - whole).abs() <= whole.abs().max(1.0) * 1e-9 {
@@ -561,33 +608,30 @@ fn stored_limits(module: &Module, values: &Values<'_>) -> Result<(f64, f64), NoL
             value
         }
     };
-    let (a, b) = (stored(lower), stored(upper));
-    if !(a.is_finite() && b.is_finite()) {
+    let (mut a, mut b) = (stored(lower), stored(upper));
+    if scale.reciprocal {
+        // Between the limits is no value around 0, or it is all of them.
+        if lower < scale.offset && upper > scale.offset {
+            return Err(NoLimits::Conversion);
+        }
+        // The offset itself has no stored value. The other limit says on
+        // which side of 0 the stored values are.
+        if lower == scale.offset {
+            a = f64::INFINITY.copysign(b);
+        }
+        if upper == scale.offset {
+            b = f64::INFINITY.copysign(a);
+        }
+        if a.is_infinite() && b.is_infinite() {
+            return Err(NoLimits::Conversion);
+        }
+    } else if !(a.is_finite() && b.is_finite()) {
+        return Err(NoLimits::Conversion);
+    }
+    if a.is_nan() || b.is_nan() {
         return Err(NoLimits::Conversion);
     }
     Ok((a.min(b), a.max(b)))
-}
-
-/// Factor and offset from the physical to the stored value.
-fn to_stored(method: &CompuMethod) -> Option<(f64, f64)> {
-    let (scale, offset) = match method.conversion_type {
-        ConversionType::Identical => (1.0, 0.0),
-        // physical = a * stored + b
-        ConversionType::Linear => {
-            let coeffs = method.coeffs_linear.as_ref()?;
-            (1.0 / coeffs.a, -coeffs.b / coeffs.a)
-        }
-        // stored = (a x² + b x + c) / (d x² + e x + f) with x = physical
-        ConversionType::RatFunc => {
-            let coeffs = method.coeffs.as_ref()?;
-            if (coeffs.a, coeffs.d, coeffs.e) != (0.0, 0.0, 0.0) {
-                return None;
-            }
-            (coeffs.b / coeffs.f, coeffs.c / coeffs.f)
-        }
-        _ => return None,
-    };
-    (scale.is_finite() && scale != 0.0 && offset.is_finite()).then_some((scale, offset))
 }
 
 /// A scalar leaf of a generic IF_DATA item, in declaration order.
@@ -780,6 +824,8 @@ mod tests {
     /begin COMPU_METHOD flat "" LINEAR "%5.1" "" COEFFS_LINEAR 0 1 /end COMPU_METHOD
     /begin COMPU_METHOD curved "" RAT_FUNC "%5.1" "" COEFFS 1 1 0 0 0 1 /end COMPU_METHOD
     /begin COMPU_METHOD table "" TAB_VERB "%5.1" "" COMPU_TAB_REF t /end COMPU_METHOD
+    /begin COMPU_METHOD period "" RAT_FUNC "%5.1" "rpm" COEFFS 0 0 60000000 0 1 0 /end COMPU_METHOD
+    /begin COMPU_METHOD shifted "" RAT_FUNC "%5.1" "" COEFFS 0 2 1 0 1 0 /end COMPU_METHOD
     /begin CHARACTERISTIC plain "" VALUE 0 RL 0 NO_COMPU_METHOD -5 100.5 /end CHARACTERISTIC
     /begin CHARACTERISTIC volt "" VALUE 0 RL 0 tenth 0.3 14.7
       SYMBOL_LINK "cal.volt" 0 /end CHARACTERISTIC
@@ -800,6 +846,10 @@ mod tests {
       /begin AXIS_DESCR STD_AXIS x same 8 0 9 /end AXIS_DESCR /end CHARACTERISTIC
     /begin CHARACTERISTIC shared "" CURVE 0 RL 0 same 0 9
       /begin AXIS_DESCR COM_AXIS x same 8 0 9 AXIS_PTS_REF a /end AXIS_DESCR /end CHARACTERISTIC
+    /begin CHARACTERISTIC speed "" VALUE 0 RL 0 period 600 6000 /end CHARACTERISTIC
+    /begin CHARACTERISTIC from_0 "" VALUE 0 RL 0 period 0 6000 /end CHARACTERISTIC
+    /begin CHARACTERISTIC around_0 "" VALUE 0 RL 0 period -1 6000 /end CHARACTERISTIC
+    /begin CHARACTERISTIC shifted "" VALUE 0 RL 0 shifted 1 6000 /end CHARACTERISTIC
   /end MODULE
 /end PROJECT
 "#;
@@ -826,6 +876,10 @@ mod tests {
                 ("text", Err(NoLimits::Meaning)),
                 ("own", Err(NoLimits::Meaning)),
                 ("shared", Ok((0.0, 9.0))),
+                ("speed", Ok((10_000.0, 100_000.0))),
+                ("from_0", Ok((10_000.0, f64::INFINITY))),
+                ("around_0", Err(NoLimits::Conversion)),
+                ("shifted", Err(NoLimits::Conversion)),
             ]
         );
         let scales: Vec<_> = parameters
@@ -847,8 +901,14 @@ mod tests {
                 ("unset", (1.0, 0.0), ""),
                 ("order", (1.0, 0.0), ""),
                 ("shared", (1.0, 0.0), ""),
+                ("speed", (6e7, 0.0), "rpm"),
+                ("from_0", (6e7, 0.0), "rpm"),
+                ("around_0", (6e7, 0.0), "rpm"),
             ]
         );
+        let reciprocal =
+            |item: &Parameter| item.scale.as_ref().is_some_and(|scale| scale.reciprocal);
+        assert_eq!(parameters.iter().filter(|item| reciprocal(item)).count(), 3);
         assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
         assert_eq!(parameters[2].symbol, None, "somewhere inside the variable");
     }

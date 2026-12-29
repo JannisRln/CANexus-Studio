@@ -90,7 +90,7 @@ The XCP Workspace page and the demo project contain one.
    parameters from the A2L file of the ECU. Your own entries stay. A Numeric
    Display has the same button, without the limits. Limits apply
    to the stored values, so they are converted to them; this needs a linear
-   conversion in the A2L file. The hint of the message lists what was not taken
+   or reciprocal conversion in the A2L file. The hint of the message lists what was not taken
    and why.
    The column **Physical** shows the value in its unit if a parameter has a
    conversion. In a narrow table it is in the hint of the ECU value. ECU value,
@@ -100,6 +100,9 @@ The XCP Workspace page and the demo project contain one.
    show what will be written.
    A conversion is `factor`, `offset` and `unit` in the entry of the parameter
    in `canexus/metadata`: physical = stored × factor + offset.
+   With `reciprocal = true` it is factor / stored + offset, for example a speed
+   the ECU stores as the time of one turn (DEV-DEC-133). A stored 0 then has no
+   physical value.
    **Unit, conversion, texts…** changes it, or removes it. It is in the row menu of
    this table and of a Numeric Display, in the menu of a plotted signal and in
    **View** of an XCP Array. The dialog shows what becomes of the ECU value. All

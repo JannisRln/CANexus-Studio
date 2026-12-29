@@ -156,6 +156,8 @@ pub enum ContextConversion {
     Identity,
     /// Physical = raw * scale + offset.
     Linear { scale: f64, offset: f64 },
+    /// Physical = scale / raw + offset.
+    Reciprocal { scale: f64, offset: f64 },
 }
 
 impl From<Conversion> for ContextConversion {
@@ -163,6 +165,7 @@ impl From<Conversion> for ContextConversion {
         match conversion {
             Conversion::Identity {} => Self::Identity,
             Conversion::Linear { scale, offset } => Self::Linear { scale, offset },
+            Conversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
         }
     }
 }
@@ -172,6 +175,7 @@ impl From<ContextConversion> for Conversion {
         match conversion {
             ContextConversion::Identity => Self::Identity {},
             ContextConversion::Linear { scale, offset } => Self::Linear { scale, offset },
+            ContextConversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
         }
     }
 }
@@ -1122,6 +1126,30 @@ mod tests {
             .collect();
         // Contexts are ordered by sequence: the linear layout, then identity.
         assert_eq!(values, [30.0, 40.0]);
+    }
+
+    #[test]
+    fn a_reciprocal_is_recorded() {
+        let mut recorded = context(0, false);
+        recorded.lists[0].odts[0][0].conversion = ContextConversion::Reciprocal {
+            scale: 1200.0,
+            offset: 1.0,
+        };
+        let line = serde_json::to_string(&recorded).unwrap();
+        let mut decoder =
+            XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
+        decoder.take_batches();
+        for raw in [40, 0, 40] {
+            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), 0);
+        }
+        let batches = decoder.take_batches();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|(batch, _)| batch.samples.iter())
+            .map(|(_, observation)| observation.reading.physical().map(|value| value.as_f64()))
+            .collect();
+        // 0 has no value; the next one has.
+        assert_eq!(values, [Some(31.0), None, Some(31.0)]);
     }
 
     #[test]

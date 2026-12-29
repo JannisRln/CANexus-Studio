@@ -1,7 +1,8 @@
 //! Physical value of parameters in the project metadata
 //! (`canexus/metadata/*.toml`, REQ-CAL-011).
 //!
-//! `physical = stored * factor + offset`, in `unit`. An ECU has the stored
+//! `physical = stored * factor + offset`, in `unit`. With `reciprocal = true`
+//! it is `factor / stored + offset`, for example a speed of a stored period. An ECU has the stored
 //! value, and limits and parameter sets hold it too. A conversion therefore
 //! only changes what is shown and typed, never what a stored value means.
 //! Like limits, the conversion of an array applies to its elements.
@@ -21,6 +22,8 @@ pub const MAX_UNIT_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversion {
+    /// The stored value divides the factor.
+    pub reciprocal: bool,
     pub factor: f64,
     pub offset: f64,
     /// Empty if there is none.
@@ -30,6 +33,7 @@ pub struct Conversion {
 impl Default for Conversion {
     fn default() -> Self {
         Self {
+            reciprocal: false,
             factor: 1.0,
             offset: 0.0,
             unit: String::new(),
@@ -51,17 +55,33 @@ impl Conversion {
     /// Whether the physical value is the stored one.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.factor == 1.0 && self.offset == 0.0
+        !self.reciprocal && self.factor == 1.0 && self.offset == 0.0
     }
 
+    /// Not finite for a stored 0 of a reciprocal.
     #[must_use]
     pub fn to_physical(&self, stored: f64) -> f64 {
-        stored * self.factor + self.offset
+        if self.reciprocal {
+            self.factor / stored + self.offset
+        } else {
+            stored * self.factor + self.offset
+        }
     }
 
     #[must_use]
     pub fn to_stored(&self, physical: f64) -> f64 {
-        (physical - self.offset) / self.factor
+        if self.reciprocal {
+            self.factor / (physical - self.offset)
+        } else {
+            (physical - self.offset) / self.factor
+        }
+    }
+
+    /// Whether a higher stored value is a lower physical one. For a
+    /// reciprocal this is so on each side of 0.
+    #[must_use]
+    pub fn falls(&self) -> bool {
+        (self.factor < 0.0) != self.reciprocal
     }
 }
 
@@ -150,7 +170,7 @@ fn conversion(entry: &Value) -> Option<Result<Conversion, Unreadable>> {
         Some(Value::Float(value)) => Ok(*value),
         Some(_) => Err(Unreadable),
     };
-    if ["factor", "offset", "unit"]
+    if ["reciprocal", "factor", "offset", "unit"]
         .iter()
         .all(|key| entry.get(key).is_none())
     {
@@ -158,6 +178,10 @@ fn conversion(entry: &Value) -> Option<Result<Conversion, Unreadable>> {
     }
     let read = || {
         let conversion = Conversion {
+            reciprocal: match entry.get("reciprocal") {
+                None => false,
+                Some(reciprocal) => reciprocal.as_bool().ok_or(Unreadable)?,
+            },
             factor: number("factor", 1.0)?,
             offset: number("offset", 0.0)?,
             unit: match entry.get("unit") {
@@ -183,6 +207,11 @@ pub fn with_conversion(
     }
     let removes = *conversion == Conversion::default();
     with_entry(catalog, ecu, path, removes, |entry| {
+        if conversion.reciprocal {
+            entry.insert("reciprocal".into(), Value::Boolean(true));
+        } else {
+            entry.remove("reciprocal");
+        }
         for (key, value, default) in [
             ("factor", conversion.factor, 1.0),
             ("offset", conversion.offset, 0.0),
@@ -232,6 +261,7 @@ mod tests {
             factor: 0.5,
             offset: -40.0,
             unit: "°C".into(),
+            ..Conversion::default()
         };
         assert_eq!(of("map"), Some(Ok(&whole)));
         // Limits of an element do not hide the conversion of the array.
@@ -264,6 +294,7 @@ mod tests {
             factor: 0.1,
             offset: 0.0,
             unit: "V".into(),
+            ..Conversion::default()
         };
         let (_, table) = set("limit", &volt).unwrap().unwrap();
         let entry = table["metadata"]["limit"].as_table().unwrap();
@@ -275,6 +306,20 @@ mod tests {
         let entry = table["metadata"]["map"].as_table().unwrap();
         assert_eq!(entry.keys().collect::<Vec<_>>(), ["max"]);
         assert!(set("unknown", &Conversion::default()).unwrap().is_none());
+        // A speed of 60,000,000 / period in µs.
+        let speed = Conversion {
+            reciprocal: true,
+            factor: 6e7,
+            ..volt
+        };
+        assert_eq!(speed.to_physical(20_000.0), 3000.0);
+        assert_eq!(speed.to_stored(3000.0), 20_000.0);
+        assert!(speed.falls() && !speed.is_identity());
+        let (_, table) = set("map", &speed).unwrap().unwrap();
+        let entry = &table["metadata"]["map"];
+        assert_eq!(conversion(entry), Some(Ok(speed)));
+        let wrong: Value = toml::from_str("reciprocal = 1").unwrap();
+        assert_eq!(conversion(&wrong), Some(Err(Unreadable)));
         for wrong in [0.0, f64::NAN, f64::INFINITY] {
             let factor = Conversion {
                 factor: wrong,

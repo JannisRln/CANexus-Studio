@@ -236,14 +236,23 @@ pub(super) fn refusal_in(
     };
     let below = limits.min.filter(|&min| number < bound(min));
     let limit = below.or_else(|| limits.max.filter(|&max| number > bound(max)))?;
-    // A negative factor turns the order.
-    let turned = conversion.is_some_and(|conversion| conversion.factor < 0.0);
-    let side = if below.is_some() == turned {
+    // A negative factor or a reciprocal turns the order. A reciprocal has
+    // none across 0.
+    let turned = conversion.is_some_and(Conversion::falls);
+    let across =
+        conversion.is_some_and(|conversion| conversion.reciprocal && limit * number <= 0.0);
+    let side = if across {
+        "Beyond"
+    } else if below.is_some() == turned {
         "Above"
     } else {
         "Below"
     };
     let limit = match conversion {
+        // 0 has no reciprocal.
+        Some(conversion) if !conversion.to_physical(limit).is_finite() => {
+            format!("{limit} of the stored value")
+        }
         Some(conversion) => physical_text(conversion, RawValue::Float64Bits(limit.to_bits())),
         None => limit.to_string(),
     };
@@ -263,7 +272,9 @@ pub(crate) fn text(limits: Limits) -> String {
 /// The conversion in words, for hints.
 pub(crate) fn formula(conversion: &Conversion) -> String {
     let mut text = "stored value".to_owned();
-    if conversion.factor != 1.0 {
+    if conversion.reciprocal {
+        text = format!("{} / stored value", conversion.factor);
+    } else if conversion.factor != 1.0 {
         text.push_str(&format!(" × {}", conversion.factor));
     }
     if conversion.offset != 0.0 {
@@ -303,9 +314,17 @@ pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> Stri
     };
     let digits = match stored {
         RawValue::Float32Bits(_) => 6.0,
+        // A quotient never ends.
+        _ if conversion.reciprocal => 9.0,
         _ => 13.0,
     };
     let physical = conversion.to_physical(number);
+    let whole = !matches!(stored, RawValue::Float32Bits(_) | RawValue::Float64Bits(_));
+    if conversion.reciprocal && whole {
+        // Enough to tell the value from its neighbours.
+        let step = conversion.factor.abs() / (number * number);
+        return cut(physical, step, 1.0).to_string();
+    }
     let summand = physical - conversion.offset;
     cut(physical, conversion.offset.abs().max(summand.abs()), digits).to_string()
 }
@@ -313,15 +332,24 @@ pub(crate) fn physical_number(conversion: &Conversion, stored: RawValue) -> Stri
 /// The nearest stored value of `kind`, as text for a new value. It can be
 /// outside the type, which the parser of the type refuses.
 pub(crate) fn stored_text(conversion: &Conversion, kind: ScalarType, physical: f64) -> String {
-    let size = physical.abs().max(conversion.offset.abs()) / conversion.factor.abs();
     let stored = conversion.to_stored(physical);
-    match kind {
+    let size = if conversion.reciprocal {
+        stored.abs()
+    } else {
+        physical.abs().max(conversion.offset.abs()) / conversion.factor.abs()
+    };
+    let text = match kind {
         #[allow(clippy::cast_possible_truncation)]
         ScalarType::Float32 => (stored as f32).to_string(),
         ScalarType::Float64 => cut(stored, size, 13.0).to_string(),
         // First cut, so that 0.49999999999999994 is not less than a half.
         _ => format!("{:.0}", cut(stored, size, 13.0).round() + 0.0),
+    };
+    // A stored 0 has no reciprocal; no type takes this text.
+    if conversion.reciprocal && matches!(text.as_str(), "0" | "-0") {
+        return "inf".to_owned();
     }
+    text
 }
 
 /// Cuts `value` to the digits it can have as a sum with a summand of `size`.
@@ -390,6 +418,7 @@ mod tests {
             factor,
             offset,
             unit: unit.into(),
+            ..Conversion::default()
         };
         let tenth = scale(0.1, 0.0, "V");
         assert_eq!(physical_text(&tenth, RawValue::Unsigned(903)), "90.3 V");
@@ -426,6 +455,7 @@ mod tests {
                 factor,
                 offset: 0.0,
                 unit: "°".into(),
+                ..Conversion::default()
             };
             refusal_in(limits, RawValue::Unsigned(value), Some(&conversion))
         };
@@ -441,7 +471,7 @@ mod tests {
         let scale = |factor, offset| Conversion {
             factor,
             offset,
-            unit: String::new(),
+            ..Conversion::default()
         };
         let word = ScalarType::Unsigned(Width::Two);
         let tenth = scale(0.1, 0.0);
@@ -464,6 +494,58 @@ mod tests {
                 assert_eq!(typed, stored.to_string(), "{shown}");
             }
         }
+    }
+
+    #[test]
+    fn a_reciprocal_is_shown_typed_and_limited() {
+        use canexus_core::xcp::scalar::Width;
+        // Speed of a period in µs.
+        let speed = Conversion {
+            reciprocal: true,
+            factor: 6e7,
+            offset: 0.0,
+            unit: "rpm".into(),
+        };
+        let long = ScalarType::Unsigned(Width::Four);
+        assert_eq!(formula(&speed), "60000000 / stored value in rpm");
+        let shown = |stored| physical_text(&speed, RawValue::Unsigned(stored));
+        assert_eq!(shown(20_000), "3000 rpm");
+        assert_eq!(shown(18_181), "3300.15 rpm");
+        assert_eq!(stored_text(&speed, long, 3300.0), "18182");
+        assert_eq!(stored_text(&speed, ScalarType::Float64, 3000.0), "20000");
+        // No stored value has these.
+        for physical in [0.0, 1e9] {
+            assert!(long.parse(&stored_text(&speed, long, physical)).is_err());
+        }
+        for (kind, physical) in [
+            (ScalarType::Float32, 0.0),
+            (ScalarType::Float32, 1e300),
+            (ScalarType::Float64, 0.0),
+        ] {
+            assert!(kind.parse(&stored_text(&speed, kind, physical)).is_err());
+        }
+        for stored in (1..=65_535).step_by(7) {
+            let number = physical_number(&speed, RawValue::Unsigned(stored));
+            let typed = stored_text(&speed, long, number.parse().unwrap());
+            assert_eq!(typed, stored.to_string(), "{number}");
+        }
+        let limits = Some(Ok(Limits {
+            min: Some(10_000.0),
+            max: Some(100_000.0),
+        }));
+        let refused = |stored| refusal_in(limits, RawValue::Unsigned(stored), Some(&speed));
+        assert_eq!(refused(9_000).as_deref(), Some("Above the limit 6000 rpm"));
+        assert_eq!(refused(200_000).as_deref(), Some("Below the limit 600 rpm"));
+        assert_eq!(refused(0).as_deref(), Some("Beyond the limit 6000 rpm"));
+        let positive = Some(Ok(Limits {
+            min: Some(0.0),
+            max: None,
+        }));
+        let refused = refusal_in(positive, RawValue::Signed(-1), Some(&speed));
+        assert_eq!(
+            refused.as_deref(),
+            Some("Beyond the limit 0 of the stored value")
+        );
     }
 
     #[test]
