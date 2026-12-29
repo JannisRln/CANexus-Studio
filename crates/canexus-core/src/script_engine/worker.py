@@ -819,10 +819,6 @@ def value(name, *, ecu=None, file=None):
     return found[0][1] if found else None
 
 
-# The event a handler runs for, so that signals it sets get its time.
-_event = None
-
-
 def set_signal(name, value, *, timestamp_ns=None):
     """Set the value of a signal this script computes.
 
@@ -843,11 +839,12 @@ def set_signal(name, value, *, timestamp_ns=None):
         raise ValueError("timestamp_ns must be a timestamp_ns of an event")
     value = None if value is None else float(value)
     channel = timeline_ns = None
-    if _event is not None:
-        channel = _event.get("logical_channel", _event.get("channel"))
+    event = _EventRegistry.event
+    if event is not None:
+        channel = event.get("logical_channel", event.get("channel"))
         if timestamp_ns is None:
-            timestamp_ns = _event.get("timestamp_ns")
-            timeline_ns = _event.get("timeline_ns")
+            timestamp_ns = event.get("timestamp_ns")
+            timeline_ns = event.get("timeline_ns")
     params = {"name": name, "timestamp_ns": timestamp_ns, "timeline_ns": timeline_ns,
               "value": value if value is not None and math.isfinite(value) else None,
               "channel": channel if isinstance(channel, str) else None}
@@ -1537,6 +1534,8 @@ class _EventRegistry:
     _MODULES = ("uds", "uds_unanswered", "canopen_state", "canopen_emergency", "canopen_sdo")
     # Measures the handlers while a loop runs; None outside of a loop.
     observer = None
+    # The event a handler runs for; signals it sets get its time.
+    event = None
 
     def __init__(self, list_channels=None, find_signal=None, read_status=None,
                  watch_values=None, read_values=None, read_modules=None,
@@ -1669,21 +1668,20 @@ class _EventRegistry:
     def _invoke(function, *args, event=None):
         import inspect
 
-        global _event
         observer = _EventRegistry.observer
-        outer = _event
+        outer = _EventRegistry.event
         if event is None:
             event = next((arg for arg in reversed(args)
                           if isinstance(arg, dict) and "timestamp_ns" in arg), None)
         # A loop that wraps its handlers calls some without an event.
-        _event = event if event is not None else outer
+        _EventRegistry.event = event if event is not None else outer
         try:
             if observer is None:
                 result = function(*args)
             else:
                 result = observer.measure(function, args)
         finally:
-            _event = outer
+            _EventRegistry.event = outer
         # A regular wrapper or callable may hide an async/generator body.
         # Never silently discard an unexecuted callback or stop predicate.
         if inspect.iscoroutine(result) or inspect.isgenerator(result):
@@ -1989,7 +1987,7 @@ class _EventRegistry:
                        if handlers[i][3] in (None, direction)]
             if not matches:
                 return
-            event = {"timestamp_ns": frame["timestamp_ns"],
+            event = {"timestamp_ns": frame.get("timestamp_ns"),
                      "channel": key[0] if multi else channel}
             now = time.monotonic()
             for i in matches:
@@ -2019,7 +2017,7 @@ class _EventRegistry:
                            (frame["can_id"], frame["extended"], signal["name"]))
             if replay is not None:
                 replay.message(key[0] if multi else channel, frame["timestamp_ns"])
-            event = {"timestamp_ns": frame["timestamp_ns"],
+            event = {"timestamp_ns": frame.get("timestamp_ns"),
                      "channel": key[0] if multi else channel}
             old = previous.get(key)
             value = signal.get("physical")
