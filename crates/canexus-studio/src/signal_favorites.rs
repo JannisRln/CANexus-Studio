@@ -2,27 +2,16 @@
 //! belong to the user: a file in the state directory of the user keeps them,
 //! never the project.
 
-use std::{
-    collections::HashSet,
-    io,
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread::JoinHandle,
-};
+use std::{collections::HashSet, path::PathBuf};
 
 use canexus_project::LoadedProject;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    channel_names::ChannelNames,
     plot::SignalBinding,
-    project_record::{self, invalid, Kind},
+    project_record::{Kept, Kind, Store},
 };
 
-const FILE: Kind = Kind {
-    name: "signals",
-    max_bytes: 1024 * 1024,
-};
 const MAX_FAVORITES: usize = 500;
 const MAX_RECENT: usize = 20;
 
@@ -35,7 +24,13 @@ struct Lists {
     recent: Vec<SignalBinding>,
 }
 
-impl Lists {
+impl Kept for Lists {
+    type Change = Change;
+    const KIND: Kind = Kind {
+        name: "signals",
+        max_bytes: 1024 * 1024,
+    };
+
     fn valid(&self) -> bool {
         self.favorites.len() <= MAX_FAVORITES
             && self.recent.len() <= MAX_RECENT
@@ -69,163 +64,30 @@ enum Change {
     Used(Vec<SignalBinding>),
 }
 
-/// File of a project and the names of its channels.
-#[derive(Clone)]
-struct Place {
-    project: PathBuf,
-    channels: ChannelNames,
-}
-
-impl Place {
-    fn is_of(&self, project: &LoadedProject) -> bool {
-        self.project == project.instance.project_file() && self.channels.are_of(project)
-    }
-
-    fn load(&self, directory: &Path) -> io::Result<Lists> {
-        let found = self
-            .channels
-            .scope(|| project_record::load::<Lists>(directory, &self.project, &FILE))?
-            .unwrap_or_default();
-        found
-            .valid()
-            .then_some(found)
-            .ok_or_else(|| invalid("invalid signal in the file"))
-    }
-
-    /// Applies the change to what the file has now, so a second window of the
-    /// application does not lose its own.
-    fn change(&self, directory: &Path, change: &Change) -> io::Result<()> {
-        let mut lists = self.load(directory)?;
-        lists.apply(change);
-        self.channels
-            .scope(|| project_record::save(directory, &self.project, &FILE, &lists))
-    }
-}
-
-enum Job {
-    Load(u64, Place),
-    Change(u64, Place, Change),
-}
-
-/// Answer to a job of a project: its lists, or that nothing went wrong.
-type Answer = (u64, Result<Option<Lists>, String>);
-
-/// Reads and writes the files in the order of the changes.
-struct Worker {
-    jobs: Option<mpsc::Sender<Job>>,
-    answers: mpsc::Receiver<Answer>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Worker {
-    fn start(directory: PathBuf) -> io::Result<Self> {
-        let (jobs, todo) = mpsc::channel();
-        let (reply, answers) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("signal-favorites".into())
-            .spawn(move || {
-                for job in todo {
-                    let answer = match job {
-                        Job::Load(id, place) => (id, place.load(&directory).map(Some)),
-                        Job::Change(id, place, change) => {
-                            (id, place.change(&directory, &change).map(|()| None))
-                        }
-                    };
-                    let answer = (answer.0, answer.1.map_err(|error| error.to_string()));
-                    if reply.send(answer).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            jobs: Some(jobs),
-            answers,
-            thread: Some(thread),
-        })
-    }
-
-    fn send(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(job);
-        }
-    }
-}
-
-impl Drop for Worker {
-    /// Writes what is left before the application ends.
-    fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 /// The lists of the open project.
 #[derive(Default)]
 pub(crate) struct Favorites {
-    worker: Option<Worker>,
-    place: Option<Place>,
-    /// Counts the opened projects; answers for earlier ones are dropped.
-    id: u64,
-    /// `None` until the file was read, or if it cannot be.
-    lists: Option<Lists>,
+    lists: Store<Lists>,
     /// The favorites again, for quick lookups by every row of a list.
     known: HashSet<SignalBinding>,
     /// Changes with the favorites.
     revision: u64,
-    error: Option<String>,
+    /// Why the last change was not possible.
+    refused: Option<String>,
 }
 
 impl Favorites {
     /// Starts to keep the lists in `directory`. Without it there are none.
     pub(crate) fn keep_in(&mut self, directory: PathBuf) {
-        match Worker::start(directory) {
-            Ok(worker) => self.worker = Some(worker),
-            Err(error) => self.error = Some(error.to_string()),
-        }
-        self.place = None;
+        self.lists.keep_in(directory);
     }
 
     /// Follows the open project. Call it every frame.
     pub(crate) fn follow(&mut self, project: Option<&LoadedProject>) {
-        let Some(worker) = &self.worker else { return };
-        let mut changed = false;
-        while let Ok((id, answer)) = worker.answers.try_recv() {
-            if id != self.id {
-                continue;
-            }
-            match answer {
-                Ok(Some(lists)) => {
-                    self.lists = Some(lists);
-                    changed = true;
-                }
-                Ok(None) => {}
-                Err(error) => self.error = Some(error),
-            }
+        if self.lists.follow(project) {
+            self.refused = None;
+            self.index();
         }
-        let same = match (&self.place, project) {
-            (Some(place), Some(project)) => place.is_of(project),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            if changed {
-                self.index();
-            }
-            return;
-        }
-        self.id += 1;
-        self.lists = None;
-        self.error = None;
-        self.place = project.map(|project| Place {
-            project: project.instance.project_file().to_owned(),
-            channels: ChannelNames::of(project),
-        });
-        if let Some(place) = &self.place {
-            worker.send(Job::Load(self.id, place.clone()));
-        }
-        self.index();
     }
 
     fn index(&mut self) {
@@ -239,21 +101,21 @@ impl Favorites {
 
     /// Whether signals can be added now.
     pub(crate) fn ready(&self) -> bool {
-        self.lists.is_some()
+        self.lists.get().is_some()
     }
 
     /// Why the lists cannot be read or saved.
     pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.refused.as_deref().or_else(|| self.lists.error())
     }
 
     pub(crate) fn favorites(&self) -> &[SignalBinding] {
-        self.lists.as_ref().map_or(&[], |lists| &lists.favorites)
+        self.lists.get().map_or(&[], |lists| &lists.favorites)
     }
 
     /// Signals used last, without the favorites.
     pub(crate) fn recent(&self) -> impl Iterator<Item = &SignalBinding> {
-        let recent = self.lists.iter().flat_map(|lists| &lists.recent);
+        let recent = self.lists.get().into_iter().flat_map(|lists| &lists.recent);
         recent.filter(|binding| !self.contains(binding))
     }
 
@@ -270,7 +132,7 @@ impl Favorites {
     pub(crate) fn toggle(&mut self, binding: &SignalBinding) {
         let add = !self.contains(binding);
         if add && self.favorites().len() >= MAX_FAVORITES {
-            self.error = Some(format!("At most {MAX_FAVORITES} favorites are possible"));
+            self.refused = Some(format!("At most {MAX_FAVORITES} favorites are possible"));
             return;
         }
         self.change(Change::Favorite(binding.clone(), add));
@@ -278,7 +140,7 @@ impl Favorites {
 
     /// Notes signals that were added to a display, a formula or a trigger.
     pub(crate) fn used(&mut self, bindings: &[SignalBinding]) {
-        let known = self.lists.as_ref().map_or(&[][..], |lists| &lists.recent);
+        let known = self.lists.get().map_or(&[][..], |lists| &lists.recent);
         if !bindings.is_empty() && !known.starts_with(bindings) {
             let bindings = bindings.iter().take(MAX_RECENT).cloned().collect();
             self.change(Change::Used(bindings));
@@ -286,14 +148,10 @@ impl Favorites {
     }
 
     fn change(&mut self, change: Change) {
-        let (Some(worker), Some(place), Some(lists)) = (&self.worker, &self.place, &mut self.lists)
-        else {
-            return;
-        };
-        lists.apply(&change);
-        self.error = None;
-        worker.send(Job::Change(self.id, place.clone(), change));
-        self.index();
+        if self.lists.change(change) {
+            self.refused = None;
+            self.index();
+        }
     }
 }
 
@@ -301,7 +159,7 @@ impl Favorites {
 mod tests {
     use super::*;
     use crate::plot::ComputedBinding;
-    use std::{fs, time::Duration};
+    use std::{fs, path::Path, time::Duration};
 
     fn signal(name: &str) -> SignalBinding {
         SignalBinding::Computed(ComputedBinding {

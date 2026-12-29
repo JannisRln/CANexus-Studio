@@ -185,45 +185,6 @@ where
 pub(crate) const DEFAULT_DATA_WIDTH: f32 = 240.0;
 const MIN_COLUMN_WIDTH: f32 = 40.0;
 const MAX_COLUMN_WIDTH: f32 = 500.0;
-// Keep the dropdown bounded; the entire workspace file is capped at 16 KiB.
-// Named presets can be deleted to free slots when this limit is reached.
-const MAX_PRESETS: usize = 16;
-const MAX_PRESET_NAME_CHARS: usize = 48;
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ColumnPreset {
-    pub(crate) name: String,
-    pub(crate) columns: TraceColumns,
-}
-
-pub(crate) fn save_preset(
-    presets: &mut Vec<ColumnPreset>,
-    name: &str,
-    columns: &TraceColumns,
-) -> Result<(), &'static str> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_PRESET_NAME_CHARS {
-        return Err("Enter a preset name of 1 to 48 characters.");
-    }
-    if presets
-        .iter()
-        .any(|preset| preset.name.to_lowercase() == name.to_lowercase())
-    {
-        return Err("A preset with that name already exists.");
-    }
-    if presets.len() >= MAX_PRESETS {
-        return Err("The workspace already has 16 column presets.");
-    }
-    columns
-        .validate()
-        .map_err(|_| "The current column layout is invalid.")?;
-    presets.push(ColumnPreset {
-        name: name.to_owned(),
-        columns: columns.clone(),
-    });
-    Ok(())
-}
 
 impl Default for TraceColumns {
     fn default() -> Self {
@@ -280,7 +241,6 @@ impl TraceColumns {
     }
 
     /// An engineering-oriented layout with decoded names, direction and DLC.
-    /// The existing column preset and persistence contracts remain unchanged.
     pub(crate) fn analysis() -> Self {
         Self {
             dir: true,
@@ -454,7 +414,6 @@ pub(crate) struct SavedWorkspace {
     pub(crate) layout: Layout<Panel>,
     pub(crate) trace_columns: TraceColumns,
     pub(crate) comparison_columns: TraceColumns,
-    pub(crate) column_presets: Vec<ColumnPreset>,
     pub(crate) trace_preferences: Option<TracePreferences>,
     pub(crate) comparison_preferences: Option<TracePreferences>,
     pub(crate) plot_preferences: Option<PlotPreferences>,
@@ -475,8 +434,6 @@ struct SavedLayout {
     trace_columns: TraceColumns,
     #[serde(default)]
     comparison_columns: TraceColumns,
-    #[serde(default)]
-    column_presets: Vec<ColumnPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace_preferences: Option<TracePreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,7 +754,6 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
     saved.trace_columns.validate()?;
     saved.comparison_columns.validate()?;
-    validate_presets(&saved.column_presets)?;
     if let Some(preferences) = &saved.trace_preferences {
         validate_preferences(preferences)?;
     }
@@ -842,7 +798,6 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         layout,
         trace_columns: saved.trace_columns,
         comparison_columns: saved.comparison_columns,
-        column_presets: saved.column_presets,
         trace_preferences: saved.trace_preferences,
         comparison_preferences: saved.comparison_preferences,
         plot_preferences: saved.plot_preferences,
@@ -855,17 +810,8 @@ fn save(
     layout: &Layout<Panel>,
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
-    column_presets: &[ColumnPreset],
 ) -> io::Result<()> {
-    save_with_trace_preferences(
-        path,
-        layout,
-        trace_columns,
-        comparison_columns,
-        column_presets,
-        None,
-        None,
-    )
+    save_with_trace_preferences(path, layout, trace_columns, comparison_columns, None, None)
 }
 
 #[cfg(test)]
@@ -874,7 +820,6 @@ pub(crate) fn save_with_trace_preferences(
     layout: &Layout<Panel>,
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
-    column_presets: &[ColumnPreset],
     trace_preferences: Option<&TracePreferences>,
     comparison_preferences: Option<&TracePreferences>,
 ) -> io::Result<()> {
@@ -883,7 +828,6 @@ pub(crate) fn save_with_trace_preferences(
         layout,
         trace_columns,
         comparison_columns,
-        column_presets,
         (trace_preferences, comparison_preferences, None),
     )
 }
@@ -893,7 +837,6 @@ pub(crate) fn save_with_preferences(
     layout: &Layout<Panel>,
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
-    column_presets: &[ColumnPreset],
     preferences: (
         Option<&TracePreferences>,
         Option<&TracePreferences>,
@@ -910,7 +853,6 @@ pub(crate) fn save_with_preferences(
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
-    validate_presets(column_presets)?;
     if let Some(preferences) = trace_preferences {
         validate_preferences(preferences)?;
     }
@@ -943,7 +885,6 @@ pub(crate) fn save_with_preferences(
         floating,
         trace_columns: trace_columns.clone(),
         comparison_columns: comparison_columns.clone(),
-        column_presets: column_presets.to_vec(),
         trace_preferences: trace_preferences.cloned(),
         comparison_preferences: comparison_preferences.cloned(),
         plot_preferences,
@@ -974,27 +915,6 @@ pub(crate) fn validate_preferences(preferences: &TracePreferences) -> io::Result
     preferences.chronological.validate().map_err(invalid)?;
     preferences.fixed.validate().map_err(invalid)?;
     preferences.groups.validate().map_err(invalid)
-}
-
-fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
-    if presets.len() > MAX_PRESETS {
-        return Err(invalid("Workspace supports at most 16 column presets"));
-    }
-    let mut names = std::collections::HashSet::new();
-    for preset in presets {
-        let normalized = preset.name.trim().to_lowercase();
-        if normalized.is_empty()
-            || preset.name.chars().count() > MAX_PRESET_NAME_CHARS
-            || normalized != preset.name.to_lowercase()
-            || !names.insert(normalized)
-        {
-            return Err(invalid(
-                "Column preset names must be unique and 1 to 48 characters",
-            ));
-        }
-        preset.columns.validate()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1034,7 +954,6 @@ mod tests {
             layout,
             &TraceColumns::default(),
             &TraceColumns::default(),
-            &[],
         )
     }
 
@@ -1066,20 +985,16 @@ mod tests {
             id: false,
             ..TraceColumns::default()
         };
-        let mut presets = Vec::new();
-        save_preset(&mut presets, "High throughput", &trace_columns).unwrap();
         save(
             &path,
             &default_layout(),
             &trace_columns,
             &comparison_columns,
-            &presets,
         )
         .unwrap();
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved.trace_columns, trace_columns);
         assert_eq!(saved.comparison_columns, comparison_columns);
-        assert_eq!(saved.column_presets, presets);
 
         for root in [
             Some(Node::Split {
@@ -1135,7 +1050,6 @@ mod tests {
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved.trace_columns, TraceColumns::default());
         assert_eq!(saved.comparison_columns, TraceColumns::default());
-        assert!(saved.column_presets.is_empty());
         assert_eq!(saved.trace_preferences, None);
         assert_eq!(saved.comparison_preferences, None);
     }
@@ -1434,7 +1348,6 @@ mod tests {
             &default_layout(),
             &TraceColumns::default(),
             &TraceColumns::default(),
-            &[],
             Some(&primary),
             Some(&comparison),
         )
@@ -1461,7 +1374,6 @@ mod tests {
                 &default_layout(),
                 &TraceColumns::default(),
                 &TraceColumns::default(),
-                &[],
                 Some(&preferences),
                 Some(&TracePreferences::default()),
             )
@@ -1470,23 +1382,6 @@ mod tests {
             io::ErrorKind::InvalidData,
         );
         assert_eq!(fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn preset_names_are_unique_and_duplicate_saves_preserve_the_original() {
-        let mut presets = Vec::new();
-        let compact = TraceColumns {
-            data: false,
-            width_sequence: 72.0,
-            ..TraceColumns::default()
-        };
-        save_preset(&mut presets, "Compact", &compact).unwrap();
-        assert_eq!(
-            save_preset(&mut presets, " compact ", &TraceColumns::default()),
-            Err("A preset with that name already exists.")
-        );
-        assert_eq!(presets.len(), 1);
-        assert_eq!(presets[0].columns, compact);
     }
 
     #[test]
@@ -1520,7 +1415,6 @@ mod tests {
             r#"{"version":1,"root":null,"trace_columns":{"width_id":39.0}}"#,
             r#"{"version":1,"root":null,"comparison_columns":{"width_cycle":501.0}}"#,
             r#"{"version":1,"root":null,"trace_columns":{"width_time":80.0,"unknown":true}}"#,
-            r#"{"version":1,"root":null,"column_presets":[{"name":"Compact","columns":{}},{"name":"compact","columns":{}}]}"#,
         ] {
             fs::write(&path, input).unwrap();
             assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -1563,8 +1457,7 @@ mod tests {
             &path,
             format!(
                 r#"{{"version":1,"root":null,
-                "trace_columns":{{"time":false,"width_id":120.0,"order":{old_order}}},
-                "column_presets":[{{"name":"Old","columns":{{"order":{old_order}}}}}]}}"#
+                "trace_columns":{{"time":false,"width_id":120.0,"order":{old_order}}}}}"#
             ),
         )
         .unwrap();
@@ -1603,7 +1496,6 @@ mod tests {
             !columns.delta && !columns.length && !columns.flags,
             "new columns are opt-in"
         );
-        assert_eq!(saved.column_presets[0].columns.order, columns.order);
     }
 
     #[test]
@@ -1663,7 +1555,6 @@ mod tests {
             &layout,
             &columns,
             &columns,
-            &[],
             (None, None, Some(preferences.clone())),
         )
         .unwrap();
@@ -1680,7 +1571,6 @@ mod tests {
             &layout,
             &columns,
             &columns,
-            &[],
             (None, None, Some(invalid)),
         )
         .is_err());
