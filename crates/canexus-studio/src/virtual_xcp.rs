@@ -46,9 +46,9 @@ pub(crate) const EVENT_PERIODS_MS: &[u8] = &[10, 100, 1];
 const MAX_EVENTS_PER_PASS: usize = 4;
 
 /// Data scratchpad RAM (DSPR0) of the demo firmware (`.data`, `.bss`,
-/// calibration arrays and pointers).
+/// calibration arrays, pointers and axes).
 pub(crate) const RAM_BASE: u32 = 0x7000_0000;
-pub(crate) const RAM_LEN: usize = 0x104;
+pub(crate) const RAM_LEN: usize = 0x11a;
 /// Program flash with code, `cal_idle_rpm` and the EPK.
 const FLASH_BASE: u32 = 0x8000_0000;
 const FLASH_LEN: usize = 0x34;
@@ -99,6 +99,11 @@ const ACTIVE_GEAR: u32 = 0x7000_00f8;
 /// A pointer this variant leaves null, and one to a function.
 const KNOCK_MAP: u32 = 0x7000_00fc;
 const IDLE_HOOK: u32 = 0x7000_0100;
+/// Axes of the calibration arrays.
+const CAL_SPEED_AXIS_RPM: u32 = 0x7000_0104;
+const SPEED_AXIS_RPM: [u16; 8] = [500, 1000, 1500, 2000, 3000, 4000, 5000, 6500];
+const CAL_LOAD_AXIS_PCT: u32 = 0x7000_0114;
+const LOAD_AXIS_PCT: [u8; 6] = [10, 25, 40, 60, 80, 100];
 const START: u32 = 0x8000_0001;
 const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
@@ -308,7 +313,7 @@ pub(crate) fn model(t: f64, fan_on_c: f64) -> EngineState {
 }
 
 /// Address and initial content of the calibration arrays.
-fn calibration_arrays() -> [(u32, Vec<u8>); 3] {
+fn calibration_arrays() -> [(u32, Vec<u8>); 5] {
     [
         (
             CAL_BOOST_CURVE_HPA,
@@ -332,6 +337,14 @@ fn calibration_arrays() -> [(u32, Vec<u8>); 3] {
                 .flat_map(|value| value.to_le_bytes())
                 .collect(),
         ),
+        (
+            CAL_SPEED_AXIS_RPM,
+            SPEED_AXIS_RPM
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        ),
+        (CAL_LOAD_AXIS_PCT, LOAD_AXIS_PCT.into()),
     ]
 }
 
@@ -392,6 +405,8 @@ mod tests {
             (b"cal_boost_curve_hpa", CAL_BOOST_CURVE_HPA),
             (b"cal_ignition_map_ddeg", CAL_IGNITION_MAP_DDEG),
             (b"cal_injector_trim", CAL_INJECTOR_TRIM),
+            (b"cal_speed_axis_rpm", CAL_SPEED_AXIS_RPM),
+            (b"cal_load_axis_pct", CAL_LOAD_AXIS_PCT),
             (b"fault_memory", FAULT_MEMORY),
             (b"fault_list", FAULT_LIST),
             (b"gear_table", GEAR_TABLE),

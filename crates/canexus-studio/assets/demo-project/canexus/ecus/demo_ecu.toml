@@ -35,7 +35,7 @@ timestamp = true
 
 [[daq.ranges]]
 elf_start = 0x70000000
-length = 260
+length = 282
 
 [[daq.events]]
 id = 0

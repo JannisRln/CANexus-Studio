@@ -177,6 +177,14 @@ fn array() -> (Value, Vec<(String, Apply)>) {
     let changes = vec![
         set("live", json!(true)),
         set("array.root", json!("other")),
+        set(
+            "column_axis",
+            json!({"root": "speed", "unit": "a.c", "scope": []}),
+        ),
+        set(
+            "row_axis",
+            json!({"root": "load", "unit": "a.c", "scope": []}),
+        ),
         set("columns", json!(8)),
         set("hex", json!(true)),
         set("heat", json!(true)),
@@ -252,7 +260,8 @@ fn changes_of_the_built_in_widgets_merge() {
             "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration" => (json(plot()), 3),
             "builtin.canopen" => (json(canopen()), 2),
             NETWORK_KIND | DIAGNOSTICS_KIND => (json(j1939()), 1),
-            "builtin.xcp.array" => (json(array()), 0),
+            // Periodic reading and the axis of the rows both follow the array.
+            "builtin.xcp.array" => (json(array()), 1),
             GENERATOR_KIND => (generator(), 0),
             kind if kind.starts_with("builtin.xcp.") => (json(xcp()), 2),
             // The other widgets save no settings.

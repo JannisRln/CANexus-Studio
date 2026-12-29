@@ -3,8 +3,10 @@
 //! Values, new values and transfers belong to the array and live in
 //! [`super::blocks`]; the project stores only what is shown and how. Rows and
 //! columns follow the declaration in the firmware. Nothing is inferred about
-//! axes or units (REQ-XCP-UX-009).
+//! axes or units (REQ-XCP-UX-009); the user chooses the [axes].
 
+mod axes;
+mod from_a2l;
 mod grid;
 mod sets;
 mod values;
@@ -46,6 +48,8 @@ use crate::{
     toolbar_icons::ToolbarIcon,
     value_table::limit_field,
 };
+use axes::Axis;
+use from_a2l::{Outcome, Transfer};
 use grid::{Content, Grid, Shape};
 use values::Operation;
 
@@ -61,8 +65,15 @@ const LIVE: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    /// Array with the points of the columns. Saved before the array and the
+    /// other axis behind it, so that Git merges changes of both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_axis: Option<Selection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     array: Option<Selection>,
+    /// Array with the points of the rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_axis: Option<Selection>,
     /// Values per row; 0 follows the array.
     #[serde(skip_serializing_if = "is_default")]
     columns: u32,
@@ -97,6 +108,30 @@ struct Runtime {
     operand: String,
     picker: Option<Picker>,
     lookup: sets::Lookup,
+    /// The axes are to be read again with the array.
+    read_axes: bool,
+    /// Axes that are looked up in the A2L file, and the last result.
+    transfer: Option<Transfer>,
+    transferred: Option<(StatusKind, String)>,
+}
+
+/// What an array is chosen for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Role {
+    #[default]
+    Array,
+    Columns,
+    Rows,
+}
+
+/// Number of points the column and the row axis need. `None` where an axis
+/// has no meaning.
+fn axis_lengths(shape: Shape, dimensions: &[u32]) -> [Option<u32>; 2] {
+    let curve = dimensions.len() == 1 && shape.columns == shape.len;
+    [
+        (shape.natural || curve).then_some(shape.columns),
+        (shape.natural && dimensions.len() == 2).then(|| shape.rows()),
+    ]
 }
 
 impl ArrayView {
@@ -104,9 +139,27 @@ impl ArrayView {
         self.settings.columns <= grid::MAX_COLUMNS
     }
 
-    /// The array this widget needs from its ECU.
-    pub(crate) fn shown(&self) -> Option<ShownArray> {
-        self.settings.array.clone().map(ShownArray)
+    /// The array and its axes, which this widget needs from its ECU.
+    pub(crate) fn shown(&self) -> Vec<ShownArray> {
+        let settings = &self.settings;
+        settings
+            .array
+            .iter()
+            .chain(
+                settings
+                    .column_axis
+                    .iter()
+                    .filter(|_| settings.array.is_some()),
+            )
+            .chain(
+                settings
+                    .row_axis
+                    .iter()
+                    .filter(|_| settings.array.is_some()),
+            )
+            .cloned()
+            .map(ShownArray)
+            .collect()
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, project: &ProjectUi) {
@@ -117,8 +170,20 @@ impl ArrayView {
         if let Some(picker) = &mut runtime.picker {
             let (open, chosen) = picker.show(ui.ctx(), id, project);
             if let Some(array) = chosen {
-                self.settings.array = Some(array);
-                runtime.grid = Grid::default();
+                match picker.role {
+                    Role::Array => {
+                        if self.settings.array.as_ref() != Some(&array) {
+                            self.settings.column_axis = None;
+                            self.settings.row_axis = None;
+                            runtime.transfer = None;
+                            runtime.transferred = None;
+                        }
+                        self.settings.array = Some(array);
+                        runtime.grid = Grid::default();
+                    }
+                    Role::Columns => self.settings.column_axis = Some(array),
+                    Role::Rows => self.settings.row_axis = Some(array),
+                }
                 runtime.picker = None;
             } else if !open {
                 runtime.picker = None;
@@ -136,7 +201,7 @@ impl ArrayView {
             );
             ui.vertical_centered(|ui| {
                 if ds::button(ui, ButtonKind::Primary, "Choose array…", true).clicked() {
-                    runtime.picker = Some(Picker::new(project, None));
+                    runtime.picker = Some(Picker::new(project, None, Role::Array));
                 }
             });
             return;
@@ -163,6 +228,10 @@ impl ArrayView {
                 LIVE.saturating_sub(age.unwrap_or_default())
                     .max(Duration::from_millis(50)),
             );
+        }
+        let transfer = runtime.transfer.as_mut();
+        if let Some(outcome) = transfer.and_then(|transfer| transfer.poll(project, ui.ctx())) {
+            self.take_axes(runtime, outcome);
         }
         let info = block.info().cloned();
         let element_limits = info
@@ -200,8 +269,17 @@ impl ArrayView {
         };
         let reference = chosen.map(|set| runtime.lookup.cells(&set, key, &info));
         let raw = info.raw();
-        let shape = Shape::new(info.len(), info.dimensions(), raw, self.settings.columns);
+        let shape = self.shape(&info);
         let name = key.label();
+        let read_axes = std::mem::take(&mut runtime.read_axes);
+        let [columns, rows] = {
+            let [columns, rows] = axis_lengths(shape, info.dimensions());
+            [
+                (&self.settings.column_axis, columns),
+                (&self.settings.row_axis, rows),
+            ]
+        }
+        .map(|(axis, count)| Some(Axis::load(axis.as_ref()?, key, count?, read_axes)));
         let content = Content {
             shape,
             dimensions: info.dimensions(),
@@ -212,6 +290,8 @@ impl ArrayView {
             heat: self.settings.heat,
             limits: &element_limits,
             reference: reference.as_deref(),
+            columns: columns.as_ref(),
+            rows: rows.as_ref(),
         };
         if content.writable {
             operations(ui, runtime, &content, block);
@@ -238,7 +318,86 @@ impl ArrayView {
             block,
             self.settings.live,
         );
+        axis_line(ui, &content);
+        if let Some((kind, text)) = &runtime.transferred {
+            // Success shows in the headers.
+            if *kind != StatusKind::Success {
+                ds::status(ui, *kind, &format!("Axes: {text}"));
+            }
+        }
         runtime.grid.show(ui, &content, block);
+    }
+
+    /// Fills the axes that are still empty.
+    fn take_axes(&mut self, runtime: &mut Runtime, outcome: Outcome) {
+        for (role, axis) in outcome.axes {
+            let place = match role {
+                Role::Array => continue,
+                Role::Columns => &mut self.settings.column_axis,
+                Role::Rows => &mut self.settings.row_axis,
+            };
+            place.get_or_insert(axis);
+        }
+        runtime.transfer = None;
+        runtime.transferred = Some((outcome.kind, outcome.text));
+    }
+
+    /// Starts looking for the empty axes in the A2L file.
+    fn axes_from_a2l(
+        &self,
+        ui: &mut egui::Ui,
+        project: &ProjectUi,
+        runtime: &mut Runtime,
+        key: &Selection,
+        info: &PreparedBlock,
+    ) {
+        let rows = info.dimensions().len() == 2;
+        let empty: Vec<_> = [
+            (Role::Columns, self.settings.column_axis.is_none()),
+            (Role::Rows, rows && self.settings.row_axis.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(role, empty)| empty.then_some(role))
+        .collect();
+        ui.separator();
+        if runtime.transfer.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the A2L file…");
+            });
+            return;
+        }
+        // Not as wide as the menu.
+        let button = ui
+            .horizontal(|ui| ds::button(ui, ButtonKind::Secondary, "From A2L", !empty.is_empty()))
+            .inner;
+        if button
+            .on_hover_text("Take the axes and their units from the A2L file of the ECU")
+            .on_disabled_hover_text("All axes are set")
+            .clicked()
+        {
+            runtime.transferred = None;
+            match Transfer::start(project, ui.ctx(), key, empty) {
+                Ok(transfer) => runtime.transfer = Some(transfer),
+                Err(reason) => runtime.transferred = Some((StatusKind::Error, reason)),
+            }
+        }
+        if let Some((kind, text)) = &runtime.transferred {
+            ds::status(ui, *kind, text);
+        }
+    }
+
+    /// A curve with an axis is one row, so that every point has its column.
+    fn shape(&self, info: &PreparedBlock) -> Shape {
+        let curve = self.settings.column_axis.is_some()
+            && self.settings.columns == 0
+            && info.dimensions().len() == 1
+            && !info.raw();
+        let columns = u32::try_from(info.len())
+            .ok()
+            .filter(|len| curve && *len <= grid::MAX_COLUMNS)
+            .unwrap_or(self.settings.columns);
+        Shape::new(info.len(), info.dimensions(), info.raw(), columns)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -258,7 +417,7 @@ impl ArrayView {
                 .on_hover_text("Choose another array")
                 .clicked()
             {
-                runtime.picker = Some(Picker::new(project, key.ecu.clone()));
+                runtime.picker = Some(Picker::new(project, key.ecu.clone(), Role::Array));
             }
             ui.separator();
             let idle = block.online && !block.busy();
@@ -273,6 +432,7 @@ impl ArrayView {
                 .clicked()
             {
                 block.read();
+                runtime.read_axes = true;
             }
             if ds::toggle_button(ui, self.settings.live, "Live", true)
                 .on_hover_text("Read the values again every second")
@@ -314,10 +474,89 @@ impl ArrayView {
             if let Some(chooser) = chooser {
                 chooser.menu(ui);
             }
+            if let Some((info, _)) = ready.filter(|(info, _)| !info.raw()) {
+                let used = [&self.settings.column_axis, &self.settings.row_axis]
+                    .iter()
+                    .any(|axis| axis.is_some());
+                ds::form_menu(ui, if used { "Axes set" } else { "Axes" }, |ui| {
+                    design_system::native_scope(ui, |ui| {
+                        if let Some(role) = self.axis_menu(ui, info) {
+                            runtime.picker = Some(Picker::new(project, key.ecu.clone(), role));
+                            ui.close();
+                        }
+                        self.axes_from_a2l(ui, project, runtime, key, info);
+                    });
+                });
+            }
             ds::form_menu(ui, "View", |ui| {
                 design_system::native_scope(ui, |ui| self.view_menu(ui, ready.map(|r| r.0)));
             });
         });
+    }
+
+    /// Chooses or removes the axes. Returns the one to choose an array for.
+    fn axis_menu(&mut self, ui: &mut egui::Ui, info: &PreparedBlock) -> Option<Role> {
+        ui.set_min_width(260.0);
+        let dimensions = info.dimensions();
+        let (columns, rows) = match &**dimensions {
+            [len] => (*len, None),
+            [rows, columns] => (*columns, Some(*rows)),
+            [.., columns] => (*columns, None),
+            [] => return None,
+        };
+        let mut chosen = None;
+        for (role, label, count, axis) in [
+            (
+                Role::Columns,
+                "Columns",
+                Some(columns),
+                &mut self.settings.column_axis,
+            ),
+            (Role::Rows, "Rows", rows, &mut self.settings.row_axis),
+        ] {
+            let Some(count) = count else {
+                continue;
+            };
+            if role == Role::Rows {
+                ui.separator();
+            }
+            ui.label(format!("{label}, {count} points"));
+            ui.horizontal(|ui| {
+                let name = axis
+                    .as_ref()
+                    .map_or_else(|| "Choose array…".to_owned(), Selection::label);
+                let button = ds::button(ui, ButtonKind::Secondary, &name, true).on_hover_text(
+                    format!("Choose the array of the ECU that holds the {count} points"),
+                );
+                button
+                    .clone()
+                    .accessible_name(format!("{label} axis: {name}"));
+                if button.clicked() {
+                    chosen = Some(role);
+                }
+                if axis.is_some()
+                    && ds::bare_icon_button(
+                        ui,
+                        ToolbarIcon::Close,
+                        &format!("No {label} axis"),
+                        true,
+                    )
+                    .on_hover_text("Number the elements again")
+                    .clicked()
+                {
+                    *axis = None;
+                }
+            });
+        }
+        let used = self.settings.column_axis.is_some() || self.settings.row_axis.is_some();
+        if used && axis_lengths(self.shape(info), dimensions)[0].is_none() {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Hidden: View has another number of values per row",
+            );
+        }
+        chosen
     }
 
     fn view_menu(&mut self, ui: &mut egui::Ui, info: Option<&PreparedBlock>) {
@@ -579,6 +818,32 @@ fn footer(
     });
 }
 
+/// Names of the axes and why one is not used.
+fn axis_line(ui: &mut egui::Ui, content: &Content<'_>) {
+    if content.columns.is_none() && content.rows.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (label, axis) in [("Columns", content.columns), ("Rows", content.rows)] {
+            let Some(axis) = axis else {
+                continue;
+            };
+            match (&axis.problem, axis.ends()) {
+                (Some(problem), _) => {
+                    let text = format!("{label}: {} · {problem}", axis.name);
+                    ds::status(ui, StatusKind::Warning, &text);
+                }
+                (None, Some(ends)) => {
+                    ui.weak(format!("{label}: {ends}"));
+                }
+                (None, None) => {
+                    ui.weak(format!("{label}: {} · not read yet", axis.name));
+                }
+            }
+        }
+    });
+}
+
 /// Value of the active cell and why it cannot be or was not written.
 fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Block) {
     let Some(shown) = block.shown(index) else {
@@ -589,6 +854,9 @@ fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Bloc
         blocks::subscript(index, content.dimensions),
         values::text(shown, content.kind, content.hex)
     );
+    if let Some(at) = content.at_axes(index) {
+        text.push_str(&format!(" at {at}"));
+    }
     if block.drafts.contains_key(&index) {
         match block.value(index) {
             Some(value) => {
@@ -741,6 +1009,9 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
             blocks::subscript(first, content.dimensions),
             blocks::subscript(last, content.dimensions)
         ));
+        if let Some(ends) = content.columns.and_then(Axis::ends) {
+            ui.small(format!("· {ends}"));
+        }
         if changed {
             for (name, color) in [
                 ("New values", tokens.primary),
@@ -792,7 +1063,16 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
         }
     }
     let steps = indices.len().saturating_sub(1).max(1) as f32;
-    let x = |position: usize| plot.left() + plot.width() * position as f32 / steps;
+    // To scale if the axis allows it, else with equal distances.
+    let places = content.columns.and_then(Axis::places);
+    let share = |position: usize| match &places {
+        Some(places) => places[position],
+        None => position as f32 / steps,
+    };
+    let x = |position: usize| plot.left() + plot.width() * share(position);
+    let gap = (1..indices.len())
+        .map(|at| x(at) - x(at - 1))
+        .fold(plot.width(), f32::min);
     let point = |position: usize, value: f64| {
         // Halved, because the range of two large values may not be finite.
         let span = max / 2.0 - min / 2.0;
@@ -830,14 +1110,13 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
     };
     for (at, index) in indices.iter().enumerate() {
         // Dots on every value while they do not touch, else on new values.
-        if plot.width() / steps >= 16.0 || block.drafts.contains_key(index) {
+        if gap >= 16.0 || block.drafts.contains_key(index) {
             dot(at, index);
         }
     }
     let position = response.hover_pos()?;
-    let at = ((position.x - plot.left()) / plot.width() * steps)
-        .round()
-        .clamp(0.0, (indices.len() - 1) as f32) as usize;
+    let distance = |at: &usize| (x(*at) - position.x).abs();
+    let at = (0..indices.len()).min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
     let index = indices[at];
     painter.line_segment(
         [
@@ -854,6 +1133,9 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
             .shown(index)
             .map_or_else(|| "–".into(), |value| value.to_string())
     );
+    if let Some(at) = content.at_axes(index) {
+        text.push_str(&format!("\nat {at}"));
+    }
     if block.drafts.contains_key(&index) {
         if let Some(value) = block.value(index) {
             text.push_str(&format!("\nIn the ECU: {value}"));
@@ -867,13 +1149,14 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
 /// Search for the array to show.
 #[derive(Debug)]
 struct Picker {
+    role: Role,
     query: String,
     search: VariableSearch,
     focus: bool,
 }
 
 impl Picker {
-    fn new(project: &ProjectUi, ecu: Option<String>) -> Self {
+    fn new(project: &ProjectUi, ecu: Option<String>, role: Role) -> Self {
         let ecus = searchable_ecus(project);
         let mut search = VariableSearch::for_aggregates();
         search.set_ecu(
@@ -881,6 +1164,7 @@ impl Picker {
                 .or_else(|| Some(ecus.first()?.id.clone())),
         );
         Self {
+            role,
             query: String::new(),
             search,
             focus: true,
@@ -898,23 +1182,27 @@ impl Picker {
         let mut open = true;
         let mut close = false;
         let mut chosen = None;
-        egui::Window::new("Choose array")
-            .id(id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .default_size([520.0, 440.0])
-            .min_height(280.0)
-            .show(ctx, |ui| {
-                design_system::native_scope(ui, |ui| {
-                    chosen = self.contents(ui, project);
-                    ui.separator();
-                    close = ds::button(ui, ButtonKind::Secondary, "Close", true).clicked()
-                        || ui.input(|input| input.key_pressed(egui::Key::Escape));
-                });
+        egui::Window::new(match self.role {
+            Role::Array => "Choose array",
+            Role::Columns => "Choose axis of the columns",
+            Role::Rows => "Choose axis of the rows",
+        })
+        .id(id)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .default_size([520.0, 440.0])
+        .min_height(280.0)
+        .show(ctx, |ui| {
+            design_system::native_scope(ui, |ui| {
+                chosen = self.contents(ui, project);
+                ui.separator();
+                close = ds::button(ui, ButtonKind::Secondary, "Close", true).clicked()
+                    || ui.input(|input| input.key_pressed(egui::Key::Escape));
             });
+        });
         (open && !close, chosen)
     }
 
@@ -927,7 +1215,8 @@ impl Picker {
             );
             return None;
         }
-        if ecus.len() > 1 {
+        // An axis is in the ECU of its array.
+        if ecus.len() > 1 && self.role == Role::Array {
             let mut chosen = self.search.ecu().map(str::to_owned);
             let current = ecus
                 .iter()
@@ -1034,11 +1323,41 @@ mod tests {
         assert_eq!(encode(&ArrayView::default()), "{}");
         let text = r#"{"array":{"root":"map","unit":"a.c","scope":[],"ecu":"ecu"},"columns":4,"hex":true}"#;
         let view: ArrayView = serde_json::from_str(text).unwrap();
-        assert!(view.valid() && view.shown().is_some());
+        assert!(view.valid() && view.shown().len() == 1);
         assert_eq!(encode(&view), text);
         assert!(serde_json::from_str::<ArrayView>(r#"{"axis":1}"#).is_err());
         let wide: ArrayView = serde_json::from_str(r#"{"columns":2000}"#).unwrap();
         assert!(!wide.valid());
+    }
+
+    #[test]
+    fn axes_belong_to_the_declared_columns_and_rows() {
+        let lengths = |dimensions: &[u32], columns| {
+            let len = dimensions.iter().product::<u32>() as usize;
+            axis_lengths(Shape::new(len, dimensions, false, columns), dimensions)
+        };
+        assert_eq!(lengths(&[6, 8], 0), [Some(8), Some(6)]);
+        // The outer dimensions of a cube have no single axis.
+        assert_eq!(lengths(&[2, 6, 8], 0), [Some(8), None]);
+        // Another width mixes the columns.
+        assert_eq!(lengths(&[6, 8], 5), [None, None]);
+        assert_eq!(lengths(&[12], 12), [Some(12), None]);
+        assert_eq!(lengths(&[12], 0), [None, None]);
+
+        // The axes are read with the array.
+        let selection = |root: &str| {
+            Some(Selection {
+                root: root.into(),
+                ..Selection::default()
+            })
+        };
+        let mut view = ArrayView::default();
+        view.settings.row_axis = selection("load");
+        assert!(view.shown().is_empty());
+        view.settings.array = selection("map");
+        view.settings.column_axis = selection("speed");
+        let shown: Vec<_> = view.shown().iter().map(|array| array.0.label()).collect();
+        assert_eq!(shown, ["map", "speed", "load"]);
     }
 
     #[test]

@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-025 — Axes of curves and maps (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `84d4e181`; PR opened with this change. Owned scope: `project_pages/xcp/array/axes.rs` and `array/from_a2l.rs` (new), `array.rs`, `array/grid.rs`, `symbol_search/a2l.rs`, demo firmware and `demo-project-v12`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-122.
+- Implemented: in the XCP Array widget the user assigns an array of the ECU to the columns and one to the rows ("Axes"). The headers show their points, the chart is to scale, and the line of the active cell names both points with their unit. "Read" and the start of a measurement read the axes too.
+- "From A2L" in the same menu fills the empty axes with the arrays the A2L file names for common axes, and takes their unit and conversion. Fixed axes and axes stored together with the values are not taken.
+- An axis with another number of values, a structure or a value that is no number is not used, with the reason. If the points do not rise, the chart has equal distances.
+- The demo has a speed and a load axis for its ignition map and boost curve. They are behind all other data of the firmware, so its addresses are unchanged. The demo project gets a new folder.
+- Evidence (Linux, local): Clippy; 3555 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: map and curve with axes, an axis of the wrong length, one that does not rise, and axes from a small A2L file, saved with the project. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: fixed axes of the A2L file, maps stored together with their axes, physical values in the cells, interpolation at the operating point.
+
 ## DEV-042 — Script timers started again during a replay (2026-12-28)
 
 - In Progress; owner/session: Claude Code session (repair of a failure in CI); branch `claude/eloquent-albattani-bf1k73`; base `b3850a57`; part of PR #640, merged as `a1600c5f`; all Windows jobs passed on `da54967e`. Owned scope: `script_ipc/replay.rs`, `_ReplayTimers.poll` in `worker.py`. REQ-SCR-014, DEV-DEC-118.
@@ -10,7 +20,7 @@
 
 ## DEV-025 — Physical values in the Calibration Table (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8811fe35`; PR opened with this change. Owned scope: `canexus-project` `xcp_conversions.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/from_a2l.rs` (was `a2l_limits.rs`), `limits.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-121.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8811fe35`; PR #644, merged as `84d4e181` with 11 of 11 checks passed on `eddbfcb0`. Owned scope: `canexus-project` `xcp_conversions.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/from_a2l.rs` (was `a2l_limits.rs`), `limits.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-121.
 - Implemented: a parameter can have a factor, an offset and a unit in the project. "From A2L" takes them together with the limits; own entries stay. The column Physical shows the value in its unit beside the stored one. New physical takes a new value in the unit and enters the nearest stored value.
 - Evidence (Linux, local): Clippy; 3549 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file, wide and narrow: taking over, typing, writing and two refused values. Not checked: a real A2L file, native Windows use, light theme.
 - Remaining: a dialog for own conversions, tables of texts from A2L, physical values in other displays.

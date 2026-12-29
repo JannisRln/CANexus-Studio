@@ -21,7 +21,9 @@ use crate::{design_system::components::StatusKind, project_ui::ProjectUi};
 
 /// ECU and qualified path of a parameter.
 type Target = (String, String);
-type Files = Result<BTreeMap<String, Vec<Parameter>>, String>;
+/// Parameters of the A2L file by ECU.
+pub(super) type ByEcu = BTreeMap<String, Vec<Parameter>>;
+pub(super) type Files = Result<ByEcu, String>;
 
 /// Result of the last transfer.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +117,7 @@ pub(crate) fn apply(project: &ProjectUi, ctx: &egui::Context) {
 }
 
 /// Reads the A2L file of every ECU in `targets` off the GUI thread.
-fn start(
+pub(super) fn start(
     project: &LoadedProject,
     targets: &[Target],
     ctx: &egui::Context,
@@ -327,26 +329,42 @@ fn take_conversion(ecu: &str, path: &str, part: &str, found: &FoundScale) -> Ste
     }
 }
 
+/// Takes the conversion of an axis if the project has none.
+pub(super) fn take_axis_conversion(ecu: &str, path: &str, facts: &Facts) {
+    take_conversion(ecu, path, path, &facts.scale);
+}
+
 /// `Err(None)`: different ones for one variable.
 type FoundLimits = Result<(f64, f64), Option<NoLimits>>;
 /// `Err`: different ones for one variable.
 type FoundScale = Result<Option<Scale>, ()>;
 
 #[derive(Debug)]
-struct Facts {
+pub(super) struct Facts {
     limits: FoundLimits,
     scale: FoundScale,
+    /// Paths of the arrays with the points of the columns and rows. `Err`:
+    /// different ones for one variable.
+    pub(super) axes: Result<[Option<String>; 2], ()>,
 }
 
-/// Limits and conversions by the path a variable has here.
-fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
+/// Limits, conversions and axes by the path a variable has here.
+pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
     let mut found = BTreeMap::new();
     let mut add = |path: String, parameter: &Parameter| {
         let limits = parameter.limits.map_err(Some);
         let scale = Ok(parameter.scale.clone());
+        let axes = Ok(parameter
+            .axes
+            .each_ref()
+            .map(|axis| axis.as_deref().map(subscripts)));
         match found.entry(path) {
             Entry::Vacant(entry) => {
-                entry.insert(Facts { limits, scale });
+                entry.insert(Facts {
+                    limits,
+                    scale,
+                    axes,
+                });
             }
             Entry::Occupied(mut entry) => {
                 let known: &mut Facts = entry.get_mut();
@@ -355,6 +373,9 @@ fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                 }
                 if known.scale != scale {
                     known.scale = Err(());
+                }
+                if known.axes != axes {
+                    known.axes = Err(());
                 }
             }
         }
@@ -407,7 +428,7 @@ fn with_arrays(path: &str) -> impl Iterator<Item = &str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -421,6 +442,7 @@ mod tests {
                 offset: 0.0,
                 unit: if name == "y" { "V" } else { "A" }.into(),
             }),
+            axes: [Some(format!("{name}._1_")), None],
         }
     }
 
@@ -449,15 +471,48 @@ mod tests {
         ]);
         assert_eq!(found["shared"].limits, Err(None));
         assert_eq!(found["shared"].scale, Err(()));
+        assert_eq!(found["shared"].axes, Err(()));
+        assert_eq!(found["same"].axes, Ok([Some("same[1]".into()), None]));
         assert_eq!(found["same"].limits, Ok((0.0, 2.0)));
         assert!(found["same"].scale.as_ref().unwrap().is_some());
         assert_eq!(found["x"].limits, Ok((0.0, 1.0)));
     }
 
+    /// The demo project with these objects in the A2L file of its ECU.
+    pub(crate) fn demo_with_a2l(dir: &std::path::Path, objects: &str) -> ProjectUi {
+        crate::demo_project::materialize(dir).unwrap();
+        std::fs::write(
+            dir.join("firmware/demo.a2l"),
+            format!(
+                "ASAP2_VERSION 1 71 /begin PROJECT p \"\" /begin MODULE m \"\"\n\
+                 /begin COMPU_METHOD tenth \"\" LINEAR \"%5.1\" \"V\" COEFFS_LINEAR 0.1 0\n\
+                 /end COMPU_METHOD\n{objects}/end MODULE /end PROJECT\n"
+            ),
+        )
+        .unwrap();
+        for (file, from, to) in [
+            (
+                "canexus.toml",
+                "[resources]",
+                "[resources]\na2l = [\"firmware/demo.a2l\"]",
+            ),
+            (
+                "canexus/ecus/demo_ecu.toml",
+                "elf = ",
+                "a2l = \"firmware/demo.a2l\"\nelf = ",
+            ),
+        ] {
+            let path = dir.join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{text}");
+            std::fs::write(path, text.replacen(from, to, 1)).unwrap();
+        }
+        super::super::variable_search::tests::reopen(dir)
+    }
+
     #[test]
     fn missing_limits_come_from_the_file_and_own_ones_stay() {
         let dir = tempfile::tempdir().unwrap();
-        crate::demo_project::materialize(dir.path()).unwrap();
         let item = |name: &str, rest: &str| {
             format!("/begin CHARACTERISTIC {name} \"\" {rest} /end CHARACTERISTIC\n")
         };
@@ -474,32 +529,7 @@ mod tests {
             item("gear_table", "VAL_BLK 0 R 0 words 1 2"),
         ]
         .concat();
-        std::fs::write(
-            dir.path().join("firmware/demo.a2l"),
-            format!(
-                "ASAP2_VERSION 1 71 /begin PROJECT p \"\" /begin MODULE m \"\"\n\
-                 /begin COMPU_METHOD tenth \"\" LINEAR \"%5.1\" \"V\" COEFFS_LINEAR 0.1 0\n\
-                 /end COMPU_METHOD\n{a2l}/end MODULE /end PROJECT\n"
-            ),
-        )
-        .unwrap();
-        let edit = |file: &str, from: &str, to: &str| {
-            let path = dir.path().join(file);
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(text.contains(from), "{text}");
-            std::fs::write(path, text.replacen(from, to, 1)).unwrap();
-        };
-        edit(
-            "canexus.toml",
-            "[resources]",
-            "[resources]\na2l = [\"firmware/demo.a2l\"]",
-        );
-        edit(
-            "canexus/ecus/demo_ecu.toml",
-            "elf = ",
-            "a2l = \"firmware/demo.a2l\"\nelf = ",
-        );
-        let mut project = super::super::variable_search::tests::reopen(dir.path());
+        let mut project = demo_with_a2l(dir.path(), &a2l);
         let ctx = egui::Context::default();
         let target = |path: &str| ("demo_ecu".to_owned(), path.to_owned());
         let mut frame = |own: Option<(&str, Limits)>| {

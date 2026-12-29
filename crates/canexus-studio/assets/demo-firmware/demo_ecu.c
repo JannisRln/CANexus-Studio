@@ -86,6 +86,14 @@ PTR_RAM volatile uint16_t *volatile knock_map = 0;
 void _start(void);
 PTR_RAM void (*volatile idle_hook)(void) = _start;
 
+/* Axes of the calibration arrays, behind everything above. */
+#define AXIS_RAM __attribute__((section(".axis")))
+/* Columns of the boost curve and of the ignition map. */
+AXIS_RAM volatile uint16_t cal_speed_axis_rpm[8] = {
+    500, 1000, 1500, 2000, 3000, 4000, 5000, 6500};
+/* Rows of the ignition map. */
+AXIS_RAM volatile uint8_t cal_load_axis_pct[6] = {10, 25, 40, 60, 80, 100};
+
 /* Calibration parameter in flash (reference page). */
 volatile const uint16_t cal_idle_rpm = 800;
 

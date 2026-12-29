@@ -1,0 +1,274 @@
+//! Finds the axes of an array in the A2L file of its ECU (REQ-CAL-009).
+//!
+//! The user starts this. The file names variables; they are looked up in the
+//! firmware like any other, and no address of the file is used. An axis or a
+//! conversion the user has set already stays.
+
+use std::sync::mpsc;
+
+use eframe::egui;
+
+use super::{
+    super::{
+        from_a2l::{self, Facts, Files},
+        variable_search::VariableSearch,
+        Selection,
+    },
+    Role,
+};
+use crate::{design_system::components::StatusKind, project_ui::ProjectUi};
+
+/// One axis that is looked up in the firmware.
+#[derive(Debug)]
+struct Wanted {
+    role: Role,
+    path: String,
+    facts: Option<Facts>,
+}
+
+#[derive(Debug)]
+enum Stage {
+    File(mpsc::Receiver<Files>),
+    Firmware {
+        search: Box<VariableSearch>,
+        left: Vec<Wanted>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Transfer {
+    ecu: String,
+    path: String,
+    roles: Vec<Role>,
+    stage: Stage,
+    found: Vec<(Role, Selection)>,
+    problems: Vec<String>,
+}
+
+/// Result of a transfer.
+#[derive(Debug, PartialEq)]
+pub(super) struct Outcome {
+    pub(super) axes: Vec<(Role, Selection)>,
+    pub(super) kind: StatusKind,
+    pub(super) text: String,
+}
+
+impl Transfer {
+    /// Looks for the axes of `array` that belong to `roles`.
+    pub(super) fn start(
+        project: &ProjectUi,
+        ctx: &egui::Context,
+        array: &Selection,
+        roles: Vec<Role>,
+    ) -> Result<Self, String> {
+        let opened = project.open_project().ok_or("No project is open")?;
+        let ecu = array.ecu.clone().ok_or("The array has no ECU")?;
+        let path = array.label();
+        let targets = [(ecu.clone(), path.clone())];
+        Ok(Self {
+            stage: Stage::File(from_a2l::start(opened, &targets, ctx)?),
+            ecu,
+            path,
+            roles,
+            found: Vec::new(),
+            problems: Vec::new(),
+        })
+    }
+
+    /// The result, once there is one.
+    pub(super) fn poll(&mut self, project: &ProjectUi, ctx: &egui::Context) -> Option<Outcome> {
+        if let Stage::File(receiver) = &self.stage {
+            let files = match receiver.try_recv() {
+                Ok(files) => files,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Reading the A2L file failed".into()),
+            };
+            let left = match files.and_then(|files| self.wanted(&files)) {
+                Ok(left) => left,
+                Err(text) => {
+                    return Some(Outcome {
+                        axes: Vec::new(),
+                        kind: StatusKind::Error,
+                        text,
+                    })
+                }
+            };
+            let mut search = Box::new(VariableSearch::for_aggregates());
+            search.set_ecu(Some(self.ecu.clone()));
+            self.stage = Stage::Firmware { search, left };
+        }
+        let Stage::Firmware { search, left } = &mut self.stage else {
+            return None;
+        };
+        while let Some(next) = left.first() {
+            search.update(project, ctx, &next.path);
+            match search.aggregate(&next.path)? {
+                Ok(selection) => {
+                    if let Some(facts) = &next.facts {
+                        from_a2l::take_axis_conversion(&self.ecu, &next.path, facts);
+                    }
+                    self.found.push((next.role, selection));
+                }
+                Err(reason) => self.problems.push(format!("{}: {reason}", next.path)),
+            }
+            left.remove(0);
+        }
+        let (kind, text) = if self.problems.is_empty() {
+            (StatusKind::Success, "Taken from the A2L file".to_owned())
+        } else {
+            (StatusKind::Warning, self.problems.join("; "))
+        };
+        Some(Outcome {
+            axes: std::mem::take(&mut self.found),
+            kind,
+            text,
+        })
+    }
+
+    /// The variables the file names for the axes.
+    fn wanted(&self, files: &from_a2l::ByEcu) -> Result<Vec<Wanted>, String> {
+        let mut paths = files
+            .get(&self.ecu)
+            .map(|parameters| from_a2l::by_path(parameters))
+            .unwrap_or_default();
+        let facts = paths
+            .remove(&self.path)
+            .ok_or_else(|| format!("{} is not in the A2L file", self.path))?;
+        let [columns, rows] = facts
+            .axes
+            .map_err(|()| format!("The A2L file has different axes for {}", self.path))?;
+        let wanted: Vec<_> = [(Role::Columns, columns), (Role::Rows, rows)]
+            .into_iter()
+            .filter(|(role, _)| self.roles.contains(role))
+            .filter_map(|(role, path)| {
+                let path = path?;
+                Some(Wanted {
+                    role,
+                    facts: paths.remove(&path),
+                    path,
+                })
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Err(format!(
+                "The A2L file names no array as an axis of {}",
+                self.path
+            ));
+        }
+        Ok(wanted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_pages::xcp::{from_a2l::tests::demo_with_a2l, limits};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn transfer(project: &ProjectUi, array: &str, roles: &[Role]) -> Outcome {
+        let ctx = egui::Context::default();
+        let array = Selection {
+            root: array.into(),
+            unit: "demo_ecu.c".into(),
+            ecu: Some("demo_ecu".into()),
+            ..Selection::default()
+        };
+        let mut transfer = Transfer::start(project, &ctx, &array, roles.into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(outcome) = transfer.poll(project, &ctx) {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "{transfer:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn axes_are_the_arrays_the_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let axis = |name: &str, link: &str| {
+            format!(
+                "/begin AXIS_PTS {name} \"\" 0 NO_INPUT_QUANTITY R 0 tenth 8 0 9\n\
+                 SYMBOL_LINK \"{link}\" 0 /end AXIS_PTS\n"
+            )
+        };
+        let map = |name: &str, kind: &str, axes: &[&str]| {
+            let axes: String = axes
+                .iter()
+                .map(|axis| {
+                    format!(
+                        "/begin AXIS_DESCR COM_AXIS q NO_COMPU_METHOD 8 0 9 \
+                         AXIS_PTS_REF {axis} /end AXIS_DESCR\n"
+                    )
+                })
+                .collect();
+            format!(
+                "/begin CHARACTERISTIC {name} \"\" {kind} 0 R 0 NO_COMPU_METHOD 0 9\n\
+                 {axes}/end CHARACTERISTIC\n"
+            )
+        };
+        let objects = [
+            "/begin RECORD_LAYOUT R FNC_VALUES 1 SWORD ROW_DIR DIRECT /end RECORD_LAYOUT\n".into(),
+            axis("N", "cal_speed_axis_rpm"),
+            axis("L", "cal_load_axis_pct"),
+            axis("X", "not_there"),
+            map("cal_ignition_map_ddeg", "MAP", &["N", "L"]),
+            map("cal_boost_curve_hpa", "CURVE", &["X"]),
+            map("cal_injector_trim", "VAL_BLK", &[]),
+        ]
+        .concat();
+        let mut project = demo_with_a2l(dir.path(), &objects);
+        limits::update(&project);
+        let axes = |outcome: &Outcome| -> Vec<_> {
+            outcome
+                .axes
+                .iter()
+                .map(|(role, selection)| {
+                    assert_eq!(selection.ecu.as_deref(), Some("demo_ecu"));
+                    (*role, selection.label())
+                })
+                .collect()
+        };
+        let both = [Role::Columns, Role::Rows];
+        let speed = (Role::Columns, "cal_speed_axis_rpm".to_owned());
+        let load = (Role::Rows, "cal_load_axis_pct".to_owned());
+        let outcome = transfer(&project, "cal_ignition_map_ddeg", &both);
+        assert_eq!(axes(&outcome), [speed, load.clone()]);
+        assert_eq!(outcome.kind, StatusKind::Success);
+        // The project names a unit already, which stays.
+        limits::apply(&mut project);
+        limits::update(&project);
+        let conversion = limits::conversion_of_path("demo_ecu", "cal_speed_axis_rpm");
+        assert_eq!(conversion.unwrap().unwrap().unit, "rpm");
+
+        // Only what is still empty.
+        let outcome = transfer(&project, "cal_ignition_map_ddeg", &[Role::Rows]);
+        assert_eq!(axes(&outcome), [load]);
+
+        for (array, kind, text) in [
+            (
+                "cal_boost_curve_hpa",
+                StatusKind::Warning,
+                "not_there: no array of this name in the firmware",
+            ),
+            (
+                "cal_injector_trim",
+                StatusKind::Error,
+                "The A2L file names no array as an axis of cal_injector_trim",
+            ),
+            (
+                "gear_table",
+                StatusKind::Error,
+                "gear_table is not in the A2L file",
+            ),
+        ] {
+            let outcome = transfer(&project, array, &both);
+            assert_eq!((outcome.kind, outcome.text.as_str()), (kind, text));
+            assert!(outcome.axes.is_empty());
+        }
+    }
+}

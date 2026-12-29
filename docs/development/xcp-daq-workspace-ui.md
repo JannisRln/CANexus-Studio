@@ -173,10 +173,18 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    are. With a chosen set, a mark in the lower left corner and the tooltip show
    the cells that differ from the ECU. **Enter as new values** is one step for
    Undo. A set with another size or kind of type for the array is not used.
+9. **Axes** assigns an array of the ECU to the columns and one to the rows, for
+   example `cal_speed_axis_rpm` and `cal_load_axis_pct` in the demo
+   (DEV-DEC-122). **From A2L** fills the empty ones with the arrays the A2L file
+   of the ECU names, and takes their units. The headers then show the points of the axis and the chart is
+   to scale. An axis needs one number for each column or row; otherwise the line
+   above the grid says why it is not used. The unit and conversion of the points
+   come from the project, see [Calibration Table](#calibration-table). The cells
+   stay the stored values of the ECU.
 
 Structures are shown as bytes and are read only. Up to 16 arrays per ECU with
-up to 16,384 elements each are supported. Rows and columns are the dimensions
-in the firmware; axes and units are not known. Choosing another array restarts
+up to 16,384 elements each are supported; axes count too. Rows and columns are
+the dimensions in the firmware, which does not say what the axes are. Choosing another array restarts
 the XCP session of the ECU, which leaves a short gap in its signals.
 
 ## Values behind pointers

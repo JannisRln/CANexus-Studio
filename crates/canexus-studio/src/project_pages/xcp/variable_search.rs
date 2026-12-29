@@ -245,6 +245,27 @@ impl VariableSearch {
             .collect()
     }
 
+    /// The array or structure with exactly the searched path; `None` while
+    /// the search runs.
+    pub(super) fn aggregate(&self, path: &str) -> Option<Result<Selection, String>> {
+        if self.busy() {
+            return None;
+        }
+        if let Some(message) = &self.message {
+            return Some(Err(message.clone()));
+        }
+        let mut found = self
+            .aggregates()
+            .into_iter()
+            .filter(|(name, _, _)| name == path);
+        let first = found.next();
+        Some(match (first, found.next()) {
+            (None, _) => Err("no array of this name in the firmware".into()),
+            (Some(_), Some(_)) => Err("several arrays of this name in the firmware".into()),
+            (Some((_, _, selection)), None) => selection.map_err(str::to_owned),
+        })
+    }
+
     /// The shown results, at most [`MAX_RESULTS`].
     pub(crate) fn results(&self, project: &ProjectUi) -> Vec<Variable> {
         let (Some(page), Some(opened)) = (&self.page, project.open_project()) else {
