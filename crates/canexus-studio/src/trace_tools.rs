@@ -18,11 +18,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use canexus_core::{
+    can::CanFrame,
+    event::{Observed, RawEventId},
+};
 use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 
 use crate::{
     capture::{Snapshot, ROW_LIMIT},
+    replay_find::{BarInput, FindBar},
     toolbar_icons::{toolbar_icon, ToolbarIcon},
     trace_controls::Column,
     trace_export::{
@@ -312,6 +317,9 @@ pub(crate) struct TraceTools {
     pub(crate) search: SearchState,
     export: ExportUi,
     notice: Option<(String, Instant)>,
+    find: FindBar,
+    /// Match of the last search in the recording, for the view to show.
+    found: Option<Observed<CanFrame>>,
 }
 
 /// What the view lends to the tools for one frame.
@@ -326,6 +334,8 @@ pub(crate) struct FrameInput<'a, 'r> {
     pub(crate) controls: Option<&'a crate::trace_controls::ModeControls>,
     /// Folder of the open project; exports default to it.
     pub(crate) project_dir: Option<&'a Path>,
+    /// Frame chosen in the view.
+    pub(crate) selected: Option<RawEventId>,
 }
 
 fn active_panel_id() -> egui::Id {
@@ -593,6 +603,11 @@ impl TraceTools {
         scroll
     }
 
+    /// A match of a search in the recording that the view shall show.
+    pub(crate) fn take_found(&mut self) -> Option<Observed<CanFrame>> {
+        self.found.take()
+    }
+
     fn search_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -609,7 +624,13 @@ impl TraceTools {
         }
         let mut close = false;
         let mut first_match = false;
-        let search = &mut self.search;
+        let fixed = self.selection.mode == Some(TraceMode::Fixed);
+        let Self {
+            search,
+            find,
+            found,
+            ..
+        } = self;
         ui.horizontal_wrapped(|ui| {
             let hint = match search.mode {
                 SearchMode::Text => "Text in visible columns",
@@ -702,8 +723,35 @@ impl TraceTools {
             {
                 close = true;
             }
+            let finder = input.snapshot.replay.as_ref().filter(|_| !fixed);
+            if let Some((finder, controls)) = finder.zip(input.controls) {
+                let current = search
+                    .current_key()
+                    .and_then(|key| input.rows.iter().find(|row| row.first_sequence == key));
+                let retained = |id: &RawEventId| {
+                    let window = input.snapshot.oldest.zip(input.snapshot.newest);
+                    window.is_some_and(|(oldest, newest)| (oldest..=newest).contains(&id.sequence))
+                };
+                let bar = BarInput {
+                    epoch: input.snapshot.epoch,
+                    search,
+                    controls,
+                    columns: input.columns,
+                    view: input.view,
+                    from: current
+                        .map(|row| row.event.id)
+                        .or(input.selected)
+                        .filter(retained),
+                };
+                if let Some(event) = find.show(ui, finder, &bar) {
+                    *found = Some(event);
+                }
+            }
             ui.label(search.count_label());
         });
+        if found.is_some() {
+            search.reset_position();
+        }
         if close {
             self.search.close();
             return None;
@@ -1206,6 +1254,7 @@ mod tests {
                     view: &view,
                     controls: None,
                     project_dir: None,
+                    selected: None,
                 },
             );
         });
@@ -1353,6 +1402,7 @@ mod tests {
                         view: &ViewContext::default(),
                         controls: None,
                         project_dir: None,
+                        selected: None,
                     },
                 );
             },
@@ -1399,6 +1449,7 @@ mod tests {
             view: &ViewContext::default(),
             controls: None,
             project_dir: None,
+            selected: None,
         };
         tools.start_export(&input);
         assert!(tools.export.job.is_none());
@@ -1453,6 +1504,7 @@ mod tests {
             view: &ViewContext::default(),
             controls: None,
             project_dir: Some(project.path()),
+            selected: None,
         };
         ctx.run_ui(egui::RawInput::default(), |ui| {
             tools.export_dialog(ui.ctx(), &input)

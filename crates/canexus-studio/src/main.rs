@@ -46,8 +46,10 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod replay_bus;
+mod replay_find;
 mod replay_scripts;
 mod replay_triggers;
+mod replay_window;
 mod script_modules;
 mod script_tx;
 mod script_ui;
@@ -757,6 +759,16 @@ impl Trace {
         self.select(event);
     }
 
+    /// Shows a match of a search in the recording. The replay stands there, so
+    /// it is at the end of the view, also with filters.
+    fn show_found(&mut self, event: Observed<CanFrame>) {
+        self.page_anchor = SequenceAnchor::Latest;
+        self.edge_landing = None;
+        self.expansion.clear_signal_focus();
+        self.controls.get_mut(self.mode).follow = true;
+        self.select(event);
+    }
+
     /// Pages to a frame that is known only by its sequence.
     fn show_source_sequence(&mut self, panel: Panel, sequence: u64) {
         self.mode = TraceMode::Chronological;
@@ -1445,7 +1457,7 @@ fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option
     }
     Some(if snapshot.cleared != 0 {
         "View cleared. New frames appear here."
-    } else if snapshot.replay_page_probe.is_some() {
+    } else if snapshot.replay.is_some() {
         "The recording is open. Press Play to show its frames."
     } else if snapshot.probe.is_some() {
         "Waiting for the first frame."
@@ -3332,8 +3344,12 @@ impl Panels<'_> {
                     view: &view,
                     controls: Some(trace.controls.get(mode)),
                     project_dir,
+                    selected: trace.selected.map(|event| event.id),
                 },
             );
+            if let Some(event) = trace.tools.take_found() {
+                trace.show_found(event);
+            }
             {
                 let selected = trace
                     .selected
@@ -9993,7 +10009,7 @@ impl App {
             // A seek clears the replay window: old page anchors would be empty.
             recording_ui::ViewChange::Seeked => {
                 for trace in self.extra_traces.values_mut() {
-                    trace.reset();
+                    trace.rewind();
                 }
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.trace.edge_landing = None;

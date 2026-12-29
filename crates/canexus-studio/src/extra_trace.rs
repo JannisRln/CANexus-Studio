@@ -81,11 +81,7 @@ impl Pager {
                 Err(error) => Some(format!("Trace page: {error:?}")),
             };
         }
-        let Some(probe) = snapshot
-            .probe
-            .as_ref()
-            .or(snapshot.replay_page_probe.as_ref())
-        else {
+        let Some(probe) = snapshot.probe.as_ref() else {
             snapshot.anchors[0] = anchor;
             return Some("No independent page source is available. Use Jump to Live.".into());
         };
@@ -184,6 +180,18 @@ impl ExtraTrace {
         self.active = false;
         self.notice = None;
     }
+    /// The replay jumped or began its next pass, so the pages and rows of
+    /// before are gone. The search box, the selection and a freeze stay.
+    pub(crate) fn rewind(&mut self) {
+        self.trace.page_anchor = SequenceAnchor::Latest;
+        self.trace.edge_landing = None;
+        self.trace.diff_reference = None;
+        self.trace.reset_unseen();
+        self.pager.reset();
+        if self.frozen.is_none() {
+            self.snapshot = Snapshot::default();
+        }
+    }
     pub(crate) fn deactivate(&mut self) {
         if self.active {
             self.trace.query.reset();
@@ -195,7 +203,12 @@ impl ExtraTrace {
     }
     pub(crate) fn sync(&mut self, raw: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
         if self.epoch.is_some_and(|epoch| epoch != raw.epoch) {
-            self.reset();
+            // Another recording resets the view when it is opened.
+            if raw.replay.is_some() {
+                self.rewind();
+            } else {
+                self.reset();
+            }
         }
         self.epoch = Some(raw.epoch);
         self.active = true;

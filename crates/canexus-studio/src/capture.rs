@@ -319,23 +319,19 @@ pub struct Snapshot {
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
     /// Hand-off for whole-history Trace queries of a running capture; the
-    /// worker answers it between loop passes. `None` for stopped, imported
-    /// and replayed snapshots.
+    /// worker answers it between loop passes. `None` for a stopped capture.
     pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
-    /// Page-only service of the bounded replay window. Never a whole-history source.
-    pub(crate) replay_page_probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
+    /// The frames come from an opened recording, not from a measurement.
+    /// `probe` then covers those shown since the last jump, and this finds
+    /// frames in the whole recording.
+    pub(crate) replay: Option<crate::replay_find::Finder>,
     /// Whole-history query state of each Trace view, set per frame by
     /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
     /// Original MDF4 source metadata for frames retained by offline replay.
-    pub(crate) original_provenance: Arc<
-        std::collections::HashMap<
-            (RawEventId, ChannelId),
-            canexus_core::recording::mdf4::provenance::OriginalProvenance,
-        >,
-    >,
+    pub(crate) original_provenance: crate::replay_window::Provenances,
     /// Validated MDF4 calibration results for retained recorded bus events.
     pub(crate) bus_event_correlations: Arc<
         std::collections::HashMap<
@@ -3885,7 +3881,7 @@ fn publish(
     *output.lock().expect("trace snapshot") = Snapshot {
         rows,
         comparison_rows,
-        original_provenance: Arc::default(),
+        original_provenance: Default::default(),
         bus_event_correlations: Arc::default(),
         anchors,
         retained: history.stats().retained_events,
@@ -3916,7 +3912,7 @@ fn publish(
         spill: spill.cloned(),
         gaps: Default::default(),
         probe: Some(probe.clone()),
-        replay_page_probe: None,
+        replay: None,
         query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,

@@ -21,7 +21,7 @@ reader/replay engine, Trace panels.
   (missing marker/segments, `.partial` segment, truncated segment/file, count mismatches, invalid packets).
 - **Replay/paging design.** A worker thread owns a sans-IO `ReplayEngine` and samples a monotonic clock about every
   16 ms (not per UI frame, so no file I/O or seek runs on the UI thread). Each poll emits at most 512 frames
-  (also at 100x and "Max"). Emitted frames fill a window of the latest 8192 frames; Trace panels page that window
+  (also at 100x and "Max"). Emitted frames fill a history of the latest 262,144 frames; Trace panels page that window
   (<= `ROW_LIMIT` = 2048 rows per page) through the live `Snapshot` type, so row projection, filters, sorting,
   Fixed/Chronological modes and the comparison Trace work unchanged. A seek clears the window, reads
   the time before the target (see below) and continues there; the whole file is reachable through the seek slider with constant memory. Snapshots are published
@@ -52,7 +52,28 @@ A recording can be looked at without playing it, as in a measurement data viewer
 - **A signal added while paused** gets its values at once: the part of the recording that is shown, up to 5 minutes, is read again for the signals. The Trace stays as it is. A signal added during playback has values from then on.
 - **Triggers and scripts** only get frames that are played, never those read for the views.
 - "Frames played" does not count these frames. The totals of Bus Statistics do.
-- Every view keeps its own bounds: the Trace holds 8192 frames, a signal its newest samples. A signal with 1000 values per second therefore covers about 16 of the 30 seconds.
+- Every view keeps its own bounds: the Trace holds 262,144 frames, a signal its newest samples. A signal with 1000 values per second therefore covers about 16 of the 30 seconds.
+
+## Filters and Fixed mode of a recording (2026-12-29)
+
+The Trace of a recording works like that of a measurement (REQ-CAN-007, REQ-TRACE-047, DEV-DEC-137).
+
+- Filters, sorting, Fixed mode with its counts and cycle times, and "All retained history" of the export cover all frames that are kept: those read before the position and those played since, at most 262,144. Before, they covered the page on screen with at most 2048 rows.
+- A jump and every pass of a loop start again with an empty Trace.
+- The rows of a Trace have rising numbers. If the numbers in the file do not rise, or it has frames of several sources, the later frames get the next free number.
+- Frames further back need a jump there, or a search.
+- A frozen view keeps its rows over a jump until it is resumed, also in a project page.
+
+## Search in the whole recording (2026-12-29)
+
+With an opened recording, the Find box of a Trace has "Previous in recording" and "Next in recording" (REQ-CAN-007, REQ-TRACE-048, DEV-DEC-138).
+
+- A match passes the filters of the view and has the text or bytes in the Find box. One of the two is enough.
+- The search starts at the match or frame chosen in the view, otherwise at the position of the replay. It covers the recording, or the range, once and continues at the other end.
+- At a match the replay stands still there, with the 30 seconds before it, and the frame is selected.
+- Without a match, and after "Cancel search", everything stays as it was. A command of the replay, such as "Play", ends the search.
+- The replay worker (`offline_source/find.rs`) reads the file, at most 8 ms at a time. Nothing is loaded into the views until there is a match.
+- Only for the chronological view. Names that need earlier frames, such as those of multi-frame messages, are known if the message starts in the part being read.
 
 ## Channel statistics while replaying (2026-12-27)
 
@@ -111,7 +132,7 @@ directories (`import.rs`).
 ## Limitations
 
 - Only the virtual capture is recordable (fixed source 1, channels 0/1, no recording filter UI, no rollover settings UI).
-- Paging reaches the latest 8192 replayed frames; older data needs a seek. Sequence anchors assume increasing
+- Paging reaches the latest 262,144 replayed frames; older data needs a seek. Sequence anchors assume increasing
   sequences within a replay (foreign files use reader ordinals).
 - `.partial` segments are listed but not replayed; no persisted index; no 10M-event timing or process-memory evidence.
 - The recorder queue retains shared capture batches; under a saturated writer the recording fails (explicitly) rather

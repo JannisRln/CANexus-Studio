@@ -239,6 +239,16 @@ impl<T> Clone for SharedBatch<T> {
 }
 
 impl<T> SharedBatch<T> {
+    /// Wraps events that no capture budget accounts for, such as those of a
+    /// replay. The owner that retains them must bound them itself.
+    #[must_use]
+    pub fn from_events(events: Vec<Observed<T>>) -> Self {
+        Self(Arc::new(BatchStorage {
+            events,
+            _lease: None,
+        }))
+    }
+
     /// Returns the immutable event slice.
     #[must_use]
     pub fn events(&self) -> &[Observed<T>] {

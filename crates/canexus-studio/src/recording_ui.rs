@@ -358,7 +358,11 @@ impl RecordingUi {
             }
             None => {}
         }
-        change
+        let moved = self
+            .offline
+            .as_ref()
+            .is_some_and(OfflineSession::take_moved);
+        change.or(moved.then_some(ViewChange::Seeked))
     }
 
     /// Applies a trigger-forwarded StartLogging on this UI frame. Never
