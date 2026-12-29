@@ -2,26 +2,26 @@
 
 ## DEV-025 — Frame Difference as a widget (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
 - Added: the widget [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) with bytes and signals of the reference and the selected frame side by side. The section of the Inspector has the same display instead of lines of text.
 - Evidence (Linux, local): Clippy; 3793 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): CAN FD and Classic frames in both views, following the selection, jump to the reference, still there after saving and a restart; the section of the Inspector.
 - Remaining for REQ-TRACE-055: whole messages of several frames; detached windows and Windows by hand.
 
 ## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
 - Added: [presets in the project](DEV-008-trace-presets.md#shared-with-the-project), one file each, with channel names and relative DBC paths. The menu lists them apart from the own ones.
 - Evidence (Linux, local): Clippy; 3792 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): an own preset shared, saved, applied after a restart; a file with an unknown entry shown with the reason, then deleted and saved during a measurement. Filter groups in a shared preset only by tests. Not checked: native Windows use.
 
 ## DEV-032 — From any frame of the Trace to its time in a plot (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678, merged as `4e702ed2` with 11 of 11 checks passed on `46953ebe`. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
 - Changed: "Show in Graphics" and "Show exact frame in Plot" [go to the time of the frame](DEV-032-desktop-record-replay.md#trace-and-graphics-on-different-pages-2026-12-29) if no Graphics widget shows a signal of its message, or if the sample is no longer kept. Before, the Trace only said that there is none.
 - Evidence (Linux, local): Clippy; 3790 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): a transmitted frame without a DBC message, to a plot of ECU variables on another page during a measurement. A replay only by tests. Not checked: real hardware with several clocks, native Windows use.
 
 ## DEV-032 — Message timing of a section of the Trace (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678, merged as `4e702ed2` with 11 of 11 checks passed on `46953ebe`. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
 - Changed: Bus Statistics can show the timing of all messages [between two selected frames](DEV-032-message-timing.md#a-section-of-the-trace-2026-12-29) of the Trace. With the periods since the start and of the last 10 or 60 seconds, this covers the windowed measurements of REQ-TRACE-041 in code.
 - Evidence (Linux, local): Clippy; 3789 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): two sections during a measurement with counts that match their length, another timeout, the section after Stop, back to the measurement. Not checked in the running app: a replay, a section on disk (both only by tests), DBC messages with a cycle time in a section; real hardware, native Windows use.
 
