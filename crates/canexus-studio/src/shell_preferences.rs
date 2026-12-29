@@ -15,7 +15,7 @@ use canexus_studio::design_system::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::keymap;
+use crate::{keymap, macros};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024;
@@ -74,9 +74,9 @@ pub(crate) struct Preferences {
     /// Size of text and controls in percent.
     #[serde(default = "native_text")]
     text_percent: u16,
-    /// Keys that differ from the defaults.
+    /// Changed keys and macros.
     #[serde(default)]
-    shortcuts: keymap::Custom,
+    commands: keymap::Custom,
 }
 
 fn native_text() -> u16 {
@@ -94,7 +94,7 @@ impl Default for Preferences {
             comfortable: false,
             theme: ThemeChoice::System,
             text_percent: native_text(),
-            shortcuts: keymap::Custom::default(),
+            commands: keymap::Custom::default(),
         }
     }
 }
@@ -120,6 +120,7 @@ impl Preferences {
         if !design_system::TEXT_SCALES.contains(&self.text_percent) {
             return Err(invalid("Unsupported text size"));
         }
+        macros::validate(&self.commands.macros).map_err(|error| invalid(&error))?;
         Ok(())
     }
 
@@ -189,14 +190,16 @@ enum Category {
     Appearance,
     Toolbars,
     Keyboard,
+    Macros,
     Plugins,
 }
 
 impl Category {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Appearance,
         Self::Toolbars,
         Self::Keyboard,
+        Self::Macros,
         Self::Plugins,
     ];
 
@@ -205,6 +208,7 @@ impl Category {
             Self::Appearance => "Appearance & density",
             Self::Toolbars => "Toolbars",
             Self::Keyboard => "Keyboard",
+            Self::Macros => "Macros",
             Self::Plugins => "Plugin Manager",
         }
     }
@@ -216,6 +220,7 @@ impl Category {
             }
             Self::Toolbars => "toolbar groups visibility order project measurement recording",
             Self::Keyboard => "keyboard shortcuts keys hotkeys commands bindings",
+            Self::Macros => "macros commands sequence steps automation",
             Self::Plugins => "plugin manager extensions local packages trust",
         };
         terms.contains(query) || self.label().to_ascii_lowercase().contains(query)
@@ -229,6 +234,7 @@ struct SettingsDraft {
     category: Category,
     query: String,
     shortcuts: keymap::editor::Editor,
+    macros: macros::editor::Editor,
 }
 
 impl SettingsDraft {
@@ -239,6 +245,7 @@ impl SettingsDraft {
             category: Category::default(),
             query: String::new(),
             shortcuts: keymap::editor::Editor::default(),
+            macros: macros::editor::Editor::default(),
         }
     }
 
@@ -355,8 +362,9 @@ fn render_settings(
                     }
                 }
                 Category::Keyboard => {
-                    draft.shortcuts.show(ui, &mut draft.value.shortcuts);
+                    draft.shortcuts.show(ui, &mut draft.value.commands);
                 }
+                Category::Macros => draft.macros.show(ui, &mut draft.value.commands.macros),
                 Category::Plugins => {
                     ui.heading("Plugin Manager");
                     ui.label("Use the existing manager for local packages, trust status and native providers.");
@@ -401,9 +409,10 @@ fn render_settings(
     } else if saving {
         ds::status(ui, StatusKind::Info, "Saving local preferences");
     }
-    let valid = draft.value.validate().is_ok();
-    if !valid {
-        ds::status(ui, StatusKind::Error, "Invalid toolbar group configuration");
+    let problem = draft.value.validate().err();
+    let valid = problem.is_none();
+    if let Some(problem) = problem {
+        ds::status(ui, StatusKind::Error, &problem.to_string());
     }
     ui.separator();
     ui.horizontal_wrapped(|ui| {
@@ -470,8 +479,20 @@ impl ShellPreferences {
         settings.is_some_and(|draft| draft.shortcuts.waiting())
     }
 
-    pub(crate) fn shortcuts(&self) -> &keymap::Custom {
-        &self.value.shortcuts
+    pub(crate) fn commands(&self) -> &keymap::Custom {
+        &self.value.commands
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commands_mut(&mut self) -> &mut keymap::Custom {
+        &mut self.value.commands
+    }
+
+    pub(crate) fn open_macros(&mut self) {
+        self.open_settings();
+        if let Some(draft) = &mut self.settings {
+            draft.category = Category::Macros;
+        }
     }
 
     /// Apply only a valid draft based on the current committed preferences.
@@ -671,20 +692,20 @@ mod tests {
         Preferences::default().save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        json.as_object_mut().unwrap().remove("shortcuts").unwrap();
+        json.as_object_mut().unwrap().remove("commands").unwrap();
         fs::write(&path, json.to_string()).unwrap();
         let mut value = Preferences::load(&path).unwrap().unwrap();
         assert_eq!(value, Preferences::default());
 
         let id = crate::CommandId::StartRecording;
         value
-            .shortcuts
+            .commands
             .assign(id, "Ctrl+R".parse().unwrap())
             .unwrap();
         value.save(&path).unwrap();
         let loaded = ShellPreferences::new(Some(path));
         let ctx = egui::Context::default();
-        keymap::install(&ctx, loaded.shortcuts());
+        keymap::install(&ctx, loaded.commands());
         assert_eq!(keymap::label(&ctx, id).as_deref(), Some("Ctrl+R"));
     }
 

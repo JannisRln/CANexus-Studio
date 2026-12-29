@@ -33,6 +33,7 @@ mod j1939_widgets;
 mod keymap;
 #[cfg(test)]
 mod live_offline;
+mod macros;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -5456,6 +5457,7 @@ struct App {
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    running_macro: Option<macros::Running>,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
     generators: generator_panel::GeneratorHost,
@@ -5752,6 +5754,10 @@ enum CommandId {
     OpenRecording,
     /// Open the recording completed last in this session.
     OpenLastRecording,
+    /// Run a macro of the user, by its place in the settings.
+    Macro(u8),
+    /// End the running macro. What its steps started goes on.
+    StopMacro,
 }
 
 #[derive(Clone, Copy)]
@@ -5764,7 +5770,7 @@ struct Command {
 }
 
 impl CommandId {
-    /// The stable name of the registered command.
+    /// The stable name of the registered command; empty for a macro.
     fn name(self) -> &'static str {
         COMMANDS
             .iter()
@@ -5860,6 +5866,12 @@ const COMMANDS: &[Command] = &[
         name: "recording.open",
         label: "Open recording",
         keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
+    },
+    Command {
+        id: CommandId::StopMacro,
+        name: "macro.stop",
+        label: "Stop macro",
+        keywords: "macro sequence cancel abort end",
     },
     Command {
         id: CommandId::OpenLastRecording,
@@ -6281,6 +6293,7 @@ impl App {
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
+            running_macro: None,
             write_console: write_console::Host::default(),
             generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
@@ -6387,6 +6400,24 @@ impl App {
             app.start();
         }
         app
+    }
+
+    fn macro_menu(&mut self, ui: &mut egui::Ui) {
+        let keymap = keymap::current(ui.ctx());
+        for (id, item) in (0..).map(CommandId::Macro).zip(keymap.macros()) {
+            self.menu_command(ui, id, &item.name);
+        }
+        if !keymap.macros().is_empty() {
+            ui.separator();
+            self.menu_command(ui, CommandId::StopMacro, "Stop macro");
+        }
+        ds::quiet_controls(ui);
+        if ui
+            .add(icon_button(ToolbarIcon::Edit, "Edit macros…"))
+            .clicked()
+        {
+            self.shell_preferences.open_macros();
+        }
     }
 
     /// Route menu actions through the same checked commands as the palette.
@@ -6536,6 +6567,13 @@ impl App {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
                 }
                 self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
+                if self.project_first {
+                    ds::quiet_controls(ui);
+                    let button = icon_button(ToolbarIcon::Bolt, "Macros")
+                        .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None));
+                    egui::containers::menu::SubMenuButton::from_button(button)
+                        .ui(ui, |ui| self.macro_menu(ui));
+                }
                 ui.separator();
                 self.menu_command(ui, CommandId::SystemDiagnostics, "System Diagnostics…");
             });
@@ -6616,19 +6654,128 @@ impl App {
             || self.plugins.confirmation_open()
     }
 
+    /// Why a command cannot run without a click on it. Behind a dialog only
+    /// commands that stop something run.
+    fn command_refusal(&self, id: CommandId) -> Option<&'static str> {
+        if (self.dialog_open() || self.workspace_exit_pending) && !keymap::stops(id) {
+            return Some("Close the open dialog first.");
+        }
+        self.command_availability(id)
+    }
+
+    fn macro_note(&mut self, severity: write_console::Severity, text: String) {
+        self.write_console.console.push(severity, "Macro", text);
+    }
+
+    fn start_macro(&mut self, index: u8) {
+        let macros = &self.shell_preferences.commands().macros;
+        let Some(item) = macros.get(usize::from(index)) else {
+            return;
+        };
+        let name = item.name.clone();
+        match macros::Running::start(item, Instant::now()) {
+            Ok(running) => {
+                let steps = running.progress().1;
+                self.running_macro = Some(running);
+                let text = format!("{name}: started, {steps} steps");
+                self.macro_note(write_console::Severity::Info, text);
+            }
+            Err(error) => {
+                let text = format!("{name}: {error}");
+                self.layout_message = Some(text.clone());
+                self.macro_note(write_console::Severity::Error, text);
+            }
+        }
+    }
+
+    fn stop_macro(&mut self, reason: &str) {
+        if let Some(running) = self.running_macro.take() {
+            let (step, count) = running.progress();
+            let text = format!(
+                "{}: ended at step {step} of {count}, {reason}",
+                running.name()
+            );
+            self.macro_note(write_console::Severity::Warning, text);
+        }
+    }
+
+    /// Whether a start or stop would change nothing.
+    fn command_reached(&self, id: CommandId) -> bool {
+        let measuring = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
+        let recording = matches!(
+            self.recording.recording_view().phase,
+            recording_controller::RecordingPhaseView::Starting
+                | recording_controller::RecordingPhaseView::Recording
+        );
+        match id {
+            CommandId::StartCapture => measuring,
+            CommandId::StopCapture | CommandId::StopAllTransmit => !measuring,
+            CommandId::StartRecording => recording,
+            CommandId::StopRecording => !recording,
+            _ => false,
+        }
+    }
+
+    /// Runs at most one step of the macro per frame, through the same checks as
+    /// a shortcut.
+    fn advance_macro(&mut self, ctx: &egui::Context) {
+        // Taken out: a stop command of the macro itself does not end it.
+        let Some(mut running) = self.running_macro.take() else {
+            return;
+        };
+        let (step, count) = running.progress();
+        let next = running.next(Instant::now(), |id| {
+            if self.command_reached(id) {
+                macros::Readiness::Reached
+            } else {
+                match self.command_refusal(id) {
+                    None => macros::Readiness::Ready,
+                    Some(reason) => macros::Readiness::Unavailable(reason),
+                }
+            }
+        });
+        let at = format!("{}: step {step} of {count}", running.name());
+        let label = |id: CommandId| {
+            let command = COMMANDS.iter().find(|command| command.id == id);
+            command.map_or("", |command| command.label)
+        };
+        match next {
+            macros::Next::Run(id) => {
+                self.macro_note(
+                    write_console::Severity::Info,
+                    format!("{at}, {}", label(id)),
+                );
+                self.execute_command(id);
+                ctx.request_repaint();
+            }
+            macros::Next::Skip(id) => {
+                let text = format!("{at}, {} was not needed", label(id));
+                self.macro_note(write_console::Severity::Info, text);
+                ctx.request_repaint();
+            }
+            macros::Next::Wait(time) => ctx.request_repaint_after(time),
+            macros::Next::Finished => {
+                let text = format!("{}: finished", running.name());
+                self.macro_note(write_console::Severity::Info, text);
+                return;
+            }
+            macros::Next::Failed(reason) => {
+                let text = format!("{at} {reason}");
+                self.layout_message = Some(text.clone());
+                self.macro_note(write_console::Severity::Error, text);
+                return;
+            }
+        }
+        self.running_macro = Some(running);
+    }
+
     /// Runs the command whose key was pressed in any window. Behind a dialog
     /// only commands that stop something run. A key without effect says why.
     fn command_shortcuts(&mut self, ctx: &egui::Context) {
         let Some(id) = keymap::take(ctx) else {
             return;
         };
-        let behind = (self.dialog_open() || self.workspace_exit_pending) && !keymap::stops(id);
-        let reason = if behind {
-            Some("Close the open dialog first.")
-        } else {
-            self.command_availability(id)
-        };
-        match reason {
+        match self.command_refusal(id) {
             None => self.execute_command(id),
             // The start page has no line for messages.
             Some(_) if self.project_first && self.project.open_project().is_none() => {}
@@ -7464,6 +7611,14 @@ impl App {
                 );
             }
             self.recording.status(ui);
+            if let Some(running) = &self.running_macro {
+                let (step, count) = running.progress();
+                let text = format!("{} · step {step} of {count}", running.name());
+                ds::status(ui, StatusKind::Info, &text);
+                if ds::stop_button(ui, "Stop macro", true, true).clicked() {
+                    self.execute_command(CommandId::StopMacro);
+                }
+            }
             if self.frozen[0].is_some() {
                 ui.label("View frozen");
             }
@@ -9132,6 +9287,12 @@ impl App {
         if id == CommandId::DiscardMeasurement {
             return self.discard_unavailable();
         }
+        if matches!(id, CommandId::Macro(_)) && self.running_macro.is_some() {
+            return Some("Another macro is running.");
+        }
+        if id == CommandId::StopMacro && self.running_macro.is_none() {
+            return Some("No macro is running.");
+        }
         match id {
             CommandId::StartRecording => {
                 return self.recording.start_unavailable(
@@ -9264,6 +9425,10 @@ impl App {
     fn execute_command(&mut self, id: CommandId) {
         if self.command_availability(id).is_some() {
             return;
+        }
+        // A macro must not start again what the user stops.
+        if keymap::stops(id) {
+            self.stop_macro("stopped by the user");
         }
         if self.project.open_project().is_some()
             && matches!(
@@ -9460,6 +9625,9 @@ impl App {
                     capture.stop();
                 }
             }
+            CommandId::Macro(index) => self.start_macro(index),
+            // Ended above, like for every stop command.
+            CommandId::StopMacro => {}
             CommandId::DiscardMeasurement => self.discard_open = true,
             CommandId::StartRecording => {
                 if let Ok(manager) = &self.resource_manager {
@@ -9768,6 +9936,10 @@ impl App {
         let project_open = self.project.open_project().is_some();
         let mut entries =
             command_palette::command_entries(project_open, |id| self.command_availability(id));
+        let macros = &self.shell_preferences.commands().macros;
+        entries.extend(command_palette::macro_entries(macros, |id| {
+            self.command_availability(id)
+        }));
         if let Some(pages) = self.project_pages.as_ref().filter(|_| project_open) {
             let busy = self
                 .project
@@ -10327,7 +10499,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
-        keymap::install(ui.ctx(), self.shell_preferences.shortcuts());
+        keymap::install(ui.ctx(), self.shell_preferences.commands());
         // Before the views, so that Ctrl+Shift+K does not also open the palette.
         if !self.shell_preferences.reads_key() {
             keymap::note(ui.ctx());
@@ -10511,6 +10683,8 @@ impl eframe::App for App {
             });
         if self.project_first && self.project.open_project().is_none() {
             self.command_shortcuts(ui.ctx());
+            // Never go on in the next project.
+            self.stop_macro("the project was closed");
             self.update_window_title(ui.ctx(), false);
             design_system::native_scope(ui, |ui| {
                 ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
@@ -10537,6 +10711,7 @@ impl eframe::App for App {
             return;
         }
         self.command_shortcuts(ui.ctx());
+        self.advance_macro(ui.ctx());
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
                 && self
@@ -13098,6 +13273,104 @@ mod tests {
         assert!(launcher.capture.is_none() && launcher.layout_message.is_none());
         press(&mut launcher, egui::Key::N, egui::Modifiers::COMMAND);
         assert_eq!(launcher.setup_section, Some(SetupSection::Project));
+    }
+
+    /// An app with one macro and a function that draws frames until `done`.
+    fn app_with_macro(steps: &[&str]) -> App {
+        let steps = steps.iter().map(|name| match name.parse() {
+            Ok(ms) => macros::Step::WaitMs(ms),
+            Err(_) => macros::Step::Run((*name).to_owned()),
+        });
+        let mut app = App::new(false, None);
+        app.shell_preferences.commands_mut().macros = vec![macros::Macro {
+            name: "Run".into(),
+            keys: None,
+            steps: steps.collect(),
+        }];
+        app
+    }
+
+    fn advance_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "macro timed out");
+            app.advance_macro(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_macro_runs_commands_of_two_modules_in_order_and_logs_them() {
+        let mut app = app_with_macro(&[
+            "measurement.start",
+            "measurement.start",
+            "20",
+            "help.system_diagnostics",
+            "measurement.stop",
+        ]);
+        app.execute_command(CommandId::Macro(0));
+        assert!(app.capture.is_none(), "steps run frame by frame");
+        let another = app.command_availability(CommandId::Macro(0));
+        assert_eq!(another, Some("Another macro is running."));
+        advance_until(&mut app, |app| app.running_macro.is_none());
+        assert!(app.developer_diagnostics_open);
+        assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
+        let log = app.write_console.console.texts("Macro");
+        assert_eq!(
+            log,
+            [
+                "Run: started, 5 steps",
+                "Run: step 1 of 5, Start capture",
+                "Run: step 2 of 5, Start capture was not needed",
+                "Run: step 4 of 5, System Diagnostics",
+                "Run: step 5 of 5, Stop capture",
+                "Run: finished",
+            ]
+        );
+        stop_and_join(&mut app);
+    }
+
+    #[test]
+    fn a_stop_by_the_user_also_ends_the_macro() {
+        for stop in [CommandId::StopCapture, CommandId::StopMacro] {
+            let mut app = app_with_macro(&["measurement.start", "60000", "measurement.start"]);
+            app.execute_command(CommandId::Macro(0));
+            advance_until(&mut app, |app| {
+                let running = app.running_macro.as_ref();
+                running.is_some_and(|running| running.progress().0 == 2)
+            });
+            app.execute_command(stop);
+            assert!(app.running_macro.is_none());
+            let log = app.write_console.console.texts("Macro");
+            assert_eq!(
+                log.last().map(String::as_str),
+                Some("Run: ended at step 2 of 3, stopped by the user")
+            );
+            // Ending the macro alone leaves the measurement running.
+            let stopping = app.capture.as_ref().is_some_and(Capture::is_stopping);
+            assert_eq!(stopping, stop == CommandId::StopCapture);
+            app.execute_command(CommandId::StopCapture);
+            stop_and_join(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_macro_waits_behind_a_dialog_and_does_not_start_with_an_unknown_command() {
+        let mut app = app_with_macro(&["measurement.start"]);
+        app.execute_command(CommandId::Macro(0));
+        app.about_open = true;
+        app.advance_macro(&egui::Context::default());
+        assert!(app.capture.is_none() && app.running_macro.is_some());
+        app.execute_command(CommandId::StopMacro);
+
+        let mut app = app_with_macro(&["measurement.start", "measurement.discard"]);
+        app.execute_command(CommandId::Macro(0));
+        assert!(app.running_macro.is_none() && app.capture.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Run: No command measurement.discard for macros in this version")
+        );
     }
 
     #[test]

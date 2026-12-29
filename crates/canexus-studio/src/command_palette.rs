@@ -5,7 +5,8 @@
 //! commands and page transactions as the menus, the toolbar and the page strip.
 
 use crate::{
-    keymap::Keymap, toolbar_icons::ToolbarIcon, trace_profile::TraceProfile, CommandId, COMMANDS,
+    keymap::Keymap, macros::Macro, toolbar_icons::ToolbarIcon, trace_profile::TraceProfile,
+    CommandId, COMMANDS,
 };
 
 /// What an entry does when it is run.
@@ -26,6 +27,7 @@ pub(crate) enum Category {
     Measurement,
     Project,
     Pages,
+    Macros,
     Trace,
     Widgets,
     Panels,
@@ -39,6 +41,7 @@ impl Category {
             Self::Measurement => "Measurement",
             Self::Project => "Project",
             Self::Pages => "Pages",
+            Self::Macros => "Macros",
             Self::Trace => "Trace",
             Self::Widgets => "Add widget",
             Self::Panels => "Panels",
@@ -99,6 +102,7 @@ fn category(id: CommandId) -> Category {
         | CommandId::ShowBusStatistics
         | CommandId::ShowAccessAudit => Category::Panels,
         CommandId::OpenSetup(_) | CommandId::PluginManager => Category::Setup,
+        CommandId::StopMacro | CommandId::Macro(_) => Category::Macros,
         CommandId::SystemDiagnostics | CommandId::About => Category::Help,
     }
 }
@@ -107,9 +111,11 @@ fn category(id: CommandId) -> Category {
 pub(crate) fn icon(id: CommandId) -> ToolbarIcon {
     match id {
         CommandId::StartCapture => ToolbarIcon::Start,
-        CommandId::StopCapture | CommandId::StopAllTransmit | CommandId::StopRecording => {
-            ToolbarIcon::Stop
-        }
+        CommandId::StopCapture
+        | CommandId::StopAllTransmit
+        | CommandId::StopRecording
+        | CommandId::StopMacro => ToolbarIcon::Stop,
+        CommandId::Macro(_) => ToolbarIcon::Bolt,
         CommandId::StartRecording => ToolbarIcon::Record,
         CommandId::OpenRecording => ToolbarIcon::Import,
         CommandId::OpenLastRecording => ToolbarIcon::Reveal,
@@ -159,6 +165,25 @@ pub(crate) fn command_entries(
             .to_owned(),
             keywords: command.keywords.to_owned(),
             unavailable: unavailable(command.id),
+        })
+        .collect()
+}
+
+/// The macros of the user, each as a command.
+pub(crate) fn macro_entries(
+    macros: &[Macro],
+    unavailable: impl Fn(CommandId) -> Option<&'static str>,
+) -> Vec<Entry> {
+    (0..)
+        .map(CommandId::Macro)
+        .zip(macros)
+        .map(|(id, item)| Entry {
+            action: Action::Command(id),
+            category: category(id),
+            icon: icon(id),
+            label: item.name.clone(),
+            keywords: "macro sequence run".to_owned(),
+            unavailable: unavailable(id),
         })
         .collect()
 }

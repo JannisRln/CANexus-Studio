@@ -21,7 +21,7 @@ use std::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::{CommandId, COMMANDS};
+use crate::{macros::Macro, CommandId, COMMANDS};
 
 /// A function key, or Ctrl with a letter; both also with Shift.
 ///
@@ -72,6 +72,9 @@ impl Keys {
             (Key::E, true, true) => "folding the Symbol Explorer",
             (Key::F2, false, false) => "editing a table cell",
             (Key::F10, false, true) => "the filter of a column",
+            (Key::Q, true, _) => "closing the application",
+            // Taken by the UI library before the application sees it.
+            (Key::F6, _, _) => "moving between the areas of a window",
             _ => return None,
         })
     }
@@ -120,11 +123,16 @@ impl From<Keys> for String {
     }
 }
 
-/// Keys that the user changed, by the stable name of the command; `None`
-/// takes the key away. Unknown names of another build are kept and unused.
+/// What the user changed about commands.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Custom(BTreeMap<String, Option<Keys>>);
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Custom {
+    /// Changed keys by the stable name of the command; `None` takes the key
+    /// away. Unknown names of another build are kept and unused.
+    keys: BTreeMap<String, Option<Keys>>,
+    /// Macros, which hold their own keys.
+    pub(crate) macros: Vec<Macro>,
+}
 
 fn default_keys(id: CommandId) -> Option<Keys> {
     use egui::Key;
@@ -149,16 +157,26 @@ pub(crate) enum Refused {
 
 impl Custom {
     fn put(&mut self, id: CommandId, keys: Option<Keys>) {
-        if keys == default_keys(id) {
-            self.0.remove(id.name());
+        if let CommandId::Macro(index) = id {
+            if let Some(item) = self.macros.get_mut(usize::from(index)) {
+                item.keys = keys;
+            }
+        } else if keys == default_keys(id) {
+            self.keys.remove(id.name());
         } else {
-            self.0.insert(id.name().to_owned(), keys);
+            self.keys.insert(id.name().to_owned(), keys);
         }
     }
 
     /// Whether the command does not have its default key.
     pub(crate) fn changed(&self, id: CommandId) -> bool {
-        self.0.contains_key(id.name())
+        match id {
+            CommandId::Macro(index) => self
+                .macros
+                .get(usize::from(index))
+                .is_some_and(|item| item.keys.is_some()),
+            _ => self.keys.contains_key(id.name()),
+        }
     }
 
     /// Gives `keys` to a command, unless they already have a use.
@@ -211,19 +229,26 @@ impl Keymap {
     pub(crate) fn new(custom: Custom) -> Self {
         let mut bindings: Vec<(Keys, CommandId)> = Vec::new();
         let changed = COMMANDS.iter().filter_map(|command| {
-            let keys = (*custom.0.get(command.name)?)?;
+            let keys = (*custom.keys.get(command.name)?)?;
             Some((keys, command.id))
         });
         let defaults = COMMANDS
             .iter()
-            .filter(|command| !custom.0.contains_key(command.name))
+            .filter(|command| !custom.keys.contains_key(command.name))
             .filter_map(|command| Some((default_keys(command.id)?, command.id)));
-        for (keys, id) in changed.chain(defaults) {
+        let macros = (0..)
+            .zip(&custom.macros)
+            .filter_map(|(index, item)| Some((item.keys?, CommandId::Macro(index))));
+        for (keys, id) in changed.chain(macros).chain(defaults) {
             if keys.fixed_use().is_none() && bindings.iter().all(|(used, _)| *used != keys) {
                 bindings.push((keys, id));
             }
         }
         Self { custom, bindings }
+    }
+
+    pub(crate) fn macros(&self) -> &[Macro] {
+        &self.custom.macros
     }
 
     pub(crate) fn command(&self, keys: Keys) -> Option<CommandId> {
@@ -272,7 +297,10 @@ pub(crate) fn label(ctx: &egui::Context, id: CommandId) -> Option<String> {
 pub(crate) fn stops(id: CommandId) -> bool {
     matches!(
         id,
-        CommandId::StopCapture | CommandId::StopAllTransmit | CommandId::StopRecording
+        CommandId::StopCapture
+            | CommandId::StopAllTransmit
+            | CommandId::StopRecording
+            | CommandId::StopMacro
     )
 }
 
@@ -412,6 +440,11 @@ mod tests {
         let mut custom = Custom::default();
         let refused = custom.assign(RECORD, keys("Ctrl+F"));
         assert_eq!(refused, Err(Refused::Fixed("find in the Trace")));
+        // The UI library acts on these before the application sees them.
+        for text in ["F6", "Shift+F6", "Ctrl+Q", "Ctrl+Shift+Q"] {
+            let refused = custom.assign(RECORD, keys(text));
+            assert!(matches!(refused, Err(Refused::Fixed(_))), "{text}");
+        }
         let refused = custom.assign(RECORD, keys("F9"));
         assert_eq!(refused, Err(Refused::Taken(START)));
         assert_eq!(custom, Custom::default());
@@ -429,10 +462,36 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_has_a_key_like_a_command() {
+        let item = |name: &str| Macro {
+            name: name.into(),
+            keys: None,
+            steps: Vec::new(),
+        };
+        let mut custom = Custom {
+            macros: vec![item("One"), item("Two")],
+            ..Custom::default()
+        };
+        let two = CommandId::Macro(1);
+        let refused = custom.assign(two, keys("F9"));
+        assert_eq!(refused, Err(Refused::Taken(START)));
+        custom.assign(two, keys("F7")).unwrap();
+        assert!(custom.changed(two) && !custom.changed(CommandId::Macro(0)));
+        let refused = custom.assign(START, keys("F7"));
+        assert_eq!(refused, Err(Refused::Taken(two)));
+        // Without the first macro, the key stays with its own.
+        custom.macros.remove(0);
+        let keymap = Keymap::new(custom.clone());
+        assert_eq!(keymap.command(keys("F7")), Some(CommandId::Macro(0)));
+        custom.restore(CommandId::Macro(0)).unwrap();
+        assert_eq!(custom.macros[0].keys, None);
+    }
+
+    #[test]
     fn a_file_with_a_doubled_or_fixed_key_has_a_defined_result() {
         let custom: Custom = serde_json::from_str(
-            r#"{"recording.start": "F9", "transmit.stop_all": "F9", "trace.age": "Ctrl+F",
-                "measurement.stop": null, "of.another.build": "F8"}"#,
+            r#"{"keys": {"recording.start": "F9", "transmit.stop_all": "F9", "trace.age": "Ctrl+F",
+                "measurement.stop": null, "of.another.build": "F8"}}"#,
         )
         .unwrap();
         let keymap = Keymap::new(custom.clone());
@@ -447,7 +506,7 @@ mod tests {
         // What this build does not know stays in the file.
         let text = serde_json::to_string(&custom).unwrap();
         assert!(text.contains("of.another.build"));
-        assert!(serde_json::from_str::<Custom>(r#"{"recording.start": "F99"}"#).is_err());
+        assert!(serde_json::from_str::<Custom>(r#"{"keys": {"recording.start": "F99"}}"#).is_err());
     }
 
     #[test]

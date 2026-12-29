@@ -49,11 +49,25 @@ The connector session can read and write GitHub but has no local clone/network o
 REQ-CMD-001/003 (partial), REQ-CMD-002 (stable names), REQ-CMD-005; [DEV-DEC-153](DECISIONS.md). View > Application Settings > **Keyboard** lists every registered command with its key. Click the key and press the new one; Delete removes it, Esc keeps it, Default restores it. Apply puts the changes into effect in all windows.
 
 - Possible keys: a function key, or Ctrl with a letter, both also with Shift. Ctrl+Alt is left out because it is AltGr. Digits and signs are left out because they depend on the keyboard layout.
-- A key has one meaning. If another command has it, the list names that command and offers **Use it here**. Keys that a view handles itself (copy, find, undo, bookmark, command palette) are reserved, with their purpose.
+- A key has one meaning. If another command has it, the list names that command and offers **Use it here**. Keys that a view or the UI library handles itself (copy, find, undo, bookmark, command palette, F6, Ctrl+Q) are reserved, with their purpose.
 - Menus, tooltips, the command palette and the hint of an empty Trace show the key in effect.
 - A key runs the same checked command as the menu. Without effect it says why. Behind a dialog only commands that stop something run. While the user types, a text field keeps its Ctrl keys except those that save or stop.
-- The local settings file keeps only the differences, by the stable name of the command, for example `"recording.start": "Ctrl+Shift+R"`. Nothing is written to the project.
+- The local settings file keeps only the differences, by the stable name of the command, for example `"commands": {"keys": {"recording.start": "Ctrl+Shift+R"}}`. Nothing is written to the project.
 
-Not included: macros (REQ-CMD-004), keys for plugin commands, for pages and for views, shared presets in the project.
+Not included: keys for plugin commands, for pages and for views, shared presets in the project.
 
 Code: `keymap.rs`, `keymap/editor.rs`. Tests: `keymap::tests`, `keymap::editor::tests`, `changed_keys_are_kept_with_the_other_settings`, `a_changed_key_runs_its_command_and_the_start_page_only_opens_projects`.
+
+## Macros (2026-12-29)
+
+REQ-CMD-004, REQ-CMD-001 (partial); [DEV-DEC-154](DECISIONS.md). A macro runs commands one after the other, with waiting times between them, for example: start the capture, wait 3 s, start the recording, wait 60 s, stop the capture. View > Application Settings > **Macros** creates and changes them. They start from Tools > Macros, from the command palette or by a key set under **Keyboard**.
+
+- Each step runs the checked command of the menu, so a macro can do nothing that the menu refuses. Commands that ask the user something or change the project (new, open, discard, restore the layout) cannot be steps, and a macro cannot start another one.
+- A step whose command is not possible yet waits for it up to 30 s, then the macro ends with the reason. A step whose result already exists, such as Start capture during a capture, is skipped.
+- One macro runs at a time. The status bar shows its step and **Stop macro**. A stop command of the user (capture, transmission, recording) and closing the project end it too. What it started keeps running unless the command stops it.
+- The Write Console logs the start, every command with its step, skipped steps, the end and the reason for ending early (source "Macro").
+- Limits: 32 macros, 64 steps, one hour for one wait. Macros are local settings: `{"name": "Short recording", "steps": [{"run": "measurement.start"}, {"wait_ms": 3000}]}`.
+
+Not included: conditions and repetition (a [Python script](DEV-042-script-engine.md) or a [trigger](DEV-041-desktop-trigger-panel.md) does that), commands with arguments, plugin commands, shared macros in the project.
+
+Code: `macros.rs`, `macros/editor.rs`, `advance_macro` in `main.rs`. Tests: `macros::tests`, `a_macro_has_a_key_like_a_command`, `a_macro_runs_commands_of_two_modules_in_order_and_logs_them`, `a_stop_by_the_user_also_ends_the_macro`, `a_macro_waits_behind_a_dialog_and_does_not_start_with_an_unknown_command`.

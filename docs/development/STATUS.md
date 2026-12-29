@@ -1,16 +1,17 @@
 # Implementation status
 
-## DEV-025 — Keyboard shortcuts can be changed (2026-12-29)
+## DEV-025 — Keyboard shortcuts can be changed; macros (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #670. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-001/002/003/005 (partial), DEV-DEC-153.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4d2df13e`; PR #670. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `macros.rs`, `macros/editor.rs` (new), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-004, REQ-CMD-001/002/003/005 (partial), DEV-DEC-153/154.
 - Added: the application settings list all commands and [change their keys](DEV-025-application-shell.md#keyboard-shortcuts-2026-12-29), name a conflict and can take a key over. Menus, tooltips and the palette show the key in effect.
+- Added: [macros](DEV-025-application-shell.md#macros-2026-12-29) run commands one after the other with waiting times, for example start, wait, record, stop. They start from Tools > Macros, from the palette or by key, can be stopped, and log each step.
 - Changed: Ctrl+S, Ctrl+N and Ctrl+O also work in floating windows and say why if they have no effect. Ctrl+S no longer saves behind an open dialog.
-- Evidence (Linux, local): Clippy; 3735 workspace tests passed, 86 ignored. In the running app (Xvfb): dark and light, assign, reserved and used key, take over, start and stop a measurement and start a recording by key, saved in the local settings. Not checked: native Windows use, other keyboard layouts.
-- Remaining: macros (REQ-CMD-004), keys for plugin commands and pages, shared presets.
+- Evidence (Linux, local): Clippy; 3743 workspace tests passed, 86 ignored. In the running app (Xvfb): dark and light, assign, reserved and used key, take over, start and stop a measurement and start a recording by key, saved in the local settings; every allowed key was entered once, which showed that F6 and Ctrl+Q belong to the UI library. A macro that starts a capture and a recording of the demo vehicle, by key, ended by Stop macro and by Stop capture. Not checked: native Windows use, other keyboard layouts.
+- Remaining: keys and macros for plugin commands and pages, shared presets.
 
 ## DEV-032 — Message timing over the last seconds (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `192e07d0`; PR #669. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs` (new); Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-152.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `192e07d0`; PR #669, merged as `4d2df13e` with 11 of 11 checks passed on `b124b885`. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs` (new); Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-152.
 - Added: Bus Statistics shows the measured periods, the jitter and the received frames of the [last 10 or 60 seconds](DEV-032-message-timing.md#last-10-or-60-seconds-2026-12-29) instead of the whole measurement. Can be changed at any time, also after Stop and in a replay. The Trace shows the same period.
 - Evidence (Linux, local): Clippy; 3727 workspace tests passed, 86 ignored. A test compares every step of a window with a direct calculation. In the running app (Xvfb, dark): the periods during a measurement of the demo vehicle and after Stop, in Bus Statistics and in the Inspector. Not checked: a disturbed real bus, native Windows use.
 - Remaining for REQ-TRACE-041: a freely chosen time range; rates and periods of messages without a cycle time in the DBC.

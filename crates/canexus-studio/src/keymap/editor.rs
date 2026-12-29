@@ -171,7 +171,8 @@ impl Editor {
             &mut self.query,
             "Command or key",
         );
-        let entries = command_palette::command_entries(true, |_| None);
+        let mut entries = command_palette::command_entries(true, |_| None);
+        entries.extend(command_palette::macro_entries(&custom.macros, |_| None));
         let keymap = Keymap::new(custom.clone());
         let query = self.query.trim().to_lowercase();
         let shown = |entry: &Entry| {
@@ -198,7 +199,8 @@ impl Editor {
                 section = Some(entry.category);
                 crate::project_ui::section_label(ui, entry.category.label());
             }
-            ui.push_id(id.name(), |ui| {
+            // The name of a macro can change, its place cannot be used twice.
+            ui.push_id((id.name(), &entry.label), |ui| {
                 self.row(ui, &entry.label, id, keys.as_deref(), custom);
                 self.show_problem(ui, id, &entries, custom);
             });
