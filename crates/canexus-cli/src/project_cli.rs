@@ -2,6 +2,7 @@
 //!
 //! Stdout carries the report; stderr carries usage and load errors.
 //! Exit codes: 0 no error diagnostics, 1 error diagnostics, 2 load or usage failure.
+//! With `--strict` a warning counts as an error for the exit code.
 
 mod elf;
 mod script_tests;
@@ -16,12 +17,14 @@ use std::{
 
 use canexus_project::{
     load, Diagnostic, DiagnosticCode, ProjectInstance, ResolvedResource, ResourceStatus, Severity,
+    PERSONAL_FOLDER as LOCAL,
 };
 
 /// Runs `project <subcommand> ...`; `arguments` excludes the leading `project`.
 pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
     match arguments {
-        [sub, path] if sub == "check" => check(Path::new(path)),
+        [sub, path] if sub == "check" => check(Path::new(path), false),
+        [sub, path, flag] if sub == "check" && flag == "--strict" => check(Path::new(path), true),
         [sub, rest @ ..] if sub == "test" => script_tests::run(rest),
         [sub, rest @ ..] if sub == "elf-list" => elf::list(rest),
         [sub, rest @ ..] if sub == "elf-info" => elf::info(rest),
@@ -35,7 +38,7 @@ pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
             channels(Path::new(path), Path::new(store))
         }
         _ => {
-            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}\n{}\n{}", elf::HELP, script_tests::HELP);
+            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> [--strict] | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}\n{}\n{}", elf::HELP, script_tests::HELP);
             ExitCode::from(2)
         }
     }
@@ -84,7 +87,35 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-fn check(path: &Path) -> ExitCode {
+/// Personal files in the index of Git. They are meant for one person, but
+/// everybody who pulls would get them (REQ-GIT-016). Git ignores the folder, so
+/// only `git add --force` puts them there. Without Git, or outside a
+/// repository, there is nothing to find.
+fn personal_files_in_git(directory: &Path) -> Vec<Diagnostic> {
+    let output = std::process::Command::new("git")
+        // The project may come from someone else: run nothing it configures.
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--", LOCAL])
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Some(output) = output.ok().filter(|output| output.status.success()) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(|file| Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::PersonalFileInGit,
+            key_path: file.to_owned(),
+            message: format!(
+                "Git tracks this personal file, so everybody gets it. To keep it only on this \
+                 computer: git rm -r --cached {LOCAL}"
+            ),
+        })
+        .collect()
+}
+
+fn check(path: &Path, strict: bool) -> ExitCode {
     let absolute = match absolute_argument(path) {
         Ok(path) => path,
         Err(error) => {
@@ -99,7 +130,9 @@ fn check(path: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut diagnostics: Vec<&Diagnostic> = project.diagnostics.iter().collect();
+    let personal = absolute.parent().map(personal_files_in_git);
+    let personal = personal.unwrap_or_default();
+    let mut diagnostics: Vec<&Diagnostic> = project.diagnostics.iter().chain(&personal).collect();
     diagnostics.sort_by(|a, b| {
         (&a.key_path, code_name(&a.code), &a.message).cmp(&(
             &b.key_path,
@@ -136,7 +169,7 @@ fn check(path: &Path) -> ExitCode {
         eprintln!("canexus-cli: cannot write report: {error}");
         return ExitCode::from(2);
     }
-    if errors == 0 {
+    if errors == 0 && !(strict && !diagnostics.is_empty()) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -237,5 +270,6 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::InvalidValue => "invalid-value".into(),
         DiagnosticCode::PageConflict => "page-conflict".into(),
         DiagnosticCode::UnusedPageFile => "unused-page-file".into(),
+        DiagnosticCode::PersonalFileInGit => "personal-file-in-git".into(),
     }
 }
