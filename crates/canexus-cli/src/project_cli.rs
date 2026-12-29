@@ -5,6 +5,7 @@
 //! With `--strict` a warning counts as an error for the exit code.
 
 mod elf;
+mod merge;
 mod script_tests;
 
 use std::{
@@ -25,20 +26,26 @@ pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
     match arguments {
         [sub, path] if sub == "check" => check(Path::new(path), false),
         [sub, path, flag] if sub == "check" && flag == "--strict" => check(Path::new(path), true),
+        [sub, rest @ ..] if sub == "merge" => merge::run(rest),
         [sub, rest @ ..] if sub == "test" => script_tests::run(rest),
         [sub, rest @ ..] if sub == "elf-list" => elf::list(rest),
         [sub, rest @ ..] if sub == "elf-info" => elf::info(rest),
         [sub, rest @ ..] if sub == "elf-resolve" => elf::resolve(rest),
         [sub, rest @ ..] if sub == "elf-compare" => elf::compare(rest),
         [sub] if sub == "--help" || sub == "help" => {
-            println!("{help}\n{}\n{}", elf::HELP, script_tests::HELP);
+            println!(
+                "{help}\n{}\n{}\n{}",
+                elf::HELP,
+                script_tests::HELP,
+                merge::HELP
+            );
             ExitCode::SUCCESS
         }
         [sub, path, flag, store] if sub == "channels" && flag == "--map-store" => {
             channels(Path::new(path), Path::new(store))
         }
         _ => {
-            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> [--strict] | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}\n{}\n{}", elf::HELP, script_tests::HELP);
+            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> [--strict] | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}\n{}\n{}\n{}", elf::HELP, script_tests::HELP, merge::HELP);
             ExitCode::from(2)
         }
     }

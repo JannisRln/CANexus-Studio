@@ -57,3 +57,33 @@ Example for `.git/hooks/pre-commit` or a CI step:
 #!/bin/sh
 exec canexus-cli project check canexus.toml
 ```
+
+## CLI: `canexus-cli project merge` (2026-12-29)
+
+REQ-GIT-022; DEV-DEC-169. An optional merge driver for Git with the merge rules of the application. Set it up once per clone, in the project folder:
+
+```sh
+canexus-cli project merge --setup canexus.toml
+```
+
+This sets `merge.canexus.driver` in the configuration of the clone, with the path of this program, and adds the project files to `.gitattributes` beside the project file. Commit `.gitattributes`. A clone without the setup ignores it and merges line by line as before. Repeat the command if the program moves. To undo it: `git config --remove-section merge.canexus`.
+
+For a file that both sides changed:
+
+1. What Git merges line by line stays as it is, if the result is valid TOML.
+2. Otherwise the values are merged. Comments and order come from the own side.
+3. A value that both sides changed differently is marked like any Git conflict, but only that value: everything else is already merged. The names of these values go to the error output.
+4. If a comment would be lost, a version is not valid, or both sides added the file, Git's own marks stay.
+
+If the driver itself fails, it returns 129 and Git stops the merge.
+
+What it changes: `merge-file` of Git against the driver, 200 pairs of changes to different entries of a list with 12 entries, fixed seed (`different_entries_of_a_list_always_merge`):
+
+| Two people | Conflicts without the driver | With it |
+|---|---|---|
+| each change another entry | 16 % | 0 % |
+| each add an entry | 6.5 % | 0 % |
+
+It does **not** help with the layout of pages. Of 400 pairs of layout changes, 61 conflicted, and 14 of 400 where one person changed the layout and the other renamed a widget. The driver solved none of these 75, because all of them were real contradictions: a widget deleted on one side and changed on the other, or placed by both.
+
+Tests: `crates/canexus-cli/tests/project_merge.rs` with real repositories.

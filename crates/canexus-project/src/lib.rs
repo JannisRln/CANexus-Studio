@@ -19,6 +19,7 @@ pub mod discovery;
 mod elf_artifact;
 mod elf_watch;
 mod expression;
+mod file_merge;
 mod files_watch;
 pub mod generator_import;
 pub mod generator_sequence;
@@ -74,6 +75,7 @@ pub use elf_artifact::{
     ElfArtifact, ElfArtifactError, ElfRevisionMonitor, PreparedElfCatalog, MAX_ELF_BYTES,
 };
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
+pub use file_merge::{merge_file_versions, FileMerge};
 pub use files_watch::{ProjectFileChange, ProjectFileState, ProjectFilesWatch};
 pub use input::ProjectInput;
 pub use local_firmware::set_local_elf;

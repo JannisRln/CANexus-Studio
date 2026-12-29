@@ -40,13 +40,25 @@ impl fmt::Display for FileConflict {
 /// What the user decided. A decision only counts for exactly the two values
 /// that were shown; if the file changes again, the conflict is shown again.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ConflictChoices(Vec<(FileConflict, Keep)>);
+pub struct ConflictChoices {
+    decided: Vec<(FileConflict, Keep)>,
+    /// Decides all others.
+    others: Option<Keep>,
+}
 
 impl ConflictChoices {
     /// Decides one conflict, in place of an earlier decision for it.
     pub fn choose(&mut self, conflict: FileConflict, side: Keep) {
-        self.0.retain(|(known, _)| *known != conflict);
-        self.0.push((conflict, side));
+        self.decided.retain(|(known, _)| *known != conflict);
+        self.decided.push((conflict, side));
+    }
+
+    /// Decides every conflict in the same way.
+    pub(crate) fn all(side: Keep) -> Self {
+        Self {
+            decided: Vec::new(),
+            others: Some(side),
+        }
     }
 }
 
@@ -76,9 +88,10 @@ impl<'a> Resolver<'a> {
             mine,
             disk,
         };
-        let choice = self.choices.0.iter().find(|(known, _)| *known == conflict);
-        if let Some((_, side)) = choice {
-            return *side;
+        let mut decided = self.choices.decided.iter();
+        let choice = decided.find(|(known, _)| *known == conflict);
+        if let Some(side) = choice.map(|(_, side)| *side).or(self.choices.others) {
+            return side;
         }
         self.open.push(conflict);
         Keep::Disk

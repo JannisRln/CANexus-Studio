@@ -719,7 +719,7 @@ mod tests {
         let base = concat!(
             "id = \"ecu\"\nbitrate = 1\n\n",
             "[metadata.b] # keep\nmin = 1\n\n# about f\n[metadata.f]\nmin = 1\n\n",
-            "[daq.rates]\n\"b\" = 1 # fast\n\"f\" = 2\n",
+            "[daq.rates]\n\"b\" = 1 # fast\n\"f\" = 2\n\n[aliases]\nb = \"x\"\nf = \"y\"\n",
         );
         let mut draft = parse(base).unwrap();
         let limits: Table = "min = 2".parse().unwrap();
@@ -731,6 +731,10 @@ mod tests {
             .as_table_mut()
             .unwrap()
             .insert("d".into(), Value::Integer(3));
+        draft["aliases"]
+            .as_table_mut()
+            .unwrap()
+            .insert("d".into(), Value::String("z".into()));
         // Fields of the format itself are not sorted.
         draft.insert("a_field".into(), Value::Integer(1));
         assert_eq!(
@@ -745,7 +749,8 @@ mod tests {
                 "id = \"ecu\"\nbitrate = 1\na_field = 1\n\n",
                 "[metadata.b] # keep\nmin = 1\n\n[metadata.d]\nmin = 2\n\n",
                 "# about f\n[metadata.f]\nmin = 1\n\n",
-                "[daq.rates]\n\"b\" = 1 # fast\nd = 3\n\"f\" = 2\n",
+                "[daq.rates]\n\"b\" = 1 # fast\nd = 3\n\"f\" = 2\n\n",
+                "[aliases]\nb = \"x\"\nd = \"z\"\nf = \"y\"\n",
             )
         );
     }

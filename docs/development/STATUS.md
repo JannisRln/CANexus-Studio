@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-029 — Merge driver for Git (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
+- Added: [`canexus-cli project merge`](DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29) merges project files by value where Git alone finds a conflict, and marks only the values that contradict each other. `--setup` registers it in a clone.
+- Fixed: a new alias, input of a computed signal or value label was written at the end of its table instead of by name, so that two people who each added one always got a conflict in Git.
+- Evidence (Linux, local): EVIDENCE Merges in real Git repositories, also with a space and a quote in the paths. Not checked: Windows by hand; the tests run there in CI.
+- Remaining for ADR-015 stage 5: contract in the plugin SDK, layout profiles.
+
 ## DEV-029 — Choose between values changed here and on disk (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b0f89db8`; PR #679. Owned scope: `canexus-project` `conflicts.rs` (new), merge in `page_storage.rs`, `objects.rs`, `widget_payload.rs`, `interactive_generator.rs`; Studio `project_ui/conflicts.rs` (new), project save in `project_ui.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-167.
@@ -394,7 +402,7 @@
 - In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `cbb1af75`; PR #661, merged as `d489ae44`; all nine Windows/Linux jobs passed on the PR and on main. Owned scope: `canexus-cli` `project_cli.rs`, `DiagnosticCode`. REQ-GIT-016, REQ-GIT-022 (project check only).
 - Implemented: `canexus-cli project check` reports files of `canexus/local` that Git tracks as errors; `--strict` returns 1 for warnings, too ([use in a hook or CI](DEV-029-project-loader.md#cli-canexus-cli-project-check-path)). Missing neighbours, duplicate widgets and folders without a widget were reported before.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3649 passed, 0 failed, 83 ignored. Tried with the demo project and as a pre-commit hook with the project in a subfolder: a commit with a personal file is refused.
-- Remaining: the check does not read the settings of widgets, so an unreadable filter group is only shown in the application. Merge driver.
+- Remaining: the check does not read the settings of widgets, so an unreadable filter group is only shown in the application. The merge driver came later (see above).
 
 ## DEV-029 / DEV-025 — Filter groups as files, ADR-015 stage 5, first part (2026-12-29)
 
