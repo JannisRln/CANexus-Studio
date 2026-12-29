@@ -52,6 +52,7 @@ use crate::{
         SignalBinding, SignalDisplay,
     },
     project_pages::EcuRoutes,
+    signal_favorites::Favorites,
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
         MAX_OBJECTS, MAX_SELECTED,
@@ -61,6 +62,10 @@ use crate::{
     trigger_model::ValueSignal,
     Panel,
 };
+
+mod favorites;
+
+pub(crate) use favorites::star;
 
 /// Rows built for the tree; more are summarised as truncated.
 const MAX_ROWS: usize = 20_000;
@@ -358,6 +363,14 @@ enum Action {
     ToggleDbc(u64),
     ToggleMessage(u64, CanId),
     ToggleDiagnostics(u64),
+    Favorite(SignalBinding),
+}
+
+/// What the user did in a row of a list of signals.
+enum RowAction {
+    Select(bool),
+    /// Add to the favorites, or take out.
+    Star,
 }
 
 /// A DBC signal offered by the "+ Signal" picker of a plot or value display.
@@ -597,6 +610,14 @@ impl GraphicsInstance {
             display,
             resolved_bindings: HashMap::new(),
         }
+    }
+
+    /// The signals in the order of the saved ones, which is not the order in
+    /// which their files were loaded.
+    fn shown(&self) -> Vec<SignalKey> {
+        let order = self.plot.order.iter();
+        let shown = order.filter(|key| self.resolved.contains(key));
+        shown.cloned().collect()
     }
 
     fn preferences(&self) -> PlotPreferences {
@@ -915,6 +936,8 @@ pub struct SignalWorkspace {
     computed_units: Vec<(SignalKey, String)>,
     /// A signal is chosen for a trigger, or was and is not taken yet.
     trigger_pick: Option<Option<ValueSignal>>,
+    favorites: Favorites,
+    described: favorites::Described,
 }
 
 /// Where the signal picker adds a signal.
@@ -1003,6 +1026,8 @@ impl SignalWorkspace {
             computed_editor: None,
             computed_units: Vec::new(),
             trigger_pick: None,
+            favorites: Favorites::default(),
+            described: favorites::Described::default(),
         }
     }
 
@@ -1419,6 +1444,7 @@ impl SignalWorkspace {
                     }
                     self.revision += 1;
                 }
+                Action::Favorite(binding) => self.toggle_favorite(&binding),
                 Action::ToggleDiagnostics(id) => {
                     if !self.expanded_diagnostics.remove(&id) {
                         self.expanded_diagnostics.insert(id);
@@ -1472,6 +1498,7 @@ impl SignalWorkspace {
                     ));
                     return;
                 }
+                self.favorites.used(std::slice::from_ref(&binding));
                 view.bindings.push(binding);
             }
             graphics.reconcile(self.library.slots(), &self.ecus, self.hub.as_ref());
@@ -1576,7 +1603,7 @@ impl SignalWorkspace {
             return 0;
         }
         let mut selected = Vec::new();
-        let mut removed = Vec::new();
+        let mut actions = Vec::new();
         egui::CollapsingHeader::new("XCP DAQ measurements")
             .default_open(true)
             .show(ui, |ui| {
@@ -1597,19 +1624,23 @@ impl SignalWorkspace {
                             }
                         },
                     );
-                    let drag = binding_for_key(self.library.slots(), &meta.key).map(|binding| {
-                        DragPayload::Measurement {
-                            binding,
-                            generation: self.project_generation,
-                            revision: self.revision,
-                            data_generation,
-                        }
+                    let binding = binding_for_key(self.library.slots(), &meta.key);
+                    let drag = binding.clone().map(|binding| DragPayload::Measurement {
+                        binding,
+                        generation: self.project_generation,
+                        revision: self.revision,
+                        data_generation,
                     });
                     let hint = "Acquire and bind this measurement";
                     let name = meta.key.name();
-                    match catalog_row(ui, name, &meta, &detail, hint, latest, drag) {
-                        Some(true) => selected.push(meta),
-                        Some(false) => removed.push(Action::Deselect(meta.key)),
+                    let favorite = binding.as_ref().and_then(|one| self.favorites.state(one));
+                    let row = (name, detail.as_str(), hint);
+                    match catalog_row(ui, row, &meta, latest, drag, favorite) {
+                        Some(RowAction::Select(true)) => selected.push(meta),
+                        Some(RowAction::Select(false)) => {
+                            actions.push(Action::Deselect(meta.key));
+                        }
+                        Some(RowAction::Star) => actions.extend(binding.map(Action::Favorite)),
                         None => {}
                     }
                 }
@@ -1618,7 +1649,7 @@ impl SignalWorkspace {
             let binding = binding_for_key(self.library.slots(), &meta.key);
             self.select_meta(meta, binding);
         }
-        self.apply(removed);
+        self.apply(actions);
         matches
     }
 
@@ -1633,6 +1664,7 @@ impl SignalWorkspace {
         if project.is_none() {
             self.computed_editor = None;
         }
+        self.favorites.follow(project);
         let home = project.map(|project| self.computed.home_of(project));
         let changed = self.computed.take_over(home, files);
         let units = |state: &crate::signal_store::StoreState| -> Vec<_> {
@@ -1651,6 +1683,11 @@ impl SignalWorkspace {
             self.check_computed();
         }
         self.computed.changes()
+    }
+
+    /// Keeps the favorite signals of each project in `directory`.
+    pub(crate) fn keep_favorites_in(&mut self, directory: PathBuf) {
+        self.favorites.keep_in(directory);
     }
 
     pub(crate) fn computed_accepted(&mut self, id: &str, result: Result<(), String>) {
@@ -1775,11 +1812,14 @@ impl SignalWorkspace {
             PickerTarget::Formula => {
                 let editor = self.computed_editor.as_mut();
                 let editor = editor.ok_or("The formula is no longer open")?;
-                editor.add(&self.computed, &binding)
+                editor.add(&self.computed, &binding)?;
+                self.favorites.used(&[binding]);
+                Ok(())
             }
             PickerTarget::Trigger => {
                 let signal = self.value_signal(&self.computed.input_of(&binding)?)?;
                 self.trigger_pick = Some(Some(signal));
+                self.favorites.used(&[binding]);
                 Ok(())
             }
         }
@@ -1902,17 +1942,11 @@ impl SignalWorkspace {
                             }
                             let hint = "Show this signal in the measurement widget";
                             let detail = entry.origin();
-                            let row = catalog_row(
-                                ui,
-                                &own.name,
-                                &meta,
-                                &detail,
-                                hint,
-                                latest,
-                                Some(drag),
-                            );
-                            if let Some(selected) = row {
-                                change = Some((selected, meta));
+                            let row = (own.name.as_str(), detail.as_str(), hint);
+                            let favorite = self.favorites.state(&entry.binding());
+                            let row = catalog_row(ui, row, &meta, latest, Some(drag), favorite);
+                            if let Some(action) = row {
+                                change = Some((action, meta, entry.binding()));
                             }
                         });
                         if let Some(error) = &entry.check.error {
@@ -1928,11 +1962,13 @@ impl SignalWorkspace {
             self.computed_editor = open;
         }
         match change {
-            Some((true, meta)) => {
-                let binding = binding_for_key(self.library.slots(), &meta.key);
-                self.select_meta(meta, binding);
+            Some((RowAction::Select(true), meta, binding)) => {
+                self.select_meta(meta, Some(binding));
             }
-            Some((false, meta)) => self.apply(vec![Action::Deselect(meta.key)]),
+            Some((RowAction::Select(false), meta, _)) => {
+                self.apply(vec![Action::Deselect(meta.key)]);
+            }
+            Some((RowAction::Star, _, binding)) => self.toggle_favorite(&binding),
             None => {}
         }
         matches
@@ -1976,7 +2012,7 @@ impl SignalWorkspace {
         }
         let data_generation = self.data_generation().unwrap_or_default();
         let mut selected = Vec::new();
-        let mut removed = Vec::new();
+        let mut actions = Vec::new();
         egui::CollapsingHeader::new("CANopen PDO signals")
             .default_open(true)
             .show(ui, |ui| {
@@ -2001,19 +2037,24 @@ impl SignalWorkspace {
                                 let Some(key) = meta.key.as_canopen() else {
                                     continue;
                                 };
+                                let binding = SignalBinding::Canopen(key.signal().clone());
                                 let drag = DragPayload::Measurement {
-                                    binding: SignalBinding::Canopen(key.signal().clone()),
+                                    binding: binding.clone(),
                                     generation: self.project_generation,
                                     revision: self.revision,
                                     data_generation,
                                 };
                                 let detail = object_address(key);
                                 let hint = "Show this object in the measurement widget";
-                                let (name, drag) = (meta.key.name(), Some(drag));
-                                match catalog_row(ui, name, meta, &detail, hint, latest, drag) {
-                                    Some(true) => selected.push(meta.clone()),
-                                    Some(false) => {
-                                        removed.push(Action::Deselect(meta.key.clone()));
+                                let row = (meta.key.name(), detail.as_str(), hint);
+                                let favorite = self.favorites.state(&binding);
+                                match catalog_row(ui, row, meta, latest, Some(drag), favorite) {
+                                    Some(RowAction::Select(true)) => selected.push(meta.clone()),
+                                    Some(RowAction::Select(false)) => {
+                                        actions.push(Action::Deselect(meta.key.clone()));
+                                    }
+                                    Some(RowAction::Star) => {
+                                        actions.push(Action::Favorite(binding));
                                     }
                                     None => {}
                                 }
@@ -2027,7 +2068,7 @@ impl SignalWorkspace {
             let binding = binding_for_key(self.library.slots(), &meta.key);
             self.select_meta(meta, binding);
         }
-        self.apply(removed);
+        self.apply(actions);
         matches
     }
 
@@ -2065,7 +2106,8 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        let provider_matches = self.show_computed_signals(ui, &latest)
+        let provider_matches = self.show_favorites(ui, &latest)
+            + self.show_computed_signals(ui, &latest)
             + self.show_xcp_signals(ui, &latest)
             + self.show_canopen_signals(ui, &latest);
         ui.separator();
@@ -2145,6 +2187,7 @@ impl SignalWorkspace {
                             index,
                             rows,
                             &self.project_ids,
+                            &self.favorites,
                         );
                     });
                 }
@@ -2770,6 +2813,8 @@ impl SignalWorkspace {
             .find(|view| view.panel == panel)
             .ok_or("Destination widget is no longer available.")?;
         if view.bindings != bindings {
+            let new = bindings.iter().filter(|one| !view.bindings.contains(one));
+            self.favorites.used(&new.cloned().collect::<Vec<_>>());
             view.bindings = bindings;
             graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
         }
@@ -2971,11 +3016,12 @@ impl SignalWorkspace {
         let mut add = false;
         let mut dragged = None;
         let (removed, request) = if !kind.is_plot() {
+            let keys = view.shown();
             crate::value_table::show(
                 ui,
                 kind,
                 hub,
-                &view.resolved,
+                &keys,
                 self.library.slots(),
                 self.measuring,
                 &mut view.numeric_precision,
@@ -3120,13 +3166,12 @@ impl SignalWorkspace {
 /// selection when the user changed it.
 fn catalog_row(
     ui: &mut egui::Ui,
-    name: &str,
+    (name, detail, hint): (&str, &str, &str),
     meta: &SeriesMeta,
-    detail: &str,
-    hint: &str,
     latest: &Live,
     drag: Option<DragPayload>,
-) -> Option<bool> {
+    favorite: Option<bool>,
+) -> Option<RowAction> {
     let selected = latest.selected.contains(&meta.key);
     let mut change = None;
     ui.horizontal_wrapped(|ui| {
@@ -3135,12 +3180,15 @@ fn catalog_row(
         checkbox
             .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
         if checkbox.changed() {
-            change = Some(checked);
+            change = Some(RowAction::Select(checked));
+        }
+        if favorite.is_some_and(|on| star(ui, name, on)) {
+            change = Some(RowAction::Star);
         }
         let response =
             ui.add(egui::Button::selectable(selected, name).sense(egui::Sense::click_and_drag()));
         if response.clicked() {
-            change = Some(!selected);
+            change = Some(RowAction::Select(!selected));
         }
         if let Some(drag) = drag {
             response.dnd_set_drag_payload(drag);
@@ -3328,6 +3376,7 @@ fn row_ui(
     index: usize,
     rows: &[Row],
     project_ids: &HashSet<u64>,
+    favorites: &Favorites,
 ) {
     match row {
         Row::Dbc(slot_index) => {
@@ -3433,6 +3482,11 @@ fn row_ui(
                 } else {
                     Action::Deselect(key.clone())
                 });
+            }
+            if let Some(binding) = binding_for(slot, &key).filter(|_| favorites.ready()) {
+                if star(ui, &signal.name, favorites.contains(&binding)) {
+                    actions.push(Action::Favorite(binding));
+                }
             }
             let doc = message_ref.signal_doc(signal_index);
             let response = ui
@@ -4137,7 +4191,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         assert_eq!(workspace.selected_count(), 1);
         let hub = workspace.hub.as_ref().unwrap();
         hub.with_state(|state| {
-            let rows = numeric_rows(state, &HashSet::from([meta.key]), None);
+            let rows = numeric_rows(state, &[meta.key], None);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].freshness, Freshness::Unavailable);
             assert_eq!(rows[0].value, "unavailable");
@@ -4270,7 +4324,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         while !feed.drain(Duration::from_millis(100)) {
             assert!(Instant::now() < deadline, "decoder timed out");
         }
-        let keys = HashSet::from([meta.key]);
+        let keys = [meta.key];
         let row = |workspace: &SignalWorkspace| {
             let hub = workspace.hub.as_ref().unwrap();
             hub.with_state(|state| numeric_rows(state, &keys, None).remove(0))
@@ -4488,7 +4542,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                     .any(|series| !series.samples().is_empty())
             })
         });
-        let keys = HashSet::from([meta.key]);
+        let keys = [meta.key];
         let hub = workspace.hub.as_ref().unwrap();
         hub.with_state(|state| {
             let rows = numeric_rows(state, &keys, Some(2));
@@ -4625,9 +4679,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             vec![(a, saved), (b, other)]
         );
         let hub = workspace.hub.as_ref().unwrap();
-        let keys = workspace.project_graphics.as_ref().unwrap().instances[1]
-            .resolved
-            .clone();
+        let keys = workspace.project_graphics.as_ref().unwrap().instances[1].shown();
         let empty = hub.with_state(|state| numeric_rows(state, &keys, None));
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].value, "no data");
@@ -4758,6 +4810,11 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let preferences = workspace.project_graphics_preferences();
         assert!(preferences[0].1.bindings.is_empty());
         assert_eq!(preferences[1].1.bindings.len(), 2);
+        let view = &workspace.project_graphics.as_ref().unwrap().instances[1];
+        let shown: Vec<_> = (view.shown().iter())
+            .map(|key| view.resolved_bindings[key].clone())
+            .collect();
+        assert_eq!(shown, preferences[1].1.bindings, "in the saved order");
         workspace
             .add_graphics_targets(b, &targets, generation, revision)
             .unwrap();
@@ -4913,18 +4970,21 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let slots = workspace.library.slots();
         let mut state = crate::signal_store::StoreState::new(4);
         state.set_dbc(workspace.library.snapshot());
-        let mut keys = HashSet::new();
+        let mut keys = Vec::new();
         for binding in &bindings {
             let meta = resolve_binding(slots, &EcuRoutes::default(), binding).unwrap();
             assert_eq!(binding_for_key(slots, &meta.key).as_ref(), Some(binding));
-            keys.insert(meta.key.clone());
+            keys.push(meta.key.clone());
             state.select(meta).unwrap();
         }
-        let names: Vec<_> = numeric_rows(&state, &keys, None)
-            .into_iter()
-            .map(|row| row.name)
-            .collect();
-        assert_eq!(names, ["Eec1.Speed", "Eec1.Speed (0xCF00421x)"]);
+        let names = |keys: &[SignalKey]| -> Vec<_> {
+            let rows = numeric_rows(&state, keys, None).into_iter();
+            rows.map(|row| row.name).collect()
+        };
+        assert_eq!(names(&keys), ["Eec1.Speed", "Eec1.Speed (0xCF00421x)"]);
+        // The rows follow the display, not the order of loading.
+        keys.reverse();
+        assert_eq!(names(&keys), ["Eec1.Speed (0xCF00421x)", "Eec1.Speed"]);
 
         // An identifier of another parameter group is refused.
         let foreign = CanId::extended(0x18FE_F121).unwrap();

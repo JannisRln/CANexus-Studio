@@ -90,6 +90,12 @@ impl ProjectPages {
             .map(|widget| widget.id.clone())
     }
 
+    /// Bus Statistics of the main window, on any page.
+    pub(crate) fn statistics_widget(&self) -> Option<String> {
+        let mut widgets = self.reachable_widgets("builtin.bus_statistics");
+        widgets.next().map(|widget| widget.id.clone())
+    }
+
     pub(crate) fn panel_of(&self, widget: &str) -> Option<Panel> {
         let slot = self.slots.ids.get(widget)?;
         Some(Panel::ProjectWidget(*slot))

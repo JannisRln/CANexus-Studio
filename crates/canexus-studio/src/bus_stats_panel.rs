@@ -9,6 +9,7 @@ use canexus_studio::design_system::{
     self,
     components::{self, ChromeKind, StatusKind},
 };
+use canexus_studio::toolbar_icons::{compact_icon, ToolbarIcon};
 use eframe::egui;
 
 use crate::{
@@ -19,7 +20,42 @@ use crate::{
         TimingSort,
     },
 };
-use canexus_core::statistics::message_timing::TimeoutState;
+use canexus_core::{
+    can::CanFrame,
+    event::{Observed, RawEventId},
+    statistics::message_timing::TimeoutState,
+};
+
+/// Message timing table of the panel and its link to the Trace.
+#[derive(Default)]
+pub(crate) struct TimingView {
+    pub choice: TimingChoice,
+    /// Text of the filter.
+    query: String,
+    /// The frame selected in the Trace; its message is marked.
+    pub selected: Option<Observed<CanFrame>>,
+    /// A frame to show in the Trace, taken by the application.
+    pub jump: Option<RawEventId>,
+    /// Result of the last navigation.
+    pub notice: Option<String>,
+    /// Bring the table into view.
+    reveal: bool,
+}
+
+impl TimingView {
+    /// Shows only the message of `event`, or says why it is not timed.
+    pub(crate) fn focus(&mut self, timing: &TimingSnapshot, event: &Observed<CanFrame>) {
+        self.reveal = true;
+        self.notice = None;
+        match crate::trace_timing::stream(Some(timing), event) {
+            Ok(row) => self.query = msg_timing::id_text(row.id),
+            Err(reason) => {
+                let id = msg_timing::id_text(event.value.id());
+                self.notice = Some(format!("{id}: {reason}"));
+            }
+        }
+    }
+}
 
 const TIMING_HEADERS: [&str; 11] = [
     "Channel",
@@ -84,17 +120,17 @@ fn load_fraction(load: Option<f64>) -> Option<f32> {
 }
 
 /// Draws the panel. `capture` carries the session-level loss counters.
-/// `timing_choice` belongs to the message timing table; the host forwards a
-/// change to the capture and to `stats`.
+/// `view` belongs to the message timing table; the host forwards a changed
+/// choice to the capture and to `stats`, and a jump to the Trace.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
-    timing_choice: &mut TimingChoice,
+    view: &mut TimingView,
 ) {
     design_system::native_scope(ui, |ui| {
-        show_contents(ui, stats, capture, capture_active, timing_choice);
+        show_contents(ui, stats, capture, capture_active, view);
     });
 }
 
@@ -103,7 +139,7 @@ fn show_contents(
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
-    timing_choice: &mut TimingChoice,
+    view: &mut TimingView,
 ) {
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -165,7 +201,7 @@ fn show_contents(
                         ui.separator();
                     }
                     // Last: the only part that can be longer than the panel.
-                    message_timing(ui, &stats.timing, capture_active, timing_choice);
+                    message_timing(ui, &stats.timing, capture_active, view);
                     let _ = statistics_details(ui);
                 });
         },
@@ -494,8 +530,12 @@ fn message_timing(
     ui: &mut egui::Ui,
     timing: &TimingSnapshot,
     capture_active: bool,
-    choice: &mut TimingChoice,
+    view: &mut TimingView,
 ) {
+    if std::mem::take(&mut view.reveal) {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    let choice = &mut view.choice;
     crate::project_ui::section_label(
         ui,
         if timing.replay {
@@ -578,29 +618,29 @@ fn message_timing(
             "Channels beyond the limit are not timed",
         );
     }
+    if let Some(notice) = &view.notice {
+        ui.add(egui::Label::new(notice).wrap());
+    }
     if timing.rows.is_empty() {
         return;
     }
-    let filter_id = ui.make_persistent_id("message-timing-filter");
-    let mut query = ui.data_mut(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
     ui.horizontal_wrapped(|ui| {
         components::search_field(
             ui,
             "message-timing-search",
             "Filter",
-            &mut query,
+            &mut view.query,
             "Message, DBC or ID",
         );
     });
     let sort_id = ui.make_persistent_id("message-timing-sort");
     let mut sort = ui.data(|data| data.get_temp::<TimingSort>(sort_id).unwrap_or_default());
-    let (rows, total) = visible_timing_rows(timing, &query, sort);
+    let (rows, total) = visible_timing_rows(timing, &view.query, sort);
     if rows.is_empty() {
         components::empty_state(ui, "No timed message matches the filter.");
     } else if ds_copy_button(ui) {
-        ui.ctx().copy_text(timing_tsv(timing, &query, sort));
+        ui.ctx().copy_text(timing_tsv(timing, &view.query, sort));
     }
-    ui.data_mut(|data| data.insert_temp(filter_id, query));
     if rows.is_empty() {
         return;
     }
@@ -611,6 +651,9 @@ fn message_timing(
             order_text(sort)
         ));
     }
+    let selected = view.selected.as_ref();
+    let selected = selected.and_then(|event| crate::trace_timing::stream(Some(timing), event).ok());
+    let jump = &mut view.jump;
     egui::ScrollArea::horizontal()
         .id_salt("message-timing-table")
         .auto_shrink([false, true])
@@ -633,7 +676,10 @@ fn message_timing(
                 }
                 ui.end_row();
                 for row in rows {
-                    timing_row(ui, row, timing.period);
+                    let marked = selected.is_some_and(|selected| std::ptr::eq(selected, row));
+                    if let Some(id) = timing_row(ui, row, timing.period, marked) {
+                        *jump = Some(id);
+                    }
                     ui.end_row();
                 }
             });
@@ -722,10 +768,32 @@ fn timing_tsv(timing: &TimingSnapshot, query: &str, sort: TimingSort) -> String 
     text
 }
 
-fn timing_row(ui: &mut egui::Ui, row: &TimingRow, period: Period) {
+/// Draws a row, `marked` if its message is selected in the Trace. Returns a
+/// frame to show there.
+fn timing_row(
+    ui: &mut egui::Ui,
+    row: &TimingRow,
+    period: Period,
+    marked: bool,
+) -> Option<RawEventId> {
+    let mut jump = None;
     ui.label(msg_timing::channel_text(row.channel));
-    ui.label(&*row.name)
-        .on_hover_text(format!("Defined in {}", row.dbc));
+    ui.horizontal(|ui| {
+        let actions = format!("Actions for {}", row.name);
+        let menu = compact_icon(ui, ToolbarIcon::More, &actions, "Show in Trace");
+        egui::Popup::menu(&menu).show(|ui| {
+            jump = trace_menu(ui, row, period);
+        });
+        let mut name = egui::RichText::new(&*row.name);
+        let mut frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0));
+        if marked {
+            let selection = ui.visuals().selection;
+            name = name.color(selection.stroke.color).strong();
+            frame = frame.fill(selection.bg_fill);
+        }
+        let shown = frame.show(ui, |ui| ui.label(name)).inner;
+        shown.on_hover_text(format!("Defined in {}", row.dbc));
+    });
     ui.monospace(msg_timing::id_text(row.id));
     let measured = row.measured(period);
     let periods = measured.periods;
@@ -754,6 +822,39 @@ fn timing_row(ui: &mut egui::Ui, row: &TimingRow, period: Period) {
             row.discontinuities
         ));
     }
+    jump
+}
+
+/// Frames of a message to show in the Trace, with label and explanation.
+fn trace_frames(
+    row: &TimingRow,
+    period: Period,
+) -> [(Option<RawEventId>, &'static str, &'static str); 2] {
+    let longest = row.measured(period).periods.map(|p| p.maximum_at);
+    [
+        (
+            row.newest,
+            "Newest frame in Trace",
+            "Show the last received frame of this message; in a timeout, the one before the gap",
+        ),
+        (
+            longest,
+            "Longest period in Trace",
+            "Show the frame that ended the longest period",
+        ),
+    ]
+}
+
+fn trace_menu(ui: &mut egui::Ui, row: &TimingRow, period: Period) -> Option<RawEventId> {
+    let mut chosen = None;
+    for (id, label, hint) in trace_frames(row, period) {
+        let button = ui.add_enabled(id.is_some(), egui::Button::new(label));
+        if button.on_hover_text(hint).clicked() {
+            chosen = id;
+            ui.close();
+        }
+    }
+    chosen
 }
 
 fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot, min_column: f32) {
@@ -853,13 +954,17 @@ mod tests {
                     };
                     let mut output = context.run_ui(input, |ui| {
                         let parent_fill = ui.visuals().panel_fill;
-                        let mut choice = TimingChoice {
+                        let before = TimingChoice {
                             timeout: TimeoutChoice::Cycles150,
                             period: Period::Last10,
                         };
-                        let before = choice;
-                        show(ui, &stats, &capture, true, &mut choice);
-                        assert_eq!(choice, before);
+                        let mut view = TimingView {
+                            choice: before,
+                            ..TimingView::default()
+                        };
+                        show(ui, &stats, &capture, true, &mut view);
+                        assert_eq!(view.choice, before);
+                        assert!(view.jump.is_none());
                         assert_eq!(ui.visuals().panel_fill, parent_fill);
                     });
                     output.textures_delta.clear();
@@ -905,6 +1010,7 @@ mod tests {
             discontinuities: 0,
             periods: None,
             recent: Default::default(),
+            newest: None,
             state,
         };
         TimingSnapshot {
@@ -942,6 +1048,34 @@ mod tests {
                 "2 of 3 messages received, 1 in timeout".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_timed_message_shows_its_newest_and_its_slowest_frame() {
+        let mut timing = timing_fixture();
+        let mut rows = timing.rows.to_vec();
+        let mut event = crate::recording_fixtures::frame(0);
+        event.direction = canexus_core::event::EventDirection::Rx;
+        (rows[0].id, rows[0].channel) = (event.value.id(), event.channel.get());
+        rows[0].format = event.value.flags().format;
+        rows[0].periods = Some(one_period(12));
+        rows[0].newest = Some(event.id);
+        timing.rows = rows.into();
+        let mut view = TimingView::default();
+        view.focus(&timing, &event);
+        assert_eq!(view.notice, None);
+        let (shown, _) = visible_timing_rows(&timing, &view.query, TimingSort::default());
+        assert!(shown.iter().any(|row| &*row.name == "Fine"));
+
+        let row = &timing.rows[0];
+        let frames = |period| trace_frames(row, period).map(|(id, ..)| id);
+        let slowest = one_period(12).maximum_at;
+        assert_eq!(frames(Period::Start), [Some(event.id), Some(slowest)]);
+        assert_eq!(frames(Period::Last10), [Some(event.id), None]);
+
+        event.direction = canexus_core::event::EventDirection::Tx;
+        view.focus(&timing, &event);
+        assert!(view.notice.unwrap().contains("Only received frames"));
     }
 
     #[test]
@@ -1152,7 +1286,7 @@ mod tests {
             };
             let context = egui::Context::default();
             let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                let mut timing = TimingChoice::default();
+                let mut timing = TimingView::default();
                 show(ui, &stats, &Snapshot::default(), false, &mut timing);
             });
             output.textures_delta.clear();

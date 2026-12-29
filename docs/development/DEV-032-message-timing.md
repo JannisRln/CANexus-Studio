@@ -78,9 +78,22 @@ REQ-TRACE-041, [DEV-DEC-152](DECISIONS.md). **Period** beside Timeout chooses wh
 - The capture always keeps all three, so a change starts nothing again and also works after Stop and in a replay. The timeout, the gaps and "messages received" stay those of the whole measurement.
 - The last seconds end with the newest frame of the channel, on its own clock, not with the wall clock. They consist of 20 slots, the running one included, so "10 s" is the last 9.5 to 10 s.
 - After a repeated replay or with another clock they start again. No period spans a loss, but the frames before it still count.
-- Cost: about 2.7 KB per received message and, in one run of a release build in a cloud container, 95 ns instead of 49 ns per timed frame.
+- Cost: about 3.3 KB per received message and, in one run of a release build in a cloud container, 95 ns instead of 49 ns per timed frame.
 
 Core: `MessageTimingMonitor::with_windows` and `recent`. Tests: `a_window_holds_exactly_the_last_frames` (compares every step with a direct calculation), `a_window_starts_again_with_another_or_earlier_clock`, `the_last_seconds_show_a_disturbance_that_the_totals_hide`.
+
+## Between the Trace and the statistics (2026-12-29)
+
+REQ-TRACE-040, REQ-TRACE-044 (partial), [DEV-DEC-158](DECISIONS.md).
+
+- **…** beside a message leads to its frames in the Trace: **Newest frame in Trace**, for a message in timeout the last one before the gap, and **Longest period in Trace**, the frame that ended the longest period within the chosen Period.
+- **Show in Bus Statistics** in the row menu of a Trace shows the timing of that message. It also finds the widget on another page and adds it if there is none. A message that is not timed says why.
+- The message of the frame selected in the Trace is marked in the table.
+- The Trace is found as for a jump from a plot: a chronological one without filters, also behind another tab or on another page. New for both: if every Trace shows only the latest frame per message, one of the current page changes to chronological order. A Trace with filters or a sort order stays as it is.
+- In a replay the frames are those of the Trace, also in a file joined from several, where the Trace gives repeated numbers new ones (`replay_timing_never_spans_a_skipped_record`).
+- Only frames in the retained history can be shown; otherwise the table says so.
+
+Tests: `known_periods_jitter_and_timeout`, `a_timed_message_shows_its_newest_and_its_slowest_frame`, `the_bus_statistics_and_a_trace_lead_to_each_other`, `a_view_of_the_latest_frames_can_list_every_frame_unless_filtered_or_sorted`.
 
 ## Remaining product gates
 

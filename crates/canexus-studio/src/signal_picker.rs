@@ -12,12 +12,15 @@ use crate::{
     plot::SignalBinding,
     project_pages::{self, VariableSearch, MAX_VARIABLE_RESULTS},
     project_ui::ProjectUi,
-    signals::{dbc_candidates, PickerTarget, SignalWorkspace},
+    signals::{dbc_candidates, star, PickerTarget, SignalWorkspace},
+    toolbar_icons::compact_icon_width,
 };
 
 /// Where the picker searches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Source {
+    /// Favorites and the signals used last.
+    Known,
     Dbc,
     Ecu,
     Computed,
@@ -26,6 +29,8 @@ enum Source {
 
 /// One result row, independent of its source.
 struct Choice {
+    /// Title of the group that starts here.
+    heading: Option<&'static str>,
     name: String,
     detail: String,
     binding: Result<SignalBinding, String>,
@@ -92,6 +97,7 @@ impl SignalPicker {
         let mut open = true;
         let mut close = false;
         let mut add = None;
+        let mut starred = None;
         let before = (self.source, self.query.clone());
         egui::Window::new(format!("Add signal to {title}"))
             .id(egui::Id::unique("signal-picker"))
@@ -114,7 +120,16 @@ impl SignalPicker {
                     ui.separator();
                     let (choices, total, busy) = self.choices(workspace, project);
                     self.row = keys.step(self.row, choices.len());
-                    add = results(ui, &choices, &bound, total, busy, &self.query, self.row, keys);
+                    let empty = match self.source {
+                        Source::Known if self.query.trim().is_empty() => {
+                            "No favorites yet. The star of a signal adds it."
+                        }
+                        _ if self.query.trim().is_empty() => "Type to search.",
+                        _ => "No matches.",
+                    };
+                    let state = |binding: &SignalBinding| workspace.favorites().state(binding);
+                    let list = List { choices: &choices, bound: &bound, total, busy, empty };
+                    (add, starred) = list.show(ui, &state, self.row, keys);
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ds::button(ui, ButtonKind::Secondary, "Close", true).clicked() {
@@ -134,6 +149,9 @@ impl SignalPicker {
         if before != (self.source, self.query.clone()) {
             self.notice = None;
             self.row = 0;
+        }
+        if let Some(binding) = starred {
+            workspace.toggle_favorite(&binding);
         }
         if let Some((name, binding)) = add {
             let result = binding.and_then(|binding| workspace.picker_add(self.target, binding));
@@ -165,7 +183,17 @@ impl SignalPicker {
         }
         let sources = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if ds::toggle_button(ui, self.source == Source::Dbc, "DBC signals", true).clicked() {
+            let enabled = workspace.favorites().ready();
+            if ds::toggle_button(ui, self.source == Source::Known, "Favorites", enabled)
+                .on_hover_text("Favorites and the signals used last")
+                .clicked()
+            {
+                self.source = Source::Known;
+                self.focus = true;
+            }
+            if !self.ecu_only
+                && ds::toggle_button(ui, self.source == Source::Dbc, "DBC signals", true).clicked()
+            {
                 self.source = Source::Dbc;
                 self.focus = true;
             }
@@ -176,6 +204,9 @@ impl SignalPicker {
             {
                 self.source = Source::Ecu;
                 self.focus = true;
+            }
+            if self.ecu_only {
+                return;
             }
             let enabled = !workspace.computed_candidates("").is_empty();
             let selected = self.source == Source::Computed;
@@ -196,9 +227,7 @@ impl SignalPicker {
                 self.focus = true;
             }
         };
-        if !self.ecu_only {
-            ui.horizontal_wrapped(sources);
-        }
+        ui.horizontal_wrapped(sources);
         if self.source == Source::Ecu && ecus.len() > 1 {
             let current = ecus
                 .iter()
@@ -216,6 +245,7 @@ impl SignalPicker {
             self.variables.set_ecu(chosen);
         }
         let hint = match self.source {
+            Source::Known => "Name, message, ECU or unit",
             Source::Dbc => "Signal, message, ID or unit",
             Source::Ecu => "Variable name or path, e.g. speed or engine.rpm",
             Source::Computed => "Name, unit or formula",
@@ -237,7 +267,37 @@ impl SignalPicker {
         workspace: &SignalWorkspace,
         project: &ProjectUi,
     ) -> (Vec<Choice>, usize, bool) {
+        // A signal cannot be calculated from itself.
+        let own = match self.target {
+            PickerTarget::Formula => workspace.edited_formula(),
+            PickerTarget::Panel(_) | PickerTarget::Trigger => None,
+        };
         match self.source {
+            Source::Known => {
+                let titles = ["Favorites", "Last used"];
+                let groups = workspace.known_signals(&self.query);
+                let mut choices = Vec::new();
+                for (title, group) in titles.into_iter().zip(groups) {
+                    let usable = group.into_iter().filter(|one| match &one.binding {
+                        SignalBinding::Computed(signal) => {
+                            !self.ecu_only && Some(signal.computed.as_str()) != own
+                        }
+                        SignalBinding::Xcp(_) => true,
+                        SignalBinding::Dbc(_) | SignalBinding::Canopen(_) => !self.ecu_only,
+                    });
+                    choices.extend(usable.enumerate().map(|(index, one)| Choice {
+                        heading: (index == 0).then_some(title),
+                        name: one.name,
+                        detail: one.detail,
+                        binding: match one.meta {
+                            Some(_) => Ok(one.binding),
+                            None => Err("The project does not have this signal now".to_owned()),
+                        },
+                    }));
+                }
+                let total = choices.len();
+                (choices, total, false)
+            }
             Source::Dbc => {
                 let (found, total) = dbc_candidates(
                     workspace.dbc_library().slots(),
@@ -247,6 +307,7 @@ impl SignalPicker {
                 let choices = found
                     .into_iter()
                     .map(|candidate| Choice {
+                        heading: None,
                         detail: [candidate.message, candidate.unit, candidate.source]
                             .into_iter()
                             .filter(|part| !part.is_empty())
@@ -259,16 +320,12 @@ impl SignalPicker {
                 (choices, total, false)
             }
             Source::Computed => {
-                // A signal cannot be calculated from itself.
-                let own = match self.target {
-                    PickerTarget::Formula => workspace.edited_formula(),
-                    PickerTarget::Panel(_) | PickerTarget::Trigger => None,
-                };
                 let choices: Vec<_> = workspace
                     .computed_candidates(&self.query)
                     .into_iter()
                     .filter(|entry| Some(entry.definition.id.as_str()) != own)
                     .map(|entry| Choice {
+                        heading: None,
                         name: entry.definition.name.clone(),
                         detail: match entry.definition.unit.as_str() {
                             "" => entry.origin(),
@@ -287,6 +344,7 @@ impl SignalPicker {
                     .into_iter()
                     .take(MAX_VARIABLE_RESULTS)
                     .map(|meta| Choice {
+                        heading: None,
                         name: meta.key.name().to_owned(),
                         detail: match meta.unit.as_str() {
                             "" => meta.message_name.clone(),
@@ -306,6 +364,7 @@ impl SignalPicker {
                     .results(project)
                     .into_iter()
                     .map(|variable| Choice {
+                        heading: None,
                         name: variable.path,
                         detail: variable.ty,
                         binding: variable.binding,
@@ -316,6 +375,7 @@ impl SignalPicker {
                 if let Some(message) = message {
                     return (
                         vec![Choice {
+                            heading: None,
                             name: message,
                             detail: String::new(),
                             binding: Err(String::new()),
@@ -367,93 +427,120 @@ impl ListKeys {
     }
 }
 
-/// Result list; returns the row the user chose to add.
-#[allow(clippy::too_many_arguments)]
-fn results(
-    ui: &mut egui::Ui,
-    choices: &[Choice],
-    bound: &[SignalBinding],
+type Added = (String, Result<SignalBinding, String>);
+
+/// The found signals.
+struct List<'a> {
+    choices: &'a [Choice],
+    /// Signals that the target has already.
+    bound: &'a [SignalBinding],
+    /// Matches including those not listed.
     total: usize,
     busy: bool,
-    query: &str,
-    row: usize,
-    keys: ListKeys,
-) -> Option<(String, Result<SignalBinding, String>)> {
-    if busy {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Searching the firmware…");
-        });
-    }
-    if query.trim().is_empty() && choices.is_empty() {
-        ds::empty_state(ui, "Type to search.");
-        return None;
-    }
-    if choices.is_empty() && !busy {
-        ds::empty_state(ui, "No matches.");
-        return None;
-    }
-    if total > choices.len() {
-        ui.weak(format!(
-            "Showing {} of {total} matches. Refine the search for more.",
-            choices.len()
-        ));
-    }
-    let mut chosen = None;
-    let height_id = ui.scope_id().with("picker-row-height");
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height(ui.available_height() - 40.0)
-        .show(ui, |ui| {
-            for (index, choice) in choices.iter().enumerate() {
-                let current = index == row;
-                let line = ui.push_id(index, |ui| {
-                    if current {
-                        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
-                        let height = ui.data(|data| data.get_temp(height_id)).unwrap_or(0.0);
-                        let size = egui::vec2(ui.available_width(), height);
-                        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
-                        ui.painter().rect_filled(rect, 3.0, fill);
+    /// Text without any signal.
+    empty: &'a str,
+}
+
+impl List<'_> {
+    /// Returns the signal the user chose to add, and the one whose star was
+    /// clicked. `state` tells whether a signal is a favorite.
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        state: &dyn Fn(&SignalBinding) -> Option<bool>,
+        row: usize,
+        keys: ListKeys,
+    ) -> (Option<Added>, Option<SignalBinding>) {
+        if self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching the firmware…");
+            });
+        }
+        if self.choices.is_empty() {
+            if !self.busy {
+                ds::empty_state(ui, self.empty);
+            }
+            return (None, None);
+        }
+        if self.total > self.choices.len() {
+            ui.weak(format!(
+                "Showing {} of {} matches. Refine the search for more.",
+                self.choices.len(),
+                self.total
+            ));
+        }
+        let mut chosen = None;
+        let mut starred = None;
+        let height_id = ui.scope_id().with("picker-row-height");
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(ui.available_height() - 40.0)
+            .show(ui, |ui| {
+                for (index, choice) in self.choices.iter().enumerate() {
+                    if let Some(heading) = choice.heading {
+                        crate::project_ui::section_label(ui, heading);
                     }
-                    ui.horizontal(|ui| {
-                        match &choice.binding {
-                            Ok(binding) if bound.contains(binding) => {
-                                ds::button(ui, ButtonKind::Quiet, "Added", false);
-                            }
-                            Ok(binding) => {
-                                let button = ds::button(ui, ButtonKind::Secondary, "Add", true)
-                                    .on_hover_text("Add this signal");
-                                if button.clicked() || (current && keys.enter) {
-                                    chosen = Some((choice.name.clone(), Ok(binding.clone())));
-                                }
-                            }
-                            Err(reason) if !reason.is_empty() => {
-                                ds::button(ui, ButtonKind::Quiet, "Add", false)
-                                    .on_disabled_hover_text(reason);
-                                if current && keys.enter {
-                                    chosen = Some((choice.name.clone(), Err(reason.clone())));
-                                }
-                            }
-                            Err(_) => {}
+                    let current = index == row;
+                    let line = ui.push_id(index, |ui| {
+                        if current {
+                            let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+                            let height = ui.data(|data| data.get_temp(height_id)).unwrap_or(0.0);
+                            let size = egui::vec2(ui.available_width(), height);
+                            let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+                            ui.painter().rect_filled(rect, 3.0, fill);
                         }
-                        ui.vertical(|ui| {
-                            ui.label(&choice.name);
-                            if !choice.detail.is_empty() {
-                                ui.small(&choice.detail);
+                        ui.horizontal(|ui| {
+                            let favorite = choice.binding.as_ref().ok();
+                            match favorite.and_then(|binding| Some((binding, state(binding)?))) {
+                                Some((binding, on)) => {
+                                    if star(ui, &choice.name, on) {
+                                        starred = Some(binding.clone());
+                                    }
+                                }
+                                None => ui.add_space(compact_icon_width(ui)),
                             }
+                            chosen = self
+                                .add_button(ui, choice, current && keys.enter)
+                                .or(chosen.take());
+                            ui.vertical(|ui| {
+                                ui.label(&choice.name);
+                                if !choice.detail.is_empty() {
+                                    ui.small(&choice.detail);
+                                }
+                            });
                         });
                     });
-                });
-                if current {
-                    let rect = line.response.rect;
-                    ui.data_mut(|data| data.insert_temp(height_id, rect.height()));
-                    if keys.by != 0 {
-                        ui.scroll_to_rect(rect, None);
+                    if current {
+                        let rect = line.response.rect;
+                        ui.data_mut(|data| data.insert_temp(height_id, rect.height()));
+                        if keys.by != 0 {
+                            ui.scroll_to_rect(rect, None);
+                        }
                     }
                 }
+            });
+        (chosen, starred)
+    }
+
+    fn add_button(&self, ui: &mut egui::Ui, choice: &Choice, enter: bool) -> Option<Added> {
+        match &choice.binding {
+            Ok(binding) if self.bound.contains(binding) => {
+                ds::button(ui, ButtonKind::Quiet, "Added", false);
+                None
             }
-        });
-    chosen
+            Ok(binding) => {
+                let button = ds::button(ui, ButtonKind::Secondary, "Add", true)
+                    .on_hover_text("Add this signal");
+                (button.clicked() || enter).then(|| (choice.name.clone(), Ok(binding.clone())))
+            }
+            Err(reason) if !reason.is_empty() => {
+                ds::button(ui, ButtonKind::Quiet, "Add", false).on_disabled_hover_text(reason);
+                enter.then(|| (choice.name.clone(), Err(reason.clone())))
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]

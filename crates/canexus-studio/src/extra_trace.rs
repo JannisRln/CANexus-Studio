@@ -263,6 +263,17 @@ impl ExtraTrace {
         !self.is_frozen() && !self.has_query() && shows_every_frame(&self.trace)
     }
 
+    /// Whether the view shows the latest frame per message now and could go to
+    /// any retained frame in chronological order.
+    pub(crate) fn can_list_every_frame(&self) -> bool {
+        // The latest frames are always the result of a query.
+        let listed = self.trace.controls.get(TraceMode::Chronological);
+        !self.is_frozen()
+            && self.trace.mode == TraceMode::Fixed
+            && !crate::trace_query_view::needs_query(listed, TraceMode::Chronological)
+            && !crate::has_active_filters(&self.trace)
+    }
+
     pub(crate) fn select_exact_plot_sample(&mut self, id: RawEventId) -> bool {
         let (trace, snapshot, _) = self.parts();
         trace.select_exact_plot_sample(snapshot, id)
@@ -313,6 +324,35 @@ impl Drop for ExtraTrace {
 mod tests {
     use super::*;
     use crate::{capture::StoppedHistory, trace_query::tests::history_of};
+    #[test]
+    fn a_view_of_the_latest_frames_can_list_every_frame_unless_filtered_or_sorted() {
+        let raw = Snapshot {
+            archive: Some(Arc::new(StoppedHistory::for_test(history_of(5000, 100)))),
+            retained: 5000,
+            oldest: Some(0),
+            newest: Some(4999),
+            epoch: 1,
+            ..Snapshot::default()
+        };
+        let bookmarks = crate::trace_bookmarks::BookmarkStore::shared();
+        let mut view = ExtraTrace::new(TraceView::default(), bookmarks);
+        assert!(!view.can_list_every_frame(), "it does already");
+        view.trace.mode = TraceMode::Fixed;
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !view.has_query() && std::time::Instant::now() < deadline {
+            view.sync(&raw, &[], &ctx);
+            std::thread::yield_now();
+        }
+        assert!(view.has_query());
+        assert!(view.can_list_every_frame());
+        view.trace
+            .controls
+            .get_mut(TraceMode::Chronological)
+            .descending = true;
+        assert!(!view.can_list_every_frame());
+    }
+
     #[test]
     fn separate_archive_anchors_and_freeze_are_independent() {
         let raw = Snapshot {

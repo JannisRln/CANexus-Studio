@@ -42,7 +42,7 @@ use std::{
 
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
-    event::{ChannelId, EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
     statistics::{
         dbc_timing::{timeout_for, TimeoutPolicy, MAX_DBC_TIMING_MESSAGES},
         message_timing::{
@@ -377,6 +377,8 @@ pub struct TimingRow {
     /// The same for the last seconds before the newest frame of the channel,
     /// see [`Self::measured`].
     pub recent: [RecentTiming; WINDOWS.len()],
+    /// The newest received frame of the message.
+    pub newest: Option<RawEventId>,
     /// Timeout state at the newest frame of the channel.
     pub state: TimeoutState,
 }
@@ -535,7 +537,7 @@ impl TimingCollector {
 
     /// Starts a row for the J1939 sender of `event` on channel `index`, if its
     /// message has a cycle time; the frame is its first observation.
-    fn add_sender(&mut self, index: usize, event: &Observed<CanFrame>) {
+    fn add_sender(&mut self, index: usize, event: &Observed<CanFrame>, shown: RawEventId) {
         let Some((config, slot, message)) = self
             .setup
             .as_ref()
@@ -562,7 +564,7 @@ impl TimingCollector {
                 dbc: Arc::from(slot.entry.label.as_str()),
             });
             if let Some(monitor) = &mut channel.monitor {
-                monitor.observe(event);
+                monitor.observe_as(event, shown);
             }
         }
     }
@@ -571,10 +573,19 @@ impl TimingCollector {
     /// no-op; otherwise only the first frame of a new channel or of a further
     /// J1939 sender allocates.
     pub fn observe(&mut self, events: &[Observed<CanFrame>]) {
+        self.observe_as(events.iter().map(|event| (event, event.id)));
+    }
+
+    /// [`observe`](Self::observe) for frames that the views show with other
+    /// numbers.
+    pub fn observe_as<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = (&'a Observed<CanFrame>, RawEventId)>,
+    ) {
         if self.setup.is_none() {
             return;
         }
-        for event in events {
+        for (event, shown) in events {
             let traffic = TrafficChannel {
                 source: event.id.source,
                 channel: event.channel,
@@ -606,9 +617,9 @@ impl TimingCollector {
                 let timed = channel
                     .monitor
                     .as_mut()
-                    .is_some_and(|monitor| monitor.observe(event));
+                    .is_some_and(|monitor| monitor.observe_as(event, shown));
                 if !timed && channel.j1939 {
-                    self.add_sender(index, event);
+                    self.add_sender(index, event, shown);
                 }
             }
         }
@@ -669,6 +680,7 @@ impl TimingCollector {
                             monitor.recent(index, window, now)
                         })
                     }),
+                    newest: timing.newest,
                     state,
                 });
             }
@@ -1020,6 +1032,8 @@ BA_ "GenMsgCycleTime" BO_ 512 100;
         assert_eq!(periods.count, 3);
         assert!((periods.minimum_ns - 9e6).abs() < 1.0);
         assert!((periods.maximum_ns - 11e6).abs() < 1.0);
+        assert_eq!(fast.newest, Some(batch[3].id));
+        assert!(batch.iter().any(|event| event.id == periods.maximum_at));
         assert!(fast.mean_error_ns(Period::Start).unwrap().abs() < 1.0);
         assert_eq!(fast.state, TimeoutState::WithinLimit);
         assert_eq!(state_text(fast), "OK");

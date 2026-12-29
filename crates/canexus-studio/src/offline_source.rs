@@ -1150,6 +1150,8 @@ enum Delivery {
 pub struct OfflinePlayer<S: FrameSource> {
     engine: ReplayEngine<S>,
     window: ReplayWindow,
+    /// Recorded identities of the frames of a poll, see [`Self::poll`].
+    recorded: Vec<RawEventId>,
     bus_events: BusEventSet,
     bus_event_correlations:
         Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
@@ -1229,6 +1231,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
         Ok(Self {
             engine,
             window: ReplayWindow::new(WINDOW_FRAMES),
+            recorded: Vec::new(),
             bus_events: BusEventSet::default(),
             bus_event_correlations: Arc::new(HashMap::new()),
             probe: HistoryProbe::new(),
@@ -1666,23 +1669,28 @@ impl<S: FrameSource> OfflinePlayer<S> {
         }
         // A configuration offered since the last batch applies first.
         self.timing.refresh();
-        // No period or message may span a record the reader skipped.
-        let mut gaps = gaps.iter().copied().peekable();
-        let mut message_gaps = gaps.clone();
-        for (index, frame) in self.scratch.iter().enumerate() {
-            if gaps.next_if_eq(&index).is_some() {
-                self.timing.note_gap();
-            }
-            self.timing.observe(std::slice::from_ref(&frame.observed));
+        for frame in &self.scratch {
             self.channels
                 .observe(&frame.observed, Duration::from_nanos(frame.timeline_ns));
         }
-        // From here on the frames have the numbers that the views show.
+        // From here on the frames have the numbers that the views show. The
+        // timing still tells the sources of a joined file apart.
+        self.recorded.clear();
+        let recorded = self.scratch.iter().map(|frame| frame.observed.id);
+        self.recorded.extend(recorded);
         self.window.extend(&mut self.scratch);
-        for (index, frame) in self.scratch.iter().enumerate() {
-            if message_gaps.next_if_eq(&index).is_some() {
+        // No period or message may span a record the reader skipped.
+        let mut gaps = gaps.iter().copied().peekable();
+        for (index, (frame, &id)) in self.scratch.iter().zip(&self.recorded).enumerate() {
+            if gaps.next_if_eq(&index).is_some() {
+                self.timing.note_gap();
                 self.transfers.note_gap();
             }
+            let recorded = Observed {
+                id,
+                ..frame.observed
+            };
+            self.timing.observe_as([(&recorded, frame.observed.id)]);
             self.transfers
                 .observe(std::slice::from_ref(&frame.observed));
         }
@@ -2403,7 +2411,11 @@ pub(super) mod tests {
                         kind: ReadErrorKind::InvalidPacket("corrupt"),
                     });
                 }
-                let observed = frame(tick);
+                let mut observed = frame(tick);
+                if tick == 1024 {
+                    // The views give a repeated number a new one.
+                    observed.id.sequence = 0;
+                }
                 Ok(Some(RecordedFrame {
                     observed,
                     original_provenance: (tick == 0).then_some(
@@ -2489,6 +2501,9 @@ pub(super) mod tests {
         let row = &timing.rows[0];
         assert_eq!(row.observations, 4);
         assert_eq!(row.discontinuities, 1);
+        let last = snapshot.rows.last().unwrap().id;
+        assert_ne!(last.sequence, 0);
+        assert_eq!(row.newest, Some(last), "as shown in the Trace");
         let periods = row.periods.unwrap();
         assert_eq!(periods.count, 2, "0->256 and 768->1024, not 256->768");
         assert!((periods.mean_ns - 256e6).abs() < 1.0);

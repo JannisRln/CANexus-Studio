@@ -6,8 +6,6 @@
 
 mod sets;
 
-use std::collections::HashSet;
-
 use canexus_core::{
     dbc::import::DbcValueEntry,
     event::RawEventId,
@@ -101,9 +99,10 @@ fn whole_number(reading: MeasurementReading) -> Option<String> {
     (raw.as_f64() == physical.as_f64()).then_some(text)
 }
 
+/// The rows of `keys`, in that order.
 pub(crate) fn numeric_rows(
     state: &StoreState,
-    keys: &HashSet<SignalKey>,
+    keys: &[SignalKey],
     precision: Option<usize>,
 ) -> Vec<NumericRow> {
     let mut rows = Vec::new();
@@ -111,11 +110,9 @@ pub(crate) fn numeric_rows(
     let mut ecus = keys.iter().filter_map(SignalKey::as_xcp).map(ecu_name);
     let first = ecus.next();
     let several_ecus = ecus.any(|ecu| Some(ecu) != first);
-    for meta in state
-        .selection()
-        .iter()
-        .filter(|meta| keys.contains(&meta.key))
-    {
+    let selection = state.selection();
+    let known = keys.iter();
+    for meta in known.filter_map(|key| selection.iter().find(|meta| meta.key == *key)) {
         let start = rows.len();
         let name = match meta.key.as_xcp() {
             Some(key) if !several_ecus => key.name().to_owned(),
@@ -450,7 +447,7 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     kind: DisplayKind,
     hub: &SignalHub,
-    keys: &HashSet<SignalKey>,
+    keys: &[SignalKey],
     slots: &[DbcSlot],
     measuring: bool,
     precision: &mut Option<usize>,
