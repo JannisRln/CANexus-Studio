@@ -266,6 +266,23 @@ pub(crate) struct TraceView {
     // Existing projects use side_tools alone for left (true) or top (false).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     tools_far_edge: bool,
+    /// Only in a saved view: the open one has the groups in `preferences`.
+    #[serde(skip_serializing_if = "TraceObjects::is_empty")]
+    objects: TraceObjects,
+}
+
+/// Parts of a Trace that the project saves in files of their own.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct TraceObjects {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    filters: crate::trace_filter_files::Files,
+}
+
+impl TraceObjects {
+    fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+    }
 }
 
 impl Default for TraceView {
@@ -276,6 +293,7 @@ impl Default for TraceView {
             preferences: crate::TraceControls::default().preferences(),
             side_tools: false,
             tools_far_edge: false,
+            objects: TraceObjects::default(),
         }
     }
 }
@@ -288,6 +306,7 @@ impl TraceView {
             preferences: trace.controls.preferences(),
             side_tools: trace.tool_edge.is_side(),
             tools_far_edge: trace.tool_edge.is_far(),
+            objects: TraceObjects::default(),
         }
     }
 
@@ -591,15 +610,9 @@ fn read_view(
         }
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
-            for group in &mut value.preferences.groups.groups {
-                for rule in group.all_rules_mut() {
-                    if let Some(binding) = &mut rule.target.dbc {
-                        if let Some(path) = &binding.path {
-                            binding.path = Some(directory.join(portable_path(path)?));
-                        }
-                    }
-                }
-            }
+            let files = std::mem::take(&mut value.objects).filters;
+            let opened = |path: &Path| Ok(directory.join(portable_path(path)?));
+            value.preferences.groups.put_files(files, &opened);
             value.validate()?;
             // Match the live renderer's normalization before taking its projection
             // baseline. Keep the original portable WidgetInstance configuration:
@@ -666,18 +679,13 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Trace(value) => {
             let mut value = value.as_ref().clone();
             value.validate()?;
-            for group in &mut value.preferences.groups.groups {
-                for rule in group.all_rules_mut() {
-                    if let Some(binding) = &mut rule.target.dbc {
-                        if let Some(path) = &binding.path {
-                            let relative = path.strip_prefix(directory).map_err(|_| {
-                                "Trace uses a DBC outside this project; remove that filter binding before saving"
-                            })?;
-                            binding.path = Some(portable_path(relative)?);
-                        }
-                    }
-                }
-            }
+            let stored = |path: &Path| {
+                let relative = path.strip_prefix(directory).map_err(|_| {
+                    "Trace uses a DBC outside this project; remove that filter binding before saving"
+                })?;
+                portable_path(relative)
+            };
+            value.objects.filters = value.preferences.groups.take_files(&stored)?;
             encode(&value)
         }
         View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
@@ -5063,6 +5071,58 @@ mod tests {
             trace.controls.get(TraceMode::Chronological).groups,
             trace.controls.get(TraceMode::Fixed).groups
         );
+    }
+
+    /// A filter file copied by hand into the folder of another Trace is a
+    /// group of that Trace. Nothing in it refers to the first one.
+    #[test]
+    fn a_copied_filter_file_works_in_another_trace() {
+        use crate::trace_filter_groups::{FilterKind, Target};
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("canexus.toml");
+        std::fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let mut view = TraceView::default();
+        let groups = &mut view.preferences.groups;
+        let target = Target {
+            id: 0x123,
+            extended: false,
+            channel: Some(0),
+            dbc: None,
+        };
+        groups.add_targets(1, FilterKind::Stop, &[target]).unwrap();
+        groups.groups[0].name = "Motor".into();
+        groups.groups[0].enabled = true;
+        groups.renamed(1);
+        let name = format!("{}.toml", groups.groups[0].file);
+        let mut a = widget("a", "builtin.trace", "A");
+        a.configuration = encode_view(&View::Trace(Box::new(view)), directory.path()).unwrap();
+        let page = tab_page("main", "Main", vec![a, widget("b", "builtin.trace", "B")]);
+        let model = WorkspaceDefinition::new("main".into(), vec![page]).unwrap();
+        let mut editor = canexus_project::WorkspaceEdit::open(&project).unwrap();
+        editor.save(Some(&model)).unwrap();
+        let folder = directory.path().join("canexus/pages/main");
+        let file = folder.join("trace-a/filters").join(&name);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "schema_version = 1\n\nname = \"Motor\"\n\nchannel = \"CAN 1\"\n\npass = [\n]\n\nstop = [\n  { id = \"0x123\" },\n]\n"
+        );
+        std::fs::create_dir_all(folder.join("trace-b/filters")).unwrap();
+        std::fs::copy(&file, folder.join("trace-b/filters").join(&name)).unwrap();
+        let opened = canexus_project::load(&project)
+            .unwrap()
+            .definition
+            .workspace;
+        let widgets = &opened.as_ref().unwrap().pages()[0].widgets;
+        for (widget, enabled) in widgets.iter().zip([true, false]) {
+            let View::Trace(view) = read_view(widget, directory.path(), None).unwrap() else {
+                panic!("expected Trace configuration");
+            };
+            let groups = &view.preferences.groups.groups;
+            assert_eq!((groups.len(), groups[0].name.as_str()), (1, "Motor"));
+            assert_eq!(groups[0].stop[0].target.channel, Some(0));
+            // Which groups are on is not a part of the file.
+            assert_eq!(groups[0].enabled, enabled);
+        }
     }
 
     #[test]

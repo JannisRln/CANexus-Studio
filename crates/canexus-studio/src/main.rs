@@ -77,6 +77,7 @@ mod trace_change_marks;
 mod trace_clear;
 mod trace_controls;
 mod trace_export;
+mod trace_filter_files;
 mod trace_filter_groups;
 mod trace_filter_ui;
 mod trace_format;
@@ -1495,6 +1496,7 @@ struct FilterSummary {
     groups: usize,
     bypass: bool,
     unreadable: bool,
+    missing: bool,
 }
 
 impl FilterSummary {
@@ -1504,7 +1506,9 @@ impl FilterSummary {
                 + usize::from(controls.signal_filter_active()),
             groups: controls.groups.active_count(),
             bypass: controls.groups.bypass,
-            unreadable: controls.groups.unreadable,
+            unreadable: controls.groups.unreadable
+                || controls.groups.broken.values().any(|file| file.enabled),
+            missing: !controls.groups.missing.is_empty(),
         }
     }
 
@@ -1517,6 +1521,8 @@ impl FilterSummary {
             Some("Pass / Stop · Off".into())
         } else if self.unreadable {
             Some("Pass / Stop · Not readable".into())
+        } else if self.missing {
+            Some("Pass / Stop · Group missing".into())
         } else {
             (self.groups > 0).then(|| format!("Pass / Stop ({})", self.groups))
         }

@@ -48,14 +48,14 @@ pub(crate) fn merge(
 
 /// JSON value that borrows the original spelling of its keys and scalars.
 #[derive(Clone, Debug, PartialEq)]
-enum Node<'a> {
+pub(crate) enum Node<'a> {
     Object(Vec<(&'a str, Node<'a>)>),
     Array(Vec<Node<'a>>),
     Scalar(&'a str),
 }
 
 impl<'a> Node<'a> {
-    fn parse(text: &'a str) -> Result<Self, String> {
+    pub(crate) fn parse(text: &'a str) -> Result<Self, String> {
         // The scanner below relies on valid, depth-limited JSON.
         serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|error| error.to_string())?;
         let mut scanner = Scanner { text, at: 0 };
@@ -144,7 +144,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-fn write(node: &Node<'_>) -> String {
+pub(crate) fn write(node: &Node<'_>) -> String {
     let mut out = String::new();
     write_lines(&mut out, node, 0);
     if out.contains('\n') {
@@ -356,7 +356,7 @@ pub(crate) fn undeclared(text: &str, contract: &Contract<'_>) -> Result<Vec<Stri
 }
 
 /// Reads a configuration; an empty one has no settings.
-fn object(text: &str) -> Option<Node<'_>> {
+pub(crate) fn object(text: &str) -> Option<Node<'_>> {
     if text.is_empty() {
         return Some(Node::Object(Vec::new()));
     }
@@ -413,7 +413,10 @@ fn differences<'a>(
     let names = names(shown, default);
     // A name with a dot cannot be written as a path; its parent is one value.
     let plain = names.iter().all(|name| !name.contains(['.', '\\']));
-    if (object(default) && object(shown) || contract.divided(path)) && plain {
+    // Entries that the default does not have at all are single changes, too:
+    // the others that it gets later still apply.
+    let added = default.is_none() && !names.is_empty();
+    if ((object(default) || added) && object(shown) || contract.divided(path)) && plain {
         for name in names {
             differences(
                 field(default, name),
@@ -460,7 +463,10 @@ fn project_part<'a>(
             .map(|node| (name, node))
         })
         .collect();
-    (shown.is_some() || !fields.is_empty()).then_some(Node::Object(fields))
+    // What held only personal settings is not a change of the project.
+    let empty = matches!(shown, Some(Node::Object(fields)) if fields.is_empty());
+    let kept = !fields.is_empty() || empty || default.is_some() && shown.is_some();
+    kept.then_some(Node::Object(fields))
 }
 
 fn set<'a>(node: &mut Node<'a>, path: &'a str, value: Option<Node<'a>>) {
@@ -520,6 +526,27 @@ mod tests {
         assert_eq!(lines(" { } "), "{}");
         assert!(Node::parse(r#"{"a":1,"a":2}"#).is_err());
         assert!(Node::parse("{\"a\":1\n<<<<<<< HEAD\n}").is_err());
+    }
+
+    #[test]
+    fn personal_entries_are_kept_by_name_and_leave_no_trace_in_the_project() {
+        use crate::contract::Setting;
+        let settings = [Setting::personal("p.groups.on", "Active")];
+        let contract = Contract::new(&settings);
+        let default = r#"{"p":{"a":1}}"#;
+        let shown = r#"{"p":{"a":1,"groups":{"on":{"x":true,"y":true}}}}"#;
+        let (project, personal) = divide(default, shown, &contract).unwrap();
+        assert!(same(&project, default), "{project}");
+        let paths: Vec<_> = personal.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["p.groups.on.x", "p.groups.on.y"]);
+        assert!(same(
+            &overlay(default, &personal, &contract).unwrap(),
+            shown
+        ));
+        // Entries that the default gets later apply beside them.
+        let later = r#"{"p":{"a":1,"groups":{"on":{"z":true}}}}"#;
+        let all = r#"{"p":{"a":1,"groups":{"on":{"x":true,"y":true,"z":true}}}}"#;
+        assert!(same(&overlay(later, &personal, &contract).unwrap(), all));
     }
 
     #[test]

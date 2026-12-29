@@ -71,25 +71,53 @@ fn trace() -> (Value, Vec<(String, Apply)>) {
     let pin = |id: u32, signal: &str| json!({"channel": 0, "id": id, "extended": false, "message": "M", "signal": signal});
     let color =
         |id: u32, color: &str| json!({"channel": 0, "id": id, "extended": false, "color": color});
-    let group = |key: u32| json!({"key": key, "name": format!("Group {key}"), "enabled": true});
+    let group = |name: &str, first: u32| {
+        let rules = |ids: std::ops::Range<u32>| -> Vec<Value> {
+            ids.map(|id| json!({"id": format!("0x{:X}", first + 16 * id)}))
+                .collect()
+        };
+        json!({"name": name, "channel": "CAN 1", "pass": rules(0..6), "stop": rules(8..9)})
+    };
+    let rule = |path: &'static str, name: &str, id: &str| {
+        let (label, _) = add(path, name, json!({}));
+        let id = id.to_owned();
+        let change = json(move |all| {
+            let mut rules = list(all, path);
+            rules.push(json!({"id": id}));
+            rules.sort_by_key(|rule| rule["id"].as_str().map(str::to_owned));
+            let pointer = format!("/{}", path.replace('.', "/"));
+            *all.pointer_mut(&pointer).unwrap() = rules.into();
+        });
+        let change: Apply = Box::new(change);
+        (label, change)
+    };
     let base = json!({
         "preferences": {
-            "groups": {"groups": [group(1), group(2), group(3)], "next_key": 4},
             "pins": [pin(1, "a"), pin(2, "b"), pin(3, "c")],
             "message_colors": [color(1, "blue"), color(2, "green"), color(3, "amber")],
+            "groups": {"on": {"brake-2": true}},
             "time_filter_version": 1
-        }
+        },
+        "objects": {"filters": {"engine-1": group("Engine", 0x100), "brake-2": group("Brake", 0x200)}}
     });
     let changes = vec![
         set("fixed", json!(true)),
-        set("preferences.groups.groups.0.name", json!("Engine")),
-        set("preferences.groups.groups.2.enabled", json!(false)),
+        set("objects.filters.engine-1.name", json!("Motor")),
+        rule("objects.filters.engine-1.pass", "0x105", "0x105"),
+        rule("objects.filters.engine-1.pass", "0x135", "0x135"),
+        rule("objects.filters.engine-1.stop", "0x7DF", "0x7DF"),
+        rule("objects.filters.brake-2.pass", "0x205", "0x205"),
+        set("objects.filters.gear-3", group("Gear", 0x300)),
+        set("objects.filters.gear-4", group("Gear", 0x300)),
         remove("preferences.pins", "a", json!({"signal": "a"})),
         remove("preferences.pins", "c", json!({"signal": "c"})),
         add("preferences.pins", "d", pin(4, "d")),
         remove("preferences.message_colors", "1", json!({"id": 1})),
         add("preferences.message_colors", "4", color(4, "cyan")),
         // The personal view.
+        set("preferences.groups.on.engine-1", json!(true)),
+        set("preferences.groups.on.brake-2", json!(false)),
+        set("preferences.groups.bypass", json!(true)),
         set("columns.width_time", json!(120.0)),
         set("columns.name", json!(true)),
         set("side_tools", json!(true)),
@@ -345,6 +373,17 @@ fn every_setting_of_the_built_in_widgets_is_declared() {
             let names = fields(entry.kind, &format!("/{parent}"));
             assert!(names.len() > 15, "{names:?}");
             paths.extend(names.iter().map(|name| format!("{parent}.{name}")));
+        }
+        if entry.kind == "builtin.trace" {
+            // The groups are files; beside them is only what a person chose.
+            paths.retain(|path| path != "objects" && path != "preferences.groups");
+            for path in [
+                "objects.filters",
+                "preferences.groups.on",
+                "preferences.groups.bypass",
+            ] {
+                paths.push(path.into());
+            }
         }
         for path in &paths {
             assert!(contract.setting(path).is_some(), "{} {path}", entry.kind);

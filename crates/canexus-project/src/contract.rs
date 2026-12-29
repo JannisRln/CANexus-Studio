@@ -21,6 +21,9 @@ pub enum Shape {
     Value,
     /// Entries in an order the user can see, one line each.
     Sequence,
+    /// Named entries that are edited alone. The path is `objects.` and the
+    /// name of the folder; each entry is a file of its own.
+    Object,
     /// Data that only makes sense as a whole.
     Atomic,
 }

@@ -33,6 +33,7 @@ mod plugin_requirements;
 mod project_folders;
 mod revision;
 pub mod trigger_definition;
+mod widget_objects;
 pub mod widget_payload;
 mod workspace;
 mod workspace_commands;

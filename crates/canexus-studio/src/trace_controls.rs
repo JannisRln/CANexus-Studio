@@ -426,7 +426,8 @@ impl TraceControls {
         self.set_observers(trace_observers::Settings::restore(preferences.observers));
     }
 
-    pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
+    pub(crate) fn set_groups(&mut self, mut groups: FilterGroups) {
+        groups.settle();
         self.chronological.groups = groups.clone();
         self.fixed.groups = groups;
     }
