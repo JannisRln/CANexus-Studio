@@ -117,11 +117,30 @@ pub(crate) enum FilterField {
 enum Action {
     RemoveGroup(u64),
     Duplicate(u64),
+    Copy(u64),
+    Channel(u64, Option<u32>),
+    Renamed(u64),
     RemoveRules(Vec<u64>),
     /// See [`FilterGroups::move_rules`] for an absent group or type.
     Move(Option<u64>, Option<FilterKind>, Vec<u64>),
     Drop(Destination, DragPayload),
     Reject(String),
+}
+
+/// Channels that the menu of a group always offers.
+const CHANNELS: u32 = 8;
+
+/// A group copied in one Trace for another one, also on another page.
+#[derive(Clone)]
+struct CopiedGroup(std::sync::Arc<Group>);
+
+fn copied_group(ctx: &egui::Context) -> Option<CopiedGroup> {
+    ctx.data(|data| data.get_temp(egui::Id::unique("trace-filter-copied-group")))
+}
+
+fn copy_group(ctx: &egui::Context, group: &Group) {
+    let copied = CopiedGroup(std::sync::Arc::new(group.clone()));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("trace-filter-copied-group"), copied));
 }
 
 fn stage_id() -> egui::Id {
@@ -384,6 +403,18 @@ impl FilterUiState {
             {
                 let result = groups.add_group().map(|_| ());
                 self.report(result);
+            }
+            if let Some(CopiedGroup(group)) = copied_group(ui.ctx()) {
+                let hint = format!(
+                    "Paste filter group: add a copy of \"{}\" ({}) to this Trace. Its channel \
+                     can be changed in the menu of the group.",
+                    group.name,
+                    channel_text(group.channel)
+                );
+                if compact_icon(ui, ToolbarIcon::Import, "Paste filter group", &hint).clicked() {
+                    let result = groups.paste(&group);
+                    self.report(result);
+                }
             }
             column_filters(ui, self);
             edge.placement_buttons(ui, "filters");
@@ -666,16 +697,23 @@ impl GroupEditor<'_> {
                 .accessible_name(format!("Enable {}", group.name))
                 .on_hover_text("Enable this group without changing its rules");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                components::menu(ui, "…", |ui| self.group_menu(ui, key))
+                components::menu(ui, "…", |ui| self.group_menu(ui, group))
                     .response
                     .accessible_name("Filter group actions")
-                    .on_hover_text("Duplicate, move rules or delete");
-                let count = match (group.enabled, group.len()) {
-                    (true, count) => count.to_string(),
-                    (false, count) => format!("Off · {count}"),
-                };
+                    .on_hover_text(
+                        "Channel, copy to another Trace, duplicate, move rules or delete",
+                    );
+                let mut count = String::new();
+                if !group.enabled {
+                    count.push_str("Off · ");
+                }
+                if let Some(channel) = group.channel {
+                    count.push_str(&channel_text(Some(channel)));
+                    count.push_str(" · ");
+                }
+                count.push_str(&group.len().to_string());
                 ui.weak(count)
-                    .on_hover_text("Pass and Stop rules in this group");
+                    .on_hover_text("Channel and number of the Pass and Stop rules of this group");
                 let mut name = group.name.clone();
                 // The name reads as a heading and turns into a field on focus.
                 let id = ui.make_persistent_id("name");
@@ -695,13 +733,41 @@ impl GroupEditor<'_> {
                 if response.changed() && !name.trim().is_empty() {
                     group.name = name;
                 }
+                if response.lost_focus() {
+                    self.actions.push(Action::Renamed(key));
+                }
             });
         });
     }
 
-    fn group_menu(&mut self, ui: &mut egui::Ui, key: u64) {
+    fn group_menu(&mut self, ui: &mut egui::Ui, group: &Group) {
+        let key = group.key;
+        ui.menu_button(format!("Channel: {}", channel_text(group.channel)), |ui| {
+            let last = group.channel.map_or(0, |channel| channel.saturating_add(1));
+            let channels = (0..CHANNELS.max(last)).map(Some);
+            for channel in std::iter::once(None).chain(channels) {
+                if ui
+                    .selectable_label(group.channel == channel, channel_text(channel))
+                    .clicked()
+                {
+                    self.actions.push(Action::Channel(key, channel));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Rules with another channel of their own keep it");
         if ui
-            .add(icon_button(ToolbarIcon::Copy, "Duplicate (disabled)"))
+            .add(icon_button(ToolbarIcon::Copy, "Copy"))
+            .accessible_name("Copy filter group")
+            .on_hover_text("Then choose Paste in the filters of another Trace")
+            .clicked()
+        {
+            self.actions.push(Action::Copy(key));
+            ui.close();
+        }
+        if ui
+            .add(icon_button(ToolbarIcon::Add, "Duplicate (disabled)"))
             .clicked()
         {
             self.actions.push(Action::Duplicate(key));
@@ -1026,6 +1092,7 @@ pub(crate) fn show(
                 );
         });
     }
+    show_file_problems(ui, groups);
     if let Some(notice) = &selection.notice {
         components::status(ui, StatusKind::Warning, notice);
     }
@@ -1067,6 +1134,20 @@ pub(crate) fn show(
                 Ok(())
             }
             Action::Duplicate(key) => groups.duplicate_group(key),
+            Action::Copy(key) => {
+                if let Some(group) = groups.groups.iter().find(|group| group.key == key) {
+                    copy_group(ui.ctx(), group);
+                }
+                Ok(())
+            }
+            Action::Channel(key, channel) => {
+                groups.set_channel(key, channel, dbc);
+                Ok(())
+            }
+            Action::Renamed(key) => {
+                groups.renamed(key);
+                Ok(())
+            }
             Action::RemoveRules(keys) => {
                 groups.remove_rules(&keys);
                 Ok(())
@@ -1082,6 +1163,46 @@ pub(crate) fn show(
         };
         selection.notice = result.err().map(str::to_owned);
     }
+}
+
+/// Groups that this person has switched on or that the project has, but that
+/// cannot be used.
+fn show_file_problems(ui: &mut egui::Ui, groups: &mut FilterGroups) {
+    for (file, broken) in &mut groups.broken {
+        ui.horizontal_wrapped(|ui| {
+            components::checkbox(ui, &mut broken.enabled, "")
+                .accessible_name(format!("Enable {file}"))
+                .on_hover_text("An unreadable group that is switched on shows no rows");
+            components::status_with_icon(
+                ui,
+                StatusKind::Warning,
+                ToolbarIcon::Warning,
+                &format!("{file}.toml is not readable: {}", broken.reason),
+            )
+            .on_hover_text("The file is kept. Correct or delete it in the folder of this Trace.");
+        });
+    }
+    if groups.missing.is_empty() {
+        return;
+    }
+    let names: Vec<_> = groups.missing.iter().map(String::as_str).collect();
+    let text = format!("No longer there, but switched on: {}", names.join(", "));
+    ui.horizontal(|ui| {
+        if compact_icon(
+            ui,
+            ToolbarIcon::Close,
+            "Dismiss missing filter groups",
+            "Do not switch these groups on again if they come back",
+        )
+        .clicked()
+        {
+            groups.missing.clear();
+        }
+        components::status(ui, StatusKind::Warning, &text).on_hover_text(
+            "Somebody deleted these filter groups, or they are on another branch. The view may \
+             show more than before.",
+        );
+    });
 }
 
 fn receive(

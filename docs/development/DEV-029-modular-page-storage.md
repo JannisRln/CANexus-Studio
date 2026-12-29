@@ -41,6 +41,7 @@ Tests: `canexus-project/tests/version_control.rs` with real Git merges, `widget_
 canexus/pages/engine/
   page.toml               schema_version, name, order, floating
   trace-5149205b.toml     one widget with its settings and its place
+  trace-5149205b/filters/ files of the filter groups of this Trace, see below
 ```
 
 ```toml
@@ -82,6 +83,54 @@ Pages of an earlier version are not converted (DEV-DEC-041). The bundled demo pr
 
 Tests: `page_storage_tests.rs` (200 random layouts saved and opened, 300 random mixtures of file versions, limits, interruptions, conflict limits with real Git merges), `tests/version_control.rs`, `tests/page_storage.rs`.
 
+## Objects of a widget (2026-12-29)
+
+[ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 5; REQ-GIT-012, REQ-GIT-017, REQ-GIT-020, DEV-DEC-139. Used by the filter groups of a Trace; other widgets and plugins can use the same form.
+
+```text
+canexus/pages/<page>/<widget file>/<collection>/<name>.toml
+canexus/pages/engine/trace-5149205b/filters/motor-5c1e0b7a.toml
+```
+
+```toml
+schema_version = 1
+
+name = "Motor"
+
+channel = "CAN 1"         # absent for all channels
+
+pass = [
+  { id = "0x100" },
+  { id = "0x1A0", condition = "> 3000", dbc = "db/motor.dbc", message = "EngineStatus", signal = "Speed" },
+]
+
+stop = [
+  { id = "0x18FEF100x" }, # x: 29-bit identifier
+]
+```
+
+- The folder says to which widget a file belongs, and the file name is its identity. Nothing in the file refers to either.
+- **Copying the file into the `filters` folder of another Trace adds the group there**, switched off. In the application, use Copy in the menu of the group and Paste in the other Trace. For another channel only `channel` changes, or the channel in the menu of the group.
+- A rule has a `channel` only if it is another one than that of the group, `"all"` for every channel. `dbc_channel` is written only if the DBC file is assigned differently from the rule. A signal needs `message`; without `dbc` it means the demo DBC.
+- The file name comes from the name of the group and a random part. It stays when the group is renamed later, because others may have changed the file or switched it on. Only an automatic name (`filter-1-…`) follows the first real one.
+- New rules are placed by identifier, so that two people rarely add at the same line. Existing rules are not sorted again. Comments and unchanged lines stay.
+- A widget passes its objects as `"objects": {"<collection>": {"<name>": {…}}}` in its configuration, and declares them as `Shape::Object`. The host writes the files.
+
+| Files | Shown |
+|---|---|
+| A group that is on has no file any more | Named in the Trace until dismissed |
+| Content is no valid group, such as an unknown field | The file with the reason. Switched on it lets no row pass, so that a filter never disappears unnoticed. The file is not changed |
+| More groups or rules than one Trace may add (32 and 128) | All of them; adding is refused, and so is switching on more than 128 rules |
+| Folder without its widget, or an unusable file name | Problem of the project; the file stays |
+
+A deleted widget takes its folder with it. A file that is no TOML, such as one with conflict markers, stops the project from opening and is named, as for every other file.
+
+Before, all groups were in the file of the Trace with numbered rules. Two people who added a rule to different groups could merge without a conflict into a Trace that did not open, because both rules had the same number. Now rules have no numbers. Measured with `git merge` and a prototype of this form: two people who add one rule each to the same group conflict in 5 % of the cases with 30 rules, 14 % with 10 and 29 % with 3; changes of different groups never do.
+
+Groups saved by an earlier version are not converted (DEV-DEC-041); the Trace opens without them and says so.
+
+Tests: `widget_objects.rs`, `page_storage_tests.rs` (module `objects`), `trace_filter_files.rs`, `trace_filter_groups.rs`, the merge test in `contracts_tests.rs`.
+
 ## Adaptation to the room (2026-12-28)
 
 [ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 4; REQ-GIT-019, DEV-DEC-131. Implemented in Studio `area_fit.rs`, used by `craft_next_host.rs` for the main window, further page windows and floating groups.
@@ -116,7 +165,8 @@ Tests: `page_storage_tests.rs` (200 random layouts saved and opened, 300 random 
 
 - Moving, resizing, minimizing or floating widgets, a page in its own window, columns, sorting, filters and similar view settings are personal. They are no unsaved change and are kept without a save command.
 - They are stored as differences in `canexus/local/pages/<page>.toml`. The folder has its own `.gitignore`, so Git shows nothing. If the project folder is read-only, the user profile is used.
-- Signals, filter groups, colors, pins, routes and everything else that decides what is shown or sent belong to the project and to **Save Project**. A new widget is saved with its place.
+- Which filter groups are on, and the bypass, are personal, too. They are kept by file name, so new groups of others appear beside them, switched off.
+- Signals, the content of filter groups, colors, pins, routes and everything else that decides what is shown or sent belong to the project and to **Save Project**. A new widget is saved with its place.
 - Page menu: **Save view as project default** lists the changes and saves them for everybody. **Reset page to project default** discards the own view. The menu of a widget has **Reset to project default**.
 - **`git clean -fdx` deletes the personal view**, like every ignored file. A new clone or worktree starts with the project default; copying `canexus/local` takes the view over.
 - Two running programs on one checkout share the personal view; the last change of a page wins.

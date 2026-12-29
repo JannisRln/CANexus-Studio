@@ -4,6 +4,7 @@
 //!
 //! Compiled for tests only, with the feature `merge-test`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,6 +69,9 @@ pub struct Report {
     pub personal: usize,
 }
 
+/// Texts by the path in the folder of the page.
+type Files = BTreeMap<PathBuf, String>;
+
 struct Fixture<'a> {
     folder: tempfile::TempDir,
     provider: &'a dyn Provider,
@@ -78,15 +82,44 @@ impl Fixture<'_> {
         self.folder.path().join("canexus.toml")
     }
 
-    /// The file of the widget; the page has only one.
-    fn file(&self) -> Result<PathBuf, String> {
-        let folder = self.folder.path().join("canexus/pages/main");
-        fs::read_dir(folder)
-            .map_err(|error| error.to_string())?
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| !path.ends_with("page.toml"))
-            .ok_or_else(|| "the widget has no file".to_owned())
+    fn page(&self) -> PathBuf {
+        self.folder.path().join("canexus/pages/main")
+    }
+
+    /// The files of the widget; the page has only one.
+    fn read(&self) -> Result<Files, String> {
+        fn visit(folder: &Path, root: &Path, files: &mut Files) -> std::io::Result<()> {
+            for entry in fs::read_dir(folder)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    visit(&path, root, files)?;
+                } else if !path.ends_with("page.toml") {
+                    let name = path.strip_prefix(root).unwrap_or(&path).to_owned();
+                    files.insert(name, fs::read_to_string(&path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut files = Files::new();
+        visit(&self.page(), &self.page(), &mut files).map_err(|error| error.to_string())?;
+        Ok(files)
+    }
+
+    fn write(&self, files: &Files) -> Result<(), String> {
+        let old = self.read()?;
+        let removed = old.keys().filter(|name| !files.contains_key(*name));
+        let write = || -> std::io::Result<()> {
+            for name in removed {
+                fs::remove_file(self.page().join(name))?;
+            }
+            for (name, text) in files {
+                let path = self.page().join(name);
+                fs::create_dir_all(path.parent().unwrap_or(&path))?;
+                fs::write(path, text)?;
+            }
+            Ok(())
+        };
+        write().map_err(|error| error.to_string())
     }
 
     /// Configuration in the form of the provider after the changes.
@@ -114,8 +147,8 @@ impl Fixture<'_> {
         Ok(widget)
     }
 
-    /// Saves the page as the application does and returns its text.
-    fn save(&self, widget: &WidgetInstance) -> Result<String, String> {
+    /// Saves the page as the application does and returns the files.
+    fn save(&self, widget: &WidgetInstance) -> Result<Files, String> {
         let page = WorkspacePage {
             id: "main".into(),
             name: "Main".into(),
@@ -141,12 +174,12 @@ impl Fixture<'_> {
         editor
             .save(Some(&project))
             .map_err(|error| error.to_string())?;
-        fs::read_to_string(self.file()?).map_err(|error| error.to_string())
+        self.read()
     }
 
-    /// The widget as opened from a page file.
-    fn open(&self, text: &str) -> Result<WidgetInstance, String> {
-        fs::write(self.file()?, text).map_err(|error| error.to_string())?;
+    /// The widget as opened from its files.
+    fn open(&self, files: &Files) -> Result<WidgetInstance, String> {
+        self.write(files)?;
         let project = load(&self.manifest()).map_err(|error| error.to_string())?;
         let mut widget = project
             .definition
@@ -161,8 +194,43 @@ impl Fixture<'_> {
     }
 }
 
-/// Merges `left` and `right` with Git; `None` is a conflict.
-fn merge(folder: &Path, base: &str, left: &str, right: &str) -> Result<Option<String>, String> {
+/// Merges two sets of files as Git does; `None` is a conflict.
+fn merge(
+    folder: &Path,
+    base: &Files,
+    left: &Files,
+    right: &Files,
+) -> Result<Option<Files>, String> {
+    let names: BTreeSet<_> = base.keys().chain(left.keys()).chain(right.keys()).collect();
+    let mut merged = Files::new();
+    for name in names {
+        let (base, left, right) = (base.get(name), left.get(name), right.get(name));
+        let text = if left == right || right == base {
+            left.cloned()
+        } else if left == base {
+            right.cloned()
+        } else if let (Some(base), Some(left), Some(right)) = (base, left, right) {
+            let Some(text) = merge_file(folder, base, left, right)? else {
+                return Ok(None);
+            };
+            Some(text)
+        } else {
+            // Added twice, or deleted and changed.
+            return Ok(None);
+        };
+        if let Some(text) = text {
+            merged.insert(name.clone(), text);
+        }
+    }
+    Ok(Some(merged))
+}
+
+fn merge_file(
+    folder: &Path,
+    base: &str,
+    left: &str,
+    right: &str,
+) -> Result<Option<String>, String> {
     for (name, text) in [("base", base), ("left", left), ("right", right)] {
         fs::write(folder.join(name), text).map_err(|error| error.to_string())?;
     }
@@ -212,7 +280,7 @@ pub fn run(
             return Err(format!("{} changes nothing", change.object));
         }
         contract.check(&settings(&changed.configuration)?)?;
-        fs::write(fixture.file()?, &base).map_err(|error| error.to_string())?;
+        fixture.write(&base)?;
         let text = fixture.save(&changed)?;
         let personal = contract
             .setting(change.object)

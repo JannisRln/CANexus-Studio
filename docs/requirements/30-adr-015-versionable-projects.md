@@ -37,6 +37,9 @@ canexus/
     engine/
       page.toml                 title, order
       trace-5149205b.toml       one widget: content, default view, default place
+      trace-5149205b/
+        filters/
+          motor-5c1e0b7a.toml   one object of this widget, such as a filter group
       graphics-0b7f4d2e.toml
   layouts/                      optional shared profiles, stage 5
   plugins/<plugin>/<kind>/      one file per plugin object
@@ -45,7 +48,7 @@ canexus/
     pages/engine.toml           differences from the default
 ```
 
-The file name of a widget comes from its kind and ID and stays when the title changes.
+The file name of a widget comes from its kind and ID and stays when the title changes. Objects of a widget are in a folder with the name of its file ([format](../development/DEV-029-modular-page-storage.md#objects-of-a-widget-2026-12-29)).
 
 ## Layout without a tree
 
@@ -187,6 +190,7 @@ Approved by the owner together with this ADR. The first line applies since stage
 | ADR-014, REQ-GIT-001, REQ-GIT-002, REQ-PROJ-011 | A page is a folder with one file per widget; the dock topology is stored as places |
 | REQ-PROJ-005, REQ-GIT-009, REQ-GIT-013 | Personal view and pages may be stored in the project folder if Git ignores them |
 | REQ-UX-023 | The default layout has its own save action; personal layout is no unsaved change |
+| REQ-TRACE-060 | A filter group is a file of its Trace, with an optional channel; which groups are on is personal (stage 5, [DEV-DEC-139](../development/DECISIONS.md)) |
 | REQ-TRACE-068 | Column widths, sorting and active filters are personal with a project default |
 | REQ-PLG-013 | State serialization follows the contract above |
 
@@ -210,4 +214,4 @@ Each stage is usable alone. The state of the work is in [STATUS](../development/
 2. **Personal level:** `canexus/local/`, separate default layout, reset. Largest effect on daily work.
 3. **Page as folder, places instead of the tree:** always opens, docking without conflicts.
 4. **Adaptation** to screen and text size.
-5. **Plugins, profiles, merge driver and project check.** The contract has to be in the public plugin SDK before its first release.
+5. **Objects, plugins, profiles, merge driver and project check.** Objects as files exist since 2026-12-29, first for the filter groups of a Trace. The contract has to be in the public plugin SDK before its first release.

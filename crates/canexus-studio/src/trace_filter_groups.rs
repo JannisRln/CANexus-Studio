@@ -2,8 +2,8 @@
 //! No capture, recording, or transport configuration is modified here.
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dbc_library::{ChannelScope, DbcEntry, DbcSlot},
     j1939_transport::Transfer,
+    trace_filter_files::{self as files, Files, Saved},
     trace_signal_filter::SignalFilter,
 };
 
@@ -45,8 +46,7 @@ impl FilterKind {
 
 /// A DBC interpretation is identified by its resource and configured scope,
 /// not by a display name or process-local import number.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct DbcBinding {
     pub(crate) path: Option<PathBuf>,
     pub(crate) scope: Option<u32>,
@@ -54,8 +54,7 @@ pub(crate) struct DbcBinding {
     pub(crate) signal: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Target {
     pub(crate) id: u32,
     pub(crate) extended: bool,
@@ -196,7 +195,7 @@ impl Target {
 
 /// Parses a hexadecimal identifier: `123`, `0x123`, or `18FEF100x` for an
 /// extended one. Values above 11 bits are always extended.
-fn parse_id(text: &str) -> Option<CanId> {
+pub(crate) fn parse_id(text: &str) -> Option<CanId> {
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -304,25 +303,61 @@ pub(crate) fn suggest(text: &str, slots: &[DbcSlot], limit: usize) -> Vec<String
     names
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+impl Target {
+    /// Order of the rules in a list: by identifier, then by name.
+    fn order(&self) -> impl Ord + '_ {
+        let names = self.dbc.as_ref().map(|dbc| (&dbc.message, &dbc.signal));
+        (self.extended, self.id, names, self.channel)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Rule {
+    /// Identity in this session; a file has none.
     pub(crate) key: u64,
     pub(crate) target: Target,
     /// Empty selects signal presence; otherwise use the existing value grammar.
     pub(crate) condition: String,
 }
 
+impl Rule {
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        if !self.target.valid() {
+            return Err("invalid filter target");
+        }
+        if self.condition.chars().count() > crate::trace_signal_filter::SIGNAL_FILTER_MAX {
+            return Err("the condition is too long");
+        }
+        if !self.target.is_signal() && !self.condition.is_empty() {
+            return Err("only a signal has a condition");
+        }
+        Ok(())
+    }
+}
+
+/// Adds a rule where it belongs by its identifier. Two people who add rules
+/// then usually change different places of the file.
+fn insert(rules: &mut Vec<Rule>, rule: Rule) {
+    let place = rules
+        .iter()
+        .position(|other| other.target.order() > rule.target.order());
+    rules.insert(place.unwrap_or(rules.len()), rule);
+}
+
 /// One named unit with its own Pass and Stop list, switched as a whole.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Group {
+    /// Identity in this session; a file has none.
     pub(crate) key: u64,
+    /// Name of the file without extension. Empty until there is something to
+    /// save.
+    pub(crate) file: String,
     pub(crate) name: String,
+    /// A choice of the person, not a part of the file.
     pub(crate) enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Channel of the rules that do not have another one; `None` for all.
+    pub(crate) channel: Option<u32>,
     pub(crate) pass: Vec<Rule>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) stop: Vec<Rule>,
 }
 
@@ -330,8 +365,10 @@ impl Group {
     fn new(key: u64, enabled: bool) -> Self {
         Self {
             key,
+            file: String::new(),
             name: format!("Filter {key}"),
             enabled,
+            channel: None,
             pass: Vec::new(),
             stop: Vec::new(),
         }
@@ -367,34 +404,62 @@ impl Group {
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The group that a new Trace offers, as long as nobody uses it.
+    fn is_unused(&self) -> bool {
+        let starter = Self::new(1, false);
+        self.file.is_empty()
+            && !self.enabled
+            && self.is_empty()
+            && self.channel.is_none()
+            && self.name == starter.name
+    }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(from = "Saved")]
 pub(crate) struct FilterGroups {
     pub(crate) bypass: bool,
     pub(crate) groups: Vec<Group>,
     next_key: u64,
+    /// Files that are no valid group. They are kept as they are.
+    pub(crate) broken: BTreeMap<String, Broken>,
+    /// Files of groups that are switched on, but are not there: somebody
+    /// deleted them, or another branch does not have them.
+    pub(crate) missing: BTreeSet<String>,
     /// Saved groups could not be read and were replaced by the starter group.
-    #[serde(skip)]
     pub(crate) unreadable: bool,
 }
 
+/// A file that is no valid group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Broken {
+    content: serde_json::Value,
+    pub(crate) reason: String,
+    pub(crate) enabled: bool,
+}
+
+impl Serialize for FilterGroups {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Saved::from(self).serialize(serializer)
+    }
+}
+
 /// Reads saved groups without failing the whole Trace view: groups in another
-/// format, such as the former single-type ones, are dropped and reported.
+/// format are dropped and reported.
 pub(crate) fn deserialize_or_starter<'de, D>(deserializer: D) -> Result<FilterGroups, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Saved {
+    enum Known {
         Groups(FilterGroups),
         Unreadable(serde::de::IgnoredAny),
     }
-    Ok(match Saved::deserialize(deserializer)? {
-        Saved::Groups(groups) => groups,
-        Saved::Unreadable(_) => FilterGroups {
+    Ok(match Known::deserialize(deserializer)? {
+        Known::Groups(groups) => groups,
+        Known::Unreadable(_) => FilterGroups {
             unreadable: true,
             ..FilterGroups::starter()
         },
@@ -411,8 +476,177 @@ impl FilterGroups {
         }
     }
 
+    /// The choice of a person, still without the groups.
+    pub(crate) fn chosen(bypass: bool, missing: BTreeSet<String>) -> Self {
+        Self {
+            bypass,
+            missing,
+            ..Self::default()
+        }
+    }
+
+    /// Whether there is nothing to save.
     pub(crate) fn is_starter(&self) -> bool {
-        *self == Self::starter()
+        !self.bypass
+            && !self.unreadable
+            && self.broken.is_empty()
+            && self.missing.is_empty()
+            && self.groups.iter().all(Group::is_unused)
+    }
+
+    /// Takes the groups out as files; what is left is the choice of the
+    /// person which of them are switched on. `stored` gives the path of a
+    /// database in a file.
+    pub(crate) fn take_files(
+        &mut self,
+        stored: &dyn Fn(&Path) -> Result<PathBuf, String>,
+    ) -> Result<Files, String> {
+        self.settle();
+        let mut files = Files::new();
+        for group in self.groups.drain(..).filter(|group| !group.is_unused()) {
+            files.insert(group.file.clone(), files::write(&group, stored)?);
+            if group.enabled {
+                self.missing.insert(group.file);
+            }
+        }
+        for (file, broken) in std::mem::take(&mut self.broken) {
+            if broken.enabled {
+                self.missing.insert(file.clone());
+            }
+            files.insert(file, broken.content);
+        }
+        self.next_key = 0;
+        Ok(files)
+    }
+
+    /// The opposite of [`Self::take_files`]. No file makes the others
+    /// unusable. `opened` gives the absolute path of a database.
+    pub(crate) fn put_files(
+        &mut self,
+        files: Files,
+        opened: &dyn Fn(&Path) -> Result<PathBuf, String>,
+    ) {
+        self.groups.retain(|group| !group.is_unused());
+        for (file, content) in files {
+            let enabled = self.missing.remove(&file);
+            match files::read(&file, &content, opened) {
+                Ok(group) => self.groups.push(Group { enabled, ..group }),
+                Err(reason) => {
+                    let broken = Broken {
+                        content,
+                        reason,
+                        enabled,
+                    };
+                    self.broken.insert(file, broken);
+                }
+            }
+        }
+        self.groups
+            .sort_by_cached_key(|group| (group.name.to_lowercase(), group.file.clone()));
+        self.next_key = 0;
+        for group in &mut self.groups {
+            self.next_key += 1;
+            group.key = self.next_key;
+            for rule in group.pass.iter_mut().chain(&mut group.stop) {
+                self.next_key += 1;
+                rule.key = self.next_key;
+            }
+        }
+        if self.groups.is_empty() && self.broken.is_empty() {
+            self.groups = Self::starter().groups;
+            self.next_key = 1;
+        }
+    }
+
+    fn file_names(&self) -> BTreeSet<String> {
+        let files = self.groups.iter().map(|group| &group.file);
+        files.chain(self.broken.keys()).cloned().collect()
+    }
+
+    /// Gives each group that has something to save a file.
+    pub(crate) fn settle(&mut self) {
+        while let Some(index) = self
+            .groups
+            .iter()
+            .position(|group| group.file.is_empty() && !group.is_unused())
+        {
+            let name = files::new_name(&self.groups[index].name, &self.file_names());
+            self.groups[index].file = name;
+        }
+    }
+
+    /// A file with an automatic name follows the first name that the user
+    /// gives the group. Later the file keeps its name, because others may have
+    /// switched it on or changed it on their branch.
+    pub(crate) fn renamed(&mut self, key: u64) {
+        let taken = self.file_names();
+        if let Some(group) = self.groups.iter_mut().find(|group| group.key == key) {
+            let file = files::new_name(&group.name, &taken);
+            if files::automatic_name(&group.file) && !files::automatic_name(&file) {
+                group.file = file;
+            }
+        }
+    }
+
+    /// Uses a group for another channel. Rules for a channel of their own
+    /// keep it. A rule of a database takes the one of the same file that is
+    /// assigned to the new channel.
+    pub(crate) fn set_channel(&mut self, key: u64, channel: Option<u32>, slots: &[DbcSlot]) {
+        let Some(group) = self.groups.iter_mut().find(|group| group.key == key) else {
+            return;
+        };
+        let old = std::mem::replace(&mut group.channel, channel);
+        for rule in group.all_rules_mut() {
+            let target = &mut rule.target;
+            if target.channel != old {
+                continue;
+            }
+            target.channel = channel;
+            if let Some(binding) = &mut target.dbc {
+                let assigned = |wanted: Option<u32>| {
+                    slots.iter().any(|slot| {
+                        scope(slot) == wanted && path(slot).ok().as_ref() == Some(&binding.path)
+                    })
+                };
+                binding.scope = if assigned(channel) || !assigned(None) {
+                    channel
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    /// Adds a copy of a group of another Trace, switched on: the user has
+    /// just asked for it.
+    pub(crate) fn paste(&mut self, group: &Group) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        next.add_copy(group.clone(), group.name.clone(), true)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn add_copy(
+        &mut self,
+        mut copy: Group,
+        name: String,
+        enabled: bool,
+    ) -> Result<(), &'static str> {
+        if self.groups.len() >= MAX_GROUPS || self.rule_count() + copy.len() > MAX_RULES {
+            return Err("Filter limit reached");
+        }
+        copy.key = self.key()?;
+        copy.name = name;
+        copy.enabled = enabled;
+        copy.file.clear();
+        for rule in copy.all_rules_mut() {
+            rule.key = self.key()?;
+        }
+        // The empty group of a new Trace makes room.
+        self.groups.retain(|group| !group.is_unused());
+        self.groups.push(copy);
+        self.settle();
+        self.validate()
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -434,12 +668,10 @@ impl FilterGroups {
         }
     }
 
+    /// Checks what an edit can make wrong. Limits are checked where something
+    /// is added: merged branches may have more and still open.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        if self.groups.len() > MAX_GROUPS {
-            return Err("Too many Trace filter groups");
-        }
         let mut keys = HashSet::new();
-        let mut rule_count = 0;
         for group in &self.groups {
             if group.key == 0
                 || group.key > self.next_key
@@ -450,17 +682,12 @@ impl FilterGroups {
                 return Err("Invalid Trace filter group");
             }
             for rule in group.all_rules() {
-                rule_count += 1;
-                if rule_count > MAX_RULES
-                    || rule.key == 0
+                if rule.key == 0
                     || rule.key > self.next_key
                     || !keys.insert(rule.key)
-                    || !rule.target.valid()
-                    || rule.condition.chars().count()
-                        > crate::trace_signal_filter::SIGNAL_FILTER_MAX
-                    || (!rule.target.is_signal() && !rule.condition.is_empty())
+                    || rule.check().is_err()
                 {
-                    return Err("Invalid or excessive Trace filter rules");
+                    return Err("Invalid Trace filter rules");
                 }
             }
         }
@@ -535,31 +762,17 @@ impl FilterGroups {
     }
 
     pub(crate) fn duplicate_group(&mut self, key: u64) -> Result<(), &'static str> {
-        let mut copy = self
+        let copy = self
             .groups
             .iter()
             .find(|group| group.key == key)
             .cloned()
             .ok_or("Filter group no longer exists")?;
-        if self.groups.len() >= MAX_GROUPS || self.rule_count() + copy.len() > MAX_RULES {
-            return Err("Filter limit reached");
-        }
+        let suffix = " (copy)";
+        let mut name: String = copy.name.chars().take(MAX_NAME - suffix.len()).collect();
+        name.push_str(suffix);
         let mut next = self.clone();
-        copy.key = next.key()?;
-        let suffix = format!(" (copy {})", copy.key);
-        copy.name = format!(
-            "{}{suffix}",
-            copy.name
-                .chars()
-                .take(MAX_NAME - suffix.len())
-                .collect::<String>()
-        );
-        copy.enabled = false;
-        for rule in copy.all_rules_mut() {
-            rule.key = next.key()?;
-        }
-        next.groups.push(copy);
-        next.validate()?;
+        next.add_copy(copy, name, false)?;
         *self = next;
         Ok(())
     }
@@ -580,14 +793,26 @@ impl FilterGroups {
             .iter()
             .position(|group| group.key == destination)
             .ok_or("Filter group no longer exists")?;
+        let group = &mut next.groups[index];
+        if group.is_empty() && group.channel.is_none() {
+            // A Trace usually shows one channel: the group is for that one.
+            let mut channels = targets.iter().map(|target| target.channel);
+            let first = channels.next().flatten();
+            if channels.all(|channel| channel == first) {
+                group.channel = first;
+            }
+        }
         for target in targets {
+            let mut target = target.clone();
+            // A typed name or ID has no channel of its own.
+            target.channel = target.channel.or(next.groups[index].channel);
             if !target.valid() {
                 return Err("Incompatible filter target");
             }
             if next.groups[index]
                 .rules(kind)
                 .iter()
-                .any(|rule| rule.target == *target && rule.condition.is_empty())
+                .any(|rule| rule.target == target && rule.condition.is_empty())
             {
                 continue;
             }
@@ -595,12 +820,14 @@ impl FilterGroups {
                 return Err("Filter rule limit reached");
             }
             let key = next.key()?;
-            next.groups[index].rules_mut(kind).push(Rule {
+            let rule = Rule {
                 key,
-                target: target.clone(),
+                target,
                 condition: String::new(),
-            });
+            };
+            insert(next.groups[index].rules_mut(kind), rule);
         }
+        next.settle();
         next.validate()?;
         *self = next;
         Ok(())
@@ -654,9 +881,10 @@ impl FilterGroups {
             if !rules.iter().any(|existing| {
                 existing.target == rule.target && existing.condition == rule.condition
             }) {
-                rules.push(rule);
+                insert(rules, rule);
             }
         }
+        next.settle();
         next.validate()?;
         *self = next;
         Ok(())
@@ -700,6 +928,15 @@ impl FilterGroups {
         let mut compiled = Compiled::default();
         if self.bypass {
             return Ok(compiled);
+        }
+        if let Some((file, broken)) = self.broken.iter().find(|(_, broken)| broken.enabled) {
+            return Err(format!("{file}.toml: {}", broken.reason));
+        }
+        let enabled = self.groups.iter().filter(|group| group.enabled);
+        if enabled.map(Group::len).sum::<usize>() > MAX_RULES {
+            return Err(format!(
+                "more than {MAX_RULES} filter rules are switched on"
+            ));
         }
         for group in self.groups.iter().filter(|group| group.enabled) {
             for (list, rules) in [
@@ -881,6 +1118,186 @@ mod tests {
     use super::*;
     use crate::trace_projection::test_event;
     use canexus_core::event::ChannelId;
+
+    fn reopened(groups: &FilterGroups) -> FilterGroups {
+        serde_json::from_str(&serde_json::to_string(groups).unwrap()).unwrap()
+    }
+
+    /// Without the keys, which belong to a session.
+    fn content(groups: &FilterGroups) -> serde_json::Value {
+        serde_json::to_value(groups).unwrap()
+    }
+
+    fn plain(id: u32) -> Target {
+        Target {
+            id,
+            extended: false,
+            channel: None,
+            dbc: None,
+        }
+    }
+
+    fn ids(rules: &[Rule]) -> Vec<u32> {
+        rules.iter().map(|rule| rule.target.id).collect()
+    }
+
+    fn same(path: &Path) -> Result<PathBuf, String> {
+        Ok(path.to_owned())
+    }
+
+    #[test]
+    fn rules_are_sorted_and_take_the_channel_of_their_group() {
+        let mut groups = FilterGroups::starter();
+        let on = |id, channel| Target {
+            channel: Some(channel),
+            ..plain(id)
+        };
+        // The first rule of a new group decides on the channel.
+        groups
+            .add_targets(1, FilterKind::Pass, &[on(0x300, 1)])
+            .unwrap();
+        assert_eq!(groups.groups[0].channel, Some(1));
+        groups
+            .add_targets(1, FilterKind::Pass, &[plain(0x100), on(0x200, 0)])
+            .unwrap();
+        let group = &groups.groups[0];
+        assert_eq!(ids(&group.pass), [0x100, 0x200, 0x300]);
+        let channels = |groups: &FilterGroups| -> Vec<_> {
+            let rules = groups.groups[0].pass.iter();
+            rules.map(|rule| rule.target.channel).collect()
+        };
+        assert_eq!(channels(&groups), [Some(1), Some(0), Some(1)]);
+        // Rules of another channel keep it.
+        groups.set_channel(1, Some(2), &[]);
+        assert_eq!(channels(&groups), [Some(2), Some(0), Some(2)]);
+        assert_eq!(content(&reopened(&groups)), content(&groups));
+    }
+
+    #[test]
+    fn another_channel_uses_the_database_assigned_to_it() {
+        use crate::dbc_library::{import_text, DEMO_DBC};
+        use canexus_core::dbc::DbcSourceId;
+
+        let path = std::env::temp_dir().join("a.dbc");
+        let entry =
+            import_text(DbcSourceId::new(1), "a".into(), Some(path), DEMO_DBC, false).unwrap();
+        let entry = Arc::new(entry);
+        let slot = |scope| DbcSlot {
+            entry: Arc::clone(&entry),
+            scope,
+            enabled: true,
+        };
+        let one = [
+            slot(ChannelScope::Channel(0)),
+            slot(ChannelScope::Channel(1)),
+        ];
+        let id = entry.messages[0].can_id;
+        let target = Target::from_dbc(&one[0], id, None, None).unwrap();
+        let mut groups = FilterGroups::starter();
+        groups.add_targets(1, FilterKind::Pass, &[target]).unwrap();
+        groups.groups[0].enabled = true;
+        let scope =
+            |groups: &FilterGroups| groups.groups[0].pass[0].target.dbc.clone().unwrap().scope;
+        groups.set_channel(1, Some(1), &one);
+        assert_eq!(scope(&groups), Some(1));
+        assert!(groups.compile(&one).is_ok());
+        // Where the file is assigned to all channels, that assignment counts.
+        let all = [slot(ChannelScope::All)];
+        groups.set_channel(1, Some(0), &all);
+        assert_eq!(scope(&groups), None);
+        assert!(groups.compile(&all).is_ok());
+        // Without any assignment the group says so.
+        groups.set_channel(1, Some(3), &one);
+        assert!(groups.compile(&one).is_err());
+    }
+
+    #[test]
+    fn a_file_keeps_its_name_after_the_first_real_name() {
+        let mut groups = FilterGroups::starter();
+        assert!(groups.groups[0].file.is_empty());
+        assert_eq!(serde_json::to_string(&groups).unwrap(), "{}");
+        groups
+            .add_targets(1, FilterKind::Pass, &[plain(1)])
+            .unwrap();
+        assert!(groups.groups[0].file.starts_with("filter-1-"));
+        groups.groups[0].name = "Motor".into();
+        groups.renamed(1);
+        let file = groups.groups[0].file.clone();
+        assert!(file.starts_with("motor-"), "{file}");
+        groups.groups[0].name = "Getriebe".into();
+        groups.renamed(1);
+        assert_eq!(groups.groups[0].file, file);
+    }
+
+    #[test]
+    fn a_pasted_group_is_independent_and_replaces_the_unused_one() {
+        let mut one = FilterGroups::starter();
+        one.add_targets(1, FilterKind::Stop, &[plain(1), plain(2)])
+            .unwrap();
+        one.groups[0].name = "Motor".into();
+        let mut two = FilterGroups::starter();
+        two.paste(&one.groups[0]).unwrap();
+        two.paste(&one.groups[0]).unwrap();
+        assert_eq!(two.groups.len(), 2);
+        assert!(two.validate().is_ok());
+        assert!(two.groups.iter().all(|group| group.enabled
+            && group.name == "Motor"
+            && ids(&group.stop) == [1, 2]
+            && group.file != one.groups[0].file));
+        assert_ne!(two.groups[0].file, two.groups[1].file);
+    }
+
+    /// REQ-GIT-017: whatever others did to the files, the Trace opens.
+    #[test]
+    fn missing_and_broken_files_are_shown_and_kept() {
+        use serde_json::json;
+        let file = |name: &str| json!({"name": name, "pass": [{"id": "0x1"}], "stop": []});
+        let chosen = ["b", "gone", "bad"].map(str::to_owned);
+        let mut groups = FilterGroups::chosen(false, chosen.into());
+        let files: Files = [
+            ("a", file("Zeta")),
+            ("b", file("alpha")),
+            ("bad", json!({"name": 1})),
+        ]
+        .map(|(name, file)| (name.to_owned(), file))
+        .into();
+        groups.put_files(files.clone(), &same);
+        let shown: Vec<_> = groups
+            .groups
+            .iter()
+            .map(|group| (group.name.as_str(), group.enabled))
+            .collect();
+        assert_eq!(shown, [("alpha", true), ("Zeta", false)]);
+        assert_eq!(groups.missing, BTreeSet::from(["gone".to_owned()]));
+        // An unreadable group that is switched on never widens the view.
+        assert!(groups.compile(&[]).err().unwrap().contains("bad.toml"));
+        assert_eq!(content(&reopened(&groups)), content(&groups));
+        groups.broken.get_mut("bad").unwrap().enabled = false;
+        assert!(groups.compile(&[]).is_ok());
+        assert_eq!(groups.take_files(&same).unwrap(), files);
+        let left = ["b", "gone"].map(str::to_owned);
+        assert_eq!(groups.missing, BTreeSet::from(left));
+    }
+
+    #[test]
+    fn more_rules_than_one_person_may_add_still_open() {
+        use serde_json::json;
+        let rules: Vec<_> = (0..100)
+            .map(|id| json!({"id": format!("0x{id:X}")}))
+            .collect();
+        let files: Files = (0..40)
+            .map(|index| (format!("g{index}"), json!({"name": "G", "stop": rules})))
+            .collect();
+        let mut groups = FilterGroups::default();
+        groups.put_files(files, &same);
+        assert_eq!(groups.groups.len(), 40);
+        assert!(groups.validate().is_ok() && groups.compile(&[]).is_ok());
+        groups.groups[0].enabled = true;
+        assert!(groups.compile(&[]).is_ok());
+        groups.groups[1].enabled = true;
+        assert!(groups.compile(&[]).is_err());
+        assert!(groups.add_group().is_err());
+    }
 
     #[test]
     fn starter_pass_filter_does_not_filter_until_enabled() {
@@ -1077,11 +1494,7 @@ mod tests {
         assert!(!groups.groups[2].enabled);
         assert_ne!(groups.groups[2].pass[0].key, keys[0]);
         assert_ne!(groups.groups[2].stop[0].key, keys[1]);
-        let encoded = serde_json::to_string(&groups).unwrap();
-        assert_eq!(
-            serde_json::from_str::<FilterGroups>(&encoded).unwrap(),
-            groups
-        );
+        assert_eq!(content(&reopened(&groups)), content(&groups));
     }
 
     #[test]

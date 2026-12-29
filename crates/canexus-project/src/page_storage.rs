@@ -1,8 +1,9 @@
 //! Project pages as folders with one file per widget (ADR-014, ADR-015).
 //!
 //! `<root>/<page>/page.toml` holds the title and order of a page, every other
-//! TOML file in the folder one widget with its place. Any set of valid files
-//! is a workspace: contradictions between files have a fixed result and are
+//! TOML file in the folder one widget with its place. Named objects of a
+//! widget are files in a folder that has the name of the widget file, see
+//! [`crate::widget_objects`]. Any set of valid files is a workspace: contradictions between files have a fixed result and are
 //! reported instead of refusing the project.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,15 +15,16 @@ use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item};
 
 use crate::places::{self, first, Place, Places, Side};
+use crate::widget_objects::Objects;
 use crate::workspace::{
     parse_page, parse_widget, same_layout, valid_page_name, write_page_toml, write_widget_toml,
     PageHead, MAX_TOTAL_CONFIG_BYTES,
 };
 use crate::{
-    input, read_project_text, Diagnostic, DiagnosticCode, LoadError, ProjectFileAction,
-    ProjectFileOutcome, ProjectInstance, Severity, WidgetInstance, WorkspaceDefinition,
-    WorkspacePage, WorkspaceSaveError, WorkspaceSaveOutcome, MAX_PROJECT_FILE_BYTES,
-    MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+    input, read_project_text, widget_objects, widget_payload, Diagnostic, DiagnosticCode,
+    LoadError, ProjectFileAction, ProjectFileOutcome, ProjectInstance, Severity, WidgetInstance,
+    WorkspaceDefinition, WorkspacePage, WorkspaceSaveError, WorkspaceSaveOutcome,
+    MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
 
 const MAX_DIRECTORY_ENTRIES: usize = 1024;
@@ -104,7 +106,8 @@ fn table(path: &Path, text: &str) -> Result<Table, LoadError> {
         .map_err(|error: toml::de::Error| invalid(path, error))
 }
 
-/// A file by the folder of its page and its name without extension.
+/// A file by the folder of its page and its name without extension. The name
+/// of an object is `<widget file>/<collection>/<object>`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Key {
     page: String,
@@ -119,8 +122,29 @@ impl Key {
         }
     }
 
+    fn object(page: &str, widget: &str, name: &str) -> Self {
+        Self {
+            page: page.to_owned(),
+            file: format!("{widget}/{name}"),
+        }
+    }
+
+    /// The widget file and the name of an object.
+    fn owner(&self) -> Option<(&str, &str)> {
+        self.file.split_once('/')
+    }
+
     fn path(&self) -> PathBuf {
         PathBuf::from(format!("{self}.toml"))
+    }
+
+    /// Folders of the file below the root of the pages, innermost first.
+    fn folders(&self) -> impl Iterator<Item = String> {
+        let path = self.to_string();
+        let ends: Vec<usize> = path.match_indices('/').map(|(index, _)| index).collect();
+        ends.into_iter()
+            .rev()
+            .map(move |end| path[..end].to_owned())
     }
 }
 
@@ -130,10 +154,12 @@ impl std::fmt::Display for Key {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Content {
     Page(PageHead),
+    /// Without the objects, which have files of their own.
     Widget(WidgetInstance, Place),
+    Object(Table),
 }
 
 impl Content {
@@ -141,11 +167,12 @@ impl Content {
         match self {
             Self::Page(head) => write_page_toml(head),
             Self::Widget(widget, place) => write_widget_toml(widget, place),
+            Self::Object(object) => widget_objects::text(object),
         }
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PageFile {
     root: String,
     content: Content,
@@ -156,14 +183,21 @@ impl PageFile {
     fn head(&self) -> Option<&PageHead> {
         match &self.content {
             Content::Page(head) => Some(head),
-            Content::Widget(..) => None,
+            Content::Widget(..) | Content::Object(_) => None,
         }
     }
 
     fn widget(&self) -> Option<(&WidgetInstance, &Place)> {
         match &self.content {
             Content::Widget(widget, place) => Some((widget, place)),
-            Content::Page(_) => None,
+            Content::Page(_) | Content::Object(_) => None,
+        }
+    }
+
+    fn object(&self) -> Option<&Table> {
+        match &self.content {
+            Content::Object(object) => Some(object),
+            Content::Page(_) | Content::Widget(..) => None,
         }
     }
 }
@@ -187,6 +221,11 @@ fn decode(key: &Key, path: &Path, text: &str) -> Result<Content, LoadError> {
 }
 
 fn decode_table(key: &Key, path: &Path, table: &Table) -> Result<Content, LoadError> {
+    if key.owner().is_some() {
+        return widget_objects::parse(table)
+            .map(Content::Object)
+            .map_err(|error| invalid(path, error));
+    }
     let mut page = empty_page(&key.page, &key.page);
     let content = if key.file == PAGE {
         let head = parse_page(table).map_err(|error| invalid(path, error))?;
@@ -205,13 +244,13 @@ fn decode_table(key: &Key, path: &Path, table: &Table) -> Result<Content, LoadEr
     Ok(content)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PendingSave {
     submitted: Option<WorkspaceDefinition>,
     files: BTreeMap<Key, PageFile>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PageStore {
     roots: Vec<String>,
     files: BTreeMap<Key, PageFile>,
@@ -264,6 +303,44 @@ fn names(dir: &Path) -> Result<Vec<String>, LoadError> {
     }
     names.sort_unstable();
     Ok(names)
+}
+
+/// The real folders in a page folder that may hold the objects of a widget,
+/// with the names of their TOML files: `<widget file>/<collection>/<object>`.
+/// The second list has the files whose name is not possible on every system.
+fn object_names(folder: &Path) -> Result<(Vec<String>, Vec<String>), LoadError> {
+    let folders = |dir: &Path| -> Result<Vec<String>, LoadError> {
+        let mut found = Vec::new();
+        for name in names(dir)? {
+            let path = dir.join(&name);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+            if metadata.is_dir() && !input::is_link(&metadata) && !name.starts_with('.') {
+                found.push(name);
+            }
+        }
+        Ok(found)
+    };
+    let (mut objects, mut unusable) = (Vec::new(), Vec::new());
+    for widget in folders(folder)? {
+        for collection in folders(&folder.join(&widget))? {
+            let dir = folder.join(&widget).join(&collection);
+            for name in names(&dir)? {
+                let Some(name) = name.strip_suffix(".toml") else {
+                    continue;
+                };
+                let path = format!("{widget}/{collection}/{name}");
+                if widget_objects::valid_name(&collection) && widget_objects::valid_name(name) {
+                    objects.push(path);
+                } else {
+                    unusable.push(path);
+                }
+                if objects.len() + unusable.len() > MAX_DIRECTORY_ENTRIES {
+                    return Err(invalid(folder, "page directory entry limit exceeded"));
+                }
+            }
+        }
+    }
+    Ok((objects, unusable))
 }
 
 /// A readable, lasting file name for a widget.
@@ -341,14 +418,24 @@ impl PageStore {
                     }
                     continue;
                 }
-                let files: Vec<String> = names(&folder)?
+                let mut files: Vec<String> = names(&folder)?
                     .iter()
                     .filter_map(|name| name.strip_suffix(".toml"))
                     .map(str::to_owned)
                     .collect();
+                let (objects, unusable) = object_names(&folder)?;
                 if files.is_empty() {
+                    if !objects.is_empty() {
+                        store.ignored.push(unused(
+                            shown,
+                            "This folder is not used: its page was deleted, only files of its \
+                             widgets are left"
+                                .into(),
+                        ));
+                    }
                     continue;
                 }
+                files.extend(objects);
                 let reason = if !valid_page_name(&page) {
                     Some("the folder name is no valid page name")
                 } else if store.files.keys().any(|key| key.page == page) && !pages.contains(&page) {
@@ -363,6 +450,12 @@ impl PageStore {
                     continue;
                 }
                 pages.insert(page.clone());
+                for name in unusable {
+                    store.ignored.push(unused(
+                        format!("{root}/{page}/{name}.toml"),
+                        "This file is not used: its name is not possible on every system".into(),
+                    ));
+                }
                 for file in files {
                     let key = Key {
                         page: page.clone(),
@@ -407,7 +500,7 @@ impl PageStore {
     fn view(&self) -> Result<View, LoadError> {
         let mut view = View::default();
         let mut pages: Vec<WorkspacePage> = Vec::new();
-        let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut owner: BTreeMap<String, &str> = BTreeMap::new();
         let mut bytes = 0;
         for (id, head, files) in self.pages() {
             let root = files.first().map(|(_, file)| file.root.as_str());
@@ -435,12 +528,36 @@ impl PageStore {
                 ));
             }
             let mut places = Places::new();
+            let mut objects: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+            for (key, file) in &files {
+                if let (Some((widget, name)), Some(object)) = (key.owner(), file.object()) {
+                    let entry = objects.entry(widget).or_default();
+                    entry.push((*key, name, object));
+                }
+            }
             for (key, file) in files {
                 let Some((widget, place)) = file.widget() else {
                     continue;
                 };
                 let path = format!("{folder}/{}.toml", key.file);
-                let reason = if let Some(other) = owner.get(widget.id.as_str()) {
+                let own = objects.remove(key.file.as_str()).unwrap_or_default();
+                let entries = own.iter().map(|(_, name, object)| (*name, *object));
+                let joined = widget_objects::join(&widget.configuration, entries);
+                let mut widget = widget.clone();
+                if let Some(configuration) = joined {
+                    widget.configuration = configuration;
+                } else {
+                    view.hidden
+                        .extend(own.iter().map(|(key, ..)| (*key).clone()));
+                    view.problems.push(unused(
+                        format!("{folder}/{}", key.file),
+                        format!(
+                            "The files in this folder are not used: widget \"{}\" has no objects",
+                            widget.title
+                        ),
+                    ));
+                }
+                let reason = if let Some(other) = owner.get(&widget.id) {
                     format!("the same widget is on page {other}")
                 } else if owner.len() == MAX_WORKSPACE_WIDGETS
                     || bytes + widget.configuration.len() > MAX_TOTAL_CONFIG_BYTES
@@ -448,16 +565,26 @@ impl PageStore {
                     view.full = true;
                     "the project has too many widgets".into()
                 } else {
-                    owner.insert(&widget.id, id);
+                    owner.insert(widget.id.clone(), id);
                     bytes += widget.configuration.len();
-                    page.widgets.push(widget.clone());
                     places.insert(widget.id.clone(), place.clone());
+                    page.widgets.push(widget);
                     continue;
                 };
                 view.hidden.insert(key.clone());
+                view.hidden
+                    .extend(own.iter().map(|(key, ..)| (*key).clone()));
                 view.problems.push(unused(
                     path,
                     format!("Widget \"{}\" is not shown: {reason}", widget.title),
+                ));
+            }
+            for (widget, own) in objects {
+                view.hidden
+                    .extend(own.into_iter().map(|(key, ..)| key.clone()));
+                view.problems.push(unused(
+                    format!("{folder}/{widget}"),
+                    format!("The files in this folder are not used: there is no {widget}.toml"),
                 ));
             }
             let moved = arrange(&mut page, &places);
@@ -571,10 +698,12 @@ impl PageStore {
             // Contradictions that Git may leave are refused here, because the
             // person who saves can still decide.
             let (merged, known) = (candidate.view()?, current.view()?);
-            if merged.hidden.difference(&known.hidden).next().is_some() {
-                return Err(WorkspaceSaveError::Edit(
-                    "a widget was moved to another page or added twice".into(),
-                ));
+            if let Some(key) = merged.hidden.difference(&known.hidden).next() {
+                return Err(WorkspaceSaveError::Edit(if key.owner().is_some() {
+                    format!("{key}.toml belongs to a widget that was deleted or moved")
+                } else {
+                    "a widget was moved to another page or added twice".into()
+                }));
             }
             if let Some(page) = merged.headless.difference(&known.headless).next() {
                 return Err(WorkspaceSaveError::Edit(format!(
@@ -631,7 +760,7 @@ impl PageStore {
                 .or(previous)
                 .ok_or(WorkspaceSaveError::Conflict)?
                 .root;
-            let folder = format!("{root}/{}", key.page);
+            let folders: Vec<String> = key.folders().map(|path| format!("{root}/{path}")).collect();
             let action = if next.is_none() {
                 ProjectFileAction::Removed
             } else if previous.is_none() {
@@ -641,7 +770,7 @@ impl PageStore {
             };
             let result = publish(
                 project,
-                &folder,
+                &folders[0],
                 &directory.join(root).join(key.path()),
                 previous.map(|file| file.text.as_str()),
                 next.as_ref().map(|file| file.text.as_str()),
@@ -663,8 +792,12 @@ impl PageStore {
                 )));
             }
             if next.is_none() {
-                // Only an empty folder can be removed.
-                let _ = fs::remove_dir(directory.join(&folder));
+                // Only empty folders can be removed.
+                for folder in &folders {
+                    if fs::remove_dir(directory.join(folder)).is_err() {
+                        break;
+                    }
+                }
             }
             published.push(key.to_string());
             if let Some(file) = next {
@@ -684,13 +817,18 @@ impl PageStore {
 
     /// New files come before deleted ones: after an interruption something can
     /// be there twice, but nothing is lost. A page file is the first and last
-    /// one of its page.
+    /// one of its page, a widget file the first and last one of its objects.
     fn publication_order(&self, candidate: &Self) -> Vec<Key> {
         let keys: BTreeSet<_> = self.files.keys().chain(candidate.files.keys()).collect();
         let mut keys: Vec<_> = keys.into_iter().cloned().collect();
         keys.sort_by_key(|key| {
             let deleted = !candidate.files.contains_key(key);
-            (deleted, (key.file == PAGE) == deleted)
+            let level = if key.file == PAGE {
+                0
+            } else {
+                key.file.matches('/').count() as i8 + 1
+            };
+            (deleted, if deleted { -level } else { level })
         });
         keys
     }
@@ -829,14 +967,43 @@ impl PageStore {
                     page: page.id.clone(),
                     file,
                 };
-                let content = Content::Widget(widget.clone(), place);
+                let mut widget = widget.clone();
+                let objects = widget_objects::split(&widget.configuration).map_err(|error| {
+                    WorkspaceSaveError::Edit(format!("{}: {error}", widget.title))
+                })?;
+                if let Some((base, objects)) = objects {
+                    // The text of the settings stays if only objects changed.
+                    let old = saved.and_then(|(_, file)| file.widget());
+                    widget.configuration = old
+                        .map(|(old, _)| &old.configuration)
+                        .filter(|old| widget_payload::same(old, &base))
+                        .cloned()
+                        .unwrap_or(base);
+                    for (name, object) in objects {
+                        let saved = saved.and_then(|(old, _)| {
+                            self.files.get(&Key::object(&old.page, &old.file, &name))
+                        });
+                        let key = Key::object(&page.id, &key.file, &name);
+                        candidate.put(key, root, Content::Object(object), saved)?;
+                    }
+                }
+                let content = Content::Widget(widget, place);
                 candidate.put(key, root, content, saved.map(|(_, file)| file))?;
             }
         }
-        // A second file of a widget stays until somebody decides.
+        // A second file of a widget and files without a widget stay until
+        // somebody decides.
         for key in &view.hidden {
             let file = &self.files[key];
-            let kept = file.widget().is_some_and(|(widget, _)| {
+            let widget = key.owner().map_or_else(
+                || Some(file),
+                |(widget, _)| {
+                    let page = key.page.clone();
+                    let file = widget.to_owned();
+                    self.files.get(&Key { page, file })
+                },
+            );
+            let kept = widget.and_then(PageFile::widget).is_none_or(|(widget, _)| {
                 let used = |page: &WorkspacePage| page.widgets.iter().any(|w| w.id == widget.id);
                 desired.pages().iter().any(used)
             });
@@ -849,7 +1016,7 @@ impl PageStore {
         }
         candidate.validate()?;
         let shown = candidate.view()?.model;
-        if !shown.is_some_and(|shown| shown.same_portable_layout(desired)) {
+        if !shown.is_some_and(|shown| same_content(&shown, desired)) {
             return Err(WorkspaceSaveError::Edit(
                 "the pages cannot be represented in files".into(),
             ));
@@ -908,6 +1075,30 @@ impl PageStore {
         }
         Ok(())
     }
+}
+
+/// Whether both have the same content in files, whatever the form of the
+/// settings.
+fn same_content(a: &WorkspaceDefinition, b: &WorkspaceDefinition) -> bool {
+    let settings = |workspace: &WorkspaceDefinition| {
+        let mut pages = workspace.pages().to_vec();
+        let mut settings = BTreeMap::new();
+        for widget in pages.iter_mut().flat_map(|page| &mut page.widgets) {
+            let split = widget_objects::split(&widget.configuration).ok().flatten();
+            let base = std::mem::take(&mut widget.configuration);
+            settings.insert(widget.id.clone(), split.unwrap_or((base, Objects::new())));
+        }
+        let plain = workspace.replace_layout(workspace.active_page().to_owned(), pages);
+        plain.ok().map(|plain| (plain, settings))
+    };
+    let (Some((a, left)), Some((b, right))) = (settings(a), settings(b)) else {
+        return false;
+    };
+    a.same_portable_layout(&b)
+        && left.len() == right.len()
+        && left.iter().zip(&right).all(|((a, left), (b, right))| {
+            a == b && left.1 == right.1 && widget_payload::same(&left.0, &right.0)
+        })
 }
 
 /// Arranges the page by its places; returns the titles of the widgets whose
@@ -1422,6 +1613,16 @@ pub(crate) fn patch_table(
                     continue;
                 }
             }
+            if let (Some(a), Some(b), Some(old), Some(new)) = (
+                before.get(key).and_then(Value::as_array),
+                value.as_array(),
+                existing.as_array_mut(),
+                item.as_array(),
+            ) {
+                if patch_lines(old, new, a, b) {
+                    continue;
+                }
+            }
             let mut updated: Item = item.clone();
             if let (Some(old), Some(new)) = (existing.as_value(), updated.as_value_mut()) {
                 *new.decor_mut() = old.decor().clone();
@@ -1431,6 +1632,40 @@ pub(crate) fn patch_table(
             target.insert(key, item.clone());
         }
     }
+}
+
+/// Changes a list with one line for each entry. Lines of unchanged entries
+/// stay as they are, with their comments.
+fn patch_lines(
+    target: &mut toml_edit::Array,
+    replacement: &toml_edit::Array,
+    before: &[Value],
+    after: &[Value],
+) -> bool {
+    let lines = |array: &toml_edit::Array| {
+        array.iter().all(|entry| {
+            let prefix = entry.decor().prefix().and_then(|text| text.as_str());
+            prefix.is_some_and(|text| text.contains('\n'))
+        })
+    };
+    if target.len() != before.len()
+        || replacement.len() != after.len()
+        || !lines(target)
+        || !lines(replacement)
+    {
+        return false;
+    }
+    let mut old: Vec<_> = target.iter().cloned().map(Some).collect();
+    target.clear();
+    for (value, new) in after.iter().zip(replacement.iter()) {
+        let same = before
+            .iter()
+            .zip(&mut old)
+            .find_map(|(a, entry)| (a == value).then(|| entry.take()).flatten());
+        target.push_formatted(same.unwrap_or_else(|| new.clone()));
+    }
+    target.set_trailing_comma(!target.is_empty());
+    true
 }
 
 fn identity(value: &Value) -> Option<&str> {
