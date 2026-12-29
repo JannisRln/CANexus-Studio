@@ -633,6 +633,16 @@ impl Index {
         self.behind_ancestors(id).last().copied().unwrap_or(id)
     }
 
+    /// Selector of an entry, without the place of the build.
+    fn selection(&self, meta: &engine::SignalMetadata) -> Option<Selection> {
+        let mut key = meta.selector.clone()?;
+        // Variables without a fixed address cannot be selected anyway.
+        if !meta.local {
+            key = key.portable(self.catalog.borrow_dependent());
+        }
+        Selection::from_key(key, None)
+    }
+
     fn row_mode(&self, id: usize, generic: bool) -> Option<Row> {
         if is_behind(id) {
             return self.behind_row(id);
@@ -676,10 +686,7 @@ impl Index {
                 });
             }
         }
-        let selection = meta
-            .selector
-            .clone()
-            .and_then(|key| Selection::from_key(key, None));
+        let selection = self.selection(&meta);
         let catalog = self.catalog.borrow_dependent();
         let facts = match selection.as_ref() {
             _ if meta.local => Err(
@@ -859,6 +866,14 @@ impl Index {
             .verify_contents()
             .map_err(|e| format!("ELF changed during inspection: {e:?}. Reload the project."))?;
         Ok(index)
+    }
+
+    /// The compilation unit that defines a variable, as the firmware names it.
+    pub fn source_of(&self, s: &Selection) -> Option<String> {
+        let dwarf = self.catalog.borrow_dependent();
+        let root = super::metadata::Cursor::for_selector(dwarf, &s.key()).ok()?;
+        let unit = dwarf.get(dwarf.unit_of(root.variable().id)?.root)?;
+        Some(String::from_utf8_lossy(unit.name?).into_owned())
     }
 
     /// Compiler and layout options of the unit that defines the type of a

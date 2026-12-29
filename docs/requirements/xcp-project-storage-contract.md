@@ -146,6 +146,27 @@ An unsupported or unvalidated extension is offline-only; never convert it into T
 
 REQ-FW-014/015 in [firmware providers](firmware-providers.md) define optional per-ECU/artifact toolchain/provider selection and semantic options, provenance and generation invalidation. Reuse the current typed modular project store, root-only compatibility, conflict/no-op semantics and local installation/trust state. Exact versioned field encoding is a DEV-029/043 implementation contract; no new supported TOML keys are claimed here.
 
+## Names of variables (2026-12-29, [DEV-DEC-143](../development/DECISIONS.md))
+
+Widgets and computed signals name a variable of an ECU like this:
+
+```json
+{"ecu": "demo_ecu", "signal": "engine.engine_speed_rpm"}
+```
+
+| Field | Meaning |
+|---|---|
+| `ecu` | ID of the ECU definition, which alone holds the firmware, channel and CAN IDs |
+| `signal` | C notation: `a.b`, `a[1][2]`, `list->next->value`, `scope::a` |
+| `unit` | Only if several compilation units define the name: the last path components that tell them apart, for example `src/can.c` |
+| `root`, `scope`, `steps` | Instead of `signal` for names that C notation does not express exactly, such as templates or a pointer read as another type |
+
+- A build in another folder, on another operating system or with other addresses changes no file, and the names are found in it.
+- `unit` matches the end of the name in the ELF, component by component. An exact name wins. If several variables remain, the signal is reported as ambiguous; none is chosen.
+- An XCP tool with a chosen ECU saves neither route nor firmware. A route that the user sets in the tool itself is saved.
+- The Symbol Explorer keeps the type a chosen variable had (`expected`), because REQ-XCP-UX-015 asks for a review when it changes.
+- Recordings keep the full route and firmware, so that they can be read without the project.
+
 ## Dynamic DAQ defaults per ECU (2026-12-21, [DEV-DEC-056](../development/DECISIONS.md))
 
 The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Variables outside every range are not measured. The measured signal list is not stored here: it follows the XCP signals shown in the project's plots and value displays. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.

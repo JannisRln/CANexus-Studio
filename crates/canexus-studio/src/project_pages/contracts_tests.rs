@@ -155,7 +155,7 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
 }
 
 fn xcp() -> (Value, Vec<(String, Apply)>) {
-    let symbol = |root: &str| json!({"root": root, "unit": "a.c", "scope": []});
+    let symbol = |root: &str| json!({"signal": root, "unit": "a.c"});
     let base = json!({
         "request_id": "7F0", "response_id": "7F1",
         "selected": [symbol("a"), symbol("b"), symbol("c")]
@@ -164,8 +164,8 @@ fn xcp() -> (Value, Vec<(String, Apply)>) {
         set("channel", json!(1)),
         set("response_id", json!("7F2")),
         set("prescaler", json!(2)),
-        remove("selected", "a", json!({"root": "a"})),
-        remove("selected", "c", json!({"root": "c"})),
+        remove("selected", "a", json!({"signal": "a"})),
+        remove("selected", "c", json!({"signal": "c"})),
         add("selected", "d", symbol("d")),
     ];
     (base, changes)
@@ -202,7 +202,7 @@ fn j1939() -> (Value, Vec<(String, Apply)>) {
 
 /// An axis or an input of the XCP Array.
 fn variable(root: &str) -> Value {
-    json!({"root": root, "unit": "a.c", "scope": []})
+    json!({"signal": root, "unit": "a.c"})
 }
 
 fn array() -> (Value, Vec<(String, Apply)>) {
@@ -214,9 +214,9 @@ fn array() -> (Value, Vec<(String, Apply)>) {
     });
     let changes = vec![
         set("live", json!(true)),
-        set("array.root", json!("other")),
-        set("column_axis.root", json!("speed_2")),
-        set("row_axis.root", json!("load_2")),
+        set("array.signal", json!("other")),
+        set("column_axis.signal", json!("speed_2")),
+        set("row_axis.signal", json!("load_2")),
         set("column_input", variable("speed_now")),
         set("row_input", variable("load_now")),
         set("columns", json!(8)),

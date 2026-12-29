@@ -326,7 +326,7 @@ mod tests {
             steps: path
                 .map(|name| Step::Member { name: name.into() })
                 .collect(),
-            unit: "demo_ecu.c".into(),
+            unit: Some("demo_ecu.c".into()),
             ecu: Some("demo_ecu".into()),
             ..Selection::default()
         };

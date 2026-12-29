@@ -19,7 +19,7 @@ use crate::{
     xcp::{
         calibration,
         daq::{self, Dto},
-        metadata::{Step, SymbolKey},
+        metadata::{Step, StoredSymbol, SymbolKey},
         scalar::RawValue,
         sessions::EcuKey,
     },
@@ -50,10 +50,7 @@ impl Hash for XcpSignalKey {
         self.channel.hash(state);
         self.request.hash(state);
         self.response.hash(state);
-        self.symbol.root.hash(state);
-        self.symbol.unit.hash(state);
-        self.symbol.scope.hash(state);
-        self.symbol.steps.hash(state);
+        self.symbol.hash(state);
     }
 }
 
@@ -75,7 +72,6 @@ impl XcpSignalKey {
             || request == response
             || request.is_extended() != response.is_extended()
             || !symbol.is_valid()
-            || symbol.unit.is_none()
             || symbol.scope.is_none()
         {
             return None;
@@ -147,7 +143,13 @@ impl XcpSignalKey {
         )
     }
 
-    /// Converts the logical object into a portable binding, without runtime
+    /// The variable as a project names it; `None` without a project ECU.
+    #[must_use]
+    pub fn reference(&self) -> Option<XcpSignalReference> {
+        XcpSignalReference::new(self.ecu.clone()?, self.symbol.clone())
+    }
+
+    /// Converts the logical object into a self-contained binding, without runtime
     /// IDs, addresses, DAQ list numbers or capture sequence values.
     #[must_use]
     pub fn binding(&self) -> XcpSignalBinding {
@@ -159,7 +161,7 @@ impl XcpSignalKey {
             slave: self.response.raw(),
             extended: self.request.is_extended(),
             root: self.symbol.root.clone(),
-            unit: self.symbol.unit.clone().expect("qualified selector"),
+            unit: self.symbol.unit.clone(),
             scope: self.symbol.scope.clone().expect("qualified selector"),
             steps: self.symbol.steps.clone(),
         }
@@ -172,8 +174,98 @@ impl XcpSignalKey {
     }
 }
 
-/// Portable, explicitly qualified XCP subscription. Resolving this data
-/// never establishes ECU access or a valid artifact/address binding.
+/// A variable as a project names it: its ECU and its name. The firmware and
+/// the CAN route belong to the ECU definition, so changing them, or building
+/// the firmware elsewhere, changes no file that uses the variable.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(try_from = "StoredReference", into = "StoredReference")]
+pub struct XcpSignalReference {
+    ecu: EcuKey,
+    symbol: SymbolKey,
+}
+
+/// Saved form of [`XcpSignalReference`]; the variable as in [`StoredSymbol`].
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReference {
+    ecu: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
+}
+
+impl From<XcpSignalReference> for StoredReference {
+    fn from(reference: XcpSignalReference) -> Self {
+        let StoredSymbol {
+            signal,
+            root,
+            scope,
+            steps,
+            unit,
+        } = StoredSymbol::from(&reference.symbol);
+        Self {
+            ecu: reference.ecu.as_str().to_owned(),
+            signal,
+            root,
+            scope,
+            steps,
+            unit,
+        }
+    }
+}
+
+impl TryFrom<StoredReference> for XcpSignalReference {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredReference) -> Result<Self, Self::Error> {
+        let symbol = StoredSymbol {
+            signal: stored.signal,
+            root: stored.root,
+            scope: stored.scope,
+            steps: stored.steps,
+            unit: stored.unit,
+        };
+        let ecu = EcuKey::new(&stored.ecu).map_err(|_| "invalid ECU ID")?;
+        Self::new(ecu, symbol.try_into()?).ok_or("invalid variable name")
+    }
+}
+
+impl XcpSignalReference {
+    /// `None` for an invalid name or one without its scope.
+    #[must_use]
+    pub fn new(ecu: EcuKey, symbol: SymbolKey) -> Option<Self> {
+        (symbol.is_valid() && symbol.scope.is_some()).then_some(Self { ecu, symbol })
+    }
+
+    /// Project ID of the ECU.
+    #[must_use]
+    pub fn ecu(&self) -> &EcuKey {
+        &self.ecu
+    }
+
+    /// The variable in the firmware of the ECU.
+    #[must_use]
+    pub fn symbol(&self) -> &SymbolKey {
+        &self.symbol
+    }
+
+    /// ECU and variable for people.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("XCP {} · {}", self.ecu.as_str(), self.symbol.path())
+    }
+}
+
+/// Self-contained, explicitly qualified XCP subscription of a recording.
+/// Resolving this data never establishes ECU access or a valid
+/// artifact/address binding.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct XcpSignalBinding {
@@ -185,7 +277,8 @@ pub struct XcpSignalBinding {
     slave: u32,
     extended: bool,
     root: String,
-    unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
     scope: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
@@ -214,7 +307,7 @@ impl XcpSignalBinding {
             id(self.slave)?,
             SymbolKey {
                 root: self.root.clone(),
-                unit: Some(self.unit.clone()),
+                unit: self.unit.clone(),
                 scope: Some(self.scope.clone()),
                 steps: self.steps.clone(),
             },

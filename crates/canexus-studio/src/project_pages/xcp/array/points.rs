@@ -284,8 +284,8 @@ mod tests {
     }
 
     #[test]
-    fn an_array_is_saved_as_before() {
-        let text = r#"{"root":"speed","unit":"a.c","scope":[],"ecu":"ecu"}"#;
+    fn an_array_is_saved_by_its_name() {
+        let text = r#"{"signal":"speed","unit":"a.c","ecu":"ecu"}"#;
         let source: Source = serde_json::from_str(text).unwrap();
         assert_eq!(source.array().unwrap().root, "speed");
         assert_eq!(serde_json::to_string(&source).unwrap(), text);

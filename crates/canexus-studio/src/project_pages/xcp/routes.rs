@@ -1,15 +1,16 @@
 //! Shown ECU signals follow the ECU definition.
 //!
-//! A plot or value display saves the firmware and XCP route of a signal. The
-//! ECU definition is the authority for both (DEV-DEC-056). A changed channel
-//! or CAN ID only says where the same variable is reached, so shown signals
-//! take it over at once. Another firmware file can change what a name means:
-//! signals move to it only when the user asks for it.
-
-use std::cell::RefCell;
+//! A plot or value display saves the ECU and the name of a signal. The ECU
+//! definition is the only place that says which firmware and XCP route it
+//! has, so a changed one applies to every shown signal at once and changes no
+//! other file. Whether the firmware still has the name, and which type it
+//! has, is resolved again for every firmware.
 
 use canexus_core::{
-    can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey, xcp::sessions::EcuKey,
+    can::CanId,
+    event::ChannelId,
+    measurement::xcp::{XcpSignalKey, XcpSignalReference},
+    xcp::sessions::EcuKey,
 };
 use canexus_project::xcp_ecu::{self, EcuDefinition};
 
@@ -60,28 +61,52 @@ pub(super) fn route_of(
     }
 }
 
-thread_local! {
-    /// ECU whose shown signals should move to its current firmware.
-    static USE_FIRMWARE: RefCell<Option<String>> = const { RefCell::new(None) };
+/// Firmware and route of every complete ECU: ID, ELF and route.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct EcuRoutes(Vec<(EcuKey, String, Route)>);
+
+impl EcuRoutes {
+    /// What is measured for a saved signal; `None` while its ECU has no
+    /// firmware or route.
+    pub(crate) fn key(&self, signal: &XcpSignalReference) -> Option<XcpSignalKey> {
+        let (ecu, elf, route) = self.0.iter().find(|(id, ..)| id == signal.ecu())?;
+        XcpSignalKey::new(
+            elf.clone(),
+            Some(ecu.clone()),
+            route.channel,
+            route.master,
+            route.slave,
+            signal.symbol().clone(),
+        )
+    }
+
+    /// The only ECU, reached at the route of `key`.
+    #[cfg(test)]
+    pub(crate) fn of(key: &XcpSignalKey) -> Self {
+        let route = Route {
+            channel: key.channel(),
+            master: key.request_id(),
+            slave: key.response_id(),
+        };
+        let ecu = key.ecu().cloned();
+        Self(
+            ecu.map(|ecu| (ecu, key.artifact().to_owned(), route))
+                .into_iter()
+                .collect(),
+        )
+    }
 }
 
-/// Asks the host to move the shown signals of `ecu` to its firmware.
-pub(super) fn use_current_firmware(ecu: &str) {
-    USE_FIRMWARE.set(Some(ecu.to_owned()));
-}
-
-/// Firmware and route of every complete ECU of the open project.
+/// Where the ECUs of the open project are reached.
 #[derive(Debug, Default)]
 pub(crate) struct Routes {
-    ecus: Vec<(String, String, Route)>,
+    ecus: EcuRoutes,
     /// Every XCP route, also of ECUs without firmware.
     names: XcpNames,
-    /// ECU whose signals also take over the firmware, once.
-    firmware: Option<String>,
 }
 
 impl Routes {
-    /// Reads the saved definitions and takes a pending firmware request.
+    /// Reads the saved definitions.
     pub(crate) fn load(ui: &ProjectUi, ctx: &egui::Context) -> Self {
         let Some(project) = ui.open_project() else {
             address_names::keep(&[]);
@@ -105,11 +130,12 @@ impl Routes {
                     symbols: address_names::symbols(ui, ctx, ecu),
                 })
                 .collect(),
-            ecus: routes
-                .into_iter()
-                .filter_map(|(route, ecu)| Some((ecu.id, ecu.elf?, route)))
-                .collect(),
-            firmware: USE_FIRMWARE.take(),
+            ecus: EcuRoutes(
+                routes
+                    .into_iter()
+                    .filter_map(|(route, ecu)| Some((EcuKey::new(&ecu.id).ok()?, ecu.elf?, route)))
+                    .collect(),
+            ),
         }
     }
 
@@ -120,34 +146,14 @@ impl Routes {
 
     /// Where a variable of the current firmware is measured.
     pub(super) fn signal(&self, selection: &Selection) -> Option<XcpSignalKey> {
-        let ecu = selection.ecu.as_deref()?;
-        let (_, elf, route) = self.ecus.iter().find(|(id, ..)| id == ecu)?;
-        XcpSignalKey::new(
-            elf.clone(),
-            Some(EcuKey::new(ecu).ok()?),
-            route.channel,
-            route.master,
-            route.slave,
-            selection.key(),
-        )
+        let ecu = EcuKey::new(selection.ecu.as_deref()?).ok()?;
+        self.ecus
+            .key(&XcpSignalReference::new(ecu, selection.key())?)
     }
 
-    /// The identity `key` should have now, if it differs.
-    pub(crate) fn follow(&self, key: &XcpSignalKey) -> Option<XcpSignalKey> {
-        let ecu = key.ecu()?;
-        let (id, elf, route) = self.ecus.iter().find(|(id, ..)| id == ecu.as_str())?;
-        if key.artifact() != elf && self.firmware.as_ref() != Some(id) {
-            return None;
-        }
-        let current = XcpSignalKey::new(
-            elf.clone(),
-            Some(ecu.clone()),
-            route.channel,
-            route.master,
-            route.slave,
-            key.symbol().clone(),
-        )?;
-        (current != *key).then_some(current)
+    /// Firmware and route of the complete ECUs.
+    pub(crate) fn ecus(&self) -> &EcuRoutes {
+        &self.ecus
     }
 }
 
@@ -156,59 +162,42 @@ mod tests {
     use super::*;
     use canexus_core::xcp::metadata::SymbolKey;
 
-    fn key(elf: &str, channel: u32, extended: bool) -> XcpSignalKey {
-        let id = |raw: u16| {
-            if extended {
-                CanId::extended(raw.into()).unwrap()
-            } else {
-                CanId::standard(raw).unwrap()
-            }
-        };
-        XcpSignalKey::new(
-            elf.into(),
-            Some(EcuKey::new("motor").unwrap()),
-            ChannelId::new(channel),
-            id(0x7fd),
-            id(0x7fe),
-            SymbolKey {
+    #[test]
+    fn firmware_and_route_of_a_saved_signal_come_from_its_ecu() {
+        let ecu = |id: &str| EcuKey::new(id).unwrap();
+        let signal = |id: &str| {
+            let symbol = SymbolKey {
                 root: "speed".into(),
-                unit: Some("main.c".into()),
+                unit: None,
                 scope: Some(Vec::new()),
                 steps: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn signals_follow_a_changed_route_but_not_silently_another_firmware() {
-        let mut routes = Routes {
-            names: XcpNames::default(),
-            ecus: vec![(
-                "motor".into(),
-                "new.elf".into(),
-                Route {
-                    channel: ChannelId::new(3),
-                    master: CanId::extended(0x7fd).unwrap(),
-                    slave: CanId::extended(0x7fe).unwrap(),
-                },
-            )],
-            firmware: None,
+            };
+            XcpSignalReference::new(ecu(id), symbol).unwrap()
         };
-        let current = key("new.elf", 3, true);
-        assert_eq!(routes.follow(&current), None);
-        assert_eq!(
-            routes.follow(&key("new.elf", 0, true)),
-            Some(current.clone())
-        );
-        assert_eq!(
-            routes.follow(&key("new.elf", 3, false)),
-            Some(current.clone())
-        );
-        assert_eq!(routes.follow(&key("old.elf", 0, false)), None);
-        routes.firmware = Some("motor".into());
-        assert_eq!(routes.follow(&key("old.elf", 0, false)), Some(current));
-        routes.ecus.clear();
-        assert_eq!(routes.follow(&key("new.elf", 0, true)), None);
+        let route = |channel, extended: bool| Route {
+            channel: ChannelId::new(channel),
+            master: if extended {
+                CanId::extended(0x7fd).unwrap()
+            } else {
+                CanId::standard(0x7fd).unwrap()
+            },
+            slave: if extended {
+                CanId::extended(0x7fe).unwrap()
+            } else {
+                CanId::standard(0x7fe).unwrap()
+            },
+        };
+        let mut routes = EcuRoutes(vec![(ecu("motor"), "a.elf".into(), route(0, false))]);
+        let before = routes.key(&signal("motor")).unwrap();
+        assert_eq!(before.artifact(), "a.elf");
+        assert_eq!(before.channel(), ChannelId::new(0));
+        routes.0[0] = (ecu("motor"), "b.elf".into(), route(3, true));
+        let after = routes.key(&signal("motor")).unwrap();
+        assert_eq!(after.artifact(), "b.elf");
+        assert_eq!(after.channel(), ChannelId::new(3));
+        assert!(after.request_id().is_extended());
+        // The saved form is the same before and after.
+        assert_eq!(before.reference(), after.reference());
+        assert_eq!(routes.key(&signal("brake")), None);
     }
 }

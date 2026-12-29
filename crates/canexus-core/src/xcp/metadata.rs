@@ -11,7 +11,8 @@ pub use canexus_firmware_debug::pointer::{
     is_plain, pointee, resolve_path, target_types, Opaque, TargetType,
 };
 pub use canexus_firmware_debug::selector::{
-    path_text, resolve, resolve_root, Cursor, ResolutionError, Resolved, Step, SymbolKey,
+    names_unit, path_text, resolve, resolve_root, Cursor, ResolutionError, Resolved, Step,
+    StoredSymbol, SymbolKey,
 };
 use canexus_firmware_debug::selector::{text_valid, MAX_NAME};
 pub use points::{Points, PointsError, MAX_POINTS};
