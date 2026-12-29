@@ -208,7 +208,7 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         if name == crate::recording::bus_events::NAME && marker.bus_events.is_some() {
             continue;
         }
-        if name == MARKER {
+        if name == MARKER || name == crate::measurement::xcp_replay::CONTEXT_FILE {
             continue;
         }
         if name == PENDING_MARKER {

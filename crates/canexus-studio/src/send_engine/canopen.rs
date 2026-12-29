@@ -2232,7 +2232,7 @@ mod tests {
             let mut replay =
                 canexus_core::measurement::xcp_replay::XcpReplayDecoder::new(vec![*context])
                     .unwrap();
-            replay.offer(&dto, 7);
+            replay.offer(&dto, None, 7);
             let replayed = replay.take_batches();
             assert_eq!(replayed.len(), 1);
             assert_eq!(replayed[0].1, vec![7]);

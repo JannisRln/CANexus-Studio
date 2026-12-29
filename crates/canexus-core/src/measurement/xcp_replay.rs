@@ -10,7 +10,9 @@
 //! Each context applies to frames of its route from the original capture
 //! sequence of the slave's START response onwards, until a later context of
 //! the same route takes over. Recordings keep original sequences (PCAPNG
-//! comments, MDF4 provenance companion), so no time mapping is involved.
+//! comments, MDF4 provenance companion), so no time mapping is involved. An
+//! MDF4 reader numbers its frames anew, so it gives the original identity
+//! separately ([`XcpReplayDecoder::offer`]).
 //!
 //! The decoder repeats the live decoding rule exactly: absolute ODT PIDs
 //! over all lists of the acquisition (one list per event channel), the
@@ -40,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     can::{CanFrame, CanId},
     dbc::import::DbcValueEntry,
-    event::{ChannelId, EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalBinding, XcpSignalDescriptor},
         MeasurementObservation, XcpDaqOrigin,
@@ -732,19 +734,19 @@ impl Drop for Prepared {
 }
 
 impl Prepared {
-    fn matches(&self, frame: &Observed<CanFrame>) -> bool {
+    fn matches(&self, frame: &Observed<CanFrame>, original: Original) -> bool {
         let id = match frame.direction {
             EventDirection::Tx => self.master,
             EventDirection::Rx => self.slave,
         };
-        frame.id.source == self.source
-            && frame.channel == self.channel
+        original.id.source == self.source
+            && original.channel == self.channel
             && frame.value.id() == id
-            && frame.id.sequence >= self.from_sequence
+            && original.id.sequence >= self.from_sequence
     }
 
     /// Mirrors the live dynamic decoder. Returns false for a rejected packet.
-    fn decode(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) -> bool {
+    fn decode(&mut self, frame: &Observed<CanFrame>, sequence: u64, timeline_ns: u64) -> bool {
         let bytes = frame.value.data();
         let Some((list, odt)) = self.lists.iter().find_map(|list| {
             let odt = usize::from(bytes[0].checked_sub(list.first_pid)?);
@@ -771,7 +773,6 @@ impl Prepared {
         };
         let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         let mut decoded = Vec::with_capacity(group.len());
-        let sequence = frame.id.sequence;
         for entry in group {
             let end = offset + entry.codec.kind().bytes();
             let Some(field) = bytes.get(offset..end) else {
@@ -815,9 +816,9 @@ impl Prepared {
     }
 
     /// Takes the answer to a command. Returns false if it does not fit.
-    fn respond(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) -> bool {
+    fn respond(&mut self, frame: &Observed<CanFrame>, sequence: u64, timeline_ns: u64) -> bool {
         let mut values = Vec::new();
-        let fits = self.polls.response(frame, |signal, observation| {
+        let fits = self.polls.response(frame, sequence, |signal, observation| {
             values.push(((signal - 1) as usize, observation));
         });
         for value in values {
@@ -853,6 +854,15 @@ pub struct ReplayCounters {
     pub rejected_packets: u64,
 }
 
+/// Identity of a frame in the capture that recorded it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Original {
+    /// Source and capture sequence.
+    pub id: RawEventId,
+    /// Logical channel.
+    pub channel: ChannelId,
+}
+
 /// Reproduces dynamic DAQ measurement samples from recorded raw frames.
 pub struct XcpReplayDecoder {
     contexts: Vec<Prepared>,
@@ -883,8 +893,20 @@ impl XcpReplayDecoder {
 
     /// Offers one replayed frame with its recording-relative timeline time.
     /// Frames before any context of their route are ignored, and so are
-    /// commands that do not read a signal.
-    pub fn offer(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) {
+    /// commands that do not read a signal. `original` is the identity the
+    /// frame had in the capture, if the recording numbers its frames anew. The
+    /// samples keep the identity of `frame`.
+    pub fn offer(
+        &mut self,
+        frame: &Observed<CanFrame>,
+        original: Option<Original>,
+        timeline_ns: u64,
+    ) {
+        let original = original.unwrap_or(Original {
+            id: frame.id,
+            channel: frame.channel,
+        });
+        let sequence = original.id.sequence;
         let bytes = frame.value.data();
         if bytes.is_empty() {
             return;
@@ -893,17 +915,17 @@ impl XcpReplayDecoder {
             .contexts
             .iter_mut()
             .rev()
-            .find(|context| context.matches(frame))
+            .find(|context| context.matches(frame, original))
         else {
             return;
         };
         if frame.direction == EventDirection::Tx {
-            context.polls.request(frame.id.sequence, bytes);
+            context.polls.request(sequence, bytes);
         } else if bytes[0] > 0xfb {
-            if !context.respond(frame, timeline_ns) {
+            if !context.respond(frame, sequence, timeline_ns) {
                 self.counters.rejected_packets += 1;
             }
-        } else if context.decode(frame, timeline_ns) {
+        } else if context.decode(frame, sequence, timeline_ns) {
             self.counters.decoded_packets += 1;
         } else {
             self.counters.rejected_packets += 1;
@@ -1019,7 +1041,6 @@ mod tests {
     use super::*;
     use crate::{
         can::CanFrameFlags,
-        event::RawEventId,
         measurement::{MeasurementReading, MeasurementScalar},
         time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
@@ -1138,19 +1159,29 @@ mod tests {
         // Before the START response sequence: ignored.
         decoder.offer(
             &frame(9, 0x601, &[4, 0x10, 0, 20, 0], EventDirection::Rx),
+            None,
             0,
         );
         // START response, transmit echo, foreign route: ignored.
-        decoder.offer(&frame(10, 0x601, &[0xff, 4], EventDirection::Rx), 0);
-        decoder.offer(&frame(11, 0x601, &[4, 0, 0, 20, 0], EventDirection::Tx), 0);
-        decoder.offer(&frame(12, 0x602, &[4, 0, 0, 20, 0], EventDirection::Rx), 0);
+        decoder.offer(&frame(10, 0x601, &[0xff, 4], EventDirection::Rx), None, 0);
+        decoder.offer(
+            &frame(11, 0x601, &[4, 0, 0, 20, 0], EventDirection::Tx),
+            None,
+            0,
+        );
+        decoder.offer(
+            &frame(12, 0x602, &[4, 0, 0, 20, 0], EventDirection::Rx),
+            None,
+            0,
+        );
         // First ODT: PID 4, 2-byte timestamp 0x0010, u16 raw 20.
         decoder.offer(
             &frame(13, 0x601, &[4, 0x10, 0, 20, 0], EventDirection::Rx),
+            None,
             130,
         );
         // Second ODT: PID 5, i8 raw -3.
-        decoder.offer(&frame(14, 0x601, &[5, 0xfd], EventDirection::Rx), 140);
+        decoder.offer(&frame(14, 0x601, &[5, 0xfd], EventDirection::Rx), None, 140);
         let batches = decoder.take_batches();
         assert_eq!(batches.len(), 1);
         let (batch, timeline) = &batches[0];
@@ -1199,7 +1230,11 @@ mod tests {
         let mut decoder = XcpReplayDecoder::new(vec![stored]).unwrap();
         decoder.take_batches();
         // The bits around the field are set and do not count.
-        decoder.offer(&frame(1, 0x601, &[5, 0b1101_0111], EventDirection::Rx), 1);
+        decoder.offer(
+            &frame(1, 0x601, &[5, 0b1101_0111], EventDirection::Rx),
+            None,
+            1,
+        );
         let batches = decoder.take_batches();
         assert_eq!(
             physical(&batches[0].0, 0).raw(),
@@ -1234,11 +1269,12 @@ mod tests {
         decoder.take_batches();
         decoder.offer(
             &frame(1, 0x601, &[4, 0x10, 0, 40, 0], EventDirection::Rx),
+            None,
             0,
         );
         // List 1 has no timestamp: its first ODT starts with the field.
-        decoder.offer(&frame(2, 0x601, &[6, 0xfe], EventDirection::Rx), 0);
-        decoder.offer(&frame(3, 0x601, &[5, 1], EventDirection::Rx), 0); // no list
+        decoder.offer(&frame(2, 0x601, &[6, 0xfe], EventDirection::Rx), None, 0);
+        decoder.offer(&frame(3, 0x601, &[5, 1], EventDirection::Rx), None, 0); // no list
         let batches = decoder.take_batches();
         let origins: Vec<_> = batches
             .iter()
@@ -1261,9 +1297,9 @@ mod tests {
     fn unexpected_and_truncated_packets_are_counted_not_guessed() {
         let mut decoder = XcpReplayDecoder::new(vec![context(0, false)]).unwrap();
         decoder.take_batches();
-        decoder.offer(&frame(1, 0x601, &[3, 1, 2], EventDirection::Rx), 0); // PID below first
-        decoder.offer(&frame(2, 0x601, &[6, 1, 2], EventDirection::Rx), 0); // PID beyond layout
-        decoder.offer(&frame(3, 0x601, &[4, 1], EventDirection::Rx), 0); // truncated u16
+        decoder.offer(&frame(1, 0x601, &[3, 1, 2], EventDirection::Rx), None, 0); // PID below first
+        decoder.offer(&frame(2, 0x601, &[6, 1, 2], EventDirection::Rx), None, 0); // PID beyond layout
+        decoder.offer(&frame(3, 0x601, &[4, 1], EventDirection::Rx), None, 0); // truncated u16
         assert!(decoder.take_batches().is_empty());
         assert_eq!(decoder.counters().rejected_packets, 3);
     }
@@ -1276,8 +1312,8 @@ mod tests {
         // Only the earliest catalog is announced before playback.
         let catalogs = decoder.take_batches();
         assert_eq!(catalogs.len(), 1);
-        decoder.offer(&frame(50, 0x601, &[4, 40, 0], EventDirection::Rx), 0);
-        decoder.offer(&frame(150, 0x601, &[4, 40, 0], EventDirection::Rx), 0);
+        decoder.offer(&frame(50, 0x601, &[4, 40, 0], EventDirection::Rx), None, 0);
+        decoder.offer(&frame(150, 0x601, &[4, 40, 0], EventDirection::Rx), None, 0);
         let batches = decoder.take_batches();
         let values: Vec<_> = batches
             .iter()
@@ -1303,7 +1339,7 @@ mod tests {
             XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
         decoder.take_batches();
         for raw in [40, 0, 40] {
-            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), 0);
+            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), None, 0);
         }
         let batches = decoder.take_batches();
         let values: Vec<_> = batches
@@ -1358,7 +1394,7 @@ mod tests {
             XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
         decoder.take_batches();
         for raw in [20, 51, 50] {
-            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), 0);
+            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), None, 0);
         }
         let batches = decoder.take_batches();
         let values: Vec<_> = batches
@@ -1432,7 +1468,7 @@ mod tests {
             } else {
                 EventDirection::Rx
             };
-            decoder.offer(&frame(sequence, id, data, direction), 0);
+            decoder.offer(&frame(sequence, id, data, direction), None, 0);
         }
         assert_eq!(decoder.counters().rejected_packets, 0);
         decoder
@@ -1523,21 +1559,51 @@ mod tests {
             EventDirection::Tx,
         );
         let response = |data: &[u8]| frame(102, 0x601, data, EventDirection::Rx);
-        decoder.offer(&request, 0);
+        decoder.offer(&request, None, 0);
         decoder.note_gap();
-        decoder.offer(&response(&[0xff, 1]), 0);
-        decoder.offer(&request, 0);
+        decoder.offer(&response(&[0xff, 1]), None, 0);
+        decoder.offer(&request, None, 0);
         decoder.clear();
-        decoder.offer(&response(&[0xff, 1]), 0);
+        decoder.offer(&response(&[0xff, 1]), None, 0);
         assert!(decoder.take_batches().is_empty());
         // Too short for the signal.
-        decoder.offer(&request, 0);
-        decoder.offer(&response(&[0xff]), 0);
+        decoder.offer(&request, None, 0);
+        decoder.offer(&response(&[0xff]), None, 0);
         assert!(decoder.take_batches().is_empty());
         assert_eq!(decoder.counters().rejected_packets, 1);
-        decoder.offer(&request, 0);
-        decoder.offer(&response(&[0xff, 1]), 0);
+        decoder.offer(&request, None, 0);
+        decoder.offer(&response(&[0xff, 1]), None, 0);
         assert_eq!(decoder.take_batches()[0].0.samples.len(), 1);
+    }
+
+    #[test]
+    fn a_frame_that_was_numbered_anew_is_found_by_its_original_identity() {
+        let mut decoder = XcpReplayDecoder::new(vec![context(100, false)]).unwrap();
+        decoder.take_batches();
+        let mut offer = |sequence, original| {
+            let mut renumbered = frame(sequence, 0x601, &[4, 40, 0], EventDirection::Rx);
+            renumbered.id.source = SourceId::new(0);
+            let original = Original {
+                id: RawEventId {
+                    source: SourceId::new(1),
+                    sequence: original,
+                },
+                channel: ChannelId::new(1),
+            };
+            decoder.offer(&renumbered, Some(original), 0);
+            let batches = decoder.take_batches();
+            let samples = batches.iter().flat_map(|(batch, _)| &batch.samples);
+            samples
+                .map(|(_, observation)| observation.provenance.can_event_id())
+                .collect::<Vec<_>>()
+        };
+        assert!(offer(200, 99).is_empty(), "before the measurement");
+        // The sample leads to the frame in the opened recording.
+        let shown = RawEventId {
+            source: SourceId::new(0),
+            sequence: 3,
+        };
+        assert_eq!(offer(3, 101), [Some(shown)]);
     }
 
     #[test]

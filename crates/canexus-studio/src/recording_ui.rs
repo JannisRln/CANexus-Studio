@@ -416,6 +416,12 @@ impl RecordingUi {
         self.controller.directory_text = text.to_owned();
     }
 
+    /// File format, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_format(&mut self, format: crate::recording_controller::RecordingFormat) {
+        self.controller.format = format;
+    }
+
     /// Recorder state, for tests.
     #[cfg(test)]
     pub(crate) fn is_recording(&self) -> bool {

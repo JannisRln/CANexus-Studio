@@ -408,11 +408,9 @@ fn pointer_data() -> [(u32, Vec<u8>); 5] {
 
 #[cfg(test)]
 mod tests {
-    mod recorded;
-
     use super::*;
+    use crate::live_offline::Recorded;
     use canexus_core::xcp::symbols::{Catalog, Limits};
-    use recorded::Recorded;
 
     #[test]
     fn symbols_match_the_demo_elf() {
@@ -973,7 +971,11 @@ mod tests {
             Layout::Split | Layout::Mixed | Layout::Polled | Layout::Pointers | Layout::NullPointer
         );
         if compared {
-            recorded.start(manager.recorder_budget(), &descriptors);
+            recorded.select(&descriptors);
+            if matches!(layout, Layout::Mixed | Layout::Pointers) {
+                recorded.set_format(crate::recording_controller::RecordingFormat::Mdf4);
+            }
+            recorded.start(manager.recorder_budget());
         }
         let polled = matches!(layout, Layout::Polled | Layout::Arrays);
         let pointers = matches!(layout, Layout::Pointers | Layout::NullPointer);

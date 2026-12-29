@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-032 — A measurement and its recording show the same (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8b55e328`; PR opened with this change. Owned scope: `live_offline.rs` (new, tests), Core `measurement/xcp_replay.rs`, `recording/recovery.rs`, `recording/mdf4/index.rs`, `recording/mdf4/inventory.rs`; Studio `offline_source.rs`. REQ-MEAS-028 (partial).
+- Fixed: an MDF4 recording of an XCP measurement could not be opened ("InvalidRun"), because the reader did not know the file with the XCP layouts. The files of such recordings are intact and open now. `recording-inspect-run` and its MDF4 counterpart also called such recordings inconsistent.
+- Fixed: an MDF4 file numbers its frames anew, but the XCP layouts apply from a frame number of the measurement. The replay now uses the original number, which the recording also keeps.
+- Added: tests for Windows and Linux that record a measurement and compare every live value and its time with the replay: all 30 signals of the demo vehicle (multiplexed, CAN FD, two channels) as PCAPNG and as MDF4, and XCP by DAQ, polling and pointers.
+- Evidence (Linux, local): Clippy; 3627 workspace tests passed, 83 ignored. In the running app (Xvfb, dark) an MDF4 recording that began 8 s after the measurement opened and showed its XCP signals in plot and values. Not checked: a real adapter or ECU, native Windows use.
+- Remaining for DEV-032: the same with a real adapter; the DEV-010 prerequisite.
+
 ## DEV-044 — Polled XCP values are replayed (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `73a08a44`; PR opened with this change. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs` (new), `xcp/calibration.rs` (`polls`); Studio `send_engine/xcp.rs`, `send_engine/xcp/follow.rs`, `recording_controller.rs`, `offline_source.rs`. REQ-MEAS-028 (partial), DEV-DEC-139.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `73a08a44`; PR #657, merged as `8b55e328` with 10 of 10 checks passed on `58ea7313`. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs` (new), `xcp/calibration.rs` (`polls`); Studio `send_engine/xcp.rs`, `send_engine/xcp/follow.rs`, `recording_controller.rs`, `offline_source.rs`. REQ-MEAS-028 (partial), DEV-DEC-139.
 - Fixed: a value behind a pointer became invalid in a recording as soon as the pointer changed, while it went on in the measurement. The Signal Explorer counted every following packet as a decoder issue. In the demo project this was `active_gear→ratio` after the first gear change.
 - Fixed: variables without a rate, which are polled, had no values in a recording at all.
 - Changed: the format of the XCP context in a recording. XCP values of recordings made before are not replayed any more; their frames and DBC signals are.

@@ -36,7 +36,9 @@ use canexus_core::{
         CanFrame,
     },
     event::{ChannelId, Observed, RawEventId},
-    measurement::xcp_replay::{load_contexts, ContextError, XcpDaqDecodeContext, XcpReplayDecoder},
+    measurement::xcp_replay::{
+        load_contexts, ContextError, Original, XcpDaqDecodeContext, XcpReplayDecoder,
+    },
     recording::{
         bus_events::{BusEventReader, NAME as BUS_EVENT_FILE},
         reader::{
@@ -1523,7 +1525,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
                     if gaps.next_if_eq(&index).is_some() {
                         decoder.note_gap();
                     }
-                    decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
+                    let original = frame.original_provenance.map(|original| Original {
+                        id: original.id,
+                        channel: original.channel,
+                    });
+                    let time = frame.timeline_ns.saturating_sub(first);
+                    decoder.offer(&frame.observed, original, time);
                 }
                 for (batch, timeline) in decoder.take_batches() {
                     if let Some(scripts) = self.scripts.as_ref().filter(|_| played) {
