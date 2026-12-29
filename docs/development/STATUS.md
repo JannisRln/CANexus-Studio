@@ -1,16 +1,24 @@
 # Implementation status
 
+## DEV-032 — A recording shows its data without playing (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c0ff3d7f`; PR opened with this change. Owned scope: `recording/replay.rs`, `measurement/runtime.rs` (`missing_since`), `offline_source.rs`, `recording_ui.rs`, `recording_ui/replay.rs`. REQ-PLOT-004 (partial), DEV-DEC-136.
+- Implemented: after opening a recording all views show its last 30 seconds, and after a jump the 30 seconds before the new position. Before, they were empty until something was played. A signal added while the replay is paused shows its values at once. Triggers and scripts only get played frames.
+- Evidence (Linux, local): Clippy; 3609 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with a 46 s recording of the demo ECU: opening, a jump, another page, a variable added to the plot while paused, playing on. Not checked: a large recording, a loaded bus, native Windows use, light theme.
+- CI: the Windows desktop job of main at `8aa36803` ran into the 15-minute limit of the keyboard check. The app answered every key, but each question to the Windows accessibility interface took long on that runner (2.7 s per Tab step, 0.1 to 1.7 s in other runs). The script now fetches the focused element with its properties at once and does not ask a second time before the key. The checks and time limits are the same. The script was only parsed here; it runs in the Windows job.
+- Remaining: persisted layout against the project pages, the complete live-to-offline check on Windows.
+
 ## DEV-025 — Conversion tables (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR opened with this change. Owned scope: Core `xcp/metadata/points.rs`, `metadata::Conversion`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`; `canexus-project` `xcp_conversions.rs`; Studio `conversion_dialog.rs`, `limits.rs`, `array/numbers.rs`. REQ-CAL-011 (partial), DEV-DEC-135.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR #653, merged as `c0ff3d7f` with 10 of 10 checks passed on `984d45d5`. Owned scope: Core `xcp/metadata/points.rs`, `metadata::Conversion`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`; `canexus-project` `xcp_conversions.rs`; Studio `conversion_dialog.rs`, `limits.rs`, `array/numbers.rs`. REQ-CAL-011 (partial), DEV-DEC-135.
 - Implemented: a conversion can be a table of points with straight lines between them, typed or pasted in the dialog or taken from the A2L file (`TAB_INTP`) together with the limits. Plots, displays, calibration tables, arrays, recordings and replays use it. Outside the table is no physical value, and values that cannot be told apart are refused.
 - Fixed: the file with the XCP layouts of a recording could grow beyond the size that is read again, which made all of them unusable. A new layout that does not fit is refused instead. Pressing Enter in an array cell without typing leaves the value as it is.
-- Evidence (Linux, local): Clippy; 3606 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a table typed in the dialog, the plot, the value display, the saved project and the recorded table. The replay and the A2L file were only tested by tests. Not checked: a real ECU or A2L file, native Windows use, light theme.
+- Evidence (Linux, local): Clippy; 3606 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a table typed in the dialog, the plot, the value display, the saved project and the recorded table. The replay was tried later and shows the values of the table. The A2L file was only tested by tests. Not checked: a real ECU or A2L file, native Windows use, light theme.
 - Remaining: tables of single values (`TAB_NOINTP`) and general formulas.
 
 ## DEV-025 — A large map follows the operating point (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR opened with this change. Owned scope: `project_pages/xcp/array/grid.rs`, `array.rs`, `contracts.rs`. REQ-CAL-003, REQ-CAL-009 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8aa36803`; PR #653, merged as `c0ff3d7f` with 10 of 10 checks passed on `984d45d5`. Owned scope: `project_pages/xcp/array/grid.rs`, `array.rs`, `contracts.rs`. REQ-CAL-003, REQ-CAL-009 (partial).
 - Implemented: "View > Follow the operating point" of an XCP Array scrolls to the cells around the point when it moves to others. It does not scroll while a cell is edited, while the mouse is pressed or after the measurement. The setting is personal and off at first.
 - Evidence (Linux, local): Clippy; 3598 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a map with three visible rows followed the load up and down. Not checked: a real ECU, native Windows use, light theme.
 

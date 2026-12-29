@@ -23,14 +23,14 @@ reader/replay engine, Trace panels.
   16 ms (not per UI frame, so no file I/O or seek runs on the UI thread). Each poll emits at most 512 frames
   (also at 100x and "Max"). Emitted frames fill a window of the latest 8192 frames; Trace panels page that window
   (<= `ROW_LIMIT` = 2048 rows per page) through the live `Snapshot` type, so row projection, filters, sorting,
-  Fixed/Chronological modes and the comparison Trace work unchanged. A seek clears the window and restarts at the
-  target time; the whole file is reachable through the seek slider with constant memory. Snapshots are published
+  Fixed/Chronological modes and the comparison Trace work unchanged. A seek clears the window, reads
+  the time before the target (see below) and continues there; the whole file is reachable through the seek slider with constant memory. Snapshots are published
   at most every 30 ms.
 - **UI** (`recording_ui.rs`, `recording_ui/replay.rs`; revised 2026-12-25, DEV-DEC-088). "Record" starts at once into the
   directory chosen under More; its tooltip names that place. "Stop recording" ends the run. The status bar shows frames,
   size and losses, and then "Open" for the finished run. "Open recording…" (More and File menu) goes straight to the
   file dialog. The palette and the Measurement and File menus offer the same commands and state why one cannot run.
-  The replay bar is one row: Play/Pause/Replay, Stop, seek slider over the free width, `position / duration`, state,
+  The replay bar is one row: Play/Pause, Stop, seek slider over the free width, `position / duration`, state,
   speed 0.1x..100x and Max, Loop, Range, Details, Close; it wraps in narrow windows. While an offline source is open it
   replaces the live snapshot in all Trace panels; live capture continues underneath and returns on Close.
   "Range" opens the range row (REQ-TX-016, Proposed): start and end in seconds relative to the recording start with
@@ -43,12 +43,23 @@ reader/replay engine, Trace panels.
 
   Replay is virtual only; nothing is transmitted.
 
+## Data without playing (2026-12-29)
+
+A recording can be looked at without playing it, as in a measurement data viewer (REQ-PLOT-004, DEV-DEC-136).
+
+- **After opening** the position is the end of the recording. All views show the last 30 seconds. "Play" starts at the beginning.
+- **After a jump** (slider, Loop range, Stop) the views show the 30 seconds before the new position, but nothing from before the range. "Play" continues there. At the start nothing comes before it, so the views are empty.
+- **A signal added while paused** gets its values at once: the part of the recording that is shown, up to 5 minutes, is read again for the signals. The Trace stays as it is. A signal added during playback has values from then on.
+- **Triggers and scripts** only get frames that are played, never those read for the views.
+- "Frames played" does not count these frames. The totals of Bus Statistics do.
+- Every view keeps its own bounds: the Trace holds 8192 frames, a signal its newest samples. A signal with 1000 values per second therefore covers about 16 of the 30 seconds.
+
 ## Channel statistics while replaying (2026-12-27)
 
 Bus Statistics counts the replayed frames per channel (REQ-CAN-013) as long as no measurement runs. Before, it went on showing the last measurement.
 
 - **Rates** refer to the time of the recording. They are the same at every replay speed and stay visible while the replay is paused. After about half a second without frames they are zero.
-- **Totals** start at the beginning of the recording or after the last jump: seek, Stop, a changed range, or the next pass of a loop.
+- **Totals** start 30 seconds before the last jump (seek, a changed range), at the start after Stop, or with the next pass of a loop.
 - **Not available:** bus load, because recordings do not hold the bit rate; bus state and error frames, because recorded bus events are not synchronized with the frames.
 - Capture loss and capture memory belong to a measurement and are not shown for a recording.
 - After the recording is closed, the numbers of the last measurement are back.
@@ -92,6 +103,7 @@ directories (`import.rs`).
 | REQ-LOG-006 | `RecordingTap`, independent of `TraceHistory` | `recorded_virtual_frames_reopen_identically...` (RAM rows unaffected), `unwritable_directory...`, `recorder_failure_mid_run...` |
 | REQ-LOG-001/003/005 | Rolling PCAPNG writer, completion marker, reader | reopen test (identical frames/order/timestamps, complete set, >= 2 segments) |
 | REQ-TRACE-046/047/048 | Index, seek, speed, pause, bounded pages | `replay_controller_state_transitions`, `paging_and_window_stay_bounded`, `worker_session_plays_seeks_and_closes` |
+| REQ-PLOT-004 | Reading the time before the position | `a_jump_shows_the_time_before_it_in_every_state`, `a_signal_added_while_paused_shows_what_was_played`, `the_time_before_a_target_is_read_at_once_in_every_state` |
 | REQ-ARCH-013 | Non-blocking tap, background index/replay/finalize | failure tests keep capture running |
 | REQ-TX-018 (Proposed) | `import.rs`, `OpenJob` dispatch by extension | `each_format_imports_...`, `asc_skipped_lines_...`, `corrupt_files_fail_...`, `cancel_mid_conversion_...`, `dropping_a_job_cancels_...`, `replay_session_plays_an_import_...` |
 | Explicit failure | Warnings and error text | `missing_marker_and_segments...`, `truncated_file_shows_partial_data...`, `bad_input_fails_explicitly...`, `recording_requires_a_running_capture...` |

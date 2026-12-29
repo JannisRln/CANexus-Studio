@@ -65,6 +65,11 @@ use crate::{
 pub const POLL_BATCH: usize = 512;
 /// Most recent frames retained for paging (bounded memory).
 pub const WINDOW_FRAMES: usize = 8 * 1024;
+/// How much of the recording before the target of a jump is read at once, so
+/// that the views show what led to it.
+const LEAD_NS: u64 = 30_000_000_000;
+/// The longest part already shown that is read again when a signal is added.
+const REREAD_NS: u64 = 300_000_000_000;
 /// Minimum interval between published snapshots.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(30);
 /// Wake-up cadence while playing or waiting for the next frame.
@@ -995,6 +1000,28 @@ pub fn range_error_text(error: ReplayError) -> String {
     }
 }
 
+/// Frames before the position that are still to be read for the views.
+#[derive(Clone, Copy, Debug)]
+struct Lead {
+    /// Frames before this time belong to it.
+    end: u64,
+    /// The position, where playback continues.
+    position: u64,
+    /// Everything but the signals already has these frames.
+    signals_only: bool,
+}
+
+/// Why frames are delivered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    /// They are played. Only these reach triggers and scripts.
+    Played,
+    /// They come before the target of a jump.
+    Lead,
+    /// Only the signals need them again.
+    Signals,
+}
+
 /// Deterministic replay controller: engine plus bounded Trace window.
 ///
 /// All time is supplied by the caller; it performs no sleeping or thread
@@ -1012,6 +1039,8 @@ pub struct OfflinePlayer<S: FrameSource> {
         Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
     page_probe: HistoryProbe<CanFrame>,
     page_epoch: u64,
+    /// Frames that entered `window` since the recording was opened.
+    admitted: u64,
     scratch: Vec<RecordedFrame>,
     first_ns: u64,
     duration_ns: u64,
@@ -1027,6 +1056,15 @@ pub struct OfflinePlayer<S: FrameSource> {
     time_origins: crate::trace_format::TimeOrigins,
     /// Start time of an imported log; `None` uses the PCAPNG packet time.
     wall_hint: Option<ImportWall>,
+    /// Time before the target of a jump that is read, [`LEAD_NS`].
+    pub(crate) lead_ns: u64,
+    lead: Option<Lead>,
+    /// Time of the first frame the views were given since the last jump.
+    shown_from: u64,
+    /// Time of the last frame played since the last jump.
+    played_to: Option<u64>,
+    /// [`SignalFeed::missing_since`] of the samples delivered.
+    delivered: Option<(u64, u64)>,
     /// Opt-in trigger evaluation of the replayed frames.
     triggers: Option<crate::replay_triggers::ReplayTriggers>,
     /// Opt-in scripts that receive the replayed frames.
@@ -1080,6 +1118,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             bus_event_correlations: Arc::new(HashMap::new()),
             page_probe: HistoryProbe::new(),
             page_epoch: 0,
+            admitted: 0,
             scratch: Vec::new(),
             first_ns,
             duration_ns,
@@ -1091,6 +1130,11 @@ impl<S: FrameSource> OfflinePlayer<S> {
             xcp: None,
             time_origins,
             wall_hint,
+            lead_ns: LEAD_NS,
+            lead: None,
+            shown_from: first_ns,
+            played_to: None,
+            delivered: None,
             triggers: None,
             scripts: None,
             timing: crate::msg_timing::TimingCollector::default(),
@@ -1176,7 +1220,10 @@ impl<S: FrameSource> OfflinePlayer<S> {
 
     /// Starts or resumes playback; a finished replay restarts from the beginning.
     pub fn play(&mut self, now: Duration) {
-        if self.engine.state() == ReplayState::Finished {
+        let end = self.bounds().1;
+        if self.engine.state() == ReplayState::Finished
+            || self.lead.is_some_and(|lead| lead.position >= end)
+        {
             self.seek(now, 0);
         }
         if let Err(error) = self.engine.play(now) {
@@ -1227,23 +1274,27 @@ impl<S: FrameSource> OfflinePlayer<S> {
 
     /// Discards decoded samples and statistics after a position jump.
     fn restart_measurements(&mut self) {
-        if let Some(feed) = &self.signals {
-            feed.reset();
-        }
-        if let Some(decoder) = &mut self.xcp {
-            decoder.clear();
-        }
+        self.restart_signals();
         self.timing.restart();
         self.channels.restart();
         self.statistics_dirty = true;
         self.transfers.restart();
     }
 
-    /// Seeks to `relative_ns` after the first frame and clears the Trace window.
-    pub fn seek(&mut self, now: Duration, relative_ns: u64) {
-        let target = self
-            .first_ns
-            .saturating_add(relative_ns.min(self.duration_ns));
+    fn restart_signals(&mut self) {
+        if let Some(feed) = &self.signals {
+            feed.reset();
+            self.delivered = feed.missing_since();
+        }
+        if let Some(decoder) = &mut self.xcp {
+            decoder.clear();
+        }
+    }
+
+    /// The position moved to `target`: forgets what was shown and reads the
+    /// time before it with the next polls. Triggers and scripts only get what
+    /// is played afterwards.
+    fn jumped(&mut self, now: Duration, target: u64) {
         self.clear_window();
         self.restart_measurements();
         if let Some(triggers) = &mut self.triggers {
@@ -1252,10 +1303,76 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(scripts) = &mut self.scripts {
             scripts.jumped();
         }
-        if let Err(error) = self.engine.seek(now, target) {
+        self.played_to = None;
+        let from = target.saturating_sub(self.lead_ns);
+        self.read_from(now, from, target, target, false);
+    }
+
+    /// Reads the frames from `from` up to `end` with the next polls. Playback
+    /// then continues at `position`.
+    fn read_from(&mut self, now: Duration, from: u64, end: u64, position: u64, signals_only: bool) {
+        let from = from.max(self.bounds().0).min(end);
+        self.shown_from = from;
+        self.lead = (from < end).then_some(Lead {
+            end,
+            position,
+            signals_only,
+        });
+        if let Err(error) = self.engine.seek_from(now, from, position) {
+            self.lead = None;
             self.fail(&error);
         }
         self.dirty = true;
+    }
+
+    /// Start and end of the range, or of the recording without one.
+    fn bounds(&self) -> (u64, u64) {
+        let end = self.first_ns.saturating_add(self.duration_ns);
+        self.engine.range().unwrap_or((self.first_ns, end))
+    }
+
+    /// Delivers the frames again if signals were added or reset while the
+    /// position stands still. During playback they get what is played.
+    fn refresh_signals(&mut self, now: Duration) {
+        let Some(feed) = &self.signals else { return };
+        let missing = feed.missing_since();
+        if missing == self.delivered {
+            return;
+        }
+        let still = matches!(
+            self.engine.state(),
+            ReplayState::Paused | ReplayState::Finished
+        );
+        if missing.is_none() || (!still && self.lead.is_none()) {
+            self.delivered = missing;
+            return;
+        }
+        if let Some(lead) = self.lead.filter(|lead| !lead.signals_only) {
+            // The other views did not get all frames yet either.
+            self.clear_window();
+            self.restart_measurements();
+            let from = lead.position.saturating_sub(self.lead_ns);
+            self.read_from(now, from, lead.end, lead.position, false);
+            return;
+        }
+        let (end, position) = match self.lead {
+            Some(lead) => (lead.end, lead.position),
+            None => {
+                let position = self.engine.position(now);
+                let played = self.played_to.map(|last| last.saturating_add(1));
+                (played.unwrap_or(position), position)
+            }
+        };
+        self.restart_signals();
+        let from = self.shown_from.max(position.saturating_sub(REREAD_NS));
+        self.read_from(now, from, end, position, true);
+    }
+
+    /// Jumps to `relative_ns` after the first frame, but not out of the range.
+    pub fn seek(&mut self, now: Duration, relative_ns: u64) {
+        let (start, end) = self.bounds();
+        let target = self.first_ns.saturating_add(relative_ns);
+        self.jumped(now, target.clamp(start, end));
     }
 
     /// Restricts playback to `range` (nanoseconds relative to the first
@@ -1269,14 +1386,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             Ok(()) => {
                 self.range_error = None;
                 // The position may have snapped into the new range.
-                self.clear_window();
-                self.restart_measurements();
-                if let Some(triggers) = &mut self.triggers {
-                    triggers.jumped();
-                }
-                if let Some(scripts) = &mut self.scripts {
-                    scripts.jumped();
-                }
+                let target = self.engine.position(now);
+                self.jumped(now, target);
             }
             Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
             Err(error) => self.range_error = Some(error),
@@ -1298,6 +1409,10 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// Returns how long to wait until the next frame is due, if known.
     pub fn poll(&mut self, now: Duration) -> Option<Duration> {
         self.scratch.clear();
+        self.refresh_signals(now);
+        if let Some(lead) = self.lead {
+            return self.read_lead(now, lead);
+        }
         if let Some(scripts) = &mut self.scripts {
             if let Err(error) = scripts.sync() {
                 self.error = Some(error);
@@ -1331,81 +1446,13 @@ impl<S: FrameSource> OfflinePlayer<S> {
         }
         if wrap.is_some() {
             self.restart_measurements();
+            self.shown_from = self.bounds().0;
+            self.played_to = None;
         }
-        if !self.scratch.is_empty() {
-            self.dirty = true;
-            if let Some(feed) = &self.signals {
-                let first = self.first_ns;
-                let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
-                while gaps.next_if(|&gap| gap < start).is_some() {}
-                feed.submit_timeline_with_gaps(self.scratch.iter().enumerate().skip(start).map(
-                    |(index, frame)| {
-                        let time = frame.timeline_ns.saturating_sub(first);
-                        (frame.observed, time, gaps.next_if_eq(&index).is_some())
-                    },
-                ));
-                if let Some(decoder) = &mut self.xcp {
-                    for frame in &self.scratch[start..] {
-                        decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
-                    }
-                    for (batch, timeline) in decoder.take_batches() {
-                        if let Some(scripts) = &self.scripts {
-                            scripts.values(&batch);
-                        }
-                        feed.submit_xcp_timeline(batch, timeline);
-                    }
-                }
-            }
-            if let Some(triggers) = &mut self.triggers {
-                triggers.feed(&self.scratch);
-            }
-            if let Some(scripts) = &mut self.scripts {
-                scripts.feed(&self.scratch, self.engine.last_poll_gaps());
-            }
-            // A configuration offered since the last batch applies first.
-            self.timing.refresh();
-            // No period may span a record the reader skipped.
-            let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
-            while gaps.next_if(|&gap| gap < start).is_some() {}
-            for (index, frame) in self.scratch.iter().enumerate().skip(start) {
-                if gaps.next_if_eq(&index).is_some() {
-                    self.timing.note_gap();
-                    self.transfers.note_gap();
-                }
-                self.timing.observe(std::slice::from_ref(&frame.observed));
-                self.channels
-                    .observe(&frame.observed, Duration::from_nanos(frame.timeline_ns));
-                self.transfers
-                    .observe(std::slice::from_ref(&frame.observed));
-            }
-            self.statistics_dirty = true;
-            for frame in self.scratch.drain(..) {
-                if self.window.len() == WINDOW_FRAMES {
-                    if let Some(evicted) = self.window.pop_front() {
-                        let key = (evicted.id, evicted.channel);
-                        if let Some(count) = self.provenance_occurrences.get_mut(&key) {
-                            *count -= 1;
-                            if *count == 0 {
-                                self.provenance_occurrences.remove(&key);
-                                self.original_provenance.remove(&key);
-                            }
-                        }
-                    }
-                }
-                if let Some(provenance) = frame.original_provenance {
-                    let key = (frame.observed.id, frame.observed.channel);
-                    *self.provenance_occurrences.entry(key).or_default() += 1;
-                    self.original_provenance.insert(key, provenance);
-                }
-                // Only adds clocks not seen before; existing origins stay.
-                let hint = self.wall_hint;
-                self.time_origins
-                    .record_first_with(&[frame.observed], &mut |ts| {
-                        wall_clock_for(ts, frame.timeline_ns, hint)
-                    });
-                self.window.push_back(frame.observed);
-            }
+        if let Some(last) = self.scratch.get(start..).and_then(<[_]>::last) {
+            self.played_to = Some(last.timeline_ns);
         }
+        self.deliver(start, Delivery::Played);
         if self.engine.state() == ReplayState::Finished {
             if let Some(triggers) = &mut self.triggers {
                 triggers.finish();
@@ -1421,6 +1468,117 @@ impl<S: FrameSource> OfflinePlayer<S> {
             self.statistics_dirty |= self.channels.advance(position);
         }
         next
+    }
+
+    /// Reads the next frames before the position.
+    fn read_lead(&mut self, now: Duration, lead: Lead) -> Option<Duration> {
+        let read = self
+            .engine
+            .advance(now, lead.end, lead.position, &mut self.scratch);
+        match read {
+            Ok(false) => {}
+            Ok(true) => {
+                self.lead = None;
+                self.dirty = true;
+            }
+            Err(error) => {
+                self.lead = None;
+                self.fail(&error);
+            }
+        }
+        let delivery = if lead.signals_only {
+            Delivery::Signals
+        } else {
+            Delivery::Lead
+        };
+        self.deliver(0, delivery);
+        Some(Duration::ZERO)
+    }
+
+    /// Hands the frames just read to the views, from `start` on to all that
+    /// measure time.
+    fn deliver(&mut self, start: usize, delivery: Delivery) {
+        let played = delivery == Delivery::Played;
+        if self.scratch.is_empty() {
+            return;
+        }
+        self.dirty = true;
+        if let Some(feed) = &self.signals {
+            let first = self.first_ns;
+            let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+            while gaps.next_if(|&gap| gap < start).is_some() {}
+            feed.submit_timeline_with_gaps(self.scratch.iter().enumerate().skip(start).map(
+                |(index, frame)| {
+                    let time = frame.timeline_ns.saturating_sub(first);
+                    (frame.observed, time, gaps.next_if_eq(&index).is_some())
+                },
+            ));
+            if let Some(decoder) = &mut self.xcp {
+                for frame in &self.scratch[start..] {
+                    decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
+                }
+                for (batch, timeline) in decoder.take_batches() {
+                    if let Some(scripts) = self.scripts.as_ref().filter(|_| played) {
+                        scripts.values(&batch);
+                    }
+                    feed.submit_xcp_timeline(batch, timeline);
+                }
+            }
+        }
+        if let Some(triggers) = self.triggers.as_mut().filter(|_| played) {
+            triggers.feed(&self.scratch);
+        }
+        if let Some(scripts) = self.scripts.as_mut().filter(|_| played) {
+            scripts.feed(&self.scratch, self.engine.last_poll_gaps());
+        }
+        if delivery == Delivery::Signals {
+            self.scratch.clear();
+            return;
+        }
+        // A configuration offered since the last batch applies first.
+        self.timing.refresh();
+        // No period may span a record the reader skipped.
+        let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+        while gaps.next_if(|&gap| gap < start).is_some() {}
+        for (index, frame) in self.scratch.iter().enumerate().skip(start) {
+            if gaps.next_if_eq(&index).is_some() {
+                self.timing.note_gap();
+                self.transfers.note_gap();
+            }
+            self.timing.observe(std::slice::from_ref(&frame.observed));
+            self.channels
+                .observe(&frame.observed, Duration::from_nanos(frame.timeline_ns));
+            self.transfers
+                .observe(std::slice::from_ref(&frame.observed));
+        }
+        self.statistics_dirty = true;
+        for frame in self.scratch.drain(..) {
+            if self.window.len() == WINDOW_FRAMES {
+                if let Some(evicted) = self.window.pop_front() {
+                    let key = (evicted.id, evicted.channel);
+                    if let Some(count) = self.provenance_occurrences.get_mut(&key) {
+                        *count -= 1;
+                        if *count == 0 {
+                            self.provenance_occurrences.remove(&key);
+                            self.original_provenance.remove(&key);
+                        }
+                    }
+                }
+            }
+            if let Some(provenance) = frame.original_provenance {
+                let key = (frame.observed.id, frame.observed.channel);
+                *self.provenance_occurrences.entry(key).or_default() += 1;
+                self.original_provenance.insert(key, provenance);
+            }
+            // Only adds clocks not seen before; existing origins stay.
+            let hint = self.wall_hint;
+            self.time_origins
+                .record_first_with(&[frame.observed], &mut |ts| {
+                    wall_clock_for(ts, frame.timeline_ns, hint)
+                });
+            self.window.push_back(frame.observed);
+            self.admitted += 1;
+        }
     }
 
     /// Playback status at `now`.
@@ -1517,10 +1675,10 @@ impl<S: FrameSource> OfflinePlayer<S> {
             comparison_rows,
             anchors,
             retained: self.window.len(),
-            admitted: self.engine.emitted(),
+            admitted: self.admitted,
             oldest: self.window.front().map(|event| event.id.sequence),
             newest: self.window.back().map(|event| event.id.sequence),
-            accepted: self.engine.emitted(),
+            accepted: self.admitted,
             epoch: self.page_epoch,
             replay_page_probe: Some(self.page_probe.clone()),
             error: self.error.clone(),
@@ -1872,6 +2030,7 @@ fn run_worker<S: FrameSource>(
         }
         player.serve_pages();
         wait = match (current.state, next_due) {
+            _ if player.lead.is_some() => Duration::from_millis(1),
             (ReplayState::Playing, Some(due)) if due.is_zero() => Duration::from_millis(1),
             (ReplayState::Playing, Some(due)) => due.min(TICK),
             (ReplayState::Playing, None) => TICK,
@@ -2040,6 +2199,7 @@ mod tests {
             canexus_core::statistics::message_timing::TimeoutState::WithinLimit
         );
         assert!(player.take_statistics().is_none(), "unchanged");
+        player.lead_ns = 0;
         player.seek(Duration::ZERO, 300 * STEP_NS);
         assert!(
             player.take_statistics().unwrap().timing.rows.is_empty(),
@@ -2262,6 +2422,17 @@ mod tests {
         assert_eq!(status.bookmarks.len(), 1);
         assert_eq!(status.bookmarks[0].sequence, Some(5));
         assert_eq!(status.engine.time_regressions, 0);
+
+        // The frames before the target of a jump are only shown.
+        player.pause(Duration::ZERO);
+        player.seek(Duration::ZERO, 10 * STEP_NS);
+        player.poll(Duration::ZERO);
+        assert_eq!(player.window_len(), 10);
+        drain(&mut player);
+        if let Some(triggers) = &mut player.triggers {
+            triggers.pump(true);
+        }
+        assert_eq!(link.status().bookmarks.len(), 1);
     }
 
     #[test]
@@ -2484,15 +2655,21 @@ mod tests {
             6 + 20,
             "10x: 2 ms covers 20 ms of data"
         );
-        // Seek clears the window, keeps the intent and resumes at the target.
+        // Seek clears the window, keeps the intent, reads what was before and
+        // resumes at the target.
+        player.lead_ns = 20 * STEP_NS;
         player.seek(ms(902), 60 * STEP_NS);
         assert_eq!(player.window_len(), 0);
         assert_eq!(player.status(ms(902)).state, ReplayState::Playing);
-        player.poll(ms(902));
-        assert_eq!(
-            player.snapshot(PageRequests::default()).rows[0].id.sequence,
-            60
-        );
+        player.poll(ms(903));
+        assert_eq!(player.status(ms(903)).position_ns, 60 * STEP_NS);
+        let sequences = |player: &mut OfflinePlayer<RecordingSource>| {
+            let rows = player.snapshot(PageRequests::default()).rows;
+            rows.iter().map(|row| row.id.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(&mut player), (40..60).collect::<Vec<_>>());
+        player.poll(ms(904));
+        assert_eq!(sequences(&mut player), (40..=70).collect::<Vec<_>>());
         // Seek beyond the end finishes; Play restarts from the beginning.
         player.seek(ms(910), u64::MAX);
         player.poll(ms(911));
@@ -2504,6 +2681,53 @@ mod tests {
             player.snapshot(PageRequests::default()).rows[0].id.sequence,
             0
         );
+    }
+
+    #[test]
+    fn a_jump_shows_the_time_before_it_in_every_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 2_000, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let now = Duration::ZERO;
+        let settle = |player: &mut OfflinePlayer<RecordingSource>| {
+            for _ in 0..10 {
+                player.poll(now);
+            }
+            let rows = player.snapshot(PageRequests::default()).rows;
+            let ends = [rows.first(), rows.last()];
+            (
+                player.window_len(),
+                ends.map(|row| row.map(|row| row.id.sequence)),
+            )
+        };
+        // Paused, over several polls.
+        player.seek(now, 1_500 * STEP_NS);
+        player.poll(now);
+        assert_eq!(player.window_len(), POLL_BATCH);
+        assert_eq!(player.status(now).position_ns, 1_500 * STEP_NS);
+        assert_eq!(settle(&mut player), (1_500, [Some(0), Some(1_499)]));
+        assert_eq!(player.status(now).state, ReplayState::Paused);
+        // To the end, which then counts as played.
+        player.seek(now, u64::MAX);
+        assert_eq!(settle(&mut player), (2_000, [Some(0), Some(1_999)]));
+        assert_eq!(player.status(now).state, ReplayState::Finished);
+        // A range is not left; its start has nothing before it.
+        player.set_range(now, Some((100 * STEP_NS, 300 * STEP_NS)));
+        assert_eq!(settle(&mut player), (201, [Some(100), Some(300)]));
+        player.seek(now, 200 * STEP_NS);
+        assert_eq!(settle(&mut player), (100, [Some(100), Some(199)]));
+        player.stop(now);
+        assert_eq!(settle(&mut player), (0, [None, None]));
+        // Another jump replaces an unfinished one.
+        player.set_range(now, None);
+        player.seek(now, 1_900 * STEP_NS);
+        player.poll(now);
+        player.seek(now, 10 * STEP_NS);
+        assert_eq!(settle(&mut player), (10, [Some(0), Some(9)]));
+        // The statistics have the time before too.
+        let statistics = player.take_statistics().unwrap();
+        let frames = statistics.channels.iter().map(|c| c.rx_total + c.tx_total);
+        assert_eq!(frames.sum::<u64>(), 10);
     }
 
     #[test]
@@ -2632,6 +2856,113 @@ mod tests {
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
         assert_eq!(first.value(), 100.0);
+    }
+
+    #[test]
+    fn a_signal_added_while_paused_shows_what_was_played() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        use canexus_core::can::CanId;
+        // Message 0x100 comes every 256 ms, 0x101 one millisecond later.
+        let dir = tempfile::tempdir().unwrap();
+        let mut player = player(open(&record(dir.path(), 2_000, 1 << 20)).unwrap());
+        let dbc = "BO_ 256 A: 3 X\n SG_ V : 0|8@1+ (1,0) [0|255] \"\" X\n\n\
+                   BO_ 257 B: 3 X\n SG_ W : 0|8@1+ (1,0) [0|255] \"\" X\n";
+        let mut library = DbcLibrary::default();
+        let dbc_id = library.allocate_id();
+        let entry = import_text(dbc_id, "t".into(), None, dbc, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        let slots = library.snapshot();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        hub.with_state(|state| state.set_dbc(Arc::clone(&slots)));
+        let select = |id: u16| {
+            let id = CanId::standard(id).unwrap();
+            let message = &slots[0].entry.message(id).unwrap().message;
+            let meta = SeriesMeta::new(dbc_id.get(), id, message, &message.signals[0]);
+            hub.with_state(|state| state.select(meta)).unwrap();
+        };
+        let feed = hub.feed(FeedOrigin::Replay);
+        player.set_signal_feed(Some(feed)).unwrap();
+        // Sample times in ms per signal, once everything read is decoded.
+        let times = |player: &mut OfflinePlayer<RecordingSource>, now| {
+            for _ in 0..10 {
+                player.poll(now);
+            }
+            assert!(player.lead.is_none());
+            let feed = player.signals.as_ref().unwrap();
+            assert!(feed.drain(Duration::from_secs(10)));
+            let mut found: Vec<Vec<u64>> = hub.with_state(|state| {
+                let series = state.series().iter();
+                series
+                    .map(|series| {
+                        let samples = series.samples().iter();
+                        samples.map(|s| (s.t * 1e3).round() as u64).collect()
+                    })
+                    .collect()
+            });
+            found.sort();
+            found
+        };
+        let sequences = |player: &mut OfflinePlayer<RecordingSource>| {
+            let rows = player.snapshot(PageRequests::default()).rows;
+            (rows[0].id.sequence, rows.last().unwrap().id.sequence)
+        };
+        let ms = Duration::from_millis;
+
+        // The jump of an opened recording comes before the store follows it.
+        select(0x100);
+        player.lead_ns = 1_000 * STEP_NS;
+        player.seek(ms(0), 1_500 * STEP_NS);
+        player.poll(ms(0));
+        hub.set_active_origin(FeedOrigin::Replay);
+        let first = [512, 768, 1_024, 1_280];
+        let counts = |player: &mut OfflinePlayer<RecordingSource>| {
+            let admitted = player.snapshot(PageRequests::default()).admitted;
+            (player.status(Duration::ZERO).emitted, admitted)
+        };
+        assert_eq!(times(&mut player, ms(0)), [first]);
+        assert_eq!(player.window_len(), 1_000);
+        // Added while paused: the Trace keeps its rows.
+        let epoch = player.page_epoch;
+        select(0x101);
+        assert_eq!(times(&mut player, ms(0)), [first, first.map(|t| t + 1)]);
+        assert_eq!(player.page_epoch, epoch);
+        assert_eq!(counts(&mut player), (0, POLL_BATCH as u64 + 1_000));
+        assert_eq!(sequences(&mut player), (500, 1_499));
+        assert_eq!(player.status(ms(0)).position_ns, 1_500 * STEP_NS);
+
+        // After playing on, both the time before and the played part count.
+        player.play(ms(10));
+        player.poll(ms(110));
+        player.pause(ms(110));
+        assert_eq!(sequences(&mut player), (500, 1_600));
+        let played = [512, 768, 1_024, 1_280, 1_536];
+        hub.with_state(|state| {
+            let key = state.selection()[1].key.clone();
+            state.deselect(&key);
+        });
+        assert_eq!(times(&mut player, ms(120)), [played]);
+        select(0x101);
+        let both = [played, played.map(|t| t + 1)];
+        assert_eq!(times(&mut player, ms(120)), both);
+        // Playback continues with the next frame, once.
+        player.play(ms(130));
+        player.poll(ms(135));
+        assert_eq!(sequences(&mut player), (500, 1_605));
+        assert_eq!(player.window_len(), 1_106);
+        assert_eq!(counts(&mut player), (106, POLL_BATCH as u64 + 1_106));
+        // While playing nothing is read again.
+        hub.with_state(|state| {
+            let key = state.selection()[1].key.clone();
+            state.deselect(&key);
+        });
+        select(0x101);
+        player.poll(ms(140));
+        assert!(player.lead.is_none());
+        player.pause(ms(140));
+        assert_eq!(times(&mut player, ms(150)), [played]);
     }
 
     #[test]
@@ -2850,6 +3181,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 200, 4096);
         let mut player = player(open(&set).unwrap());
+        player.lead_ns = 0;
         player.seek(Duration::ZERO, 100 * STEP_NS);
         drain(&mut player);
         let snapshot = player.snapshot(PageRequests::default());
@@ -2898,6 +3230,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 200, 4096);
         let mut player = player(open(&set).unwrap());
+        player.lead_ns = 0;
         player.seek(Duration::ZERO, 100 * STEP_NS);
         drain(&mut player);
         let snapshot = player.snapshot(PageRequests::default());
@@ -3040,7 +3373,9 @@ mod tests {
         // worker cannot replay frames between two independently queued commands.
         session.pause();
         session.seek(100 * STEP_NS);
-        wait_until("seek clears", &|| session.snapshot().rows.is_empty());
+        wait_until("only what was before is shown", &|| {
+            session.snapshot().rows[..] == rows[..100]
+        });
         wait_until("position", &|| {
             session.status().position_ns == 100 * STEP_NS
         });
