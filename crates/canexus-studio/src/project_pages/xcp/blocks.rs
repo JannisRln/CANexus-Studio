@@ -16,7 +16,10 @@ use std::{
 };
 
 use canexus_core::xcp::{calibration::PreparedBlock, scalar::RawValue};
-use canexus_project::xcp_limits::{Limits, Unreadable};
+use canexus_project::{
+    xcp_conversions::Conversion,
+    xcp_limits::{Limits, Unreadable},
+};
 
 use super::{
     calibration::error_name,
@@ -443,13 +446,23 @@ impl ElementLimits {
 
     /// Why the limits forbid a value of an element.
     pub(super) fn problem(&self, index: u32, value: RawValue) -> Option<String> {
+        self.problem_in(index, value, None)
+    }
+
+    /// [`Self::problem`], which names the limit in the unit of `conversion`.
+    pub(super) fn problem_in(
+        &self,
+        index: u32,
+        value: RawValue,
+        conversion: Option<&Conversion>,
+    ) -> Option<String> {
         let limits = match &self.own {
             Some((ecu, path, dimensions)) => {
                 limits::of_path(ecu, &format!("{path}{}", subscript(index, dimensions)))
             }
             None => self.whole,
         };
-        limits::refusal(limits, value)
+        limits::refusal_in(limits, value, conversion)
     }
 }
 

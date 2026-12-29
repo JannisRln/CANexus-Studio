@@ -329,9 +329,10 @@ fn take_conversion(ecu: &str, path: &str, part: &str, found: &FoundScale) -> Ste
     }
 }
 
-/// Takes the conversion of an axis if the project has none.
-pub(super) fn take_axis_conversion(ecu: &str, path: &str, facts: &Facts) {
-    take_conversion(ecu, path, path, &facts.scale);
+/// Takes the conversion of a whole array if the project has none. `false` if
+/// nothing was taken.
+pub(super) fn take_array_conversion(ecu: &str, path: &str, facts: &Facts) -> bool {
+    matches!(take_conversion(ecu, path, path, &facts.scale), Step::Taken)
 }
 
 /// `Err(None)`: different ones for one variable.

@@ -422,10 +422,22 @@ pub(crate) fn step(
 
 /// Result of a write in words, for the status column.
 pub(crate) fn state_text(value: RawValue, state: WriteState) -> String {
+    state_text_as(value, state, |value| value.to_string())
+}
+
+/// [`state_text`] with another way to show the values.
+pub(super) fn state_text_as(
+    value: RawValue,
+    state: WriteState,
+    show: impl Fn(RawValue) -> String,
+) -> String {
+    let value = show(value);
     match state {
         WriteState::Queued | WriteState::Writing => format!("Writing {value}…"),
         WriteState::Verified => "Written · verified".to_owned(),
-        WriteState::Differs(read) => format!("Written {value}, but the ECU holds {read}"),
+        WriteState::Differs(read) => {
+            format!("Written {value}, but the ECU holds {}", show(read))
+        }
         WriteState::Unread => format!("Written {value} · could not be read back"),
         WriteState::Moved => format!(
             "Written {value}, but the pointer changed meanwhile: it may be in the previous object"

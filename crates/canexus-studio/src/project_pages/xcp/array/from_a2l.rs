@@ -1,4 +1,5 @@
-//! Finds the axes of an array in the A2L file of its ECU (REQ-CAL-009).
+//! Finds the axes and the unit of an array in the A2L file of its ECU
+//! (REQ-CAL-009, REQ-CAL-011).
 //!
 //! The user starts this. The file names variables; they are looked up in the
 //! firmware like any other, and no address of the file is used. An axis or a
@@ -105,7 +106,7 @@ impl Transfer {
             match search.aggregate(&next.path)? {
                 Ok(selection) => {
                     if let Some(facts) = &next.facts {
-                        from_a2l::take_axis_conversion(&self.ecu, &next.path, facts);
+                        from_a2l::take_array_conversion(&self.ecu, &next.path, facts);
                     }
                     self.found.push((next.role, selection));
                 }
@@ -136,6 +137,7 @@ impl Transfer {
             .ok_or_else(|| format!("{} is not in the A2L file", self.path))?;
         let [columns, rows] = facts
             .axes
+            .clone()
             .map_err(|()| format!("The A2L file has different axes for {}", self.path))?;
         let wanted: Vec<_> = [(Role::Columns, columns), (Role::Rows, rows)]
             .into_iter()
@@ -149,11 +151,13 @@ impl Transfer {
                 })
             })
             .collect();
-        if wanted.is_empty() {
-            return Err(format!(
-                "The A2L file names no array as an axis of {}",
-                self.path
-            ));
+        let converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
+        if wanted.is_empty() && !converted {
+            return Err(if self.roles.is_empty() {
+                format!("The A2L file has no unit of {} to take", self.path)
+            } else {
+                format!("The A2L file names no array as an axis of {}", self.path)
+            });
         }
         Ok(wanted)
     }
@@ -219,6 +223,7 @@ mod tests {
             map("cal_ignition_map_ddeg", "MAP", &["N", "L"]),
             map("cal_boost_curve_hpa", "CURVE", &["X"]),
             map("cal_injector_trim", "VAL_BLK", &[]),
+            map("gear_table", "VAL_BLK", &[]).replace("NO_COMPU_METHOD", "tenth"),
         ]
         .concat();
         let mut project = demo_with_a2l(dir.path(), &objects);
@@ -239,7 +244,7 @@ mod tests {
         let outcome = transfer(&project, "cal_ignition_map_ddeg", &both);
         assert_eq!(axes(&outcome), [speed, load.clone()]);
         assert_eq!(outcome.kind, StatusKind::Success);
-        // The project names a unit already, which stays.
+        // The demo has the unit of the map; the axis names one already too.
         limits::apply(&mut project);
         limits::update(&project);
         let conversion = limits::conversion_of_path("demo_ecu", "cal_speed_axis_rpm");
@@ -260,15 +265,22 @@ mod tests {
                 StatusKind::Error,
                 "The A2L file names no array as an axis of cal_injector_trim",
             ),
+            ("gear_table", StatusKind::Success, "Taken from the A2L file"),
             (
-                "gear_table",
+                "fault_memory",
                 StatusKind::Error,
-                "gear_table is not in the A2L file",
+                "fault_memory is not in the A2L file",
             ),
         ] {
             let outcome = transfer(&project, array, &both);
             assert_eq!((outcome.kind, outcome.text.as_str()), (kind, text));
             assert!(outcome.axes.is_empty());
         }
+        // The values have a unit, although the file names no axis for them.
+        limits::apply(&mut project);
+        limits::update(&project);
+        let unit = |path| limits::conversion_of_path("demo_ecu", path);
+        assert_eq!(unit("gear_table").unwrap().unwrap().factor, 0.1);
+        assert_eq!(unit("cal_injector_trim"), None);
     }
 }

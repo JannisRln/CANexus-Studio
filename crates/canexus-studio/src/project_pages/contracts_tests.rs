@@ -187,6 +187,7 @@ fn array() -> (Value, Vec<(String, Apply)>) {
         ),
         set("columns", json!(8)),
         set("hex", json!(true)),
+        set("stored", json!(true)),
         set("heat", json!(true)),
         set("chart", json!(true)),
     ];

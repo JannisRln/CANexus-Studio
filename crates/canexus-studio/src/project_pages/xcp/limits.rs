@@ -85,6 +85,11 @@ pub(crate) fn of(key: &XcpSignalKey) -> Option<Result<Limits, Unreadable>> {
     of_path(key.ecu()?.as_str(), key.name())
 }
 
+/// Whether an element of an array has a conversion of its own.
+pub(super) fn converted_inside(ecu: &str, path: &str) -> bool {
+    STATE.with_borrow(|state| state.conversions.inside(ecu, path))
+}
+
 /// Conversion of a parameter; `Err` if the stored one cannot be used.
 pub(crate) fn conversion_of_path(ecu: &str, path: &str) -> Option<Result<Conversion, Unreadable>> {
     STATE.with_borrow(|state| {
@@ -149,6 +154,15 @@ pub(crate) fn refusal(
     limits: Option<Result<Limits, Unreadable>>,
     value: RawValue,
 ) -> Option<String> {
+    refusal_in(limits, value, None)
+}
+
+/// [`refusal`], which names the limit in the unit of `conversion`.
+pub(super) fn refusal_in(
+    limits: Option<Result<Limits, Unreadable>>,
+    value: RawValue,
+    conversion: Option<&Conversion>,
+) -> Option<String> {
     let limits = match limits? {
         Ok(limits) => limits,
         Err(Unreadable) => return Some("The limits in the project metadata are unreadable".into()),
@@ -170,11 +184,20 @@ pub(crate) fn refusal(
             limit
         }
     };
-    if let Some(min) = limits.min.filter(|&min| number < bound(min)) {
-        return Some(format!("Below the limit {min}"));
-    }
-    let max = limits.max.filter(|&max| number > bound(max))?;
-    Some(format!("Above the limit {max}"))
+    let below = limits.min.filter(|&min| number < bound(min));
+    let limit = below.or_else(|| limits.max.filter(|&max| number > bound(max)))?;
+    // A negative factor turns the order.
+    let turned = conversion.is_some_and(|conversion| conversion.factor < 0.0);
+    let side = if below.is_some() == turned {
+        "Above"
+    } else {
+        "Below"
+    };
+    let limit = match conversion {
+        Some(conversion) => physical_text(conversion, RawValue::Float64Bits(limit.to_bits())),
+        None => limit.to_string(),
+    };
+    Some(format!("{side} the limit {limit}"))
 }
 
 /// The limits in words, for hints.
@@ -339,6 +362,26 @@ mod tests {
             physical_text(&scale(1.0, 0.0, "ns"), RawValue::Unsigned(u64::MAX)),
             "18446744073709551615 ns"
         );
+    }
+
+    #[test]
+    fn a_refusal_names_the_limit_in_the_unit() {
+        let limits = Some(Ok(Limits {
+            min: Some(10.0),
+            max: Some(400.0),
+        }));
+        let refused = |value, factor| {
+            let conversion = Conversion {
+                factor,
+                offset: 0.0,
+                unit: "°".into(),
+            };
+            refusal_in(limits, RawValue::Unsigned(value), Some(&conversion))
+        };
+        assert_eq!(refused(401, 0.1).as_deref(), Some("Above the limit 40 °"));
+        assert_eq!(refused(9, 0.1).as_deref(), Some("Below the limit 1 °"));
+        assert_eq!(refused(9, -1.0).as_deref(), Some("Above the limit -10 °"));
+        assert_eq!(refused(400, 0.1), None);
     }
 
     #[test]

@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — Maps in their unit (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a865c5b6`; PR opened with this change. Owned scope: `project_pages/xcp/array/numbers.rs` (new), `array.rs`, `array/grid.rs`, `array/values.rs`, `array/from_a2l.rs`, `demo-project-v13`. REQ-CAL-011 (partial), DEV-DEC-123.
+- Implemented: the XCP Array shows its cells, chart and tooltips in the unit of the project and takes typed, calculated and pasted values in it. "Stored values" in View switches back. "From A2L" also takes the missing conversion of the array. A refused value names the limit in the unit.
+- The ignition map of the demo has degrees instead of tenths of a degree. The demo project gets a new folder.
+- Evidence (Linux, local): Clippy; 3563 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: typing, Add, writing, a value above the limit, chart, switching to stored values. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: limits of an array are still entered as stored values; a dialog for own conversions; fixed axes of the A2L file and maps stored together with their axes.
+
 ## DEV-025 — Axes of curves and maps (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `84d4e181`; PR opened with this change. Owned scope: `project_pages/xcp/array/axes.rs` and `array/from_a2l.rs` (new), `array.rs`, `array/grid.rs`, `symbol_search/a2l.rs`, demo firmware and `demo-project-v12`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-122.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `84d4e181`; PR #645, merged as `a865c5b6` with 11 of 11 checks passed on `a1b7a5b4`. Owned scope: `project_pages/xcp/array/axes.rs` and `array/from_a2l.rs` (new), `array.rs`, `array/grid.rs`, `symbol_search/a2l.rs`, demo firmware and `demo-project-v12`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-122.
 - Implemented: in the XCP Array widget the user assigns an array of the ECU to the columns and one to the rows ("Axes"). The headers show their points, the chart is to scale, and the line of the active cell names both points with their unit. "Read" and the start of a measurement read the axes too.
 - "From A2L" in the same menu fills the empty axes with the arrays the A2L file names for common axes, and takes their unit and conversion. Fixed axes and axes stored together with the values are not taken.
 - An axis with another number of values, a structure or a value that is no number is not used, with the reason. If the points do not rise, the chart has equal distances.
