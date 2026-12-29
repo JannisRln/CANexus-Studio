@@ -1065,13 +1065,8 @@ impl TraceTools {
                 );
                 return;
             }
-            match controls.parse_filters() {
-                Ok(filters) => Some(ExportFilter {
-                    filters,
-                    origins: snapshot.time_origins.clone(),
-                    dbc: input.view.dbc.to_vec(),
-                    transfers: snapshot.transfers.clone(),
-                }),
+            match ExportFilter::of_view(controls, input.view.dbc, snapshot) {
+                Ok(filter) => Some(filter),
                 Err(error) => {
                     export.message = Some(format!("Fix the view's filters first: {error}"));
                     return;

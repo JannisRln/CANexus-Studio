@@ -110,6 +110,7 @@ pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> Quer
         sort: controls.sort,
         descending: controls.descending,
         then: controls.then.clone(),
+        related: controls.related,
         need_delta: controls.sort_place(Column::Delta).is_some(),
         max_results: cap,
         keep_last: false,
@@ -856,4 +857,205 @@ fn signal_filter_counts_rows_it_could_not_decode() {
         note.map(String::as_str),
         Some(format!("{short} rows could not be decoded for the signal filter.").as_str())
     );
+}
+
+pub(crate) mod whole_messages {
+    use super::*;
+    use crate::{
+        j1939_transport::{
+            tests::{broadcast, config_dbc, frame},
+            TransferCollector,
+        },
+        trace_filter_groups::{FilterGroups, FilterKind, Target},
+    };
+    use std::time::Duration;
+
+    /// A diagnostic request to 0x7E0 or its answer from 0x7E8.
+    pub(crate) fn uds(sequence: u64, id: u16, data: &[u8]) -> Observed<CanFrame> {
+        Observed {
+            value: CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                data.len() as u8,
+                data,
+            )
+            .unwrap(),
+            ..frame(sequence, sequence, 0x100, &[])
+        }
+    }
+
+    /// Two J1939 broadcasts, a diagnostic exchange with an answer of several
+    /// frames, one without, and unrelated frames in between.
+    pub(crate) fn events() -> Vec<Observed<CanFrame>> {
+        let mut events: Vec<_> = broadcast(0, 0).into();
+        events.push(frame(3, 110, 0x18F0_0421, &[1]));
+        events.push(uds(4, 0x7e0, &[3, 0x22, 0xf1, 0x90]));
+        events.push(uds(
+            5,
+            0x7e8,
+            &[0x10, 10, 0x62, 0xf1, 0x90, b'A', b'B', b'C'],
+        ));
+        events.push(frame(6, 111, 0x18F0_0421, &[2]));
+        events.push(uds(7, 0x7e0, &[0x30, 0, 0]));
+        events.push(uds(8, 0x7e8, &[0x21, b'D', b'E', b'F', b'G', 0, 0, 0]));
+        events.push(uds(9, 0x7e0, &[3, 0x22, 0xf1, 0x95]));
+        events.push(uds(10, 0x7e8, &[4, 0x62, 0xf1, 0x95, 0x41]));
+        events.extend(broadcast(11, 200));
+        events
+    }
+
+    fn transfers(events: &[Observed<CanFrame>]) -> TransferLog {
+        let mut transfers = TransferCollector::default();
+        transfers.observe(events);
+        let log = transfers.log().clone();
+        let mut uds = crate::uds_capture::Collector::new(
+            canexus_core::session::Generation::unique().unwrap(),
+            events[0].id.source,
+            [ChannelId::new(0)].into_iter(),
+            log.uds.clone(),
+        )
+        .unwrap();
+        uds.observe(events, Duration::ZERO);
+        log
+    }
+
+    pub(crate) fn source() -> HistorySource {
+        let events = events();
+        let mut history = TraceHistory::new(SOURCE, limits());
+        for chunk in events.chunks(4) {
+            history.append(batch_of(chunk)).unwrap();
+        }
+        HistorySource {
+            transfers: transfers(&events),
+            ..archive_source(history)
+        }
+    }
+
+    fn rows(edit: impl FnOnce(&mut ModeControls), cap: usize) -> (Vec<(u64, bool)>, QueryResult) {
+        let view = controls(|controls| {
+            controls.related = true;
+            edit(controls);
+        });
+        let mut request = request(spec(TraceMode::Chronological, &view, cap), source());
+        request.dbc = vec![config_dbc(1)];
+        request.spec.filters = view.parse_filters_with(&request.dbc).unwrap();
+        let result = run(request).unwrap();
+        let rows = result
+            .entries
+            .iter()
+            .map(|entry| (entry.seq, entry.accompanies))
+            .collect();
+        (rows, result)
+    }
+
+    #[test]
+    fn a_match_brings_the_other_frames_of_its_message_or_exchange() {
+        // Only the last frame has the name of the J1939 message.
+        let (named, result) = rows(|c| c.name = "engineconfig".into(), 100);
+        assert_eq!(
+            named,
+            [
+                (0, true),
+                (1, true),
+                (2, false),
+                (11, true),
+                (12, true),
+                (13, false)
+            ]
+        );
+        assert_eq!((result.total_matches, result.related), (6, 4));
+        assert_eq!(result.scanned_events, 14);
+        // The flow control belongs to the exchange as well.
+        let (answer, _) = rows(|c| c.data = "21 44".into(), 100);
+        assert_eq!(answer, [(4, true), (5, true), (7, true), (8, false)]);
+        // A frame of its own brings nothing.
+        let (alone, result) = rows(|c| c.id = "18F00421".into(), 100);
+        assert_eq!(alone, [(3, false), (6, false)]);
+        assert_eq!(result.related, 0);
+        let (none, _) = rows(|c| c.id = "123".into(), 100);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_option_is_off_by_default_and_unknown_to_fixed_mode() {
+        let (direct, result) = rows(
+            |c| {
+                c.related = false;
+                c.name = "engineconfig".into();
+            },
+            100,
+        );
+        assert_eq!(direct, [(2, false), (13, false)]);
+        assert_eq!(result.related, 0);
+        let view = controls(|c| {
+            c.related = true;
+            c.id = "7E8".into();
+        });
+        let fixed = run(request(spec(TraceMode::Fixed, &view, 10), source())).unwrap();
+        assert_eq!((fixed.entries.len(), fixed.related), (1, 0));
+    }
+
+    #[test]
+    fn a_stop_rule_and_cleared_frames_stay_out() {
+        let stop = |c: &mut ModeControls| {
+            let mut groups = FilterGroups::starter();
+            groups.groups[0].enabled = true;
+            let request = events()[4];
+            groups
+                .add_targets(1, FilterKind::Stop, &[Target::frame(&request)])
+                .unwrap();
+            c.groups = groups;
+            c.data = "21 44".into();
+        };
+        let (rows, _) = rows(stop, 100);
+        assert_eq!(rows, [(5, true), (8, false)]);
+
+        let view = controls(|c| {
+            c.related = true;
+            c.data = "21 44".into();
+        });
+        let mut request = request(spec(TraceMode::Chronological, &view, 100), source());
+        request.spec.first_visible = 5;
+        let result = run(request).unwrap();
+        let seen: Vec<_> = result.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seen, [5, 7, 8]);
+    }
+
+    #[test]
+    fn the_result_limit_and_the_progress_cover_both_passes() {
+        let (kept, result) = rows(|c| c.name = "engineconfig".into(), 4);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(result.total_matches, 6);
+        let view = controls(|c| {
+            c.related = true;
+            c.data = "21 44".into();
+        });
+        let mut request = request(spec(TraceMode::Chronological, &view, 10), source());
+        let progress = Arc::clone(&request.progress);
+        request.spec.keep_last = true;
+        let result = run(request).unwrap();
+        assert_eq!(result.entries.len(), 4);
+        assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn one_match_among_many_answers_brings_the_request_to_all_ecus() {
+        // Two ECUs answer the same request.
+        let events = [
+            uds(0, 0x7df, &[2, 0x3e, 0]),
+            uds(1, 0x7e8, &[2, 0x7e, 0]),
+            uds(2, 0x7e9, &[2, 0x7e, 0]),
+        ];
+        let found = |matching: &Observed<CanFrame>| {
+            let mut collector = Collector::new(&transfers(&events));
+            for event in &events {
+                collector.note(event, || event.id == matching.id);
+            }
+            let related = collector.finish();
+            events.map(|event| related.contains(&event))
+        };
+        assert_eq!(found(&events[1]), [true, true, false]);
+        assert_eq!(found(&events[2]), [true, false, true]);
+        assert_eq!(found(&events[0]), [true; 3]);
+    }
 }

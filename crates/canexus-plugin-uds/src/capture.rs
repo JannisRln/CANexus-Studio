@@ -25,6 +25,9 @@ use std::{
 };
 
 const LIMIT: usize = 4096;
+/// Most frames linked to exchanges; the oldest exchanges are dropped first.
+/// Needs about 10 MiB when full.
+const MAX_LINKED_FRAMES: usize = 65_536;
 type Key = (RawEventId, ChannelId);
 
 #[derive(Debug, Default)]
@@ -33,6 +36,10 @@ struct History {
     labels: HashMap<Key, Label>,
     transactions: VecDeque<Arc<Exchange>>,
     index: HashMap<Key, Arc<Exchange>>,
+    /// Frames of all `transactions`.
+    linked: usize,
+    /// Exchanges published so far.
+    published: u64,
     custom: Option<Route>,
     catalog: Arc<Catalog>,
 }
@@ -112,16 +119,45 @@ impl Completions {
             .cloned()
             .collect()
     }
-    fn publish(&self, x: Exchange) {
+    /// All exchanges that are still kept, oldest first.
+    #[must_use]
+    pub fn exchanges(&self) -> Vec<Arc<Exchange>> {
+        let history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        history.transactions.iter().cloned().collect()
+    }
+    /// Counts the exchanges that ended so far.
+    #[must_use]
+    pub fn published(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).published
+    }
+    /// Drops everything found so far but keeps the configured route and the
+    /// names. For a replay that starts again with other frames.
+    pub fn forget(&self) {
         let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if h.transactions.len() >= 256 {
-            if let Some(old) = h.transactions.pop_front() {
-                for id in &old.frames {
-                    // Exchanges of one request to all ECUs share its frame.
-                    let key = (*id, old.route.channel);
-                    if h.index.get(&key).is_some_and(|x| Arc::ptr_eq(x, &old)) {
-                        h.index.remove(&key);
-                    }
+        *h = History {
+            published: h.published.wrapping_add(1),
+            custom: h.custom,
+            catalog: Arc::clone(&h.catalog),
+            ..History::default()
+        };
+    }
+    fn publish(&self, x: Exchange) {
+        self.publish_within(x, MAX_LINKED_FRAMES);
+    }
+    fn publish_within(&self, x: Exchange, limit: usize) {
+        let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        h.published = h.published.wrapping_add(1);
+        h.linked += x.frames.len();
+        while h.transactions.len() >= LIMIT || h.linked > limit {
+            let Some(old) = h.transactions.pop_front() else {
+                break;
+            };
+            h.linked -= old.frames.len();
+            for id in &old.frames {
+                // Exchanges of one request to all ECUs share its frame.
+                let key = (*id, old.route.channel);
+                if h.index.get(&key).is_some_and(|x| Arc::ptr_eq(x, &old)) {
+                    h.index.remove(&key);
                 }
             }
         }
@@ -723,6 +759,41 @@ mod tests {
             .filter(|seen| !matches!(seen.3, Some((_, Some(_)))))
             .map(|(request, response, service, _, time)| (request, response, service, time))
             .collect()
+    }
+
+    #[test]
+    fn the_oldest_exchanges_make_room_for_new_ones() {
+        let (_, log) = listened(&[(0x7e0, &[2, 0x3e, 0]), (0x7e8, &[2, 0x7e, 0])]);
+        let first = log.exchanges().remove(0);
+        let source = first.frames[0].source;
+        let exchange = |from: u64| Exchange {
+            route: first.route,
+            request: first.request,
+            result: first.result,
+            pending: 0,
+            first_response_ns: None,
+            elapsed_ns: None,
+            value: None,
+            frames: (from..from + 4)
+                .map(|sequence| RawEventId { source, sequence })
+                .collect(),
+            omitted: 0,
+        };
+        let published = log.published();
+        log.publish_within(exchange(100), 8);
+        // Two and four frames fit, not four more.
+        assert_eq!(log.exchanges().len(), 2);
+        log.publish_within(exchange(200), 8);
+        let kept: Vec<_> = log
+            .exchanges()
+            .iter()
+            .map(|exchange| exchange.frames[0].sequence)
+            .collect();
+        assert_eq!(kept, [100, 200]);
+        assert_eq!(log.published(), published + 2);
+        log.forget();
+        assert!(log.exchanges().is_empty());
+        assert_ne!(log.published(), published + 2);
     }
 
     #[test]

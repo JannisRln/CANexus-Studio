@@ -1196,6 +1196,8 @@ pub struct OfflinePlayer<S: FrameSource> {
     statistics_dirty: bool,
     /// J1939 multi-frame messages of the replayed frames (DEV-046).
     transfers: crate::j1939_transport::TransferCollector,
+    /// Diagnostic exchanges for the same log.
+    uds: crate::replay_uds::ReplayUds,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -1226,6 +1228,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             });
             let _ = source.seek_to_time(first_ns);
         }
+        let transfers = crate::j1939_transport::TransferCollector::default();
+        let uds = transfers.log().uds.clone();
         let engine = ReplayEngine::new(source, batch)
             .map_err(|error| format!("Cannot start replay: {error:?}"))?;
         Ok(Self {
@@ -1259,7 +1263,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             timing: crate::msg_timing::TimingCollector::default(),
             channels: crate::bus_stats::ReplayStatistics::default(),
             statistics_dirty: false,
-            transfers: crate::j1939_transport::TransferCollector::default(),
+            transfers,
+            uds: crate::replay_uds::ReplayUds::new(&script_channels(None), uds),
         })
     }
 
@@ -1290,6 +1295,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// order while its enable switch is on.
     pub(crate) fn set_scripts(&mut self, scripts: crate::replay_scripts::ReplayScripts) {
         self.scripts = Some(scripts);
+    }
+
+    /// Tells the channels the recording has.
+    pub(crate) fn set_channels(&mut self, channels: &[u32]) {
+        let log = self.transfers.log().uds.clone();
+        self.uds = crate::replay_uds::ReplayUds::new(channels, log);
     }
 
     /// Applies trigger panel commands and publishes the trigger status.
@@ -1396,6 +1407,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.channels.restart();
         self.statistics_dirty = true;
         self.transfers.restart();
+        self.uds.restart();
     }
 
     fn restart_signals(&mut self) {
@@ -1685,6 +1697,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             if gaps.next_if_eq(&index).is_some() {
                 self.timing.note_gap();
                 self.transfers.note_gap();
+                self.uds.note_gap();
             }
             let recorded = Observed {
                 id,
@@ -1693,6 +1706,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             self.timing.observe_as([(&recorded, frame.observed.id)]);
             self.transfers
                 .observe(std::slice::from_ref(&frame.observed));
+            self.uds.observe(&frame.observed, frame.timeline_ns);
         }
         self.statistics_dirty = true;
         for frame in &self.scratch {
@@ -1892,6 +1906,7 @@ impl OfflineSession {
             crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
         replay_scripts.set_bus(bus);
         player.set_scripts(replay_scripts);
+        player.set_channels(&script_channels(metadata.channels.as_ref()));
         let timing = crate::msg_timing::TimingRequest::default();
         player.set_timing(timing.clone());
         let statistics = Arc::new(Mutex::new(BusStatsSnapshot::default()));
@@ -2304,8 +2319,13 @@ pub(super) mod tests {
         drain(&mut player);
         let timing = player.take_statistics().unwrap().timing;
         assert!(timing.replay && timing.configured);
-        assert_eq!(timing.rows.len(), 1);
-        let row = &timing.rows[0];
+        let ticker = |rows: &[crate::msg_timing::TimingRow]| {
+            let mut rows = rows.iter().filter(|row| row.expected.is_some());
+            let row = rows.next().unwrap().clone();
+            assert!(rows.next().is_none());
+            row
+        };
+        let row = ticker(&timing.rows);
         assert_eq!((row.channel, &*row.name), (0, "Ticker"));
         assert_eq!(row.observations, 3, "frames 0, 256 and 512");
         let periods = row.periods.unwrap();
@@ -2326,8 +2346,9 @@ pub(super) mod tests {
         );
         drain(&mut player);
         let after = player.take_statistics().unwrap().timing;
-        assert_eq!(after.rows[0].observations, 1, "only frame 512 after 300 ms");
-        assert!(after.rows[0].periods.is_none());
+        let after = ticker(&after.rows);
+        assert_eq!(after.observations, 1, "only frame 512 after 300 ms");
+        assert!(after.periods.is_none());
     }
 
     /// REQ-CAN-013 for a recording: 500 frames per second on each of two
@@ -2383,6 +2404,58 @@ pub(super) mod tests {
         let shown = player.take_statistics().unwrap().channels;
         assert!(shown.iter().all(|c| c.rx_total == 1_000));
         assert!(shown.iter().all(|c| (c.rx_fps - 500.0).abs() < 12.0));
+    }
+
+    #[test]
+    fn a_replay_finds_diagnostic_exchanges() {
+        use crate::trace_query::tests::whole_messages;
+
+        struct Frames(Vec<Observed<CanFrame>>, usize);
+        impl FrameSource for Frames {
+            fn next_frame(&mut self) -> Result<Option<RecordedFrame>, ReadError> {
+                let Some(&observed) = self.0.get(self.1) else {
+                    return Ok(None);
+                };
+                self.1 += 1;
+                Ok(Some(RecordedFrame {
+                    observed,
+                    original_provenance: None,
+                    timeline_ns: observed.id.sequence * STEP_NS,
+                    offset: observed.id.sequence,
+                }))
+            }
+            fn seek_to_time(&mut self, timeline_ns: u64) -> Result<(), ReadError> {
+                self.1 = timeline_ns.div_ceil(STEP_NS) as usize;
+                Ok(())
+            }
+            fn bounds(&self) -> Option<(u64, u64)> {
+                Some((0, (self.0.len() as u64 - 1) * STEP_NS))
+            }
+        }
+
+        let events = whole_messages::events();
+        let mut player = OfflinePlayer::new(Frames(events.clone(), 0), 4, 32).unwrap();
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        player.poll(Duration::ZERO);
+        let log = player.transfers.log().uds.clone();
+        let found = |sequence: usize| {
+            let exchange = log.exchange(&events[sequence])?;
+            let frames = exchange.frames.iter().map(|id| id.sequence);
+            Some((frames.collect::<Vec<_>>(), exchange.value.clone()))
+        };
+        assert_eq!(found(8), Some((vec![4, 5, 7, 8], None)));
+        let version = Some("Software version · A".to_owned());
+        assert_eq!(found(10), Some((vec![9, 10], version)));
+        assert_eq!(found(3), None);
+
+        // After a jump only what the views show again counts.
+        player.lead_ns = 0;
+        player.seek(Duration::ZERO, 9 * STEP_NS);
+        assert_eq!(found(10), None);
+        player.poll(Duration::ZERO);
+        assert_eq!(found(10).unwrap().0, [9, 10]);
+        assert_eq!(found(8), None);
     }
 
     #[test]

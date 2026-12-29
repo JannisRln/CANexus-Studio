@@ -1,9 +1,12 @@
 use std::ops::RangeInclusive;
 
-use canexus_core::{can::CanFormat, plugin_host::trace_view};
+use canexus_core::{
+    can::{CanFormat, CanFrame},
+    plugin_host::trace_view,
+};
 use serde::{Deserialize, Serialize};
 
-use canexus_core::event::EventDirection;
+use canexus_core::event::{EventDirection, Observed};
 
 use crate::dbc_library::DbcSlot;
 use crate::trace_filter_groups::{Compiled, FilterGroups};
@@ -279,6 +282,9 @@ pub(crate) struct ModePreferences {
     /// Further sort columns; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) then: Vec<SortLevel>,
+    /// See [`ModeControls::related`]; absent when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) related: bool,
 }
 
 /// Most columns a view sorts by at once (REQ-TRACE-007).
@@ -344,6 +350,7 @@ impl Default for ModePreferences {
             sort: Column::Sequence,
             descending: false,
             then: Vec::new(),
+            related: false,
         }
     }
 }
@@ -484,6 +491,7 @@ impl From<&ModeControls> for ModePreferences {
             sort: controls.sort,
             descending: controls.descending,
             then: controls.then.clone(),
+            related: controls.related,
         }
     }
 }
@@ -511,6 +519,7 @@ impl ModePreferences {
             sort: self.sort,
             descending: self.descending,
             then: self.then,
+            related: self.related,
             // Follow is transient and intentionally remains as the user currently set it.
             follow,
             groups: FilterGroups::default(),
@@ -587,6 +596,9 @@ pub(crate) struct ModeControls {
     /// Further sort columns. None while sorted by the sequence, which leaves
     /// no equal rows; no column twice.
     pub(crate) then: Vec<SortLevel>,
+    /// Also list the other frames of a message or diagnostic exchange when
+    /// one of its frames matches. Chronological mode only.
+    pub(crate) related: bool,
     pub(crate) follow: bool,
     pub(crate) groups: FilterGroups,
     /// XCP routes that name frames; set by the host, never saved.
@@ -631,6 +643,7 @@ impl Default for ModeControls {
             sort: Column::Sequence,
             descending: false,
             then: Vec::new(),
+            related: false,
             follow: true,
             groups: FilterGroups::starter(),
             xcp: XcpNames::default(),
@@ -1043,6 +1056,17 @@ impl TraceFilters {
             .as_ref()
             .map_or(0, SignalFilter::undecodable)
             .saturating_add(self.groups.as_ref().map_or(0, Compiled::undecodable))
+    }
+
+    /// Whether `event` may be listed for the sake of a related frame. What the
+    /// view leaves out on purpose stays out.
+    pub(crate) fn may_accompany(&self, event: &Observed<CanFrame>, ctx: &ViewContext<'_>) -> bool {
+        let transfer = crate::j1939_transport::completed_transfer(ctx.transfers, event);
+        !(self.hide_xcp && crate::xcp_names::carries_xcp(&self.xcp, event))
+            && self
+                .groups
+                .as_ref()
+                .is_ok_and(|groups| !groups.stops(ctx.dbc, transfer.as_deref(), event))
     }
 
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {

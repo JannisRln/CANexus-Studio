@@ -38,6 +38,10 @@ impl LiveState {
         identities_dropped: u64,
         entries: usize,
     ) -> Option<Self> {
+        if spec.related {
+            // A new frame can bring older ones into the result.
+            return None;
+        }
         let mode = match spec.mode {
             TraceMode::Fixed => {
                 let aggregates = aggregates?;
@@ -183,6 +187,7 @@ fn append_fixed<'a, K: SortKey<'a>>(
         cands: Vec::new(),
         spilled: Vec::new(),
         total: 0,
+        whole: WholeMessages::default(),
         scanned: previous.scanned_events,
         previous: HashMap::new(),
         delta_dropped: 0,
@@ -195,9 +200,12 @@ fn append_fixed<'a, K: SortKey<'a>>(
     }
     let mut result = finish_scan(
         scanner,
-        (live.oldest, added.last().map(|event| event.id.sequence)),
-        Vec::new(),
-        Vec::new(),
+        HistoryRead {
+            oldest_sequence: live.oldest,
+            newest_sequence: added.last().map(|event| event.id.sequence),
+            gaps: Vec::new(),
+            notes: Vec::new(),
+        },
         true,
     )?;
     result.incremental_events = Some(added.len());
@@ -253,6 +261,7 @@ fn append_chronological(
                 count: 1,
                 aux: NONE,
                 slot: IN_RAM,
+                accompanies: false,
             });
         }
     }
@@ -282,6 +291,7 @@ fn append_chronological(
         spilled: Vec::new(),
         fixed_previous: HashMap::new(),
         total_matches,
+        related: 0,
         scanned_events: previous.scanned_events + added.len() as u64,
         newest_sequence: added.last().map(|event| event.id.sequence),
         gaps: Vec::new(),

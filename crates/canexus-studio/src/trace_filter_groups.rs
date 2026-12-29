@@ -1094,8 +1094,18 @@ impl Compiled {
         transfer: Option<&Transfer>,
         event: &Observed<CanFrame>,
     ) -> bool {
-        !self.stop.any(slots, transfer, event)
+        !self.stops(slots, transfer, event)
             && (self.pass.is_empty() || self.pass.any(slots, transfer, event))
+    }
+
+    /// Whether a Stop rule leaves `event` out.
+    pub(crate) fn stops(
+        &self,
+        slots: &[DbcSlot],
+        transfer: Option<&Transfer>,
+        event: &Observed<CanFrame>,
+    ) -> bool {
+        self.stop.any(slots, transfer, event)
     }
 
     /// Whether a rule can cover a message of several frames.

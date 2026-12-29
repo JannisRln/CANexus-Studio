@@ -95,6 +95,17 @@ REQ-TRACE-040, REQ-TRACE-044 (partial), [DEV-DEC-158](DECISIONS.md).
 
 Tests: `known_periods_jitter_and_timeout`, `a_timed_message_shows_its_newest_and_its_slowest_frame`, `the_bus_statistics_and_a_trace_lead_to_each_other`, `a_view_of_the_latest_frames_can_list_every_frame_unless_filtered_or_sorted`.
 
+## Messages without a cycle time (2026-12-29)
+
+REQ-TRACE-041 (partial), [DEV-DEC-159](DECISIONS.md). Bus Statistics, and the message timing in the Trace, cover every received data frame, not only the messages with a cycle time in the DBC.
+
+- A message without a cycle time, or in no DBC, gets its row with its first frame: count, periods and jitter, but no deviation and no timeout. "not in a DBC" stands for a missing name.
+- At most 1024 such messages over all channels; more are reported. They do not take the place of messages with a cycle time or of J1939 senders.
+- Remote frames and transmitted frames are not timed.
+- A frame in another format than its DBC message declares has a row of its own, too.
+
+Tests: `messages_without_a_cycle_time_are_timed_from_their_first_frame`, `virtual_capture_times_demo_dbc_messages_against_their_cycle_time`.
+
 ## Remaining product gates
 
 - Live and replay consumer binding, including replay reader-skip fencing: see above.

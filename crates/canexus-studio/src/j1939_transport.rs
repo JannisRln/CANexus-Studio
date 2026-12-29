@@ -125,6 +125,13 @@ impl Transfer {
         frames.chain(last)
     }
 
+    /// The linked frames.
+    pub(crate) fn frames(&self) -> impl Iterator<Item = (RawEventId, ChannelId)> + '_ {
+        let source = self.source;
+        self.sequences()
+            .map(move |sequence| (RawEventId { source, sequence }, self.channel))
+    }
+
     /// The payload when `event` is the last frame of the complete transfer.
     pub(crate) fn completed_by(&self, event: &Observed<CanFrame>) -> Option<&[u8]> {
         match &self.end {
@@ -233,6 +240,8 @@ struct Links {
     /// Oldest first.
     order: VecDeque<Arc<Transfer>>,
     linked: usize,
+    /// Transfers added so far.
+    added: u64,
 }
 
 /// Finished transfers and J1939 nodes of one capture or replay, shared by its
@@ -271,6 +280,17 @@ impl TransferLog {
         self.links().frames.get(&(event.id, event.channel)).cloned()
     }
 
+    /// All finished transfers that are still linked, oldest first.
+    pub(crate) fn transfers(&self) -> Vec<Arc<Transfer>> {
+        self.links().order.iter().cloned().collect()
+    }
+
+    /// Changes when frames that are already stored turn out to belong
+    /// together.
+    pub(crate) fn relations_revision(&self) -> u64 {
+        self.links().added.wrapping_add(self.uds.published())
+    }
+
     fn add(&self, transfer: Transfer, limit: usize) {
         let transfer = Arc::new(transfer);
         let key = |transfer: &Transfer, sequence| {
@@ -284,6 +304,7 @@ impl TransferLog {
             links.linked += 1;
         }
         links.order.push_back(transfer);
+        links.added = links.added.wrapping_add(1);
         while links.linked > limit {
             let Some(oldest) = links.order.pop_front() else {
                 break;

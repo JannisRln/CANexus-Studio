@@ -1,8 +1,24 @@
 # Implementation status
 
+## DEV-008 / DEV-039 — Filters that keep whole messages; diagnostics in a replay (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673. Owned scope: Studio `trace_related.rs`, `replay_uds.rs` (new), `trace_query.rs`, `trace_query_view.rs`, `trace_export.rs`, `trace_controls.rs`, `offline_source.rs`; UDS plugin `capture.rs`, `transaction.rs`; Core `session.rs`. REQ-TRACE-052 (partial), DEV-DEC-160.
+- Added: [Related frames](DEV-008-global-trace-query.md#related-frames-2026-12-29) in the filter bar of the Trace also lists the other frames of a J1939 message or a UDS exchange when one of them matches, muted.
+- Added: a replay recognizes UDS requests with their answers, so the Inspector and the Trace show result, value and timing as in a measurement.
+- Fixed: the export "Matching rows only" ignored a signal filter and wrote nothing with a Pass rule for a DBC message.
+- Evidence (Linux, local): Clippy; 3780 workspace tests passed, 86 ignored. In the running app (Xvfb, dark), a replay of a made-up ASC file: filters on the data of a J1939 packet and of a UDS answer with the option on, the count, the UDS section of the Inspector. Not checked in the running app: a measurement with the option on, the export; native Windows use, real recordings.
+- Remaining for REQ-TRACE-052: CANopen block transfers, XCP and plugins.
+
+## DEV-032 — Message timing of all received messages (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.
+- Added: Bus Statistics and the Trace also show count, periods and jitter of [messages without a cycle time](DEV-032-message-timing.md#messages-without-a-cycle-time-2026-12-29) and of messages that are in no DBC.
+- Evidence (Linux, local): Clippy; 3752 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): the demo measurement with messages of the DBC and unknown ones. Not checked: a loaded real bus, native Windows use.
+- Remaining for REQ-TRACE-041: a freely chosen time range.
+
 ## DEV-032 / DEV-008 — From the Bus Statistics to the Trace and back (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`, main at `e46d8f21` merged in; PR #672. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs`; Studio `msg_timing.rs`, `bus_stats_panel.rs`, `extra_trace.rs`, `project_pages/reveal.rs`, frame jumps and the Trace row menu in `main.rs`. REQ-TRACE-040, REQ-TRACE-044 (partial), DEV-DEC-158.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`, main at `e46d8f21` merged in; PR #672, merged as `a79d1292` with 11 of 11 checks passed on `e48426e5`. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs`; Studio `msg_timing.rs`, `bus_stats_panel.rs`, `extra_trace.rs`, `project_pages/reveal.rs`, frame jumps and the Trace row menu in `main.rs`. REQ-TRACE-040, REQ-TRACE-044 (partial), DEV-DEC-158.
 - Added: Bus Statistics [shows the newest frame and the end of the longest period](DEV-032-message-timing.md#between-the-trace-and-the-statistics-2026-12-29) of a message in the Trace. The Trace shows a message in the Bus Statistics, and the message of the selected frame is marked there.
 - Fixed: a jump to a frame, also from a plot, did nothing but give a hint if the only Trace showed the latest frame per message. That Trace now changes to chronological order.
 - Evidence (Linux, local): Clippy; 3751 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project with a cycle time added for one message): both directions during a measurement, a message without a cycle time, the only Trace in the Combined view. A test checks the frames of a replay. Not checked in the running app: a replay, a message in timeout; native Windows use.
@@ -10,7 +26,7 @@
 
 ## DEV-032 — Favorite and recently used signals (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`, main at `e46d8f21` merged in; PR #672. Owned scope: Studio `signal_favorites.rs`, `signals/favorites.rs`, `project_record.rs` (new), `signals.rs`, `signal_picker.rs`, `value_table.rs`, `script_ui/preferences.rs`. REQ-SIG-004, REQ-SIG-012 (partial), DEV-DEC-157.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`, main at `e46d8f21` merged in; PR #672, merged as `a79d1292` with 11 of 11 checks passed on `e48426e5`. Owned scope: Studio `signal_favorites.rs`, `signals/favorites.rs`, `project_record.rs` (new), `signals.rs`, `signal_picker.rs`, `value_table.rs`, `script_ui/preferences.rs`. REQ-SIG-004, REQ-SIG-012 (partial), DEV-DEC-157.
 - Added: a star makes a signal a [favorite](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29). The Signal Explorer lists the favorites first, and **+ Signal** offers them together with the signals used last. Kept for the user per project, outside of the project.
 - Fixed: Numeric Display and Calibration Table showed their signals after opening a project in the order in which the files were loaded, not in the saved one.
 - Evidence (Linux, local): Clippy; 3748 workspace tests passed, 86 ignored. In the running app (Xvfb, light and dark, demo vehicle and ECU): stars on a DBC signal, an ECU variable and a computed signal, shown from the favorites, the last used signals, kept after a restart, the order of a Numeric Display after opening. Not checked: CANopen signals in the running app, native Windows use.

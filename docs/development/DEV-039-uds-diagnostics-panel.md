@@ -74,7 +74,7 @@ in use, further identifiers keep names per frame only. Loss notifications,
 source sequence gaps, invalid continuation and timeout invalidate partial
 messages. A new capture creates new state. Only the latest 4096 segmented
 completion labels are retained, keyed by raw identity and channel. Earlier
-rows and replay retain frame-level hints. No additional
+rows retain frame-level hints. No additional
 payload copies are retained in the label history.
 
 For the hardware-free Linux check, build the native mock as in CI and run
@@ -124,8 +124,15 @@ window. The time to the first response includes pending replies. Total
 time ends on the last response frame. An answer may take longer than the window
 once it has started. Both use compatible capture clocks
 from the final request frame. A missing reply does not imply success.
-Capture loss and gaps invalidate pending associations. Replay keeps
-frame-level hints. Records on conventional identifiers remain heuristic.
+Capture loss and gaps invalidate pending associations. Records on
+conventional identifiers remain heuristic.
+
+Since 2026-12-29 a replay finds the exchanges as well (`replay_uds.rs`), on the
+first eight channels of the recording and with the time of the recording. After
+a jump or at the start of a loop it begins again with the frames shown from
+there. It costs about 0.3 µs per frame (release build, eight channels, frames
+without diagnostics, Linux container). Test:
+`a_replay_finds_diagnostic_exchanges`.
 
 ### Requests on the measurement bus (2026-12-26, DEV-DEC-093)
 

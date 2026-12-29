@@ -39,6 +39,26 @@ REQ-TRACE-007, [DEV-DEC-151](DECISIONS.md). A click on a header sorts by this co
 
 Tests: `further_sort_columns_order_the_rows_the_ones_before_leave_equal`, `one_page_sorts_by_several_columns`, `a_further_header_click_adds_turns_and_removes_a_sort_column`, `several_sort_columns_are_saved_and_a_wrong_list_is_reduced`.
 
+## Related frames (2026-12-29)
+
+REQ-TRACE-052, [DEV-DEC-160](DECISIONS.md). A filter judges one frame at a time. That cuts a message of several frames: only the last one carries the name and the signals, and an answer loses its request. **Related frames** in the filter bar of the chronological Trace also lists the other frames that belong to a match:
+
+- all frames of a J1939 message sent with the transport protocol, also of one that ended incomplete;
+- the request, the flow control, "response pending" and the answer of a UDS exchange. If all ECUs were asked, a matching answer brings the request but not the answers of the others; a matching request brings all of them.
+
+Rows that do not match themselves are muted, and the tooltip of **Refresh search** counts them ("Matches 1–120 of 120 · 100 of them related"). They come back even if another column filter leaves them out. What a Stop rule, the XCP button or clearing the view removes stays out. The option is off at first and saved with the view.
+
+- The search reads the history twice: first to find the messages with a match, then to list them. Both passes use the messages known at the start, and the progress covers both. The result limit counts all rows.
+- A live view reads everything again for each update, because a new frame can bring older ones; the shorter update for appended frames does not apply. If a message ends after the search, the search runs again.
+- "Matching rows only" in the export writes the related frames as well.
+- Bounds: the messages kept for the Trace anyway, 262144 frames for J1939 and 65536 frames in at most 4096 UDS exchanges, the oldest go first. An exchange keeps its first 1023 frames and the last one (before: 63).
+
+Fixed: "Matching rows only" ignored a signal filter and wrote nothing with a Pass rule for a DBC message, because it did not know the DBC of the view. An export with a filter that cannot be applied is now refused with the reason.
+
+Limits: not for CANopen block transfers, XCP and plugins. An exchange without an answer counts from the moment it is given up (five seconds, or the next request).
+
+Tests: `whole_messages` in `trace_query/tests.rs`, `matching_rows_can_bring_the_rest_of_their_message`, `an_export_refuses_filters_that_cannot_be_applied`, `the_oldest_exchanges_make_room_for_new_ones`.
+
 ## Asynchrony
 
 A control change (any filter text, format, direction, sort, mode, Delta visibility, DBC set when a name is involved) starts a new generation and cancels the running one (`CancelToken`, checked every 4,096 events and inside the segment reader). A result is adopted only if its generation is still the newest; otherwise it is discarded. The toolbar shows "Searching history… n%" from a lock-free progress counter. All work runs on `trace-query` and `trace-query-page` threads; the UI thread only polls channels.
