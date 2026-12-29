@@ -12,7 +12,7 @@ use std::{
     thread,
 };
 
-use canexus_core::symbol_search::a2l::{AxisPoints, NoLimits, Parameter, Scale};
+use canexus_core::symbol_search::a2l::{AxisPoints, NoLimits, Parameter, Part, Scale};
 use canexus_project::{
     xcp_conversions::Conversion,
     xcp_ecu,
@@ -320,7 +320,7 @@ fn take_limits(ecu: &str, path: &str, part: &str, facts: &Facts) -> Step {
                     // It has texts instead.
                     Some(NoLimits::Texts) => return Step::Known,
                     Some(NoLimits::None) => "no limits in the A2L file",
-                    Some(NoLimits::Conversion) => NOT_LINEAR,
+                    Some(NoLimits::Conversion) => UNSUPPORTED,
                     Some(NoLimits::Meaning) => {
                         "the limits in the A2L file are not those of the whole value"
                     }
@@ -330,9 +330,10 @@ fn take_limits(ecu: &str, path: &str, part: &str, facts: &Facts) -> Step {
             );
         }
     };
+    // An endless side has no limit.
     let new = Limits {
-        min: Some(min),
-        max: Some(max),
+        min: Some(min).filter(|min| min.is_finite()),
+        max: Some(max).filter(|max| max.is_finite()),
     };
     match limits::of_path(ecu, path) {
         None => {
@@ -340,7 +341,11 @@ fn take_limits(ecu: &str, path: &str, part: &str, facts: &Facts) -> Step {
             Step::Taken
         }
         Some(Ok(own)) if own == new => Step::Known,
-        Some(_) => Step::Kept(format!("keeps its limits, the A2L file has {min} to {max}")),
+        Some(_) => {
+            let text = limits::text(new);
+            let range = text.strip_prefix("Allowed: ").unwrap_or(&text);
+            Step::Kept(format!("keeps its limits, the A2L file has {range}"))
+        }
     }
 }
 
@@ -349,7 +354,7 @@ fn take_conversion(ecu: &str, path: &str, part: &str, facts: &Facts, named: bool
     let scale = match &facts.scale {
         Ok(Some(scale)) => scale,
         Ok(None) if facts.limits == Err(Some(NoLimits::Conversion)) && !named => {
-            return Step::Missing(NOT_LINEAR.to_owned())
+            return Step::Missing(UNSUPPORTED.to_owned())
         }
         Ok(None) => return Step::Known,
         Err(()) => {
@@ -357,6 +362,7 @@ fn take_conversion(ecu: &str, path: &str, part: &str, facts: &Facts, named: bool
         }
     };
     let new = Conversion {
+        reciprocal: scale.reciprocal,
         factor: scale.factor,
         offset: scale.offset,
         unit: scale.unit.clone(),
@@ -407,7 +413,7 @@ type FoundScale = Result<Option<Scale>, ()>;
 /// `Err`: different ones for one variable.
 type FoundTexts = Result<Option<Labels>, ()>;
 
-const NOT_LINEAR: &str = "the conversion in the A2L file is not linear";
+const UNSUPPORTED: &str = "the kind of conversion in the A2L file is not supported";
 
 #[derive(Debug)]
 pub(super) struct Facts {
@@ -416,11 +422,27 @@ pub(super) struct Facts {
     limits: FoundLimits,
     scale: FoundScale,
     texts: FoundTexts,
+    /// The values if they are stored together with their axes.
+    pub(super) values: Result<Option<Part>, ()>,
     /// Points of the columns and rows, with the paths of the arrays that hold
     /// them. `Err`: different ones for one variable.
     pub(super) axes: Result<[Option<AxisPoints>; 2], ()>,
     /// Measured variables that choose the place on the axes.
     pub(super) inputs: Result<[Option<String>; 2], ()>,
+}
+
+impl From<&Part> for Facts {
+    fn from(part: &Part) -> Self {
+        Self {
+            measured: false,
+            limits: part.limits.map_err(Some),
+            scale: Ok(part.scale.clone()),
+            texts: Ok(None),
+            values: Ok(None),
+            axes: Ok([None, None]),
+            inputs: Ok([None, None]),
+        }
+    }
 }
 
 /// The facts by the path a variable has here. Those of a parameter count more
@@ -438,9 +460,10 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
         let axes = Ok(parameter.axes.clone().map(|axis| {
             axis.map(|axis| match axis {
                 AxisPoints::Variable(name) => AxisPoints::Variable(subscripts(&name)),
-                fixed @ AxisPoints::Fixed(_) => fixed,
+                other => other,
             })
         }));
+        let values = Ok(parameter.values.clone());
         let inputs = Ok(parameter
             .inputs
             .each_ref()
@@ -452,6 +475,7 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                     limits,
                     scale,
                     texts,
+                    values,
                     axes,
                     inputs,
                 });
@@ -469,6 +493,9 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                 }
                 if known.texts != texts {
                     known.texts = Err(());
+                }
+                if known.values != values {
+                    known.values = Err(());
                 }
                 if known.axes != axes {
                     known.axes = Err(());
@@ -541,11 +568,13 @@ pub(super) mod tests {
             symbol: symbol.map(Into::into),
             limits: limits.map_err(Option::unwrap),
             scale: symbol.map(|_| Scale {
+                reciprocal: false,
                 factor: 2.0,
                 offset: 0.0,
                 unit: if name == "y" { "V" } else { "A" }.into(),
             }),
             axes: [Some(AxisPoints::Variable(format!("{name}._1_"))), None],
+            values: None,
             inputs: [None, None],
         }
     }
@@ -673,7 +702,7 @@ pub(super) mod tests {
             note.details,
             [
                 "engine.gear: keeps its texts, the A2L file has others",
-                "lambda_ppm: the conversion in the A2L file is not linear",
+                "lambda_ppm: the kind of conversion in the A2L file is not supported",
             ]
         );
     }
@@ -748,6 +777,7 @@ pub(super) mod tests {
             factor: 0.1,
             offset: 0.0,
             unit: "V".into(),
+            ..Conversion::default()
         };
         assert_eq!(conversion("battery_voltage_v"), Some(Ok(volt)));
         assert_eq!(
@@ -767,7 +797,7 @@ pub(super) mod tests {
             note.details,
             [
                 "cal_injector_trim[1]: keeps its limits, the A2L file has 1 to 2",
-                "gear_table[0]: the conversion in the A2L file is not linear",
+                "gear_table[0]: the kind of conversion in the A2L file is not supported",
                 "engine.engine_speed_rpm: not in the A2L file",
             ]
         );

@@ -14,6 +14,7 @@ use canexus_core::{
     xcp::{
         identity::ElfIdentityError,
         metadata::Opaque,
+        scalar::{Codec, ScalarType},
         toolchain::{self, Toolchain},
     },
 };
@@ -109,6 +110,14 @@ pub(super) struct Request {
     /// Load the entries around this row instead, if it is listed.
     pub around: Option<usize>,
     pub selected: Vec<Selection>,
+}
+
+/// An array of numbers in the firmware.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Numbers {
+    pub address: u64,
+    pub kind: ScalarType,
+    pub count: usize,
 }
 
 /// Presentation row, materialized on demand from engine metadata.
@@ -456,6 +465,34 @@ impl Index {
             at = first.ordinal as usize;
         }
         at
+    }
+
+    /// Where the numbers of an array are and what they are. `None` for
+    /// anything else.
+    pub fn numbers(&self, id: usize) -> Option<Numbers> {
+        let first = self.first_element(id);
+        if first == id || is_behind(id) {
+            return None;
+        }
+        let catalog = self.catalog.borrow_dependent();
+        let resolve = |id| {
+            let key = self.signals().metadata(self.id(id)).ok()?.selector?;
+            super::metadata::resolve(catalog, &key).ok()
+        };
+        let (whole, first) = (resolve(id)?, resolve(first)?);
+        let kind = Codec::for_reading(catalog, &first).ok()?.kind();
+        Some(Numbers {
+            address: whole.address_candidate(),
+            kind,
+            count: usize::try_from(whole.byte_size()).ok()? / kind.bytes(),
+        })
+    }
+
+    /// Address of a variable or of a part of it.
+    pub fn address(&self, id: usize) -> Option<u64> {
+        let key = self.signals().metadata(self.id(id)).ok()?.selector?;
+        let resolved = super::metadata::resolve(self.catalog.borrow_dependent(), &key).ok()?;
+        Some(resolved.address_candidate())
     }
 
     /// Array lengths whose elements can be chosen for a row: the array itself

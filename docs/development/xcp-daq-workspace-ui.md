@@ -90,7 +90,7 @@ The XCP Workspace page and the demo project contain one.
    parameters from the A2L file of the ECU. Your own entries stay. A Numeric
    Display has the same button, without the limits. Limits apply
    to the stored values, so they are converted to them; this needs a linear
-   conversion in the A2L file. The hint of the message lists what was not taken
+   or reciprocal conversion in the A2L file. The hint of the message lists what was not taken
    and why.
    The column **Physical** shows the value in its unit if a parameter has a
    conversion. In a narrow table it is in the hint of the ECU value. ECU value,
@@ -100,6 +100,9 @@ The XCP Workspace page and the demo project contain one.
    show what will be written.
    A conversion is `factor`, `offset` and `unit` in the entry of the parameter
    in `canexus/metadata`: physical = stored × factor + offset.
+   With `reciprocal = true` it is factor / stored + offset, for example a speed
+   the ECU stores as the time of one turn (DEV-DEC-133). A stored 0 then has no
+   physical value.
    **Unit, conversion, texts…** changes it, or removes it. It is in the row menu of
    this table and of a Numeric Display, in the menu of a plotted signal and in
    **View** of an XCP Array. The dialog shows what becomes of the ECU value. All
@@ -201,7 +204,10 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    come from the project, see [Calibration Table](#calibration-table).
    **Enter points…** is for an axis the ECU does not store (DEV-DEC-132): type or
    paste the points in the unit of the axis. **From A2L** also takes the fixed
-   axes of the file (`FIX_AXIS`).
+   axes of the file (`FIX_AXIS`). If the ECU stores a map together with its
+   axes (`STD_AXIS`), choose the array with the values, for example
+   `cal_torque_map.torque_dnm` in the demo. **From A2L** then takes the axes if
+   the structure in the firmware is the one the file describes (DEV-DEC-134).
    **Input** below an axis assigns the variable the ECU looks up on it, for
    example the engine speed (DEV-DEC-126). It is measured like a shown signal.
    A mark at each header and a ring show the operating point in the grid, a line

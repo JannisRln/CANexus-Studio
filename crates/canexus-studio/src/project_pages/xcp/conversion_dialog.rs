@@ -30,6 +30,8 @@ const EXAMPLE: RawValue = RawValue::Unsigned(100);
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Fields {
     unit: String,
+    /// The stored value divides the factor.
+    reciprocal: bool,
     factor: String,
     offset: String,
     /// One line `value = text` each.
@@ -41,6 +43,7 @@ impl Fields {
         let mut fields = Self::default();
         if let Some(conversion) = &meaning.conversion {
             fields.unit.clone_from(&conversion.unit);
+            fields.reciprocal = conversion.reciprocal;
             fields.factor = conversion.factor.to_string();
             fields.offset = conversion.offset.to_string();
         }
@@ -83,6 +86,7 @@ impl Fields {
             Err(()) => Err(wrong),
         };
         let conversion = Conversion {
+            reciprocal: self.reciprocal,
             factor: number(&self.factor, 1.0, "Factor: enter a number such as 0.1")?,
             offset: number(&self.offset, 0.0, "Offset: enter a number such as -40")?,
             unit: self.unit.trim().to_owned(),
@@ -211,7 +215,11 @@ impl Dialog {
                 ui.set_width(380.0);
                 ui.add(egui::Label::new(egui::RichText::new(&self.path).strong()).truncate())
                     .on_hover_text(format!("{} of {}", self.path, self.ecu));
-                ui.weak("Physical value = stored value × factor + offset");
+                ui.weak(if self.fields.reciprocal {
+                    "Physical value = factor / stored value + offset"
+                } else {
+                    "Physical value = stored value × factor + offset"
+                });
                 for (unusable, what) in self.unusable.into_iter().zip(["conversion", "texts"]) {
                     if unusable {
                         let text = format!("The {what} in the project cannot be used.");
@@ -233,6 +241,12 @@ impl Dialog {
                     }
                     enter |= entered(ui, &field);
                 }
+                ds::checkbox(
+                    ui,
+                    &mut self.fields.reciprocal,
+                    "Divide the factor by the stored value",
+                )
+                .on_hover_text("For example a speed the ECU stores as the time of one turn");
                 let label = ui.label("Texts");
                 egui::ScrollArea::vertical()
                     .max_height(140.0)
@@ -320,7 +334,7 @@ mod tests {
             unit: unit.into(),
             factor: factor.into(),
             offset: offset.into(),
-            texts: String::new(),
+            ..Fields::default()
         }
     }
 

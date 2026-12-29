@@ -48,7 +48,7 @@ const MAX_EVENTS_PER_PASS: usize = 4;
 /// Data scratchpad RAM (DSPR0) of the demo firmware (`.data`, `.bss`,
 /// calibration arrays, pointers and axes).
 pub(crate) const RAM_BASE: u32 = 0x7000_0000;
-pub(crate) const RAM_LEN: usize = 0x11a;
+pub(crate) const RAM_LEN: usize = 0x152;
 /// Program flash with code, `cal_idle_rpm` and the EPK.
 const FLASH_BASE: u32 = 0x8000_0000;
 const FLASH_LEN: usize = 0x34;
@@ -104,6 +104,16 @@ const CAL_SPEED_AXIS_RPM: u32 = 0x7000_0104;
 const SPEED_AXIS_RPM: [u16; 8] = [500, 1000, 1500, 2000, 3000, 4000, 5000, 6500];
 const CAL_LOAD_AXIS_PCT: u32 = 0x7000_0114;
 const LOAD_AXIS_PCT: [u8; 6] = [10, 25, 40, 60, 80, 100];
+/// A map stored together with its axes.
+const CAL_TORQUE_MAP: u32 = 0x7000_011a;
+const TORQUE_SPEED_RPM: [u16; 5] = [800, 1500, 2500, 4000, 6000];
+const TORQUE_LOAD_PCT: [u8; 4] = [10, 40, 70, 100];
+const TORQUE_DNM: [[u16; 5]; 4] = [
+    [120, 180, 210, 190, 140],
+    [480, 640, 720, 690, 560],
+    [850, 1120, 1290, 1240, 1010],
+    [1100, 1480, 1760, 1690, 1380],
+];
 const START: u32 = 0x8000_0001;
 const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
@@ -313,7 +323,17 @@ pub(crate) fn model(t: f64, fan_on_c: f64) -> EngineState {
 }
 
 /// Address and initial content of the calibration arrays.
-fn calibration_arrays() -> [(u32, Vec<u8>); 5] {
+fn calibration_arrays() -> [(u32, Vec<u8>); 6] {
+    let words = |words: &[u16]| -> Vec<u8> {
+        let bytes = words.iter().flat_map(|value| value.to_le_bytes());
+        bytes.collect()
+    };
+    let torque = [
+        vec![5, 4],
+        words(&TORQUE_SPEED_RPM),
+        TORQUE_LOAD_PCT.into(),
+        words(TORQUE_DNM.as_flattened()),
+    ];
     [
         (
             CAL_BOOST_CURVE_HPA,
@@ -345,6 +365,7 @@ fn calibration_arrays() -> [(u32, Vec<u8>); 5] {
                 .collect(),
         ),
         (CAL_LOAD_AXIS_PCT, LOAD_AXIS_PCT.into()),
+        (CAL_TORQUE_MAP, torque.concat()),
     ]
 }
 
@@ -407,6 +428,7 @@ mod tests {
             (b"cal_injector_trim", CAL_INJECTOR_TRIM),
             (b"cal_speed_axis_rpm", CAL_SPEED_AXIS_RPM),
             (b"cal_load_axis_pct", CAL_LOAD_AXIS_PCT),
+            (b"cal_torque_map", CAL_TORQUE_MAP),
             (b"fault_memory", FAULT_MEMORY),
             (b"fault_list", FAULT_LIST),
             (b"gear_table", GEAR_TABLE),

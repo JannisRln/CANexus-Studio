@@ -233,6 +233,9 @@ impl Numbers {
         }
         let new = self.nearest(conversion, now + operand)?;
         if new == stored && operand != 0.0 {
+            if conversion.reciprocal {
+                return Err("less than half a step of the stored value".into());
+            }
             return Err(format!(
                 "less than half a step; one step is {}{}",
                 conversion.factor.abs(),
@@ -251,11 +254,14 @@ impl Numbers {
             let Some((min, max)) = self.kind.integer_range() else {
                 return values::parse_problem(error, self.kind);
             };
+            if conversion.reciprocal {
+                return "no stored value of this type is near it".into();
+            }
             let mut ends = [min, max].map(|end| {
                 let end = self.kind.parse(&end.to_string());
                 end.map_or_else(|_| String::new(), |end| self.text(end))
             });
-            if conversion.factor < 0.0 {
+            if conversion.falls() {
                 ends.reverse();
             }
             let [min, max] = ends;
@@ -272,8 +278,12 @@ impl Numbers {
     }
 }
 
-/// Decimals of the step and the offset; `None` for more than 4.
+/// Decimals of the step and the offset; `None` for more than 4 and for a
+/// reciprocal, which has no step.
 fn decimals(conversion: &Conversion) -> Option<usize> {
+    if conversion.reciprocal {
+        return None;
+    }
     [conversion.factor, conversion.offset]
         .iter()
         .map(|number| {
@@ -356,6 +366,33 @@ mod tests {
         );
         let error = shown.parse("11").unwrap_err();
         assert_eq!(error, "this type holds -245 to 10");
+    }
+
+    #[test]
+    fn a_reciprocal_has_no_steps_and_no_value_for_0() {
+        use Operation::{Add, Multiply};
+        let shown = numbers(
+            ScalarType::Unsigned(Width::Two),
+            "[metadata.map]\nreciprocal = true\nfactor = 60000\nunit = \"rpm\"\n",
+        );
+        let value = RawValue::Unsigned;
+        assert_eq!(shown.with_unit(value(20)), "3000 rpm");
+        assert_eq!(shown.parse("1500"), Ok(value(40)));
+        assert_eq!(shown.number(value(0)), None);
+        let run = |operation, operand| shown.calculate(operation, operand, Some(value(20)));
+        assert_eq!(run(Multiply, "2"), Ok(value(10)));
+        assert_eq!(
+            run(Add, "1"),
+            Err("less than half a step of the stored value".into())
+        );
+        let near = Err("no stored value of this type is near it".to_owned());
+        for text in ["0", "0.1", "1e9", "-5"] {
+            assert_eq!(shown.parse(text), near, "{text}");
+        }
+        for stored in [1, 7, 999, 65_535] {
+            assert_eq!(shown.parse(&shown.exact(value(stored))), Ok(value(stored)));
+        }
+        assert_eq!(shown.width(), "0.915541".len());
     }
 
     #[test]

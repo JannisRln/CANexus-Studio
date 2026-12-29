@@ -71,12 +71,13 @@ struct AliasFile {
     symbols: Vec<AliasRecord>,
 }
 
-/// Physical = raw * scale + offset. No quantization or write authorization.
+/// Physical = raw * scale + offset, or scale / raw + offset. No quantization or write authorization.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Conversion {
     Identity {},
     Linear { scale: f64, offset: f64 },
+    Reciprocal { scale: f64, offset: f64 },
 }
 
 impl Default for Conversion {
@@ -261,7 +262,7 @@ impl Metadata {
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
             && match self.conversion {
                 Conversion::Identity {} => true,
-                Conversion::Linear { scale, offset } => {
+                Conversion::Linear { scale, offset } | Conversion::Reciprocal { scale, offset } => {
                     scale.is_finite() && scale != 0.0 && offset.is_finite()
                 }
             }
@@ -278,6 +279,8 @@ impl Metadata {
         let value = match self.conversion {
             Conversion::Identity {} => raw,
             Conversion::Linear { scale, offset } => raw * scale + offset,
+            // A raw 0 has no physical value.
+            Conversion::Reciprocal { scale, offset } => scale / raw + offset,
         };
         if !value.is_finite() {
             return Err(ConversionError::NonFinite);
@@ -301,6 +304,7 @@ impl Metadata {
         let value = match self.conversion {
             Conversion::Identity {} => physical,
             Conversion::Linear { scale, offset } => (physical - offset) / scale,
+            Conversion::Reciprocal { scale, offset } => scale / (physical - offset),
         };
         if !value.is_finite() {
             return Err(ConversionError::NonFinite);
@@ -639,6 +643,19 @@ mod tests {
         let metadata = &found.metadata(&symbol("a")).unwrap().metadata;
         assert_eq!(metadata.physical(4.0), Ok(3.0));
         assert!(found.metadata(&symbol("b")).is_none());
+        // Speed of a period; a period of 0 has none.
+        let speed = Metadata {
+            conversion: Conversion::Reciprocal {
+                scale: 6e7,
+                offset: 0.0,
+            },
+            ..Metadata::default()
+        };
+        assert!(speed.is_valid());
+        assert_eq!(speed.physical(20_000.0), Ok(3000.0));
+        assert_eq!(speed.raw(3000.0), Ok(20_000.0));
+        assert_eq!(speed.physical(0.0), Err(ConversionError::NonFinite));
+        assert_eq!(speed.raw(0.0), Err(ConversionError::NonFinite));
         let unusable = load(vec![(symbol("a"), linear(0.5)), (symbol("b"), linear(0.0))]);
         assert_eq!(unusable.unwrap_err().record, Some(1));
         let twice = load(vec![(symbol("a"), linear(0.5)), (symbol("a"), linear(2.0))]);

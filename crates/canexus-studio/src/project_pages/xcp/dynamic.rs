@@ -306,6 +306,11 @@ impl Key {
                 let symbol = SymbolRef::Direct { selector: key };
                 let conversion = if conversion.is_identity() {
                     metadata::Conversion::Identity {}
+                } else if conversion.reciprocal {
+                    metadata::Conversion::Reciprocal {
+                        scale: conversion.factor,
+                        offset: conversion.offset,
+                    }
                 } else {
                     metadata::Conversion::Linear {
                         scale: conversion.factor,
@@ -890,6 +895,7 @@ mod tests {
                 factor: 0.1,
                 offset: -40.0,
                 unit: "°C".into(),
+                ..Conversion::default()
             }),
             texts: Some([(-1, "Fault".into()), (3, "Warm".into())].into()),
         }];

@@ -105,7 +105,8 @@ impl Axis {
             .iter()
             .map(|value| {
                 values::finite(*value)?;
-                limits::physical_number(&conversion, *value).parse().ok()
+                let point: f64 = limits::physical_number(&conversion, *value).parse().ok()?;
+                point.is_finite().then_some(point)
             })
             .collect();
         let Some(points) = points else {
