@@ -2,35 +2,35 @@
 
 ## DEV-029 — Merge driver for Git (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8dafccb9`; PR #680. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
 - Added: [`canexus-cli project merge`](DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29) merges project files by value where Git alone finds a conflict, and marks only the values that contradict each other. `--setup` registers it in a clone.
 - Fixed: a new alias, input of a computed signal or value label was written at the end of its table instead of by name, so that two people who each added one always got a conflict in Git.
-- Evidence (Linux, local): EVIDENCE Merges in real Git repositories, also with a space and a quote in the paths. Not checked: Windows by hand; the tests run there in CI.
+- Evidence (Linux, local): Clippy; 3821 workspace tests passed, 86 ignored. Merges in real Git repositories, also with a space and a quote in the paths. Not checked: Windows by hand; the tests run there in CI.
 - Remaining for ADR-015 stage 5: contract in the plugin SDK, layout profiles.
 
 ## DEV-029 — Choose between values changed here and on disk (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b0f89db8`; PR #679. Owned scope: `canexus-project` `conflicts.rs` (new), merge in `page_storage.rs`, `objects.rs`, `widget_payload.rs`, `interactive_generator.rs`; Studio `project_ui/conflicts.rs` (new), project save in `project_ui.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-167.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b0f89db8`; PR #679, merged as `8dafccb9` with 9 of 9 checks passed on `d52b5614`. Owned scope: `canexus-project` `conflicts.rs` (new), merge in `page_storage.rs`, `objects.rs`, `widget_payload.rs`, `interactive_generator.rs`; Studio `project_ui/conflicts.rs` (new), project save in `project_ui.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-167.
 - Changed: a save that finds the same value changed in a file and here [lists all such values](DEV-029-modular-page-storage.md#values-changed-on-both-sides-2026-12-29) and lets the user choose for each one. Before, it named only the first one, and the only way on was to discard all unsaved changes. A changed `canexus.toml` is merged as well instead of refusing every save.
 - Evidence (Linux, local): Clippy; 3812 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, demo project): the title of a page and the name and unit of a computed signal changed on both sides, decided differently, saved and shown; a page renamed here and saved while a bitrate in `canexus.toml` had changed on disk, with both kept. Only by tests: deleted pages and widgets, the order of the pages. Not checked: native Windows use.
 - Remaining for REQ-GIT-006: nothing known on the agent side; owner acceptance is open.
 
 ## DEV-029 — Notice when project files change on disk (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-168.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679, merged as `8dafccb9` with 9 of 9 checks passed on `d52b5614`. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-168.
 - Added: the status bar names [pages, objects and new DBC files that changed outside of CANexus](DEV-029-modular-page-storage.md#changes-from-outside-2026-12-29), for example by `git pull`, and has a button to reload the project. Before, only `canexus.toml` and the listed resources were watched, and the reload was only in the setup.
 - Evidence (Linux, local): Clippy; 3801 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, demo project): a page and an ECU file changed outside; the button locked during a measurement and with an unsaved page; saving kept the page name from outside and the own new page; the reload; a page file with conflict markers. Not checked: a network drive, native Windows use.
 
 ## DEV-025 — Frame Difference as a widget (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679, merged as `8dafccb9` with 9 of 9 checks passed on `d52b5614`. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
 - Added: the widget [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) with bytes and signals of the reference and the selected frame side by side. The section of the Inspector has the same display instead of lines of text.
 - Evidence (Linux, local): Clippy; 3793 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): CAN FD and Classic frames in both views, following the selection, jump to the reference, still there after saving and a restart; the section of the Inspector.
 - Remaining for REQ-TRACE-055: whole messages of several frames; detached windows and Windows by hand.
 
 ## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679, merged as `8dafccb9` with 9 of 9 checks passed on `d52b5614`. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
 - Added: [presets in the project](DEV-008-trace-presets.md#shared-with-the-project), one file each, with channel names and relative DBC paths. The menu lists them apart from the own ones.
 - Evidence (Linux, local): Clippy; 3792 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): an own preset shared, saved, applied after a restart; a file with an unknown entry shown with the reason, then deleted and saved during a measurement. Filter groups in a shared preset only by tests. Not checked: native Windows use.
 
