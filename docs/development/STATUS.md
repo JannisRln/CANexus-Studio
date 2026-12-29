@@ -2,19 +2,19 @@
 
 ## DEV-032 — From any frame of the Trace to its time in a plot (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
 - Changed: "Show in Graphics" and "Show exact frame in Plot" [go to the time of the frame](DEV-032-desktop-record-replay.md#trace-and-graphics-on-different-pages-2026-12-29) if no Graphics widget shows a signal of its message, or if the sample is no longer kept. Before, the Trace only said that there is none.
 - Evidence (Linux, local): Clippy; 3790 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): a transmitted frame without a DBC message, to a plot of ECU variables on another page during a measurement. A replay only by tests. Not checked: real hardware with several clocks, native Windows use.
 
 ## DEV-032 — Message timing of a section of the Trace (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
 - Changed: Bus Statistics can show the timing of all messages [between two selected frames](DEV-032-message-timing.md#a-section-of-the-trace-2026-12-29) of the Trace. With the periods since the start and of the last 10 or 60 seconds, this covers the windowed measurements of REQ-TRACE-041 in code.
 - Evidence (Linux, local): Clippy; 3789 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): two sections during a measurement with counts that match their length, another timeout, the section after Stop, back to the measurement. Not checked in the running app: a replay, a section on disk (both only by tests), DBC messages with a cycle time in a section; real hardware, native Windows use.
 
 ## DEV-032 — Kept favorites of the CANopen object list (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675, merged as `363d73c5` with 7 of 7 checks passed on `8b9a1804`. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
 - Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
 - Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
 
