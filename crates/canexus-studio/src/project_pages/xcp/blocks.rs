@@ -528,7 +528,7 @@ pub(super) mod tests {
     pub(in super::super) fn key(name: &str) -> Selection {
         Selection {
             root: name.into(),
-            unit: "demo_ecu.c".into(),
+            unit: Some("demo_ecu.c".into()),
             ecu: Some("ecu".into()),
             ..Selection::default()
         }

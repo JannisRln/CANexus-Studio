@@ -9,10 +9,10 @@ configuration = '''
   "follow": true,
   "follow_window": 20.0,
   "bindings": [
-    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "engine", "unit": "demo_ecu.c", "scope": [], "steps": [{"kind": "member", "name": "engine_speed_rpm"}]},
-    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "engine", "unit": "demo_ecu.c", "scope": [], "steps": [{"kind": "member", "name": "coolant_temp_dc"}]},
-    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "vehicle_speed_kmh", "unit": "demo_ecu.c", "scope": []},
-    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "battery_voltage_v", "unit": "demo_ecu.c", "scope": []},
+    {"ecu": "demo_ecu", "signal": "engine.engine_speed_rpm"},
+    {"ecu": "demo_ecu", "signal": "engine.coolant_temp_dc"},
+    {"ecu": "demo_ecu", "signal": "vehicle_speed_kmh"},
+    {"ecu": "demo_ecu", "signal": "battery_voltage_v"},
     {"computed": "battery-power"}
   ]
 }

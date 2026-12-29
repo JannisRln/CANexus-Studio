@@ -365,8 +365,8 @@ pub(crate) use xcp::{
     calibration, conversion_dialog, from_a2l, is_unreadable, limits, parameter_sets,
     release_idle_indices, searchable_ecus, set_graphics_targets, set_input_values,
     set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
-    ArrayInput, EcuMeasurements, EcuSetup, InputValue, MeasureInputs, MeasureRequest, Routes,
-    ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
+    ArrayInput, EcuMeasurements, EcuRoutes, EcuSetup, InputValue, MeasureInputs, MeasureRequest,
+    Routes, ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 use xcp::{ArrayView, XcpView};
 
@@ -697,7 +697,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             }
             encode(value)
         }
-        View::Xcp(value) => encode(value),
+        View::Xcp(value) => encode(&value.portable()),
         View::XcpArray(value) => encode(value),
         View::J1939(value) => encode(&value.view),
         View::Native(value) => encode(value),

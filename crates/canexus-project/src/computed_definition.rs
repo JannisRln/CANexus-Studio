@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use canexus_core::measurement::{
     formula::{valid_input_name, Formula, MAX_FORMULA_BYTES, MAX_FORMULA_INPUTS},
     frame_source::{CanopenSignal, CanopenSignalKey},
-    xcp::XcpSignalBinding,
+    xcp::XcpSignalReference,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +56,7 @@ pub struct ComputedDefinition {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComputedInput {
     Dbc(DbcInput),
-    Xcp(XcpSignalBinding),
+    Xcp(XcpSignalReference),
     Canopen(CanopenSignal),
     /// Another computed signal of the project.
     Computed {
@@ -87,7 +87,7 @@ impl ComputedInput {
                     && valid_name(&dbc.signal)
                     && typed_id(dbc.can_id, dbc.extended).is_some()
             }
-            Self::Xcp(binding) => binding.resolve().is_some(),
+            Self::Xcp(_) => true,
             Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
             Self::Computed { id } => valid_page_name(id),
         }

@@ -6,45 +6,23 @@ configuration_version = 1
 configuration = '''
 {
   "column_axis": {
-    "root": "cal_speed_axis_rpm",
-    "unit": "demo_ecu.c",
-    "scope": [],
+    "signal": "cal_speed_axis_rpm",
     "ecu": "demo_ecu"
   },
   "column_input": {
-    "root": "engine",
-    "unit": "demo_ecu.c",
-    "scope": [],
-    "steps": [
-      {
-        "kind": "member",
-        "name": "engine_speed_rpm"
-      }
-    ],
+    "signal": "engine.engine_speed_rpm",
     "ecu": "demo_ecu"
   },
   "array": {
-    "root": "cal_ignition_map_ddeg",
-    "unit": "demo_ecu.c",
-    "scope": [],
+    "signal": "cal_ignition_map_ddeg",
     "ecu": "demo_ecu"
   },
   "row_axis": {
-    "root": "cal_load_axis_pct",
-    "unit": "demo_ecu.c",
-    "scope": [],
+    "signal": "cal_load_axis_pct",
     "ecu": "demo_ecu"
   },
   "row_input": {
-    "root": "engine",
-    "unit": "demo_ecu.c",
-    "scope": [],
-    "steps": [
-      {
-        "kind": "member",
-        "name": "throttle_pct"
-      }
-    ],
+    "signal": "engine.throttle_pct",
     "ecu": "demo_ecu"
   },
   "heat": true

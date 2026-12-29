@@ -20,9 +20,7 @@ fn power() -> ComputedDefinition {
         })
     };
     let xcp = serde_json::json!({
-        "kind": "xcp", "artifact": "build/ecu.elf", "ecu": "ecu1", "channel": 1,
-        "master": 1536, "slave": 1537, "extended": false,
-        "root": "load", "unit": "main.c", "scope": [], "steps": [{"kind": "member", "name": "now"}]
+        "kind": "xcp", "ecu": "ecu1", "signal": "load.now", "unit": "src/main.c"
     });
     let pdo = serde_json::json!({
         "kind": "canopen", "resource": "eds/drive.eds", "channel": 0, "node": 5,

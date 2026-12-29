@@ -1,6 +1,6 @@
 # DEV-044 · Computed signals
 
-REQ-SIG-013 ([DEV-DEC-142 and 143](DECISIONS.md)): signals calculated by a formula or a Python script.
+REQ-SIG-013 ([DEV-DEC-142 and 144](DECISIONS.md)): signals calculated by a formula or a Python script.
 
 ## Use
 
@@ -83,6 +83,8 @@ channel = 0
 can_id = 1000
 signal = "BatteryCurrent"
 ```
+
+An ECU variable has `kind = "xcp"`, `ecu` and `signal` ([names of variables](../requirements/xcp-project-storage-contract.md#names-of-variables-2026-12-29-dev-dec-143)).
 
 A signal of a script has `script = true` and neither formula nor inputs.
 

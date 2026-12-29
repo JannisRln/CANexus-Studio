@@ -7,7 +7,7 @@ use crate::dwarf::{Catalog, DieId, Fact, Kind, Location, Node, ResolveError};
 use crate::pointer::{Opaque, MAX_HOPS};
 use crate::types::{BitSlice, TypeGraph};
 use crate::ByteOrder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Maximum UTF-8 bytes of one selector name.
 pub const MAX_NAME: usize = 512;
@@ -25,11 +25,13 @@ pub fn text_valid(value: &str, max: usize) -> bool {
 /// A logical, build-independent selector. Names are exact UTF-8 bytes;
 /// no dotted-path splitting, demangling, case folding or implicit pointer
 /// traversal: following a pointer is a step of its own ([`Step::Target`]).
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolKey {
     pub root: String,
-    /// Exact DWARF compilation-unit name, not a filesystem lookup.
+    /// DWARF name of the compilation unit or its last path components, such as
+    /// `src/main.c`; not a filesystem lookup. The components before them depend
+    /// on where the firmware was built. Omitted if one unit defines the name.
     #[serde(default)]
     pub unit: Option<String>,
     /// Exact named ancestor path, excluding the compilation unit.
@@ -59,8 +61,8 @@ pub enum Step {
 }
 
 /// C notation of a path, such as `list->next->value` or
-/// `((can_fault *)list)->id`. For display and unique within one scope, but
-/// never parsed back into a selector.
+/// `((can_fault *)list)->id`. For display and unique within one scope. Only
+/// [`StoredSymbol`] reads it back, and only where that is exact.
 #[must_use]
 pub fn path_text(scope: &[String], root: &str, steps: &[Step]) -> String {
     use std::fmt::Write as _;
@@ -117,6 +119,36 @@ impl SymbolKey {
         path_text(scope, &self.root, &self.steps)
     }
 
+    /// This selector with as little of the compilation unit as tells the
+    /// variable apart, so that the place of the build does not matter:
+    /// nothing if only one unit defines it, otherwise its last components.
+    #[must_use]
+    pub fn portable(mut self, catalog: &Catalog<'_>) -> Self {
+        let Some(unit) = self.unit.clone() else {
+            return self;
+        };
+        let Ok(variable) = unique(catalog, &self).map(|node| node.id) else {
+            return self;
+        };
+        let mut same = |unit: Option<String>| {
+            self.unit = unit;
+            unique(catalog, &self).is_ok_and(|node| node.id == variable)
+        };
+        if same(None) {
+            return self;
+        }
+        let parts: Vec<_> = unit_components(&unit).collect();
+        for count in 1..parts.len() {
+            let mut short = parts[..count].to_vec();
+            short.reverse();
+            if same(Some(short.join("/"))) {
+                return self;
+            }
+        }
+        self.unit = Some(unit);
+        self
+    }
+
     /// Whether the selected value is behind a pointer.
     #[must_use]
     pub fn follows_pointers(&self) -> bool {
@@ -152,6 +184,119 @@ impl SymbolKey {
                 .filter(|step| matches!(step, Step::Target { .. }))
                 .count()
                 <= MAX_HOPS
+    }
+}
+
+/// Reads the plain form of [`path_text`]: names, members, `->` and elements.
+fn parse_path(text: &str) -> Option<SymbolKey> {
+    let end = |rest: &str| {
+        let arrow = rest.find("->");
+        let plain = rest.find(['.', '[']);
+        arrow.into_iter().chain(plain).min().unwrap_or(rest.len())
+    };
+    let (head, mut rest) = text.split_at(end(text));
+    if head.contains(['*', '(', ')']) {
+        return None;
+    }
+    let mut scope: Vec<String> = head.split("::").map(str::to_owned).collect();
+    let root = scope.pop()?;
+    let mut steps = Vec::new();
+    while !rest.is_empty() {
+        if let Some(index) = rest.strip_prefix('[') {
+            let (number, after) = index.split_once(']')?;
+            let ordinal = number.parse().ok()?;
+            if let Some(Step::Element { ordinals }) = steps.last_mut() {
+                ordinals.push(ordinal);
+            } else {
+                let ordinals = vec![ordinal];
+                steps.push(Step::Element { ordinals });
+            }
+            rest = after;
+            continue;
+        }
+        let member = if let Some(member) = rest.strip_prefix("->") {
+            steps.push(Step::Target { as_type: None });
+            member
+        } else {
+            rest.strip_prefix('.')?
+        };
+        let (name, after) = member.split_at(end(member));
+        steps.push(Step::Member { name: name.into() });
+        rest = after;
+    }
+    let key = SymbolKey {
+        root,
+        unit: None,
+        scope: Some(scope),
+        steps,
+    };
+    (key.is_valid() && key.path() == text).then_some(key)
+}
+
+/// Form in which files name a variable: `signal` is its C notation. A name
+/// that this notation does not express exactly, for example of a C++ template,
+/// is written with `root`, `scope` and `steps` instead.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredSymbol {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Step>,
+    /// See [`SymbolKey::unit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+impl From<&SymbolKey> for StoredSymbol {
+    fn from(key: &SymbolKey) -> Self {
+        let path = key.path();
+        let exact = parse_path(&path).is_some_and(|parsed| {
+            parsed.root == key.root && parsed.scope == key.scope && parsed.steps == key.steps
+        });
+        let unit = key.unit.clone();
+        if exact {
+            return Self {
+                signal: Some(path),
+                unit,
+                ..Self::default()
+            };
+        }
+        Self {
+            signal: None,
+            root: Some(key.root.clone()),
+            scope: key.scope.clone().unwrap_or_default(),
+            steps: key.steps.clone(),
+            unit,
+        }
+    }
+}
+
+impl TryFrom<StoredSymbol> for SymbolKey {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredSymbol) -> Result<Self, Self::Error> {
+        let mut key = match (stored.signal, stored.root) {
+            (Some(path), None) if stored.scope.is_empty() && stored.steps.is_empty() => {
+                parse_path(&path).ok_or("`signal` is no variable name")?
+            }
+            (None, Some(root)) => Self {
+                root,
+                unit: None,
+                scope: Some(stored.scope),
+                steps: stored.steps,
+            },
+            _ => return Err("name the variable with either `signal` or `root`"),
+        };
+        key.unit = stored.unit;
+        if !key.is_valid() {
+            return Err("invalid variable name");
+        }
+        Ok(key)
     }
 }
 
@@ -243,6 +388,54 @@ impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
     }
 }
 
+/// Path components of a compilation unit from the last one, as every compiler
+/// and operating system writes them.
+fn unit_components(unit: &str) -> impl Iterator<Item = &str> {
+    unit.rsplit(['/', '\\'])
+}
+
+/// Whether `unit` is the `name` of a compilation unit or its last components.
+#[must_use]
+pub fn names_unit(name: &str, unit: &str) -> bool {
+    let mut components = unit_components(name);
+    name == unit || unit_components(unit).all(|part| components.next() == Some(part))
+}
+
+/// The only variable a selector names. Declarations of a variable that is
+/// defined elsewhere do not count, and an exact unit name wins over one that
+/// only ends like it.
+fn unique<'catalog, 'elf>(
+    catalog: &'catalog Catalog<'elf>,
+    selector: &SymbolKey,
+) -> Result<&'catalog Node<'elf>, ResolutionError> {
+    let candidates = || {
+        catalog
+            .variables(selector.root.as_bytes())
+            .filter(|node| matches_context(catalog, node, selector))
+    };
+    let only = |mut found: Box<dyn Iterator<Item = &'catalog Node<'elf>> + '_>| {
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    };
+    if candidates().next().is_none() {
+        return Err(ResolutionError::MissingVariable);
+    }
+    let defined = |node: &&Node<'elf>| node.declaration != Fact::Value(true);
+    let exact = |node: &&'catalog Node<'elf>| {
+        selector.unit.as_ref().is_some_and(|unit| {
+            let found = catalog
+                .unit_of(node.id)
+                .and_then(|found| catalog.get(found.root));
+            found.and_then(|found| found.name) == Some(unit.as_bytes())
+        })
+    };
+    only(Box::new(candidates()))
+        .or_else(|| only(Box::new(candidates().filter(defined))))
+        .or_else(|| only(Box::new(candidates().filter(exact))))
+        .or_else(|| only(Box::new(candidates().filter(exact).filter(defined))))
+        .ok_or(ResolutionError::AmbiguousVariable)
+}
+
 fn matches_context(catalog: &Catalog<'_>, node: &Node<'_>, selector: &SymbolKey) -> bool {
     if selector.unit.is_none() && selector.scope.is_none() {
         return true;
@@ -258,10 +451,10 @@ fn matches_context(catalog: &Catalog<'_>, node: &Node<'_>, selector: &SymbolKey)
         };
         if ancestor.kind == Kind::CompilationUnit {
             return ancestor.parent.is_none()
-                && selector
-                    .unit
-                    .as_ref()
-                    .is_none_or(|unit| ancestor.name == Some(unit.as_bytes()))
+                && selector.unit.as_ref().is_none_or(|unit| {
+                    let name = ancestor.name.and_then(|n| std::str::from_utf8(n).ok());
+                    name.is_some_and(|name| names_unit(name, unit))
+                })
                 && scope.as_mut().is_none_or(|scope| scope.next().is_none());
         }
         if let Some(scope) = &mut scope {
@@ -360,14 +553,7 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
         if !selector.is_valid() {
             return Err(ResolutionError::InvalidSelector);
         }
-        let mut candidates = catalog
-            .variables(selector.root.as_bytes())
-            .filter(|node| matches_context(catalog, node, selector));
-        let root = candidates.next().ok_or(ResolutionError::MissingVariable)?;
-        if candidates.next().is_some() {
-            return Err(ResolutionError::AmbiguousVariable);
-        }
-        Self::root(catalog, root)
+        Self::root(catalog, unique(catalog, selector)?)
     }
 
     /// Cursor at an already uniquely identified variable.
@@ -416,6 +602,12 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             behind: false,
             bits: None,
         })
+    }
+
+    /// The variable this cursor started at.
+    #[must_use]
+    pub const fn variable(&self) -> &'catalog Node<'elf> {
+        self.root
     }
 
     /// Bytes of the object at this cursor.
@@ -517,5 +709,110 @@ impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
             read_only: self.read_only,
             bits: self.bits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(name: &str) -> Step {
+        Step::Member { name: name.into() }
+    }
+
+    fn key(scope: &[&str], root: &str, steps: Vec<Step>) -> SymbolKey {
+        SymbolKey {
+            root: root.into(),
+            unit: None,
+            scope: Some(scope.iter().map(|&name| name.to_owned()).collect()),
+            steps,
+        }
+    }
+
+    #[test]
+    fn a_stored_symbol_is_the_c_notation_only_where_that_is_exact() {
+        let target = || Step::Target { as_type: None };
+        let element = |ordinals: &[u64]| Step::Element {
+            ordinals: ordinals.to_vec(),
+        };
+        let plain = [
+            (key(&[], "speed", vec![]), "speed"),
+            (key(&["ns", "f"], "speed", vec![]), "ns::f::speed"),
+            (
+                key(&[], "e", vec![member("w"), element(&[1, 2]), member("v")]),
+                "e.w[1][2].v",
+            ),
+            (
+                key(
+                    &[],
+                    "list",
+                    vec![target(), member("next"), target(), member("v")],
+                ),
+                "list->next->v",
+            ),
+        ];
+        for (key, text) in plain {
+            let stored = StoredSymbol::from(&key);
+            assert_eq!(stored.signal.as_deref(), Some(text));
+            assert_eq!((stored.root.as_ref(), stored.steps.len()), (None, 0));
+            assert_eq!(SymbolKey::try_from(stored), Ok(key));
+        }
+        // The C notation of these would be read as something else.
+        for key in [
+            key(&[], "map<a::b>", vec![]),
+            key(&[], "a.b", vec![]),
+            key(&[], "p", vec![target()]),
+            key(&[], "grid", vec![element(&[1]), element(&[2])]),
+            key(
+                &[],
+                "p",
+                vec![
+                    Step::Target {
+                        as_type: Some("t".into()),
+                    },
+                    member("v"),
+                ],
+            ),
+        ] {
+            let stored = StoredSymbol::from(&key);
+            assert_eq!(stored.signal, None, "{key:?}");
+            assert_eq!(SymbolKey::try_from(stored), Ok(key));
+        }
+    }
+
+    #[test]
+    fn a_stored_symbol_needs_exactly_one_readable_name() {
+        let signal = |text: &str| StoredSymbol {
+            signal: Some(text.into()),
+            ..StoredSymbol::default()
+        };
+        for text in [
+            "", "a.", ".a", "a[", "a[x]", "a[1", "a->", "*a", "a..b", "::a",
+        ] {
+            assert!(SymbolKey::try_from(signal(text)).is_err(), "{text}");
+        }
+        assert!(SymbolKey::try_from(StoredSymbol::default()).is_err());
+        let both = StoredSymbol {
+            root: Some("a".into()),
+            ..signal("a")
+        };
+        assert!(SymbolKey::try_from(both).is_err());
+    }
+
+    #[test]
+    fn a_unit_is_named_by_its_last_components() {
+        let unix = "/home/anna/ecu/src/main.c";
+        for unit in [unix, "src/main.c", "main.c", "src\\main.c"] {
+            assert!(names_unit(unix, unit), "{unit}");
+        }
+        assert!(names_unit("C:\\ecu\\src\\main.c", "src/main.c"));
+        for unit in [
+            "ain.c",
+            "lib/main.c",
+            "main.cpp",
+            "x/home/anna/ecu/src/main.c",
+        ] {
+            assert!(!names_unit(unix, unit), "{unit}");
+        }
     }
 }

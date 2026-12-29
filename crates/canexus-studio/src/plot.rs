@@ -436,7 +436,7 @@ impl DbcSignalBinding {
 #[serde(untagged)]
 pub(crate) enum SignalBinding {
     Dbc(DbcSignalBinding),
-    Xcp(canexus_core::measurement::xcp::XcpSignalBinding),
+    Xcp(canexus_core::measurement::xcp::XcpSignalReference),
     Canopen(CanopenSignal),
     Computed(ComputedBinding),
 }
@@ -453,7 +453,7 @@ impl SignalBinding {
     pub(crate) fn valid(&self) -> bool {
         match self {
             Self::Dbc(binding) => binding.valid(),
-            Self::Xcp(binding) => binding.resolve().is_some(),
+            Self::Xcp(_) => true,
             Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
             Self::Computed(signal) => canexus_project::valid_page_name(&signal.computed),
         }
@@ -652,11 +652,14 @@ impl Default for PlotPreferences {
 
 impl PlotPreferences {
     /// ECU signals among the bindings, in display order.
-    pub(crate) fn xcp_signals(&self) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
+    pub(crate) fn xcp_signals(
+        &self,
+        ecus: &crate::project_pages::EcuRoutes,
+    ) -> Vec<canexus_core::measurement::xcp::XcpSignalKey> {
         self.bindings
             .iter()
             .filter_map(|binding| match binding {
-                SignalBinding::Xcp(binding) => binding.resolve(),
+                SignalBinding::Xcp(signal) => ecus.key(signal),
                 SignalBinding::Dbc(_) | SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
                     None
                 }

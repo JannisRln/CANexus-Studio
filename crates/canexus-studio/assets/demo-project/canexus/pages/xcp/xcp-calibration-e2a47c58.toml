@@ -9,7 +9,7 @@ configuration = '''
   "follow": true,
   "follow_window": 20.0,
   "bindings": [
-    {"artifact": "firmware/demo_ecu.elf", "ecu": "demo_ecu", "channel": 0, "master": 2032, "slave": 2033, "extended": false, "root": "cal_fan_on_temp_c", "unit": "demo_ecu.c", "scope": []}
+    {"ecu": "demo_ecu", "signal": "cal_fan_on_temp_c"}
   ]
 }
 '''

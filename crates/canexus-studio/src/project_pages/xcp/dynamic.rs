@@ -665,7 +665,7 @@ impl Setup {
         self.mapping.show(ui);
         ui.collapsing(format!("{} signals in list 0", view.selected.len()), |ui| {
             for s in &view.selected {
-                ui.monospace(format!("{} · {}", s.label(), s.unit));
+                ui.monospace(s.label());
             }
         });
     }
@@ -852,7 +852,7 @@ mod tests {
         let index = artifact_index(&project, &artifact).unwrap();
         let variable = |name: &str| Selection {
             root: name.into(),
-            unit: "demo_ecu.c".into(),
+            unit: Some("demo_ecu.c".into()),
             ecu: Some(ecu.id.clone()),
             ..Default::default()
         };
@@ -953,7 +953,7 @@ mod tests {
             route,
             selected: vec![Selection {
                 root: "speed".into(),
-                unit: "motor.c".into(),
+                unit: Some("motor.c".into()),
                 scope: Vec::new(),
                 ..Default::default()
             }],

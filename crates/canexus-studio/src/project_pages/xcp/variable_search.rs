@@ -489,10 +489,10 @@ pub(super) mod tests {
         let crate::plot::SignalBinding::Xcp(binding) = speed.binding.as_ref().unwrap() else {
             panic!("an ECU variable must bind to XCP");
         };
-        let key = binding
-            .resolve()
-            .expect("binding resolves to a measurement key");
-        assert_eq!(key.ecu().map(|ecu| ecu.as_str()), Some("demo_ecu"));
+        assert_eq!(
+            serde_json::to_value(binding).unwrap(),
+            serde_json::json!({"ecu": "demo_ecu", "signal": "vehicle_speed_kmh"})
+        );
 
         // A second search reuses the index and replaces the results.
         search(&mut variables, &project, "lambda");
