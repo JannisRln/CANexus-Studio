@@ -147,7 +147,7 @@ impl BusEventView {
         controls: &ModeControls,
     ) -> BusRows<'a> {
         let descending = controls.descending;
-        let offline = snapshot.replay;
+        let offline = snapshot.replay.is_some();
         self.time_merge_blocked = false;
         let all = &snapshot.bus_events.events;
         let time_candidate = if !offline && self.merges(mode, controls) {

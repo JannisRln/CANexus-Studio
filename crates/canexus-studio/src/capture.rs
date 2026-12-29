@@ -322,8 +322,9 @@ pub struct Snapshot {
     /// worker answers it between loop passes. `None` for a stopped capture.
     pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
     /// The frames come from an opened recording, not from a measurement.
-    /// `probe` then covers those shown since the last jump.
-    pub(crate) replay: bool,
+    /// `probe` then covers those shown since the last jump, and this finds
+    /// frames in the whole recording.
+    pub(crate) replay: Option<crate::replay_find::Finder>,
     /// Whole-history query state of each Trace view, set per frame by
     /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
@@ -3911,7 +3912,7 @@ fn publish(
         spill: spill.cloned(),
         gaps: Default::default(),
         probe: Some(probe.clone()),
-        replay: false,
+        replay: None,
         query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,

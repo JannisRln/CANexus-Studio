@@ -57,9 +57,12 @@ use crate::{
     bus_stats::BusStatsSnapshot,
     capture::{PageRequests, Snapshot, ROW_LIMIT},
     import,
+    replay_find::Finder,
     replay_window::{ReplayWindow, WINDOW_FRAMES},
     signal_store::SignalFeed,
 };
+
+mod find;
 
 /// Frames the replay engine may emit per poll.
 pub const POLL_BATCH: usize = 512;
@@ -1038,6 +1041,9 @@ pub struct OfflinePlayer<S: FrameSource> {
         Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
     probe: HistoryProbe<CanFrame>,
     page_epoch: u64,
+    finder: Finder,
+    /// The search that runs, see [`find`].
+    finding: Option<find::Finding>,
     scratch: Vec<RecordedFrame>,
     first_ns: u64,
     duration_ns: u64,
@@ -1113,6 +1119,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             bus_event_correlations: Arc::new(HashMap::new()),
             probe: HistoryProbe::new(),
             page_epoch: next_epoch(),
+            finder: Finder::default(),
+            finding: None,
             scratch: Vec::new(),
             first_ns,
             duration_ns,
@@ -1401,6 +1409,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// Returns how long to wait until the next frame is due, if known.
     pub fn poll(&mut self, now: Duration) -> Option<Duration> {
         self.scratch.clear();
+        if self.lead.is_none() && self.find(now) {
+            return Some(Duration::ZERO);
+        }
         self.refresh_signals(now);
         if let Some(lead) = self.lead {
             return self.read_lead(now, lead);
@@ -1557,7 +1568,11 @@ impl<S: FrameSource> OfflinePlayer<S> {
     #[must_use]
     pub fn status(&self, now: Duration) -> PlayerStatus {
         PlayerStatus {
-            state: self.engine.state(),
+            state: match self.engine.state() {
+                // A search reads up to the end of the file.
+                ReplayState::Finished if self.finding.is_some() => ReplayState::Paused,
+                state => state,
+            },
             speed: self.engine.speed(),
             position_ns: self
                 .engine
@@ -1630,7 +1645,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             accepted: self.window.admitted(),
             epoch: self.page_epoch,
             probe: Some(self.probe.clone()),
-            replay: true,
+            replay: Some(self.finder.clone()),
             error: self.error.clone(),
             time_origins: self.time_origins.clone(),
             original_provenance: self.window.provenances().clone(),
@@ -1683,6 +1698,7 @@ pub struct OfflineSession {
     warnings: Vec<String>,
     worker: Option<thread::JoinHandle<()>>,
     signal_feed: Option<SignalFeed>,
+    finder: Finder,
 }
 
 impl OfflineSession {
@@ -1738,6 +1754,7 @@ impl OfflineSession {
         let statistics = Arc::new(Mutex::new(BusStatsSnapshot::default()));
         let worker_statistics = Arc::clone(&statistics);
         let cancel = player.cancel_token();
+        let finder = player.finder.clone();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
         let status = Arc::new(Mutex::new(player.status(Duration::ZERO)));
@@ -1774,6 +1791,7 @@ impl OfflineSession {
             warnings,
             worker: Some(worker),
             signal_feed,
+            finder,
         })
     }
 
@@ -1836,6 +1854,11 @@ impl OfflineSession {
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         lock(&self.output).clone()
+    }
+
+    /// True once after a search moved the replay to a match.
+    pub(crate) fn take_moved(&self) -> bool {
+        self.finder.take_moved()
     }
 
     /// Page requests written by the Trace panels.
@@ -1980,7 +2003,7 @@ fn run_worker<S: FrameSource>(
         }
         player.serve();
         wait = match (current.state, next_due) {
-            _ if player.lead.is_some() => Duration::from_millis(1),
+            _ if player.lead.is_some() || player.finding.is_some() => Duration::from_millis(1),
             (ReplayState::Playing, Some(due)) if due.is_zero() => Duration::from_millis(1),
             (ReplayState::Playing, Some(due)) => due.min(TICK),
             (ReplayState::Playing, None) => TICK,
@@ -1993,6 +2016,9 @@ fn run_worker<S: FrameSource>(
 }
 
 fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: Duration) {
+    if !matches!(command, Command::Speed(_)) {
+        player.end_find(now);
+    }
     match command {
         Command::Play => player.play(now),
         Command::Pause => player.pause(now),
@@ -2006,7 +2032,7 @@ fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: D
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::recording_fixtures::{first_segment, frame, record, STEP_NS};
     use std::time::Instant;
@@ -2057,11 +2083,11 @@ mod tests {
         ));
     }
 
-    fn open(path: &Path) -> Result<OpenedRecording, OpenError> {
+    pub(super) fn open(path: &Path) -> Result<OpenedRecording, OpenError> {
         open_recording(path, &CancelToken::new(), &Arc::new(Progress::default()))
     }
 
-    fn player(opened: OpenedRecording) -> OfflinePlayer<RecordingSource> {
+    pub(super) fn player(opened: OpenedRecording) -> OfflinePlayer<RecordingSource> {
         OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap()
     }
 
@@ -3223,7 +3249,7 @@ mod tests {
         drain(&mut player);
         let snapshot = player.snapshot(PageRequests::default());
         let probe = snapshot.probe.as_ref().unwrap();
-        assert!(snapshot.replay);
+        assert!(snapshot.replay.is_some());
         let a = probe
             .request_page(SequenceAnchor::AtOrAfter(10), 8)
             .unwrap();
@@ -3360,9 +3386,13 @@ mod tests {
         let after = player.snapshot(PageRequests::default());
         a.sync(&after, &[], &ctx);
         b.sync(&after, &[], &ctx);
-        assert!(!a.is_frozen());
-        assert!(a.parts().1.rows.is_empty());
         assert!(b.parts().1.rows.is_empty());
+        // A frozen view keeps its rows until it is resumed.
+        assert!(a.is_frozen());
+        assert_eq!(a.parts().1.rows[0], frame(10));
+        a.toggle_freeze();
+        a.sync(&after, &[], &ctx);
+        assert!(a.parts().1.rows.is_empty());
     }
 
     #[test]

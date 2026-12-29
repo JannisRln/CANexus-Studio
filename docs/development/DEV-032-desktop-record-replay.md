@@ -61,7 +61,19 @@ The Trace of a recording works like that of a measurement (REQ-CAN-007, REQ-TRAC
 - Filters, sorting, Fixed mode with its counts and cycle times, and "All retained history" of the export cover all frames that are kept: those read before the position and those played since, at most 262,144. Before, they covered the page on screen with at most 2048 rows.
 - A jump and every pass of a loop start again with an empty Trace.
 - The rows of a Trace have rising numbers. If the numbers in the file do not rise, or it has frames of several sources, the later frames get the next free number.
-- Frames further back need a jump there.
+- Frames further back need a jump there, or a search.
+- A frozen view keeps its rows over a jump until it is resumed, also in a project page.
+
+## Search in the whole recording (2026-12-29)
+
+With an opened recording, the Find box of a Trace has "Previous in recording" and "Next in recording" (REQ-CAN-007, REQ-TRACE-048, DEV-DEC-138).
+
+- A match passes the filters of the view and has the text or bytes in the Find box. One of the two is enough.
+- The search starts at the match or frame chosen in the view, otherwise at the position of the replay. It covers the recording, or the range, once and continues at the other end.
+- At a match the replay stands still there, with the 30 seconds before it, and the frame is selected.
+- Without a match, and after "Cancel search", everything stays as it was. A command of the replay, such as "Play", ends the search.
+- The replay worker (`offline_source/find.rs`) reads the file, at most 8 ms at a time. Nothing is loaded into the views until there is a match.
+- Only for the chronological view. Names that need earlier frames, such as those of multi-frame messages, are known if the message starts in the part being read.
 
 ## Channel statistics while replaying (2026-12-27)
 

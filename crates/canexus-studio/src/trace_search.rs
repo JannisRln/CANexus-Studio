@@ -13,7 +13,10 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::{trace_controls::Column, trace_format::ViewContext, trace_projection::TraceRow};
+use crate::{
+    replay_find::Text, trace_controls::Column, trace_format::ViewContext,
+    trace_projection::TraceRow,
+};
 
 /// Longest accepted query in characters.
 pub(crate) const MAX_QUERY_CHARS: usize = 128;
@@ -83,7 +86,7 @@ pub(crate) fn hex_matches(pattern: &[Option<u8>], data: &[u8]) -> bool {
 
 /// Case-insensitive substring test without allocating a lowered copy of
 /// `haystack`; `needle` must already be lowercase.
-fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
@@ -214,6 +217,29 @@ impl SearchState {
             (Some(index), _) => format!("{} of {total} matches in loaded rows", index + 1),
             (None, _) => format!("{total} matches in loaded rows"),
         }
+    }
+
+    /// The query for a search in a whole recording; `None` if it is empty.
+    pub(crate) fn recording_text(
+        &self,
+        columns: &[(Column, &str, f32)],
+    ) -> Result<Option<Text>, &'static str> {
+        let query = self.query.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(match self.mode {
+            SearchMode::Hex => Text::Bytes(parse_hex_pattern(query)?),
+            SearchMode::Text => Text::Cells {
+                needle: query.to_lowercase(),
+                columns: columns.iter().map(|&(column, _, _)| column).collect(),
+            },
+        }))
+    }
+
+    /// Row key of the match the user navigated to.
+    pub(crate) fn current_key(&self) -> Option<u64> {
+        self.matches.get(self.current?).copied()
     }
 
     /// Moves to the next or previous match, wrapping around. Returns whether

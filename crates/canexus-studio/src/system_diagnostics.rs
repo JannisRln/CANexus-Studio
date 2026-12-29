@@ -377,7 +377,7 @@ fn history(ui: &mut egui::Ui, view: &View<'_>) {
             stats.queued_batches
         ));
     }
-    if snapshot.replay {
+    if snapshot.replay.is_some() {
         ui.weak("Older recorded bus events stay on disk.");
     }
     ui.label(format!("Trace source generation: {}", snapshot.epoch));

@@ -85,6 +85,7 @@ pub(crate) struct ReplayWindow {
     limits: HistoryLimits,
     provenances: Provenances,
     admitted: u64,
+    renumbered: bool,
 }
 
 impl ReplayWindow {
@@ -97,6 +98,7 @@ impl ReplayWindow {
             limits,
             provenances: Provenances::default(),
             admitted: 0,
+            renumbered: false,
         }
     }
 
@@ -117,9 +119,15 @@ impl ReplayWindow {
         self.history.stats().retained_events
     }
 
+    /// Whether a frame of the window has another number than in the file.
+    pub(crate) fn renumbered(&self) -> bool {
+        self.renumbered
+    }
+
     pub(crate) fn clear(&mut self) {
         self.history = TraceHistory::new(self.history.source(), self.limits);
         self.provenances = Provenances::default();
+        self.renumbered = false;
     }
 
     /// Adds `frames` and releases the oldest ones beyond the limit.
@@ -142,6 +150,7 @@ impl ReplayWindow {
                             source,
                             sequence: last.saturating_add(1),
                         };
+                        self.renumbered = true;
                     }
                 }
                 last = Some(id.sequence);
@@ -231,10 +240,12 @@ mod tests {
             .iter()
             .all(|frame| frame.observed.id.source == frame_source()));
         assert_eq!(window.len(), 5);
+        assert!(window.renumbered());
         // A window that starts with the other source keeps its number.
         window.clear();
         window.extend(&mut [other]);
         assert_eq!(page(&window, SequenceAnchor::Latest), [7]);
+        assert!(!window.renumbered());
         assert_eq!(window.history().source(), SourceId::new(9));
         // Nothing is after the highest number.
         window.clear();

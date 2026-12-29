@@ -1,18 +1,25 @@
 # Implementation status
 
+## DEV-032 — Search in the whole recording (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f40af779`; PR opened with this change. Owned scope: `replay_find.rs` (new), `offline_source/find.rs` (new), `trace_tools.rs`, `trace_search.rs`, `extra_trace.rs`. REQ-CAN-007, REQ-TRACE-048 (partial), DEV-DEC-138.
+- Implemented: "Previous in recording" and "Next in recording" in the Find box of a Trace jump to the next frame of the opened recording that passes the filters of the view and has the text. The search shows its progress and can be cancelled.
+- Fixed: a Trace of a project page lost its Find box, selection and freeze with every jump.
+- Evidence (Linux, local): Clippy; 3616 workspace tests passed, 83 ignored. Tried in the running app under Xvfb (dark theme) with 45 s recordings of the demo ECU: a text and a filter in both directions, continuing at the other end, no match. A search without a match in 5 million recorded frames took 1.4 s for an identifier and 3.1 to 3.7 s for a text (release build, only the search, 4 virtual processors in the container; `a_large_recording_is_searched`). Not checked: cancelling by hand, native Windows use, light theme.
+- Remaining for DEV-032: persisted layout against the project pages, the complete live-to-offline check on Windows.
+
 ## DEV-032 — Filters and Fixed mode cover a recording (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MERGEBASE`; PR opened with this change. Owned scope: `replay_window.rs` (new), `offline_source.rs`, `ingest.rs` (`SharedBatch::from_events`), `extra_trace.rs`. REQ-CAN-007, REQ-TRACE-047 (partial), DEV-DEC-137.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `f40af779`; PR opened with this change. Owned scope: `replay_window.rs` (new), `offline_source.rs`, `ingest.rs` (`SharedBatch::from_events`), `extra_trace.rs`. REQ-CAN-007, REQ-TRACE-047 (partial), DEV-DEC-137.
 - Implemented: with an opened recording, filters, sorting, Fixed mode and the export of the history cover all kept frames, at most 262,144. Before, they covered the page on screen.
 - Evidence (Linux, local): Clippy; 3613 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with a 45 s recording of the demo ECU: Fixed mode, a data filter over 48,070 frames, a jump and playing with the filter. Not checked: a large recording, a recording of another program, native Windows use, light theme.
-- Remaining: frames further back than the kept ones without a jump.
 
 ## DEV-032 — A recording shows its data without playing (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c0ff3d7f`; PR opened with this change. Owned scope: `recording/replay.rs`, `measurement/runtime.rs` (`missing_since`), `offline_source.rs`, `recording_ui.rs`, `recording_ui/replay.rs`. REQ-PLOT-004 (partial), DEV-DEC-136.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `c0ff3d7f`; PR #654, merged as `f40af779` with 16 of 16 checks passed on `aa2315f7`. Owned scope: `recording/replay.rs`, `measurement/runtime.rs` (`missing_since`), `offline_source.rs`, `recording_ui.rs`, `recording_ui/replay.rs`. REQ-PLOT-004 (partial), DEV-DEC-136.
 - Implemented: after opening a recording all views show its last 30 seconds, and after a jump the 30 seconds before the new position. Before, they were empty until something was played. A signal added while the replay is paused shows its values at once. Triggers and scripts only get played frames.
 - Evidence (Linux, local): Clippy; 3609 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with a 46 s recording of the demo ECU: opening, a jump, another page, a variable added to the plot while paused, playing on. Not checked: a large recording, a loaded bus, native Windows use, light theme.
-- CI: the Windows desktop job of main at `8aa36803` ran into the 15-minute limit of the keyboard check. The app answered every key, but each question to the Windows accessibility interface took long on that runner (2.7 s per Tab step, 0.1 to 1.7 s in other runs). The script now fetches the focused element with its properties at once and does not ask a second time before the key. The checks and time limits are the same. The script was only parsed here; it runs in the Windows job.
+- CI: the Windows desktop job of main at `8aa36803` ran into the 15-minute limit of the keyboard check. The app answered every key, but each question to the Windows accessibility interface took long on that runner (2.7 s per Tab step, 0.1 to 1.7 s in other runs). The script now fetches the focused element with its properties at once and does not ask a second time before the key. The checks and time limits are the same. In the Windows job of #654 the check took about 1 minute on a fast runner, with 10 to 40 % less time per Tab step during a measurement than before. A slow runner was not seen since.
 - Remaining: persisted layout against the project pages, the complete live-to-offline check on Windows.
 
 ## DEV-025 — Conversion tables (2026-12-29)
