@@ -2010,6 +2010,7 @@ mod tests {
                     .unwrap(),
                     unit: String::new(),
                     labels: Vec::new(),
+                    meaning: None,
                 }],
             );
             let target = Probe {

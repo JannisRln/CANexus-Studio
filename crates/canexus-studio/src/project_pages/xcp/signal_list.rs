@@ -6,14 +6,18 @@
 //! each signal is shown and which rate it has. Rate changes are staged in the
 //! same ECU draft that the ECU setup edits; Save Project publishes them.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use canexus_core::measurement::xcp::XcpSignalKey;
+use canexus_core::{measurement::xcp::XcpSignalKey, xcp::metadata::SymbolKey};
 use canexus_project::xcp_ecu::{self, DaqSettings, EcuDefinition};
 use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use toml::{Table, Value};
 
+use super::{
+    measurement_lists::{self, Choice, Size},
+    symbol_index::Page,
+};
 use crate::{
     project_ui::ProjectUi,
     toolbar_icons::{icon_button, ToolbarIcon},
@@ -28,31 +32,53 @@ pub(crate) struct Place {
     pub(crate) page: Option<String>,
     /// Panel of an open widget; signals can be removed only there.
     pub(crate) panel: Option<Panel>,
+    pub(crate) by: By,
+}
+
+/// Why a signal is measured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum By {
+    /// A plot or value display shows it: measured while the list "Shown
+    /// signals" is on.
+    Display,
+    /// A calibration widget, an operating point or a trigger does not work
+    /// without its value.
+    Function,
+    /// An active measurement list has it.
+    List,
 }
 
 impl Place {
     fn label(&self) -> String {
         match &self.page {
+            _ if self.by == By::List => format!("list “{}”", self.title),
             Some(page) => format!("{page} › {}", self.title),
             None => self.title.clone(),
         }
     }
 }
 
-/// One measured signal and every widget that shows it.
+/// One signal and every widget and active list that has it.
 #[derive(Clone, Debug)]
 pub(super) struct Measured {
     pub(super) key: XcpSignalKey,
     pub(super) places: Vec<Place>,
+    /// Whether one of the places makes the ECU measure it.
+    pub(super) active: bool,
 }
 
 impl Measured {
     pub(super) fn places_label(&self) -> String {
         self.places
             .iter()
+            .filter(|place| !place.title.is_empty())
             .map(Place::label)
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    fn has(&self, by: By) -> bool {
+        self.places.iter().any(|place| place.by == by)
     }
 
     fn belongs_to(&self, ecu: &str) -> bool {
@@ -62,7 +88,7 @@ impl Measured {
 
 thread_local! {
     /// Signals shown on all pages, published by the host before widgets render.
-    static MEASURED: RefCell<Vec<Measured>> = const { RefCell::new(Vec::new()) };
+    static MEASURED: RefCell<Vec<Rc<Measured>>> = const { RefCell::new(Vec::new()) };
     /// Signals to take out of open widgets; drained by the host.
     static REMOVE: RefCell<Vec<(Panel, XcpSignalKey)>> = const { RefCell::new(Vec::new()) };
     /// ECU whose setup the user asked to open; drained by the host.
@@ -83,6 +109,10 @@ pub(crate) enum NotMeasured {
     OutsideRanges,
     /// Larger than an XCP packet on Classic CAN.
     TooLarge,
+    /// The firmware has no such variable.
+    NotInFirmware,
+    /// The shown signals are switched off and no active list has it.
+    NotListed,
 }
 
 impl NotMeasured {
@@ -91,7 +121,14 @@ impl NotMeasured {
         match self {
             Self::OutsideRanges => "Outside readable ranges",
             Self::TooLarge => "Too large for XCP on CAN",
+            Self::NotInFirmware => "Not in this firmware",
+            Self::NotListed => "Not in an active list",
         }
+    }
+
+    /// The user chose it, so it is no problem.
+    pub(crate) fn chosen(self) -> bool {
+        self == Self::NotListed
     }
 
     /// The reason, and what helps.
@@ -99,6 +136,8 @@ impl NotMeasured {
         match self {
             Self::OutsideRanges => "outside the RAM of the firmware or the address ranges entered in the ECU setup. Enter its range there.",
             Self::TooLarge => "an XCP packet on Classic CAN carries at most 7 bytes of data. Measure a smaller variable, for example a copy as float.",
+            Self::NotInFirmware => "the firmware has no variable with this name and type. The Symbol Explorer offers a replacement under Reference check.",
+            Self::NotListed => "it is in no active measurement list, and “Shown signals” is off. Switch a list on in the Symbol Explorer under Measured, or add the signal to one.",
         }
     }
 }
@@ -168,18 +207,23 @@ pub(super) fn connection_test(ui: &mut egui::Ui, ecu: &str, blocked: Option<&str
     }
 }
 
-fn group(shown: Vec<(Place, Vec<XcpSignalKey>)>) -> Vec<Measured> {
+/// `measured` says whether the shown signals of an ECU are measured.
+fn group(shown: Vec<(Place, Vec<XcpSignalKey>)>, measured: impl Fn(&str) -> bool) -> Vec<Measured> {
     let mut result: Vec<Measured> = Vec::new();
     let mut known: HashMap<XcpSignalKey, usize> = HashMap::new();
     for (place, keys) in shown {
         for key in keys {
+            let active =
+                place.by != By::Display || key.ecu().is_none_or(|ecu| measured(ecu.as_str()));
             let index = *known.entry(key).or_insert_with_key(|key| {
                 result.push(Measured {
                     key: key.clone(),
                     places: Vec::new(),
+                    active: false,
                 });
                 result.len() - 1
             });
+            result[index].active |= active;
             let places = &mut result[index].places;
             if !places.contains(&place) {
                 places.push(place.clone());
@@ -190,9 +234,26 @@ fn group(shown: Vec<(Place, Vec<XcpSignalKey>)>) -> Vec<Measured> {
     result
 }
 
-/// Publishes the signals of every plot and value display for this frame.
-pub(crate) fn set_measured_signals(shown: Vec<(Place, Vec<XcpSignalKey>)>) {
-    MEASURED.set(group(shown));
+/// The signals of a project, by whether they are measured.
+#[derive(Debug, Default)]
+pub(crate) struct Signals {
+    pub(crate) measured: Vec<XcpSignalKey>,
+    /// Shown, but switched off by the user.
+    pub(crate) unlisted: Vec<XcpSignalKey>,
+}
+
+/// Publishes the signals of every plot, value display and active list for
+/// this frame and returns what to measure.
+pub(crate) fn set_measured_signals(shown: Vec<(Place, Vec<XcpSignalKey>)>) -> Signals {
+    let signals = group(shown, measurement_lists::shown_is_on);
+    let (measured, unlisted): (Vec<_>, Vec<_>) = signals.iter().partition(|signal| signal.active);
+    let keys = |signals: Vec<&Measured>| signals.iter().map(|s| s.key.clone()).collect();
+    let result = Signals {
+        measured: keys(measured),
+        unlisted: keys(unlisted),
+    };
+    MEASURED.set(signals.into_iter().map(Rc::new).collect());
+    result
 }
 
 /// Signals to remove from open widgets since the last call.
@@ -205,8 +266,8 @@ pub(crate) fn take_setup_request() -> Option<String> {
     SETUP.take()
 }
 
-/// Signals of `ecu` shown anywhere in the project, sorted by path.
-pub(super) fn of_ecu(ecu: &str) -> Vec<Measured> {
+/// Signals of `ecu` that are shown or in an active list, sorted by path.
+pub(super) fn of_ecu(ecu: &str) -> Vec<Rc<Measured>> {
     MEASURED.with_borrow(|signals| {
         signals
             .iter()
@@ -359,55 +420,108 @@ pub(super) fn rate_menu(
         .and_then(|shown| shown.inner)
 }
 
-/// The "Measured" view: every signal of the ECU with its rate and widgets.
-/// Returns a problem to show, if a change was refused.
-pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Option<String> {
+/// One line of the view "Measured".
+struct Entry<'a> {
+    /// Path or alias, as the list names it.
+    path: &'a str,
+    variable: &'a SymbolKey,
+    /// The signal, if it is shown or in an active list.
+    signal: Option<&'a Measured>,
+}
+
+/// The "Measured" view: the measurement lists of the ECU and the signals of
+/// the chosen one with their rates. Returns a problem to show, if a change
+/// was refused.
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    project: &mut ProjectUi,
+    ecu: &str,
+    page: Option<&Page>,
+) -> Option<String> {
     let definition = staged(project, ecu)?;
     let signals = of_ecu(ecu);
-    if signals.is_empty() {
-        components::empty_state_with_icon(
-            ui,
-            ToolbarIcon::Plot,
-            "No measured signals",
-            "Tick a variable under Browse, or drag it onto a plot or value display.",
-        );
-        return None;
+    let lists = measurement_lists::of_ecu(ecu);
+    if let Some(page) = page {
+        let variables = signals.iter().map(|signal| signal.key.symbol());
+        let listed = lists.iter().flat_map(|list| list.signals.values());
+        if measurement_lists::measure_sizes(&page.index, ecu, variables.chain(listed)) {
+            ui.ctx().request_repaint();
+        }
     }
     let daq = &definition.daq;
-    let mut change: Option<(Vec<String>, Option<u16>)> = None;
-    let mut rates: Vec<_> = signals
+    let bus = measurement_lists::bus(project, ecu);
+    let choice = measurement_lists::table(ui, ecu, daq, bus, &signals);
+    ui.separator();
+    let load = measurement_lists::total(ecu, daq, bus, &[]);
+    let list = lists
         .iter()
-        .map(|signal| daq.event_of(signal.key.name()))
-        .collect();
-    let polled = rates.iter().filter(|rate| rate.is_none()).count();
-    rates.sort_unstable();
-    rates.dedup();
+        .find(|list| choice == Choice::List(list.id.clone()));
+    let entries: Vec<Entry<'_>> = match list {
+        Some(list) => {
+            let known: HashMap<_, _> = signals
+                .iter()
+                .map(|signal| (signal.key.symbol(), &**signal))
+                .collect();
+            let variables = list.signals.iter();
+            variables
+                .map(|(path, variable)| Entry {
+                    path,
+                    variable,
+                    signal: known.get(variable).copied(),
+                })
+                .collect()
+        }
+        None => signals
+            .iter()
+            .filter(|signal| choice == Choice::All || signal.has(By::Display))
+            .map(|signal| Entry {
+                path: signal.key.name(),
+                variable: signal.key.symbol(),
+                signal: Some(signal),
+            })
+            .collect(),
+    };
+    let mut change: Option<(Vec<String>, Option<u16>)> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!(
-            "{} · {}{}",
-            count(signals.len(), "signal"),
-            count(rates.iter().flatten().count(), "rate"),
-            if polled > 0 {
-                format!(" · {polled} polled")
-            } else {
-                String::new()
-            },
-        ))
-        .on_hover_text(
-            "Signals shown in plots and value displays on any page are measured. Each rate in use is one DAQ list on the ECU. Signals without a rate are read by polling, and so are those for which the ECU has no DAQ memory left.",
+        let mut text = format!(
+            "{} · {}",
+            count(load.signals, "signal"),
+            count(load.rates, "rate")
         );
-        ui.menu_button("Set all rates", |ui| {
-            if let Some(event) = rate_entries(ui, ecu, daq, None) {
-                let paths = signals.iter().map(|s| s.key.name().to_owned()).collect();
-                change = Some((paths, event));
-            }
-        });
+        if load.polled > 0 {
+            text += &format!(" · {} polled", load.polled);
+        }
+        let percent = load.percent_text();
+        if !percent.is_empty() {
+            text += &format!(" · about {percent} of the CAN bus");
+        }
+        ui.label(text).on_hover_text(
+            "Everything that is measured now, each signal once. Each rate in use is one DAQ list on the ECU. Signals without a rate are read by polling, and so are those for which the ECU has no DAQ memory left. The bus share is an estimate from the names of the rates, the sizes and the bit rate of the project.",
+        );
+        if !entries.is_empty() {
+            ui.menu_button("Set all rates", |ui| {
+                if let Some(event) = rate_entries(ui, ecu, daq, None) {
+                    let paths = entries.iter().map(|entry| entry.variable.path()).collect();
+                    change = Some((paths, event));
+                }
+            })
+            .response
+            .on_hover_text("Rate of all signals listed below");
+        }
     });
+    if load.high() {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "XCP needs most of the CAN bus. Frames can be late or lost: switch a list off or choose slower rates.",
+        );
+    }
     let saved = saved(project, ecu);
     let mut other = definition.clone();
     if let Some(saved) = &saved {
         other.daq.rates.clone_from(&saved.daq.rates);
         other.daq.events.clone_from(&saved.daq.events);
+        other.daq.measure_shown = saved.daq.measure_shown;
     }
     let setup_changed = saved.as_ref() != Some(&other);
     if setup_changed {
@@ -434,56 +548,151 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
         (!measuring).then_some("Start the measurement first."),
     );
     ui.separator();
-    let gap = ui.spacing().item_spacing.x;
+    if entries.is_empty() {
+        if let Some(list) = list {
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Plot,
+                &format!("“{}” is empty", list.name),
+                "Choose a variable under Browse and use Add to.",
+            );
+        } else {
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Plot,
+                "No measured signals",
+                "Drag a variable under Browse onto a plot or value display, or add it to a measurement list.",
+            );
+        }
+    }
+    // Only visible lines are drawn: a list can have hundreds of signals.
     let height = ui.spacing().interact_size.y;
-    for signal in &signals {
-        let path = signal.key.name();
-        ui.push_id(path, |ui| {
-            ui.horizontal(|ui| {
-                let names = (ui.available_width() - RATE_WIDTH - height - 2.0 * gap).max(60.0);
-                cell(ui, names, height, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(path).monospace()).truncate())
-                        .on_hover_text(path);
-                });
-                cell(ui, RATE_WIDTH, height, |ui| {
-                    if let Some(event) = rate_menu(ui, ecu, path, daq) {
-                        change = Some((vec![path.to_owned()], event));
+    let small = ui.text_style_height(&egui::TextStyle::Small);
+    let line = height + small + ui.spacing().item_spacing.y;
+    for entry in &entries {
+        let size = egui::vec2(ui.available_width(), line);
+        if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+            ui.allocate_space(size);
+        } else {
+            ui.push_id((entry.path, &entry.variable.unit), |ui| {
+                ui.allocate_ui(size, |ui| {
+                    ui.set_min_size(size);
+                    let rate = entry_line(ui, ecu, daq, entry, list.map(|list| list.id.as_str()));
+                    if let Some(event) = rate {
+                        change = Some((vec![entry.variable.path()], event));
                     }
                 });
-                let open: Vec<Panel> = signal.places.iter().filter_map(|p| p.panel).collect();
-                let button = ui
-                    .add_enabled(
-                        !open.is_empty(),
-                        egui::Button::new("×")
-                            .frame_when_inactive(false)
-                            .min_size(egui::Vec2::splat(height)),
-                    )
-                    .accessible_name(format!("Stop measuring {path}"))
-                    .on_hover_text(if open.len() == signal.places.len() {
-                        "Remove from every plot and value display; it is no longer measured"
-                    } else {
-                        "Remove from the widgets of open pages; it stays measured for the other pages"
-                    })
-                    .on_disabled_hover_text(
-                        "Shown only on pages that are not open. Open the page to remove it.",
-                    );
-                if button.clicked() {
-                    for panel in open {
-                        remove(panel, &signal.key);
-                    }
-                    ui.ctx().request_repaint();
-                }
             });
-            let places = signal.places_label();
-            ui.add(
-                egui::Label::new(egui::RichText::new(&places).small().weak()).truncate(),
-            )
-            .on_hover_text(places);
-        });
+        }
         ui.separator();
     }
     let (paths, event) = change?;
     stage_rate(project, ecu, &paths, event).err()
+}
+
+/// A signal with its rate, where it is used and the action to take it out.
+/// Returns a changed rate.
+fn entry_line(
+    ui: &mut egui::Ui,
+    ecu: &str,
+    daq: &DaqSettings,
+    entry: &Entry<'_>,
+    list: Option<&str>,
+) -> Option<Option<u16>> {
+    let path = entry.path;
+    let gap = ui.spacing().item_spacing.x;
+    let height = ui.spacing().interact_size.y;
+    let mut rate = None;
+    ui.horizontal(|ui| {
+        let names = (ui.available_width() - RATE_WIDTH - height - 2.0 * gap).max(60.0);
+        cell(ui, names, height, |ui| {
+            let name = ui
+                .add(
+                    egui::Label::new(egui::RichText::new(path).monospace())
+                        .truncate()
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(path);
+            components::context_menu(&name, |ui| {
+                measurement_lists::add_menu(ui, ecu, entry.variable);
+            });
+        });
+        cell(ui, RATE_WIDTH, height, |ui| {
+            rate = rate_menu(ui, ecu, &entry.variable.path(), daq);
+        });
+        let button = egui::Button::new("×")
+            .frame_when_inactive(false)
+            .min_size(egui::Vec2::splat(height));
+        if let Some(list) = list {
+            let button = ui
+                .add(button)
+                .accessible_name(format!("Remove {path} from the list"))
+                .on_hover_text("Remove from this list. Plots and value displays keep it.");
+            if button.clicked() {
+                measurement_lists::request(measurement_lists::Request::Remove {
+                    id: list.to_owned(),
+                    paths: [path.to_owned()].into(),
+                });
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let Some(signal) = entry.signal else { return };
+        let displays = signal.places.iter().filter(|place| place.by != By::List);
+        let (mut shown, mut open) = (0, Vec::new());
+        for place in displays {
+            shown += 1;
+            open.extend(place.panel);
+        }
+        let button = ui
+            .add_enabled(!open.is_empty(), button)
+            .accessible_name(format!("Stop measuring {path}"))
+            .on_hover_text(if signal.has(By::List) {
+                "Remove from the plots and value displays of open pages; a measurement list keeps measuring it"
+            } else if open.len() == shown {
+                "Remove from every plot and value display; it is no longer measured"
+            } else {
+                "Remove from the widgets of open pages; it stays measured for the other pages"
+            })
+            .on_disabled_hover_text(if shown == 0 {
+                "Measured by a list. Click the list above to change what it has."
+            } else {
+                "Shown only on pages that are not open. Open the page to remove it."
+            });
+        if button.clicked() {
+            for panel in open {
+                remove(panel, &signal.key);
+            }
+            ui.ctx().request_repaint();
+        }
+    });
+    let missing = measurement_lists::size(ecu, entry.variable) == Size::Missing;
+    let places = entry.signal.map(Measured::places_label);
+    let mut text = match entry.signal {
+        _ if missing => NotMeasured::NotInFirmware.label().to_owned(),
+        Some(signal) if !signal.active => NotMeasured::NotListed.label().to_owned(),
+        Some(signal) => not_measured(&signal.key)
+            .map(|reason| reason.label().to_owned())
+            .unwrap_or_default(),
+        None => "Not measured: the list is off".to_owned(),
+    };
+    let problem = missing || (!text.is_empty() && entry.signal.is_some_and(|s| s.active));
+    if let Some(places) = places.filter(|places| !places.is_empty()) {
+        if !text.is_empty() {
+            text += " · ";
+        }
+        text += &places;
+    }
+    let mut styled = egui::RichText::new(&text).small();
+    styled = if problem {
+        styled.color(StatusKind::Warning.foreground(ui.visuals()))
+    } else {
+        styled.weak()
+    };
+    ui.add(egui::Label::new(styled).truncate())
+        .on_hover_text(text);
+    rate
 }
 
 /// Width of the rate column in both Symbol Explorer views.
@@ -548,18 +757,22 @@ mod tests {
             title: title.into(),
             page: page.map(str::to_owned),
             panel: panel.map(Panel::ProjectWidget),
+            by: By::Display,
         }
     }
 
     #[test]
     fn signals_are_listed_once_with_every_widget_that_shows_them() {
-        let signals = group(vec![
-            (place("Plot", None, Some(1)), vec![key("b"), key("a")]),
-            (
-                place("Values", Some("Main"), None),
-                vec![key("a"), key("a")],
-            ),
-        ]);
+        let signals = group(
+            vec![
+                (place("Plot", None, Some(1)), vec![key("b"), key("a")]),
+                (
+                    place("Values", Some("Main"), None),
+                    vec![key("a"), key("a")],
+                ),
+            ],
+            |_| true,
+        );
         assert_eq!(signals.len(), 2);
         assert_eq!(signals[0].key.name(), "a");
         assert_eq!(signals[0].places_label(), "Plot, Main › Values");

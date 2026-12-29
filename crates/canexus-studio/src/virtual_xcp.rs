@@ -978,6 +978,7 @@ mod tests {
                 .unwrap(),
                 unit: String::new(),
                 labels: Vec::new(),
+                meaning: None,
             })
             .collect();
         let prepared = match layout {

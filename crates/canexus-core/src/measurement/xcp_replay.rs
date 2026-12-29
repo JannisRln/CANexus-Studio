@@ -622,6 +622,7 @@ impl XcpDaqDecodeContext {
                         label: label.text.clone(),
                     })
                     .collect(),
+                meaning: None,
             });
         }
         if let Some(timestamp) = self.timestamp {
@@ -643,11 +644,44 @@ impl XcpDaqDecodeContext {
                 return Err(ContextError::Identity);
             }
         }
-        let polls = self
+        let polls: Vec<_> = self
             .polls
             .iter()
             .map(|poll| Ok((poll.entry.entry(&self.tables)?, poll.address)))
             .collect::<Result<_, _>>()?;
+        let lists: Vec<PreparedList> = self
+            .lists
+            .iter()
+            .map(|list| {
+                Ok(PreparedList {
+                    list: list.list,
+                    event: list.event,
+                    first_pid: list.first_pid,
+                    timestamped: list.timestamped,
+                    odts: list
+                        .odts
+                        .iter()
+                        .map(|odt| odt.iter().map(|entry| entry.entry(&self.tables)).collect())
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        // A list change during the recording does not begin new series.
+        let listed = lists.iter().flat_map(|list| list.odts.iter().flatten());
+        let entries: HashMap<u64, &daq::Entry> = listed
+            .chain(polls.iter().map(|(entry, _)| entry))
+            .map(|entry| (entry.signal, entry))
+            .collect();
+        let descriptors: Vec<_> = (1..)
+            .zip(descriptors)
+            .map(|(signal, descriptor)| match entries.get(&signal) {
+                Some(entry) => {
+                    let basis = (&self.build_identity, &entry.codec, &entry.conversion);
+                    descriptor.meaning_from(&basis)
+                }
+                None => descriptor,
+            })
+            .collect();
         // The latest entry wins, so the first change of a signal remains.
         let displaced: HashMap<_, _> = self
             .changes
@@ -682,23 +716,7 @@ impl XcpDaqDecodeContext {
             polls,
             displaced,
             timestamp: self.timestamp,
-            lists: self
-                .lists
-                .iter()
-                .map(|list| {
-                    Ok(PreparedList {
-                        list: list.list,
-                        event: list.event,
-                        first_pid: list.first_pid,
-                        timestamped: list.timestamped,
-                        odts: list
-                            .odts
-                            .iter()
-                            .map(|odt| odt.iter().map(|entry| entry.entry(&self.tables)).collect())
-                            .collect::<Result<_, _>>()?,
-                    })
-                })
-                .collect::<Result<_, _>>()?,
+            lists,
             acquisition: Arc::new(XcpAcquisition::new(
                 NEXT.fetch_add(1, Ordering::Relaxed),
                 descriptors.into(),

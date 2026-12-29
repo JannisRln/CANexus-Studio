@@ -230,6 +230,10 @@ pub struct Series {
     gap_pending: bool,
     /// Different for every series of a store.
     serial: u64,
+    /// See [`super::xcp::XcpSignalDescriptor::meaning`].
+    meaning: Option<u64>,
+    /// Gap markers of an XCP measurement that began again.
+    restarts: u64,
     /// Only of a computed signal: what it has taken from its inputs.
     held: Vec<Held>,
 }
@@ -263,6 +267,8 @@ impl Series {
             started: Instant::now(),
             gap_pending: false,
             serial: 0,
+            meaning: None,
+            restarts: 0,
             held: Vec::new(),
         })
     }
@@ -339,10 +345,11 @@ impl Series {
         self.history().evicted()
     }
 
-    /// Invalid samples admitted so far.
+    /// Invalid samples admitted so far. The gap where an XCP measurement
+    /// began again is not one of them: nothing was lost.
     #[must_use]
     pub fn invalid(&self) -> u64 {
-        self.history().invalid()
+        self.history().invalid().saturating_sub(self.restarts)
     }
 
     /// Retained samples in time order.
@@ -1142,6 +1149,34 @@ impl StoreState {
         Some(self.series.len() - 1)
     }
 
+    /// Keeps the XCP series for a new acquisition, except those whose values
+    /// have another meaning now. What is not measured any more ends there.
+    fn continue_xcp(&mut self, acquisition: &XcpAcquisition) {
+        let meanings: HashMap<&XcpSignalKey, Option<u64>> = acquisition
+            .descriptors()
+            .iter()
+            .map(|descriptor| (&descriptor.key, descriptor.meaning))
+            .collect();
+        self.series.retain_mut(|series| {
+            let Some(key) = series.meta.key.as_xcp() else {
+                return true;
+            };
+            if series.meaning.is_none()
+                || meanings
+                    .get(key)
+                    .is_some_and(|meaning| *meaning != series.meaning)
+            {
+                return false;
+            }
+            if let Some(key) = &mut series.key {
+                key.source.acquisition_lease = acquisition.lease;
+                key.source.artifact_revision = acquisition.generation();
+            }
+            series.gap_pending = true;
+            true
+        });
+    }
+
     /// Stores a sample decoded from frames, after a pending gap marker.
     fn store_frame_sample(&mut self, index: usize, sample: Sample) {
         let series = &mut self.series[index];
@@ -1154,6 +1189,12 @@ impl StoreState {
             self.counters.foreign_samples += 1;
             return;
         }
+        self.store_sample(index, sample);
+    }
+
+    /// Stores a sample of the series' own source.
+    fn store_sample(&mut self, index: usize, sample: Sample) {
+        let series = &mut self.series[index];
         if std::mem::take(&mut series.gap_pending) {
             // Same frame provenance and time as the recovery sample, which
             // follows it.
@@ -1165,6 +1206,7 @@ impl StoreState {
                 t: sample.t,
                 label: NO_LABEL,
             };
+            series.restarts += u64::from(series.meta.key.as_xcp().is_some());
             if series.push(gap) == PushOutcome::Evicted {
                 self.counters.evicted_samples += 1;
             }
@@ -1222,8 +1264,7 @@ impl StoreState {
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &batch.acquisition))
         {
-            self.series
-                .retain(|series| series.meta.key.as_xcp().is_none());
+            self.continue_xcp(&batch.acquisition);
             self.xcp = Some(Arc::clone(&batch.acquisition));
             self.xcp_targets.revision = None;
             // A selection has no names, or those of an earlier measurement.
@@ -1324,6 +1365,7 @@ impl StoreState {
                 let Some(found) = self.series_index_from_selection(selection, bus) else {
                     continue;
                 };
+                self.series[found].meaning = descriptor.meaning;
                 self.xcp_targets.series[index] = found;
             }
             let series_index = self.xcp_targets.series[index];
@@ -1360,14 +1402,7 @@ impl StoreState {
             if !sample.valid() {
                 self.counters.decode_errors += 1;
             }
-            match series.push(sample) {
-                PushOutcome::Stored => self.counters.decoded_samples += 1,
-                PushOutcome::Evicted => {
-                    self.counters.decoded_samples += 1;
-                    self.counters.evicted_samples += 1;
-                }
-                PushOutcome::OutOfOrder => self.counters.out_of_order += 1,
-            }
+            self.store_sample(series_index, sample);
         }
         self.compute(false);
     }
@@ -3235,6 +3270,60 @@ mod tests {
         }
         assert!(Arc::ptr_eq(state.xcp.as_ref().unwrap(), &current));
         assert_eq!(state.counters.provider_dropped_samples, 1);
+    }
+
+    #[test]
+    fn a_new_acquisition_continues_series_with_the_same_meaning() {
+        let (first, meta) = super::computed::tests::xcp();
+        let with = |basis: &str| {
+            let descriptor = first.descriptors()[0].clone().meaning_from(&basis);
+            let acquisition = Arc::new(XcpAcquisition::new(1, Arc::from([descriptor])));
+            acquisition.activate();
+            acquisition
+        };
+        let mut state = StoreState::new(8);
+        let session = MeasurementSessionId::Replay(ReplaySessionId::allocate().unwrap());
+        state.session = Some(session);
+        state.select(meta).unwrap();
+        let send = |state: &mut StoreState, acquisition: &Arc<XcpAcquisition>, ms: u64| {
+            let samples = super::computed::tests::xcp_samples(&[(ms, 1)]);
+            let batch = XcpBatch {
+                acquisition: Arc::clone(acquisition),
+                samples,
+                dropped: 0,
+            };
+            state.process_xcp(batch, None);
+        };
+        let values = |state: &StoreState| {
+            let series = state.series();
+            assert_eq!(series.len(), 1);
+            (series[0].len(), series[0].serial)
+        };
+        send(&mut state, &with("build 1"), 1);
+        let (_, serial) = values(&state);
+        let again = with("build 1");
+        send(&mut state, &again, 2);
+        assert_eq!(values(&state), (3, serial), "two values and the gap");
+        let key = state.series()[0].measurement_key().unwrap();
+        assert_eq!(key.source.acquisition_lease, again.lease);
+        assert_eq!(state.series()[0].invalid(), 0, "nothing was lost");
+
+        // One without the signal keeps what was measured.
+        let other = Arc::new(XcpAcquisition::new(2, Arc::from([])));
+        other.activate();
+        let empty = XcpBatch {
+            acquisition: other,
+            samples: Vec::new(),
+            dropped: 0,
+        };
+        state.process_xcp(empty, None);
+        assert_eq!(values(&state).0, 3);
+
+        // Another build or conversion begins again.
+        send(&mut state, &with("build 2"), 3);
+        let (samples, new) = values(&state);
+        assert_eq!(samples, 1);
+        assert_ne!(new, serial);
     }
 
     #[test]

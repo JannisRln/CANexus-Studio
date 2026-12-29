@@ -449,13 +449,19 @@ impl Key {
         let catalog = elf
             .prepare_catalog()
             .map_err(|e| format!("ELF catalog: {e:?}"))?;
-        let mut too_large = Vec::new();
+        let (mut missing, mut too_large) = (Vec::new(), Vec::new());
         for selection in &self.selected {
-            let facts = super::scalar_facts(catalog.borrow_dependent(), selection)?;
             super::resolution::check_ecu(project, &self.artifact, selection)?;
+            let Ok(facts) = super::scalar_facts(catalog.borrow_dependent(), selection) else {
+                missing.push(selection.clone());
+                continue;
+            };
             if facts.bytes >= MAX_CTO {
                 too_large.push(selection.clone());
             }
+        }
+        if !missing.is_empty() {
+            return Err(Problem::LeftOut(NotMeasured::NotInFirmware, missing));
         }
         if !too_large.is_empty() {
             return Err(Problem::LeftOut(NotMeasured::TooLarge, too_large));
@@ -541,14 +547,18 @@ impl Key {
                     selection.key(),
                 )
                 .ok_or("Invalid measurement object")?;
-                Ok::<_, &str>(XcpSignalDescriptor {
+                let conversion = self.conversion(index);
+                let descriptor = XcpSignalDescriptor {
                     key,
-                    unit: self
-                        .conversion(index)
+                    unit: conversion
                         .map(|conversion| conversion.unit.clone())
                         .unwrap_or_default(),
                     labels: self.labels(index, catalog.borrow_dependent()),
-                })
+                    meaning: None,
+                };
+                // The firmware tells the type.
+                let basis = (&self.revision, conversion, self.ieee);
+                Ok::<_, &str>(descriptor.meaning_from(&basis))
             })
             .collect::<Result<Vec<_>, _>>()?;
         elf.verify_contents()
@@ -1155,6 +1165,18 @@ mod tests {
             Problem::LeftOut(NotMeasured::OutsideRanges, key.selected.clone()),
             "only the variables outside the ranges are named"
         );
+        // A listed variable the firmware lacks does not stop the others.
+        let known = key.selected.clone();
+        let missing = Selection {
+            root: "removed".into(),
+            ..known[0].clone()
+        };
+        key.selected.push(missing.clone());
+        assert_eq!(
+            key.prepare(&project).unwrap_err(),
+            Problem::LeftOut(NotMeasured::NotInFirmware, vec![missing])
+        );
+        key.selected = known;
         key.route.identity = Expected::new(128, &[0]);
         assert!(key
             .prepare(&project)

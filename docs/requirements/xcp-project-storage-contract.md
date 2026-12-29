@@ -13,7 +13,7 @@ Only root `canexus.toml` is mandatory. A project may contain only a manifest and
 | symbols | canexus/symbols | one freely partitioned alias group |
 | metadata | canexus/metadata | one freely partitioned metadata group |
 | calibration | canexus/calibration | one dataset |
-| measurements | canexus/measurements | one acquisition profile |
+| measurements | canexus/measurements | one [measurement list](#measurement-lists-2026-12-29-dev-dec-156) |
 | scripts | canexus/scripts | one Python script; discovery contract below |
 | tests | canexus/tests | one Python test source; discovery contract below |
 | triggers | canexus/triggers | one trigger ([format and rules](../development/DEV-041-desktop-trigger-panel.md#saved-with-the-project-2026-12-27)) |
@@ -46,7 +46,7 @@ All optional non-page fragments require top-level schema_version = 1 and id matc
 | aliases | ecu, [aliases] mapping name → nonempty qualified selector string | name; future disambiguation/expected structural contract | ECU exists; (ECU, alias) one owner across groups; ambiguous/missing selector unresolved, not deleted |
 | metadata | ecu, [metadata."selector"] tables | name, unit, conversion/limits/description etc. | ECU exists; (ECU, logical metadata key) one owner; provider validates semantic fields, ELF structural facts immutable |
 | dataset | ecu, [values] key → finite numeric or boolean | name; future typed representation/provenance/type contracts and array/curve/map payloads | ECU exists; values are offline only; consumer validates type/unit/identity before Apply |
-| measurement profile | ecu, [signals] key → positive integer period ms | name; future typed event/rate/required policy and multi-ECU profile composition | ECU exists; rates are requested not configured/observed; no implicit DAQ allocation |
+| measurement list | ecu, [signals] variable → `true` or the details that tell it from another one | name, active ([format](#measurement-lists-2026-12-29-dev-dec-156)) | ECU exists; one entry per variable; rates stay in the ECU |
 | page | [page] id/name, layout | order, floating, widgets/nodes/floating_groups | graph validated via existing workspace model; opaque provider configuration preserved or refused safely |
 
 See [example fixtures](examples/xcp/README.md) for complete parse-target examples. [Existing page contract](../development/DEV-029-modular-page-storage.md). #456 validates the baseline shape and preserves extension fields; it **does not** prove XCP transport, calibration semantics, multi-ECU acquisition or widget payload support. Never turn arbitrary preserved TOML into executable authority.
@@ -118,7 +118,7 @@ The following target fields are an engineering proposal for DEV-017/029/025 inte
 | Metadata | [metadata."logical selector"] optional unit, description, conversion ID, raw/physical range, enum/bitfield labels, explicit curve/map axis bindings; validate semantic fields and scope; finite limits, min <= max, valid axis sizes, no duplicate authoritative keys. |
 | Dataset v1 | [values] finite numbers/bool as existing scalar authority; optional [contracts."logical selector"] supplies expected type, unit, representation and conversion identity; [provenance] captured artifact/build fingerprint and optional explicit capture time, never silently refreshed. |
 | Rich dataset | future versioned provider payload for arrays/curves/maps; each logical object has expected type/shape, raw/physical representation, declared axis IDs, finite typed cells and matching dimensions; disallow duplicate key in scalar and rich collections; no guessed interpolation semantics. |
-| Profile v1 | [signals] logical selector → positive requested period_ms; optional [signal_contracts."selector"] event_id, acquisition mode, required bool, rate policy exact/negotiable; rate remains requested, provider reports actual configured/observed. |
+| Profile v1 | Replaced by [measurement lists](#measurement-lists-2026-12-29-dev-dec-156): a list names variables, the ECU holds their rates. |
 | Multi-ECU profile | future versioned aggregate profile kind containing typed references to per-ECU profiles (not duplicated signals), profile ID and dependency policy. Validate missing, duplicate/cyclic references; ordinary capture never blocked by default. Existing v1 per-ECU profile unchanged. |
 | Widget | existing versioned provider payload with optional context_mode inherited/explicit/multiple, context ECU ID, stable ECU-scoped bindings and view-only settings; page default affects new selection only. No raw address persistence. |
 
@@ -194,9 +194,46 @@ schema_version = 1
 - The choice applies at once and needs no save. Unsaved changes stay. A running measurement connects again and checks the ECU for the other firmware.
 - An unusable file or entry gives the warning `local-firmware`, and the path of the project is used. CANexus does not overwrite a file that it cannot read.
 
+## Measurement lists (2026-12-29, [DEV-DEC-156](../development/DECISIONS.md))
+
+A list says which variables of one ECU are measured together. Each list is one file:
+
+```toml
+# canexus/measurements/boost_pressure.toml
+schema_version = 1
+id = "boost_pressure"
+name = "Boost pressure"
+ecu = "engine"
+active = true                # on by default for everyone; without it, off
+
+[signals]
+"boost.actual_hpa" = true
+"boost.target_hpa" = true
+offset = { unit = "motor.c" }
+```
+
+- One variable is one line, sorted by name. Two people who add different variables conflict only if both lines belong at the same place; keeping both is right. Two new lists never conflict.
+- The details (`root`, `unit`, `scope`) are the same as [for a saved signal](#names-of-variables-2026-12-29-dev-dec-143). They appear only if the name alone is not enough. `"alias:<name>" = true` uses an alias of the ECU.
+- A list holds no rate. The rate of a variable is in `[daq.rates]` of its ECU, so two lists cannot contradict each other.
+- The built-in list of the shown signals has no file. `measure_shown = false` under `[daq]` of the ECU switches it off by default for everyone.
+- Which lists are on is personal. `canexus/local/measurements.toml`, which Git does not see, holds only what differs from the project:
+
+```toml
+schema_version = 1
+
+[lists]
+boost_pressure = false
+
+[shown]
+engine = false
+```
+
+- An unusable personal file gives the warning `local-measurements`, and the defaults of the project apply. CANexus does not overwrite a file that it cannot read.
+- A variable that the firmware does not have is left out with this reason. The others are measured.
+
 ## Dynamic DAQ defaults per ECU (2026-12-21, [DEV-DEC-056](../development/DECISIONS.md))
 
-The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Without ranges, the writable memory of the ELF is measured ([rules](#values-that-follow-the-firmware-2026-12-29-dev-dec-145)); with them, variables outside every range are not measured. The measured signal list is not stored here: it follows the XCP signals shown in the project's plots and value displays. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.
+The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Without ranges, the writable memory of the ELF is measured ([rules](#values-that-follow-the-firmware-2026-12-29-dev-dec-145)); with them, variables outside every range are not measured. `measure_shown` (default true) says whether the signals shown in plots and value displays are measured; [measurement lists](#measurement-lists-2026-12-29-dev-dec-156) name more. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.
 
 Per-signal rates ([DEV-DEC-059](../development/DECISIONS.md)): up to 256 `[[daq.events]]` name the ECU event channels offered as rates (the ECUs tab can take them from the A2L `IF_DATA XCP` `EVENT` blocks) (`id` 0–65535, unique; `name`, non-empty display text that does not change ECU behavior), and `[daq.rates]` maps qualified signal paths (`scope::root.member[index]`, as shown in the Symbol Explorer) to an event id. Signals without an entry use `event`; if that is missing too, they are read by polling (SHORT_UPLOAD, at most every 100 ms). A rate entry may name a signal that is not currently shown; it is kept. Each event in use becomes one dynamic DAQ list. What the ECU has no room for [is polled](../development/xcp-dynamic-daq.md#as-many-signals-as-the-ecu-takes-2026-12-29).
 

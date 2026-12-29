@@ -21,7 +21,7 @@ Omit `[discovery]` for the defaults. Each directory is scanned directly for regu
 | symbols | canexus/symbols | An ECU and an `[aliases]` table mapping aliases to symbolic paths |
 | metadata | canexus/metadata | An ECU and a `[metadata]` table with one subtable per symbolic path |
 | calibration | canexus/calibration | An ECU and a `[values]` table of finite numbers or booleans |
-| measurements | canexus/measurements | An ECU and a `[signals]` table of positive sample periods in milliseconds |
+| measurements | canexus/measurements | A [measurement list](../requirements/xcp-project-storage-contract.md#measurement-lists-2026-12-29-dev-dec-156): an ECU and a `[signals]` table with one line per variable |
 
 ## Examples
 
@@ -67,7 +67,7 @@ schema_version = 1
 id = "slow"
 ecu = "engine"
 [signals]
-"Controller.speed" = 50
+"Controller.speed" = true
 ```
 
 Aliases and metadata can be partitioned freely. A given ECU and alias or ECU and metadata path can have only one owner. Missing builds and unresolved symbolic paths leave the saved configuration intact. The resource list resolves explicit entries first, then additional ECU artifact expressions in ECU ID order. Several ECUs can refer to the same artifact. No resolved addresses or generated inventories are written. Run `canexus-cli project check /path/to/canexus.toml` to validate the checkout.

@@ -144,7 +144,7 @@ impl Blocker {
 struct LeftOut {
     /// Firmware and ranges the finding is valid for.
     basis: Option<(FileRevision, dynamic::Memory)>,
-    variables: Vec<(Selection, NotMeasured)>,
+    variables: HashMap<Selection, NotMeasured>,
 }
 
 impl LeftOut {
@@ -162,9 +162,7 @@ impl LeftOut {
 
     fn add(&mut self, reason: NotMeasured, variables: Vec<Selection>) {
         for variable in variables {
-            if !self.variables.iter().any(|(known, _)| *known == variable) {
-                self.variables.push((variable, reason));
-            }
+            self.variables.entry(variable).or_insert(reason);
         }
     }
 
@@ -176,8 +174,7 @@ impl LeftOut {
             key.symbol().clone(),
             key.ecu().map(|ecu| ecu.as_str().to_owned()),
         )?;
-        let known = self.variables.iter().find(|(known, _)| *known == variable);
-        known.map(|(_, reason)| *reason)
+        self.variables.get(&variable).copied()
     }
 }
 
@@ -269,8 +266,8 @@ pub(crate) struct EcuMeasurements {
     /// Definitions of the last update, in identity order.
     definitions: Vec<EcuDefinition>,
     request: Option<Request>,
-    /// XCP signals shown in the last update, for the ECU setup.
-    shown: Vec<XcpSignalKey>,
+    /// XCP signals measured in the last update, for the ECU setup.
+    measured: Vec<XcpSignalKey>,
 }
 
 /// An array shown in an XCP Array widget.
@@ -280,8 +277,8 @@ pub(crate) struct ShownArray(pub(super) Selection);
 /// Inputs of one update.
 pub(crate) struct Inputs<'a> {
     pub(crate) project: &'a ProjectUi,
-    /// XCP signals shown in the project's plots and value displays.
-    pub(crate) shown: Vec<XcpSignalKey>,
+    /// XCP signals to measure, and those the user switched off.
+    pub(crate) signals: signal_list::Signals,
     /// Arrays shown in the project's XCP Array widgets.
     pub(crate) blocks: Vec<ShownArray>,
     pub(crate) tx: Option<&'a TxLink>,
@@ -472,11 +469,10 @@ fn assess(
 }
 
 impl EcuMeasurements {
-    /// Qualified paths of the signals of `ecu` shown in plots and value
-    /// displays, sorted and unique.
-    pub(crate) fn shown_paths(&self, ecu: &str) -> Vec<String> {
+    /// Qualified paths of the measured signals of `ecu`, sorted and unique.
+    pub(crate) fn measured_paths(&self, ecu: &str) -> Vec<String> {
         let mut paths: Vec<String> = self
-            .shown
+            .measured
             .iter()
             .filter(|key| key.ecu().map(|key| key.as_str()) == Some(ecu))
             .map(|key| key.name().to_owned())
@@ -514,16 +510,21 @@ impl EcuMeasurements {
         parameter_sets::update(inputs.project);
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
-        self.shown.clone_from(&inputs.shown);
+        self.measured.clone_from(&inputs.signals.measured);
         if let Some(ecu) = signal_list::take_test_request().and_then(|id| self.ecus.get_mut(&id)) {
             ecu.test = Test::Requested;
         }
         let now = Instant::now();
-        let mut not_measured = HashMap::new();
+        let mut not_measured: HashMap<_, _> = inputs
+            .signals
+            .unlisted
+            .iter()
+            .map(|key| (key.clone(), NotMeasured::NotListed))
+            .collect();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
             ecu.missing.clear();
-            for key in &inputs.shown {
+            for key in &inputs.signals.measured {
                 if let Some(reason) = ecu.left_out.reason(key) {
                     ecu.missing.push((reason, key.name().to_owned()));
                     not_measured.insert(key.clone(), reason);
@@ -745,7 +746,7 @@ impl EcuMeasurements {
         let ready = assess(
             definition,
             inputs.project,
-            &inputs.shown,
+            &inputs.signals.measured,
             &inputs.blocks,
             inputs.generation,
             &mut ecu.left_out,
@@ -1180,7 +1181,7 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
 /// Current state of one ECU in a sentence.
 fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
     match &ecu.view {
-        View::Idle => "No signals of this ECU are shown.".to_owned(),
+        View::Idle => "No signals of this ECU are measured: show one in a plot or value display, or switch a measurement list on.".to_owned(),
         View::Blocked(blocker) => blocker.text().to_owned(),
         View::Startable(n) => format!("{n} ready to measure."),
         View::Preparing => "Checking the ELF and the address map…".to_owned(),
@@ -1223,7 +1224,7 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
                 let names: Vec<_> = missing.iter().map(|(_, name)| name.as_str()).collect();
                 text.push_str(&format!(
                     " Not measured: {}. Reason: {}",
-                    names.join(", "),
+                    named(&names),
                     missing[0].0.reason()
                 ));
             }
@@ -1236,6 +1237,17 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
         View::Waiting(text) | View::Failed(text) => text.clone(),
         View::OtherSession => "Another XCP session is running on this measurement.".to_owned(),
     }
+}
+
+/// The first names; a long list would hide everything else.
+fn named(names: &[impl AsRef<str>]) -> String {
+    const SHOWN: usize = 5;
+    let shown: Vec<_> = names.iter().take(SHOWN).map(AsRef::as_ref).collect();
+    let mut text = shown.join(", ");
+    if names.len() > SHOWN {
+        text += &format!(" and {} more", names.len() - SHOWN);
+    }
+    text
 }
 
 /// Signals behind pointers that are not measured as requested, and why.
@@ -1251,7 +1263,7 @@ fn pointer_text(notes: &[(String, PointerNote)]) -> String {
     if !missing.is_empty() {
         text += &format!(
             " No value now: {}. It is read as soon as the pointer is valid.",
-            missing.join(", ")
+            named(&missing)
         );
     }
     let polled: Vec<_> = notes
@@ -1262,7 +1274,7 @@ fn pointer_text(notes: &[(String, PointerNote)]) -> String {
     if !polled.is_empty() {
         text += &format!(
             " Read every 100 ms instead of by DAQ, because the pointer changed after the start: {}. Restart DAQ to measure at the selected rate.",
-            polled.join(", ")
+            named(&polled)
         );
     }
     text
@@ -1524,5 +1536,7 @@ mod tests {
         assert!(text.ends_with("identity unchecked"));
         assert_eq!(content(1, 2), "1 signal, 2 arrays");
         assert_eq!(content(0, 1), "1 array");
+        assert_eq!(named(&["a", "b"]), "a, b");
+        assert_eq!(named(&["x"; 9]), "x, x, x, x, x and 4 more");
     }
 }

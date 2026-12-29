@@ -588,7 +588,7 @@ impl EcuSetup {
                 "Applied signal rates restart a running DAQ; other changes apply to the next measurement after Save Project.",
             );
         }
-        let shown = measurements.shown_paths(&id);
+        let shown = measurements.measured_paths(&id);
         let saved = signal_list::saved(project, &id);
         let staged = signal_list::staged(project, &id);
         // The test sends to the saved route, never to an unconfirmed edit.

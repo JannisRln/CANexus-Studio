@@ -6,7 +6,7 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::toolbar_icons::ToolbarIcon;
+use crate::{project_pages, toolbar_icons::ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -2173,6 +2173,7 @@ impl PlotState {
                 crate::project_pages::conversion_dialog::open(ecu.as_str(), key.name(), None);
                 ui.close();
             }
+            project_pages::measurement_lists::add_menu(ui, ecu.as_str(), key.symbol());
         }
         if let Some((id, _)) = entry.sample {
             if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true).clicked() {
@@ -2703,6 +2704,10 @@ fn legend_cell(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::U
 /// that the readout already spells out are not repeated.
 fn legend_warning(entry: &LegendEntry, measuring: bool) -> Option<String> {
     let mut reasons = Vec::new();
+    let left_out = entry.key.as_xcp().and_then(project_pages::not_measured);
+    if let Some(left_out) = left_out.filter(|_| measuring) {
+        return Some(format!("Not measured: {}", left_out.reason()));
+    }
     match entry.freshness {
         Freshness::Stale => reasons.push("Stale".to_owned()),
         // After a measurement was stopped that is expected.

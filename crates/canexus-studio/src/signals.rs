@@ -4343,6 +4343,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                     raw: 2,
                     label: "READY".into(),
                 }],
+                meaning: None,
             }]),
         ));
         acquisition.activate();
@@ -4549,6 +4550,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                     raw: 2,
                     label: "Ready to start".into(),
                 }],
+                meaning: None,
             }]),
         ));
         changed.activate();

@@ -19,6 +19,7 @@ pub(crate) mod limits;
 mod link;
 mod link_check;
 mod measure;
+pub(crate) mod measurement_lists;
 pub(crate) mod parameter_sets;
 mod resolution;
 mod routes;
@@ -68,7 +69,7 @@ pub(crate) use measure::{
 };
 pub(crate) use routes::{EcuRoutes, Routes};
 pub(crate) use signal_list::{
-    not_measured, set_measured_signals, take_setup_request, take_signal_removals,
+    not_measured, set_measured_signals, take_setup_request, take_signal_removals, By as MeasuredBy,
     Place as SignalPlace,
 };
 pub(crate) use variable_search::{
@@ -2995,7 +2996,7 @@ mod tests {
                 "symbols",
                 "ecu='motor'\n[aliases]\nrpm='missing' # retained",
             ),
-            ("measurements", "ecu='motor'\n[signals]\n'alias:rpm'=50"),
+            ("measurements", "ecu='motor'\n[signals]\n'alias:rpm'=true"),
         ] {
             let path = base.join("canexus").join(root);
             fs::create_dir_all(&path).unwrap();
@@ -3239,6 +3240,7 @@ mod tests {
                 title: "Plot".into(),
                 page: None,
                 panel: Some(panel),
+                by: signal_list::By::Display,
             },
             vec![key],
         )]);

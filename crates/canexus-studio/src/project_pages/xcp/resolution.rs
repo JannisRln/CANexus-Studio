@@ -3,8 +3,8 @@ use super::{
     symbol_index::{Index, Row},
     LoadedProject, ProjectUi, Selection,
 };
-use canexus_core::symbol_search::a2l;
-use canexus_project::{discovery::Kind, objects::ObjectId, RevisionedInput};
+use canexus_core::{symbol_search::a2l, xcp::metadata::SymbolKey};
+use canexus_project::{discovery::Kind, measurement_lists, objects::ObjectId, RevisionedInput};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
@@ -23,6 +23,8 @@ pub(super) struct Binding {
     pub key: String,
     pub path: String,
     pub alias: bool,
+    /// The variable, if the file says more than its path.
+    pub symbol: Option<SymbolKey>,
     pub uses: std::sync::Arc<[Binding]>,
     pub evidence: Evidence,
 }
@@ -38,6 +40,14 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    /// Nothing but the name must stay the same.
+    fn is_name_only(&self) -> bool {
+        self.expected.is_none()
+            && self.expected_type.is_none()
+            && self.expected_unit.is_none()
+            && self.conversion.is_none()
+    }
+
     fn check(
         &self,
         row: &Row,
@@ -116,6 +126,15 @@ impl Binding {
     }
 
     pub fn status(&self, index: &Index) -> Result<(), String> {
+        // Exact, also behind a pointer, which the hierarchy does not list.
+        let known = self
+            .symbol
+            .clone()
+            .and_then(|symbol| Selection::from_key(symbol, Some(self.ecu.clone())))
+            .is_some_and(|selection| index.validate(&selection).is_ok());
+        if known && self.evidence.is_name_only() {
+            return Ok(());
+        }
         let row = index
             .find(&self.path)
             .first()
@@ -166,6 +185,10 @@ impl Binding {
             *target = toml::Value::String(row.name.clone());
         } else {
             rename(entries, &self.key, &row.name)?;
+            if self.owner.0 == Kind::Measurements {
+                let target = row.selection.as_ref().ok_or("Unavailable selector")?;
+                entries.insert(row.name.clone(), measurement_lists::entry(&target.key())?);
+            }
             let contract = if self.owner.0 == Kind::Measurements {
                 "signal_contracts"
             } else {
@@ -329,6 +352,9 @@ impl Owners {
                         .as_str()
                         .map(String::from)
                 };
+                let symbol = (id.0 == Kind::Measurements)
+                    .then(|| measurement_lists::variable(key, value))
+                    .flatten();
                 let binding = Binding {
                     owner: id.clone(),
                     file: path.clone(),
@@ -336,13 +362,17 @@ impl Owners {
                     key: key.clone(),
                     path: selector.into(),
                     alias,
+                    symbol: symbol.clone(),
                     uses: Default::default(),
                     evidence: Evidence {
                         path: selector.into(),
                         expected_type: expected("type"),
                         expected_unit: expected("unit"),
                         conversion: expected("conversion_id"),
-                        unit: expected("compile_unit"),
+                        unit: symbol
+                            .as_ref()
+                            .and_then(|symbol| symbol.unit.clone())
+                            .or_else(|| expected("compile_unit")),
                         expected: None,
                     },
                 };

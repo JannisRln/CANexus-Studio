@@ -21,8 +21,8 @@ A page file mixes three things with different owners: content (which signals), a
 
 | Level | Holds | Place | Git |
 |---|---|---|---|
-| Project | ECUs, channels, DBC, limits, triggers, pages, widgets and their signals, default layout, default view | `canexus.toml`, `canexus/…` | yes |
-| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, personal pages, own firmware folder | `canexus/local/` | no, ignores itself |
+| Project | ECUs, channels, DBC, limits, triggers, measurement lists, pages, widgets and their signals, default layout, default view | `canexus.toml`, `canexus/…` | yes |
+| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, active measurement lists, personal pages, own firmware folder | `canexus/local/` | no, ignores itself |
 | Person on this computer | Text size, theme, density, shortcuts | user profile | no |
 | Computer | Hardware mapping, selected page and tab, windows, monitor positions, plugin trust, TX permission, credentials, caches | user profile | no |
 
@@ -41,6 +41,7 @@ canexus/
         filters/
           motor-5c1e0b7a.toml   one object of this widget, such as a filter group
       graphics-0b7f4d2e.toml
+  measurements/boost.toml       one measurement list, one line per variable
   layouts/                      optional shared profiles, stage 5
   plugins/<plugin>/<kind>/      one file per plugin object
   local/                        personal, not in Git

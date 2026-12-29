@@ -34,7 +34,7 @@ use crate::{
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
         calibration::{self, Entry},
-        conversion_dialog, from_a2l, limits, not_measured,
+        conversion_dialog, from_a2l, limits, measurement_lists, not_measured,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
@@ -745,7 +745,12 @@ fn measurement_state(row: &NumericRow, slots: &[DbcSlot], measuring: bool) -> (S
     }
     if let Some(left_out) = row.key.as_xcp().and_then(not_measured) {
         if measuring {
-            return (StatusKind::Warning, left_out.label().into());
+            let kind = if left_out.chosen() {
+                StatusKind::Info
+            } else {
+                StatusKind::Warning
+            };
+            return (kind, left_out.label().into());
         }
     }
     if row
@@ -825,6 +830,7 @@ fn row_menu(
             conversion_dialog::open(ecu.as_str(), key.name(), current);
             ui.close();
         }
+        measurement_lists::add_menu(ui, ecu.as_str(), key.symbol());
     }
     if ui
         .add_enabled(row.valid, icon_button(ToolbarIcon::Copy, "Copy value"))
