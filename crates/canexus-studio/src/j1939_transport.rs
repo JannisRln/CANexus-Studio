@@ -140,6 +140,28 @@ impl Transfer {
         }
     }
 
+    /// The whole payload of a complete transfer.
+    pub(crate) fn payload(&self) -> Option<&[u8]> {
+        match &self.end {
+            End::Complete { payload, .. } => Some(payload),
+            End::Incomplete { .. } => None,
+        }
+    }
+
+    /// Whether both transfers carry the same message between the same nodes.
+    pub(crate) fn same_message(&self, other: &Self) -> bool {
+        let identity = |transfer: &Self| {
+            (
+                transfer.source,
+                transfer.channel,
+                transfer.pgn,
+                transfer.sender,
+                transfer.destination,
+            )
+        };
+        identity(self) == identity(other)
+    }
+
     /// The DBC message of the transferred group, by the same rule as for a
     /// single frame ([`trace_signals::find_message`]).
     pub(crate) fn message<'a>(
