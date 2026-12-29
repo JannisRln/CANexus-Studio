@@ -12,7 +12,7 @@ use std::{
     thread,
 };
 
-use canexus_core::symbol_search::a2l::{NoLimits, Parameter, Scale};
+use canexus_core::symbol_search::a2l::{AxisPoints, NoLimits, Parameter, Scale};
 use canexus_project::{
     xcp_conversions::Conversion,
     xcp_ecu,
@@ -416,9 +416,9 @@ pub(super) struct Facts {
     limits: FoundLimits,
     scale: FoundScale,
     texts: FoundTexts,
-    /// Paths of the arrays with the points of the columns and rows. `Err`:
-    /// different ones for one variable.
-    pub(super) axes: Result<[Option<String>; 2], ()>,
+    /// Points of the columns and rows, with the paths of the arrays that hold
+    /// them. `Err`: different ones for one variable.
+    pub(super) axes: Result<[Option<AxisPoints>; 2], ()>,
     /// Measured variables that choose the place on the axes.
     pub(super) inputs: Result<[Option<String>; 2], ()>,
 }
@@ -435,11 +435,16 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
             .as_ref()
             .map(|texts| texts.iter().cloned().collect());
         let texts = Ok(texts.filter(xcp_labels::valid));
-        let paths = |names: &[Option<String>; 2]| {
-            Ok(names.each_ref().map(|name| name.as_deref().map(subscripts)))
-        };
-        let axes = paths(&parameter.axes);
-        let inputs = paths(&parameter.inputs);
+        let axes = Ok(parameter.axes.clone().map(|axis| {
+            axis.map(|axis| match axis {
+                AxisPoints::Variable(name) => AxisPoints::Variable(subscripts(&name)),
+                fixed @ AxisPoints::Fixed(_) => fixed,
+            })
+        }));
+        let inputs = Ok(parameter
+            .inputs
+            .each_ref()
+            .map(|name| name.as_deref().map(subscripts)));
         match found.entry(path) {
             Entry::Vacant(entry) => {
                 entry.insert(Facts {
@@ -540,7 +545,7 @@ pub(super) mod tests {
                 offset: 0.0,
                 unit: if name == "y" { "V" } else { "A" }.into(),
             }),
-            axes: [Some(format!("{name}._1_")), None],
+            axes: [Some(AxisPoints::Variable(format!("{name}._1_"))), None],
             inputs: [None, None],
         }
     }
@@ -571,7 +576,10 @@ pub(super) mod tests {
         assert_eq!(found["shared"].limits, Err(None));
         assert_eq!(found["shared"].scale, Err(()));
         assert_eq!(found["shared"].axes, Err(()));
-        assert_eq!(found["same"].axes, Ok([Some("same[1]".into()), None]));
+        assert_eq!(
+            found["same"].axes,
+            Ok([Some(AxisPoints::Variable("same[1]".into())), None])
+        );
         assert_eq!(found["same"].limits, Ok((0.0, 2.0)));
         assert!(found["same"].scale.as_ref().unwrap().is_some());
         assert_eq!(found["x"].limits, Ok((0.0, 1.0)));

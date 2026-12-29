@@ -40,7 +40,7 @@ column was checked in the code or in the running demo project.
 ## Largest remaining gaps, in suggested order
 
 1. Conversions that are not linear (REQ-CAL-011).
-2. Curves and maps stored together with their axes, and fixed axes
+2. Curves and maps stored together with their axes
    (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 
 ## Public sources for the Vector tools

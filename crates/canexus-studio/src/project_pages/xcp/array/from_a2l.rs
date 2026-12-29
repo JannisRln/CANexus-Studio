@@ -7,6 +7,7 @@
 
 use std::sync::mpsc;
 
+use canexus_core::symbol_search::a2l::AxisPoints;
 use eframe::egui;
 
 use super::{
@@ -15,6 +16,7 @@ use super::{
         variable_search::VariableSearch,
         Selection,
     },
+    points::{FixedPoints, Source},
     Role,
 };
 use crate::{design_system::components::StatusKind, project_ui::ProjectUi};
@@ -42,14 +44,14 @@ pub(super) struct Transfer {
     path: String,
     roles: Vec<Role>,
     stage: Stage,
-    found: Vec<(Role, Selection)>,
+    found: Vec<(Role, Source)>,
     problems: Vec<String>,
 }
 
 /// Result of a transfer.
 #[derive(Debug, PartialEq)]
 pub(super) struct Outcome {
-    pub(super) axes: Vec<(Role, Selection)>,
+    pub(super) axes: Vec<(Role, Source)>,
     pub(super) kind: StatusKind,
     pub(super) text: String,
 }
@@ -123,7 +125,7 @@ impl Transfer {
                         // Also of an input: both need the same unit.
                         from_a2l::take_array_conversion(&self.ecu, &next.path, facts);
                     }
-                    self.found.push((next.role, selection));
+                    self.found.push((next.role, Source::Array(selection)));
                 }
                 Err(reason) => self.problems.push(format!("{}: {reason}", next.path)),
             }
@@ -141,8 +143,8 @@ impl Transfer {
         })
     }
 
-    /// The variables the file names for the axes.
-    fn wanted(&self, files: &from_a2l::ByEcu) -> Result<Vec<Wanted>, String> {
+    /// The variables the file names for the axes. Fixed points are found.
+    fn wanted(&mut self, files: &from_a2l::ByEcu) -> Result<Vec<Wanted>, String> {
         let mut paths = files
             .get(&self.ecu)
             .map(|parameters| from_a2l::by_path(parameters))
@@ -159,13 +161,20 @@ impl Transfer {
         let wanted: Vec<_> = [
             (Role::Columns, columns),
             (Role::Rows, rows),
-            (Role::ColumnInput, column),
-            (Role::RowInput, row),
+            (Role::ColumnInput, column.map(AxisPoints::Variable)),
+            (Role::RowInput, row.map(AxisPoints::Variable)),
         ]
         .into_iter()
         .filter(|(role, _)| self.roles.contains(role))
-        .filter_map(|(role, path)| {
-            let path = path?;
+        .filter_map(|(role, points)| {
+            let path = match points? {
+                AxisPoints::Variable(path) => path,
+                AxisPoints::Fixed(axis) => {
+                    let fixed = FixedPoints::from(&axis);
+                    self.found.push((role, Source::Fixed(fixed)));
+                    return None;
+                }
+            };
             Some(Wanted {
                 role,
                 facts: paths.remove(&path),
@@ -174,11 +183,11 @@ impl Transfer {
         })
         .collect();
         let converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
-        if wanted.is_empty() && !converted {
+        if wanted.is_empty() && self.found.is_empty() && !converted {
             return Err(if self.roles.is_empty() {
                 format!("The A2L file has no unit of {} to take", self.path)
             } else {
-                format!("The A2L file names no array as an axis of {}", self.path)
+                format!("The A2L file has no axis of {}", self.path)
             });
         }
         Ok(wanted)
@@ -249,6 +258,10 @@ mod tests {
                 .into(),
             map("cal_ignition_map_ddeg", "MAP", &["N", "L"]),
             map("cal_boost_curve_hpa", "CURVE", &["X"]),
+            "/begin CHARACTERISTIC cal_idle_rpm \"\" CURVE 0 R 0 NO_COMPU_METHOD 0 9\n\
+             /begin AXIS_DESCR FIX_AXIS in_N tenth 8 0 9 FIX_AXIS_PAR_DIST 5 10 8\n\
+             /end AXIS_DESCR /end CHARACTERISTIC\n"
+                .into(),
             map("cal_injector_trim", "VAL_BLK", &[]),
             map("gear_table", "VAL_BLK", &[]).replace("NO_COMPU_METHOD", "tenth"),
         ]
@@ -259,7 +272,8 @@ mod tests {
             outcome
                 .axes
                 .iter()
-                .map(|(role, selection)| {
+                .map(|(role, source)| {
+                    let selection = source.array().unwrap();
                     assert_eq!(selection.ecu.as_deref(), Some("demo_ecu"));
                     (*role, selection.label())
                 })
@@ -305,7 +319,7 @@ mod tests {
             (
                 "cal_injector_trim",
                 StatusKind::Error,
-                "The A2L file names no array as an axis of cal_injector_trim",
+                "The A2L file has no axis of cal_injector_trim",
             ),
             ("gear_table", StatusKind::Success, "Taken from the A2L file"),
             (
@@ -318,6 +332,21 @@ mod tests {
             assert_eq!((outcome.kind, outcome.text.as_str()), (kind, text));
             assert!(outcome.axes.is_empty());
         }
+        // Points that only the file has, with the input.
+        let outcome = transfer(
+            &project,
+            "cal_idle_rpm",
+            &[Role::Columns, Role::ColumnInput],
+        );
+        assert_eq!(outcome.kind, StatusKind::Success, "{}", outcome.text);
+        assert_eq!(
+            outcome.axes[0],
+            (
+                Role::Columns,
+                Source::Fixed(FixedPoints::parse("0.5 1.5 2.5 3.5 4.5 5.5 6.5 7.5", "V").unwrap())
+            )
+        );
+        assert_eq!(outcome.axes[1].1.label(), "engine.engine_speed_rpm");
         // The values have a unit, although the file names no axis for them.
         limits::apply(&mut project);
         limits::update(&project);

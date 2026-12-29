@@ -199,6 +199,9 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    values. The headers then show the points of the axis and the chart is to scale. An axis needs one number for each column or row; otherwise the line
    above the grid says why it is not used. The unit and conversion of the points
    come from the project, see [Calibration Table](#calibration-table).
+   **Enter points…** is for an axis the ECU does not store (DEV-DEC-132): type or
+   paste the points in the unit of the axis. **From A2L** also takes the fixed
+   axes of the file (`FIX_AXIS`).
    **Input** below an axis assigns the variable the ECU looks up on it, for
    example the engine speed (DEV-DEC-126). It is measured like a shown signal.
    A mark at each header and a ring show the operating point in the grid, a line

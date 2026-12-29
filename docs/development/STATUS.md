@@ -1,14 +1,21 @@
 # Implementation status
 
+## DEV-025 — Fixed axes of curves and maps (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `08cd6dc5`; PR opened with this change. Owned scope: `project_pages/xcp/array/points.rs` (new), `array.rs`, `array/axes.rs`, `array/from_a2l.rs`, `xcp/from_a2l.rs`, `symbol_search/a2l.rs`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-132.
+- Implemented: an axis can have points that the ECU does not store. They are typed or pasted in a dialog, or taken from the A2L file (`FIX_AXIS_PAR`, `FIX_AXIS_PAR_DIST`, `FIX_AXIS_PAR_LIST`) with the unit and the linear conversion of the axis. Headers, chart, copied text and operating point use them like the points of an array.
+- Evidence (Linux, local): Clippy; 3590 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: a curve with a fixed axis and its input from the file, other points in the dialog, saving, and a map with both axes and inputs from the file. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: axes with a conversion that is not linear, curves and maps stored together with their axes, scrolling a large map to the operating point.
+
 ## DEV-025 — Operating point in curves and maps (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea486859`; PR opened with this change. Owned scope: `project_pages/xcp/array/point.rs` (new), `array.rs`, `array/axes.rs`, `array/grid.rs`, `array/from_a2l.rs`, `variable_search.rs`, `routes.rs`, `symbol_search/a2l.rs`, `signals.rs` (inputs), `demo-project-v16`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-126.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ea486859`; PR #649, merged as `08cd6dc5` with 11 of 11 checks passed on `ad2b3773`. Owned scope: `project_pages/xcp/array/point.rs` (new), `array.rs`, `array/axes.rs`, `array/grid.rs`, `array/from_a2l.rs`, `variable_search.rs`, `routes.rs`, `symbol_search/a2l.rs`, `signals.rs` (inputs), `demo-project-v16`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-126.
 - Implemented: each axis of an XCP Array can have a measured variable as input. Marks at the headers and a ring show the operating point in the grid and a line shows it in the chart, with the value between the points. "From A2L" takes the inputs the file names.
 - The inputs are measured with the shown signals, also if no display has them. After the measurement the last point stays in a pale color.
 - The ignition map of the demo has engine speed and throttle position as inputs. The demo project gets a new folder.
 - Fixed on the way: if the measurement was stopped while a recording ran, the recording was complete but had no `xcp-daq-contexts.jsonl`, so its replay had no XCP values. The capture cleared the contexts before the window finished the recording. The recording now keeps those of its capture (`recording_controller.rs`, DEV-044, REQ-MEAS-028). Recordings that were saved without them stay without XCP values.
 - Evidence (Linux, local): Clippy; 3587 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: map with both inputs, one input, chart, removing and choosing an input, an input in another unit, stopping the measurement, and a curve whose axis, input and unit came from a small A2L file. Also a replay of a recording. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
-- Remaining: scrolling a large map to the point, curves and maps stored together with their axes, fixed axes.
+- Remaining: scrolling a large map to the point, curves and maps stored together with their axes.
 
 ## DEV-025 — Texts instead of numbers for measured variables (2026-12-29)
 

@@ -86,6 +86,25 @@ pub const MAX_TEXTS: usize = 256;
 /// Longest text; the rest is cut.
 pub const MAX_TEXT_BYTES: usize = 128;
 
+/// Most points of a fixed axis; longer ones are left out.
+pub const MAX_FIXED_POINTS: usize = 1024;
+
+/// An axis whose points are only in the file, in its unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedAxis {
+    pub points: Vec<f64>,
+    /// Empty if the file names none.
+    pub unit: String,
+}
+
+/// Where the points of an axis are.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxisPoints {
+    /// The variable of the ECU that holds them.
+    Variable(String),
+    Fixed(FixedAxis),
+}
+
 /// Facts of one MEASUREMENT, CHARACTERISTIC or AXIS_PTS.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
@@ -101,10 +120,10 @@ pub struct Parameter {
     /// Texts of stored values (`TAB_VERB`), ascending by value. `None` if
     /// there are none or too many.
     pub texts: Option<Vec<(i64, String)>>,
-    /// Variables with the points of the columns and of the rows, for a curve
-    /// or map with common axes. Columns and rows are those of the declaration
+    /// The points of the columns and of the rows, for a curve or map with
+    /// common or fixed axes. Columns and rows are those of the declaration
     /// `map[rows][columns]`.
-    pub axes: [Option<String>; 2],
+    pub axes: [Option<AxisPoints>; 2],
     /// Measured variables that choose the place on these axes, in the same
     /// order.
     pub inputs: [Option<String>; 2],
@@ -315,7 +334,7 @@ fn parameter(
 }
 
 impl Parameter {
-    fn with_axes(self, [axes, inputs]: [[Option<String>; 2]; 2]) -> Self {
+    fn with_axes(self, (axes, inputs): (Axes, [Option<String>; 2])) -> Self {
         Self {
             axes,
             inputs,
@@ -324,19 +343,65 @@ impl Parameter {
     }
 }
 
-/// The variables of the common axes and the input quantities of all axes, for
-/// the columns and rows of the array.
-fn axes(module: &Module, item: &Characteristic) -> [[Option<String>; 2]; 2] {
+type Axes = [Option<AxisPoints>; 2];
+
+/// The points of an axis that the ECU does not store.
+fn fixed(module: &Module, axis: &AxisDescr) -> Option<AxisPoints> {
+    let count = |count: u16| (0..count).map(f64::from);
+    let stored: Vec<f64> = if let Some(list) = &axis.fix_axis_par_list {
+        list.axis_pts_value_list.clone()
+    } else if let Some(steps) = &axis.fix_axis_par_dist {
+        count(steps.number_apo)
+            .map(|index| steps.offset + index * steps.distance)
+            .collect()
+    } else {
+        let steps = axis.fix_axis_par.as_ref()?;
+        count(steps.number_apo)
+            .map(|index| steps.offset + index * steps.shift.exp2())
+            .collect()
+    };
+    if stored.is_empty() || stored.len() > MAX_FIXED_POINTS {
+        return None;
+    }
+    let values = Values {
+        alone: true,
+        conversion: &axis.conversion,
+        unit: axis.phys_unit.as_ref(),
+        limits: (axis.lower_limit, axis.upper_limit),
+    };
+    let scale = scale(module, &values)?;
+    let points: Option<Vec<f64>> = stored
+        .into_iter()
+        // 3 * 0.1 is 0.3 and not 0.30000000000000004.
+        .map(|value| {
+            let physical = value * scale.factor + scale.offset;
+            let rounded: f64 = format!("{physical:.12e}").parse().ok()?;
+            rounded.is_finite().then_some(rounded)
+        })
+        .collect();
+    Some(AxisPoints::Fixed(FixedAxis {
+        points: points?,
+        unit: scale.unit,
+    }))
+}
+
+/// The points and the input quantities of the axes, for the columns and rows
+/// of the array.
+fn axes(module: &Module, item: &Characteristic) -> (Axes, [Option<String>; 2]) {
     let points = |axis: Option<&AxisDescr>| {
-        let axis = axis.filter(|axis| axis.attribute == AxisDescrAttribute::ComAxis)?;
+        let axis = axis?;
+        match axis.attribute {
+            AxisDescrAttribute::ComAxis => {}
+            AxisDescrAttribute::FixAxis => return fixed(module, axis),
+            _ => return None,
+        }
         let points = module
             .axis_pts
             .get(&axis.axis_pts_ref.as_ref()?.axis_points)?;
         let absolute = !differences(axis.deposit.as_ref()) && !differences(points.deposit.as_ref());
         absolute.then(|| {
-            start_of(points.symbol_link.as_ref())
-                .unwrap_or(points.get_name())
-                .to_owned()
+            let name = start_of(points.symbol_link.as_ref()).unwrap_or(points.get_name());
+            AxisPoints::Variable(name.to_owned())
         })
     };
     let input = |axis: Option<&AxisDescr>| {
@@ -348,20 +413,19 @@ fn axes(module: &Module, item: &Characteristic) -> [[Option<String>; 2]; 2] {
         }
     };
     let (first, second) = (item.axis_descr.first(), item.axis_descr.get(1));
-    let ordered = |[x, y]: [Option<String>; 2]| ordered(module, item, x, y);
-    [
-        ordered([points(first), points(second)]),
-        ordered([input(first), input(second)]),
-    ]
+    (
+        ordered(module, item, points(first), points(second)),
+        ordered(module, item, input(first), input(second)),
+    )
 }
 
 /// The facts of the x and the y axis for the columns and rows of the array.
-fn ordered(
+fn ordered<T>(
     module: &Module,
     item: &Characteristic,
-    x: Option<String>,
-    y: Option<String>,
-) -> [Option<String>; 2] {
+    x: Option<T>,
+    y: Option<T>,
+) -> [Option<T>; 2] {
     match item.characteristic_type {
         CharacteristicType::Curve => [x, None],
         CharacteristicType::Map => {
@@ -813,9 +877,9 @@ mod tests {
             let axes: String = axes
                 .iter()
                 .map(|axis| match *axis {
-                    "fixed" => "/begin AXIS_DESCR FIX_AXIS q NO_COMPU_METHOD 6 0 9 \
-                         FIX_AXIS_PAR 0 1 6 /end AXIS_DESCR\n"
-                        .to_owned(),
+                    name if name.contains(' ') => {
+                        format!("/begin AXIS_DESCR FIX_AXIS q speed 6 0 9 {name} /end AXIS_DESCR\n")
+                    }
                     name => format!(
                         "/begin AXIS_DESCR COM_AXIS in_{name} NO_COMPU_METHOD 6 0 9 \
                          AXIS_PTS_REF {name} /end AXIS_DESCR\n"
@@ -833,18 +897,31 @@ mod tests {
             item("between", "MAP", "mixed", &["n", "load"]),
             item("unknown", "MAP", "missing", &["n", "load"]),
             item("curve", "CURVE", "columns", &["load"]),
-            item("half", "MAP", "rows", &["fixed", "load"]),
+            item("half", "MAP", "rows", &["FIX_AXIS_PAR 40 3 3", "load"]),
             item("lost", "CURVE", "rows", &["missing"]),
             item("distances", "CURVE", "rows", &["steps"]),
             item("block", "VAL_BLK", "rows", &[]),
+            item("steps_of", "CURVE", "rows", &["FIX_AXIS_PAR_DIST -4 0.4 4"]),
+            item(
+                "list",
+                "CURVE",
+                "rows",
+                &["/begin FIX_AXIS_PAR_LIST 4 8 80 /end FIX_AXIS_PAR_LIST PHYS_UNIT \"1/s\""],
+            ),
+            item("no_points", "CURVE", "rows", &["FIX_AXIS_PAR 0 1 0"]),
+            item("too_many", "CURVE", "rows", &["FIX_AXIS_PAR 0 1 2000"]),
         ]
         .concat();
         let parameters = parse(&text.replace("MAPS", &maps)).unwrap().parameters;
         let found: Vec<_> = parameters
             .iter()
             .map(|item| {
-                let [columns, rows] = &item.axes;
-                (item.name.as_str(), columns.as_deref(), rows.as_deref())
+                let [columns, rows] = item.axes.each_ref().map(|axis| match axis {
+                    Some(AxisPoints::Variable(name)) => Some(name.as_str()),
+                    Some(AxisPoints::Fixed(_)) => Some("fixed"),
+                    None => None,
+                });
+                (item.name.as_str(), columns, rows)
             })
             .collect();
         let speed = Some("cal.speed_axis");
@@ -857,10 +934,14 @@ mod tests {
                 ("between", None, None),
                 ("unknown", None, None),
                 ("curve", load, None),
-                ("half", None, load),
+                ("half", Some("fixed"), load),
                 ("lost", None, None),
                 ("distances", None, None),
                 ("block", None, None),
+                ("steps_of", Some("fixed"), None),
+                ("list", Some("fixed"), None),
+                ("no_points", None, None),
+                ("too_many", None, None),
                 ("n", None, None),
                 ("load", None, None),
                 ("steps", None, None),
@@ -868,6 +949,14 @@ mod tests {
                 ("in_load", None, None),
             ]
         );
+        let fixed = |at: usize| match &parameters[at].axes[0] {
+            Some(AxisPoints::Fixed(axis)) => (axis.points.clone(), axis.unit.as_str()),
+            other => panic!("{other:?}"),
+        };
+        // In the unit of the conversion, not as the ECU counts.
+        assert_eq!(fixed(5), (vec![10.0, 12.0, 14.0], "rpm"));
+        assert_eq!(fixed(9), (vec![-1.0, -0.9, -0.8, -0.7], "rpm"));
+        assert_eq!(fixed(10), (vec![1.0, 2.0, 20.0], "1/s"));
         // The inputs are ordered like the axes; the others are unknown.
         let input = |at: usize| {
             let [columns, rows] = &parameters[at].inputs;
@@ -879,11 +968,11 @@ mod tests {
         assert_eq!(input(4), (Some("in_load"), None));
         assert_eq!(input(6), (None, None));
         // An axis has limits and a conversion like a parameter.
-        assert_eq!(parameters[9].limits, Ok((0.0, 32_000.0)));
-        assert_eq!(parameters[9].symbol.as_deref(), speed);
-        let scale = parameters[9].scale.as_ref().unwrap();
+        assert_eq!(parameters[13].limits, Ok((0.0, 32_000.0)));
+        assert_eq!(parameters[13].symbol.as_deref(), speed);
+        let scale = parameters[13].scale.as_ref().unwrap();
         assert_eq!((scale.factor, scale.unit.as_str()), (0.25, "rpm"));
-        assert_eq!(parameters[11].limits, Err(NoLimits::Meaning));
+        assert_eq!(parameters[15].limits, Err(NoLimits::Meaning));
     }
 
     #[test]
