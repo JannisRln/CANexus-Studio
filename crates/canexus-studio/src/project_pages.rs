@@ -358,6 +358,7 @@ pub(crate) use contracts::Contracts;
 use personal::{PersonalChanges, PersonalState};
 mod j1939;
 mod placement;
+mod reveal;
 mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
 pub(crate) use xcp::{
@@ -1458,6 +1459,8 @@ pub(crate) enum PageAction {
     DuplicateWidget(String),
     /// Dock a minimized widget again, where it was when minimized if possible.
     RestoreWidget(String),
+    /// Show a widget: its page, docked and in front.
+    Reveal(String),
     /// Show J1939 Diagnostics for an ECU on the page of this widget.
     J1939Diagnostics(String, OpenDiagnostics),
     /// Ask for a widget name or a delete confirmation; changes nothing yet.

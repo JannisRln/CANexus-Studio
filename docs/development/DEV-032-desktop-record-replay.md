@@ -75,6 +75,15 @@ With an opened recording, the Find box of a Trace has "Previous in recording" an
 - The replay worker (`offline_source/find.rs`) reads the file, at most 8 ms at a time. Nothing is loaded into the views until there is a match.
 - Only for the chronological view. Names that need earlier frames, such as those of multi-frame messages, are known if the message starts in the part being read.
 
+## Trace and Graphics on different pages (2026-12-29)
+
+A Trace and a Graphics widget show each other's frames also if they are on different pages of the main window or behind another tab (REQ-CAN-012). This works for a measurement and for a recording.
+
+- "Inspect sample" in the legend menu of a Graphics widget goes to the raw frame. It uses the Trace on the page if that can show every frame: chronological, without filters and not frozen. Otherwise it opens the first page with such a Trace.
+- "Show in Graphics" in the menu of a Trace row, and "Show exact frame in Plot" in the Inspector, move the cursor of a Graphics widget to the frame. The widget on the page is used if it shows a signal of the message, otherwise the first one on another page.
+- If there is no such widget, the page stays and the Trace says so.
+- Pages in windows of their own are not searched. Widgets of the pages shown there are used by "Show in Graphics".
+
 ## Channel statistics while replaying (2026-12-27)
 
 Bus Statistics counts the replayed frames per channel (REQ-CAN-013) as long as no measurement runs. Before, it went on showing the last measurement.

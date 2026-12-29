@@ -338,6 +338,8 @@ struct Trace {
     measurement_widgets: Rc<trace_signals::MeasurementWidgets>,
     /// Signals the user asked to add to one of them.
     add_to_widget: Option<trace_signals::AddRequest>,
+    /// Frame chosen in the row menu to be shown in a plot.
+    show_in_plot: Option<Observed<CanFrame>>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -384,6 +386,7 @@ impl Default for Trace {
             provider_request: None,
             measurement_widgets: Rc::from(Vec::new()),
             add_to_widget: None,
+            show_in_plot: None,
             provider_reply: None,
             provider_pending: None,
             provider_values: Default::default(),
@@ -1792,8 +1795,11 @@ impl Panels<'_> {
                 inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
                 if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
                 {
-                    self.signals.focus_frame(&event);
+                    self.signals.request_frame(&event);
                     ui.ctx().request_repaint();
+                }
+                if let Some(notice) = self.signals.frame_notice(event.id) {
+                    ds::status(ui, StatusKind::Warning, notice);
                 }
             }
         }
@@ -3888,6 +3894,18 @@ for candidate in rows.iter().filter(|candidate| {
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
+                                if ui
+                                    .button("Show in Graphics")
+                                    .on_hover_text(
+                                        "Move the cursor of a Graphics widget with a signal \
+                                         of this message to this frame, also on another page",
+                                    )
+                                    .clicked()
+                                {
+                                    trace.show_in_plot = Some(*event);
+                                    *inspector_source = *panel;
+                                    ui.close();
+                                }
                                 if mode == TraceMode::Fixed
                                     && ui
                                         .button("Show source frame")
@@ -5363,6 +5381,7 @@ struct PendingPlotJump {
     panel: Panel,
     id: RawEventId,
     generation: u64,
+    epoch: u64,
     deadline: Instant,
 }
 
@@ -7850,6 +7869,7 @@ impl App {
                     pages.duplicate_widget(&widget)
                 }
                 project_pages::PageAction::RestoreWidget(widget) => pages.restore_widget(&widget),
+                project_pages::PageAction::Reveal(widget) => pages.reveal(&widget),
                 project_pages::PageAction::J1939Diagnostics(source, open) => {
                     pages.open_j1939_diagnostics(&source, &open)
                 }
@@ -9016,6 +9036,9 @@ impl App {
             if let Some((panel, frame, targets)) = trace.add_to_widget.take() {
                 self.signals.add_from_trace(panel, frame, targets);
             }
+            if let Some(event) = trace.show_in_plot.take() {
+                self.signals.request_frame(&event);
+            }
         }
     }
 
@@ -9763,16 +9786,18 @@ impl App {
             .is_some_and(|(lo, hi)| (lo..=hi).contains(&id.sequence));
         if !retained {
             self.signals.report_link(
-                "Raw frame is outside retained Trace history. For offline data, seek and replay that interval.",
+                "Raw frame is outside retained Trace history. In a recording, jump to that time first.",
             );
             return;
         }
         if self.project_pages.is_some() {
             let panels = self.project_trace_panels();
             let target = panels.iter().copied().find(|panel| {
-                self.extra_traces
-                    .get(panel)
-                    .is_some_and(|trace| trace.can_page_for_plot())
+                trace_panel_visible(&self.layout, *panel)
+                    && self
+                        .extra_traces
+                        .get(panel)
+                        .is_some_and(extra_trace::ExtraTrace::can_page_for_plot)
             });
             if let Some(panel) = target {
                 self.show_sequence_in(panel, id.sequence);
@@ -9780,6 +9805,7 @@ impl App {
                     panel,
                     id,
                     generation,
+                    epoch: snapshot.epoch,
                     deadline: Instant::now() + Duration::from_secs(5),
                 });
                 self.signals.report_link("Loading exact raw frame…");
@@ -9796,6 +9822,27 @@ impl App {
                         .report_link("Exact raw frame selected in Trace Inspector.");
                     return;
                 }
+            }
+            // A Trace behind another tab or on another page.
+            let elsewhere = self
+                .project_pages
+                .as_ref()
+                .and_then(|pages| pages.trace_for_frame(|panel| self.extra_traces.get(&panel)));
+            let panel = elsewhere.and_then(|widget| self.reveal_widget(&widget));
+            if let Some(trace) = panel.and_then(|panel| self.extra_traces.get_mut(&panel)) {
+                trace.catch_up(snapshot);
+            }
+            if let Some(panel) = panel.filter(|panel| self.extra_traces.contains_key(panel)) {
+                self.show_sequence_in(panel, id.sequence);
+                self.pending_plot_jump = Some(PendingPlotJump {
+                    panel,
+                    id,
+                    generation,
+                    epoch: snapshot.epoch,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                });
+                self.signals.report_link("Loading exact raw frame…");
+                return;
             }
             self.signals.report_link(
                 "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
@@ -9852,9 +9899,42 @@ impl App {
             panel,
             id,
             generation,
+            epoch: snapshot.epoch,
             deadline: Instant::now() + Duration::from_secs(5),
         });
         self.signals.report_link("Loading exact raw frame…");
+    }
+
+    /// Shows a widget of the main window; `None` if that is not possible.
+    fn reveal_widget(&mut self, widget: &str) -> Option<Panel> {
+        self.apply_page_action(project_pages::PageAction::Reveal(widget.to_owned()));
+        let panel = self.project_pages.as_ref()?.panel_of(widget)?;
+        trace_panel_visible(&self.layout, panel).then_some(panel)
+    }
+
+    /// Shows a frame of a Trace in a plot with one of its signals. A plot
+    /// behind another tab or on another page is brought into view.
+    fn show_frame_in_plot(&mut self, event: &Observed<CanFrame>) {
+        let shown = self.signals.plot_for_frame(event);
+        let widget = self.project_pages.as_ref().and_then(|pages| {
+            match shown {
+                // Also a plot in a window of its own.
+                Some(panel) if !self.layout.contains(&panel) => None,
+                Some(panel) if trace_panel_visible(&self.layout, panel) => None,
+                Some(panel) => pages.widget_of(panel).map(str::to_owned),
+                None => pages.plot_with(|binding| self.signals.binding_shows(binding, event)),
+            }
+        });
+        let panel = match widget {
+            Some(widget) => self.reveal_widget(&widget),
+            None => shown,
+        };
+        self.signals.focus_frame_in(panel, event);
+        if let Some(notice) = self.signals.frame_notice(event.id) {
+            if let Some(trace) = self.selected_trace_mut() {
+                trace.tools.notify(notice.to_owned());
+            }
+        }
     }
 
     fn poll_plot_jump(&mut self, snapshot: &Snapshot) {
@@ -9863,9 +9943,12 @@ impl App {
         };
         if matches!(request.panel, Panel::ProjectWidget(_)) {
             let anchor = SequenceAnchor::AtOrAfter(request.id.sequence);
-            if self.signals.data_generation() != Some(request.generation)
-                || !self.layout.contains(&request.panel)
-            {
+            // A paused replay delivers the signals of another page again; the
+            // frames stay the same.
+            let same_frames = snapshot.epoch == request.epoch
+                && (snapshot.replay.is_some()
+                    || self.signals.data_generation() == Some(request.generation));
+            if !same_frames || !self.layout.contains(&request.panel) {
                 self.signals
                     .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
                 return;
@@ -10455,6 +10538,7 @@ impl eframe::App for App {
             }
         }
         self.poll_plot_jump(&snapshot);
+        self.signals.poll_frame_link(ui.ctx());
         // The preview is ready once enough frames were captured and, after the
         // capture stopped, the primary view's query (if any) has settled.
         let query_settled = snapshot.query[0].as_ref().is_none_or(|query| {
@@ -11125,6 +11209,10 @@ impl eframe::App for App {
         self.apply_bookmark_requests(&snapshot);
         if let Some(request) = plot_jump {
             self.request_plot_jump(&snapshot, request);
+            ui.ctx().request_repaint();
+        }
+        if let Some(event) = self.signals.take_frame_request() {
+            self.show_frame_in_plot(&event);
             ui.ctx().request_repaint();
         }
         if let Some(panel) = freeze_toggle {
@@ -13097,6 +13185,109 @@ mod tests {
         assert_eq!(trace.selected, Some(event));
         trace.mode = TraceMode::Fixed;
         assert!(!trace.select_exact_plot_sample(&snapshot, event.id));
+    }
+
+    /// The sample project with a signal of `event` in its plot on page
+    /// "measurement"; page "analysis" with two Traces is shown.
+    fn app_with_plot(event: &Observed<CanFrame>) -> (App, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let model = project_pages::sample_project_workspace().unwrap();
+        let (active, mut pages) = model.clone().into_parts();
+        for widget in pages.iter_mut().flat_map(|page| &mut page.widgets) {
+            if widget.id == "graphics-1" {
+                let id = event.value.id();
+                let binding = plot::DbcSignalBinding {
+                    path: None,
+                    channel: Some(event.channel.get()),
+                    message: id.raw(),
+                    extended: id.is_extended(),
+                    signal: "Any".into(),
+                };
+                let view = plot::PlotPreferences {
+                    bindings: vec![plot::SignalBinding::Dbc(binding)],
+                    ..Default::default()
+                };
+                widget.configuration = serde_json::to_string(&view).unwrap();
+            }
+        }
+        let model = model.replace_layout(active, pages).unwrap();
+        let (pages, layout, views) =
+            project_pages::ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        let mut app = App::new(false, None);
+        app.project_pages = Some(pages);
+        app.install_workspace_page(layout, views, false);
+        (app, directory)
+    }
+
+    fn active_page(app: &App) -> &str {
+        app.project_pages.as_ref().unwrap().model().active_page()
+    }
+
+    #[test]
+    fn a_plot_sample_is_shown_in_a_trace_on_another_page() {
+        let mut snapshot = captured_fixture();
+        let id = snapshot.rows[0].id;
+        snapshot.oldest = Some(id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        snapshot.replay = Some(replay_find::Finder::default());
+        let (mut app, _directory) = app_with_plot(&snapshot.rows[0]);
+        let ctx = egui::Context::default();
+        let panel = |app: &App, id: &str| app.project_pages.as_ref().unwrap().panel_of(id);
+        let first = panel(&app, "trace-1").unwrap();
+        app.extra_traces
+            .get_mut(&first)
+            .unwrap()
+            .sync(&snapshot, &[], &ctx);
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "measurement".into(),
+        });
+        // The replay jumped while the Trace was not shown.
+        snapshot.epoch += 1;
+        let generation = app.signals.data_generation().unwrap();
+        app.request_plot_jump(&snapshot, (generation, id));
+        assert_eq!(active_page(&app), "analysis");
+        assert!(trace_panel_visible(&app.layout, first));
+        assert_eq!(app.pending_plot_jump.as_ref().unwrap().panel, first);
+        let trace = app.extra_traces.get_mut(&first).unwrap();
+        trace.sync(&snapshot, &[], &ctx);
+        let anchor = SequenceAnchor::AtOrAfter(id.sequence);
+        assert_eq!(trace.trace_mut().page_anchor, anchor);
+
+        // A filtered Trace is passed over for the next one.
+        trace
+            .trace_mut()
+            .controls
+            .get_mut(TraceMode::Chronological)
+            .id = "123".into();
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "measurement".into(),
+        });
+        app.request_plot_jump(&snapshot, (generation, id));
+        let second = panel(&app, "trace-2").unwrap();
+        assert!(trace_panel_visible(&app.layout, second));
+        assert_eq!(app.pending_plot_jump.as_ref().unwrap().panel, second);
+    }
+
+    #[test]
+    fn a_trace_frame_is_shown_in_a_plot_on_another_page() {
+        let snapshot = captured_fixture();
+        let event = snapshot.rows[0];
+        let other = *snapshot
+            .rows
+            .iter()
+            .find(|row| row.value.id() != event.value.id())
+            .unwrap();
+        let (mut app, _directory) = app_with_plot(&event);
+        app.signals.request_frame(&event);
+        let request = app.signals.take_frame_request().unwrap();
+        app.show_frame_in_plot(&request);
+        assert_eq!(active_page(&app), "measurement");
+        assert_eq!(app.signals.frame_notice(event.id), None);
+        // Nothing shows the other message: the page stays and says so.
+        app.show_frame_in_plot(&other);
+        assert_eq!(active_page(&app), "measurement");
+        assert!(app.signals.frame_notice(other.id).is_some());
+        assert_eq!(app.signals.frame_notice(event.id), None);
     }
 
     #[test]
