@@ -182,3 +182,13 @@ values = [
     [110, 150, 200],
 ]
 ```
+
+## Texts of stored values (2026-12-29, [DEV-DEC-125](../development/DECISIONS.md))
+
+Studio reads and writes the texts of a variable in its metadata entry. The keys are stored whole numbers, at most 256, with texts of at most 128 bytes. An entry of an array is valid for its elements, unless an element has its own.
+
+```toml
+[metadata."engine.gear".labels]
+0 = "Neutral"
+1 = "First"
+```

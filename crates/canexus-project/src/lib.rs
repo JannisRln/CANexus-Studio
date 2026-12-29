@@ -41,6 +41,7 @@ pub mod xcp_context;
 pub mod xcp_conversions;
 pub mod xcp_dataset;
 pub mod xcp_ecu;
+pub mod xcp_labels;
 pub mod xcp_limits;
 
 use std::fmt;

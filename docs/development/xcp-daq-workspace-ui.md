@@ -86,8 +86,9 @@ The XCP Workspace page and the demo project contain one.
 7. **Limits** shows a Min and a Max column. Values outside the limits are not
    written. Limits are part of the project (`canexus/metadata`) and are saved
    with **Save Project**.
-   **From A2L** takes missing limits, conversions and units of the shown
-   parameters from the A2L file of the ECU. Your own entries stay. Limits apply
+   **From A2L** takes missing limits, conversions, units and texts of the shown
+   parameters from the A2L file of the ECU. Your own entries stay. A Numeric
+   Display has the same button, without the limits. Limits apply
    to the stored values, so they are converted to them; this needs a linear
    conversion in the A2L file. The hint of the message lists what was not taken
    and why.
@@ -99,7 +100,7 @@ The XCP Workspace page and the demo project contain one.
    show what will be written.
    A conversion is `factor`, `offset` and `unit` in the entry of the parameter
    in `canexus/metadata`: physical = stored × factor + offset.
-   **Unit and conversion…** changes it, or removes it. It is in the row menu of
+   **Unit, conversion, texts…** changes it, or removes it. It is in the row menu of
    this table and of a Numeric Display, in the menu of a plotted signal and in
    **View** of an XCP Array. The dialog shows what becomes of the ECU value. All
    elements of an array share one conversion, unless an element has its own in
@@ -108,6 +109,15 @@ The XCP Workspace page and the demo project contain one.
    a variable with a conversion (DEV-DEC-124). The column **Raw** of a Numeric
    Display and `raw` in a script are the stored value. A change of a conversion
    restarts a running measurement like a change of the signals.
+   A variable can have texts for its stored values, for example 0 = Off and
+   1 = On (DEV-DEC-125). They are in the same dialog, one per line, and stand
+   behind the number. **From A2L** takes them from the tables (`COMPU_VTAB`,
+   `COMPU_VTAB_RANGE`) of the file: whole numbers, at most 256 texts of 128
+   bytes. Without texts in the project the names of an enumeration in the
+   firmware are used. In this table the list beside **New value** offers the
+   texts. Choosing one enters its value; values outside the limits cannot be
+   chosen. A variable with texts gets no limits from the A2L file. A
+   recording keeps units and texts as they were.
 8. **Parameter sets** keeps a named state of the parameters in this table.
    **Save ECU values as set…** takes the current ECU values. Choose a set to
    compare it with the ECU: a line above the table counts the differences, and

@@ -2,16 +2,16 @@
 //!
 //! Only long identifiers, the `MOD_PAR` EPK, the XCP event channels
 //! (`IF_DATA XCP` › `EVENT`, read through the file's A2ML) and the limits,
-//! conversions and axes of parameters are extracted.
+//! conversions, texts and axes of variables are extracted.
 //! A2L addresses are never a binding source: symbols are always resolved
 //! from the ELF.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use a2lfile::{
     A2lObjectName, AxisDescr, AxisDescrAttribute, AxisPts, Characteristic, CharacteristicType,
-    CompuMethod, ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Module, PhysUnit,
-    SymbolLink,
+    CompuMethod, ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Measurement,
+    Module, PhysUnit, SymbolLink,
 };
 
 /// Largest accepted A2L file (including resolved `/include` files are not
@@ -68,6 +68,8 @@ pub enum NoLimits {
     /// The limits are not those of the whole stored value: text, single bits,
     /// or a curve or map that is stored together with its axes.
     Meaning,
+    /// The values stand for texts, see [`Parameter::texts`].
+    Texts,
 }
 
 /// The physical value of a stored one: `stored * factor + offset`.
@@ -79,16 +81,26 @@ pub struct Scale {
     pub unit: String,
 }
 
-/// Limits, conversion and axes of one CHARACTERISTIC or AXIS_PTS.
+/// Most texts taken for one variable.
+pub const MAX_TEXTS: usize = 256;
+/// Longest text; the rest is cut.
+pub const MAX_TEXT_BYTES: usize = 128;
+
+/// Facts of one MEASUREMENT, CHARACTERISTIC or AXIS_PTS.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
     pub name: String,
+    /// It is a MEASUREMENT. Its limits are those of the measured value.
+    pub measured: bool,
     /// The variable from `SYMBOL_LINK`, if the parameter starts there.
     pub symbol: Option<String>,
     /// Lowest and highest value as it is stored in the ECU.
     pub limits: Result<(f64, f64), NoLimits>,
     /// `None` if the whole stored value has no linear conversion.
     pub scale: Option<Scale>,
+    /// Texts of stored values (`TAB_VERB`), ascending by value. `None` if
+    /// there are none or too many.
+    pub texts: Option<Vec<(i64, String)>>,
     /// Variables with the points of the columns and of the rows, for a curve
     /// or map with common axes. Columns and rows are those of the declaration
     /// `map[rows][columns]`.
@@ -105,8 +117,8 @@ pub struct A2l {
     pub epk: Option<Epk>,
     /// XCP event channels of every module, unique by number, in file order.
     pub events: Vec<Event>,
-    /// Limits, conversion and axes of every CHARACTERISTIC and AXIS_PTS, in
-    /// module order.
+    /// Facts of every CHARACTERISTIC, AXIS_PTS and MEASUREMENT, in module
+    /// order.
     pub parameters: Vec<Parameter>,
 }
 
@@ -183,6 +195,17 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
                 item.into(),
             )
         }));
+        result
+            .parameters
+            .extend(module.measurement.iter().map(|item| Parameter {
+                measured: true,
+                ..parameter(
+                    module,
+                    item.get_name(),
+                    item.symbol_link.as_ref(),
+                    item.into(),
+                )
+            }));
         for if_data in &module.if_data {
             if let Some(items) = &if_data.ifdata_items {
                 collect_events(items, &mut result.events)?;
@@ -243,6 +266,17 @@ impl<'a> From<&'a AxisPts> for Values<'a> {
     }
 }
 
+impl<'a> From<&'a Measurement> for Values<'a> {
+    fn from(item: &'a Measurement) -> Self {
+        Self {
+            alone: item.bit_mask.is_none(),
+            conversion: &item.conversion,
+            unit: item.phys_unit.as_ref(),
+            limits: (item.lower_limit, item.upper_limit),
+        }
+    }
+}
+
 /// Whether an axis holds the distances of its points.
 fn differences(deposit: Option<&Deposit>) -> bool {
     deposit.is_some_and(|deposit| deposit.mode == DepositMode::Difference)
@@ -260,11 +294,18 @@ fn parameter(
     link: Option<&SymbolLink>,
     values: Values<'_>,
 ) -> Parameter {
+    let texts = texts(module, &values);
+    let limits = match stored_limits(module, &values) {
+        Err(NoLimits::Conversion) if texts.is_some() => Err(NoLimits::Texts),
+        limits => limits,
+    };
     Parameter {
         name: name.to_owned(),
+        measured: false,
         symbol: start_of(link).map(str::to_owned),
-        limits: stored_limits(module, &values),
+        limits,
         scale: scale(module, &values),
+        texts,
         axes: [None, None],
     }
 }
@@ -348,6 +389,61 @@ fn scale(module: &Module, values: &Values<'_>) -> Option<Scale> {
         offset,
         unit: unit.to_owned(),
     })
+}
+
+/// The texts of the stored values. A range gives its text to every whole
+/// number in it; numbers with decimals are left out.
+fn texts(module: &Module, values: &Values<'_>) -> Option<Vec<(i64, String)>> {
+    /// Up to here every whole number is an exact `f64`.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if !values.alone {
+        return None;
+    }
+    let method = module.compu_method.get(values.conversion)?;
+    if method.conversion_type != ConversionType::TabVerb {
+        return None;
+    }
+    let table = &method.compu_tab_ref.as_ref()?.conversion_table;
+    let ranges: Vec<(f64, f64, &str)> = match module.compu_vtab.get(table) {
+        Some(table) => table
+            .value_pairs
+            .iter()
+            .map(|pair| (pair.in_val, pair.in_val, pair.out_val.as_str()))
+            .collect(),
+        None => module
+            .compu_vtab_range
+            .get(table)?
+            .value_triples
+            .iter()
+            .map(|range| (range.in_val_min, range.in_val_max, range.out_val.as_str()))
+            .collect(),
+    };
+    let mut texts = BTreeMap::new();
+    for (min, max, text) in ranges {
+        let text = one_line(text);
+        if text.is_empty() || !(min.abs() <= EXACT && max.abs() <= EXACT) {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let (min, max) = (min.ceil() as i64, max.floor() as i64);
+        if max.saturating_sub(min) >= MAX_TEXTS as i64 {
+            return None;
+        }
+        for value in min..=max {
+            texts.entry(value).or_insert_with(|| text.clone());
+        }
+        if texts.len() > MAX_TEXTS {
+            return None;
+        }
+    }
+    (!texts.is_empty()).then(|| texts.into_iter().collect())
+}
+
+/// The text without control characters, not longer than [`MAX_TEXT_BYTES`].
+fn one_line(text: &str) -> String {
+    let mut line = text.trim().replace(char::is_control, " ");
+    line.truncate(line.floor_char_boundary(MAX_TEXT_BYTES));
+    line
 }
 
 /// The limits of a parameter as stored values. The file gives them for the
@@ -820,5 +916,54 @@ mod tests {
         let a2l = load(&path).unwrap();
         assert_eq!(a2l.descriptions[0].1, "Drehzahl f\u{fc}r Motor");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_table_names_whole_stored_values() {
+        let pairs: String = (0..300).map(|n| format!("{n} \"t{n}\" ")).collect();
+        let text = format!(
+            r#"ASAP2_VERSION 1 71
+/begin PROJECT p ""
+  /begin MODULE m ""
+    /begin COMPU_METHOD state "" TAB_VERB "%2.0" "" COMPU_TAB_REF state /end COMPU_METHOD
+    /begin COMPU_METHOD range "" TAB_VERB "%2.0" "" COMPU_TAB_REF range /end COMPU_METHOD
+    /begin COMPU_METHOD wide "" TAB_VERB "%2.0" "" COMPU_TAB_REF wide /end COMPU_METHOD
+    /begin COMPU_METHOD many "" TAB_VERB "%2.0" "" COMPU_TAB_REF many /end COMPU_METHOD
+    /begin COMPU_METHOD lost "" TAB_VERB "%2.0" "" COMPU_TAB_REF lost /end COMPU_METHOD
+    /begin COMPU_VTAB state "" TAB_VERB 5 3 "Limp home" 0 "Off" 1 " On " 1.5 "?" 0 "Again"
+      DEFAULT_VALUE "Unknown" /end COMPU_VTAB
+    /begin COMPU_VTAB_RANGE range "" 3 0 2 "Cold" 3 3 "" -1 -1 "Fault" /end COMPU_VTAB_RANGE
+    /begin COMPU_VTAB_RANGE wide "" 1 0 65535 "All" /end COMPU_VTAB_RANGE
+    /begin COMPU_VTAB many "" TAB_VERB 300 {pairs} /end COMPU_VTAB
+    /begin MEASUREMENT state "" UBYTE state 0 0 0 3 SYMBOL_LINK "engine.state" 0 /end MEASUREMENT
+    /begin MEASUREMENT bit "" UBYTE state 0 0 0 3 BIT_MASK 0x1 /end MEASUREMENT
+    /begin CHARACTERISTIC range "" VALUE 0 R 0 range 0 3 /end CHARACTERISTIC
+    /begin CHARACTERISTIC wide "" VALUE 0 R 0 wide 0 3 /end CHARACTERISTIC
+    /begin CHARACTERISTIC many "" VALUE 0 R 0 many 0 3 /end CHARACTERISTIC
+    /begin CHARACTERISTIC lost "" VALUE 0 R 0 lost 0 3 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#
+        );
+        let parameters = parse(&text).unwrap().parameters;
+        let find = |name: &str| parameters.iter().find(|item| item.name == name).unwrap();
+        let texts = |name: &str| -> Vec<(i64, &str)> {
+            let texts = find(name).texts.iter().flatten();
+            texts.map(|(value, text)| (*value, &**text)).collect()
+        };
+        assert_eq!(texts("state"), [(0, "Off"), (1, "On"), (3, "Limp home")]);
+        assert_eq!(
+            texts("range"),
+            [(-1, "Fault"), (0, "Cold"), (1, "Cold"), (2, "Cold")]
+        );
+        for none in ["bit", "wide", "many", "lost"] {
+            assert_eq!(find(none).texts, None, "{none}");
+        }
+        assert!(find("state").measured && !find("range").measured);
+        assert_eq!(find("state").symbol.as_deref(), Some("engine.state"));
+        assert_eq!(find("state").limits, Err(NoLimits::Texts));
+        assert_eq!(find("wide").limits, Err(NoLimits::Conversion));
+        assert_eq!(one_line("a\nb"), "a b");
+        assert_eq!(one_line(&"ä".repeat(100)).len(), MAX_TEXT_BYTES);
     }
 }
