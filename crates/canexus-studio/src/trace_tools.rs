@@ -358,7 +358,7 @@ impl TraceTools {
             == panel
     }
 
-    fn notify(&mut self, text: String) {
+    pub(crate) fn notify(&mut self, text: String) {
         self.notice = Some((text, Instant::now()));
     }
 
