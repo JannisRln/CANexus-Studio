@@ -487,6 +487,10 @@ impl ArrayView {
             .ecu
             .as_deref()
             .is_some_and(|ecu| limits::conversion_of_path(ecu, &path).is_some());
+        let limited = key
+            .ecu
+            .as_deref()
+            .is_some_and(|ecu| limits::of_path(ecu, &path).is_some());
         // Not as wide as the menu.
         let button = ui
             .horizontal(|ui| {
@@ -494,15 +498,18 @@ impl ArrayView {
                     ui,
                     ButtonKind::Secondary,
                     "From A2L",
-                    !(empty.is_empty() && unit),
+                    !(empty.is_empty() && unit && limited),
                 )
             })
             .inner;
         if button
             .on_hover_text(
-                "Take missing axes, their inputs and the units from the A2L file of the ECU",
+                "Take missing axes, their inputs, units and the limits of the values from the A2L \
+                 file of the ECU",
             )
-            .on_disabled_hover_text("The axes, their inputs and the unit of the values are set")
+            .on_disabled_hover_text(
+                "The axes, their inputs, the unit and the limits of the values are set",
+            )
             .clicked()
         {
             runtime.transferred = None;
@@ -858,33 +865,23 @@ fn limit_menu(
         "Allowed range of every element"
     };
     ui.label(what);
-    if ready.numbers.conversion().is_some() {
-        ui.weak("In stored values");
+    if let Some(text) = ready.numbers.describe_limits() {
+        ui.weak(text);
     }
     let range = whole.and_then(Result::ok).unwrap_or_default();
+    let [lowest, highest] = ready.numbers.shown_limits(range);
     let path = key.label();
     let hover = "Values outside the limits are not written. Saved with the project.";
-    for (label, side) in [("Minimum", range.min), ("Maximum", range.max)] {
+    for (label, shown, is_highest) in [("Minimum", lowest, false), ("Maximum", highest, true)] {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [64.0, ui.spacing().interact_size.y],
                 egui::Label::new(label),
             );
-            let stored = side.map_or_else(String::new, |value| value.to_string());
             if let Some(value) =
-                limit_field(ui, &format!("{label} of {path}"), &stored, "none", hover)
+                limit_field(ui, &format!("{label} of {path}"), &shown, "none", hover)
             {
-                let changed = if label == "Minimum" {
-                    Limits {
-                        min: value,
-                        ..range
-                    }
-                } else {
-                    Limits {
-                        max: value,
-                        ..range
-                    }
-                };
+                let changed = ready.numbers.with_limit(range, is_highest, value);
                 limits::request(ecu, &path, changed);
                 ui.ctx().request_repaint();
             }

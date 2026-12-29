@@ -1,16 +1,23 @@
 # Implementation status
 
+## DEV-025 — Limits of a whole array in its unit (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `342385cf`; PR opened with this change. Owned scope: `project_pages/xcp/array.rs`, `array/numbers.rs`, `array/from_a2l.rs`, `from_a2l.rs`. REQ-CAL-011 (partial).
+- Implemented: the limits of an XCP Array are shown and typed in the unit of its values. The project keeps them as stored values. "From A2L" takes them if the project has none. The limits of a reciprocal conversion stay stored values, because 0 can be between them.
+- Evidence (Linux, local): Clippy; 3597 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: limits from the file, another maximum, a refused value, saving. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: scrolling a large map to the operating point.
+
 ## DEV-025 — Curves and maps stored together with their axes (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d393799b`; PR opened with this change. Owned scope: `symbol_search/a2l/record.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/array/from_a2l.rs`, `variable_search.rs`, `symbol_index.rs`, `from_a2l.rs`, `virtual_xcp.rs`, `demo-firmware`, `demo-project-v17`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-134.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d393799b`; PR #651, merged as `342385cf` with 10 of 10 checks passed on `54598d48`. Owned scope: `symbol_search/a2l/record.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/array/from_a2l.rs`, `variable_search.rs`, `symbol_index.rs`, `from_a2l.rs`, `virtual_xcp.rs`, `demo-firmware`, `demo-project-v17`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-134.
 - Implemented: "From A2L" of an XCP Array finds the axes of a curve or map with `STD_AXIS`, with their inputs, units and conversions. It compares the places of the record layout with the structure in the firmware and takes nothing if they differ.
 - The demo firmware has such a map, `cal_torque_map`. The addresses of its other variables stay. The demo project gets a new folder.
 - Evidence (Linux, local): Clippy; 3596 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: axes, inputs, units and operating point of the new map. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
-- Remaining: limits of a whole array, scrolling a large map to the operating point.
+- Remaining: scrolling a large map to the operating point.
 
 ## DEV-025 — Reciprocal conversions (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d393799b`; PR opened with this change. Owned scope: `canexus-project` `xcp_conversions.rs`, `xcp/metadata.rs`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`, `project_pages/xcp/limits.rs`, `array/numbers.rs`, `conversion_dialog.rs`, `from_a2l.rs`, `dynamic.rs`. REQ-CAL-011 (partial), DEV-DEC-133.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d393799b`; PR #651, merged as `342385cf` with 10 of 10 checks passed on `54598d48`. Owned scope: `canexus-project` `xcp_conversions.rs`, `xcp/metadata.rs`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`, `project_pages/xcp/limits.rs`, `array/numbers.rs`, `conversion_dialog.rs`, `from_a2l.rs`, `dynamic.rs`. REQ-CAL-011 (partial), DEV-DEC-133.
 - Implemented: a parameter or measured variable can have the conversion factor / stored value + offset, set in the dialog or taken from the A2L file (`RAT_FUNC`), with its limits. Plots, value displays, scripts, tables, maps, fixed axes, recordings and their replay use it. New values in the unit become the nearest stored value; one that no stored value has is refused.
 - Evidence (Linux, local): Clippy; 3593 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: the dialog on a curve, a measured variable in a plot and a display, conversion and open limit of a parameter from a small A2L file, and new values inside, above and without a stored value. Replay only by a test. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
 - Remaining: conversion tables and other formulas.

@@ -40,8 +40,7 @@ column was checked in the code or in the running demo project.
 ## Largest remaining gaps, in suggested order
 
 1. Conversions with a table or another formula (REQ-CAL-011).
-2. Limits of a whole array, entered in its unit or taken from the A2L file
-   (REQ-CAL-011).
+2. Scrolling a large map to the operating point (REQ-CAL-009).
 
 ## Public sources for the Vector tools
 

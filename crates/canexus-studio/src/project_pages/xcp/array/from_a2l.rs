@@ -60,8 +60,8 @@ pub(super) struct Transfer {
     roles: Vec<Role>,
     stage: Stage,
     record: Option<Record>,
-    /// The array got its conversion.
-    converted: bool,
+    /// The array got its conversion or its limits.
+    taken: bool,
     found: Vec<(Role, Source)>,
     problems: Vec<String>,
 }
@@ -93,7 +93,7 @@ impl Transfer {
             around: around(array),
             roles,
             record: None,
-            converted: false,
+            taken: false,
             found: Vec::new(),
             problems: Vec::new(),
         })
@@ -131,7 +131,7 @@ impl Transfer {
             match inside.and_then(|inside| record.find(path, &inside)) {
                 Ok(axes) => {
                     let facts = Facts::from(&record.values);
-                    self.converted = from_a2l::take_array_conversion(ecu, path, &facts);
+                    self.taken = take(ecu, path, &facts);
                     for ((role, part), selection) in record.axes.iter().zip(axes) {
                         let facts = Facts::from(part);
                         from_a2l::take_array_conversion(ecu, &selection.label(), &facts);
@@ -170,10 +170,13 @@ impl Transfer {
             }
             left.remove(0);
         }
-        let nothing = self.found.is_empty() && !self.converted;
+        let nothing = self.found.is_empty() && !self.taken;
         let (kind, text) = if nothing && self.problems.is_empty() {
             let text = if self.roles.is_empty() {
-                format!("The A2L file has no unit of {} to take", self.path)
+                format!(
+                    "The A2L file has no unit or limits of {} to take",
+                    self.path
+                )
             } else {
                 format!("The A2L file has no axis of {}", self.path)
             };
@@ -253,7 +256,7 @@ impl Transfer {
             }
             // Without the firmware nobody knows that it is the same map.
             None => {
-                self.converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
+                self.taken = take(&self.ecu, &self.path, &facts);
             }
         }
         Ok(wanted)
@@ -285,6 +288,13 @@ impl Record {
                 )
             })
     }
+}
+
+/// Takes the conversion and the limits of the values. `false` if there is
+/// nothing to take.
+fn take(ecu: &str, path: &str, facts: &Facts) -> bool {
+    let conversion = from_a2l::take_array_conversion(ecu, path, facts);
+    from_a2l::take_array_limits(ecu, path, facts) || conversion
 }
 
 /// The structures around an array, from the inside.
@@ -384,6 +394,12 @@ mod tests {
         let speed = conversion("cal_torque_map.speed_rpm").unwrap().unwrap();
         assert!(speed.is_identity() && speed.unit == "rpm");
         assert_eq!(conversion(array).unwrap().unwrap().factor, 0.1);
+        let range = limits::of_path("demo_ecu", array).unwrap().unwrap();
+        assert_eq!((range.min, range.max), (Some(0.0), Some(2000.0)));
+        assert_eq!(
+            limits::of_path("demo_ecu", "cal_torque_map.speed_rpm"),
+            None
+        );
         assert_eq!(conversion("cal_torque_map.load_pct"), None);
 
         // Another member of the structure is not the map.
@@ -447,7 +463,7 @@ mod tests {
              /begin AXIS_DESCR FIX_AXIS in_N tenth 8 0 9 FIX_AXIS_PAR_DIST 5 10 8\n\
              /end AXIS_DESCR /end CHARACTERISTIC\n"
                 .into(),
-            map("cal_injector_trim", "VAL_BLK", &[]),
+            map("cal_injector_trim", "VAL_BLK", &[]).replace("0 9", "0 0"),
             map("gear_table", "VAL_BLK", &[]).replace("NO_COMPU_METHOD", "tenth"),
         ]
         .concat();
