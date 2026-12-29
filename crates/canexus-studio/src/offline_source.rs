@@ -1698,6 +1698,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.timing.note_gap();
                 self.transfers.note_gap();
                 self.uds.note_gap();
+                self.window.note_gap(frame.observed.id.sequence);
             }
             let recorded = Observed {
                 id,
@@ -1805,6 +1806,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             error: self.error.clone(),
             time_origins: self.time_origins.clone(),
             original_provenance: self.window.provenances().clone(),
+            replay_order: self.window.order(),
             bus_event_correlations: Arc::clone(&self.bus_event_correlations),
             bus_events: self.bus_events.clone(),
             transfers: self.transfers.log().clone(),
@@ -2574,6 +2576,10 @@ pub(super) mod tests {
         let row = &timing.rows[0];
         assert_eq!(row.observations, 4);
         assert_eq!(row.discontinuities, 1);
+        let after = snapshot.rows[2].id.sequence;
+        let gaps = snapshot.replay_order.gaps.iter().copied();
+        assert_eq!(gaps.collect::<Vec<_>>(), [after]);
+        assert!(snapshot.replay_order.renumbered);
         let last = snapshot.rows.last().unwrap().id;
         assert_ne!(last.sequence, 0);
         assert_eq!(row.newest, Some(last), "as shown in the Trace");
@@ -2586,6 +2592,7 @@ pub(super) mod tests {
             .original_provenance
             .get(&(first.id, first.channel))
             .is_none());
+        assert!(empty.replay_order.gaps.is_empty());
     }
 
     #[test]

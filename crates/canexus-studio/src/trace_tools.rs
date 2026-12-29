@@ -128,6 +128,14 @@ impl Selection {
         self.keys.is_empty()
     }
 
+    /// Numbers of the first and the last selected frame, if there are two.
+    /// A row of the other mode stands for all frames of its message.
+    pub(crate) fn span(&self) -> Option<(u64, u64)> {
+        let chronological = self.mode == Some(TraceMode::Chronological);
+        let ends = self.keys.first().copied().zip(self.keys.last().copied());
+        ends.filter(|(first, last)| chronological && first < last)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.keys.clear();
         self.anchor = None;
@@ -1134,8 +1142,10 @@ mod tests {
         selection.sync_mode(TraceMode::Chronological);
         selection.click(2, ClickKind::Plain, &rows);
         assert_eq!(selection.len(), 1);
+        assert_eq!(selection.span(), None);
         selection.click(5, ClickKind::Range, &rows);
         assert_eq!(selection.len(), 4, "2..=5");
+        assert_eq!(selection.span(), Some((2, 5)));
         selection.click(3, ClickKind::Toggle, &rows);
         assert!(!selection.contains(3) && selection.contains(4));
         // A range from the new anchor (3) back to 1.

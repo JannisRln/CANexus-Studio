@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-032 — Message timing of a section of the Trace (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
+- Changed: Bus Statistics can show the timing of all messages [between two selected frames](DEV-032-message-timing.md#a-section-of-the-trace-2026-12-29) of the Trace. With the periods since the start and of the last 10 or 60 seconds, this covers the windowed measurements of REQ-TRACE-041 in code.
+- Evidence (Linux, local): Clippy; 3789 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): two sections during a measurement with counts that match their length, another timeout, the section after Stop, back to the measurement. Not checked in the running app: a replay, a section on disk (both only by tests), DBC messages with a cycle time in a section; real hardware, native Windows use.
+
 ## DEV-032 — Kept favorites of the CANopen object list (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
