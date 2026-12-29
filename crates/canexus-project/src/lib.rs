@@ -10,6 +10,7 @@
 mod channel_map;
 pub mod channel_ref;
 pub mod computed_definition;
+mod conflicts;
 pub mod contract;
 mod dbc_folder;
 mod definition;
@@ -62,6 +63,7 @@ pub use channel_map::{
     MAP_SCHEMA_VERSION, MAX_BACKEND_LEN, MAX_DEVICE_ID_LEN, MAX_MAPPED_PROJECTS,
     MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
 };
+pub use conflicts::{ConflictChoices, FileConflict, Keep};
 pub use definition::{
     insert_reference, ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition,
     ResourceKind, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND,

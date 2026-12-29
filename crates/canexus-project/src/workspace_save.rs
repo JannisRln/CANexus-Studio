@@ -12,9 +12,12 @@ use crate::page_storage::{edited_text, insert_sorted, parse_edit, writer_lock, P
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
-    ChannelDefinition, LoadError, LoadedProject, ProjectDbcConfiguration, WorkspaceDefinition,
-    MAX_PROJECT_FILE_BYTES,
+    ChannelDefinition, ConflictChoices, FileConflict, LoadError, LoadedProject,
+    ProjectDbcConfiguration, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
+
+/// Most conflicts that the text of an error names.
+const MAX_LISTED: usize = 4;
 
 /// Whether the save changed the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +31,9 @@ pub enum WorkspaceSaveOutcome {
 pub enum WorkspaceSaveError {
     Load(LoadError),
     Conflict,
+    /// Values changed differently here and on disk. Nothing was written. Save
+    /// again with a decision for each one.
+    Conflicts(Vec<FileConflict>),
     Edit(String),
     Io(io::Error),
 }
@@ -37,6 +43,16 @@ impl fmt::Display for WorkspaceSaveError {
         match self {
             Self::Load(error) => write!(f, "{error}"),
             Self::Conflict => f.write_str("project changed on disk; reload before saving"),
+            Self::Conflicts(conflicts) => {
+                f.write_str("changed here and on disk: ")?;
+                for (index, conflict) in conflicts.iter().take(MAX_LISTED).enumerate() {
+                    write!(f, "{}{conflict}", if index == 0 { "" } else { ", " })?;
+                }
+                if conflicts.len() > MAX_LISTED {
+                    write!(f, " and {} more", conflicts.len() - MAX_LISTED)?;
+                }
+                Ok(())
+            }
             Self::Edit(message) => write!(f, "cannot edit project configuration: {message}"),
             Self::Io(error) => write!(f, "cannot save project configuration: {error}"),
         }
@@ -220,6 +236,18 @@ impl WorkspaceEdit {
             path: self.path.clone(),
             baseline: self.original.clone(),
         }
+    }
+
+    /// Sets the decisions for conflicts that a save or [`Self::check`] listed.
+    /// They are used up by the next successful save.
+    pub fn resolve(&mut self, choices: ConflictChoices) {
+        self.pages.resolve(choices);
+    }
+
+    /// Checks the pages of a draft against the files on disk, without writing.
+    pub fn check(&self, draft: &ProjectSaveDraft) -> Result<(), WorkspaceSaveError> {
+        self.pages
+            .preflight_locked(&self.path, draft.workspace.as_ref())
     }
 
     /// The page files this session has read or written last.

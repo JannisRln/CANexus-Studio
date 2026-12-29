@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use crate::conflicts::Resolver;
 use crate::contract::Contract;
+use crate::Keep;
 
 /// Encodes a widget configuration for storage in a page file.
 ///
@@ -22,13 +24,14 @@ pub fn encode<T: Serialize>(value: &T) -> Result<String, String> {
 /// Combines independent settings of two edits of the same configuration. An
 /// empty configuration has no settings. Lists are never combined.
 ///
-/// Returns `None` if one of the texts is not a JSON object, and otherwise the
-/// combined text or the path of the first setting changed on both sides.
+/// The resolver decides for settings changed on both sides. Returns `None` if
+/// one of the texts is not a JSON object.
 pub(crate) fn merge(
+    resolver: &mut Resolver<'_>,
     original: &str,
     desired: &str,
     external: &str,
-) -> Option<Result<String, String>> {
+) -> Option<String> {
     let parse = |text| {
         if str::is_empty(text) {
             return Some(Node::Object(Vec::new()));
@@ -38,12 +41,14 @@ pub(crate) fn merge(
             .filter(|node| matches!(node, Node::Object(_)))
     };
     let (original, desired, external) = (parse(original)?, parse(desired)?, parse(external)?);
-    Some(
-        merge_node(Some(&original), Some(&desired), Some(&external), "").map(|node| {
-            let node = node.unwrap_or(Node::Object(Vec::new()));
-            write(&node)
-        }),
-    )
+    let node = merge_node(
+        resolver,
+        Some(&original),
+        Some(&desired),
+        Some(&external),
+        "configuration",
+    );
+    Some(write(&node.unwrap_or(Node::Object(Vec::new()))))
 }
 
 /// JSON value that borrows the original spelling of its keys and scalars.
@@ -224,21 +229,32 @@ fn write_inline(out: &mut String, node: &Node<'_>) {
 }
 
 fn merge_node<'a>(
+    resolver: &mut Resolver<'_>,
     original: Option<&Node<'a>>,
     desired: Option<&Node<'a>>,
     external: Option<&Node<'a>>,
     path: &str,
-) -> Result<Option<Node<'a>>, String> {
+) -> Option<Node<'a>> {
     if desired == original || desired == external {
-        return Ok(external.cloned());
+        return external.cloned();
     }
     if external == original {
-        return Ok(desired.cloned());
+        return desired.cloned();
     }
     let (Some(Node::Object(a)), Some(Node::Object(b)), Some(Node::Object(c))) =
         (original, desired, external)
     else {
-        return Err(path.to_owned());
+        let text = |node: Option<&Node<'a>>| {
+            node.map(|node| {
+                let mut text = String::new();
+                write_inline(&mut text, node);
+                text
+            })
+        };
+        return match resolver.pick(path, text(desired), text(external)) {
+            Keep::Mine => desired.cloned(),
+            Keep::Disk => external.cloned(),
+        };
     };
     let get = |fields: &[(&'a str, Node<'a>)], name: &str| {
         fields
@@ -266,16 +282,17 @@ fn merge_node<'a>(
             format!("{path}.{}", name.trim_matches('"'))
         };
         let merged = merge_node(
+            resolver,
             get(a, name).as_ref(),
             get(b, name).as_ref(),
             get(c, name).as_ref(),
             &path,
-        )?;
+        );
         if let Some(value) = merged {
             fields.push((name, value));
         }
     }
-    Ok(Some(Node::Object(fields)))
+    Some(Node::Object(fields))
 }
 
 /// Personal settings that differ from the default, by path. A value is JSON;
@@ -552,6 +569,16 @@ mod tests {
     #[test]
     fn independent_settings_merge_and_the_same_setting_does_not() {
         let base = r#"{"a":1,"v":{"x":1.50,"y":2},"list":[1,2]}"#;
+        let choices = crate::ConflictChoices::default();
+        // The combined text, or the settings changed on both sides.
+        let merge = |a: &str, b: &str, c: &str| {
+            let mut resolver = Resolver::new(&choices);
+            let merged = merge(&mut resolver, a, b, c)?;
+            Some(match resolver.finish() {
+                Ok(()) => Ok(merged),
+                Err(error) => Err(error.to_string()),
+            })
+        };
         let run = |b, c| merge(base, b, c).unwrap();
         assert_eq!(
             run(
@@ -560,20 +587,13 @@ mod tests {
             ),
             Ok(lines(r#"{"a":1,"new":0,"v":{"x":9,"y":3,"z":4}}"#))
         );
-        assert_eq!(
-            run(
-                r#"{"a":1,"v":{"x":7,"y":2},"list":[1,2]}"#,
-                r#"{"a":1,"v":{"x":8,"y":2},"list":[1,2]}"#
-            ),
-            Err("v.x".into())
-        );
-        assert_eq!(
-            run(
-                r#"{"a":1,"v":{"x":1.50,"y":2},"list":[1]}"#,
-                r#"{"a":1,"v":{"x":1.50,"y":2},"list":[1,2,3]}"#
-            ),
-            Err("list".into())
-        );
+        let both = run(
+            r#"{"a":1,"v":{"x":7,"y":2},"list":[1]}"#,
+            r#"{"a":1,"v":{"x":8,"y":2},"list":[1,2,3]}"#,
+        )
+        .unwrap_err();
+        assert!(both.contains("configuration.v.x, "), "{both}");
+        assert!(both.ends_with("configuration.list"), "{both}");
         assert_eq!(
             merge("", r#"{"a":1}"#, r#"{"b":2}"#).unwrap(),
             Ok(lines(r#"{"b":2,"a":1}"#))

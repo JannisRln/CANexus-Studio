@@ -20,11 +20,11 @@ use std::{
 use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
-    valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    DiagnosticCode, FileRevision, LoadedProject, ManifestWatch, PersonalView,
-    ProjectDbcConfiguration, ProjectFileChange, ProjectFileOutcome, ProjectFilesWatch,
-    ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind,
-    ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind,
+    ConflictChoices, Diagnostic, DiagnosticCode, FileRevision, LoadedProject, ManifestWatch,
+    PersonalView, ProjectDbcConfiguration, ProjectFileChange, ProjectFileOutcome,
+    ProjectFilesWatch, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange,
+    ResourceKind, ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
     WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
@@ -40,6 +40,7 @@ use eframe::egui;
 use canexus_project::load;
 
 mod channels;
+mod conflicts;
 mod database;
 mod disk_changes;
 mod problems;
@@ -454,6 +455,10 @@ pub struct ProjectUi {
     workspace_merge: Option<WorkspaceMerge>,
     retry_workspace: Option<Option<WorkspaceDefinition>>,
     save_files: Vec<ProjectFileOutcome>,
+    /// Asks what to keep of values that were also changed on disk.
+    conflicts: Option<conflicts::ConflictDialog>,
+    /// Decisions of the save that is being repeated.
+    conflict_choices: ConflictChoices,
     workspace_merge_pending: bool,
     save_recovery_required: bool,
     save_reload_required: bool,
@@ -550,6 +555,8 @@ impl ProjectUi {
             workspace_merge: None,
             retry_workspace: None,
             save_files: Vec::new(),
+            conflicts: None,
+            conflict_choices: ConflictChoices::default(),
             workspace_merge_pending: false,
             save_recovery_required: false,
             save_reload_required: false,
@@ -1135,6 +1142,12 @@ impl ProjectUi {
         self.manifest_changed = Ok(false);
     }
 
+    /// Forgets the question of a save of another project.
+    fn clear_conflicts(&mut self) {
+        self.conflicts = None;
+        self.conflict_choices = ConflictChoices::default();
+    }
+
     /// Takes the pages and objects of the open project as the state to which
     /// the files on disk are compared. Call it after opening and after a save.
     fn set_files_baseline(&mut self) {
@@ -1445,8 +1458,14 @@ impl ProjectUi {
         if let Some(reason) = self.save_unavailable() {
             return Err(reason);
         }
-        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| edit.clone());
+        let choices = self.conflict_choices.clone();
+        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| {
+            let mut edit = edit.clone();
+            edit.resolve(choices.clone());
+            edit
+        });
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        editor.resolve(choices);
         let draft = ProjectSaveDraft {
             workspace: self.retry_workspace.clone().unwrap_or(model),
             channels: self
@@ -1461,11 +1480,18 @@ impl ProjectUi {
             .spawn(move || {
                 // Detect symbol conflicts before publishing even the manifest.
                 // The second check at publication handles intervening edits.
-                let result = symbols
-                    .as_ref()
-                    .map(ObjectEdit::preview)
-                    .transpose()
-                    .and_then(|_| editor.save_project(&draft));
+                let objects = symbols.as_ref().map(ObjectEdit::preview).transpose();
+                let result = match objects {
+                    Ok(_) => editor.save_project(&draft),
+                    // Ask for the pages in the same question.
+                    Err(WorkspaceSaveError::Conflicts(mut found)) => {
+                        if let Err(WorkspaceSaveError::Conflicts(pages)) = editor.check(&draft) {
+                            found.extend(pages);
+                        }
+                        Err(WorkspaceSaveError::Conflicts(found))
+                    }
+                    Err(error) => Err(error),
+                };
                 let published = if result.as_ref().is_ok_and(ProjectSaveReport::is_complete) {
                     symbols.map(|mut edit| {
                         let status = edit.save();
@@ -1774,6 +1800,25 @@ impl ProjectUi {
         self.workspace_merge_pending = false;
     }
 
+    /// Asks what to keep if the last save found values that were also changed
+    /// on disk, and saves again with the decisions.
+    pub(crate) fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.conflicts.take() else {
+            return;
+        };
+        match dialog.show(ctx) {
+            conflicts::Decision::Open => self.conflicts = Some(dialog),
+            conflicts::Decision::Cancel => self.conflict_choices = ConflictChoices::default(),
+            conflicts::Decision::Save => {
+                dialog.decide(&mut self.conflict_choices);
+                if let Err(error) = self.request_project_save(dialog.workspace) {
+                    self.save_status = StatusKind::Error;
+                    self.workspace_message = Some(format!("Unable to save project: {error}"));
+                }
+            }
+        }
+    }
+
     fn poll_workspace_save(&mut self) {
         let Some(receiver) = &self.workspace_save else {
             return;
@@ -1784,6 +1829,12 @@ impl ProjectUi {
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.workspace_save = None;
+        if !matches!(
+            &result,
+            Some((_, _, Err(WorkspaceSaveError::Conflicts(_)), _))
+        ) {
+            self.conflict_choices = ConflictChoices::default();
+        }
         self.workspace_message = Some(match result {
             Some((editor, submitted, Ok(report), symbols)) => {
                 if let Some(channels) = submitted.channels {
@@ -1874,6 +1925,19 @@ impl ProjectUi {
                 self.set_manifest_baseline(&editor);
                 self.workspace_edit = Some(editor);
                 self.set_files_baseline();
+                message
+            }
+            Some((editor, submitted, Err(WorkspaceSaveError::Conflicts(found)), _)) => {
+                self.workspace_edit = Some(editor);
+                self.save_status = StatusKind::Warning;
+                let message = match found.len() {
+                    1 => "Project not saved: 1 value was changed here and on disk".into(),
+                    count => {
+                        format!("Project not saved: {count} values were changed here and on disk")
+                    }
+                };
+                let dialog = conflicts::ConflictDialog::new(found, submitted.workspace);
+                self.conflicts = Some(dialog);
                 message
             }
             Some((editor, submitted, Err(error), _)) => {
@@ -2063,6 +2127,7 @@ impl ProjectUi {
             self.dbc_message = None;
             self.saved_dbcs = None;
             self.retry_workspace = None;
+            self.clear_conflicts();
             self.save_files.clear();
             self.workspace_message = None;
             self.workspace_merge = None;
@@ -2114,6 +2179,7 @@ impl ProjectUi {
                     self.workspace_edit = Some(editor);
                     self.script_draft = None;
                     self.retry_workspace = None;
+                    self.clear_conflicts();
                     self.save_files.clear();
                     self.workspace_message = warning;
                     self.navigation = navigation;

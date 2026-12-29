@@ -2,6 +2,7 @@
 //! Only explicit saves publish files. Nothing here opens a device or runs user code.
 use crate::{
     computed_definition::{ComputedDefinition, MAX_COMPUTED},
+    conflicts::Resolver,
     discovery::{Discovery, Kind},
     page_storage::{
         directory, edited_text, invalid, merge_value, parse_edit, patch_table, publish_text,
@@ -9,8 +10,8 @@ use crate::{
     },
     read_project_text,
     trigger_definition::{TriggerDefinition, MAX_TRIGGERS},
-    valid_page_name, LoadError, ProjectDefinition, ProjectFileAction, ProjectFileOutcome,
-    ProjectInstance, WorkspaceSaveError, MAX_PROJECT_FILE_BYTES,
+    valid_page_name, ConflictChoices, Keep, LoadError, ProjectDefinition, ProjectFileAction,
+    ProjectFileOutcome, ProjectInstance, WorkspaceSaveError, MAX_PROJECT_FILE_BYTES,
 };
 use crate::{ResourceKind, MAX_RESOURCES_PER_KIND};
 use std::{
@@ -251,13 +252,28 @@ fn edit(e: impl std::fmt::Display) -> Error {
 }
 
 /// Apply only the changed fields to the latest disk document.
-fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
+fn merge(
+    base: &str,
+    draft: &Table,
+    disk: &str,
+    resolver: &mut Resolver<'_>,
+) -> Result<String, Error> {
     let original = Value::Table(parse(base).map_err(edit)?);
     let current = Value::Table(parse(disk).map_err(edit)?);
     let desired = Value::Table(draft.clone());
-    let Some(Value::Table(after)) =
-        merge_value(Some(&original), Some(&desired), Some(&current), "object").map_err(edit)?
-    else {
+    let open = resolver.open();
+    let merged = merge_value(
+        resolver,
+        Some(&original),
+        Some(&desired),
+        Some(&current),
+        "",
+    );
+    if resolver.open() != open {
+        // Not all decided: the result is not used.
+        return Ok(disk.into());
+    }
+    let Some(Value::Table(after)) = merged else {
         return Err(Error::Conflict);
     };
     let Value::Table(before) = current else {
@@ -333,6 +349,8 @@ pub struct ObjectEdit {
     drafts: BTreeMap<ObjectId, Option<Table>>,
     personal: bool,
     outcomes: Vec<ProjectFileOutcome>,
+    /// Decisions for the conflicts of the next save.
+    choices: ConflictChoices,
 }
 
 impl ObjectEdit {
@@ -346,6 +364,7 @@ impl ObjectEdit {
             drafts: BTreeMap::new(),
             personal: false,
             outcomes: vec![],
+            choices: ConflictChoices::default(),
         })
     }
 
@@ -361,6 +380,7 @@ impl ObjectEdit {
             drafts: BTreeMap::new(),
             personal: false,
             outcomes: vec![],
+            choices: ConflictChoices::default(),
         }
     }
 
@@ -406,6 +426,7 @@ impl ObjectEdit {
             drafts: BTreeMap::new(),
             personal: true,
             outcomes: vec![],
+            choices: ConflictChoices::default(),
         })
     }
     pub fn baseline(&self) -> &Catalog {
@@ -464,6 +485,12 @@ impl ObjectEdit {
         target.stage(id.clone(), Some(table))
     }
 
+    /// Sets the decisions for conflicts that [`Self::preview`] or a save
+    /// listed. They are used up by the next successful save.
+    pub fn resolve(&mut self, choices: ConflictChoices) {
+        self.choices = choices;
+    }
+
     /// Re-read disk and return a validated view incorporating all pending
     /// drafts. Neither the baseline nor any files change on preview.
     pub fn preview(&self) -> Result<Catalog, Error> {
@@ -497,15 +524,21 @@ impl ObjectEdit {
         shared: Option<&Catalog>,
     ) -> Result<Catalog, Error> {
         let mut next = disk.clone();
+        let mut resolver = Resolver::new(&self.choices);
         for (id, draft) in &self.drafts {
             let old = self.baseline.0.get(id);
             let current = disk.0.get(id);
+            let root = current.or(old).map_or_else(
+                || self.discovery.roots(id.0)[0].clone(),
+                |file| file.root.clone(),
+            );
+            resolver.path = format!("{root}/{}.toml", id.1);
             match (old, current, draft) {
                 (None, None, Some(table)) => {
                     next.0.insert(
                         id.clone(),
                         Fragment {
-                            root: self.discovery.roots(id.0)[0].clone(),
+                            root,
                             text: render(table)?.to_string(),
                         },
                     );
@@ -514,17 +547,36 @@ impl ObjectEdit {
                     next.0.insert(
                         id.clone(),
                         Fragment {
-                            root: file.root.clone(),
-                            text: merge(&base.text, table, &file.text)?,
+                            root,
+                            text: merge(&base.text, table, &file.text, &mut resolver)?,
                         },
                     );
                 }
                 (_, _, None) if old == current || current.is_none() => {
                     next.0.remove(id);
                 }
-                _ => return Err(Error::Conflict),
+                // Deleted on one side and changed on the other one, or added on
+                // both: the file as a whole.
+                _ => {
+                    let mine = draft.as_ref().map(render).transpose()?;
+                    let mine = mine.map(|document| document.to_string());
+                    let disk = current.map(|file| file.text.clone());
+                    if mine.is_some() && mine == disk {
+                        continue;
+                    }
+                    match (resolver.pick("", mine.clone(), disk), mine) {
+                        (Keep::Disk, _) => {}
+                        (Keep::Mine, None) => {
+                            next.0.remove(id);
+                        }
+                        (Keep::Mine, Some(text)) => {
+                            next.0.insert(id.clone(), Fragment { root, text });
+                        }
+                    }
+                }
             }
         }
+        resolver.finish()?;
         next.validate(&self.project, shared, definition)?;
         Ok(next)
     }
@@ -587,6 +639,7 @@ impl ObjectEdit {
             }
         }
         self.baseline = next;
+        self.choices = ConflictChoices::default();
         Ok(())
     }
 }
@@ -681,7 +734,13 @@ mod tests {
         // Fields of the format itself are not sorted.
         draft.insert("a_field".into(), Value::Integer(1));
         assert_eq!(
-            merge(base, &draft, base).unwrap(),
+            merge(
+                base,
+                &draft,
+                base,
+                &mut Resolver::new(&ConflictChoices::default())
+            )
+            .unwrap(),
             concat!(
                 "id = \"ecu\"\nbitrate = 1\na_field = 1\n\n",
                 "[metadata.b] # keep\nmin = 1\n\n[metadata.d]\nmin = 2\n\n",
@@ -703,7 +762,13 @@ mod tests {
         assert!(first.contains("values = [\n    [1, 2],\n    [3, 4],\n]\n"));
         assert!(first.contains("values = [\n    [\n        [1],\n        [2],\n    ],\n]\n"));
         assert_eq!(parse(&first).unwrap(), table(4));
-        let changed = merge(&first, &table(5), &first).unwrap();
+        let changed = merge(
+            &first,
+            &table(5),
+            &first,
+            &mut Resolver::new(&ConflictChoices::default()),
+        )
+        .unwrap();
         let different = first
             .lines()
             .zip(changed.lines())

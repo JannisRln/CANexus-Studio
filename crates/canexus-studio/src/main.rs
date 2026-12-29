@@ -7414,6 +7414,7 @@ impl App {
         project_pages::limits::apply(&mut self.project);
         project_pages::parameter_sets::apply(&mut self.project);
         project_pages::measurement_lists::dialogs(ctx);
+        self.project.conflict_dialog(ctx);
         project_pages::measurement_lists::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,

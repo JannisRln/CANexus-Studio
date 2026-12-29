@@ -3,7 +3,7 @@ use canexus_project::{
     discovery::Kind,
     load,
     objects::{ObjectEdit, ObjectId},
-    WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
+    ConflictChoices, Keep, WorkspaceDefinition, WorkspaceEdit, WorkspacePage, WorkspaceSaveError,
 };
 use std::{
     fs,
@@ -274,10 +274,29 @@ fn multiple_roots_preserve_origin_comments_and_dirty_conflicts() {
     draft.insert("name".into(), "C".into());
     session.stage(key.clone(), Some(draft)).unwrap();
     fs::write(&path, text).unwrap();
-    assert!(session.save().is_err());
-    fs::remove_file(path).unwrap();
-    assert!(session.save().is_err());
+    let conflicts = |session: &mut ObjectEdit| match session.save().unwrap_err() {
+        WorkspaceSaveError::Conflicts(conflicts) => conflicts,
+        error => panic!("{error}"),
+    };
+    let found = conflicts(&mut session);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "old/motor.toml");
+    assert_eq!(found[0].field, "name");
+    assert_eq!(found[0].disk.as_deref(), Some("\"A\""));
+    fs::remove_file(&path).unwrap();
+    let found = conflicts(&mut session);
+    assert_eq!((found[0].field.as_str(), &found[0].disk), ("", &None));
     assert!(session.drafts().contains_key(&key));
+    for (keep, exists) in [(Keep::Disk, false), (Keep::Mine, true)] {
+        let mut session = session.clone();
+        let mut choices = ConflictChoices::default();
+        choices.choose(found[0].clone(), keep);
+        session.resolve(choices);
+        session.save().unwrap();
+        assert!(session.drafts().is_empty());
+        assert_eq!(path.exists(), exists);
+        assert_eq!(session.baseline().files().contains_key(&key), exists);
+    }
     WorkspaceEdit::open(&manifest)
         .unwrap()
         .save(Some(&page("main", "First")))
