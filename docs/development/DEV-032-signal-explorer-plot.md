@@ -42,7 +42,9 @@ REQ-SIG-004 (favorites), REQ-SIG-012; [DEV-DEC-157](DECISIONS.md). The star of a
 
 The favorite variables of the Symbol Explorer are kept in the same way (`symbol-favorites`), up to 1000 per project and by the name the list shows, so they stay with a new build of the firmware. All Symbol Explorers of a project share them. If several source files define a variable of that name, all of them are listed. A name that the firmware does not have now is kept, but not listed. Code: `symbol_favorites.rs`.
 
-Not included: the favorites of the CANopen object list, which still last only until another description is loaded; favorite messages.
+The favorite objects of a CANopen device are kept the same way (`canopen-favorites`), up to 1000 per project, by channel name, node and object address. They stay with a new description of the device. The favorites of a description that is not assigned to a device last until another one is loaded. Code: `canopen_description/favorites.rs`.
+
+Not included: favorite messages.
 
 The Numeric Display and the Calibration Table show their signals in the order of the project. Before, the order after opening a project depended on which file was loaded first.
 

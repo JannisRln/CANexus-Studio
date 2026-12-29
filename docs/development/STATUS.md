@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-032 — Kept favorites of the CANopen object list (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
+- Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
+- Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
+
 ## DEV-029 / DEV-032 — Kept favorites of the Symbol Explorer (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.
