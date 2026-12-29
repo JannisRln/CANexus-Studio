@@ -1,6 +1,6 @@
-//! Allowed range and conversion of calibration parameters (REQ-CAL-011).
+//! Allowed range, conversion and texts of ECU variables (REQ-CAL-011).
 //!
-//! Both belong to the project (`canexus/metadata`) and apply as soon as
+//! They belong to the project (`canexus/metadata`) and apply as soon as
 //! they are entered; Save Project publishes them. [`super::measure`] reads
 //! them once per frame, the widgets ask for changes, and the host stages
 //! those. Whoever writes a value asks [`refusal`] right before sending.
@@ -15,6 +15,7 @@ use canexus_project::{
     discovery::Kind,
     objects::ObjectId,
     xcp_conversions::{self, Conversion, ConversionTable},
+    xcp_labels::{self, LabelTable, Labels},
     xcp_limits::{self, LimitTable, Limits, Unreadable},
 };
 
@@ -23,6 +24,15 @@ use crate::project_ui::ProjectUi;
 enum Change {
     Limits(Limits),
     Conversion(Conversion),
+    Texts(Labels),
+}
+
+/// How the stored value of a variable is shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Meaning {
+    pub(super) conversion: Option<Conversion>,
+    /// Texts of the project; they replace the names of the firmware.
+    pub(super) texts: Option<Labels>,
 }
 
 #[derive(Default)]
@@ -31,6 +41,7 @@ struct State {
     source: Vec<(ObjectId, String)>,
     table: LimitTable,
     conversions: ConversionTable,
+    texts: LabelTable,
     /// ECU, qualified path and the new state.
     requests: Vec<(String, String, Change)>,
     /// Parameter whose last change was refused, and why.
@@ -67,6 +78,10 @@ pub(super) fn update(project: &ProjectUi) {
                 .symbol_catalog()
                 .map(ConversionTable::read)
                 .unwrap_or_default();
+            state.texts = project
+                .symbol_catalog()
+                .map(LabelTable::read)
+                .unwrap_or_default();
         }
     });
 }
@@ -90,9 +105,33 @@ pub(super) fn converted_inside(ecu: &str, path: &str) -> bool {
     STATE.with_borrow(|state| state.conversions.inside(ecu, path))
 }
 
-/// Path of the entry with the conversion of `path`, or where a new one goes.
-pub(super) fn conversion_place(ecu: &str, path: &str) -> String {
-    STATE.with_borrow(|state| state.conversions.place(ecu, path).to_owned())
+/// Path of the entry with the conversion or texts of `path`, or where new ones
+/// go.
+pub(super) fn meaning_place(ecu: &str, path: &str) -> String {
+    STATE.with_borrow(|state| {
+        let place = state.conversions.place(ecu, path);
+        let texts = state.texts.place(ecu, path).unwrap_or_default();
+        // Both contain `path` or arrays it is in: the longer is the nearer.
+        let nearest = if texts.len() > place.len() {
+            texts
+        } else {
+            place
+        };
+        nearest.to_owned()
+    })
+}
+
+/// Texts of the values of a variable; `Err` if the stored ones cannot be used.
+pub(super) fn texts_of_path(ecu: &str, path: &str) -> Option<Result<Labels, Unreadable>> {
+    STATE.with_borrow(|state| Some(state.texts.of(ecu, path)?.cloned()))
+}
+
+/// Usable conversion and texts of a variable.
+pub(super) fn meaning_of_path(ecu: &str, path: &str) -> Meaning {
+    Meaning {
+        conversion: conversion_of_path(ecu, path).and_then(Result::ok),
+        texts: texts_of_path(ecu, path).and_then(Result::ok),
+    }
 }
 
 /// Conversion of a parameter; `Err` if the stored one cannot be used.
@@ -115,6 +154,11 @@ pub(crate) fn request(ecu: &str, path: &str, limits: Limits) {
 /// Asks the host to change the conversion of a parameter.
 pub(crate) fn request_conversion(ecu: &str, path: &str, conversion: Conversion) {
     push(ecu, path, Change::Conversion(conversion));
+}
+
+/// Asks the host to change the texts of a variable.
+pub(super) fn request_texts(ecu: &str, path: &str, texts: Labels) {
+    push(ecu, path, Change::Texts(texts));
 }
 
 fn push(ecu: &str, path: &str, change: Change) {
@@ -141,6 +185,7 @@ pub(crate) fn apply(project: &mut ProjectUi) {
                 Change::Conversion(conversion) => {
                     xcp_conversions::with_conversion(catalog, &ecu, &path, &conversion)
                 }
+                Change::Texts(texts) => xcp_labels::with_labels(catalog, &ecu, &path, &texts),
             }
             .map_err(str::to_owned)
             .and_then(|change| {
@@ -331,6 +376,7 @@ pub(crate) fn set_for_test(entries: &str, ecu: &str) {
     STATE.with_borrow_mut(|state| {
         state.table = LimitTable::read(catalog);
         state.conversions = ConversionTable::read(catalog);
+        state.texts = LabelTable::read(catalog);
     });
 }
 

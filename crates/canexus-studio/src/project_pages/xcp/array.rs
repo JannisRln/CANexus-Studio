@@ -644,7 +644,7 @@ impl ArrayView {
         });
         if let (true, Some(ecu)) = (info.is_some_and(|info| !info.raw()), &key.ecu) {
             ui.separator();
-            if ds::button(ui, ButtonKind::Quiet, "Unit and conversion…", true).clicked() {
+            if ds::button(ui, ButtonKind::Quiet, "Unit, conversion, texts…", true).clicked() {
                 conversion_dialog::open(ecu, &key.label(), None);
                 ui.close();
             }

@@ -3718,6 +3718,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         }))
         .unwrap();
         let meta = resolve_binding(&[], &binding).unwrap();
+        let binding_key = meta.key.as_xcp().unwrap().clone();
         let acquisition = Arc::new(XcpAcquisition::new(
             7,
             Arc::from([XcpSignalDescriptor {
@@ -3921,6 +3922,38 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                 numeric_rows(state, &keys, Some(2))[0].freshness,
                 Freshness::Unavailable
             );
+        });
+        // The next measurement brings the texts the project has then.
+        let changed = Arc::new(XcpAcquisition::new(
+            8,
+            Arc::from([XcpSignalDescriptor {
+                key: binding_key,
+                unit: "rpm".into(),
+                labels: vec![canexus_core::dbc::import::DbcValueEntry {
+                    raw: 2,
+                    label: "Ready to start".into(),
+                }],
+            }]),
+        ));
+        changed.activate();
+        feed.submit_xcp(XcpBatch {
+            acquisition: Arc::clone(&changed),
+            samples: vec![(
+                0,
+                MeasurementObservation {
+                    reading: MeasurementReading::Valid {
+                        raw: Some(MeasurementScalar::Unsigned(2)),
+                        physical: MeasurementScalar::Float(2.0),
+                    },
+                    ..observation
+                },
+            )],
+            dropped: 0,
+        });
+        wait_for(&mut || {
+            workspace.hub.as_ref().unwrap().with_state(|state| {
+                numeric_rows(state, &keys, Some(0))[0].value == "2 (Ready to start)"
+            })
         });
     }
 

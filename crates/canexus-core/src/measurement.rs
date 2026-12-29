@@ -219,7 +219,8 @@ impl MeasurementScalar {
         match self {
             Self::Signed(value) => Some(value),
             Self::Unsigned(value) => i64::try_from(value).ok(),
-            Self::Float(_) | Self::Float32Bits(_) | Self::Float64Bits(_) | Self::Bool(_) => None,
+            Self::Bool(value) => Some(value.into()),
+            Self::Float(_) | Self::Float32Bits(_) | Self::Float64Bits(_) => None,
         }
     }
 }
@@ -668,6 +669,7 @@ mod tests {
         assert_eq!(reading.raw(), Some(MeasurementScalar::Unsigned(u64::MAX)));
         assert_eq!(reading.physical(), Some(MeasurementScalar::Float(12.5)));
         assert_eq!(reading.raw().unwrap().integer_key(), None);
+        assert_eq!(MeasurementScalar::Bool(true).integer_key(), Some(1));
 
         let mut foreign = key.clone();
         foreign.source.data_generation += 1;

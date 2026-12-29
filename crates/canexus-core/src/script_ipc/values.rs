@@ -66,10 +66,7 @@ pub(super) fn scalar(value: MeasurementScalar) -> Value {
 }
 
 fn label(descriptor: &XcpSignalDescriptor, raw: MeasurementScalar) -> Option<&str> {
-    let raw = match raw {
-        MeasurementScalar::Bool(value) => i64::from(value),
-        raw => raw.integer_key()?,
-    };
+    let raw = raw.integer_key()?;
     let labels = &descriptor.labels;
     let index = labels.binary_search_by_key(&raw, |entry| entry.raw).ok()?;
     Some(&labels[index].label)

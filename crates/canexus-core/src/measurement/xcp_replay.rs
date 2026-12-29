@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     can::{CanFrame, CanId},
+    dbc::import::DbcValueEntry,
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalBinding, XcpSignalDescriptor},
@@ -59,6 +60,8 @@ pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_CONTEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Most decoded samples held per context before they are counted as dropped.
 pub const MAX_PENDING_SAMPLES: usize = 4096;
+/// Room for the texts of one context, so that [`MAX_CONTEXTS`] fit the file.
+const MAX_LABEL_BYTES: usize = 16 * 1024;
 const MAX_ODTS: usize = 0xfc;
 /// Most DAQ lists of one acquisition.
 pub const MAX_LISTS: usize = 8;
@@ -247,6 +250,40 @@ pub struct ContextSignal {
     pub binding: XcpSignalBinding,
     /// Physical unit from the provider metadata.
     pub unit: String,
+    /// Texts of stored values, strictly ascending by value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<ContextLabel>,
+}
+
+/// Text of one stored value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextLabel {
+    pub value: i64,
+    pub text: String,
+}
+
+/// The texts of `descriptor` if they fit into `left` bytes, else none: values
+/// without names are better than a companion file that is too large.
+fn context_labels(descriptor: &XcpSignalDescriptor, left: &mut usize) -> Vec<ContextLabel> {
+    /// About what a text needs besides itself.
+    const OVERHEAD: usize = 32;
+    let labels = &descriptor.labels;
+    let bytes = labels
+        .iter()
+        .map(|entry| entry.label.len() + OVERHEAD)
+        .sum();
+    let Some(rest) = left.checked_sub(bytes) else {
+        return Vec::new();
+    };
+    *left = rest;
+    labels
+        .iter()
+        .map(|entry| ContextLabel {
+            value: entry.raw,
+            text: entry.label.clone(),
+        })
+        .collect()
 }
 
 /// Everything needed to decode one dynamic DAQ acquisition from raw frames.
@@ -357,6 +394,7 @@ fn context_odts(entries: &[Vec<daq::Entry>], moved: &[u64]) -> Vec<Vec<ContextEn
 impl XcpDaqDecodeContext {
     /// Captures the exact acknowledged layout of a running acquisition.
     pub fn capture(live: &LiveDaq<'_>) -> Result<Self, ContextError> {
+        let mut labels_left = MAX_LABEL_BYTES;
         let context = Self {
             version: CONTEXT_VERSION,
             source: live.source.get(),
@@ -392,6 +430,7 @@ impl XcpDaqDecodeContext {
                 .map(|descriptor| ContextSignal {
                     binding: descriptor.key.binding(),
                     unit: descriptor.unit.clone(),
+                    labels: context_labels(descriptor, &mut labels_left),
                 })
                 .collect(),
             build_identity: live
@@ -471,10 +510,20 @@ impl XcpDaqDecodeContext {
             {
                 return Err(ContextError::Signal);
             }
+            if !signal.labels.is_sorted_by(|a, b| a.value < b.value) {
+                return Err(ContextError::Signal);
+            }
             descriptors.push(XcpSignalDescriptor {
                 key,
                 unit: signal.unit.clone(),
-                labels: Vec::new(),
+                labels: signal
+                    .labels
+                    .iter()
+                    .map(|label| DbcValueEntry {
+                        raw: label.value,
+                        label: label.text.clone(),
+                    })
+                    .collect(),
             });
         }
         if let Some(timestamp) = self.timestamp {
@@ -865,10 +914,17 @@ mod tests {
                 ContextSignal {
                     binding: binding("speed"),
                     unit: "rpm".into(),
+                    labels: Vec::new(),
                 },
                 ContextSignal {
                     binding: binding("temp"),
                     unit: "degC".into(),
+                    labels: [(-1, "Sensor fault"), (0, "Cold")]
+                        .map(|(value, text)| ContextLabel {
+                            value,
+                            text: text.into(),
+                        })
+                        .into(),
                 },
             ],
             build_identity: Some("0a1b".into()),
@@ -1066,6 +1122,33 @@ mod tests {
             .collect();
         // Contexts are ordered by sequence: the linear layout, then identity.
         assert_eq!(values, [30.0, 40.0]);
+    }
+
+    #[test]
+    fn texts_of_values_are_recorded_if_they_fit() {
+        let mut context = context(0, false);
+        let descriptor = |context: &XcpDaqDecodeContext| {
+            context.prepare().unwrap().acquisition.descriptors()[1].clone()
+        };
+        let known = descriptor(&context);
+        assert_eq!(known.labels[0].raw, -1);
+        assert_eq!(known.labels[1].label, "Cold");
+        let mut left = MAX_LABEL_BYTES;
+        assert_eq!(context_labels(&known, &mut left), context.signals[1].labels);
+        assert!(left < MAX_LABEL_BYTES);
+        let mut left = 10;
+        assert!(context_labels(&known, &mut left).is_empty());
+        assert_eq!(left, 10);
+        // A recording without texts stays readable, a mixed up one is not used.
+        context.signals[1].labels.clear();
+        assert!(!serde_json::to_string(&context).unwrap().contains("labels"));
+        assert!(descriptor(&context).labels.is_empty());
+        let twice = |value| ContextLabel {
+            value,
+            text: "x".into(),
+        };
+        context.signals[1].labels = vec![twice(1), twice(1)];
+        assert!(matches!(context.prepare(), Err(ContextError::Signal)));
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Runtime-only, read-only ELF mapping and guarded DAQ preparation.
 use super::{
-    artifact_index, components, egui, ButtonKind, ElfArtifact, LoadedProject, ProjectUi, Selection,
-    StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
+    artifact_index, components, egui, limits::Meaning, ButtonKind, ElfArtifact, LoadedProject,
+    ProjectUi, Selection, StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
 };
 use crate::send_engine::xcp::{DynamicPlan, Expected, Mode, Probe};
+use canexus_core::dbc::import::DbcValueEntry;
 use canexus_core::measurement::xcp::{XcpSignalDescriptor, XcpSignalKey};
 use canexus_core::xcp::{
     calibration::{CalibrationSession, Config, MemoryMap},
@@ -157,8 +158,8 @@ pub(super) struct Key {
     /// event. The route's spec must use the lowest of these events: it
     /// becomes list 0. Without any event the route's mode is polling.
     pub(super) events: Vec<Option<u16>>,
-    /// Conversion of the project per selection; empty for none.
-    pub(super) conversions: Vec<Option<Conversion>>,
+    /// Conversion and texts of the project per selection; empty for none.
+    pub(super) meanings: Vec<Meaning>,
     /// Arrays and data blocks, which are read and written on request.
     pub(super) blocks: Vec<Selection>,
 }
@@ -269,7 +270,22 @@ impl std::fmt::Display for Problem {
 
 impl Key {
     fn conversion(&self, index: usize) -> Option<&Conversion> {
-        self.conversions.get(index)?.as_ref()
+        self.meanings.get(index)?.conversion.as_ref()
+    }
+
+    /// Texts of the project, else the enumerators of the firmware.
+    fn labels(&self, index: usize, catalog: &dwarf::Catalog<'_>) -> Vec<DbcValueEntry> {
+        let own = self.meanings.get(index).and_then(|own| own.texts.as_ref());
+        match own {
+            Some(texts) => texts
+                .iter()
+                .map(|(&raw, label)| DbcValueEntry {
+                    raw,
+                    label: label.clone(),
+                })
+                .collect(),
+            None => super::value_labels(catalog, &self.selected[index]),
+        }
     }
 
     /// The conversions in the form the decoder of the ECU answers takes.
@@ -445,7 +461,7 @@ impl Key {
                         .conversion(index)
                         .map(|conversion| conversion.unit.clone())
                         .unwrap_or_default(),
-                    labels: super::value_labels(catalog.borrow_dependent(), selection),
+                    labels: self.labels(index, catalog.borrow_dependent()),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -674,12 +690,12 @@ impl Setup {
             mapping,
             ieee: self.mapping.ieee,
             events: Vec::new(),
-            conversions: view
+            meanings: view
                 .selected
                 .iter()
-                .map(|selection| {
-                    let ecu = selection.ecu.as_deref()?;
-                    super::limits::conversion_of_path(ecu, &selection.label())?.ok()
+                .map(|selection| match selection.ecu.as_deref() {
+                    Some(ecu) => super::limits::meaning_of_path(ecu, &selection.label()),
+                    None => Meaning::default(),
                 })
                 .collect(),
             blocks: Vec::new(),
@@ -852,7 +868,7 @@ mod tests {
             mapping: ecu_ranges(&ecu.daq.ranges).unwrap(),
             ieee: true,
             events: vec![None, None],
-            conversions: Vec::new(),
+            meanings: Vec::new(),
             blocks: Vec::new(),
         };
         let problem = key.prepare(&project).unwrap_err();
@@ -869,14 +885,20 @@ mod tests {
 
         // With a conversion the project gets the value in its unit.
         let before = key.clone();
-        key.conversions = vec![Some(Conversion {
-            factor: 0.1,
-            offset: -40.0,
-            unit: "°C".into(),
-        })];
+        key.meanings = vec![Meaning {
+            conversion: Some(Conversion {
+                factor: 0.1,
+                offset: -40.0,
+                unit: "°C".into(),
+            }),
+            texts: Some([(-1, "Fault".into()), (3, "Warm".into())].into()),
+        }];
         assert_ne!(key, before, "a new conversion needs a new plan");
         let plan = key.prepare(&project).unwrap();
         assert_eq!(plan.descriptors[0].unit, "°C");
+        let labels = &plan.descriptors[0].labels;
+        let labels: Vec<_> = labels.iter().map(|l| (l.raw, l.label.as_str())).collect();
+        assert_eq!(labels, [(-1, "Fault"), (3, "Warm")]);
         let symbol = SymbolRef::Direct {
             selector: key.selected[0].key(),
         };
@@ -928,7 +950,7 @@ mod tests {
             mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
             ieee: false,
             events: Vec::new(),
-            conversions: Vec::new(),
+            meanings: Vec::new(),
             blocks: Vec::new(),
         };
         let mut polling = key.clone();

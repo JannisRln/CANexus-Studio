@@ -25,6 +25,10 @@ unit = "°C"
 [metadata."vehicle_speed_kmh"]
 unit = "km/h"
 
+[metadata."fan_active".labels]
+0 = "Off"
+1 = "On"
+
 # Axes of the calibration arrays.
 [metadata."cal_speed_axis_rpm"]
 unit = "rpm"

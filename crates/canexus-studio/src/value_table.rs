@@ -9,6 +9,7 @@ mod sets;
 use std::collections::HashSet;
 
 use canexus_core::{
+    dbc::import::DbcValueEntry,
     event::RawEventId,
     measurement::{
         xcp::XcpSignalKey, MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar,
@@ -53,6 +54,10 @@ pub(crate) struct NumericRow {
     pub(crate) bus: String,
     /// Value with its label, or why there is none.
     pub(crate) value: String,
+    /// Some values have a label, so the value needs more room.
+    named: bool,
+    /// The labels, only in a Calibration Table; see [`add_texts`].
+    texts: Vec<DbcValueEntry>,
     pub(crate) unit: String,
     pub(crate) raw: String,
     /// Exact target value, for writing.
@@ -145,6 +150,8 @@ pub(crate) fn numeric_rows(
                 name: name.clone(),
                 bus: series.bus.label(),
                 value,
+                named: !series.meta.labels.is_empty(),
+                texts: Vec::new(),
                 unit: unit.to_owned(),
                 raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
                 exact: sample
@@ -164,6 +171,8 @@ pub(crate) fn numeric_rows(
                 name,
                 bus: String::new(),
                 value: if available { "no data" } else { "unavailable" }.into(),
+                named: !meta.labels.is_empty(),
+                texts: Vec::new(),
                 unit: unit.to_owned(),
                 raw: String::new(),
                 exact: None,
@@ -180,6 +189,32 @@ pub(crate) fn numeric_rows(
         }
     }
     rows
+}
+
+/// Gives ECU variables the texts a new value can be chosen from.
+fn add_texts(state: &StoreState, rows: &mut [NumericRow]) {
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.named && row.key.as_xcp().is_some())
+    {
+        let series = state.series().iter();
+        let labels = series.map(|series| &series.meta);
+        if let Some(meta) = labels.chain(state.selection()).find(|m| m.key == row.key) {
+            row.texts.clone_from(&meta.labels);
+        }
+    }
+}
+
+/// Text of a value, if it has one.
+fn text_of(texts: &[DbcValueEntry], value: RawValue) -> Option<&str> {
+    let value = match value {
+        RawValue::Unsigned(value) => i64::try_from(value).ok()?,
+        RawValue::Signed(value) => value,
+        RawValue::Bool(value) => value.into(),
+        RawValue::Float32Bits(_) | RawValue::Float64Bits(_) => return None,
+    };
+    let entry = texts.iter().find(|entry| entry.raw == value)?;
+    Some(&entry.label)
 }
 
 /// Removes units that do not belong to the stored values, which a Calibration
@@ -203,6 +238,11 @@ struct Actions {
     inspect: Option<RawEventId>,
     dragged: Option<SignalKey>,
 }
+
+/// Width of the button that opens the texts, without room for one.
+const CHOICE_BUTTON: f32 = 32.0;
+/// Left and right of the text in a field, outside its `desired_width`.
+const FIELD_MARGIN: f32 = 4.0;
 
 /// A fixed-width table cell; its content is truncated, never wrapped.
 fn cell<R>(
@@ -244,6 +284,8 @@ struct Columns {
     unit: f32,
     raw: f32,
     edit: f32,
+    /// Part of `edit` for choosing a text; 0 if no parameter has texts.
+    choice: f32,
     start: f32,
     write: f32,
     /// Value of the chosen parameter set; hidden (0) without one or when
@@ -288,6 +330,7 @@ impl Columns {
                 (true, false) if !limits => 72.0,
                 _ => 0.0,
             },
+            choice: 0.0,
             start: if calibration
                 && wide
                 && (!(limits || set || physical)
@@ -341,6 +384,33 @@ impl Columns {
         columns
     }
 
+    /// Gives the value room for a label, at the cost of the name.
+    fn widen_value(&mut self, width: f32) {
+        let more = (width * 0.2 - self.value)
+            .min(90.0)
+            .min(self.name - 100.0)
+            .max(0.0);
+        self.value += more;
+        self.name -= more;
+    }
+
+    /// Makes room for choosing a text as new value, at the cost of the name.
+    fn add_choice(&mut self) {
+        if self.edit == 0.0 {
+            return;
+        }
+        let more = (self.name - 100.0).min(110.0);
+        if more >= 80.0 {
+            self.choice = more;
+            self.edit += more;
+            self.name -= more;
+        } else {
+            // Without room for a text there is only the button. The numbers
+            // of texts are short, so the field can give it the room.
+            self.choice = CHOICE_BUTTON;
+        }
+    }
+
     fn header(&self, ui: &mut egui::Ui, calibration: bool) {
         let names = if calibration {
             ["Parameter", "ECU value"]
@@ -390,7 +460,11 @@ pub(crate) fn show(
     design_system::native_scope(ui, |ui| {
         let (generation, mut rows) = hub.with_state(|state| {
             let digits = precision.filter(|_| !calibration);
-            (state.data_generation(), numeric_rows(state, keys, digits))
+            let mut rows = numeric_rows(state, keys, digits);
+            if calibration {
+                add_texts(state, &mut rows);
+            }
+            (state.data_generation(), rows)
         });
         if calibration {
             stored_units(&mut rows);
@@ -398,6 +472,7 @@ pub(crate) fn show(
         let mut sets = calibration.then(|| Sets::new(ui, &rows, measuring));
         let limits_id = ui.scope_id().with("show-limits");
         let mut show_limits = calibration && ui.data(|data| data.get_temp(limits_id) == Some(true));
+        let place = ui.scope_id();
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             *add = add_signal_button(ui);
             ui.separator();
@@ -416,15 +491,18 @@ pub(crate) fn show(
                     show_limits = !show_limits;
                     ui.data_mut(|data| data.insert_temp(limits_id, show_limits));
                 }
-                facts_from_a2l(ui, &rows);
             } else {
                 precision_controls(ui, precision);
+            }
+            let ecu_variables = rows.iter().any(|row| row.key.as_xcp().is_some());
+            if calibration || ecu_variables {
+                facts_from_a2l(ui, place, &rows, calibration);
             }
         });
         if let Some((path, reason)) = limits::problem().filter(|_| calibration) {
             ds::status(ui, StatusKind::Error, &format!("{path}: {reason}"));
         }
-        if let Some(note) = from_a2l::note().filter(|_| calibration) {
+        if let Some(note) = from_a2l::note(place) {
             let line = ui.scope(|ui| ds::status(ui, note.kind, &note.text)).response;
             if !note.details.is_empty() {
                 let mut hover = note.details[..note.details.len().min(MAX_DETAILS)].join("\n");
@@ -463,7 +541,13 @@ pub(crate) fn show(
                 .filter_map(|row| limits::conversion_of(row.key.as_xcp()?))
                 .map(|conversion| conversion.is_ok_and(|conversion| !conversion.is_identity()))
                 .reduce(|any, one| any || one);
-            let columns = Columns::new(ui, calibration, units, show_limits, comparing, physical);
+            let mut columns = Columns::new(ui, calibration, units, show_limits, comparing, physical);
+            if rows.iter().any(|row| row.named) {
+                columns.widen_value(ui.available_width());
+            }
+            if rows.iter().any(|row| !row.texts.is_empty()) {
+                columns.add_choice();
+            }
             columns.header(ui, calibration);
             ui.separator();
             egui::ScrollArea::vertical()
@@ -735,7 +819,7 @@ fn row_menu(
     }
     if let Some((key, ecu)) = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?))) {
         if ui
-            .add(icon_button(ToolbarIcon::Edit, "Unit and conversion…"))
+            .add(icon_button(ToolbarIcon::Edit, "Unit, conversion, texts…"))
             .clicked()
         {
             conversion_dialog::open(ecu.as_str(), key.name(), current);
@@ -1097,6 +1181,12 @@ fn edit_cells(
         cell(ui, columns.write, false, |_| {});
         return;
     };
+    let choice = if row.texts.is_empty() {
+        0.0
+    } else {
+        columns.choice
+    };
+    let mut chosen = None;
     let mut draft = entry.draft.clone();
     let mut write = false;
     let mut history = None;
@@ -1132,6 +1222,11 @@ fn edit_cells(
         if let Some(Ok(range)) = entry.limits {
             help = format!("{}\n{help}", limits::text(range));
         }
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let new = entry.parsed().and_then(Result::ok);
+        if let Some((value, text)) = new.and_then(|new| Some((new, text_of(&row.texts, new)?))) {
+            help = format!("New value: {value} ({text})\n{help}");
+        }
         let edit = ui
             .add(
                 ds::line_edit(&mut draft)
@@ -1139,9 +1234,18 @@ fn edit_cells(
                     .font(TypographyRole::MonoMd.font())
                     .hint_text(hint)
                     .char_limit(calibration::MAX_DRAFT_BYTES)
-                    .desired_width(f32::INFINITY),
+                    // In line with the others, if there is room for that.
+                    .desired_width(if choice > 0.0 || columns.choice > CHOICE_BUTTON {
+                        // Without the choice and the gap before it.
+                        columns.edit - columns.choice - 4.0 - 2.0 * FIELD_MARGIN
+                    } else {
+                        f32::INFINITY
+                    }),
             )
             .on_hover_text(help);
+        if choice > 0.0 {
+            chosen = text_choice(ui, row, entry, kind, choice);
+        }
         let name = format!("New value of {}", row.name);
         edit.clone().accessible_name(name);
         left = edit.lost_focus();
@@ -1159,6 +1263,9 @@ fn edit_cells(
         calibration::step_history(redo);
     } else if draft != entry.draft {
         calibration::type_draft(key, draft);
+    }
+    if let Some(value) = chosen {
+        calibration::set_draft(key, value.to_string());
     }
     if left {
         calibration::typing_ended();
@@ -1188,6 +1295,68 @@ fn edit_cells(
         calibration::write(key, value);
         ui.ctx().request_repaint();
     }
+}
+
+/// The texts a new value can be chosen from, with their stored values.
+fn choices(entry: &Entry, texts: &[DbcValueEntry], kind: ScalarType) -> Vec<Choice> {
+    let choice = |text: &DbcValueEntry| {
+        // Not every text needs to be a value of this type.
+        let value = kind.parse(&text.raw.to_string()).ok()?;
+        Some(Choice {
+            value,
+            text: format!("{} ({})", text.raw, text.label),
+            refused: limits::refusal(entry.limits, value),
+        })
+    };
+    texts.iter().filter_map(choice).collect()
+}
+
+struct Choice {
+    value: RawValue,
+    text: String,
+    /// Why the limits forbid the value.
+    refused: Option<String>,
+}
+
+/// Lets the user choose a text; returns the stored value it stands for.
+fn text_choice(
+    ui: &mut egui::Ui,
+    row: &NumericRow,
+    entry: &Entry,
+    kind: ScalarType,
+    width: f32,
+) -> Option<RawValue> {
+    let new = entry.parsed().and_then(Result::ok);
+    let shown = match new {
+        _ if width <= CHOICE_BUTTON => String::new(),
+        // A typed value need not have a text.
+        Some(new) => text_of(&row.texts, new).unwrap_or("Other value").to_owned(),
+        None => "Choose".to_owned(),
+    };
+    let mut chosen = None;
+    let button = egui::ComboBox::from_id_salt("text")
+        .width(width)
+        .selected_text(shown)
+        .truncate()
+        .show_ui(ui, |ui| {
+            for choice in choices(entry, &row.texts, kind) {
+                let selected = new == Some(choice.value);
+                let item = ui.add_enabled(
+                    choice.refused.is_none(),
+                    egui::Button::selectable(selected, &choice.text),
+                );
+                if item
+                    .on_disabled_hover_text(choice.refused.unwrap_or_default())
+                    .clicked()
+                {
+                    chosen = Some(choice.value);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Choose the new value by its text. It is written only with Write.");
+    button.accessible_name(format!("Text of the new value of {}", row.name));
+    chosen
 }
 
 /// Field for a new value in its unit. It becomes the nearest stored value,
@@ -1224,9 +1393,9 @@ fn physical_field(
     }
 }
 
-/// Fills missing limits and conversions of the shown parameters from the A2L
-/// file.
-fn facts_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
+/// Fills missing conversions, texts and, in a Calibration Table, limits of the
+/// shown variables from the A2L file.
+fn facts_from_a2l(ui: &mut egui::Ui, place: egui::Id, rows: &[NumericRow], calibration: bool) {
     if from_a2l::busy() {
         ui.spinner();
         ui.small("Reading A2L…");
@@ -1239,16 +1408,26 @@ fn facts_from_a2l(ui: &mut egui::Ui, rows: &[NumericRow]) {
             Some((key.ecu()?.as_str().to_owned(), key.name().to_owned()))
         })
         .collect();
-    if ui
-        .add_enabled(
+    let hover = if calibration {
+        "Take missing limits, units, conversions and texts from the A2L file of the ECU. Your own entries stay."
+    } else {
+        "Take missing units, conversions and texts from the A2L file of the ECU. Your own entries stay."
+    };
+    // Not a second line of buttons in a small display.
+    let button = if !calibration && ui.available_size_before_wrap().x < 100.0 {
+        compact_icon(ui, ToolbarIcon::Refresh, "From A2L", "From A2L")
+    } else {
+        ui.add_enabled(
             !targets.is_empty(),
             icon_button(ToolbarIcon::Refresh, "From A2L"),
         )
-        .on_hover_text("Take missing limits, conversions and units from the A2L file of the ECU. Your own entries stay.")
+    };
+    if button
+        .on_hover_text(hover)
         .on_disabled_hover_text("Add parameters first")
         .clicked()
     {
-        from_a2l::request(targets);
+        from_a2l::request(place, targets, calibration);
     }
 }
 
@@ -1377,6 +1556,8 @@ mod tests {
             name: "S".into(),
             bus: String::new(),
             value: "1".into(),
+            named: false,
+            texts: Vec::new(),
             unit: String::new(),
             raw: "1".into(),
             exact: Some(RawValue::Unsigned(1)),
@@ -1410,6 +1591,41 @@ mod tests {
         }
         // A missing database is a problem at any time.
         assert_eq!(pulse(&sample_row(), StatusKind::Error, false), Pulse::Bad);
+    }
+
+    #[test]
+    fn only_possible_values_can_be_chosen_by_text() {
+        use canexus_core::xcp::scalar::Width;
+        let texts = [(-1, "Fault"), (0, "Off"), (1, "On"), (300, "Test")].map(|(raw, label)| {
+            DbcValueEntry {
+                raw,
+                label: label.into(),
+            }
+        });
+        let entry = Entry {
+            kind: Some(ScalarType::Unsigned(Width::One)),
+            blocked: None,
+            draft: "0x1".into(),
+            start: None,
+            write: None,
+            limits: Some(Ok(Limits {
+                min: Some(1.0),
+                max: None,
+            })),
+            conversion: None,
+        };
+        let found = choices(&entry, &texts, ScalarType::Unsigned(Width::One));
+        let found: Vec<_> = found
+            .iter()
+            .map(|choice| (choice.text.as_str(), choice.refused.is_some()))
+            .collect();
+        assert_eq!(found, [("0 (Off)", true), ("1 (On)", false)]);
+        let new = entry.parsed().unwrap().unwrap();
+        assert_eq!(text_of(&texts, new), Some("On"));
+        assert_eq!(text_of(&texts, RawValue::Unsigned(u64::MAX)), None);
+        assert_eq!(text_of(&texts, RawValue::Bool(false)), Some("Off"));
+        let bools = choices(&entry, &texts, ScalarType::Bool);
+        assert_eq!(bools.len(), 2);
     }
 
     #[test]

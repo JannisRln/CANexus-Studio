@@ -1,7 +1,7 @@
-//! Takes limits and conversions of calibration parameters from the A2L file of
-//! their ECU (REQ-CAL-011).
+//! Takes limits, conversions and texts of variables from the A2L file of their
+//! ECU (REQ-CAL-011).
 //!
-//! The user starts this for the parameters of a Calibration Table. What is in
+//! The user starts this for the variables of a table. What is in
 //! the project already stays. The new facts are ordinary ones of the project:
 //! nothing reads the A2L file when a value is shown or written.
 
@@ -13,7 +13,13 @@ use std::{
 };
 
 use canexus_core::symbol_search::a2l::{NoLimits, Parameter, Scale};
-use canexus_project::{xcp_conversions::Conversion, xcp_ecu, xcp_limits::Limits, LoadedProject};
+use canexus_project::{
+    xcp_conversions::Conversion,
+    xcp_ecu,
+    xcp_labels::{self, Labels},
+    xcp_limits::Limits,
+    LoadedProject,
+};
 use eframe::egui;
 
 use super::{limits, resolution};
@@ -34,9 +40,17 @@ pub(crate) struct Note {
     pub(crate) details: Vec<String>,
 }
 
+/// What the user asked for.
+#[derive(Debug)]
+struct Request {
+    targets: Vec<Target>,
+    /// Also limits, which only matter for values that are written.
+    limits: bool,
+}
+
 #[derive(Debug)]
 struct Job {
-    targets: Vec<Target>,
+    request: Request,
     receiver: mpsc::Receiver<Files>,
 }
 
@@ -44,7 +58,9 @@ struct Job {
 struct State {
     /// The opened project the job and the note belong to.
     generation: u64,
-    request: Option<Vec<Target>>,
+    request: Option<Request>,
+    /// The table that asked and shows the note.
+    place: Option<egui::Id>,
     job: Option<Job>,
     note: Option<Note>,
 }
@@ -53,10 +69,12 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-/// Asks the host for the limits and conversions of these parameters.
-pub(crate) fn request(targets: Vec<Target>) {
+/// Asks the host for the conversions, texts and, if `limits` is set, limits of
+/// these variables. The table `place` shows the result.
+pub(crate) fn request(place: egui::Id, targets: Vec<Target>, limits: bool) {
     STATE.with_borrow_mut(|state| {
-        state.request = Some(targets);
+        state.request = Some(Request { targets, limits });
+        state.place = Some(place);
         state.note = None;
     });
 }
@@ -66,8 +84,9 @@ pub(crate) fn busy() -> bool {
     STATE.with_borrow(|state| state.request.is_some() || state.job.is_some())
 }
 
-pub(crate) fn note() -> Option<Note> {
-    STATE.with_borrow(|state| state.note.clone())
+/// Result of the last transfer `place` asked for.
+pub(crate) fn note(place: egui::Id) -> Option<Note> {
+    STATE.with_borrow(|state| state.note.clone().filter(|_| state.place == Some(place)))
 }
 
 fn error(text: String) -> Note {
@@ -88,14 +107,14 @@ pub(crate) fn apply(project: &ProjectUi, ctx: &egui::Context) {
             state.job = None;
             state.note = None;
         }
-        if let Some(targets) = state.request.take() {
+        if let Some(request) = state.request.take() {
             match project
                 .open_project()
                 .ok_or_else(|| "No project is open".to_owned())
-                .and_then(|opened| start(opened, &targets, ctx))
+                .and_then(|opened| start(opened, &request.targets, ctx))
             {
                 Ok(receiver) => {
-                    state.job = Some(Job { targets, receiver });
+                    state.job = Some(Job { request, receiver });
                 }
                 Err(reason) => state.note = Some(error(reason)),
             }
@@ -109,7 +128,7 @@ pub(crate) fn apply(project: &ProjectUi, ctx: &egui::Context) {
             Err(mpsc::TryRecvError::Disconnected) => Err("Reading the A2L file failed".into()),
         };
         state.note = Some(match files {
-            Ok(files) => take_over(&job.targets, &files),
+            Ok(files) => take_over(&job.request, &files),
             Err(reason) => error(reason),
         });
         state.job = None;
@@ -170,18 +189,19 @@ enum Step {
     Missing(String),
 }
 
-/// Asks for the limits and conversions the project does not have yet.
-fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> Note {
+/// Asks for the facts the project does not have yet.
+fn take_over(request: &Request, files: &BTreeMap<String, Vec<Parameter>>) -> Note {
     let known: BTreeMap<_, _> = files
         .iter()
         .map(|(ecu, parameters)| (ecu.as_str(), by_path(parameters)))
         .collect();
-    // Limits and conversions, with the array or variable they are asked for.
-    let mut asked = [Vec::<Target>::new(), Vec::new()];
-    let mut taken = [0, 0];
+    // Limits, conversions and texts, with the array or variable they are asked
+    // for.
+    let mut asked = [const { Vec::<Target>::new() }; 3];
+    let mut taken = [0; 3];
     let (mut kept, mut without) = (0, 0);
     let mut details = Vec::new();
-    for (ecu, path) in targets {
+    for (ecu, path) in &request.targets {
         let found = known
             .get(ecu.as_str())
             .and_then(|paths| with_arrays(path).find_map(|part| Some((part, paths.get(part)?))));
@@ -197,13 +217,20 @@ fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> No
             // Another element of the same array has asked already.
             if asked[0].contains(&target) {
                 Step::Taken
+            } else if request.limits {
+                take_limits(ecu, path, part, facts)
             } else {
-                take_limits(ecu, path, part, &facts.limits)
+                Step::Known
             },
             if asked[1].contains(&target) {
                 Step::Taken
             } else {
-                take_conversion(ecu, path, part, &facts.scale)
+                take_conversion(ecu, path, part, facts, request.limits)
+            },
+            if asked[2].contains(&target) {
+                Step::Taken
+            } else {
+                take_texts(ecu, path, part, &facts.texts)
             },
         ]
         .into_iter()
@@ -233,19 +260,32 @@ fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> No
             details.push(format!("{path}: {}", reasons.join("; ")));
         }
     }
-    let count = |number: usize| match number {
-        1 => "1 parameter".to_owned(),
-        _ => format!("{number} parameters"),
+    // A display has variables, a Calibration Table has parameters.
+    let noun = if request.limits {
+        "parameter"
+    } else {
+        "variable"
     };
-    let mut text = match taken {
-        [0, 0] => "Nothing new in the A2L file.".to_owned(),
-        [limits, 0] => format!("Limits of {} taken from the A2L file.", count(limits)),
-        [0, scales] => format!("Conversion of {} taken from the A2L file.", count(scales)),
-        [limits, scales] => format!(
-            "Limits of {} and conversion of {} taken from the A2L file.",
-            count(limits),
-            count(scales)
-        ),
+    let count = |number: usize| match number {
+        1 => format!("1 {noun}"),
+        _ => format!("{number} {noun}s"),
+    };
+    let parts: Vec<_> = ["limits", "conversion", "texts"]
+        .iter()
+        .zip(taken)
+        .filter(|(_, number)| *number > 0)
+        .map(|(what, number)| format!("{what} of {}", count(number)))
+        .collect();
+    let mut text = match parts.split_last() {
+        None => "Nothing new in the A2L file.".to_owned(),
+        Some((last, first)) => {
+            let list = match first {
+                [] => last.clone(),
+                _ => format!("{} and {last}", first.join(", ")),
+            };
+            let (initial, rest) = list.split_at(1);
+            format!("{}{rest} taken from the A2L file.", initial.to_uppercase())
+        }
     };
     if kept > 0 {
         text.push_str(&format!(" {} with other entries unchanged.", count(kept)));
@@ -257,7 +297,7 @@ fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> No
         ));
     }
     Note {
-        kind: if taken == [0, 0] {
+        kind: if taken == [0; 3] {
             StatusKind::Neutral
         } else {
             StatusKind::Success
@@ -267,21 +307,27 @@ fn take_over(targets: &[Target], files: &BTreeMap<String, Vec<Parameter>>) -> No
     }
 }
 
-fn take_limits(ecu: &str, path: &str, part: &str, found: &FoundLimits) -> Step {
-    let (min, max) = match found {
+fn take_limits(ecu: &str, path: &str, part: &str, facts: &Facts) -> Step {
+    if facts.measured {
+        let reason = "the A2L file has it as a measurement, without limits for new values";
+        return Step::Missing(reason.to_owned());
+    }
+    let (min, max) = match &facts.limits {
         Ok(range) => *range,
         Err(reason) => {
             return Step::Missing(
                 match reason {
+                    // It has texts instead.
+                    Some(NoLimits::Texts) => return Step::Known,
                     Some(NoLimits::None) => "no limits in the A2L file",
-                    Some(NoLimits::Conversion) => "the conversion in the A2L file is not linear",
+                    Some(NoLimits::Conversion) => NOT_LINEAR,
                     Some(NoLimits::Meaning) => {
                         "the limits in the A2L file are not those of the whole value"
                     }
                     None => "the A2L file has different limits for it",
                 }
                 .to_owned(),
-            )
+            );
         }
     };
     let new = Limits {
@@ -298,10 +344,13 @@ fn take_limits(ecu: &str, path: &str, part: &str, found: &FoundLimits) -> Step {
     }
 }
 
-/// A conversion that is missing is named by [`take_limits`] already.
-fn take_conversion(ecu: &str, path: &str, part: &str, found: &FoundScale) -> Step {
-    let scale = match found {
+/// `named`: [`take_limits`] names a conversion that is missing.
+fn take_conversion(ecu: &str, path: &str, part: &str, facts: &Facts, named: bool) -> Step {
+    let scale = match &facts.scale {
         Ok(Some(scale)) => scale,
+        Ok(None) if facts.limits == Err(Some(NoLimits::Conversion)) && !named => {
+            return Step::Missing(NOT_LINEAR.to_owned())
+        }
         Ok(None) => return Step::Known,
         Err(()) => {
             return Step::Missing("the A2L file has different conversions for it".to_owned())
@@ -329,32 +378,61 @@ fn take_conversion(ecu: &str, path: &str, part: &str, found: &FoundScale) -> Ste
     }
 }
 
+fn take_texts(ecu: &str, path: &str, part: &str, found: &FoundTexts) -> Step {
+    let new = match found {
+        Ok(Some(texts)) => texts,
+        Ok(None) => return Step::Known,
+        Err(()) => return Step::Missing("the A2L file has different texts for it".to_owned()),
+    };
+    match limits::texts_of_path(ecu, path) {
+        None => {
+            limits::request_texts(ecu, part, new.clone());
+            Step::Taken
+        }
+        Some(Ok(own)) if own == *new => Step::Known,
+        Some(_) => Step::Kept("keeps its texts, the A2L file has others".to_owned()),
+    }
+}
+
 /// Takes the conversion of a whole array if the project has none. `false` if
 /// nothing was taken.
 pub(super) fn take_array_conversion(ecu: &str, path: &str, facts: &Facts) -> bool {
-    matches!(take_conversion(ecu, path, path, &facts.scale), Step::Taken)
+    matches!(take_conversion(ecu, path, path, facts, true), Step::Taken)
 }
 
 /// `Err(None)`: different ones for one variable.
 type FoundLimits = Result<(f64, f64), Option<NoLimits>>;
 /// `Err`: different ones for one variable.
 type FoundScale = Result<Option<Scale>, ()>;
+/// `Err`: different ones for one variable.
+type FoundTexts = Result<Option<Labels>, ()>;
+
+const NOT_LINEAR: &str = "the conversion in the A2L file is not linear";
 
 #[derive(Debug)]
 pub(super) struct Facts {
+    /// The file has it only as a measurement.
+    measured: bool,
     limits: FoundLimits,
     scale: FoundScale,
+    texts: FoundTexts,
     /// Paths of the arrays with the points of the columns and rows. `Err`:
     /// different ones for one variable.
     pub(super) axes: Result<[Option<String>; 2], ()>,
 }
 
-/// Limits, conversions and axes by the path a variable has here.
+/// The facts by the path a variable has here. Those of a parameter count more
+/// than those of a measurement of the same variable.
 pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
     let mut found = BTreeMap::new();
     let mut add = |path: String, parameter: &Parameter| {
         let limits = parameter.limits.map_err(Some);
         let scale = Ok(parameter.scale.clone());
+        let texts: Option<Labels> = parameter
+            .texts
+            .as_ref()
+            .map(|texts| texts.iter().cloned().collect());
+        let texts = Ok(texts.filter(xcp_labels::valid));
         let axes = Ok(parameter
             .axes
             .each_ref()
@@ -362,18 +440,26 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
         match found.entry(path) {
             Entry::Vacant(entry) => {
                 entry.insert(Facts {
+                    measured: parameter.measured,
                     limits,
                     scale,
+                    texts,
                     axes,
                 });
             }
             Entry::Occupied(mut entry) => {
                 let known: &mut Facts = entry.get_mut();
+                if parameter.measured && !known.measured {
+                    return;
+                }
                 if known.limits != limits {
                     known.limits = Err(None);
                 }
                 if known.scale != scale {
                     known.scale = Err(());
+                }
+                if known.texts != texts {
+                    known.texts = Err(());
                 }
                 if known.axes != axes {
                     known.axes = Err(());
@@ -381,7 +467,9 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
             }
         }
     };
-    for parameter in parameters {
+    let (measured, parameters): (Vec<_>, Vec<_>) =
+        parameters.iter().partition(|parameter| parameter.measured);
+    for parameter in parameters.into_iter().chain(measured) {
         let path = subscripts(&parameter.name);
         if let Some(symbol) = parameter.symbol.as_deref().map(subscripts) {
             if symbol != path {
@@ -435,6 +523,8 @@ pub(super) mod tests {
 
     fn parameter(name: &str, symbol: Option<&str>, limits: FoundLimits) -> Parameter {
         Parameter {
+            measured: false,
+            texts: None,
             name: name.into(),
             symbol: symbol.map(Into::into),
             limits: limits.map_err(Option::unwrap),
@@ -512,6 +602,67 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_display_takes_texts_and_units_of_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let measurement = |name: &str, conversion: &str| {
+            format!("/begin MEASUREMENT {name} \"\" UBYTE {conversion} 0 0 0 9 /end MEASUREMENT\n")
+        };
+        let a2l = [
+            "/begin COMPU_METHOD state \"\" TAB_VERB \"%1.0\" \"\" COMPU_TAB_REF state /end COMPU_METHOD\n\
+             /begin COMPU_VTAB state \"\" TAB_VERB 2 0 \"Off\" 1 \"On\" /end COMPU_VTAB\n"
+                .to_owned(),
+            measurement("cal_idle_rpm", "state"),
+            measurement("engine.gear", "state"),
+            measurement("battery_voltage_v", "tenth"),
+            measurement("lambda_ppm", "missing"),
+        ]
+        .concat();
+        let mut project = demo_with_a2l(dir.path(), &a2l);
+        let ctx = egui::Context::default();
+        let own = Labels::from([(1, "First".to_owned())]);
+        limits::request_texts("demo_ecu", "engine.gear", own.clone());
+        limits::apply(&mut project);
+        limits::update(&project);
+        let place = egui::Id::unique("display");
+        let targets = [
+            "cal_idle_rpm",
+            "engine.gear",
+            "battery_voltage_v",
+            "lambda_ppm",
+        ];
+        let targets = targets.map(|path| ("demo_ecu".to_owned(), path.to_owned()));
+        request(place, targets.into(), false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while busy() {
+            apply(&project, &ctx);
+            assert!(Instant::now() < deadline, "the file was not read");
+            thread::sleep(Duration::from_millis(2));
+        }
+        limits::apply(&mut project);
+        limits::update(&project);
+        assert_eq!(limits::problem(), None);
+        let of = |path| limits::meaning_of_path("demo_ecu", path);
+        let texts = [(0, "Off".to_owned()), (1, "On".to_owned())];
+        assert_eq!(of("cal_idle_rpm").texts, Some(texts.into()));
+        assert_eq!(of("engine.gear").texts, Some(own));
+        assert_eq!(of("battery_voltage_v").conversion.unwrap().unit, "V");
+        assert_eq!(limits::of_path("demo_ecu", "battery_voltage_v"), None);
+        let note = note(place).unwrap();
+        assert_eq!(
+            note.text,
+            "Conversion of 1 variable and texts of 1 variable taken from the A2L file. \
+             1 variable with other entries unchanged. 1 variable not or not fully found in it."
+        );
+        assert_eq!(
+            note.details,
+            [
+                "engine.gear: keeps its texts, the A2L file has others",
+                "lambda_ppm: the conversion in the A2L file is not linear",
+            ]
+        );
+    }
+
+    #[test]
     fn missing_limits_come_from_the_file_and_own_ones_stay() {
         let dir = tempfile::tempdir().unwrap();
         let item = |name: &str, rest: &str| {
@@ -547,14 +698,16 @@ pub(super) mod tests {
         };
         frame(Some(("cal_injector_trim[1]", own)));
 
-        request(vec![
+        let place = egui::Id::unique("table");
+        let targets = vec![
             target("battery_voltage_v"),
             target("cal_boost_curve_hpa[0]"),
             target("cal_boost_curve_hpa[1]"),
             target("cal_injector_trim[1]"),
             target("gear_table[0]"),
             target("engine.engine_speed_rpm"),
-        ]);
+        ];
+        request(place, targets, true);
         let deadline = Instant::now() + Duration::from_secs(20);
         while busy() {
             frame(None);
@@ -586,7 +739,8 @@ pub(super) mod tests {
             None,
             "stored as it is"
         );
-        let note = note().unwrap();
+        assert_eq!(super::note(egui::Id::unique("other")), None);
+        let note = note(place).unwrap();
         assert_eq!(
             note.text,
             "Limits of 3 parameters and conversion of 1 parameter taken from the A2L file. \
@@ -603,9 +757,9 @@ pub(super) mod tests {
         );
 
         // An ECU without an A2L file.
-        request(vec![("other".into(), "a".into())]);
+        request(place, vec![("other".into(), "a".into())], true);
         frame(None);
         assert!(!busy());
-        assert_eq!(super::note().unwrap().kind, StatusKind::Error);
+        assert_eq!(super::note(place).unwrap().kind, StatusKind::Error);
     }
 }

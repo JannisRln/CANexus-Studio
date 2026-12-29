@@ -1078,6 +1078,19 @@ impl StoreState {
             self.series
                 .retain(|series| series.meta.key.as_xcp().is_none());
             self.xcp = Some(Arc::clone(&batch.acquisition));
+            // A selection has no names, or those of an earlier measurement.
+            for descriptor in batch.acquisition.descriptors() {
+                let selected = self
+                    .selection
+                    .iter_mut()
+                    .find(|meta| meta.key.as_xcp() == Some(&descriptor.key));
+                if let Some(meta) = selected {
+                    meta.labels.clone_from(&descriptor.labels);
+                    if !meta.fits_budget() {
+                        meta.labels = Vec::new();
+                    }
+                }
+            }
         }
         let Some(session) = self.session else {
             return;
@@ -1153,7 +1166,7 @@ impl StoreState {
                 self.counters.foreign_samples += 1;
                 continue;
             }
-            // A saved selection has no names; the verified firmware does.
+            // A signal selected during the measurement has no names yet.
             if series.meta.labels.is_empty() && !descriptor.labels.is_empty() {
                 series.meta.labels.clone_from(&descriptor.labels);
                 if !series.meta.fits_budget() {
