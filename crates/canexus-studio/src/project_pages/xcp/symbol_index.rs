@@ -221,7 +221,7 @@ pub(super) struct Values {
 
 fn too_many(limit: usize) -> String {
     format!(
-        "More than {limit} values. An ECU measures at most {limit} signals: choose fewer elements or open the struct and take single members."
+        "More than {limit} values at once: choose fewer elements or open the struct and take single members."
     )
 }
 

@@ -34,7 +34,7 @@ use crate::{
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
         calibration::{self, Entry},
-        conversion_dialog, from_a2l, is_unreadable, limits,
+        conversion_dialog, from_a2l, limits, not_measured,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
@@ -721,11 +721,8 @@ fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     if !row.bus.is_empty() {
         lines.push(row.bus.clone());
     }
-    if row.key.as_xcp().is_some_and(is_unreadable) {
-        lines.push(
-            "Not measured: outside the RAM of the firmware or the address ranges entered in the ECU setup. Enter its range there."
-                .to_owned(),
-        );
+    if let Some(left_out) = row.key.as_xcp().and_then(not_measured) {
+        lines.push(format!("Not measured: {}", left_out.reason()));
     }
     if !row.raw.is_empty() {
         lines.push(format!("Raw {}", row.raw));
@@ -746,8 +743,10 @@ fn measurement_state(row: &NumericRow, slots: &[DbcSlot], measuring: bool) -> (S
     if missing {
         return (StatusKind::Error, "Missing database".into());
     }
-    if measuring && row.key.as_xcp().is_some_and(is_unreadable) {
-        return (StatusKind::Warning, "Outside readable ranges".into());
+    if let Some(left_out) = row.key.as_xcp().and_then(not_measured) {
+        if measuring {
+            return (StatusKind::Warning, left_out.label().into());
+        }
     }
     if row
         .timestamp
@@ -904,7 +903,7 @@ fn show_row(
         .and_then(|conversion| physical_value(conversion, row.exact));
     let (measured, measured_text) = measurement_state(row, slots, measuring);
     // Why there is no value matters more than what could be written.
-    let left_out = measuring && row.key.as_xcp().is_some_and(is_unreadable);
+    let left_out = measuring && row.key.as_xcp().and_then(not_measured).is_some();
     let state = entry
         .as_ref()
         .filter(|_| !left_out)

@@ -6,15 +6,14 @@
 //! each signal is shown and which rate it has. Rate changes are staged in the
 //! same ECU draft that the ECU setup edits; Save Project publishes them.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
-use canexus_core::{measurement::xcp::XcpSignalKey, xcp::dynamic_daq::MAX_LISTS};
+use canexus_core::measurement::xcp::XcpSignalKey;
 use canexus_project::xcp_ecu::{self, DaqSettings, EcuDefinition};
 use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 use toml::{Table, Value};
 
-use super::MAX_SELECTIONS;
 use crate::{
     project_ui::ProjectUi,
     toolbar_icons::{icon_button, ToolbarIcon},
@@ -73,8 +72,35 @@ thread_local! {
     /// Measurement and connection test state per ECU, for this frame.
     static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STATES: RefCell<Vec<EcuState>> = const { RefCell::new(Vec::new()) };
-    /// Shown variables outside the readable address ranges of their ECU.
-    static UNREADABLE: RefCell<Vec<XcpSignalKey>> = const { RefCell::new(Vec::new()) };
+    /// Shown variables that the measurement leaves out.
+    static NOT_MEASURED: RefCell<HashMap<XcpSignalKey, NotMeasured>> = RefCell::default();
+}
+
+/// Why the measurement leaves a shown variable out.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum NotMeasured {
+    /// Outside the RAM of the firmware or the entered address ranges.
+    OutsideRanges,
+    /// Larger than an XCP packet on Classic CAN.
+    TooLarge,
+}
+
+impl NotMeasured {
+    /// Short state for a table cell.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OutsideRanges => "Outside readable ranges",
+            Self::TooLarge => "Too large for XCP on CAN",
+        }
+    }
+
+    /// The reason, and what helps.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::OutsideRanges => "outside the RAM of the firmware or the address ranges entered in the ECU setup. Enter its range there.",
+            Self::TooLarge => "an XCP packet on Classic CAN carries at most 7 bytes of data. Measure a smaller variable, for example a copy as float.",
+        }
+    }
 }
 
 /// What the measurement controller currently says about one ECU.
@@ -93,14 +119,13 @@ pub(super) fn set_states(capturing: bool, states: Vec<EcuState>) {
     STATES.set(states);
 }
 
-pub(super) fn set_unreadable(signals: Vec<XcpSignalKey>) {
-    UNREADABLE.set(signals);
+pub(super) fn set_not_measured(signals: HashMap<XcpSignalKey, NotMeasured>) {
+    NOT_MEASURED.set(signals);
 }
 
-/// Whether the measurement leaves this variable out, because it is outside
-/// the readable address ranges of its ECU.
-pub(crate) fn is_unreadable(key: &XcpSignalKey) -> bool {
-    UNREADABLE.with_borrow(|signals| signals.contains(key))
+/// Why the measurement leaves this variable out, if it does.
+pub(crate) fn not_measured(key: &XcpSignalKey) -> Option<NotMeasured> {
+    NOT_MEASURED.with_borrow(|signals| signals.get(key).copied())
 }
 
 /// The ECU whose connection test was requested since the last call.
@@ -145,15 +170,19 @@ pub(super) fn connection_test(ui: &mut egui::Ui, ecu: &str, blocked: Option<&str
 
 fn group(shown: Vec<(Place, Vec<XcpSignalKey>)>) -> Vec<Measured> {
     let mut result: Vec<Measured> = Vec::new();
+    let mut known: HashMap<XcpSignalKey, usize> = HashMap::new();
     for (place, keys) in shown {
         for key in keys {
-            match result.iter_mut().find(|signal| signal.key == key) {
-                Some(signal) if signal.places.contains(&place) => {}
-                Some(signal) => signal.places.push(place.clone()),
-                None => result.push(Measured {
-                    key,
-                    places: vec![place.clone()],
-                }),
+            let index = *known.entry(key).or_insert_with_key(|key| {
+                result.push(Measured {
+                    key: key.clone(),
+                    places: Vec::new(),
+                });
+                result.len() - 1
+            });
+            let places = &mut result[index].places;
+            if !places.contains(&place) {
+                places.push(place.clone());
             }
         }
     }
@@ -350,7 +379,7 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
     rates.dedup();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "{} of {MAX_SELECTIONS} signals · {} of {MAX_LISTS} rates{}",
+            "{} signals · {} rates{}",
             signals.len(),
             rates.iter().flatten().count(),
             if polled > 0 {
@@ -360,7 +389,7 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
             },
         ))
         .on_hover_text(
-            "Signals shown in plots and value displays on any page are measured. Each rate in use is one DAQ list on the ECU. Signals without a rate are read by polling.",
+            "Signals shown in plots and value displays on any page are measured. Each rate in use is one DAQ list on the ECU. Signals without a rate are read by polling, and so are those for which the ECU has no DAQ memory left.",
         );
         ui.menu_button("Set all rates", |ui| {
             if let Some(event) = rate_entries(ui, ecu, daq, None) {
@@ -369,20 +398,6 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
             }
         });
     });
-    for (problem, text) in [
-        (
-            signals.len() > MAX_SELECTIONS,
-            "Too many signals: remove some to measure this ECU.",
-        ),
-        (
-            rates.iter().flatten().count() > MAX_LISTS,
-            "Too many different rates: use fewer to measure this ECU.",
-        ),
-    ] {
-        if problem {
-            components::status(ui, StatusKind::Warning, text);
-        }
-    }
     let saved = saved(project, ecu);
     let mut other = definition.clone();
     if let Some(saved) = &saved {

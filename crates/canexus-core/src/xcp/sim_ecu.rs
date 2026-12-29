@@ -31,7 +31,6 @@ const ERR_MEMORY_OVERFLOW: u8 = 0x30;
 /// Bounded memory and DAQ resources of one simulated ECU.
 const MAX_REGION_BYTES: usize = 1 << 20;
 const MAX_REGIONS: usize = 16;
-const MAX_ODTS: usize = 64;
 const MAX_ODT_ENTRIES: usize = 63;
 const MAX_ENTRY_SIZE: u8 = 8;
 const MAX_IDENTITY: usize = 128;
@@ -60,6 +59,9 @@ pub struct SimConfig {
     /// Periods of the DAQ event channels 0, 1, … in milliseconds (1–255);
     /// between one and [`MAX_EVENTS`] channels.
     pub event_periods_ms: &'static [u8],
+    /// ODTs that fit into the DAQ memory; at most the 252 that absolute
+    /// identification can name.
+    pub max_odts: u8,
 }
 
 impl Default for SimConfig {
@@ -69,6 +71,7 @@ impl Default for SimConfig {
             max_cto: 8,
             max_dto: 8,
             event_periods_ms: &[10],
+            max_odts: super::dynamic_daq::MAX_PACKETS as u8,
         }
     }
 }
@@ -577,6 +580,7 @@ impl SimEcu {
     }
 
     fn alloc_odt(&mut self, list: u16, count: u8) -> Vec<u8> {
+        let max_odts = usize::from(self.config.max_odts);
         let Some(lists) = self.lists.as_mut() else {
             return vec![0xfe, ERR_SEQUENCE];
         };
@@ -589,7 +593,7 @@ impl SimEcu {
             return vec![0xfe, ERR_SEQUENCE];
         }
         let total: usize = lists.iter().map(|list| list.odts.len()).sum();
-        if count == 0 || total + usize::from(count) > MAX_ODTS {
+        if count == 0 || total + usize::from(count) > max_odts {
             return vec![0xfe, ERR_MEMORY_OVERFLOW];
         }
         lists[index].odts = vec![Vec::new(); usize::from(count)];

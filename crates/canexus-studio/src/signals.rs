@@ -751,7 +751,7 @@ impl ProjectGraphics {
         if !bindings.contains(binding) {
             bindings.push(binding.clone());
         }
-        if bindings.len() > MAX_SELECTED || keys.len() > MAX_SELECTED {
+        if bindings.len() > MAX_SELECTED || keys.len() > MAX_OBJECTS {
             return Err("Signal binding or shared decoder limit reached.");
         }
         Ok(bindings)
@@ -2558,7 +2558,7 @@ impl SignalWorkspace {
             }
         }
         if bindings.len() > MAX_SELECTED {
-            return Err("A plot or value display holds at most 32 signals.");
+            return Err("A plot or value display holds at most 256 signals.");
         }
         Ok(bindings)
     }

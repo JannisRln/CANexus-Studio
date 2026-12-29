@@ -61,8 +61,8 @@ use canexus_firmware_debug::types::BitSlice;
 pub const CONTEXT_VERSION: u32 = 4;
 /// Most contexts kept for one recording.
 pub const MAX_CONTEXTS: usize = 256;
-/// Most entries over all ODTs of one context.
-pub const MAX_ENTRIES: usize = 4096;
+/// Most entries over all ODTs of one context, and most polled signals.
+pub const MAX_ENTRIES: usize = 65_536;
 /// Most address changes of one context. A pointer that changes with every
 /// check reaches it after about five hours.
 pub const MAX_ADDRESS_CHANGES: usize = 200_000;
@@ -71,8 +71,8 @@ pub const MAX_PENDING_SAMPLES: usize = 4096;
 /// Room for the texts of one context, so that [`MAX_CONTEXTS`] fit the file.
 const MAX_LABEL_BYTES: usize = 16 * 1024;
 const MAX_ODTS: usize = 0xfc;
-/// Most DAQ lists of one acquisition.
-pub const MAX_LISTS: usize = 8;
+/// Most DAQ lists of one acquisition: each has a packet of its own.
+pub const MAX_LISTS: usize = MAX_ODTS;
 const MAX_IDENTITY_HEX: usize = 128;
 
 /// Byte order of a recorded field or timestamp.

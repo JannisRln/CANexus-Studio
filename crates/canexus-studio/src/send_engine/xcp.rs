@@ -19,7 +19,7 @@ use canexus_core::{
         identity::{
             BuildIdContract, Compatibility, CompleteIdentity, IdentityEvidence, MAX_EPK_BYTES,
         },
-        AddressGranularity, ConnectionInfo, Identification, Response, Session,
+        AddressGranularity, ConnectionInfo, Identification, Response, Session, State,
     },
     SourceId,
 };
@@ -110,6 +110,8 @@ struct Dynamic {
     /// address now.
     requests: Vec<dynamic_daq::ListRequest>,
     lists: Vec<LiveList>,
+    /// Signals for which the ECU has no room in a list; they are polled.
+    left: Vec<u64>,
     following: follow::Following,
     output: Output,
     published: bool,
@@ -371,6 +373,9 @@ pub(crate) struct Status {
     pub blocks: Blocks,
     /// Signals behind pointers that are not measured as requested.
     pub pointers: PointerNotes,
+    /// Signals with a rate that are polled, because the ECU has no room for
+    /// them in its DAQ lists.
+    pub without_room: usize,
 }
 
 impl Status {
@@ -455,8 +460,8 @@ enum Read {
 struct Polling {
     /// Signal of the outstanding read.
     active: Option<u64>,
-    /// Position in the pointers, the plan's polled signals and the displaced
-    /// ones.
+    /// Position in the pointers, the plan's polled signals, those without room
+    /// in a list and the displaced ones.
     cursor: usize,
     /// Start of the current round.
     round: Duration,
@@ -483,6 +488,7 @@ impl Polling {
             .prepared
             .polled()
             .iter()
+            .chain(&dynamic.left)
             .chain(&following.displaced)
             .skip(self.cursor.saturating_sub(pointers));
         if self.cursor < pointers {
@@ -564,7 +570,7 @@ impl TxEngine {
             let changes = std::mem::take(&mut pending.context.changes);
             return (!changes.is_empty()).then_some(ContextNews::Moved(changes));
         }
-        let polls = dynamic.plan.prepared.polls();
+        let polls = dynamic.plan.prepared.polls(&dynamic.left);
         if dynamic.lists.is_empty() && polls.is_empty() {
             return None;
         }
@@ -690,7 +696,6 @@ impl TxEngine {
                     && plan
                         .prepared
                         .matches_selection(probe.generation, plan.descriptors.len())
-                    && plan.descriptors.len() <= 32
                     // Without signals the plan serves only its blocks.
                     && !(plan.descriptors.is_empty() && plan.blocks().is_empty())
                     && match probe.mode {
@@ -717,6 +722,7 @@ impl TxEngine {
                     )),
                     requests: plan.lists.clone(),
                     lists: Vec::new(),
+                    left: Vec::new(),
                     following: follow::Following::new(&plan.prepared),
                     published: false,
                     plan,
@@ -1329,6 +1335,29 @@ impl Pending {
         Ok(false)
     }
 
+    /// Reduces the lists to what the ECU has room for; the other signals are
+    /// polled. Returns whether a list is left.
+    fn fit(&mut self, status: &mut Status) -> Result<bool, &'static str> {
+        let expected = self.probe.identity.ok_or("Missing identity contract")?;
+        let d = self.dynamic.as_mut().ok_or("Missing ELF plan")?;
+        let fitted = d
+            .plan
+            .prepared
+            .fit(
+                &self.session,
+                &d.requests,
+                &d.following.pointers,
+                evidence(expected, &self.identity),
+            )
+            .map_err(|_| "ELF plan incompatible with ECU limits. No allocation sent.")?;
+        d.requests = fitted.lists;
+        d.left.extend(fitted.left);
+        status.without_room = d.left.len();
+        let listed = !d.requests.is_empty();
+        self.select_lists();
+        Ok(listed)
+    }
+
     /// Specs and event channels of the lists to configure.
     fn select_lists(&mut self) {
         if let Some(dynamic) = &self.dynamic {
@@ -1598,6 +1627,14 @@ impl Pending {
                     return Ok(Next::Upload);
                 }
             }
+            Response::Rejected {
+                command: canexus_core::xcp::CommandKind::Daq(Control::Configure(_)),
+                ..
+            } if self.dynamic.is_some() && matches!(self.session.state(), State::Connected(_)) => {
+                // The ECU has less room. Nothing was started, and the next
+                // attempt begins with FREE_DAQ.
+                return Ok(Next::Status);
+            }
             Response::Rejected { command, .. } => {
                 if self.dynamic.is_some()
                     && matches!(
@@ -1636,6 +1673,11 @@ impl Pending {
                     {
                         return Err("ELF binding lost before FREE_DAQ");
                     }
+                    if !self.fit(status)? {
+                        self.stream = Some(Stream::without_lists(frame.id.sequence));
+                        return Ok(Next::Stay);
+                    }
+                    let d = self.dynamic.as_ref().ok_or("Missing ELF plan")?;
                     let result = d.plan.prepared.begin(
                         &mut self.session,
                         &d.requests,

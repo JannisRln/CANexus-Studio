@@ -22,7 +22,7 @@ use super::{
     },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -63,7 +63,7 @@ use computed::{ComputedSet, Held};
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
 /// Simultaneous logical objects admitted by this decoder context.
-pub const MAX_OBJECTS: usize = 256;
+pub const MAX_OBJECTS: usize = 1024;
 /// Default decode queue entries before a capture sizes it from its
 /// retained history (DEV-DEC-050). Storage grows only while the decoder
 /// lags and is released again once it catches up.
@@ -461,11 +461,30 @@ impl Bus {
 }
 
 /// Upper bound on series (selected signals times observed buses).
-pub const MAX_SERIES: usize = 512;
+pub const MAX_SERIES: usize = 2048;
 
 /// Per-series passive owner quota. Other service contexts have their own limits.
 const MAX_VIEW_OWNERS: usize = 256;
 type ViewRegistry = Registry<SignalKey, ConsumerId>;
+
+/// The lowest palette slot that is not in `used`.
+fn free_color(used: impl Iterator<Item = usize>) -> usize {
+    let used: HashSet<usize> = used.collect();
+    (0..=used.len())
+        .find(|slot| !used.contains(slot))
+        .unwrap_or(0)
+}
+
+/// Where the signals of the current XCP acquisition go, so that no sample
+/// searches the selection. Positions are valid for one store revision.
+#[derive(Debug, Default)]
+struct XcpTargets {
+    revision: Option<u64>,
+    /// Selection position per descriptor; `None` if nothing shows it.
+    selection: Vec<Option<usize>>,
+    /// Series of the last sample per descriptor; checked before use.
+    series: Vec<usize>,
+}
 
 /// Mutable store contents guarded by the hub's mutex.
 ///
@@ -503,6 +522,7 @@ pub struct StoreState {
     artifact_revision: u64,
     session: Option<MeasurementSessionId>,
     xcp: Option<Arc<XcpAcquisition>>,
+    xcp_targets: XcpTargets,
     dbc: Arc<DbcSet>,
     frame_sources: FrameSources,
     /// Position in `frame_sources` of every described signal.
@@ -547,6 +567,7 @@ impl StoreState {
             artifact_revision: 0,
             session: None,
             xcp: None,
+            xcp_targets: XcpTargets::default(),
             dbc: Arc::new(Vec::new()),
             frame_sources: Arc::new([]),
             frame_index: HashMap::new(),
@@ -935,10 +956,9 @@ impl StoreState {
             .filter(|index| &self.series[*index].meta.key == key)
             .collect();
         for (nth, index) in own.into_iter().enumerate() {
-            let free = |slot: &usize| self.series.iter().all(|s| s.meta.color != *slot);
             self.series[index].meta.color = match nth {
                 0 => color,
-                _ => (0..MAX_SERIES).find(free).unwrap_or(0),
+                _ => free_color(self.series.iter().map(|series| series.meta.color)),
             };
         }
     }
@@ -953,10 +973,7 @@ impl StoreState {
         if let Some(signal) = self.computed.get(&meta.key) {
             meta.unit.clone_from(&signal.meta.unit);
         }
-        let used = self.selection();
-        meta.color = (0..MAX_OBJECTS)
-            .find(|slot| used.iter().all(|other| other.color != *slot))
-            .unwrap_or(0);
+        meta.color = free_color(self.selection().iter().map(|other| other.color));
         // It may have been an input of a computed signal until now.
         self.recolor(&meta.key, meta.color);
         self.selection.insert(self.visible, meta);
@@ -1061,9 +1078,7 @@ impl StoreState {
             .iter()
             .any(|series| series.meta.color == meta.color)
         {
-            meta.color = (0..MAX_SERIES)
-                .find(|slot| self.series.iter().all(|series| series.meta.color != *slot))
-                .unwrap_or(0);
+            meta.color = free_color(self.series.iter().map(|series| series.meta.color));
         }
         let artifact_revision = if key.as_xcp().is_some() {
             self.xcp.as_ref()?.generation()
@@ -1183,6 +1198,7 @@ impl StoreState {
             self.series
                 .retain(|series| series.meta.key.as_xcp().is_none());
             self.xcp = Some(Arc::clone(&batch.acquisition));
+            self.xcp_targets.revision = None;
             // A selection has no names, or those of an earlier measurement.
             for descriptor in batch.acquisition.descriptors() {
                 let selected = self
@@ -1200,6 +1216,23 @@ impl StoreState {
         let Some(session) = self.session else {
             return;
         };
+        if self.xcp_targets.revision != Some(self.revision) {
+            let shown: HashMap<&XcpSignalKey, usize> = self
+                .selection
+                .iter()
+                .enumerate()
+                .filter_map(|(position, meta)| Some((meta.key.as_xcp()?, position)))
+                .collect();
+            let descriptors = batch.acquisition.descriptors();
+            self.xcp_targets = XcpTargets {
+                revision: Some(self.revision),
+                selection: descriptors
+                    .iter()
+                    .map(|descriptor| shown.get(&descriptor.key).copied())
+                    .collect(),
+                series: vec![usize::MAX; descriptors.len()],
+            };
+        }
         for (position, (index, observation)) in batch.samples.into_iter().enumerate() {
             let Some(descriptor) = batch.acquisition.descriptors().get(index) else {
                 self.counters.foreign_samples += 1;
@@ -1230,11 +1263,7 @@ impl StoreState {
                 self.counters.foreign_samples += 1;
                 continue;
             }
-            let Some(selection) = self
-                .selection
-                .iter()
-                .position(|meta| meta.key.as_xcp() == Some(&descriptor.key))
-            else {
+            let Some(selection) = self.xcp_targets.selection.get(index).copied().flatten() else {
                 continue;
             };
             let t = if let Some(ns) = timeline_ns.and_then(|times| times.get(position)) {
@@ -1259,9 +1288,17 @@ impl StoreState {
                 artifact_revision: batch.acquisition.generation(),
                 data_generation: self.data_generation,
             };
-            let Some(series_index) = self.series_index_from_selection(selection, bus) else {
-                continue;
-            };
+            let known = self.xcp_targets.series[index];
+            let known = self.series.get(known).is_some_and(|series| {
+                series.bus == bus && series.meta.key.as_xcp() == Some(&descriptor.key)
+            });
+            if !known {
+                let Some(found) = self.series_index_from_selection(selection, bus) else {
+                    continue;
+                };
+                self.xcp_targets.series[index] = found;
+            }
+            let series_index = self.xcp_targets.series[index];
             let series = &mut self.series[series_index];
             if series.measurement_key().is_none_or(|expected| {
                 expected.source != source

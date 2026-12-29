@@ -201,12 +201,12 @@ impl IdentityContract {
 }
 
 /// Most read-only ranges of one ECU (TriCore: DSPRs of several cores, LMU).
-pub const MAX_DAQ_RANGES: usize = 8;
-/// Most named event channels of one ECU. At most eight of them can be in
-/// use at once: one DAQ list is used per event.
-pub const MAX_DAQ_EVENTS: usize = 32;
-/// Most per-signal rates of one ECU.
-pub const MAX_DAQ_RATES: usize = 256;
+pub const MAX_DAQ_RANGES: usize = 64;
+/// Most named event channels of one ECU. Bounds the file, far above what an
+/// ECU offers.
+pub const MAX_DAQ_EVENTS: usize = 256;
+/// Most per-signal rates of one ECU. Bounds the file, not a measurement.
+pub const MAX_DAQ_RATES: usize = 65_536;
 /// Longest event name and signal path.
 pub const MAX_DAQ_TEXT: usize = 512;
 

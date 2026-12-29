@@ -18,7 +18,7 @@ use super::{AddressChange, XcpDaqDecodeContext, MAX_CONTEXTS};
 /// Companion file name inside a recording run directory (JSON lines).
 pub const CONTEXT_FILE: &str = "xcp-daq-contexts.jsonl";
 /// Bound of the companion file that a reader accepts.
-pub const MAX_CONTEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One line of the file.
 #[derive(Clone, Debug, PartialEq)]

@@ -363,7 +363,7 @@ mod reveal;
 mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
 pub(crate) use xcp::{
-    calibration, conversion_dialog, from_a2l, is_unreadable, limits, parameter_sets,
+    calibration, conversion_dialog, from_a2l, limits, not_measured, parameter_sets,
     release_idle_indices, searchable_ecus, set_graphics_targets, set_input_values,
     set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
     ArrayInput, EcuMeasurements, EcuRoutes, EcuSetup, InputValue, MeasureInputs, MeasureRequest,

@@ -560,22 +560,9 @@ impl XcpView {
         &self,
         page: &Page,
         explorer: &mut Explorer,
-        measuring: &Measuring,
         project: &ProjectUi,
     ) -> Result<Vec<crate::plot::SignalBinding>, String> {
         let values = explorer.focused_values(page).map_err(Clone::clone)?;
-        let new = values
-            .rows
-            .iter()
-            .filter_map(|&id| page.index.row(id)?.selection)
-            .filter(|selection| measuring.signal(selection).is_none())
-            .count();
-        let measured = measuring.signals.len();
-        if measured + new > MAX_SELECTIONS {
-            return Err(format!(
-                "{new} more values do not fit: an ECU measures at most {MAX_SELECTIONS} signals and {measured} are shown already. Remove some under Measured, or choose fewer."
-            ));
-        }
         self.plot_bindings(page, &values.rows, project)
     }
 
@@ -938,7 +925,7 @@ impl XcpView {
                 }
                 if let Some((id, panel)) = actions.add {
                     explorer.pick(id);
-                    match self.focused_bindings(page, explorer, &measuring, project) {
+                    match self.focused_bindings(page, explorer, project) {
                         // The rate in the list shows the result.
                         Ok(bindings) => {
                             super::GRAPHICS_ADD
@@ -957,7 +944,7 @@ impl XcpView {
                 }
                 if let Some(id) = actions.drag {
                     explorer.pick(id);
-                    match self.focused_bindings(page, explorer, &measuring, project) {
+                    match self.focused_bindings(page, explorer, project) {
                         Ok(bindings) => {
                             explorer.notice = None;
                             egui::DragAndDrop::set_payload(

@@ -68,14 +68,16 @@ pub(crate) use measure::{
 };
 pub(crate) use routes::{EcuRoutes, Routes};
 pub(crate) use signal_list::{
-    is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,
+    not_measured, set_measured_signals, take_setup_request, take_signal_removals,
     Place as SignalPlace,
 };
 pub(crate) use variable_search::{
     searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,
 };
 
-const MAX_SELECTIONS: usize = 32;
+/// Most values that one step adds or a saved widget holds. Bounds the work
+/// of a choice such as `[*]`, not what an ECU measures.
+const MAX_SELECTIONS: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 12_000;
 const MAX_SEARCH_BYTES: usize = 512;
 const MAX_WORKERS: usize = 2;
@@ -2496,10 +2498,7 @@ impl XcpView {
                             .map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
                         let mut selected_action = None;
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
-                                "{} / {MAX_SELECTIONS} measurements",
-                                self.selected.len()
-                            ));
+                            ui.label(format!("{} measurements", self.selected.len()));
                             if ui
                                 .add_enabled(
                                     current && state.job.is_none() && !self.selected.is_empty(),

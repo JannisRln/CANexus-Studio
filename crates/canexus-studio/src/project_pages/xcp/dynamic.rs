@@ -1,7 +1,8 @@
 //! Runtime-only, read-only ELF mapping and guarded DAQ preparation.
 use super::{
-    artifact_index, components, egui, limits::Meaning, ButtonKind, ElfArtifact, LoadedProject,
-    ProjectUi, Selection, StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
+    artifact_index, components, egui, limits::Meaning, signal_list::NotMeasured, ButtonKind,
+    ElfArtifact, LoadedProject, ProjectUi, Selection, StatusKind, WorkerPermit, XcpView,
+    MAX_ELF_BYTES,
 };
 use crate::send_engine::xcp::{DynamicPlan, Expected, Mode, Probe};
 use canexus_core::dbc::import::DbcValueEntry;
@@ -303,16 +304,16 @@ pub(super) fn ecu_memory(
 pub(super) enum Build {
     Working,
     Ready(Arc<DynamicPlan>),
-    /// These variables are not in the readable address ranges of the ECU.
-    /// The others can be measured with a plan without them.
-    Unreadable(Vec<Selection>),
+    /// These variables cannot be measured, for the given reason. The others
+    /// can be measured with a plan without them.
+    LeftOut(NotMeasured, Vec<Selection>),
     Failed(String),
 }
 
 /// Why a plan could not be prepared.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Problem {
-    Unreadable(Vec<Selection>),
+    LeftOut(NotMeasured, Vec<Selection>),
     Other(String),
 }
 
@@ -331,13 +332,9 @@ impl From<&str> for Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreadable(variables) => {
+            Self::LeftOut(reason, variables) => {
                 let names: Vec<_> = variables.iter().map(Selection::label).collect();
-                write!(
-                    f,
-                    "Outside the readable address ranges of this ECU: {}.",
-                    names.join(", ")
-                )
+                write!(f, "{}: {}.", reason.label(), names.join(", "))
             }
             Self::Other(text) => f.write_str(text),
         }
@@ -452,9 +449,16 @@ impl Key {
         let catalog = elf
             .prepare_catalog()
             .map_err(|e| format!("ELF catalog: {e:?}"))?;
+        let mut too_large = Vec::new();
         for selection in &self.selected {
-            super::scalar_facts(catalog.borrow_dependent(), selection)?;
+            let facts = super::scalar_facts(catalog.borrow_dependent(), selection)?;
             super::resolution::check_ecu(project, &self.artifact, selection)?;
+            if facts.bytes >= MAX_CTO {
+                too_large.push(selection.clone());
+            }
+        }
+        if !too_large.is_empty() {
+            return Err(Problem::LeftOut(NotMeasured::TooLarge, too_large));
         }
         let maps = self.memory.maps(elf.bytes())?;
         let session = CalibrationSession::new_prepared(
@@ -493,7 +497,7 @@ impl Key {
             .map(|(selection, _)| selection.clone())
             .collect();
         if !unreadable.is_empty() {
-            return Err(Problem::Unreadable(unreadable));
+            return Err(Problem::LeftOut(NotMeasured::OutsideRanges, unreadable));
         }
         let signals: Vec<_> = symbols
             .iter()
@@ -707,7 +711,9 @@ impl Setup {
             return Build::Working;
         }
         match &self.problem {
-            Some(Problem::Unreadable(variables)) => return Build::Unreadable(variables.clone()),
+            Some(Problem::LeftOut(reason, variables)) => {
+                return Build::LeftOut(*reason, variables.clone())
+            }
             Some(Problem::Other(message)) => return Build::Failed(message.clone()),
             None => {}
         }
@@ -967,7 +973,7 @@ mod tests {
         let problem = key.prepare(&project).unwrap_err();
         assert_eq!(
             problem,
-            Problem::Unreadable(vec![variable("cal_idle_rpm")]),
+            Problem::LeftOut(NotMeasured::OutsideRanges, vec![variable("cal_idle_rpm")]),
             "{problem}"
         );
         assert!(problem.to_string().contains("cal_idle_rpm"));
@@ -1056,7 +1062,7 @@ mod tests {
         key.selected = vec![variable("cal_idle_rpm")];
         assert_eq!(
             key.prepare(&project).unwrap_err(),
-            Problem::Unreadable(key.selected.clone())
+            Problem::LeftOut(NotMeasured::OutsideRanges, key.selected.clone())
         );
         // Without a check nothing is prepared.
         key.epk_extension = None;
@@ -1146,7 +1152,7 @@ mod tests {
         .unwrap()]);
         assert_eq!(
             key.prepare(&project).unwrap_err(),
-            Problem::Unreadable(key.selected.clone()),
+            Problem::LeftOut(NotMeasured::OutsideRanges, key.selected.clone()),
             "only the variables outside the ranges are named"
         );
         key.route.identity = Expected::new(128, &[0]);
