@@ -4397,7 +4397,12 @@ mod tests {
         for row in timed.rows.iter().filter(|row| row.observations > 0) {
             let periods = row.periods.unwrap();
             assert!((periods.mean_ns - 300e6).abs() < 1.0, "{row:?}");
-            assert!(row.mean_error_ns.unwrap().abs() < 1.0);
+            assert!(
+                row.mean_error_ns(crate::msg_timing::Period::Start)
+                    .unwrap()
+                    .abs()
+                    < 1.0
+            );
             assert_eq!(row.timeout, Some(Duration::from_millis(600)));
             assert_ne!(
                 row.state,

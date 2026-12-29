@@ -1,8 +1,15 @@
 # Implementation status
 
+## DEV-032 — Message timing over the last seconds (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `192e07d0`; PR #669. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs` (new); Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-152.
+- Added: Bus Statistics shows the measured periods, the jitter and the received frames of the [last 10 or 60 seconds](DEV-032-message-timing.md#last-10-or-60-seconds-2026-12-29) instead of the whole measurement. Can be changed at any time, also after Stop and in a replay. The Trace shows the same period.
+- Evidence (Linux, local): Clippy; 3727 workspace tests passed, 86 ignored. A test compares every step of a window with a direct calculation. In the running app (Xvfb, dark): the periods during a measurement of the demo vehicle and after Stop, in Bus Statistics and in the Inspector. Not checked: a disturbed real bus, native Windows use.
+- Remaining for REQ-TRACE-041: a freely chosen time range; rates and periods of messages without a cycle time in the DBC.
+
 ## DEV-008 / DEV-025 — Sort the Trace by several columns; message timing in the Trace (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ab64834d`; PR #668. Owned scope: Studio `trace_query.rs`, `trace_query/live.rs`, `trace_query_view.rs`, `trace_controls.rs`, `trace_timing.rs` (new), `trace_profile.rs`, Trace header, toolbar and Inspector in `main.rs`. REQ-TRACE-007, REQ-TRACE-070, DEV-DEC-151.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `ab64834d`; PR #668, merged as `192e07d0` with 7 of 7 checks passed on `127eaca7`. Owned scope: Studio `trace_query.rs`, `trace_query/live.rs`, `trace_query_view.rs`, `trace_controls.rs`, `trace_timing.rs` (new), `trace_profile.rs`, Trace header, toolbar and Inspector in `main.rs`. REQ-TRACE-007, REQ-TRACE-070, DEV-DEC-151.
 - Added: Shift+click on a Trace header [sorts by a further column](DEV-008-global-trace-query.md#several-sort-columns-2026-12-29), up to three. The headers show the order. It is saved with the view and works in both modes, in the background search and in a replay.
 - Added: the Inspector and the tooltip of the Status column show the [message timing](DEV-025-semantic-trace.md#message-timing-of-a-frame-2026-12-29): DBC cycle time, measured periods, jitter, limit and gaps, or why there is none.
 - Fixed: a transmitted message showed the timeout state of the received message with the same ID. In a narrow Trace, the page buttons stood below each other and left a large empty area.
