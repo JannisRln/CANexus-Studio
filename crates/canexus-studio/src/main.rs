@@ -30,9 +30,9 @@ mod inspector_diff;
 mod j1939_frames;
 mod j1939_transport;
 mod j1939_widgets;
+mod keymap;
 #[cfg(test)]
 mod live_offline;
-mod measurement_keys;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -138,6 +138,7 @@ use eframe::egui;
 use native_renderer::configure_renderer;
 use shell_preferences::Group as ToolbarGroup;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -1450,7 +1451,12 @@ fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
 
 /// What to do next in a Trace without rows, or why it has none. `None` while
 /// the reason is open (a search or page is still loading) or shown elsewhere.
-fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option<&'static str> {
+fn empty_trace_hint(
+    snapshot: &Snapshot,
+    index: usize,
+    filtered: bool,
+    start_key: Option<&str>,
+) -> Option<Cow<'static, str>> {
     if snapshot.waiting_for_release || snapshot.error.is_some() {
         // The status bar reports both.
         return None;
@@ -1462,22 +1468,27 @@ fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option
         let state = &query.state;
         let finished = state.searching.is_none() && !state.loading_page && state.error.is_none();
         return (finished && filtered && state.total_matches == 0)
-            .then_some("No frame passes the filters.");
+            .then_some("No frame passes the filters.".into());
     }
     if snapshot.retained != 0 {
         let page = [&snapshot.rows, &snapshot.comparison_rows][index];
         return (filtered && !page.is_empty())
-            .then_some("No frame on this page passes the filters.");
+            .then_some("No frame on this page passes the filters.".into());
     }
-    Some(if snapshot.cleared != 0 {
+    let text = if snapshot.cleared != 0 {
         "View cleared. New frames appear here."
     } else if snapshot.replay.is_some() {
         "The recording is open. Press Play to show its frames."
     } else if snapshot.probe.is_some() {
         "Waiting for the first frame."
     } else {
-        "No frames yet. Start the measurement (F9) or open a recording from the File menu."
-    })
+        let key = start_key.map_or(String::new(), |key| format!(" ({key})"));
+        let text = format!(
+            "No frames yet. Start the measurement{key} or open a recording from the File menu."
+        );
+        return Some(text.into());
+    };
+    Some(text.into())
 }
 
 /// Reserves one status line independently of the length of live feedback.
@@ -3410,12 +3421,14 @@ impl Panels<'_> {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
                 let filtered = FilterSummary::new(trace.controls.get(mode), mode).total() != 0;
                 let index = usize::from(*panel == Panel::ComparisonTrace);
-                if let Some(hint) = empty_trace_hint(snapshot, index, filtered) {
+                let start_key = keymap::label(ui.ctx(), CommandId::StartCapture);
+                let hint = empty_trace_hint(snapshot, index, filtered, start_key.as_deref());
+                if let Some(hint) = hint {
                     ui.allocate_ui(egui::vec2(viewport, line_height), |ui| {
                         ui.add_space(line_height);
                         ui.horizontal(|ui| {
                             ui.add_space(trace_style::LEAD_WIDTH);
-                            ds::empty_state(ui, hint);
+                            ds::empty_state(ui, &hint);
                         });
                     });
                 }
@@ -5647,8 +5660,8 @@ const SETUP_NAV_WIDTH: f32 = 200.0;
 const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
 /// Toolbar tooltip: the action and its key.
-fn command_tooltip(id: CommandId, name: &str) -> String {
-    match command_palette::shortcut(id) {
+fn command_tooltip(ctx: &egui::Context, id: CommandId, name: &str) -> String {
+    match keymap::label(ctx, id) {
         Some(keys) => format!("{name} ({keys})"),
         None => name.to_owned(),
     }
@@ -5744,59 +5757,81 @@ enum CommandId {
 #[derive(Clone, Copy)]
 struct Command {
     id: CommandId,
+    /// Name in the settings of the user; never changes (REQ-CMD-002).
+    name: &'static str,
     label: &'static str,
     keywords: &'static str,
+}
+
+impl CommandId {
+    /// The stable name of the registered command.
+    fn name(self) -> &'static str {
+        COMMANDS
+            .iter()
+            .find(|command| command.id == self)
+            .map_or("", |command| command.name)
+    }
 }
 
 const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::StartCapture,
+        name: "measurement.start",
         label: "Start capture",
         keywords: "capture start virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::StopCapture,
+        name: "measurement.stop",
         label: "Stop capture",
         keywords: "capture stop virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::DiscardMeasurement,
+        name: "measurement.discard",
         label: "Discard measurement data",
         keywords: "discard clear empty free release RAM memory capture trace history",
     },
     Command {
         id: CommandId::SaveLayout,
+        name: "project.save",
         label: "Save workspace layout",
-        keywords: "workspace layout save project Ctrl+S",
+        keywords: "workspace layout save project",
     },
     Command {
         id: CommandId::RestoreLayout,
+        name: "project.discard_changes",
         label: "Restore workspace layout",
         keywords: "workspace layout restore discard project changes",
     },
     Command {
         id: CommandId::ResetPanels,
+        name: "panels.reset",
         label: "Reset workspace panels",
         keywords: "workspace panels reset default",
     },
     Command {
         id: CommandId::DockFloatingPanels,
+        name: "panels.dock_all",
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
     },
     Command {
         id: CommandId::SystemDiagnostics,
+        name: "help.system_diagnostics",
         label: "System Diagnostics",
         keywords:
             "queues overflow drops memory loss retention hardware recorder developer diagnostics",
     },
     Command {
         id: CommandId::ShowBusStatistics,
+        name: "bus_statistics.show",
         label: "Show Bus Statistics",
         keywords: "bus statistics load fps rate error counters TEC REC",
     },
     Command {
         id: CommandId::ShowAccessAudit,
+        name: "access_audit.show",
         label: "Show Access & Audit",
         keywords: "access audit approvals revoke service permissions limits query",
     },
@@ -5804,251 +5839,301 @@ const COMMANDS: &[Command] = &[
     // methods as the buttons, so the application service sees one path.
     Command {
         id: CommandId::StopAllTransmit,
+        name: "transmit.stop_all",
         label: "Stop all transmission",
         keywords: "transmit tx stop all send safety",
     },
     Command {
         id: CommandId::StartRecording,
+        name: "recording.start",
         label: "Start recording",
         keywords: "record log logging measurement file pcapng mdf4",
     },
     Command {
         id: CommandId::StopRecording,
+        name: "recording.stop",
         label: "Stop recording",
         keywords: "record log logging measurement file finish",
     },
     Command {
         id: CommandId::OpenRecording,
+        name: "recording.open",
         label: "Open recording",
         keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
     },
     Command {
         id: CommandId::OpenLastRecording,
+        name: "recording.open_last",
         label: "Open last recording",
         keywords: "replay offline recent log file",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
+        name: "trace.profile.semantic",
         label: "Trace: Semantic profile",
         keywords: "trace view profile semantic decoded signals interpretation summary",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Combined),
+        name: "trace.profile.combined",
         label: "Trace: Combined profile",
         keywords: "trace view profile combined semantic raw evidence id data bytes",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Classic),
+        name: "trace.profile.classic",
         label: "Trace: Classic profile",
         keywords: "trace view profile classic frame columns",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Raw),
+        name: "trace.profile.raw",
         label: "Trace: Raw profile",
         keywords: "trace view profile raw bytes source frames dlc",
     },
     Command {
         id: CommandId::TracePluginView,
+        name: "trace.plugin_view",
         label: "Trace: Next plugin view",
         keywords: "trace view profile plugin extension custom provider",
     },
     Command {
         id: CommandId::TraceClearPins,
+        name: "trace.clear_pins",
         label: "Trace: Clear pinned signals",
         keywords: "trace pin unpin signal rows fixed semantic",
     },
     Command {
         id: CommandId::TraceShowSourceFrame,
+        name: "trace.source_frame",
         label: "Trace: Show source frame",
         keywords: "trace source frame occurrence chronological fixed navigate selected",
     },
     Command {
         id: CommandId::TraceChangedOnly,
+        name: "trace.changed_only",
         label: "Trace: Toggle Changed only",
         keywords: "trace changed only filter changes difference previous fixed",
     },
     Command {
         id: CommandId::TraceSetReference,
+        name: "trace.set_reference",
         label: "Trace: Set selected frame as comparison reference",
         keywords: "trace compare reference pin baseline difference diff selected",
     },
     Command {
         id: CommandId::TraceClearReference,
+        name: "trace.clear_reference",
         label: "Trace: Clear comparison reference",
         keywords: "trace compare reference unpin baseline difference diff clear",
     },
     Command {
         id: CommandId::TraceClearView,
+        name: "trace.clear_view",
         label: "Trace: Clear view",
         keywords: "trace clear empty view hide frames",
     },
     Command {
         id: CommandId::TraceShowCleared,
+        name: "trace.show_cleared",
         label: "Trace: Show cleared frames",
         keywords: "trace clear undo restore view frames",
     },
     Command {
         id: CommandId::TraceToggleAge,
+        name: "trace.age",
         label: "Trace: Toggle Age / Time",
         keywords: "trace age time timestamp column switch fixed",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
+        name: "float.trace",
         label: "Float Trace",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Trace),
+        name: "dock.trace",
         label: "Dock Trace",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::ComparisonTrace),
+        name: "float.comparison_trace",
         label: "Float Comparison Trace",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::ComparisonTrace),
+        name: "dock.comparison_trace",
         label: "Dock Comparison Trace",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Inspector),
+        name: "float.inspector",
         label: "Float Inspector",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Inspector),
+        name: "dock.inspector",
         label: "Dock Inspector",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Diagnostics),
+        name: "float.diagnostics",
         label: "Float Diagnostics",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Diagnostics),
+        name: "dock.diagnostics",
         label: "Dock Diagnostics",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Canopen),
+        name: "float.canopen",
         label: "Float CANopen",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Canopen),
+        name: "dock.canopen",
         label: "Dock CANopen",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Signals),
+        name: "float.signals",
         label: "Float Signals",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Signals),
+        name: "dock.signals",
         label: "Dock Signals",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Plot),
+        name: "float.plot",
         label: "Float Plot",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Plot),
+        name: "dock.plot",
         label: "Dock Plot",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Send),
+        name: "float.send",
         label: "Float Send",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Send),
+        name: "dock.send",
         label: "Dock Send",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trigger),
+        name: "float.trigger",
         label: "Float Trigger",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Trigger),
+        name: "dock.trigger",
         label: "Dock Trigger",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::BusStatistics),
+        name: "float.bus_statistics",
         label: "Float Bus Statistics",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::BusStatistics),
+        name: "dock.bus_statistics",
         label: "Dock Bus Statistics",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::AccessAudit),
+        name: "float.access_audit",
         label: "Float Access & Audit",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::AccessAudit),
+        name: "dock.access_audit",
         label: "Dock Access & Audit",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Device),
+        name: "setup.device",
         label: "Device setup",
         keywords: "configure hardware channels adapter",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Channels),
+        name: "setup.channels",
         label: "Channel setup",
         keywords: "measurement configuration bitrate can fd hardware mapping assignment",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Project),
+        name: "setup.project",
         label: "Project setup",
         keywords: "open project file",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Ecus),
+        name: "setup.ecus",
         label: "ECU setup",
         keywords: "xcp ecu firmware elf a2l daq epk route",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Recording),
+        name: "setup.recording",
         label: "Recording setup",
         keywords: "open recording logging replay import",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::History),
+        name: "setup.history",
         label: "Disk history setup",
         keywords: "temporary cache storage quota",
     },
     Command {
         id: CommandId::NewProject,
+        name: "project.new",
         label: "New project",
         keywords: "create project manifest",
     },
     Command {
         id: CommandId::OpenProject,
+        name: "project.open",
         label: "Open project",
         keywords: "load switch project manifest",
     },
     Command {
         id: CommandId::PluginManager,
+        name: "plugins.manage",
         label: "Plugin manager",
         keywords: "plugins extensions capabilities",
     },
     Command {
         id: CommandId::About,
+        name: "help.about",
         label: "About CANexus Studio",
         keywords: "software information version build commit license",
     },
@@ -6310,7 +6395,7 @@ impl App {
         let response = if self.project_first {
             // Every entry has an icon, so the labels of a menu line up.
             let entry = icon_button(command_palette::icon(id), label);
-            let entry = match command_palette::shortcut(id) {
+            let entry = match keymap::label(ui.ctx(), id) {
                 Some(keys) => entry.shortcut_text(keys),
                 None => entry,
             };
@@ -6531,43 +6616,23 @@ impl App {
             || self.plugins.confirmation_open()
     }
 
-    /// F9 starts and Shift+F9 stops the measurement, also while the user types.
-    /// Stop always works; Start replaces the previous measurement, so it does
-    /// not run behind a dialog. A key without effect says why.
-    fn measurement_shortcuts(&mut self, ctx: &egui::Context) {
-        let Some(id) = measurement_keys::take(ctx) else {
+    /// Runs the command whose key was pressed in any window. Behind a dialog
+    /// only commands that stop something run. A key without effect says why.
+    fn command_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(id) = keymap::take(ctx) else {
             return;
         };
-        let reason = if id == CommandId::StartCapture
-            && (self.dialog_open() || self.workspace_exit_pending)
-        {
+        let behind = (self.dialog_open() || self.workspace_exit_pending) && !keymap::stops(id);
+        let reason = if behind {
             Some("Close the open dialog first.")
         } else {
             self.command_availability(id)
         };
         match reason {
-            Some(reason) => self.layout_message = Some(reason.to_owned()),
             None => self.execute_command(id),
-        }
-    }
-
-    /// Ctrl+N / Ctrl+O open the matching form of the launcher or of the project
-    /// setup. Neither closes the open project.
-    fn project_shortcuts(&mut self, ctx: &egui::Context) {
-        // Never act behind a modal or while the user types in a field.
-        if self.dialog_open() || ctx.text_edit_focused() {
-            return;
-        }
-        let (new, open) = ctx.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-            )
-        });
-        if new {
-            self.execute_command(CommandId::NewProject);
-        } else if open {
-            self.execute_command(CommandId::OpenProject);
+            // The start page has no line for messages.
+            Some(_) if self.project_first && self.project.open_project().is_none() => {}
+            Some(reason) => self.layout_message = Some(reason.to_owned()),
         }
     }
 
@@ -6593,7 +6658,7 @@ impl App {
         label: &str,
     ) {
         let unavailable = self.command_availability(id);
-        let tooltip = command_tooltip(id, label);
+        let tooltip = command_tooltip(ui.ctx(), id, label);
         let response = toolbar_icon(ui, icon, label, &tooltip, None, unavailable.is_none());
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
@@ -6621,7 +6686,7 @@ impl App {
             reserve,
             None,
             name,
-            &command_tooltip(id, name),
+            &command_tooltip(ui.ctx(), id, name),
             accent,
             unavailable.is_none(),
         );
@@ -9579,6 +9644,7 @@ impl App {
         let mut focus_ids = Vec::new();
         let mut keep_open = true;
         let available = self.palette_entries();
+        let keymap = keymap::current(ctx);
         let width = (ctx.content_rect().width() - 48.0).clamp(280.0, 560.0);
         egui::Window::new("Command palette")
             .open(&mut keep_open)
@@ -9654,7 +9720,7 @@ impl App {
                                                 icon: item.icon,
                                                 label: &item.label,
                                                 detail,
-                                                shortcut: item.shortcut(),
+                                                shortcut: item.shortcut(&keymap).as_deref(),
                                                 enabled: item.unavailable.is_none(),
                                             },
                                         )
@@ -10261,6 +10327,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
+        keymap::install(ui.ctx(), self.shell_preferences.shortcuts());
+        // Before the views, so that Ctrl+Shift+K does not also open the palette.
+        if !self.shell_preferences.reads_key() {
+            keymap::note(ui.ctx());
+        }
         if design_system::text_scale_keys(ui.ctx()) {
             self.shell_preferences.remember_appearance(ui.ctx());
         }
@@ -10439,7 +10510,7 @@ impl eframe::App for App {
                 console.push(severity, source, text)
             });
         if self.project_first && self.project.open_project().is_none() {
-            self.project_shortcuts(ui.ctx());
+            self.command_shortcuts(ui.ctx());
             self.update_window_title(ui.ctx(), false);
             design_system::native_scope(ui, |ui| {
                 ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
@@ -10465,17 +10536,7 @@ impl eframe::App for App {
             self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
         }
-        self.measurement_shortcuts(ui.ctx());
-        if self.project_first && !self.workspace_exit_pending {
-            self.project_shortcuts(ui.ctx());
-        }
-        if !self.workspace_exit_pending
-            && ui
-                .ctx()
-                .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-        {
-            self.execute_command(CommandId::SaveLayout);
-        }
+        self.command_shortcuts(ui.ctx());
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
                 && self
@@ -11153,7 +11214,7 @@ impl eframe::App for App {
                     viewport,
                     builder,
                     |ui, class| {
-                        measurement_keys::note(ui.ctx());
+                        keymap::note(ui.ctx());
                         if ui.input(|input| input.viewport().close_requested()) {
                             if busy {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -12503,7 +12564,8 @@ mod tests {
     #[test]
     fn an_empty_trace_says_what_to_do_or_why_it_is_empty() {
         let mut snapshot = Snapshot::default();
-        let hint = |snapshot: &Snapshot, filtered| empty_trace_hint(snapshot, 0, filtered);
+        let hint =
+            |snapshot: &Snapshot, filtered| empty_trace_hint(snapshot, 0, filtered, Some("F9"));
         assert!(hint(&snapshot, false).unwrap().contains("F9"));
         snapshot.cleared = 4;
         assert!(hint(&snapshot, false).unwrap().starts_with("View cleared"));
@@ -12527,7 +12589,7 @@ mod tests {
                 stats: Arc::from([]),
                 state: query.clone(),
             }));
-            assert_eq!(hint(&snapshot, filtered), expected);
+            assert_eq!(hint(&snapshot, filtered).as_deref(), expected);
         }
         snapshot.waiting_for_release = true;
         assert_eq!(hint(&snapshot, true), None);
@@ -12973,12 +13035,13 @@ mod tests {
     fn f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs() {
         let press = |app: &mut App, modifiers| {
             let input = egui::RawInput {
-                events: vec![measurement_keys::key_event(modifiers)],
+                events: vec![keymap::key_event(egui::Key::F9, modifiers)],
                 ..Default::default()
             };
             // A new context has no held key from the previous press.
             run_ui_frame(&egui::Context::default(), input, |ui| {
-                app.measurement_shortcuts(ui.ctx());
+                keymap::note(ui.ctx());
+                app.command_shortcuts(ui.ctx());
             });
         };
         let mut app = App::new(false, None);
@@ -13005,6 +13068,36 @@ mod tests {
         press(&mut app, egui::Modifiers::SHIFT);
         assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
         stop_and_join(&mut app);
+    }
+
+    #[test]
+    fn a_changed_key_runs_its_command_and_the_start_page_only_opens_projects() {
+        let ctx = egui::Context::default();
+        let mut custom = keymap::Custom::default();
+        let keys = "Ctrl+Shift+D".parse().unwrap();
+        custom.assign(CommandId::SystemDiagnostics, keys).unwrap();
+        keymap::install(&ctx, &custom);
+        let press = |app: &mut App, key, modifiers| {
+            let input = egui::RawInput {
+                events: vec![keymap::key_event(key, modifiers)],
+                ..Default::default()
+            };
+            run_ui_frame(&ctx, input, |ui| {
+                keymap::note(ui.ctx());
+                app.command_shortcuts(ui.ctx());
+            });
+        };
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let mut app = App::new(false, None);
+        press(&mut app, egui::Key::D, both);
+        assert!(app.developer_diagnostics_open);
+
+        let mut launcher = App::new_with_project_mode(false, None, true);
+        launcher.project = project_ui::ProjectUi::with_store_path(None);
+        press(&mut launcher, egui::Key::F9, egui::Modifiers::NONE);
+        assert!(launcher.capture.is_none() && launcher.layout_message.is_none());
+        press(&mut launcher, egui::Key::N, egui::Modifiers::COMMAND);
+        assert_eq!(launcher.setup_section, Some(SetupSection::Project));
     }
 
     #[test]

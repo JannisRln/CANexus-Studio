@@ -1,5 +1,13 @@
 # Implementation status
 
+## DEV-025 — Keyboard shortcuts can be changed (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #670. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-001/002/003/005 (partial), DEV-DEC-153.
+- Added: the application settings list all commands and [change their keys](DEV-025-application-shell.md#keyboard-shortcuts-2026-12-29), name a conflict and can take a key over. Menus, tooltips and the palette show the key in effect.
+- Changed: Ctrl+S, Ctrl+N and Ctrl+O also work in floating windows and say why if they have no effect. Ctrl+S no longer saves behind an open dialog.
+- Evidence (Linux, local): Clippy; 3735 workspace tests passed, 86 ignored. In the running app (Xvfb): dark and light, assign, reserved and used key, take over, start and stop a measurement and start a recording by key, saved in the local settings. Not checked: native Windows use, other keyboard layouts.
+- Remaining: macros (REQ-CMD-004), keys for plugin commands and pages, shared presets.
+
 ## DEV-032 — Message timing over the last seconds (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `192e07d0`; PR #669. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs` (new); Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-152.

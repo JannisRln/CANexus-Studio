@@ -43,3 +43,17 @@ The connector session can read and write GitHub but has no local clone/network o
 - #379 is the active mandatory Craft-next host/docking cutover and owns the real runtime/RootEnv. Do not mount Craft-next components in the legacy host or add another renderer. Reconcile this branch with its final main revision, then adopt the installed host and its shared Craft components. No new dependencies introduced here. Density changes explicitly use the shared preference API; manual theme/DPI and layout stability remain unqualified.
 - #374 still owns unified project save; the action remains honestly layout-only. REQ-UX-019/021/022/024 and REQ-CMD-001/006 are further implemented but not fully verified. Native floating, full detached command parity, unified save, notification history and native V2 qualification remain open.
 - Intermediate CI on `2ee773b1` and `78a7755c` passed project-state checks but reported Rustfmt differences; applied the actual formatter output from the Windows run [48767017891](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767017891). Exact latest revision still requires full formatting/Clippy/build/tests/native acceptance. No local Rust tooling or network clone available.
+
+## Keyboard shortcuts (2026-12-29)
+
+REQ-CMD-001/003 (partial), REQ-CMD-002 (stable names), REQ-CMD-005; [DEV-DEC-153](DECISIONS.md). View > Application Settings > **Keyboard** lists every registered command with its key. Click the key and press the new one; Delete removes it, Esc keeps it, Default restores it. Apply puts the changes into effect in all windows.
+
+- Possible keys: a function key, or Ctrl with a letter, both also with Shift. Ctrl+Alt is left out because it is AltGr. Digits and signs are left out because they depend on the keyboard layout.
+- A key has one meaning. If another command has it, the list names that command and offers **Use it here**. Keys that a view handles itself (copy, find, undo, bookmark, command palette) are reserved, with their purpose.
+- Menus, tooltips, the command palette and the hint of an empty Trace show the key in effect.
+- A key runs the same checked command as the menu. Without effect it says why. Behind a dialog only commands that stop something run. While the user types, a text field keeps its Ctrl keys except those that save or stop.
+- The local settings file keeps only the differences, by the stable name of the command, for example `"recording.start": "Ctrl+Shift+R"`. Nothing is written to the project.
+
+Not included: macros (REQ-CMD-004), keys for plugin commands, for pages and for views, shared presets in the project.
+
+Code: `keymap.rs`, `keymap/editor.rs`. Tests: `keymap::tests`, `keymap::editor::tests`, `changed_keys_are_kept_with_the_other_settings`, `a_changed_key_runs_its_command_and_the_start_page_only_opens_projects`.

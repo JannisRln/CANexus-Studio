@@ -4,7 +4,9 @@
 //! The palette only chooses. `App` runs every entry through the same checked
 //! commands and page transactions as the menus, the toolbar and the page strip.
 
-use crate::{toolbar_icons::ToolbarIcon, trace_profile::TraceProfile, CommandId, COMMANDS};
+use crate::{
+    keymap::Keymap, toolbar_icons::ToolbarIcon, trace_profile::TraceProfile, CommandId, COMMANDS,
+};
 
 /// What an entry does when it is run.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,24 +60,11 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn shortcut(&self) -> Option<&'static str> {
+    pub(crate) fn shortcut(&self, keymap: &Keymap) -> Option<String> {
         match self.action {
-            Action::Command(id) => shortcut(id),
+            Action::Command(id) => keymap.keys(id).map(|keys| keys.to_string()),
             _ => None,
         }
-    }
-}
-
-/// Key binding of a command, shown in menus and in the palette. The keys are
-/// bound where the command is available.
-pub(crate) fn shortcut(id: CommandId) -> Option<&'static str> {
-    match id {
-        CommandId::StartCapture => Some("F9"),
-        CommandId::StopCapture => Some("Shift+F9"),
-        CommandId::SaveLayout => Some("Ctrl+S"),
-        CommandId::NewProject => Some("Ctrl+N"),
-        CommandId::OpenProject => Some("Ctrl+O"),
-        _ => None,
     }
 }
 
