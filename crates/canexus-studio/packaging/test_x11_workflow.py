@@ -1811,6 +1811,53 @@ def page_text(page):
                    for path in sorted(page.glob("*.toml")))
 
 
+def verify_text_size(page):
+    """Neighbours without room are shown as tabs, and nothing of that is stored."""
+    personal = page.parents[1] / "local" / "pages" / f"{page.name}.toml"
+    window = subprocess.check_output(
+        ["xdotool", "getwindowfocus"], text=True, timeout=5).strip()
+    size = dict(line.split("=") for line in subprocess.check_output(
+        ["xdotool", "getwindowgeometry", "--shell", window], text=True, timeout=5).split())
+    saved = page_text(page)
+
+    def shown(count):
+        # Only the front widget of a group has a title bar with actions.
+        poll(lambda nodes: True if sum(
+            n.startswith("Minimize widget ") for _, n, _ in nodes) == count else None,
+             f"the page does not show {count} widget(s) at once")
+
+    shown(2)
+    for _ in range(5):
+        key("ctrl+equal")
+    subprocess.run(["xdotool", "windowsize", window, "800", "600"], check=True, timeout=5)
+    shown(1)
+    for title in ("Measurement Configuration", "Trace"):
+        # A tab without room in the strip is in the menu beside it. How many
+        # fit depends on the fonts of the machine.
+        present = poll(
+            lambda nodes: {(r, n) for r, n, _ in nodes}
+            & {("page tab", title), ("button", "More tabs")} or None,
+            f"{title} is neither a tab nor in the menu")
+        if ("page tab", title) not in present:
+            click("More tabs")
+            item = poll(lambda nodes: next(
+                (node for r, n, node in nodes if n == title and "menu item" in r), None),
+                f"{title} is not in the menu of tabs")
+            assert item.do_action(0), f"cannot choose {title}"
+        else:
+            click(title, "page tab")
+        find(f"Minimize widget {title}", "button")
+    key("ctrl+s")
+    find("Project unchanged", "label")
+    key("ctrl+0")
+    subprocess.run(["xdotool", "windowsize", window, size["WIDTH"], size["HEIGHT"]],
+                   check=True, timeout=5)
+    shown(2)
+    assert page_text(page) == saved, "the adaptation was written to the project"
+    assert not personal.exists(), "the adaptation was taken for a personal change"
+    print("Passed larger text and a smaller window without a stored change", flush=True)
+
+
 def verify_widget_lifecycle(page):
     """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
     # Where a widget is belongs to the person and is kept without a save.
@@ -1897,6 +1944,7 @@ def verify_project_start(restart=False):
         click("Measurement Configuration", "page tab")
         find("Drive", "label")
         assert (page / "page.toml").is_file()
+        verify_text_size(page)
         verify_widget_lifecycle(page)
         return
 

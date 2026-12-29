@@ -69,6 +69,13 @@ pub(crate) struct Preferences {
     pub(crate) groups: [GroupPreference; 3],
     comfortable: bool,
     theme: ThemeChoice,
+    /// Size of text and controls in percent.
+    #[serde(default = "native_text")]
+    text_percent: u16,
+}
+
+fn native_text() -> u16 {
+    100
 }
 
 impl Default for Preferences {
@@ -81,6 +88,7 @@ impl Default for Preferences {
             }),
             comfortable: false,
             theme: ThemeChoice::System,
+            text_percent: native_text(),
         }
     }
 }
@@ -102,6 +110,9 @@ impl Preferences {
                 != 1
         }) {
             return Err(invalid("Invalid or duplicate toolbar group"));
+        }
+        if !design_system::TEXT_SCALES.contains(&self.text_percent) {
+            return Err(invalid("Unsupported text size"));
         }
         Ok(())
     }
@@ -187,7 +198,9 @@ impl Category {
 
     fn matches(self, query: &str) -> bool {
         let terms = match self {
-            Self::Appearance => "appearance density theme light dark system compact comfortable",
+            Self::Appearance => {
+                "appearance density theme light dark system compact comfortable text font size zoom"
+            }
             Self::Toolbars => "toolbar groups visibility order project measurement recording",
             Self::Plugins => "plugin manager extensions local packages trust",
         };
@@ -291,6 +304,14 @@ fn render_settings(
                         ds::radio(ui, &mut draft.value.comfortable, false, "Compact");
                         ds::radio(ui, &mut draft.value.comfortable, true, "Comfortable");
                     });
+                    ui.label("Text and control size");
+                    ui.horizontal_wrapped(|ui| {
+                        for scale in design_system::TEXT_SCALES {
+                            let label = format!("{scale} %");
+                            ds::radio(ui, &mut draft.value.text_percent, scale, &label);
+                        }
+                    });
+                    ui.small("Also with Ctrl and +, - or 0.");
                 }
                 Category::Toolbars => {
                     ui.heading("Toolbar groups");
@@ -485,6 +506,7 @@ impl ShellPreferences {
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::Dark => egui::ThemePreference::Dark,
         });
+        design_system::set_text_scale(ctx, self.value.text_percent);
         // The default legacy host geometry remains qualified. The shared scope
         // already defaults to Compact; apply Comfortable only by explicit choice.
         if self.value.comfortable {
@@ -499,6 +521,7 @@ impl ShellPreferences {
             egui::ThemePreference::Dark => ThemeChoice::Dark,
         };
         self.value.comfortable = design_system::current_density(ctx) == Density::Comfortable;
+        self.value.text_percent = design_system::text_scale_percent(ctx);
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
@@ -605,6 +628,53 @@ mod tests {
         preferences.apply_settings(&ctx);
         assert_eq!(preferences.value, baseline);
         assert_eq!(design_system::current_density(&ctx), Density::Compact);
+    }
+
+    #[test]
+    fn text_size_is_kept_and_must_be_an_offered_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shell.json");
+        let ctx = egui::Context::default();
+        let mut preferences = ShellPreferences::new(None);
+        design_system::set_text_scale(&ctx, 150);
+        preferences.remember_appearance(&ctx);
+        preferences.value.save(&path).unwrap();
+        let loaded = ShellPreferences::new(Some(path.clone()));
+        let other = egui::Context::default();
+        loaded.apply_appearance(&other);
+        assert_eq!(design_system::text_scale(&other), 1.5);
+
+        let value = Preferences {
+            text_percent: 1000,
+            ..Preferences::default()
+        };
+        assert!(value.save(&path).is_err());
+    }
+
+    #[test]
+    fn text_size_keys_go_through_the_offered_sizes() {
+        let ctx = egui::Context::default();
+        let press = |key| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            let mut output = ctx.run_ui(input, |ui| {
+                design_system::text_scale_keys(ui.ctx());
+            });
+            output.textures_delta.clear();
+            design_system::text_scale_percent(&ctx)
+        };
+        assert_eq!(press(egui::Key::Plus), 110);
+        assert_eq!(press(egui::Key::Equals), 125);
+        assert_eq!(press(egui::Key::Minus), 110);
+        assert_eq!(press(egui::Key::Num0), 100);
+        assert_eq!(press(egui::Key::Minus), 90);
+        assert_eq!(press(egui::Key::Minus), 90);
     }
 
     #[test]

@@ -54,7 +54,12 @@ struct Builtin {
     measurement: bool,
     /// Catalog submenu; `None` lists the widget at the top level.
     group: Option<&'static str>,
+    /// Smallest useful size in characters and lines (ADR-015).
+    least: [u16; 2],
 }
+
+/// Smallest useful size of a widget that states none, such as a plugin's.
+const LEAST_TEXT: [u16; 2] = [28, 6];
 
 impl Builtin {
     const fn new(kind: &'static str, label: &'static str) -> Self {
@@ -63,7 +68,13 @@ impl Builtin {
             label,
             measurement: false,
             group: None,
+            least: LEAST_TEXT,
         }
+    }
+
+    const fn least(mut self, characters: u16, lines: u16) -> Self {
+        self.least = [characters, lines];
+        self
     }
 
     const fn in_group(mut self, group: &'static str) -> Self {
@@ -82,39 +93,54 @@ const XCP_GROUP: &str = "XCP";
 
 /// Display participation is opt-in and does not establish a data route.
 const CATALOG: &[Builtin] = &[
-    Builtin::new("builtin.trace", "Trace").in_measurement(),
+    Builtin::new("builtin.trace", "Trace")
+        .in_measurement()
+        .least(36, 6),
     Builtin::new(
         "builtin.measurement_configuration",
         "Measurement Configuration",
-    ),
+    )
+    .least(36, 6),
     Builtin::new("builtin.database", "Database"),
     Builtin::new("builtin.inspector", "Inspector"),
-    Builtin::new("builtin.graphics", "Graphics").in_measurement(),
-    Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
-    Builtin::new("builtin.signals", "Signal Explorer"),
-    Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.graphics", "Graphics")
+        .in_measurement()
+        .least(36, 9),
+    Builtin::new("builtin.numeric", "Numeric Display")
+        .in_measurement()
+        .least(28, 6),
+    Builtin::new("builtin.signals", "Signal Explorer").least(32, 9),
+    Builtin::new("builtin.canopen", "CANopen Network Explorer").least(36, 8),
     Builtin::new(NETWORK_KIND, "J1939 Network Explorer"),
     Builtin::new(DIAGNOSTICS_KIND, "J1939 Diagnostics"),
     Builtin::new("builtin.xcp.calibration", "Calibration Table")
         .in_measurement()
-        .in_group(XCP_GROUP),
+        .in_group(XCP_GROUP)
+        .least(36, 6),
     Builtin::new("builtin.xcp.array", "XCP Array")
         .in_measurement()
-        .in_group(XCP_GROUP),
+        .in_group(XCP_GROUP)
+        .least(32, 7),
     Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.packets", "XCP Packet Monitor").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.symbols", "Symbol Explorer")
+        .in_group(XCP_GROUP)
+        .least(38, 10),
+    Builtin::new("builtin.xcp.session", "XCP Session Manager")
+        .in_group(XCP_GROUP)
+        .least(32, 7),
+    Builtin::new("builtin.xcp.packets", "XCP Packet Monitor")
+        .in_group(XCP_GROUP)
+        .least(36, 6),
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
-    Builtin::new("builtin.diagnostics", "Diagnostics"),
+    Builtin::new("builtin.diagnostics", "Diagnostics").least(36, 8),
     Builtin::new(GENERATOR_KIND, "Interactive Generator"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
     Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
     Builtin::new("builtin.access_audit", "Access & Audit"),
     Builtin::new("builtin.scripts", "Script Manager"),
-    Builtin::new("builtin.write_console", "Write Console"),
+    Builtin::new("builtin.write_console", "Write Console").least(28, 4),
 ];
 
 /// Words people search a widget by that its name does not contain.
@@ -166,6 +192,11 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.write_console" => ToolbarIcon::Terminal,
         _ => ToolbarIcon::Plugin,
     }
+}
+
+/// The smallest useful size of a widget kind in characters and lines.
+pub(crate) fn least_text(kind: &str) -> [u16; 2] {
+    builtin(kind).map_or(LEAST_TEXT, |entry| entry.least)
 }
 
 /// Page file name and title used by "Create first page".
@@ -371,6 +402,10 @@ impl Binding {
 
     pub(crate) fn icon(&self) -> ToolbarIcon {
         widget_icon(&self.instance.kind)
+    }
+
+    pub(crate) fn least_text(&self) -> [u16; 2] {
+        least_text(&self.instance.kind)
     }
 
     /// The Interactive Generator of this widget with the widget's identity.

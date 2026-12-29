@@ -678,6 +678,72 @@ pub fn current_density(ctx: &egui::Context) -> Density {
     }
 }
 
+/// Text and control sizes a user can choose, in percent.
+pub const TEXT_SCALES: [u16; 7] = [90, 100, 110, 125, 150, 175, 200];
+
+fn text_scale_id() -> egui::Id {
+    egui::Id::unique("canexus-text-scale")
+}
+
+/// Sets the size of text and controls in percent, within the offered range.
+/// The windows take it over with the next frame.
+pub fn set_text_scale(ctx: &egui::Context, percent: u16) {
+    let [least, .., most] = TEXT_SCALES;
+    ctx.data_mut(|data| data.insert_temp(text_scale_id(), percent.clamp(least, most)));
+    ctx.request_repaint();
+}
+
+/// Size of text and controls in percent.
+pub fn text_scale_percent(ctx: &egui::Context) -> u16 {
+    ctx.data(|data| data.get_temp(text_scale_id()))
+        .unwrap_or(100)
+}
+
+/// Menu of the sizes; true if another one was chosen.
+pub fn text_scale_choices(ui: &mut egui::Ui) -> bool {
+    let previous = text_scale_percent(ui.ctx());
+    let mut percent = previous;
+    for scale in TEXT_SCALES {
+        ui.selectable_value(&mut percent, scale, format!("{scale} %"));
+    }
+    if percent != previous {
+        set_text_scale(ui.ctx(), percent);
+    }
+    percent != previous
+}
+
+/// Ctrl/Cmd with plus and minus for the next size, with 0 for the native one.
+/// True if the size changed.
+pub fn text_scale_keys(ctx: &egui::Context) -> bool {
+    let previous = text_scale_percent(ctx);
+    let pressed = |key| ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, key));
+    let larger = pressed(egui::Key::Plus) || pressed(egui::Key::Equals);
+    let next = if pressed(egui::Key::Num0) {
+        Some(100)
+    } else if larger {
+        TEXT_SCALES.into_iter().find(|scale| *scale > previous)
+    } else if pressed(egui::Key::Minus) {
+        TEXT_SCALES
+            .into_iter()
+            .rev()
+            .find(|scale| *scale < previous)
+    } else {
+        None
+    };
+    match next.filter(|next| *next != previous) {
+        Some(next) => {
+            set_text_scale(ctx, next);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Size of text and controls as a factor of the native one.
+pub fn text_scale(ctx: &egui::Context) -> f32 {
+    f32::from(text_scale_percent(ctx)) / 100.0
+}
+
 /// Maps shared visual roles and density onto the existing Craft docking chrome.
 pub fn dock_style(ui: &egui::Ui) -> craft_ui::docking::DockStyle {
     let profile = current_density(ui.ctx()).metrics();

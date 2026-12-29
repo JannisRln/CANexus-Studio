@@ -152,10 +152,14 @@ impl CrossTarget<'_> {
             let destination = match spot {
                 DockSpot::Tab { anchor, index, .. } => {
                     let (panels, _) = group(self.local, anchor)?;
+                    // The group shown may hold neighbours as tabs that are
+                    // elsewhere in the full layout.
+                    let (own, _) = group(self.forest, anchor)?;
+                    let before = panels.get(index).copied();
                     Destination::Group {
                         anchor,
                         placement: Placement::Tab {
-                            before: panels.get(index).copied(),
+                            before: before.filter(|panel| own.contains(panel)),
                         },
                     }
                 }

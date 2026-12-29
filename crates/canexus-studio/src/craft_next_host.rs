@@ -22,12 +22,12 @@ use craft_ui::{
     layout::{SplitAxis, SplitSize as LegacySize},
 };
 use craft_ui_next::{
-    contract::{Bind, BodyCx, PlainData, Tracked},
+    contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked},
     docking::{DockConfig, DockPanels, DockSource, HeaderPlace, PanelSpec, PanelSpecs, SourceKind},
     fonts::{I18nScripts, UiFonts},
     patterns::dock::DockArea,
     runtime::{
-        env::{Env, RootEnv},
+        env::{Env, RootEnv, Scale},
         frame::FrameInput,
         InstallError, InstallSpec,
     },
@@ -41,12 +41,15 @@ use eframe::egui;
 #[path = "craft_next_transfer.rs"]
 mod transfer;
 
+use crate::area_fit::{self, Fitted, Measure};
 use crate::{native_monitors, Panel};
 use canexus_studio::design_system::craft_next::root_appearance;
 
-/// Dock content that names the icon of each panel's tab.
-pub(crate) trait TabIcons {
+/// What the dock has to know about each panel besides its body.
+pub(crate) trait PanelFacts {
     fn tab_icon(&self, panel: &Panel) -> ToolbarIcon;
+    /// The smallest useful size in characters and lines.
+    fn least_text(&self, panel: &Panel) -> [u16; 2];
 }
 
 /// The shown tab is a raised block, and a title that does not fit ends in an
@@ -70,7 +73,7 @@ fn paint_tab_icons(
     ui: &egui::Ui,
     sources: &[DockSource<Panel>],
     layout: &LegacyLayout<Panel>,
-    icons: &impl TabIcons,
+    icons: &impl PanelFacts,
 ) {
     let tokens = &Env::of(ui).tokens;
     let colors = &tokens.color;
@@ -131,7 +134,17 @@ fn is_shown(node: &LegacyNode<Panel>, panel: &Panel) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Specs {
-    labels: Vec<(Panel, String)>,
+    /// Name and smallest size in points.
+    panels: Vec<(Panel, String, egui::Vec2)>,
+}
+
+impl Specs {
+    fn least(&self, panel: &Panel) -> egui::Vec2 {
+        self.panels
+            .iter()
+            .find(|(key, _, _)| key == panel)
+            .map_or(egui::Vec2::ZERO, |(_, _, least)| *least)
+    }
 }
 
 // All fields are owned immutable values; Panel is a Copy enum of unit/u16 variants.
@@ -145,15 +158,18 @@ fn permissions(_: &Panel) -> Permissions {
 impl PanelSpecs<Panel> for Specs {
     fn spec(&self, panel: &Panel) -> PanelSpec {
         let label = self
-            .labels
+            .panels
             .iter()
-            .find(|(key, _)| key == panel)
+            .find(|(key, _, _)| key == panel)
             .map_or_else(
                 || crate::panel_label(panel).to_owned(),
-                |(_, label)| label.clone(),
+                |(_, label, _)| label.clone(),
             );
         // The swatch reserves the tab's icon slot; `paint_tab_icons` fills it.
-        PanelSpec::new(label).swatch(None).host_body()
+        PanelSpec::new(label)
+            .swatch(None)
+            .host_body()
+            .limits(SizeLimits::at_least(self.least(panel)))
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
@@ -191,6 +207,14 @@ impl<C: DockContent<Panel>> DockPanels<Panel> for Bodies<'_, C> {
 
 struct Cached {
     baseline: LegacyLayout<Panel>,
+    /// The baseline adapted to the room, and what that depends on.
+    fitted: Option<Fitted<Panel>>,
+    size: egui::Vec2,
+    chosen: Vec<Panel>,
+    /// The user changed the layout since it was adapted.
+    stale: bool,
+    /// The layout in `workspace`.
+    shown: LegacyLayout<Panel>,
     workspace: Arc<Workspace<Panel>>,
     specs: Tracked<Specs>,
 }
@@ -208,9 +232,17 @@ pub(crate) struct Host {
     seen: HashSet<egui::Id>,
     next_window: u64,
     native_split_rendered: bool,
+    /// Panels in the order the user brought them to the front, the last one
+    /// at the end. Only for areas that show neighbours as tabs.
+    chosen: Vec<Panel>,
 }
 
 impl Host {
+    /// Shows `panel` in front where its neighbours became tabs.
+    pub(crate) fn reveal(&mut self, panel: Panel) {
+        to_end(&mut self.chosen, panel);
+    }
+
     pub(crate) fn install(ctx: &egui::Context) -> Result<Self, InstallError> {
         // ShellInfo::current defaults to X11. Match winit's native backend
         // selection so Wayland does not advertise desktop window positions.
@@ -232,7 +264,7 @@ impl Host {
 
     /// Each floating group is a real workspace root, not a Craft floating column.
     /// The portable graph and widget registry still belong to the owning page.
-    pub(crate) fn show<C: DockContent<Panel> + TabIcons>(
+    pub(crate) fn show<C: DockContent<Panel> + PanelFacts>(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -456,7 +488,7 @@ impl Host {
         })
     }
 
-    fn show_area<C: DockContent<Panel> + TabIcons>(
+    fn show_area<C: DockContent<Panel> + PanelFacts>(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -465,28 +497,80 @@ impl Host {
         content: &mut C,
     ) -> Result<Drawn, String> {
         self.seen.insert(id);
+        let tokens = &Env::of(ui).tokens.size;
+        let (tabs, gap, pane) = (tokens.panel_header, tokens.pane.gap, tokens.pane.least);
+        let cell = text_cell(ui);
         let specs = Specs {
-            labels: layout
+            panels: layout
                 .panels()
                 .into_iter()
-                .map(|panel| (*panel, content.logical_label(panel)))
+                .map(|panel| {
+                    let least = egui::Vec2::from(content.least_text(panel).map(f32::from)) * cell;
+                    let least = least.max(egui::Vec2::splat(pane));
+                    (*panel, content.logical_label(panel), least)
+                })
                 .collect(),
         };
-        let cache = match self.cache.entry(id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Cached {
-                baseline: layout.clone(),
-                workspace: Arc::new(import(layout)?),
-                specs: Tracked::new(specs.clone()),
-            }),
+        let size = ui.available_size_before_wrap();
+        let fit = |chosen: &[Panel]| {
+            let measure = Measure {
+                least: &|panel: &Panel| specs.least(panel),
+                tabs,
+                gap,
+            };
+            layout
+                .root
+                .as_ref()
+                .map(|root| measure.fit(root, size, chosen))
         };
-        if cache.baseline != *layout {
-            Arc::make_mut(&mut cache.workspace).replace(import(layout)?);
-            cache.baseline = layout.clone();
-        }
-        if *cache.specs != specs {
-            *cache.specs = specs;
-        }
+        let cache = match self.cache.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let cache = entry.into_mut();
+                if cache.stale
+                    || cache.baseline != *layout
+                    || cache.size != size
+                    || cache.chosen != self.chosen
+                    || *cache.specs != specs
+                {
+                    // A new panel is shown in front.
+                    for panel in layout.panels() {
+                        if !cache.baseline.contains(panel) {
+                            to_end(&mut self.chosen, *panel);
+                        }
+                    }
+                    let fitted = fit(&self.chosen);
+                    let shown = shown_layout(layout, fitted.as_ref());
+                    if cache.shown != shown {
+                        Arc::make_mut(&mut cache.workspace).replace(import(&shown)?);
+                        cache.shown = shown;
+                    }
+                    cache.fitted = fitted;
+                    cache.size = size;
+                    cache.stale = false;
+                    cache.chosen.clone_from(&self.chosen);
+                    cache.baseline = layout.clone();
+                }
+                if *cache.specs != specs {
+                    *cache.specs = specs;
+                }
+                cache
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let fitted = fit(&self.chosen);
+                let shown = shown_layout(layout, fitted.as_ref());
+                entry.insert(Cached {
+                    baseline: layout.clone(),
+                    fitted,
+                    size,
+                    stale: false,
+                    chosen: self.chosen.clone(),
+                    workspace: Arc::new(import(&shown)?),
+                    shown,
+                    specs: Tracked::new(specs),
+                })
+            }
+        };
+        let shown = cache.shown.clone();
         let config = DockConfig::default()
             .native_windows(false)
             .new_dock_zones(false)
@@ -504,9 +588,9 @@ impl Host {
                     config,
                 )
                 .show(ui);
-                paint_tab_icons(ui, &output.sources, layout, &*bodies.0);
+                paint_tab_icons(ui, &output.sources, &shown, &*bodies.0);
                 let transfer = if output.error.is_none() {
-                    transfer::receive(ui, &output.response, layout, forest)
+                    transfer::receive(ui, &output.response, &shown, forest)
                 } else {
                     None
                 };
@@ -538,11 +622,35 @@ impl Host {
             .map_err(|error| error.to_string())
             .and_then(|_| export(&candidate));
         match result {
-            Ok(replacement) => {
-                cache.workspace = Arc::new(candidate);
-                cache.baseline = replacement.clone();
+            Ok(changed) => {
+                let replacement = match (&cache.fitted, &changed.root) {
+                    (Some(fitted), Some(root)) if fitted.is_folded() => {
+                        // Only the user's own change reaches the page. The
+                        // front tab of an adapted group is no such change.
+                        let before = area_fit::fronts(&fitted.root);
+                        for panel in area_fit::fronts(root) {
+                            if !before.contains(&panel) {
+                                to_end(&mut self.chosen, panel);
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                        LegacyLayout {
+                            root: Some(fitted.unfold(root)),
+                            floating: changed.floating,
+                        }
+                    }
+                    _ => {
+                        cache.workspace = Arc::new(candidate);
+                        cache.shown = changed.clone();
+                        cache.baseline = changed.clone();
+                        changed
+                    }
+                };
+                // Adapt again with the layout the page has after this change,
+                // which is the former one if the change is refused.
+                cache.stale = true;
                 Ok(Drawn {
-                    replacement: Some(replacement),
+                    replacement: (replacement != *layout).then_some(replacement),
                     error: None,
                     visible,
                     transfer,
@@ -561,8 +669,9 @@ impl Host {
 pub(crate) fn before_input(ctx: &egui::Context) {
     let theme = ctx.theme();
     embed::before_input(ctx, |_| {
+        let scale = canexus_studio::design_system::text_scale(ctx);
         FrameInput::new(root_appearance(
-            RootEnv::new(),
+            RootEnv::new().scale(Scale::new(scale)),
             theme,
             canexus_studio::design_system::current_density(ctx),
         ))
@@ -642,6 +751,33 @@ fn record_native_geometry(
         window.rect[0] = x;
         window.rect[1] = y;
     }
+}
+
+fn to_end(chosen: &mut Vec<Panel>, panel: Panel) {
+    chosen.retain(|other| *other != panel);
+    chosen.push(panel);
+}
+
+/// The layout with its root as adapted to the room.
+fn shown_layout(
+    layout: &LegacyLayout<Panel>,
+    fitted: Option<&Fitted<Panel>>,
+) -> LegacyLayout<Panel> {
+    LegacyLayout {
+        root: fitted.map(|fitted| fitted.root.clone()),
+        floating: layout.floating.clone(),
+    }
+}
+
+/// Points of one character and one table line, in the text size and density
+/// of this window.
+fn text_cell(ui: &egui::Ui) -> egui::Vec2 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+    let row = canexus_studio::design_system::current_density(ui.ctx())
+        .metrics()
+        .table_row;
+    egui::vec2(width, row)
 }
 
 fn window_layout(window: &LegacyFloating<Panel>) -> LegacyLayout<Panel> {

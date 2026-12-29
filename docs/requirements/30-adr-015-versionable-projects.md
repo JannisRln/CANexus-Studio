@@ -77,10 +77,12 @@ order = 1000            # several widgets at one neighbour, outermost first
 A large screen with large text has as little room as a small screen. One size covers both: the width and height of the page in characters.
 
 1. Shares are relative; pixels are never saved in a project.
-2. Each widget kind states the smallest useful size in characters and lines.
+2. Each widget kind states the smallest useful size in characters and lines. A kind that states none gets 28 characters by 6 lines.
 3. A splitter is limited so that both sides keep that size.
 4. If there is still not enough room, the least important neighbour becomes a tab beside its neighbour. On a larger window it returns to its place.
 5. The adaptation is not stored and never becomes a personal or project change.
+
+The least important neighbour is the one with the smallest area: the person who arranged the page has already said by size what matters. A divider moved or a widget moved in the adapted view is a change by the user and applies to the full layout ([rules](../development/DEV-029-modular-page-storage.md#adaptation-to-the-room-2026-12-28)).
 
 ## Personal folder
 
