@@ -7,7 +7,7 @@ Owner direction: reduce crowded Trace controls using meaningful icons and hover 
 ## Scope
 
 - Reusable font-independent vector icons with at least 24 logical-pixel button size, standard egui button/toggle states, and hover/disabled tooltips.
-- Trace paging, refresh, jump to live, freeze/resume, filter and column editors, export, clear filters and preset apply/save use the shared component.
+- Trace paging, refresh, jump to live, freeze/resume, filter and column editors, export and clear filters use the shared component. Presets: see [DEV-008](DEV-008-trace-presets.md).
 - Keep Chronological/Fixed, Follow, bus events, deletion/reset and status text explicit. Active filters retain a visible marker and count in the status strip; no capture/recording behavior changes.
 - Filters and Columns are closed by default and open on demand from their respective toolbar icons in the side pane at widths of at least 740 logical pixels. Closing an editor retains all active filters and per-mode settings. The separate Side tools toggle is removed to reduce toolbar clutter; narrow Trace panels retain the existing inline fallback.
 - Exact column widths are disclosed on demand, independently per Trace UI and mode. No persisted configuration schema change; existing widths remain in the view model.

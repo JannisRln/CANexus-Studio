@@ -361,7 +361,7 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn new(key: u64, enabled: bool) -> Self {
+    pub(crate) fn new(key: u64, enabled: bool) -> Self {
         Self {
             key,
             file: String::new(),
@@ -402,6 +402,20 @@ impl Group {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Name, channel and rules alone, to compare groups of different Traces.
+    pub(crate) fn content(&self) -> Self {
+        let mut content = Self {
+            key: 0,
+            file: String::new(),
+            enabled: false,
+            ..self.clone()
+        };
+        for rule in content.all_rules_mut() {
+            rule.key = 0;
+        }
+        content
     }
 
     /// The group that a new Trace offers, as long as nobody uses it.
@@ -621,6 +635,36 @@ impl FilterGroups {
     pub(crate) fn paste(&mut self, group: &Group) -> Result<(), &'static str> {
         let mut next = self.clone();
         next.add_copy(group.clone(), group.name.clone(), true)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Switches these groups on and all others off. A group with the same
+    /// content is used, otherwise a copy is added.
+    pub(crate) fn use_only(&mut self, wanted: &[Group]) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        next.bypass = false;
+        next.missing.clear();
+        for broken in next.broken.values_mut() {
+            broken.enabled = false;
+        }
+        for group in &mut next.groups {
+            group.enabled = false;
+        }
+        for wanted in wanted {
+            let wanted = wanted.content();
+            let known = next.groups.iter_mut();
+            match known
+                .filter(|group| !group.enabled)
+                .find(|group| group.content() == wanted)
+            {
+                Some(group) => group.enabled = true,
+                None => {
+                    let name = wanted.name.clone();
+                    next.add_copy(wanted, name, true)?;
+                }
+            }
+        }
         *self = next;
         Ok(())
     }

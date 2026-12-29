@@ -1,8 +1,23 @@
 # Implementation status
 
+## DEV-029 / DEV-032 — Kept favorites of the Symbol Explorer (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.
+- Changed: the favorite variables of the Symbol Explorer [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends and after a new build of the firmware, and are the same in all Symbol Explorers of the project.
+- Evidence (Linux, local): Clippy; 3783 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): adding, listing and removing, also for a table, and one after a restart. Not checked in the running app: a changed firmware, two Symbol Explorers; native Windows use.
+- Remaining: the favorites of the CANopen object list are not kept.
+
+## DEV-008 — Presets of a Trace (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `trace_presets.rs` (new), `project_record.rs`, `signal_favorites.rs`, `trace_filter_groups.rs`, `workspace_layout.rs`, Trace menu and column editor in `main.rs`. REQ-TRACE-057, REQ-TRACE-005, REQ-TRACE-027, DEV-DEC-161.
+- Added: [presets](DEV-008-trace-presets.md) in the menu of a Trace keep its columns, filters and colors, each if wanted, for the other Traces of the project and the next start. They replace the presets of the Classic columns, which a project did not keep.
+- Changed: a `workspace-layout.json` with the earlier column presets is no longer read (pre-release, DEV-DEC-041).
+- Evidence (Linux, local): Clippy; 3781 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): saving, replacing, applying and deleting; a preset with a filter group applied after a restart to a Trace without that group. Not checked: row colors and a second Trace in the running app, native Windows use, the installed-app X11 tests.
+- Remaining for REQ-TRACE-028: sharing a preset with the project.
+
 ## DEV-008 / DEV-039 — Filters that keep whole messages; diagnostics in a replay (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673. Owned scope: Studio `trace_related.rs`, `replay_uds.rs` (new), `trace_query.rs`, `trace_query_view.rs`, `trace_export.rs`, `trace_controls.rs`, `offline_source.rs`; UDS plugin `capture.rs`, `transaction.rs`; Core `session.rs`. REQ-TRACE-052 (partial), DEV-DEC-160.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673, merged as `30f0cf95` with 11 of 11 checks passed on `604f40d6`. Owned scope: Studio `trace_related.rs`, `replay_uds.rs` (new), `trace_query.rs`, `trace_query_view.rs`, `trace_export.rs`, `trace_controls.rs`, `offline_source.rs`; UDS plugin `capture.rs`, `transaction.rs`; Core `session.rs`. REQ-TRACE-052 (partial), DEV-DEC-160.
 - Added: [Related frames](DEV-008-global-trace-query.md#related-frames-2026-12-29) in the filter bar of the Trace also lists the other frames of a J1939 message or a UDS exchange when one of them matches, muted.
 - Added: a replay recognizes UDS requests with their answers, so the Inspector and the Trace show result, value and timing as in a measurement.
 - Fixed: the export "Matching rows only" ignored a signal filter and wrote nothing with a Pass rule for a DBC message.
@@ -11,7 +26,7 @@
 
 ## DEV-032 — Message timing of all received messages (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673, merged as `30f0cf95` with 11 of 11 checks passed on `604f40d6`. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.
 - Added: Bus Statistics and the Trace also show count, periods and jitter of [messages without a cycle time](DEV-032-message-timing.md#messages-without-a-cycle-time-2026-12-29) and of messages that are in no DBC.
 - Evidence (Linux, local): Clippy; 3752 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): the demo measurement with messages of the DBC and unknown ones. Not checked: a loaded real bus, native Windows use.
 - Remaining for REQ-TRACE-041: a freely chosen time range.

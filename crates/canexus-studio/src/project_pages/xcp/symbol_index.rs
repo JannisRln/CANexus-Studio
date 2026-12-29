@@ -33,6 +33,8 @@ use std::{
 mod behind;
 pub(super) use behind::{is_behind, Casts};
 
+use crate::symbol_favorites::Names;
+
 /// Entries that one request of the Symbol Explorer loads around the visible
 /// ones.
 pub(super) const WINDOW: usize = 256;
@@ -58,8 +60,8 @@ pub(super) struct View {
     pub collapsed: BTreeSet<usize>,
     /// Types chosen for pointers instead of the declared ones.
     pub casts: Casts,
-    pub favorites: BTreeSet<usize>,
-    pub only_favorites: bool,
+    /// Lists these variables only.
+    pub only: Option<Names>,
     pub access: Access,
     /// List function variables without a fixed address; off by default.
     pub locals: bool,
@@ -435,6 +437,20 @@ impl Index {
             .unwrap_or_default();
         ancestors.reverse();
         behind.into_iter().chain(ancestors).collect()
+    }
+
+    /// Rows with these names, also those that are only described. A name
+    /// that several units define gives a row for each.
+    fn named(&self, names: &BTreeSet<String>) -> BTreeSet<u64> {
+        let found = names.iter().flat_map(|name| self.signals().find_path(name));
+        let mut found: BTreeSet<u64> = found.map(|id| id.ordinal).collect();
+        found.extend(
+            (self.signals().signal_count()..)
+                .zip(self.annotations.descriptive_entries())
+                .filter(|(_, entry)| names.contains(&entry.name))
+                .map(|(id, _)| id),
+        );
+        found
     }
 
     /// Rows whose qualified path equals `path` (duplicates across units
@@ -1006,7 +1022,7 @@ pub(super) fn inspect(
         request.view.ecu = index.owners.ecus.first().cloned();
     }
     let view = &request.view;
-    let favorites: BTreeSet<u64> = view.favorites.iter().map(|&id| id as u64).collect();
+    let only = view.only.as_ref().map(|names| index.named(names));
     let score = |input: &ScoreInput<'_>| -> u32 {
         let Some(evidence) = view.suggest.as_ref() else {
             return 0;
@@ -1049,16 +1065,16 @@ pub(super) fn inspect(
             .find(&request.filter)
             .into_iter()
             .map(|id| id as u64)
-            .filter(|id| !view.only_favorites || favorites.contains(id))
+            .filter(|id| only.as_ref().is_none_or(|only| only.contains(id)))
             .collect()
     } else {
         BTreeSet::new()
     };
-    search.generic_arrays = !explicit && !view.only_favorites;
+    search.generic_arrays = !explicit && only.is_none();
     search.only = if explicit {
         Some(&concrete)
     } else {
-        view.only_favorites.then_some(&favorites)
+        only.as_ref()
     };
     search.annotations = Some(&index.annotations);
     search.context = view

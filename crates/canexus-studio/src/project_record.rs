@@ -6,10 +6,14 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread::JoinHandle,
 };
 
-use canexus_project::ProjectKey;
+use canexus_project::{LoadedProject, ProjectKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::channel_names::ChannelNames;
 
 /// One kind of file.
 pub(crate) struct Kind {
@@ -142,4 +146,207 @@ where
     }
     temp.persist(&path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// Settings that a [`Store`] keeps.
+pub(crate) trait Kept:
+    Default + DeserializeOwned + PartialEq + Send + Serialize + 'static
+{
+    type Change: Send + 'static;
+    const KIND: Kind;
+
+    /// Whether the content of a file can be used.
+    fn valid(&self) -> bool;
+
+    fn apply(&mut self, change: &Self::Change);
+}
+
+/// File of a project and the names of its channels.
+#[derive(Clone)]
+struct Place {
+    project: PathBuf,
+    channels: ChannelNames,
+}
+
+impl Place {
+    fn is_of(&self, project: &LoadedProject) -> bool {
+        self.project == project.instance.project_file() && self.channels.are_of(project)
+    }
+
+    fn load<T: Kept>(&self, directory: &Path) -> io::Result<T> {
+        let found = self
+            .channels
+            .scope(|| load::<T>(directory, &self.project, &T::KIND))?
+            .unwrap_or_default();
+        found
+            .valid()
+            .then_some(found)
+            .ok_or_else(|| invalid(&format!("invalid entry in the {} file", T::KIND.name)))
+    }
+
+    /// Applies the change to what the file has now, so a second window of the
+    /// application does not lose its own.
+    fn change<T: Kept>(&self, directory: &Path, change: &T::Change) -> io::Result<()> {
+        let mut kept: T = self.load(directory)?;
+        kept.apply(change);
+        self.channels
+            .scope(|| save(directory, &self.project, &T::KIND, &kept))
+    }
+}
+
+enum Job<C> {
+    Load(u64, Place),
+    Change(u64, Place, C),
+}
+
+/// Answer to a job of a project: its settings, or that nothing went wrong.
+type Answer<T> = (u64, Result<Option<T>, String>);
+
+/// Reads and writes the files in the order of the changes.
+struct Worker<T: Kept> {
+    jobs: Option<mpsc::Sender<Job<T::Change>>>,
+    answers: mpsc::Receiver<Answer<T>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<T: Kept> Worker<T> {
+    fn start(directory: PathBuf) -> io::Result<Self> {
+        let (jobs, todo) = mpsc::channel();
+        let (reply, answers) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name(format!("keep-{}", T::KIND.name))
+            .spawn(move || {
+                for job in todo {
+                    let (id, answer) = match job {
+                        Job::Load(id, place) => (id, place.load(&directory).map(Some)),
+                        Job::Change(id, place, change) => {
+                            let done = place.change::<T>(&directory, &change);
+                            (id, done.map(|()| None))
+                        }
+                    };
+                    let answer = answer.map_err(|error| error.to_string());
+                    if reply.send((id, answer)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            answers,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, job: Job<T::Change>) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(job);
+        }
+    }
+}
+
+impl<T: Kept> Drop for Worker<T> {
+    /// Writes what is left before the application ends.
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The settings of the open project. A thread reads and writes the file.
+pub(crate) struct Store<T: Kept> {
+    worker: Option<Worker<T>>,
+    place: Option<Place>,
+    /// Counts the opened projects; answers for earlier ones are dropped.
+    id: u64,
+    /// `None` until the file was read, or if it cannot be.
+    kept: Option<T>,
+    error: Option<String>,
+}
+
+impl<T: Kept> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            place: None,
+            id: 0,
+            kept: None,
+            error: None,
+        }
+    }
+}
+
+impl<T: Kept> Store<T> {
+    /// Starts to keep the settings in `directory`. Without it there are none.
+    pub(crate) fn keep_in(&mut self, directory: PathBuf) {
+        match Worker::start(directory) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        self.place = None;
+    }
+
+    /// Follows the open project. Call it every frame. Returns whether there
+    /// are other settings now.
+    pub(crate) fn follow(&mut self, project: Option<&LoadedProject>) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok((id, answer)) = worker.answers.try_recv() {
+            if id != self.id {
+                continue;
+            }
+            match answer {
+                Ok(Some(kept)) => {
+                    self.kept = Some(kept);
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
+        let same = match (&self.place, project) {
+            (Some(place), Some(project)) => place.is_of(project),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return changed;
+        }
+        self.id += 1;
+        self.kept = None;
+        self.error = None;
+        self.place = project.map(|project| Place {
+            project: project.instance.project_file().to_owned(),
+            channels: ChannelNames::of(project),
+        });
+        if let Some(place) = &self.place {
+            worker.send(Job::Load(self.id, place.clone()));
+        }
+        true
+    }
+
+    /// The settings, once they were read.
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.kept.as_ref()
+    }
+
+    /// Why the settings cannot be read or saved.
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Applies and saves a change. Returns whether that was possible.
+    pub(crate) fn change(&mut self, change: T::Change) -> bool {
+        let (Some(worker), Some(place), Some(kept)) = (&self.worker, &self.place, &mut self.kept)
+        else {
+            return false;
+        };
+        kept.apply(&change);
+        self.error = None;
+        worker.send(Job::Change(self.id, place.clone(), change));
+        true
+    }
 }

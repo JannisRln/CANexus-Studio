@@ -75,6 +75,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod symbol_favorites;
 mod system_diagnostics;
 mod trace_bookmarks;
 mod trace_bus_events;
@@ -89,6 +90,7 @@ mod trace_filter_ui;
 mod trace_format;
 mod trace_observers;
 mod trace_pins;
+mod trace_presets;
 mod trace_profile;
 mod trace_projection;
 mod trace_query;
@@ -287,7 +289,6 @@ struct Trace {
     mode: TraceMode,
     controls: TraceControls,
     columns: workspace_layout::TraceColumns,
-    selected_preset: String,
     selected: Option<Observed<CanFrame>>,
     /// Mode in which `selected` was chosen. A Fixed selection follows the
     /// latest frame of its message while the view stays Fixed; any other
@@ -370,7 +371,6 @@ impl Default for Trace {
             mode: TraceMode::Chronological,
             controls: TraceControls::default(),
             columns: workspace_layout::TraceColumns::default(),
-            selected_preset: String::new(),
             selected: None,
             selected_in: TraceMode::Chronological,
             diff_reference: None,
@@ -932,11 +932,6 @@ fn trace_scroll_id_salt(mode: TraceMode) -> &'static str {
     }
 }
 
-fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
-    trace.columns = preset.columns.clone();
-    trace.selected_preset = preset.name.clone();
-}
-
 fn apply_saved_trace_preferences(
     primary: &mut Trace,
     comparison: &mut Trace,
@@ -966,23 +961,6 @@ fn has_active_filters(trace: &Trace) -> bool {
                     !groups.groups.is_empty() && !groups.is_starter()
                 }
         })
-}
-
-fn delete_selected_preset(
-    presets: &mut Vec<workspace_layout::ColumnPreset>,
-    selected: &mut String,
-    other_selected: &mut String,
-) -> Option<String> {
-    let name = selected.clone();
-    if name.is_empty() || !presets.iter().any(|preset| preset.name == name) {
-        return None;
-    }
-    presets.retain(|preset| preset.name != name);
-    selected.clear();
-    if *other_selected == name {
-        other_selected.clear();
-    }
-    Some(name)
 }
 
 fn trace_panel_visible(layout: &Layout<Panel>, panel: Panel) -> bool {
@@ -1032,9 +1010,7 @@ struct Panels<'a> {
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
     inspector_states: &'a mut HashMap<Panel, property_inspector::InspectorState>,
-    column_presets: &'a mut Vec<workspace_layout::ColumnPreset>,
-    preset_name: &'a mut String,
-    preset_message: &'a mut Option<String>,
+    presets: &'a mut trace_presets::TracePresets,
     jump_to_live: &'a mut Option<Panel>,
     /// Trace panel whose header freeze button was clicked this frame.
     freeze_toggle: &'a mut Option<Panel>,
@@ -1092,11 +1068,8 @@ type TraceRequests<'a> = (
     &'a mut Option<(Panel, ClearAction)>,
 );
 
-struct PresetUi<'a> {
-    presets: &'a mut Vec<workspace_layout::ColumnPreset>,
-    name: &'a mut String,
-    message: &'a mut Option<String>,
-    other_selected_preset: &'a mut String,
+struct TraceContext<'a> {
+    presets: &'a mut trace_presets::TracePresets,
     /// DBC slots in priority order, for the Name column (looked up per visible row).
     dbc: &'a [dbc_library::DbcSlot],
     explorer_scope: (u64, u64),
@@ -1158,17 +1131,14 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
                 let frozen = self.frozen;
-                let (trace, other_selected_preset) = if *panel == Panel::Trace {
-                    (&mut *self.primary, &mut self.comparison.selected_preset)
+                let trace = if *panel == Panel::Trace {
+                    &mut *self.primary
                 } else {
-                    (&mut *self.comparison, &mut self.primary.selected_preset)
+                    &mut *self.comparison
                 };
                 let view_frozen = frozen[usize::from(*panel == Panel::ComparisonTrace)];
-                let preset_ui = PresetUi {
-                    presets: self.column_presets,
-                    name: self.preset_name,
-                    message: self.preset_message,
-                    other_selected_preset,
+                let context = TraceContext {
+                    presets: self.presets,
                     dbc: self.signals.dbc_library().slots(),
                     explorer_scope: self.signals.selection_scope(),
                     project_dir: project_dir.as_deref(),
@@ -1186,7 +1156,7 @@ impl DockContent<Panel> for Panels<'_> {
                                 trace,
                                 panel,
                                 inspector_source,
-                                preset_ui,
+                                context,
                                 (
                                     &mut *self.jump_to_live,
                                     &mut *self.freeze_toggle,
@@ -1203,7 +1173,7 @@ impl DockContent<Panel> for Panels<'_> {
                             trace,
                             panel,
                             inspector_source,
-                            preset_ui,
+                            context,
                             (
                                 &mut *self.jump_to_live,
                                 &mut *self.freeze_toggle,
@@ -1266,11 +1236,8 @@ impl DockContent<Panel> for Panels<'_> {
                         ui.label(notice);
                     }
                     let (trace, snapshot, frozen) = extra.parts();
-                    let preset_ui = PresetUi {
-                        presets: self.column_presets,
-                        name: self.preset_name,
-                        message: self.preset_message,
-                        other_selected_preset: &mut self.primary.selected_preset,
+                    let context = TraceContext {
+                        presets: self.presets,
                         dbc: self.signals.dbc_library().slots(),
                         explorer_scope: self.signals.selection_scope(),
                         project_dir: project_dir.as_deref(),
@@ -1283,7 +1250,7 @@ impl DockContent<Panel> for Panels<'_> {
                             trace,
                             panel,
                             self.inspector_source,
-                            preset_ui,
+                            context,
                             (
                                 &mut *self.jump_to_live,
                                 &mut *self.freeze_toggle,
@@ -2001,7 +1968,7 @@ impl Panels<'_> {
         trace: &mut Trace,
         panel: &Panel,
         inspector_source: &mut Panel,
-        preset_ui: PresetUi<'_>,
+        context: TraceContext<'_>,
         (jump_to_live, freeze_toggle, clear_request): TraceRequests<'_>,
     ) {
         design_system::native_scope(ui, |ui| {
@@ -2011,13 +1978,15 @@ impl Panels<'_> {
                 (snapshot, page_index, frozen),
                 trace,
                 panel,
+                &mut *context.presets,
                 (jump_to_live, freeze_toggle, clear_request),
             );
+            context.presets.show_dialog(ui, trace, *panel);
             Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
             let mode = trace.mode;
             let groups = &trace.controls.get(mode).groups;
             if groups.active() {
-                if let Err(error) = groups.compile(preset_ui.dbc) {
+                if let Err(error) = groups.compile(context.dbc) {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
                 }
             }
@@ -2029,7 +1998,7 @@ impl Panels<'_> {
                     trace,
                     inspector_source,
                     panel,
-                    preset_ui,
+                    context,
                 )
             });
         });
@@ -2315,6 +2284,7 @@ impl Panels<'_> {
         (snapshot, page_index, frozen): (&Snapshot, usize, bool),
         trace: &mut Trace,
         panel: &Panel,
+        presets: &mut trace_presets::TracePresets,
         (jump_to_live, freeze_toggle, clear_request): TraceRequests<'_>,
     ) {
         let row = ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
@@ -2461,7 +2431,7 @@ impl Panels<'_> {
             // Directly in the row: a group would stack its buttons at the edge.
             Self::page_controls(ui, snapshot, trace, page_index, frozen);
             ui.separator();
-            Self::trace_more_menu(ui, trace, panel, clear_request);
+            Self::trace_more_menu(ui, trace, panel, presets, clear_request);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
             ui.cursor().min
         });
@@ -2546,6 +2516,7 @@ impl Panels<'_> {
         ui: &mut egui::Ui,
         trace: &mut Trace,
         panel: &Panel,
+        presets: &mut trace_presets::TracePresets,
         clear_request: &mut Option<(Panel, ClearAction)>,
     ) {
         trace.tools.poll_export(ui);
@@ -2573,6 +2544,7 @@ impl Panels<'_> {
                     trace.tools.open_export();
                     ui.close();
                 }
+                presets.menu(ui, trace, *panel);
                 ui.separator();
                 if icon(ui, ToolbarIcon::Delete, "Clear view", true)
                     .on_hover_text(
@@ -2609,7 +2581,7 @@ impl Panels<'_> {
             },
         );
         menu.response
-            .on_hover_text("Export, clear view, age")
+            .on_hover_text("Export, presets, clear view, age")
             .accessible_name(if *panel == Panel::ComparisonTrace {
                 "Comparison More Trace actions"
             } else {
@@ -2721,11 +2693,11 @@ impl Panels<'_> {
         trace: &mut Trace,
         inspector_source: &mut Panel,
         panel: &Panel,
-        preset_ui: PresetUi<'_>,
+        context: TraceContext<'_>,
     ) {
-        let dbc = preset_ui.dbc;
-        let project_dir = preset_ui.project_dir;
-        let timing = preset_ui.timing;
+        let dbc = context.dbc;
+        let project_dir = context.project_dir;
+        let timing = context.timing;
         if !trace.filters_open {
             collapsed_filters(ui, trace, mode);
         }
@@ -2780,7 +2752,7 @@ impl Panels<'_> {
                             (mode, &snapshot.transfers),
                             trace,
                             panel,
-                            preset_ui,
+                            context,
                         );
                     });
             });
@@ -2806,9 +2778,9 @@ impl Panels<'_> {
         (mode, transfers): (TraceMode, &j1939_transport::TransferLog),
         trace: &mut Trace,
         panel: &Panel,
-        preset_ui: PresetUi<'_>,
+        context: TraceContext<'_>,
     ) {
-        let dbc = preset_ui.dbc;
+        let dbc = context.dbc;
         if trace.filters_open {
             column_filter_rows(
                 ui,
@@ -2824,7 +2796,7 @@ impl Panels<'_> {
                 &mut trace.filter_ui,
                 &mut groups,
                 dbc,
-                preset_ui.explorer_scope,
+                context.explorer_scope,
             );
             if groups != trace.controls.get(mode).groups {
                 trace.controls.set_groups(groups);
@@ -2839,20 +2811,14 @@ impl Panels<'_> {
             }
         }
         if trace.columns_open {
-            Self::column_settings(ui, mode, trace, panel, preset_ui);
+            Self::column_settings(ui, mode, trace, panel);
         }
     }
 
     /// The one column editor of a Trace. It always lists the columns of the
     /// selected view: those of a fixed-column profile, or the free layout of
-    /// Classic with its presets.
-    fn column_settings(
-        ui: &mut egui::Ui,
-        mode: TraceMode,
-        trace: &mut Trace,
-        panel: &Panel,
-        preset_ui: PresetUi<'_>,
-    ) {
+    /// Classic.
+    fn column_settings(ui: &mut egui::Ui, mode: TraceMode, trace: &mut Trace, panel: &Panel) {
         ui.horizontal_wrapped(|ui| {
             let display = &mut trace.controls.display;
             ui.label("Time");
@@ -2908,19 +2874,13 @@ impl Panels<'_> {
                 trace_profile::reset_columns(&mut trace.controls.layouts, profile, mode);
             }
         } else {
-            Self::classic_columns(ui, mode, trace, panel, preset_ui);
+            Self::classic_columns(ui, mode, trace);
         }
         Self::column_widths(ui, mode, trace, panel, plugin.as_ref());
     }
 
-    /// Free column layout of the Classic profile, with named presets.
-    fn classic_columns(
-        ui: &mut egui::Ui,
-        mode: TraceMode,
-        trace: &mut Trace,
-        panel: &Panel,
-        preset_ui: PresetUi<'_>,
-    ) {
+    /// Free column layout of the Classic profile.
+    fn classic_columns(ui: &mut egui::Ui, mode: TraceMode, trace: &mut Trace) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Columns of Classic").on_hover_text(
                 "Rows are selected in the Sequence cell, or in the first column while Sequence \
@@ -2942,106 +2902,12 @@ impl Panels<'_> {
                 .clicked()
             {
                 trace.columns = workspace_layout::TraceColumns::analysis();
-                trace.selected_preset.clear();
             }
             if ui
                 .add(icon_button(ToolbarIcon::Reset, "Reset columns"))
                 .clicked()
             {
                 trace.reset_columns();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let selected = if trace.selected_preset.is_empty() {
-                "Select preset"
-            } else {
-                &trace.selected_preset
-            };
-            egui::ComboBox::from_id_salt("trace-column-preset")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for preset in preset_ui.presets.iter() {
-                        ui.selectable_value(
-                            &mut trace.selected_preset,
-                            preset.name.clone(),
-                            &preset.name,
-                        );
-                    }
-                });
-            let selected_preset = preset_ui
-                .presets
-                .iter()
-                .find(|preset| preset.name == trace.selected_preset)
-                .cloned();
-            if toolbar_icon(
-                ui,
-                ToolbarIcon::Apply,
-                "Apply preset",
-                "Apply the selected column preset to this Trace only.",
-                None,
-                selected_preset.is_some(),
-            )
-            .clicked()
-            {
-                if let Some(preset) = selected_preset.as_ref() {
-                    apply_column_preset(trace, preset);
-                    *preset_ui.message = Some(format!(
-                        "Applied preset '{}' to {}.",
-                        preset.name,
-                        panel_label(panel)
-                    ));
-                }
-            }
-            if ui
-                .add_enabled(
-                    selected_preset.is_some(),
-                    icon_button(ToolbarIcon::Delete, "Delete preset"),
-                )
-                .clicked()
-            {
-                if let Some(name) = delete_selected_preset(
-                    preset_ui.presets,
-                    &mut trace.selected_preset,
-                    preset_ui.other_selected_preset,
-                ) {
-                    *preset_ui.message = Some(format!(
-                        "Deleted preset '{}'. Applied layouts are unchanged.",
-                        name
-                    ));
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(preset_ui.name)
-                    .hint_text("New preset name")
-                    .desired_width(150.0),
-            );
-            if toolbar_icon(
-                ui,
-                ToolbarIcon::Save,
-                "Save preset",
-                "Save the current columns and widths under the entered preset name.",
-                None,
-                true,
-            )
-            .clicked()
-            {
-                let name = preset_ui.name.trim().to_owned();
-                match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
-                    Ok(()) => {
-                        trace.selected_preset = name.clone();
-                        preset_ui.name.clear();
-                        *preset_ui.message = Some(format!(
-                            "Saved preset '{}' for this session. The project keeps the columns of each Trace.",
-                            name
-                        ));
-                    }
-                    Err(message) => *preset_ui.message = Some(message.into()),
-                }
-            }
-            if let Some(message) = preset_ui.message.as_deref() {
-                ui.label(message);
             }
         });
     }
@@ -5497,9 +5363,7 @@ struct App {
     write_console: write_console::Host,
     generators: generator_panel::GeneratorHost,
     shell_preferences: shell_preferences::ShellPreferences,
-    column_presets: Vec<workspace_layout::ColumnPreset>,
-    preset_name: String,
-    preset_message: Option<String>,
+    trace_presets: trace_presets::TracePresets,
     trace: Trace,
     comparison_trace: Trace,
     extra_traces: HashMap<Panel, extra_trace::ExtraTrace>,
@@ -6272,7 +6136,6 @@ impl App {
             layout,
             trace_columns,
             comparison_columns,
-            column_presets,
             trace_preferences,
             comparison_preferences,
             plot_preferences,
@@ -6282,7 +6145,6 @@ impl App {
                 saved.layout,
                 saved.trace_columns,
                 saved.comparison_columns,
-                saved.column_presets,
                 saved.trace_preferences,
                 saved.comparison_preferences,
                 saved.plot_preferences,
@@ -6292,7 +6154,6 @@ impl App {
                 default_layout(),
                 default_columns.clone(),
                 default_columns,
-                Vec::new(),
                 None,
                 None,
                 None,
@@ -6302,7 +6163,6 @@ impl App {
                 default_layout(),
                 default_columns.clone(),
                 default_columns,
-                Vec::new(),
                 None,
                 None,
                 None,
@@ -6332,9 +6192,7 @@ impl App {
             write_console: write_console::Host::default(),
             generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
-            column_presets,
-            preset_name: String::new(),
-            preset_message: None,
+            trace_presets: trace_presets::TracePresets::default(),
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
                 columns: trace_columns,
@@ -6424,6 +6282,10 @@ impl App {
         if let Some(directory) = app.layout_path.as_deref().and_then(Path::parent) {
             app.signals
                 .keep_favorites_in(directory.join("signal-favorites"));
+            app.trace_presets.keep_in(directory.join("trace-presets"));
+            app.project
+                .symbol_favorites_mut()
+                .keep_in(directory.join("symbol-favorites"));
             let problem = app
                 .trace
                 .bookmarks
@@ -7879,7 +7741,6 @@ impl App {
         self.refresh_project_trace_source();
         self.pending_plot_jump = None;
         self.spill_pager.invalidate();
-        self.preset_message = None;
     }
 
     fn install_open_project_workspace(&mut self) {
@@ -9691,7 +9552,6 @@ impl App {
                         &self.layout,
                         &self.trace.columns,
                         &self.comparison_trace.columns,
-                        &self.column_presets,
                         (
                             Some(&self.trace.controls.preferences()),
                             Some(&self.comparison_trace.controls.preferences()),
@@ -9714,7 +9574,6 @@ impl App {
                         self.layout = saved.layout;
                         self.trace.columns = saved.trace_columns;
                         self.comparison_trace.columns = saved.comparison_columns;
-                        self.column_presets = saved.column_presets;
                         apply_saved_trace_preferences(
                             &mut self.trace,
                             &mut self.comparison_trace,
@@ -9723,9 +9582,6 @@ impl App {
                         );
                         self.signals
                             .restore_plot_preferences(saved.plot_preferences.unwrap_or_default());
-                        self.trace.selected_preset.clear();
-                        self.comparison_trace.selected_preset.clear();
-                        self.preset_message = None;
                         "Layout restored".into()
                     }
                     Ok(None) => "No saved layout".into(),
@@ -10892,6 +10748,8 @@ impl eframe::App for App {
         if let Some(disabled) = self.project.take_dbc_overrides() {
             self.signals.set_project_dbc_overrides(disabled);
         }
+        self.trace_presets.follow(self.project.open_project());
+        self.project.follow_symbol_favorites();
         self.signals.poll();
         self.signals.set_measuring(capture_running);
         self.update_canopen_sources();
@@ -11399,9 +11257,7 @@ impl eframe::App for App {
                     comparison: &mut self.comparison_trace,
                     inspector_source: $inspector,
                     inspector_states: &mut self.inspector_states,
-                    column_presets: &mut self.column_presets,
-                    preset_name: &mut self.preset_name,
-                    preset_message: &mut self.preset_message,
+                    presets: &mut self.trace_presets,
                     jump_to_live: &mut jump_to_live,
                     freeze_toggle: &mut freeze_toggle,
                     clear_request: &mut clear_request,
@@ -12529,6 +12385,7 @@ mod tests {
                             (&snapshot, 0, false),
                             &mut trace,
                             &Panel::Trace,
+                            &mut trace_presets::TracePresets::default(),
                             (&mut None, &mut None, &mut None),
                         );
                         let toolbar_end = ui.label("Toolbar anchor").rect;
@@ -12584,7 +12441,6 @@ mod tests {
             &layout,
             &workspace_layout::TraceColumns::default(),
             &workspace_layout::TraceColumns::default(),
-            &[],
             None,
             None,
         )
@@ -14600,97 +14456,6 @@ mod tests {
     }
 
     #[test]
-    fn applying_a_named_preset_changes_only_that_traces_columns() {
-        let mut presets = Vec::new();
-        let preset_columns = workspace_layout::TraceColumns {
-            data: false,
-            width_id: 180.0,
-            ..workspace_layout::TraceColumns::default()
-        };
-        workspace_layout::save_preset(&mut presets, "Compact", &preset_columns).unwrap();
-        let preset = presets[0].clone();
-
-        let mut primary = Trace::default();
-        primary.controls.get_mut(TraceMode::Chronological).id = "123".into();
-        primary.controls.get_mut(TraceMode::Chronological).sort = Column::Id;
-        let mut comparison = Trace::default();
-        comparison.columns.channel = false;
-        let comparison_columns = comparison.columns.clone();
-
-        apply_column_preset(&mut primary, &preset);
-
-        assert_eq!(primary.columns, preset_columns);
-        assert_eq!(primary.selected_preset, "Compact");
-        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
-        assert_eq!(
-            primary.controls.get(TraceMode::Chronological).sort,
-            Column::Id
-        );
-        assert_eq!(comparison.columns, comparison_columns);
-    }
-
-    #[test]
-    fn deleting_preset_at_capacity_frees_slot_without_changing_either_trace() {
-        let mut presets = Vec::new();
-        for index in 0..16 {
-            workspace_layout::save_preset(
-                &mut presets,
-                &format!("Preset {index}"),
-                &workspace_layout::TraceColumns::default(),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            workspace_layout::save_preset(
-                &mut presets,
-                "Over capacity",
-                &workspace_layout::TraceColumns::default(),
-            ),
-            Err("The workspace already has 16 column presets.")
-        );
-
-        let mut current = Trace {
-            selected_preset: "Preset 15".into(),
-            ..Trace::default()
-        };
-        current.columns.data = false;
-        current.controls.get_mut(TraceMode::Chronological).id = "123".into();
-        current.controls.get_mut(TraceMode::Chronological).sort = Column::Id;
-        let current_columns = current.columns.clone();
-        let mut other = Trace {
-            selected_preset: "Preset 15".into(),
-            ..Trace::default()
-        };
-        other.columns.channel = false;
-        let other_columns = other.columns.clone();
-
-        assert_eq!(
-            delete_selected_preset(
-                &mut presets,
-                &mut current.selected_preset,
-                &mut other.selected_preset,
-            ),
-            Some("Preset 15".into())
-        );
-        assert!(current.selected_preset.is_empty());
-        assert!(other.selected_preset.is_empty());
-        assert_eq!(current.columns, current_columns);
-        assert_eq!(other.columns, other_columns);
-        assert_eq!(current.controls.get(TraceMode::Chronological).id, "123");
-        assert_eq!(
-            current.controls.get(TraceMode::Chronological).sort,
-            Column::Id
-        );
-        workspace_layout::save_preset(
-            &mut presets,
-            "Replacement",
-            &workspace_layout::TraceColumns::default(),
-        )
-        .unwrap();
-        assert_eq!(presets.len(), 16);
-    }
-
-    #[test]
     fn side_tools_are_per_view_and_fall_back_in_narrow_panes() {
         let mut primary = Trace::default();
         let comparison = Trace::default();
@@ -15315,14 +15080,10 @@ mod tests {
             ..Default::default()
         };
         let (mut source, mut jump, mut freeze) = (Panel::Trace, None, None);
-        let (mut presets, mut name) = (Vec::new(), String::new());
-        let (mut message, mut other) = (None, String::new());
+        let mut presets = trace_presets::TracePresets::default();
         let mut output = context.run_ui(input, |ui| {
-            let preset_ui = PresetUi {
+            let context = TraceContext {
                 presets: &mut presets,
-                name: &mut name,
-                message: &mut message,
-                other_selected_preset: &mut other,
                 dbc: &[],
                 explorer_scope: (0, 0),
                 project_dir: None,
@@ -15334,7 +15095,7 @@ mod tests {
                 trace,
                 &Panel::Trace,
                 &mut source,
-                preset_ui,
+                context,
                 (&mut jump, &mut freeze, &mut None),
             );
         });

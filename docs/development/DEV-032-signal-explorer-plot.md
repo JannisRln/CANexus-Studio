@@ -40,7 +40,9 @@ REQ-SIG-004 (favorites), REQ-SIG-012; [DEV-DEC-157](DECISIONS.md). The star of a
 - A favorite that the project does not have now, for example because its database is switched off, stays in the list and says so.
 - Each project has its own lists. They are a file in the state directory of the user (`signal-favorites`), never in the project. Two windows with the same project do not overwrite each other's favorites. At most 500 favorites.
 
-Not included: the favorites of the Symbol Explorer and of the CANopen object list, which still last only until the project is closed; favorite messages.
+The favorite variables of the Symbol Explorer are kept in the same way (`symbol-favorites`), up to 1000 per project and by the name the list shows, so they stay with a new build of the firmware. All Symbol Explorers of a project share them. If several source files define a variable of that name, all of them are listed. A name that the firmware does not have now is kept, but not listed. Code: `symbol_favorites.rs`.
+
+Not included: the favorites of the CANopen object list, which still last only until another description is loaded; favorite messages.
 
 The Numeric Display and the Calibration Table show their signals in the order of the project. Before, the order after opening a project depended on which file was loaded first.
 

@@ -479,6 +479,7 @@ pub struct ProjectUi {
     manifest_changed: Result<bool, String>,
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
+    symbol_favorites: crate::symbol_favorites::SymbolFavorites,
     xcp_monitors: RefCell<Vec<canexus_project::ElfRevisionMonitor>>,
     auto_reload_elf: Cell<bool>,
     next_scan: Instant,
@@ -568,6 +569,7 @@ impl ProjectUi {
             manifest_changed: Ok(false),
             scan_job: None,
             watch_generation: 0,
+            symbol_favorites: Default::default(),
             xcp_monitors: RefCell::default(),
             auto_reload_elf: Cell::new(true),
             next_scan: Instant::now(),
@@ -1036,6 +1038,19 @@ impl ProjectUi {
     }
 
     /// Identifies the project watch scope even when a reload keeps the same ELF path.
+    pub(crate) fn symbol_favorites(&self) -> &crate::symbol_favorites::SymbolFavorites {
+        &self.symbol_favorites
+    }
+
+    pub(crate) fn symbol_favorites_mut(&mut self) -> &mut crate::symbol_favorites::SymbolFavorites {
+        &mut self.symbol_favorites
+    }
+
+    /// Follows the open project. Call it every frame.
+    pub(crate) fn follow_symbol_favorites(&mut self) {
+        self.symbol_favorites.follow(self.open.as_ref());
+    }
+
     pub(crate) fn elf_generation(&self) -> u64 {
         self.watch_generation
     }

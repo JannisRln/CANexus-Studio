@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     signals::DisplayKind,
+    symbol_favorites::Names,
     toolbar_icons::{icon_button, paint_icon, ToolbarIcon, BUTTON_ICON_SIZE},
 };
 
@@ -61,6 +62,8 @@ impl Target {
 #[derive(Default, Debug)]
 pub(super) struct Explorer {
     pub view: View,
+    /// The favorite variables; `None` while they cannot be changed.
+    favorites: Option<Names>,
     target: Option<Target>,
     preview: Option<usize>,
     /// Row whose details are shown.
@@ -224,9 +227,6 @@ impl Explorer {
     pub fn refresh(&mut self, page: Option<&Page>) {
         if let Some(page) = page {
             // Description-only entries follow the definitions.
-            self.view
-                .favorites
-                .retain(|&id| !page.index.is_description(id));
             self.focus = self.focus.filter(|&id| !page.index.is_description(id));
         }
         // Rows behind pointers belong to the index that made them.
@@ -247,6 +247,9 @@ impl Explorer {
             self.forget_values();
         }
         self.values = None;
+    }
+    fn is_favorite(&self, name: &str) -> bool {
+        self.favorites.as_ref().is_some_and(|n| n.contains(name))
     }
     /// The user chooses a row.
     fn pick(&mut self, id: usize) {
@@ -295,8 +298,6 @@ impl Explorer {
         self.view.expanded.clear();
         self.view.collapsed.clear();
         self.view.casts.clear();
-        self.view.favorites.clear();
-        self.view.only_favorites = false;
         self.clear_target();
         self.focus = None;
         self.picked = false;
@@ -688,6 +689,14 @@ impl XcpView {
                 go = Some(Go::Top);
             }
         }
+        explorer.favorites = project.symbol_favorites().names().cloned();
+        if let (Some(only), Some(names)) = (&mut explorer.view.only, &explorer.favorites) {
+            // Also a favorite changed in another widget.
+            if only != names {
+                only.clone_from(names);
+                go = go.or(Some(Go::Stay));
+            }
+        }
         let measuring = Measuring::new(project, ecu.as_deref());
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
@@ -839,10 +848,18 @@ impl XcpView {
                 })
                 .response
                 .on_hover_text("Which variables are listed, from the firmware's debug information. No ECU access or write permission.");
+            let mut only = explorer.view.only.is_some();
+            let error = project.symbol_favorites().error();
             if ui
-                .checkbox(&mut explorer.view.only_favorites, "Favorites")
+                .add_enabled(
+                    only || explorer.favorites.is_some(),
+                    egui::Checkbox::new(&mut only, "Favorites"),
+                )
+                .on_hover_text("List only the favorite variables. They stay on this computer.")
+                .on_disabled_hover_text(error.unwrap_or("Favorites need an open project"))
                 .changed()
             {
+                explorer.view.only = explorer.favorites.clone().filter(|_| only);
                 go = Some(Go::Keep)
             }
             if ui
@@ -915,6 +932,14 @@ impl XcpView {
                 if actions.refresh || (actions.load && applied) {
                     go = go.or(Some(Go::Stay));
                 }
+                if let Some(name) = actions.favorite.take() {
+                    let favorites = project.symbol_favorites_mut();
+                    if favorites.full() && !explorer.is_favorite(&name) {
+                        explorer.notice = Some("No more favorites are possible.".into());
+                    } else {
+                        favorites.toggle(name);
+                    }
+                }
                 if actions.locals {
                     explorer.view.locals = true;
                     go = Some(Go::Top);
@@ -984,7 +1009,7 @@ impl XcpView {
                     state.search = path;
                     explorer.view.options.mode = canexus_signal_engine::SearchMode::Literal;
                     explorer.view.tree = Some(false);
-                    explorer.view.only_favorites = false;
+                    explorer.view.only = None;
                     explorer.focus = None;
                     go = Some(Go::Top);
                 }
@@ -993,7 +1018,7 @@ impl XcpView {
                     let id = index.indexed(id);
                     state.search.clear();
                     explorer.view.tree = Some(true);
-                    explorer.view.only_favorites = false;
+                    explorer.view.only = None;
                     explorer.view.access = Access::All;
                     explorer.view.locals |= index.is_local(id);
                     explorer.view.expanded.extend(index.ancestors(id));
@@ -1037,6 +1062,8 @@ struct Actions {
     /// A result row started a drag (to a plot or value display).
     drag: Option<usize>,
     reveal: Option<usize>,
+    /// Variable to add to the favorites, or to take out.
+    favorite: Option<String>,
     choose: Option<String>,
     /// Row to add to a measurement list, a new one if there is no ID.
     list: Option<(usize, Option<String>)>,
@@ -1451,7 +1478,7 @@ impl Explorer {
         }
         let filtered = !row.opens_by_hand()
             && (!page.request.filter.is_empty()
-                || self.view.only_favorites
+                || self.view.only.is_some()
                 || self.view.access != Access::All);
         let open = if filtered {
             !self.view.collapsed.contains(&id)
@@ -1605,7 +1632,7 @@ impl Explorer {
             actions.reveal = Some(id);
             ui.close();
         }
-        let favorite = self.view.favorites.contains(&id);
+        let favorite = self.is_favorite(&row.name);
         let label = if favorite {
             "Remove favorite"
         } else {
@@ -1613,17 +1640,12 @@ impl Explorer {
         };
         if ui
             .add_enabled(
-                row.concrete_path.is_none() && !is_behind(id),
+                self.favorites.is_some() && row.concrete_path.is_none() && !is_behind(id),
                 icon_button(ToolbarIcon::Pin, label),
             )
             .clicked()
         {
-            if favorite {
-                self.view.favorites.remove(&id);
-            } else {
-                self.view.favorites.insert(id);
-            }
-            actions.refresh = true;
+            actions.favorite = Some(row.name.clone());
             ui.close();
         }
         if ui
