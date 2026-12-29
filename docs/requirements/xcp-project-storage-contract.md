@@ -194,7 +194,7 @@ schema_version = 1
 - The choice applies at once and needs no save. Unsaved changes stay. A running measurement connects again and checks the ECU for the other firmware.
 - An unusable file or entry gives the warning `local-firmware`, and the path of the project is used. CANexus does not overwrite a file that it cannot read.
 
-## ECU facts from the A2L file (2026-12-29, DEV-DEC-162)
+## ECU facts from the A2L file (2026-12-29, DEV-DEC-166)
 
 **CAN IDs and rates from A2L** in the ECU setup and in **Add XCP ECU** reads these parts of the A2L file, through its own A2ML:
 
@@ -250,7 +250,7 @@ engine = false
 
 The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Without ranges, the writable memory of the ELF is measured ([rules](#values-that-follow-the-firmware-2026-12-29-dev-dec-145)); with them, variables outside every range are not measured. `measure_shown` (default true) says whether the signals shown in plots and value displays are measured; [measurement lists](#measurement-lists-2026-12-29-dev-dec-156) name more. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.
 
-Per-signal rates ([DEV-DEC-059](../development/DECISIONS.md)): up to 256 `[[daq.events]]` name the ECU event channels offered as rates (the ECUs tab can [take them from the A2L file](#ecu-facts-from-the-a2l-file-2026-12-29-dev-dec-162)) (`id` 0–65535, unique; `name`, non-empty display text that does not change ECU behavior), and `[daq.rates]` maps qualified signal paths (`scope::root.member[index]`, as shown in the Symbol Explorer) to an event id. Signals without an entry use `event`; if that is missing too, they are read by polling (SHORT_UPLOAD, at most every 100 ms). A rate entry may name a signal that is not currently shown; it is kept. Each event in use becomes one dynamic DAQ list. What the ECU has no room for [is polled](../development/xcp-dynamic-daq.md#as-many-signals-as-the-ecu-takes-2026-12-29).
+Per-signal rates ([DEV-DEC-059](../development/DECISIONS.md)): up to 256 `[[daq.events]]` name the ECU event channels offered as rates (the ECUs tab can [take them from the A2L file](#ecu-facts-from-the-a2l-file-2026-12-29-dev-dec-166)) (`id` 0–65535, unique; `name`, non-empty display text that does not change ECU behavior), and `[daq.rates]` maps qualified signal paths (`scope::root.member[index]`, as shown in the Symbol Explorer) to an event id. Signals without an entry use `event`; if that is missing too, they are read by polling (SHORT_UPLOAD, at most every 100 ms). A rate entry may name a signal that is not currently shown; it is kept. Each event in use becomes one dynamic DAQ list. What the ECU has no room for [is polled](../development/xcp-dynamic-daq.md#as-many-signals-as-the-ecu-takes-2026-12-29).
 
 ```toml
 [daq]

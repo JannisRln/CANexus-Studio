@@ -1,5 +1,5 @@
 //! Takes what the A2L file says about an ECU itself: how it is reached and
-//! which event channels it has (DEV-DEC-162).
+//! which event channels it has (DEV-DEC-166).
 //!
 //! The user sees the values next to the present ones and takes them once.
 //! From then on they are ordinary values of the ECU definition; measuring

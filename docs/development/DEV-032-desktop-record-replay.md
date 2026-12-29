@@ -81,7 +81,9 @@ A Trace and a Graphics widget show each other's frames also if they are on diffe
 
 - "Inspect sample" in the legend menu of a Graphics widget goes to the raw frame. It uses the Trace on the page if that can show every frame: chronological, without filters and not frozen. Otherwise it opens the first page with such a Trace.
 - "Show in Graphics" in the menu of a Trace row, and "Show exact frame in Plot" in the Inspector, move the cursor of a Graphics widget to the frame. The widget on the page is used if it shows a signal of the message, otherwise the first one on another page.
-- If there is no such widget, the page stays and the Trace says so.
+- If no Graphics widget shows a signal of the message, the cursor of one with other signals goes to the time of the frame, on the page or on another one ([DEV-DEC-163](DECISIONS.md), REQ-TRACE-044). So a UDS request or an unknown message shows what the signals did then. The same applies if the sample itself is no longer kept. The widget says that it shows only the time.
+- The time comes from the clock of the frame. The widget says so if that clock cannot be related to the signals: in a file joined from several, or if the measurement has a second clock.
+- Only without any Graphics widget with signals, the page stays and the Trace says so.
 - Pages in windows of their own are not searched. Widgets of the pages shown there are used by "Show in Graphics".
 
 ## Channel statistics while replaying (2026-12-27)

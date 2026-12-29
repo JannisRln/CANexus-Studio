@@ -987,7 +987,7 @@ fn stream_live(
 
 /// Waits (bounded) until the spill writer has handled every batch accepted so
 /// far, so evictions still queued are not mistaken for lost history.
-fn wait_for_spill_drain(spill: &TraceSpill, cancel: &CancelToken) {
+pub(crate) fn wait_for_spill_drain(spill: &TraceSpill, cancel: &CancelToken) {
     let target = spill.stats().accepted_events;
     let deadline = Instant::now() + DRAIN_WAIT;
     loop {

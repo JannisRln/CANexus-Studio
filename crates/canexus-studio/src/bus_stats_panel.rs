@@ -15,10 +15,13 @@ use eframe::egui;
 use crate::{
     bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot, ChannelStats},
     capture::Snapshot,
+    dbc_library::DbcSlot,
     msg_timing::{
         self, Period, TimeoutChoice, TimingChoice, TimingColumn, TimingRow, TimingSnapshot,
         TimingSort,
     },
+    timing_section::{Bounds, Measured, Section, Shown},
+    trace_format::{TimeOrigins, ViewContext},
 };
 use canexus_core::{
     can::CanFrame,
@@ -40,6 +43,10 @@ pub(crate) struct TimingView {
     pub notice: Option<String>,
     /// Bring the table into view.
     reveal: bool,
+    /// A section of the Trace shown instead of the measurement.
+    section: Option<Section>,
+    /// The user wants to leave the section.
+    leave: bool,
 }
 
 impl TimingView {
@@ -47,6 +54,7 @@ impl TimingView {
     pub(crate) fn focus(&mut self, timing: &TimingSnapshot, event: &Observed<CanFrame>) {
         self.reveal = true;
         self.notice = None;
+        self.section = None;
         match crate::trace_timing::stream(Some(timing), event) {
             Ok(row) => self.query = msg_timing::id_text(row.id),
             Err(reason) => {
@@ -55,6 +63,79 @@ impl TimingView {
             }
         }
     }
+
+    /// Shows the timing of a section of the Trace, for all its messages.
+    pub(crate) fn time(
+        &mut self,
+        bounds: Bounds,
+        snapshot: &Snapshot,
+        dbc: &[DbcSlot],
+        ctx: &egui::Context,
+    ) {
+        self.reveal = true;
+        self.notice = None;
+        self.query.clear();
+        let timeout = self.choice.timeout;
+        self.section = Some(Section::start(bounds, snapshot, dbc, timeout, ctx));
+    }
+
+    /// Keeps the section up to date. Call it every frame.
+    pub(crate) fn follow(&mut self, snapshot: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
+        let timeout = self.choice.timeout;
+        let section = self.section.as_mut();
+        if section.is_some_and(|section| !section.follow(snapshot, dbc, timeout, ctx)) {
+            self.section = None;
+            self.notice = Some("The Trace with the timed section has ended.".to_owned());
+        }
+    }
+}
+
+/// Which frames the section covers, and how to leave it.
+fn section_line(ui: &mut egui::Ui, section: &Section, origins: &TimeOrigins) -> bool {
+    let mut leave = false;
+    ui.horizontal_wrapped(|ui| {
+        match section.shown() {
+            Shown::Running => {
+                ui.spinner();
+                ui.label("Reading the section of the Trace\u{2026}");
+            }
+            Shown::Done(measured) => {
+                let text = section_text(measured, origins);
+                components::status(ui, StatusKind::Info, &text);
+            }
+            Shown::Failed(error) => {
+                components::status(ui, StatusKind::Error, error);
+            }
+        }
+        leave = components::button(
+            ui,
+            components::ButtonKind::Secondary,
+            "Back to the measurement",
+            true,
+        )
+        .on_hover_text("Show the timing of the measurement or replay again")
+        .clicked();
+    });
+    if let Shown::Done(measured) = section.shown() {
+        for note in &measured.notes {
+            components::status(ui, StatusKind::Warning, note);
+        }
+    }
+    leave
+}
+
+/// For example `Section of the Trace: 1.200000 to 3.700000 s, 412 frames`.
+fn section_text(measured: &Measured, origins: &TimeOrigins) -> String {
+    let view = ViewContext {
+        origins: Some(origins),
+        ..ViewContext::default()
+    };
+    let Some((first, last)) = &measured.ends else {
+        return "Section of the Trace: no frame is left".to_owned();
+    };
+    let [from, to] = [first, last].map(|event| view.time_cell(&event.timestamp));
+    let frames = measured.frames;
+    format!("Section of the Trace: {from} to {to} s, {frames} frames")
 }
 
 const TIMING_HEADERS: [&str; 11] = [
@@ -201,7 +282,13 @@ fn show_contents(
                         ui.separator();
                     }
                     // Last: the only part that can be longer than the panel.
-                    message_timing(ui, &stats.timing, capture_active, view);
+                    message_timing(
+                        ui,
+                        &stats.timing,
+                        &capture.time_origins,
+                        capture_active,
+                        view,
+                    );
                     let _ = statistics_details(ui);
                 });
         },
@@ -529,12 +616,38 @@ fn visible_timing_rows<'a>(
 fn message_timing(
     ui: &mut egui::Ui,
     timing: &TimingSnapshot,
+    origins: &TimeOrigins,
     capture_active: bool,
     view: &mut TimingView,
 ) {
     if std::mem::take(&mut view.reveal) {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
+    // Taken out for the time of drawing; the view stays changeable.
+    let section = view.section.take();
+    let done = match section.as_ref().map(Section::shown) {
+        Some(Shown::Done(measured)) => Some(&measured.timing),
+        _ => None,
+    };
+    timing_contents(
+        ui,
+        done.unwrap_or(timing),
+        section.as_ref().map(|section| (section, origins)),
+        capture_active,
+        view,
+    );
+    if !std::mem::take(&mut view.leave) {
+        view.section = section;
+    }
+}
+
+fn timing_contents(
+    ui: &mut egui::Ui,
+    timing: &TimingSnapshot,
+    section: Option<(&Section, &TimeOrigins)>,
+    capture_active: bool,
+    view: &mut TimingView,
+) {
     let choice = &mut view.choice;
     crate::project_ui::section_label(
         ui,
@@ -558,6 +671,9 @@ fn message_timing(
             .on_hover_text(
                 "Limit after the last received frame; a change restarts the statistics.",
             );
+        if section.is_some() {
+            return;
+        }
         let label = ui.label("Period:");
         egui::ComboBox::from_id_salt("message-timing-period")
             .selected_text(choice.period.label())
@@ -574,6 +690,12 @@ fn message_timing(
                  keeps the statistics.",
             );
     });
+    if let Some((section, origins)) = section {
+        view.leave = section_line(ui, section, origins);
+        if !matches!(section.shown(), Shown::Done(_)) {
+            return;
+        }
+    }
     let (kind, text) = timing_status(timing, capture_active);
     components::status(ui, kind, &text);
     if timing.loss_fences > 0 {
@@ -582,7 +704,9 @@ fn message_timing(
             StatusKind::Warning,
             &format!(
                 "{} restarted the periods {} time(s)",
-                if timing.replay {
+                if section.is_some() {
+                    "Missing frames"
+                } else if timing.replay {
                     "Skipped unreadable records"
                 } else {
                     "Capture loss"
