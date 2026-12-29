@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-032 — Message timing of all received messages (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.
+- Added: Bus Statistics and the Trace also show count, periods and jitter of [messages without a cycle time](DEV-032-message-timing.md#messages-without-a-cycle-time-2026-12-29) and of messages that are in no DBC.
+- Evidence (Linux, local): Clippy; 3752 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): the demo measurement with messages of the DBC and unknown ones. Not checked: a loaded real bus, native Windows use.
+- Remaining for REQ-TRACE-041: a freely chosen time range.
+
 ## DEV-032 / DEV-008 — From the Bus Statistics to the Trace and back (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`, main at `e46d8f21` merged in; PR #672. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs`; Studio `msg_timing.rs`, `bus_stats_panel.rs`, `extra_trace.rs`, `project_pages/reveal.rs`, frame jumps and the Trace row menu in `main.rs`. REQ-TRACE-040, REQ-TRACE-044 (partial), DEV-DEC-158.

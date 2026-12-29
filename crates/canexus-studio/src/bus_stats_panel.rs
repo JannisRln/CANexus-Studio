@@ -223,6 +223,8 @@ fn statistics_details(ui: &mut egui::Ui) -> bool {
         ui.label(
             "Message timing uses the source timestamps of received frames and the \
              DBC GenMsgCycleTime of the highest-priority enabled DBC per channel. \
+             Received messages without a cycle time are timed too, but have no \
+             timeout. \
              The timeout is judged at the newest frame of the same channel; any \
              capture loss restarts every period, so no period spans a gap.",
         );
@@ -458,35 +460,33 @@ fn timing_status(timing: &TimingSnapshot, capture_active: bool) -> (StatusKind, 
             if capture_active {
                 "Waiting for the DBC configuration".to_owned()
             } else {
-                "Start a measurement to time DBC messages".to_owned()
+                "Start a measurement to time its messages".to_owned()
             },
         );
     }
-    if timing.cycle_messages == 0 {
-        return (
-            StatusKind::Neutral,
-            "No enabled DBC declares GenMsgCycleTime".to_owned(),
-        );
-    }
     if timing.rows.is_empty() {
-        return (
-            StatusKind::Neutral,
-            "No frames on a channel with cycle-time messages yet".to_owned(),
-        );
+        return (StatusKind::Neutral, "No frames received yet".to_owned());
     }
-    let timeouts = timing
-        .rows
-        .iter()
-        .filter(|row| row.state == TimeoutState::Exceeded)
-        .count();
-    let seen = timing
-        .rows
-        .iter()
-        .filter(|row| row.observations > 0)
-        .count();
-    let mut text = format!("{seen} of {} messages received", timing.rows.len());
+    let count = |counted: fn(&TimingRow) -> bool| {
+        let rows = timing.rows.iter();
+        rows.filter(|row| counted(row)).count()
+    };
+    let cyclic = count(|row| row.expected.is_some());
+    let mut text = if cyclic > 0 {
+        let seen = count(|row| row.expected.is_some() && row.observations > 0);
+        format!("{seen} of {cyclic} messages with a cycle time received")
+    } else if timing.cycle_messages == 0 {
+        "No enabled DBC gives a cycle time".to_owned()
+    } else {
+        "No message with a cycle time on these channels".to_owned()
+    };
+    let timeouts = count(|row| row.state == TimeoutState::Exceeded);
     if timeouts > 0 {
         text.push_str(&format!(", {timeouts} in timeout"));
+    }
+    let others = timing.rows.len() - cyclic;
+    if others > 0 {
+        text.push_str(&format!("; {others} without one"));
     }
     (
         if timeouts > 0 {
@@ -608,6 +608,16 @@ fn message_timing(
             &format!(
                 "Only the first {} further J1939 senders are timed",
                 msg_timing::MAX_SENDER_ROWS
+            ),
+        );
+    }
+    if timing.others_truncated {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!(
+                "Only the first {} messages without a cycle time are timed",
+                msg_timing::MAX_OTHER_ROWS
             ),
         );
     }
@@ -779,12 +789,17 @@ fn timing_row(
     let mut jump = None;
     ui.label(msg_timing::channel_text(row.channel));
     ui.horizontal(|ui| {
-        let actions = format!("Actions for {}", row.name);
+        let actions = format!("Actions for {} {}", msg_timing::id_text(row.id), row.name);
         let menu = compact_icon(ui, ToolbarIcon::More, &actions, "Show in Trace");
         egui::Popup::menu(&menu).show(|ui| {
             jump = trace_menu(ui, row, period);
         });
-        let mut name = egui::RichText::new(&*row.name);
+        let unknown = row.dbc.is_empty();
+        let mut name = if unknown {
+            egui::RichText::new("not in a DBC").weak()
+        } else {
+            egui::RichText::new(&*row.name)
+        };
         let mut frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0));
         if marked {
             let selection = ui.visuals().selection;
@@ -792,7 +807,9 @@ fn timing_row(
             frame = frame.fill(selection.bg_fill);
         }
         let shown = frame.show(ui, |ui| ui.label(name)).inner;
-        shown.on_hover_text(format!("Defined in {}", row.dbc));
+        if !unknown {
+            shown.on_hover_text(format!("Defined in {}", row.dbc));
+        }
     });
     ui.monospace(msg_timing::id_text(row.id));
     let measured = row.measured(period);
@@ -1025,6 +1042,7 @@ mod tests {
             .into(),
             truncated: false,
             senders_truncated: false,
+            others_truncated: false,
             loss_fences: 1,
             untimed_channels: false,
             replay: false,
@@ -1045,7 +1063,7 @@ mod tests {
             timing_status(&timing, true),
             (
                 StatusKind::Warning,
-                "2 of 3 messages received, 1 in timeout".to_owned()
+                "2 of 3 messages with a cycle time received, 1 in timeout".to_owned()
             )
         );
     }
@@ -1191,17 +1209,16 @@ mod tests {
         let mut timing = TimingSnapshot::default();
         assert_eq!(
             timing_status(&timing, false).1,
-            "Start a measurement to time DBC messages"
+            "Start a measurement to time its messages"
         );
         timing.configured = true;
+        assert_eq!(timing_status(&timing, true).1, "No frames received yet");
+        let mut other = timing_fixture().rows[0].clone();
+        other.expected = None;
+        timing.rows = vec![other].into();
         assert_eq!(
             timing_status(&timing, true).1,
-            "No enabled DBC declares GenMsgCycleTime"
-        );
-        timing.cycle_messages = 2;
-        assert_eq!(
-            timing_status(&timing, true).1,
-            "No frames on a channel with cycle-time messages yet"
+            "No enabled DBC gives a cycle time; 1 without one"
         );
     }
 

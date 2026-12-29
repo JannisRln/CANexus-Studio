@@ -33,10 +33,16 @@ pub(crate) fn stream<'a>(
     let row = rows.find(|row| row.channel == channel && row.id == id && row.format == format);
     row.ok_or(if !timing.configured {
         "No measurement or recording is timed yet."
-    } else if timing.truncated || timing.untimed_channels || timing.senders_truncated {
-        "The DBC gives no cycle time, or there are more messages than can be timed."
+    } else if event.value.flags().remote {
+        "Remote frames are not timed."
+    } else if timing.truncated
+        || timing.untimed_channels
+        || timing.senders_truncated
+        || timing.others_truncated
+    {
+        "There are more messages than can be timed."
     } else {
-        "The DBC gives no cycle time for this message."
+        "No frame of this message was timed yet."
     })
 }
 
@@ -102,6 +108,7 @@ pub(crate) fn details(
                 };
                 format!("{state} (limit {limit}{})", rule.unwrap_or_default())
             }
+            None if row.expected.is_none() => "Needs a cycle time in the DBC".to_owned(),
             None => "Off (set in Bus Statistics)".to_owned(),
         },
     ));
@@ -256,12 +263,15 @@ mod tests {
         let mut off = row(&event, TimeoutState::Disabled, 3);
         off.timeout = None;
         assert!(text(&snapshot(off)).contains("Timeout: Off (set in Bus Statistics)"));
+        let mut unknown = row(&event, TimeoutState::Disabled, 3);
+        (unknown.expected, unknown.timeout) = (None, None);
+        assert!(text(&snapshot(unknown)).contains("Timeout: Needs a cycle time in the DBC"));
         let mut other = row(&event, TimeoutState::Disabled, 3);
         other.channel = 1;
         let mut timing = snapshot(other);
         assert_eq!(
             details(Some(&timing), &event),
-            Err("The DBC gives no cycle time for this message.")
+            Err("No frame of this message was timed yet.")
         );
         timing.configured = false;
         assert!(details(Some(&timing), &event).unwrap_err().contains("yet"));

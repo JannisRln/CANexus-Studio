@@ -4382,7 +4382,8 @@ mod tests {
                 .iter()
                 .filter(|row| row.periods.is_some_and(|periods| periods.count >= 2))
                 .count();
-            if seen == 2 {
+            // Both messages of the DBC and the one it does not have.
+            if seen == 3 {
                 break timing;
             }
             assert!(Instant::now() < deadline, "no message timing: {timing:?}");
@@ -4393,7 +4394,7 @@ mod tests {
         // message the channel does not carry stays "not seen", never a
         // timeout.
         assert_eq!(timed.cycle_messages, 2);
-        assert_eq!(timed.rows.len(), 4);
+        assert_eq!(timed.rows.len(), 5);
         let unseen = canexus_core::statistics::message_timing::TimeoutState::Unknown;
         for row in timed.rows.iter().filter(|row| row.observations == 0) {
             assert_eq!(row.state, unseen);
@@ -4401,6 +4402,10 @@ mod tests {
         for row in timed.rows.iter().filter(|row| row.observations > 0) {
             let periods = row.periods.unwrap();
             assert!((periods.mean_ns - 300e6).abs() < 1.0, "{row:?}");
+            if row.expected.is_none() {
+                assert!(row.name.is_empty() && row.timeout.is_none());
+                continue;
+            }
             assert!(
                 row.mean_error_ns(crate::msg_timing::Period::Start)
                     .unwrap()
@@ -4421,7 +4426,7 @@ mod tests {
         let last = capture.bus_statistics().timing;
         assert_eq!(
             last.rows.iter().filter(|row| row.observations >= 3).count(),
-            2
+            3
         );
     }
 

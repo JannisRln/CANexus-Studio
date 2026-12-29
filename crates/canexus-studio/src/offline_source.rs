@@ -2304,8 +2304,13 @@ pub(super) mod tests {
         drain(&mut player);
         let timing = player.take_statistics().unwrap().timing;
         assert!(timing.replay && timing.configured);
-        assert_eq!(timing.rows.len(), 1);
-        let row = &timing.rows[0];
+        let ticker = |rows: &[crate::msg_timing::TimingRow]| {
+            let mut rows = rows.iter().filter(|row| row.expected.is_some());
+            let row = rows.next().unwrap().clone();
+            assert!(rows.next().is_none());
+            row
+        };
+        let row = ticker(&timing.rows);
         assert_eq!((row.channel, &*row.name), (0, "Ticker"));
         assert_eq!(row.observations, 3, "frames 0, 256 and 512");
         let periods = row.periods.unwrap();
@@ -2326,8 +2331,9 @@ pub(super) mod tests {
         );
         drain(&mut player);
         let after = player.take_statistics().unwrap().timing;
-        assert_eq!(after.rows[0].observations, 1, "only frame 512 after 300 ms");
-        assert!(after.rows[0].periods.is_none());
+        let after = ticker(&after.rows);
+        assert_eq!(after.observations, 1, "only frame 512 after 300 ms");
+        assert!(after.periods.is_none());
     }
 
     /// REQ-CAN-013 for a recording: 500 frames per second on each of two

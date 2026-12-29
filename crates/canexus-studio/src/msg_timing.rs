@@ -16,8 +16,8 @@
 //! starts new monitors.
 //!
 //! Selection follows the DEV-035 catalog semantics: per channel, the
-//! highest-priority enabled DBC whose scope applies defines a message; only
-//! messages with a cycle time are monitored, at most
+//! highest-priority enabled DBC whose scope applies defines a message; those
+//! with a cycle time are monitored from the start, at most
 //! [`MAX_DBC_TIMING_MESSAGES`] over all channels. Keys use the declared
 //! payload length (more than 8 bytes selects CAN FD), as in
 //! [`canexus_core::statistics::dbc_timing`]. Only received frames are
@@ -28,6 +28,10 @@
 //! known in advance, so each one gets its own row with its first frame, at most
 //! [`MAX_SENDER_ROWS`] over all channels in addition to the messages above. A
 //! sender that never transmits is therefore not reported.
+//!
+//! Every other received data frame is timed too, without an expected period
+//! and a timeout: its row also starts with the first frame, at most
+//! [`MAX_OTHER_ROWS`] over all channels.
 //!
 //! The timeout state is evaluated at the newest frame observed on the same
 //! channel (same source clock). A channel that falls completely silent
@@ -65,6 +69,9 @@ const MAX_CHANNELS: usize = MAX_DESKTOP_CHANNELS as usize;
 /// Most J1939 identifiers over all channels that are timed in addition to the
 /// identifiers in the DBC. The separate limit keeps the latter complete.
 pub const MAX_SENDER_ROWS: usize = 1024;
+
+/// Most messages without a cycle time over all channels that are timed.
+pub const MAX_OTHER_ROWS: usize = 1024;
 
 /// Timeout policy offered in the panel.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -272,6 +279,20 @@ fn sender_config<'a>(
     (config.key == key).then_some((config, slot, message))
 }
 
+/// Name of a received message without a cycle time, empty if no DBC has it.
+fn other_name(setup: &TimingSetup, event: &Observed<CanFrame>) -> RowName {
+    let id = event.value.id();
+    let found = channel_slots(&setup.dbc, event.channel)
+        .find_map(|slot| Some((slot, slot.entry.frame_match(id).message()?)));
+    let (name, dbc) = found.map_or(("", ""), |(slot, message)| {
+        (message.message.name.as_str(), slot.entry.label.as_str())
+    });
+    RowName {
+        name: Arc::from(name),
+        dbc: Arc::from(dbc),
+    }
+}
+
 /// Selects the cycle-time messages a channel's catalog would interpret.
 fn plan_channel(
     set: &DbcSet,
@@ -343,7 +364,7 @@ struct ChannelTiming {
     traffic: TrafficChannel,
     monitor: Option<MessageTimingMonitor>,
     names: Vec<RowName>,
-    /// Rows from the DBC plan; the following ones are further J1939 senders.
+    /// Rows from the DBC plan; the following ones started with a frame.
     planned: usize,
     /// A DBC of this channel declares J1939 messages.
     j1939: bool,
@@ -358,7 +379,7 @@ pub struct TimingRow {
     pub channel: u32,
     /// Message name in the defining DBC.
     pub name: Arc<str>,
-    /// Label of the defining DBC.
+    /// Label of the defining DBC; empty, as the name, if none defines it.
     pub dbc: Arc<str>,
     /// Identifier.
     pub id: CanId,
@@ -420,6 +441,9 @@ pub struct TimingSnapshot {
     pub truncated: bool,
     /// More J1939 senders were received than [`MAX_SENDER_ROWS`].
     pub senders_truncated: bool,
+    /// More messages without a cycle time were received than
+    /// [`MAX_OTHER_ROWS`].
+    pub others_truncated: bool,
     /// Capture loss events that fenced every stream.
     pub loss_fences: u64,
     /// Channels seen beyond the timed channel limit.
@@ -440,7 +464,12 @@ pub struct TimingCollector {
     cycle_messages: usize,
     channels: Vec<ChannelTiming>,
     truncated: bool,
+    /// Rows of further J1939 senders over all channels.
+    senders: usize,
     senders_truncated: bool,
+    /// Rows without a cycle time over all channels.
+    others: usize,
+    others_truncated: bool,
     loss_seen: u64,
     loss_fences: u64,
     untimed_channels: bool,
@@ -471,9 +500,17 @@ impl TimingCollector {
     pub fn restart(&mut self) {
         self.channels.clear();
         self.truncated = false;
-        self.senders_truncated = false;
+        self.forget_received();
         self.untimed_channels = false;
         self.loss_fences = 0;
+    }
+
+    /// The rows that started with a received frame are gone.
+    fn forget_received(&mut self) {
+        self.senders = 0;
+        self.senders_truncated = false;
+        self.others = 0;
+        self.others_truncated = false;
     }
 
     /// Applies a newer configuration revision, if any, with new monitors;
@@ -489,7 +526,7 @@ impl TimingCollector {
         self.cycle_messages = cycle_messages(&setup.dbc);
         self.setup = Some(setup);
         self.truncated = false;
-        self.senders_truncated = false;
+        self.forget_received();
         let mut budget = MAX_DBC_TIMING_MESSAGES;
         for index in 0..self.channels.len() {
             budget = self.rebuild(index, budget);
@@ -535,34 +572,57 @@ impl TimingCollector {
             .sum()
     }
 
-    /// Starts a row for the J1939 sender of `event` on channel `index`, if its
-    /// message has a cycle time; the frame is its first observation.
-    fn add_sender(&mut self, index: usize, event: &Observed<CanFrame>, shown: RawEventId) {
-        let Some((config, slot, message)) = self
-            .setup
-            .as_ref()
-            .and_then(|setup| sender_config(setup, event))
-        else {
+    /// Starts a row on channel `index` for a message that is not in the plan:
+    /// of a further J1939 sender or without a cycle time. The frame is its
+    /// first observation.
+    fn add_received(&mut self, index: usize, event: &Observed<CanFrame>, shown: RawEventId) {
+        let Some(setup) = &self.setup else {
             return;
         };
-        if self.row_count() - self.planned() >= MAX_SENDER_ROWS {
-            self.senders_truncated = true;
+        let channel = &mut self.channels[index];
+        let sender = channel
+            .j1939
+            .then(|| sender_config(setup, event))
+            .flatten()
+            .map(|(config, slot, message)| {
+                let name = RowName {
+                    name: Arc::from(message.message.name.as_str()),
+                    dbc: Arc::from(slot.entry.label.as_str()),
+                };
+                (config, name)
+            });
+        let (rows, limit, truncated) = if sender.is_some() {
+            (
+                &mut self.senders,
+                MAX_SENDER_ROWS,
+                &mut self.senders_truncated,
+            )
+        } else {
+            (&mut self.others, MAX_OTHER_ROWS, &mut self.others_truncated)
+        };
+        if *rows >= limit {
+            *truncated = true;
             return;
         }
-        let channel = &mut self.channels[index];
+        let (config, name) = sender.unwrap_or_else(|| {
+            let config = TimingConfig {
+                key: MessageKey::from_observation(event),
+                expected_period: None,
+                timeout: None,
+            };
+            (config, other_name(setup, event))
+        });
         let added = match &mut channel.monitor {
             Some(monitor) => monitor.add(config).is_ok(),
-            // Every planned message of this channel may be hidden.
+            // No message of this channel may have a cycle time.
             None => {
                 channel.monitor = monitor(&[config]);
                 channel.monitor.is_some()
             }
         };
         if added {
-            channel.names.push(RowName {
-                name: Arc::from(message.message.name.as_str()),
-                dbc: Arc::from(slot.entry.label.as_str()),
-            });
+            *rows += 1;
+            channel.names.push(name);
             if let Some(monitor) = &mut channel.monitor {
                 monitor.observe_as(event, shown);
             }
@@ -570,8 +630,8 @@ impl TimingCollector {
     }
 
     /// Observes delivered frames in order. Without a configuration this is a
-    /// no-op; otherwise only the first frame of a new channel or of a further
-    /// J1939 sender allocates.
+    /// no-op; otherwise only the first frame of a new channel or message
+    /// allocates.
     pub fn observe(&mut self, events: &[Observed<CanFrame>]) {
         self.observe_as(events.iter().map(|event| (event, event.id)));
     }
@@ -618,8 +678,8 @@ impl TimingCollector {
                     .monitor
                     .as_mut()
                     .is_some_and(|monitor| monitor.observe_as(event, shown));
-                if !timed && channel.j1939 {
-                    self.add_sender(index, event, shown);
+                if !timed && !event.value.flags().remote {
+                    self.add_received(index, event, shown);
                 }
             }
         }
@@ -684,7 +744,7 @@ impl TimingCollector {
                     state,
                 });
             }
-            // Further senders were appended in order of arrival.
+            // The received messages were appended in order of arrival.
             rows[first..].sort_by_key(|row: &TimingRow| (row.id.is_extended(), row.id.raw()));
         }
         TimingSnapshot {
@@ -694,6 +754,7 @@ impl TimingCollector {
             rows: rows.into(),
             truncated: self.truncated,
             senders_truncated: self.senders_truncated,
+            others_truncated: self.others_truncated,
             loss_fences: self.loss_fences,
             untimed_channels: self.untimed_channels,
             replay: self.replay,
@@ -1008,6 +1069,61 @@ BA_ "GenMsgCycleTime" BO_ 512 100;
         (collector, request)
     }
 
+    /// The rows with a cycle time.
+    fn cyclic(timing: &TimingCollector) -> Vec<TimingRow> {
+        let rows = timing.snapshot().rows;
+        let rows = rows.iter().filter(|row| row.expected.is_some());
+        rows.cloned().collect()
+    }
+
+    #[test]
+    fn messages_without_a_cycle_time_are_timed_from_their_first_frame() {
+        let set = vec![slot(1, CYCLES, ChannelScope::Channel(0), true)];
+        let (mut timing, _) = collector(set, TimeoutChoice::Cycles150);
+        let mut remote = frame(0, 0x400, 1, 1);
+        let flags = CanFrameFlags {
+            remote: true,
+            ..CanFrameFlags::CLASSIC
+        };
+        remote.value = CanFrame::new(remote.value.id(), flags, 0, &[]).unwrap();
+        timing.observe(&[
+            frame(0, 0x300, 0, 0),
+            remote,
+            frame(1, 0x100, 2, 2),
+            frame(0, 0x300, 7, 3),
+            frame(0, 0x300, 20, 4),
+        ]);
+        let snapshot = timing.snapshot();
+        let others: Vec<_> = snapshot
+            .rows
+            .iter()
+            .filter(|row| row.expected.is_none())
+            .map(|row| (row.channel, row.id.raw(), &*row.name, row.observations))
+            .collect();
+        // The DBC does not apply to the second channel.
+        assert_eq!(others, [(0, 0x300, "NoCycle", 3), (1, 0x100, "", 1)]);
+        let row = snapshot.rows.iter().find(|row| row.id.raw() == 0x300);
+        let row = row.unwrap();
+        assert_eq!(row.periods.unwrap().mean_ns, 10e6);
+        assert_eq!(row.periods.unwrap().maximum_at.sequence, 4);
+        assert_eq!(row.mean_error_ns(Period::Start), None);
+        assert_eq!(row.state, TimeoutState::Disabled);
+
+        // They are bounded and do not take the place of others.
+        timing.restart();
+        let flood: Vec<_> = (0..=MAX_OTHER_ROWS as u16)
+            .map(|n| frame(1, n, u64::from(n), u64::from(n)))
+            .collect();
+        timing.observe(&flood[..MAX_OTHER_ROWS]);
+        assert!(!timing.snapshot().others_truncated);
+        timing.observe(&flood[MAX_OTHER_ROWS..]);
+        timing.observe(&[frame(0, 0x100, 5_000, 5_000)]);
+        let snapshot = timing.snapshot();
+        assert!(snapshot.others_truncated && !snapshot.truncated);
+        assert_eq!(snapshot.rows.len(), MAX_OTHER_ROWS + 2);
+        assert_eq!(cyclic(&timing)[0].observations, 1);
+    }
+
     #[test]
     fn dbc_cycle_times_become_rows_with_period_statistics() {
         let set = vec![slot(1, CYCLES, ChannelScope::All, true)];
@@ -1150,7 +1266,8 @@ BO_ 256 Other: 8 ECU
             .iter()
             .map(|row| (row.channel, &*row.name))
             .collect();
-        assert_eq!(rows, [(0, "Fast"), (0, "Slow"), (1, "Slow")]);
+        // Received there, so it is timed without a cycle time.
+        assert_eq!(rows, [(0, "Fast"), (0, "Slow"), (1, "Other"), (1, "Slow")]);
     }
 
     #[test]
@@ -1221,9 +1338,8 @@ BO_ 256 Other: 8 ECU
             extended(0, 0x18FE_F121, 18, 5),
             frame(0, 0x100, 27, 6),
         ]);
-        let snapshot = timing.snapshot();
-        let rows: Vec<_> = snapshot
-            .rows
+        let senders = cyclic(&timing);
+        let rows: Vec<_> = senders
             .iter()
             .map(|row| (row.id.raw(), &*row.name, row.observations, row.state))
             .collect();
@@ -1237,7 +1353,7 @@ BO_ 256 Other: 8 ECU
                 (0x18F0_0421, "Eec1", 2, TimeoutState::WithinLimit),
             ]
         );
-        let period = |index: usize| snapshot.rows[index].periods.map(|p| p.mean_ns.round());
+        let period = |index: usize| senders[index].periods.map(|p| p.mean_ns.round());
         assert_eq!(period(0), Some(10e6), "senders do not share a period");
         assert_eq!(period(1), None);
         assert_eq!(period(2), Some(12e6));
@@ -1257,7 +1373,7 @@ BO_ 256 Other: 8 ECU
         let set = vec![slot(1, &plain, ChannelScope::All, true)];
         let (mut timing, _) = collector(set, TimeoutChoice::Off);
         timing.observe(&[extended(0, 0x18F0_0421, 0, 0)]);
-        assert_eq!(timing.snapshot().rows.len(), 1, "exact identifiers only");
+        assert_eq!(cyclic(&timing).len(), 1, "exact identifiers only");
 
         let set = vec![slot(1, &j1939("Eec1", 10), ChannelScope::All, true)];
         let (mut timing, _) = collector(set, TimeoutChoice::Off);
@@ -1270,7 +1386,7 @@ BO_ 256 Other: 8 ECU
         };
         fd.value = CanFrame::new(fd.value.id(), flags, 8, &[0; 8]).unwrap();
         timing.observe(&[echo, fd]);
-        assert_eq!(timing.snapshot().rows.len(), 1);
+        assert_eq!(cyclic(&timing).len(), 1);
     }
 
     #[test]
@@ -1284,9 +1400,7 @@ BO_ 256 Other: 8 ECU
             ];
             let (mut timing, _) = collector(set, TimeoutChoice::Off);
             timing.observe(&[extended(0, 0x18F0_0421, 0, 0)]);
-            let snapshot = timing.snapshot();
-            snapshot
-                .rows
+            cyclic(&timing)
                 .iter()
                 .map(|row| (row.id.raw(), row.name.to_string(), row.observations))
                 .collect()
