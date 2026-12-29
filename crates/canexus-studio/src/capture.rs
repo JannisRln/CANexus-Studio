@@ -328,6 +328,8 @@ pub struct Snapshot {
     /// `probe` then covers those shown since the last jump, and this finds
     /// frames in the whole recording.
     pub(crate) replay: Option<crate::replay_find::Finder>,
+    /// Of a recording: what is known about the numbers of its frames.
+    pub(crate) replay_order: crate::timing_section::ReplayOrder,
     /// Whole-history query state of each Trace view, set per frame by
     /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
@@ -3938,6 +3940,7 @@ fn publish(
         gaps: Default::default(),
         probe: Some(probe.clone()),
         replay: None,
+        replay_order: Default::default(),
         query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,

@@ -1,8 +1,20 @@
 # Implementation status
 
+## DEV-032 — From any frame of the Trace to its time in a plot (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
+- Changed: "Show in Graphics" and "Show exact frame in Plot" [go to the time of the frame](DEV-032-desktop-record-replay.md#trace-and-graphics-on-different-pages-2026-12-29) if no Graphics widget shows a signal of its message, or if the sample is no longer kept. Before, the Trace only said that there is none.
+- Evidence (Linux, local): Clippy; 3790 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): a transmitted frame without a DBC message, to a plot of ECU variables on another page during a measurement. A replay only by tests. Not checked: real hardware with several clocks, native Windows use.
+
+## DEV-032 — Message timing of a section of the Trace (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Studio `timing_section.rs` (new), `bus_stats_panel.rs`, row menu of the Trace, gaps of a replay in `replay_window.rs`. REQ-TRACE-041, DEV-DEC-162.
+- Changed: Bus Statistics can show the timing of all messages [between two selected frames](DEV-032-message-timing.md#a-section-of-the-trace-2026-12-29) of the Trace. With the periods since the start and of the last 10 or 60 seconds, this covers the windowed measurements of REQ-TRACE-041 in code.
+- Evidence (Linux, local): Clippy; 3789 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): two sections during a measurement with counts that match their length, another timeout, the section after Stop, back to the measurement. Not checked in the running app: a replay, a section on disk (both only by tests), DBC messages with a cycle time in a section; real hardware, native Windows use.
+
 ## DEV-032 — Kept favorites of the CANopen object list (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675, merged as `363d73c5` with 7 of 7 checks passed on `8b9a1804`. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
 - Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
 - Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
 
@@ -34,7 +46,6 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a79d1292`; PR #673, merged as `30f0cf95` with 11 of 11 checks passed on `604f40d6`. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.
 - Added: Bus Statistics and the Trace also show count, periods and jitter of [messages without a cycle time](DEV-032-message-timing.md#messages-without-a-cycle-time-2026-12-29) and of messages that are in no DBC.
 - Evidence (Linux, local): Clippy; 3752 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): the demo measurement with messages of the DBC and unknown ones. Not checked: a loaded real bus, native Windows use.
-- Remaining for REQ-TRACE-041: a freely chosen time range.
 
 ## DEV-032 / DEV-008 — From the Bus Statistics to the Trace and back (2026-12-29)
 
@@ -42,7 +53,6 @@
 - Added: Bus Statistics [shows the newest frame and the end of the longest period](DEV-032-message-timing.md#between-the-trace-and-the-statistics-2026-12-29) of a message in the Trace. The Trace shows a message in the Bus Statistics, and the message of the selected frame is marked there.
 - Fixed: a jump to a frame, also from a plot, did nothing but give a hint if the only Trace showed the latest frame per message. That Trace now changes to chronological order.
 - Evidence (Linux, local): Clippy; 3751 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project with a cycle time added for one message): both directions during a measurement, a message without a cycle time, the only Trace in the Combined view. A test checks the frames of a replay. Not checked in the running app: a replay, a message in timeout; native Windows use.
-- Remaining for REQ-TRACE-044: jumps by time to a panel without that frame.
 
 ## DEV-032 — Favorite and recently used signals (2026-12-29)
 
@@ -66,7 +76,6 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `192e07d0`; PR #669, merged as `4d2df13e` with 11 of 11 checks passed on `b124b885`. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs` (new); Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-152.
 - Added: Bus Statistics shows the measured periods, the jitter and the received frames of the [last 10 or 60 seconds](DEV-032-message-timing.md#last-10-or-60-seconds-2026-12-29) instead of the whole measurement. Can be changed at any time, also after Stop and in a replay. The Trace shows the same period.
 - Evidence (Linux, local): Clippy; 3727 workspace tests passed, 86 ignored. A test compares every step of a window with a direct calculation. In the running app (Xvfb, dark): the periods during a measurement of the demo vehicle and after Stop, in Bus Statistics and in the Inspector. Not checked: a disturbed real bus, native Windows use.
-- Remaining for REQ-TRACE-041: a freely chosen time range; rates and periods of messages without a cycle time in the DBC.
 
 ## DEV-008 / DEV-025 — Sort the Trace by several columns; message timing in the Trace (2026-12-29)
 

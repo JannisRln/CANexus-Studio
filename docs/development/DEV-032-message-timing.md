@@ -106,6 +106,19 @@ REQ-TRACE-041 (partial), [DEV-DEC-159](DECISIONS.md). Bus Statistics, and the me
 
 Tests: `messages_without_a_cycle_time_are_timed_from_their_first_frame`, `virtual_capture_times_demo_dbc_messages_against_their_cycle_time`.
 
+## A section of the Trace (2026-12-29)
+
+REQ-TRACE-041, [DEV-DEC-162](DECISIONS.md). Select the first and the last frame in a chronological Trace (Ctrl+click, also far apart, or Shift+click) and choose **Timing of the selected section** in the row menu. Bus Statistics then shows count, periods, jitter, deviation and timeout of every message in this section.
+
+- All frames from the first to the last one count, also those that the filters of the Trace hide.
+- The section is read from the retained history, in memory and on disk, in the background. It works during a measurement, after Stop and in a replay; in a replay it covers the frames shown since the last jump.
+- **Period** does not apply to a section. Another **Timeout** or a changed DBC measures it again. **Newest frame in Trace** and **Longest period in Trace** lead to frames of the section.
+- **Back to the measurement** shows the values of the measurement again. The section ends with a new measurement or a jump of the replay.
+- No period spans missing frames. If the first frames are no longer in the history, or the disk history cannot be read, the table says so. In a replay of files joined into one, their messages are not told apart, which it says too.
+- The message timing in the Trace stays that of the measurement.
+
+Code: `timing_section.rs`. Tests: `a_section_is_timed_like_a_measurement_of_only_its_frames`, `a_section_reaches_from_the_disk_into_the_ram`, `no_period_spans_missing_frames`, `a_section_follows_the_settings_and_ends_with_its_measurement`.
+
 ## Remaining product gates
 
 - Live and replay consumer binding, including replay reader-skip fencing: see above.

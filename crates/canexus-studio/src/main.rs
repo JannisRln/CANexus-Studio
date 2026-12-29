@@ -77,6 +77,7 @@ mod spill_pages;
 mod spill_ui;
 mod symbol_favorites;
 mod system_diagnostics;
+mod timing_section;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_change;
@@ -354,6 +355,8 @@ struct Trace {
     show_in_plot: Option<Observed<CanFrame>>,
     /// Frame whose message is to be shown in the Bus Statistics.
     show_in_statistics: Option<Observed<CanFrame>>,
+    /// A section to time, taken by the application.
+    time_section: Option<timing_section::Bounds>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -401,6 +404,7 @@ impl Default for Trace {
             add_to_widget: None,
             show_in_plot: None,
             show_in_statistics: None,
+            time_section: None,
             provider_reply: None,
             provider_pending: None,
             provider_values: Default::default(),
@@ -3811,7 +3815,9 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Show in Graphics")
                                     .on_hover_text(
                                         "Move the cursor of a Graphics widget with a signal \
-                                         of this message to this frame, also on another page",
+                                         of this message to this frame, also on another page. \
+                                         Without one, move the cursor of another Graphics \
+                                         widget to the time of the frame.",
                                     )
                                     .clicked()
                                 {
@@ -3832,6 +3838,25 @@ for candidate in rows.iter().filter(|candidate| {
                                     trace.show_in_statistics = Some(*event);
                                     *inspector_source = *panel;
                                     ui.close();
+                                }
+                                if let Some((first, last)) = trace.tools.selection.span() {
+                                    if ui
+                                        .button("Timing of the selected section")
+                                        .on_hover_text(
+                                            "Show the timing of all messages from the first to \
+                                             the last selected frame in the Bus Statistics, \
+                                             also of frames that this view hides",
+                                        )
+                                        .clicked()
+                                    {
+                                        trace.time_section = Some(timing_section::Bounds {
+                                            first,
+                                            last,
+                                            epoch: snapshot.epoch,
+                                        });
+                                        *inspector_source = *panel;
+                                        ui.close();
+                                    }
                                 }
                                 if mode == TraceMode::Fixed
                                     && ui
@@ -10180,21 +10205,30 @@ impl App {
     /// Shows a frame of a Trace in a plot with one of its signals. A plot
     /// behind another tab or on another page is brought into view.
     fn show_frame_in_plot(&mut self, event: &Observed<CanFrame>) {
-        let shown = self.signals.plot_for_frame(event);
+        let mut shown = self.signals.plot_for_frame(event);
+        let elsewhere = self.project_pages.as_ref().filter(|_| shown.is_none());
+        let other = elsewhere.and_then(|pages| {
+            pages.plot_with(|binding| self.signals.binding_shows(binding, event))
+        });
+        // Without a signal of the message, any plot can show the time.
+        let by_time = shown.is_none() && other.is_none();
+        if by_time {
+            shown = self.signals.plot_for_time();
+        }
         let widget = self.project_pages.as_ref().and_then(|pages| {
             match shown {
                 // Also a plot in a window of its own.
                 Some(panel) if !self.layout.contains(&panel) => None,
                 Some(panel) if trace_panel_visible(&self.layout, panel) => None,
                 Some(panel) => pages.widget_of(panel).map(str::to_owned),
-                None => pages.plot_with(|binding| self.signals.binding_shows(binding, event)),
+                None => other.or_else(|| pages.plot_with(|_| true)),
             }
         });
         let panel = match widget {
             Some(widget) => self.reveal_widget(&widget),
             None => shown,
         };
-        self.signals.focus_frame_in(panel, event);
+        self.signals.focus_frame_in(panel, event, by_time);
         if let Some(notice) = self.signals.frame_notice(event.id) {
             if let Some(trace) = self.selected_trace_mut() {
                 trace.tools.notify(notice.to_owned());
@@ -10211,11 +10245,38 @@ impl App {
             .find_map(|trace| trace.show_in_statistics.take())
     }
 
+    /// The section a Trace wants to be timed.
+    fn take_section_request(&mut self) -> Option<timing_section::Bounds> {
+        let extra = self.extra_traces.values_mut();
+        [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(extra.map(extra_trace::ExtraTrace::trace_mut))
+            .find_map(|trace| trace.time_section.take())
+    }
+
+    /// Times a section of the Trace in the Bus Statistics.
+    fn time_section(
+        &mut self,
+        bounds: timing_section::Bounds,
+        snapshot: &Snapshot,
+        ctx: &egui::Context,
+    ) {
+        let dbc = self.signals.dbc_library().slots();
+        self.timing_view.time(bounds, snapshot, dbc, ctx);
+        self.show_statistics();
+    }
+
     /// Brings the Bus Statistics into view with the message of `event`; adds
     /// the widget if the project has none.
     fn show_frame_in_statistics(&mut self, event: &Observed<CanFrame>) {
         let stats = self.replay_stats.as_ref().unwrap_or(&self.bus_stats);
         self.timing_view.focus(&stats.timing, event);
+        self.show_statistics();
+    }
+
+    /// Brings the Bus Statistics into view, also on another page; adds the
+    /// widget if the project has none.
+    fn show_statistics(&mut self) {
         let elsewhere = self
             .project_pages
             .as_ref()
@@ -11566,6 +11627,12 @@ impl eframe::App for App {
         }
         if let Some(event) = self.take_statistics_request() {
             self.show_frame_in_statistics(&event);
+            ui.ctx().request_repaint();
+        }
+        let dbc = self.signals.dbc_library().slots();
+        self.timing_view.follow(&snapshot, dbc, ui.ctx());
+        if let Some(bounds) = self.take_section_request() {
+            self.time_section(bounds, &snapshot, ui.ctx());
             ui.ctx().request_repaint();
         }
         if let Some(event) = self.signals.take_frame_request() {
@@ -13832,6 +13899,24 @@ mod tests {
         app.show_frame_in_statistics(&request);
         assert!(app.layout.contains(&Panel::BusStatistics));
         assert!(app.timing_view.notice.is_some());
+
+        // A section of the Trace belongs to its measurement.
+        let ctx = egui::Context::default();
+        let bounds = timing_section::Bounds {
+            first: event.id.sequence,
+            last: event.id.sequence + 1,
+            epoch: snapshot.epoch,
+        };
+        let trace = app.extra_traces.get_mut(&first).unwrap();
+        trace.trace_mut().time_section = Some(bounds);
+        let request = app.take_section_request().unwrap();
+        assert!(app.take_section_request().is_none());
+        app.time_section(request, &snapshot, &ctx);
+        app.timing_view.follow(&snapshot, &[], &ctx);
+        assert!(app.timing_view.notice.is_none());
+        snapshot.epoch += 1;
+        app.timing_view.follow(&snapshot, &[], &ctx);
+        assert!(app.timing_view.notice.is_some());
     }
 
     #[test]
@@ -13849,11 +13934,13 @@ mod tests {
         app.show_frame_in_plot(&request);
         assert_eq!(active_page(&app), "measurement");
         assert_eq!(app.signals.frame_notice(event.id), None);
-        // Nothing shows the other message: the page stays and says so.
+        // Nothing shows the other message: the same plot shows its time.
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "analysis".into(),
+        });
         app.show_frame_in_plot(&other);
         assert_eq!(active_page(&app), "measurement");
-        assert!(app.signals.frame_notice(other.id).is_some());
-        assert_eq!(app.signals.frame_notice(event.id), None);
+        assert_eq!(app.signals.frame_notice(other.id), None);
     }
 
     #[test]
