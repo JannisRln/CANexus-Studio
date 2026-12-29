@@ -168,7 +168,7 @@ Each named group has a Pass and a Stop list with a rule table (ID, Name, Channel
 - the entry field: hex ID (`123`, `18FEF100x`), message or `Message.Signal`, comma-separated, with DBC name suggestions; an unresolved entry adds nothing,
 - Add to Pass filter / Add to Stop filter in the Trace row menu, for the clicked row or the whole selection. This uses the first enabled group, else an empty one, else a new one, and enables it. A disabled group with rules is never switched on.
 
-The starter group is off until enabled. Bypass suspends all groups without deleting rules or clearing column filters; the text beside it states the current effect. The group menu duplicates, moves selected rules here or deletes. The rule menu moves between Pass and Stop or removes. Saved groups that cannot be read are replaced by the starter group with a notice. The display filter never changes recording.
+The starter group is off until enabled. Bypass suspends all groups without deleting rules or clearing column filters; the text beside it states the current effect. The group menu sets the channel, copies the group for another Trace, duplicates, moves selected rules here or deletes. After Copy each Trace shows Paste beside + Group. The label at the right states the channel and the number of rules. The rule menu moves between Pass and Stop or removes. A group file that cannot be read is listed with the reason; switched on it lets no row pass. A group that is on but no longer there is named until dismissed, also in the collapsed summary (DEV-DEC-140). The display filter never changes recording.
 
 ### Icon-led action buttons (2026-12-16)
 

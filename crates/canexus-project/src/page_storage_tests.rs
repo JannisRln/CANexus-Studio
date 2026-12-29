@@ -598,3 +598,285 @@ fn few_layout_changes_of_two_people_conflict() {
         );
     }
 }
+
+/// Objects of a widget in files of their own.
+mod objects {
+    use super::*;
+
+    const ENGINE: &str = r#"{"name": "Engine", "pass": [{"id": "0x100"}, {"id": "0x200"}]}"#;
+
+    fn configuration(objects: &[(&str, &str)]) -> String {
+        let objects: Vec<_> = objects
+            .iter()
+            .map(|(name, text)| format!(r#""{name}": {text}"#))
+            .collect();
+        format!(
+            r#"{{"fixed": true, "objects": {{"filters": {{{}}}}}}}"#,
+            objects.join(", ")
+        )
+    }
+
+    fn workspace(widgets: &[(&str, String)]) -> WorkspaceDefinition {
+        let mut page = page("main", "Main");
+        for (id, configuration) in widgets {
+            page.widgets.push(WidgetInstance {
+                id: (*id).into(),
+                kind: "builtin.trace".into(),
+                title: (*id).to_uppercase(),
+                configuration_version: 1,
+                configuration: configuration.clone(),
+            });
+        }
+        let places = page
+            .widgets
+            .iter()
+            .map(|widget| {
+                let lead = page.widgets[0].id.clone();
+                let beside = (lead != widget.id).then_some(lead);
+                let place = Place {
+                    beside,
+                    side: Side::Tab,
+                    ..first()
+                };
+                (widget.id.clone(), place)
+            })
+            .collect();
+        places::decode(&mut page, &places);
+        WorkspaceDefinition::new("main".into(), vec![page]).unwrap()
+    }
+
+    fn names(workspace: &WorkspaceDefinition, widget: usize) -> Vec<String> {
+        let widget = &workspace.pages()[0].widgets[widget];
+        let split = widget_objects::split(&widget.configuration).unwrap();
+        split.map_or_else(Vec::new, |(_, objects)| objects.into_keys().collect())
+    }
+
+    fn problems(project: &Path) -> Vec<Diagnostic> {
+        PageStore::read(project).unwrap().open().unwrap().1
+    }
+
+    #[test]
+    fn a_file_with_conflict_markers_is_named() {
+        let (dir, project) = project();
+        let mut store = PageStore::read(&project).unwrap();
+        let start = workspace(&[("a", configuration(&[("engine-1", ENGINE)]))]);
+        store.save(&project, Some(&start)).unwrap();
+        let file = dir
+            .path()
+            .join("canexus/pages/main/trace-a/filters/engine-1.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let text = text.replace("pass", "<<<<<<< HEAD\npass");
+        fs::write(&file, &text).unwrap();
+        let error = PageStore::read(&project).err().unwrap().to_string();
+        assert!(error.contains("engine-1.toml"), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn an_object_is_a_file_that_only_its_own_change_touches() {
+        let (dir, project) = project();
+        let folder = dir.path().join("canexus/pages/main");
+        let mut store = PageStore::read(&project).unwrap();
+        let start = workspace(&[
+            ("a", configuration(&[("engine-1", ENGINE)])),
+            ("b", "{}".into()),
+        ]);
+        store.save(&project, Some(&start)).unwrap();
+        assert!(same_content(&sound(&project), &start));
+        let engine = folder.join("trace-a/filters/engine-1.toml");
+        let text = fs::read_to_string(&engine).unwrap();
+        assert!(text.contains("name = \"Engine\"\n\npass = [\n  { id = \"0x100\" },\n"));
+        assert!(!fs::read_to_string(folder.join("trace-a.toml"))
+            .unwrap()
+            .contains("Engine"));
+        assert_eq!(
+            store.save(&project, Some(&start)).unwrap(),
+            WorkspaceSaveOutcome::Unchanged
+        );
+
+        // A comment stays when a neighbouring line is added.
+        let commented = text.replace(
+            "  { id = \"0x200\" },",
+            "  # Gearbox\n  { id = \"0x200\" },",
+        );
+        fs::write(&engine, &commented).unwrap();
+        let mut store = PageStore::read(&project).unwrap();
+        let more = ENGINE.replace(r#"{"id": "0x200"}"#, r#"{"id": "0x150"}, {"id": "0x200"}"#);
+        let before = store.clone();
+        let next = workspace(&[
+            ("a", configuration(&[("engine-1", &more)])),
+            ("b", "{}".into()),
+        ]);
+        store.save(&project, Some(&next)).unwrap();
+        assert_eq!(changed(&before, &store), 1);
+        assert_eq!(
+            fs::read_to_string(&engine).unwrap(),
+            commented.replace("  # Gearbox", "  { id = \"0x150\" },\n  # Gearbox")
+        );
+
+        // Without its last object the widget has no folder, without the
+        // widget there are no objects.
+        let none = workspace(&[("a", configuration(&[])), ("b", "{}".into())]);
+        store.save(&project, Some(&none)).unwrap();
+        assert!(!folder.join("trace-a").exists());
+        store.save(&project, Some(&start)).unwrap();
+        store
+            .save(&project, Some(&workspace(&[("b", "{}".into())])))
+            .unwrap();
+        assert!(!folder.join("trace-a").exists() && folder.join("trace-b.toml").exists());
+        assert!(problems(&project).is_empty());
+    }
+
+    #[test]
+    fn a_copied_file_belongs_to_the_widget_of_its_folder() {
+        let (dir, project) = project();
+        let folder = dir.path().join("canexus/pages/main");
+        let mut store = PageStore::read(&project).unwrap();
+        let start = workspace(&[
+            ("a", configuration(&[("engine-1", ENGINE)])),
+            ("b", "{\"fixed\": true}".into()),
+        ]);
+        store.save(&project, Some(&start)).unwrap();
+        fs::create_dir_all(folder.join("trace-b/filters")).unwrap();
+        let engine = folder.join("trace-a/filters/engine-1.toml");
+        for copy in [
+            "trace-b/filters/engine-1.toml",
+            "trace-a/filters/Kopie (2).toml",
+        ] {
+            fs::copy(&engine, folder.join(copy)).unwrap();
+        }
+        let opened = sound(&project);
+        assert_eq!(names(&opened, 0), ["filters/Kopie (2)", "filters/engine-1"]);
+        assert_eq!(names(&opened, 1), ["filters/engine-1"]);
+        // Opening and saving again changes no file.
+        let mut store = PageStore::read(&project).unwrap();
+        assert_eq!(
+            store.save(&project, Some(&opened)).unwrap(),
+            WorkspaceSaveOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn files_without_a_widget_are_reported_and_kept() {
+        let (dir, project) = project();
+        let folder = dir.path().join("canexus/pages/main");
+        let mut store = PageStore::read(&project).unwrap();
+        let start = workspace(&[
+            ("a", configuration(&[("engine-1", ENGINE)])),
+            ("b", "{}".into()),
+        ]);
+        store.save(&project, Some(&start)).unwrap();
+        // The widget was deleted on one branch, its object changed on another.
+        fs::remove_file(folder.join("trace-a.toml")).unwrap();
+        // A colon is no file name on Windows.
+        if cfg!(unix) {
+            fs::create_dir_all(folder.join("trace-b/filters")).unwrap();
+            fs::write(folder.join("trace-b/filters/a:b.toml"), "x").unwrap();
+        }
+        let found = problems(&project);
+        // The place of the other widget was beside the deleted one.
+        assert_eq!(found.len(), if cfg!(unix) { 3 } else { 2 }, "{found:?}");
+        let mut store = PageStore::read(&project).unwrap();
+        let mut draft = model(&store);
+        let mut pages = draft.pages().to_vec();
+        pages[0].name = "New".into();
+        draft = draft.replace_layout("main".into(), pages).unwrap();
+        store.save(&project, Some(&draft)).unwrap();
+        assert!(folder.join("trace-a/filters/engine-1.toml").exists());
+        // Only leftovers of a page.
+        fs::remove_file(folder.join("trace-b.toml")).unwrap();
+        fs::remove_file(folder.join("page.toml")).unwrap();
+        assert!(PageStore::read(&project)
+            .unwrap()
+            .model()
+            .unwrap()
+            .is_none());
+        assert!(!problems(&project).is_empty());
+    }
+
+    #[test]
+    fn two_sessions_change_different_objects() {
+        let (_dir, project) = project();
+        let mut one = PageStore::read(&project).unwrap();
+        let start = |a: &[(&str, &str)]| workspace(&[("a", configuration(a)), ("b", "{}".into())]);
+        one.save(&project, Some(&start(&[("engine-1", ENGINE)])))
+            .unwrap();
+        let mut two = one.clone();
+        let renamed = ENGINE.replace("Engine", "Motor");
+        one.save(&project, Some(&start(&[("engine-1", &renamed)])))
+            .unwrap();
+        two.save(
+            &project,
+            Some(&start(&[("engine-1", ENGINE), ("brake-2", ENGINE)])),
+        )
+        .unwrap();
+        let both = sound(&project);
+        assert_eq!(names(&both, 0), ["filters/brake-2", "filters/engine-1"]);
+        assert!(both.pages()[0].widgets[0].configuration.contains("Motor"));
+        // One deletes the widget, the other adds an object to it.
+        let mut three = two.clone();
+        two.save(&project, Some(&workspace(&[("b", "{}".into())])))
+            .unwrap();
+        let error = three
+            .save(
+                &project,
+                Some(&start(&[
+                    ("engine-1", &renamed),
+                    ("brake-2", ENGINE),
+                    ("c", ENGINE),
+                ])),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("trace-a/filters/c.toml"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_save_is_a_valid_project() {
+        let (_dir, project) = project();
+        let empty = PageStore::read(&project).unwrap();
+        let full = workspace(&[
+            (
+                "a",
+                configuration(&[("engine-1", ENGINE), ("brake-2", ENGINE)]),
+            ),
+            ("b", "{}".into()),
+        ]);
+        let less = workspace(&[("b", "{}".into())]);
+        let steps = |from: &PageStore, to: &WorkspaceDefinition| {
+            for stop in 0.. {
+                // Saving the old state again may write a place differently.
+                let mut store = PageStore::read(&project).unwrap();
+                let mut count = 0;
+                let result = store.save_with(
+                    &project,
+                    Some(to),
+                    &mut Vec::new(),
+                    |project, folder, path, old, next| {
+                        count += 1;
+                        if count > stop {
+                            return Err(WorkspaceSaveError::Conflict);
+                        }
+                        publish_text(project, folder, path, old, next)
+                    },
+                );
+                assert!(problems(&project).is_empty(), "stop after {stop}");
+                if result.is_ok() {
+                    return store;
+                }
+                store
+                    .save(&project, Some(to))
+                    .unwrap_or_else(|error| panic!("retry after {stop}: {error}"));
+                assert!(same_content(&sound(&project), to));
+                store
+                    .save(&project, from.model().unwrap().as_ref())
+                    .unwrap();
+            }
+            unreachable!()
+        };
+        let store = steps(&empty, &full);
+        steps(&store, &less);
+    }
+}

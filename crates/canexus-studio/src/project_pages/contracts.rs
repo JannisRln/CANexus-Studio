@@ -35,7 +35,9 @@ const TRACE: &[Setting<'static>] = &[
         Shape::Value,
         "Filter version",
     ),
-    Setting::project("preferences.groups", Shape::Sequence, "Filter groups"),
+    Setting::project("objects.filters", Shape::Object, "Filter groups"),
+    Setting::personal("preferences.groups.on", "Active filter groups"),
+    Setting::personal("preferences.groups.bypass", "Active filter groups"),
     Setting::project("preferences.provider", Shape::Value, "Plugin view"),
     Setting::project("preferences.pins", Shape::Sequence, "Pinned signals"),
     Setting::project(
