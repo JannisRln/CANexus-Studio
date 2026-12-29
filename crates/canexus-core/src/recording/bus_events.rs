@@ -190,6 +190,16 @@ pub struct BusEventReader {
 impl BusEventReader {
     /// Opens a sealed or explicitly selected pending companion.
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    /// Opens the pending companion of an interrupted recording, which may end
+    /// within a record. That one is left out.
+    pub fn open_unfinished(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: &Path, unfinished: bool) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.file_type().is_file() {
             return Err(invalid());
@@ -198,7 +208,7 @@ impl BusEventReader {
             .len()
             .checked_sub(MAGIC.len() as u64)
             .ok_or_else(invalid)?;
-        if bytes % RECORD as u64 != 0 {
+        if bytes % RECORD as u64 != 0 && !unfinished {
             return Err(invalid());
         }
         let mut input = BufReader::with_capacity(BUFFER, File::open(path)?);
@@ -316,6 +326,7 @@ impl BusEventRecorder {
                 .open(&pending)?,
         );
         output.write_all(MAGIC)?;
+        output.flush()?;
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let (done, result) = mpsc::channel();
         thread::Builder::new()
@@ -324,11 +335,14 @@ impl BusEventRecorder {
                 let _reservation = reservation;
                 let outcome = (|| {
                     let mut count = 0_u64;
-                    for event in receiver {
-                        output.write_all(&encode(event))?;
-                        count = count.checked_add(1).ok_or_else(invalid)?;
+                    while let Ok(first) = receiver.recv() {
+                        for event in std::iter::once(first).chain(receiver.try_iter()) {
+                            output.write_all(&encode(event))?;
+                            count = count.checked_add(1).ok_or_else(invalid)?;
+                        }
+                        // An interrupted recording keeps what was seen so far.
+                        output.flush()?;
                     }
-                    output.flush()?;
                     output.get_ref().sync_all()?;
                     drop(output);
                     fs::hard_link(&pending, sealed)?;
@@ -401,6 +415,24 @@ mod tests {
             assert!(recorder.try_submit(event));
         }
         assert!(companion_count(&directory).is_err());
+        // An interruption may leave a part of the next record.
+        let start = std::time::Instant::now();
+        let written = loop {
+            let bytes = fs::read(directory.join(PENDING)).unwrap();
+            if bytes.len() == MAGIC.len() + 2 * RECORD {
+                break bytes;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "not written");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let cut = directory.join("cut");
+        fs::write(&cut, &written[..written.len() - 1]).unwrap();
+        assert!(BusEventReader::open(&cut).is_err());
+        let mut reader = BusEventReader::open_unfinished(&cut).unwrap();
+        assert_eq!(reader.next_event().unwrap(), Some(events[0]));
+        assert_eq!(reader.next_event().unwrap(), None);
+        drop(reader);
+        fs::remove_file(cut).unwrap();
         assert_eq!(recorder.finish(Duration::from_secs(5)).unwrap(), 2);
         assert_eq!(companion_count(&directory).unwrap(), Some(2));
         let mut reader = BusEventReader::open(&directory.join(NAME)).unwrap();

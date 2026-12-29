@@ -143,7 +143,7 @@ directories (`import.rs`).
 - Only the virtual capture is recordable (fixed source 1, channels 0/1, no recording filter UI, no rollover settings UI).
 - Paging reaches the latest 262,144 replayed frames; older data needs a seek. Sequence anchors assume increasing
   sequences within a replay (foreign files use reader ordinals).
-- `.partial` segments are listed but not replayed; no persisted index; no 10M-event timing or process-memory evidence.
+- `.partial` segments are replayed only if the recording has no completion marker (2026-12-29); no persisted index; no 10M-event timing or process-memory evidence.
 - The recorder queue retains shared capture batches; under a saturated writer the recording fails (explicitly) rather
   than slowing capture, but retained batches count against the capture RAM budget.
 - Closing the app mid-recording abandons the run (no marker); reopening shows the missing marker.

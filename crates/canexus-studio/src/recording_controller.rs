@@ -10,6 +10,9 @@
 #[path = "recording_controller/start_buffer.rs"]
 mod start_buffer;
 
+#[path = "recording_controller/context_log.rs"]
+mod context_log;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,7 +29,7 @@ use canexus_core::{
     can::CanId,
     event::ChannelId,
     ingest::BatchBudget,
-    measurement::xcp_replay::{append_context, ContextError, XcpDaqDecodeContext, MAX_CONTEXTS},
+    measurement::xcp_replay::{ContextError, XcpDaqDecodeContext, MAX_CONTEXTS},
     recording::{
         bus_events::{BusEventRecorder, BusObservation},
         mdf4::{
@@ -97,7 +100,7 @@ pub struct RecordingTap {
 }
 
 /// Decode contexts noted by the capture worker, or the first capture failure.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DaqContexts {
     contexts: Vec<Arc<XcpDaqDecodeContext>>,
     error: Option<String>,
@@ -189,9 +192,14 @@ impl RecordingTap {
         }
     }
 
+    fn running_contexts(&self) -> DaqContexts {
+        lock(&self.daq_contexts).clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn daq_contexts(&self) -> (Vec<Arc<XcpDaqDecodeContext>>, Option<String>) {
-        let slot = lock(&self.daq_contexts);
-        (slot.contexts.clone(), slot.error.clone())
+        let contexts = self.running_contexts();
+        (contexts.contexts, contexts.error)
     }
 
     /// Binds subsequent deliveries to the actual capture session.
@@ -443,9 +451,20 @@ struct ActiveRecorder {
     capture_error: Option<String>,
     /// XCP DAQ contexts of its capture, once that has ended.
     daq_contexts: Option<DaqContexts>,
+    /// Taken when the recording ends.
+    context_writer: Option<context_log::ContextWriter>,
 }
 
 impl ActiveRecorder {
+    /// Writes the last XCP contexts. `running` are those of the running
+    /// capture, which this recorder has itself if that ended. Blocks on disk.
+    fn finish_contexts(&mut self, running: DaqContexts) -> Result<(), String> {
+        let contexts = self.daq_contexts.take().unwrap_or(running);
+        self.context_writer
+            .take()
+            .map_or(Ok(()), |writer| writer.finish(contexts))
+    }
+
     fn submit_bus(&mut self, event: BusObservation) {
         // Arbitration ID and CAN format are data-only predicates. Controller
         // state and protocol errors always remain visible on selected channels.
@@ -1053,6 +1072,7 @@ impl RecordingController {
         let format = self.format;
         let destination = directory.clone();
         let spill_directory = lock(&self.tap.spill_directory).clone();
+        let tap = Arc::downgrade(&self.tap);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
         let spawned = thread::Builder::new()
@@ -1132,6 +1152,8 @@ impl RecordingController {
                                 .map_err(|error| {
                                 format!("Cannot record CAN bus events: {error}")
                             })?;
+                            let context_writer =
+                                context_log::ContextWriter::start(tap, generation, &bus_directory)?;
                             Ok(ActiveRecorder {
                                 bus_events: Some(bus_events),
                                 filter,
@@ -1140,6 +1162,7 @@ impl RecordingController {
                                 writer,
                                 capture_error: None,
                                 daq_contexts: None,
+                                context_writer: Some(context_writer),
                             })
                         });
                 *lock(&slot) = Some(outcome);
@@ -1168,7 +1191,7 @@ impl RecordingController {
         };
         let directory = directory.clone();
         // Before the recorder: a capture that ends in between gives them to it.
-        let (daq_contexts, daq_error) = self.tap.daq_contexts();
+        let contexts = self.tap.running_contexts();
         let recorder = self.tap.take();
         self.telemetry.stop(Instant::now());
         let Some(mut recorder) = recorder else {
@@ -1182,11 +1205,6 @@ impl RecordingController {
         let last = Counters::sample(&recorder.writer);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
-        let (daq_contexts, daq_error) = match recorder.daq_contexts.take() {
-            Some(ended) => (ended.contexts, ended.error),
-            None => (daq_contexts, daq_error),
-        };
-        let run_directory = directory.clone();
         let spawned = thread::Builder::new()
             .name("recording-finalize".into())
             .spawn(move || {
@@ -1201,16 +1219,8 @@ impl RecordingController {
                 }
                 // The raw recording is decodable only with its DAQ contexts
                 // (DEV-DEC-049): write them before any completion marker.
-                if error.is_none() {
-                    error = daq_error;
-                }
-                if error.is_none() {
-                    for context in &daq_contexts {
-                        if let Err(failure) = append_context(&run_directory, context) {
-                            error = Some(format!("XCP DAQ decode context not written: {failure}"));
-                            break;
-                        }
-                    }
+                if let Err(failure) = recorder.finish_contexts(contexts) {
+                    error.get_or_insert(failure);
                 }
                 if error.is_none() && status.phase == RecordingPhase::Complete {
                     if let Err(failure) = recorder.writer.publish_completion() {
@@ -1288,10 +1298,15 @@ impl RecordingController {
                     self.telemetry.stop(now);
                     let directory = directory.clone();
                     // The recorder is fenced; release it off the UI and capture threads.
-                    if let Some(recorder) = self.tap.take() {
+                    let contexts = self.tap.running_contexts();
+                    if let Some(mut recorder) = self.tap.take() {
                         let _ = thread::Builder::new()
                             .name("recording-release".into())
-                            .spawn(move || drop(recorder));
+                            .spawn(move || {
+                                // What was recorded stays readable.
+                                let _ = recorder.finish_contexts(contexts);
+                                drop(recorder);
+                            });
                     }
                     self.state = State::Done {
                         directory: Some(directory),
@@ -1922,6 +1937,67 @@ mod tests {
                     .unwrap();
             assert_eq!(opened.xcp_contexts.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_recording_that_was_cut_off_opens_with_its_xcp_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 1 << 20);
+        start_recording(&mut controller, &rig);
+        let context = crate::recording_fixtures::xcp_context(3);
+        rig.tap.note_daq_context(Ok(context.clone()));
+        let bus_event = BusObservation {
+            id: canexus_core::event::RawEventId {
+                source: SOURCE,
+                sequence: 1,
+            },
+            channel: ChannelId::new(0),
+            timestamp: canexus_core::time::EventTimestamp::new(
+                1,
+                CLOCK_DOMAIN,
+                CaptureClock::default().resolution,
+                canexus_core::time::TimestampOrigin::Synthetic,
+                canexus_core::time::TimestampQuality::Uncorrelated,
+            ),
+            direction: canexus_core::event::EventDirection::Rx,
+            value: canexus_core::can::bus_event::CanBusEvent::ErrorFrame {
+                kind: canexus_core::can::bus_event::CanErrorKind::Crc,
+            },
+        };
+        let generation = lock(&rig.tap.generation).unwrap();
+        rig.tap.submit_bus(generation, bus_event);
+        let directory = controller.view().directory.unwrap();
+        context_log::wait_for(&directory, 1);
+        let bus_events = directory.join(canexus_core::recording::bus_events::PENDING);
+        wait_until("the bus event", || {
+            fs::metadata(&bus_events).unwrap().len() > 8
+        });
+        wait_until("some frames", || controller.view().counters.frames >= 4);
+        // What a killed process leaves behind.
+        let copy = dir.path().join("cut-off");
+        context_log::cut_off(&directory, &copy);
+        let opened = open_recording(&copy, &CancelToken::new(), &Arc::new(Progress::default()));
+        let opened = opened.unwrap();
+        assert!(opened.frames >= 4, "{} frames", opened.frames);
+        assert_eq!(opened.xcp_contexts, vec![context.clone()]);
+        assert_eq!(opened.bus_events.events[..], [bus_event]);
+        let warnings = opened.warnings.join("\n");
+        assert!(warnings.contains("did not finish"), "{warnings}");
+        assert!(warnings.contains("as far as it was written"), "{warnings}");
+        // A missing context would leave later packets to the earlier one.
+        rig.tap.note_daq_context(Err(ContextError::Timestamp));
+        context_log::wait_for(&directory, 0);
+        controller.stop();
+        rig.finish();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        assert_eq!(controller.view().phase, RecordingPhaseView::Failed);
+        assert!(!directory
+            .join(canexus_core::measurement::xcp_replay::CONTEXT_FILE)
+            .exists());
     }
 
     /// The capture ends before the window notices it and stops the recording.

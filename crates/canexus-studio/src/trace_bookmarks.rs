@@ -5,7 +5,7 @@
 //! state: they never touch an ECU project.
 //!
 //! * Bookmarks of an opened recording are keyed by the file identity (path,
-//!   size and modification time) and kept in `trace-bookmarks.json` in the
+//!   size and modification time; of a recording directory its first segment) and kept in `trace-bookmarks.json` in the
 //!   per-user state directory, next to the workspace layout.
 //! * Bookmarks of a live capture belong to that session. They are kept in
 //!   memory only and cleared when a new capture session starts or the source
@@ -51,7 +51,7 @@ const MESSAGE_SECONDS: u64 = 6;
 /// Tooltip of the Bookmarks list while a live capture is the source.
 pub(crate) const LIVE_TOOLTIP: &str = "Bookmarks of this capture session. They are kept in memory only and are cleared when a new capture session starts or the source changes.";
 /// Tooltip of the Bookmarks list while a recording is open.
-pub(crate) const RECORDING_TOOLTIP: &str = "Bookmarks of this recording file, saved in your user state folder (never in an ECU project). They are matched by path, size and modification time; a changed file starts without bookmarks.";
+pub(crate) const RECORDING_TOOLTIP: &str = "Bookmarks of this recording, saved in your user state folder (never in an ECU project). They are matched by path, size and modification time; a changed file starts without bookmarks.";
 
 /// Identity of an opened recording file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

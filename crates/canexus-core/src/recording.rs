@@ -24,6 +24,18 @@ pub mod segments;
 
 use crate::ingest::SharedBatch;
 
+/// Whether the directory has the marker of a finished recording. It says
+/// nothing about the content.
+pub fn is_marked_complete(directory: &std::path::Path) -> io::Result<bool> {
+    let markers = [segments::MARKER_NAME, mdf4::inventory::MARKER];
+    for marker in markers {
+        if directory.join(marker).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A format writer owned exclusively by the recording worker.
 ///
 /// A successful batch write acknowledges the entire batch, not necessarily

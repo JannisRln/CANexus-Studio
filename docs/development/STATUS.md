@@ -1,8 +1,19 @@
 # Implementation status
 
+## DEV-013 — An interrupted recording opens with its XCP values (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `37eb12cc`; PR opened with this change. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/log.rs` (new), `recording/segments.rs`, `recording/bus_events.rs`, `recording.rs`; Studio `recording_controller.rs`, `recording_controller/context_log.rs` (new), `offline_source.rs`, `recording_ui.rs`, `trace_bookmarks.rs`. REQ-LOG-004, REQ-TRACE-020, REQ-MEAS-028 (partial). DEV-DEC-140.
+- Fixed: if CANexus ended during a recording, or the disk was full, the recording had no XCP layouts, and its XCP values were lost although the packets were recorded. The layouts and pointer changes are now written during the recording, at most half a second late.
+- Changed: an interrupted PCAPNG recording opens directly, including the segment that was being written. Before, that segment had to be copied with **Recover recording** first, which kept neither the bus events nor the XCP layouts. Warnings say that the recording is incomplete.
+- Changed: a segment chosen in **Open recording…** opens its whole recording, not that one file without the other segments and the XCP values. The file dialog also shows unfinished (`.partial`) segments.
+- Fixed: the bus events of an interrupted recording (error frames, controller states) were lost, because they were written in blocks of 8 KiB. They are written when they occur and shown when the recording opens.
+- Fixed: Trace bookmarks of a recording folder were lost when it was closed. They are kept like those of a single file, by the first segment.
+- Evidence (Linux, local): Clippy; 3632 workspace tests passed, 83 ignored. In the running app (Xvfb, dark) the process was killed during a recording; after a restart the recording opened with 15 s of frames and all XCP curves. Bookmarks of a folder are covered by tests only. Not checked: a power loss, a real full disk, native Windows use.
+- Remaining: an interrupted MDF4 recording still needs **Recover recording**, which recovers its frames, but neither XCP values nor bus events.
+
 ## DEV-032 — A measurement and its recording show the same (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8b55e328`; PR opened with this change. Owned scope: `live_offline.rs` (new, tests), Core `measurement/xcp_replay.rs`, `recording/recovery.rs`, `recording/mdf4/index.rs`, `recording/mdf4/inventory.rs`; Studio `offline_source.rs`. REQ-MEAS-028 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8b55e328`; PR #658, merged as `37eb12cc` with 17 of 17 checks passed on `3a5b628b`. Owned scope: `live_offline.rs` (new, tests), Core `measurement/xcp_replay.rs`, `recording/recovery.rs`, `recording/mdf4/index.rs`, `recording/mdf4/inventory.rs`; Studio `offline_source.rs`. REQ-MEAS-028 (partial).
 - Fixed: an MDF4 recording of an XCP measurement could not be opened ("InvalidRun"), because the reader did not know the file with the XCP layouts. The files of such recordings are intact and open now. `recording-inspect-run` and its MDF4 counterpart also called such recordings inconsistent.
 - Fixed: an MDF4 file numbers its frames anew, but the XCP layouts apply from a frame number of the measurement. The replay now uses the original number, which the recording also keeps.
 - Added: tests for Windows and Linux that record a measurement and compare every live value and its time with the replay: all 30 signals of the demo vehicle (multiplexed, CAN FD, two channels) as PCAPNG and as MDF4, and XCP by DAQ, polling and pointers.

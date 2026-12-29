@@ -16,7 +16,7 @@ use crate::{
     interchange::mdf4::{Mdf4ErrorKind, Mdf4Reader, Mdf4ReaderOptions, Mdf4Writer},
 };
 
-pub(super) const MARKER: &str = "mdf4-recording.complete";
+pub(in crate::recording) const MARKER: &str = "mdf4-recording.complete";
 pub(super) const PENDING_MARKER: &str = "mdf4-recording.complete.partial";
 const VERSION: &str = "canexus-mdf4-recording-v1";
 const MAX_MARKER_BYTES: u64 = 256;
