@@ -24,6 +24,7 @@ mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
 mod local_firmware;
+pub mod measurement_lists;
 #[cfg(any(test, feature = "merge-test"))]
 pub mod merge_test;
 pub mod objects;
@@ -275,6 +276,8 @@ pub struct LoadedProject {
     pub definition: ProjectDefinition,
     /// Resources that resolved; failures appear only in `diagnostics`.
     pub resources: Vec<ResolvedResource>,
+    /// Measurement lists that this computer has on or off.
+    pub active_lists: measurement_lists::ActiveLists,
     /// All findings, in deterministic order.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -561,6 +564,15 @@ fn resolve_definition(
     ));
     let (local, local_problems) = LocalFirmware::load(project_file);
     diagnostics.extend(local_problems);
+    let active_lists = measurement_lists::ActiveLists::load(project_file).unwrap_or_else(|error| {
+        diagnostics.push(Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::LocalMeasurements,
+            "canexus/local/measurements.toml",
+            format!("{error}; the default of the project is used"),
+        ));
+        measurement_lists::ActiveLists::default()
+    });
     let (resources, resource_diagnostics) = resolve_lists(&instance, &lists, &local);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {
@@ -568,6 +580,7 @@ fn resolve_definition(
         instance,
         definition,
         resources,
+        active_lists,
         diagnostics,
     })
 }

@@ -667,6 +667,7 @@ pub(crate) fn test_acquisition(
                 raw: 2,
                 label: "Running".into(),
             }],
+            meaning: None,
         })
         .collect();
     let acquisition = Arc::new(XcpAcquisition::new(generation, descriptors.into()));

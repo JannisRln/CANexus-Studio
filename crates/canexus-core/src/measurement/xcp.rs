@@ -333,6 +333,22 @@ pub struct XcpSignalDescriptor {
     pub unit: String,
     /// Names of raw values, strictly ascending by raw value.
     pub labels: Vec<crate::dbc::import::DbcValueEntry>,
+    /// Equal for two acquisitions whose values of this object mean the same:
+    /// same firmware, type and conversion. Their samples then form one
+    /// series. `None` is equal to nothing.
+    pub meaning: Option<u64>,
+}
+
+impl XcpSignalDescriptor {
+    /// Sets [`Self::meaning`] from everything a value is made with.
+    #[must_use]
+    pub fn meaning_from(mut self, basis: &impl std::fmt::Debug) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        format!("{basis:?} {:?} {:?}", self.unit, self.labels).hash(&mut hasher);
+        self.meaning = Some(hasher.finish());
+        self
+    }
 }
 
 /// Shared generation lease for a single verified dynamic DAQ acquisition.

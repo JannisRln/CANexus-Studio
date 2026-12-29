@@ -73,7 +73,7 @@ fn write_set(dir: &Path, id: &str, title: &str) {
         (Kind::Symbols, "[aliases]\nrpm='missing.rpm'"),
         (Kind::Metadata, "[metadata.rpm]\nunit='rpm'"),
         (Kind::Calibration, "[values]\nrpm=42"),
-        (Kind::Measurements, "[signals]\nrpm=20"),
+        (Kind::Measurements, "[signals]\nrpm=true"),
     ] {
         stage(
             &mut session,

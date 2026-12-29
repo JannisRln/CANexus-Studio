@@ -272,6 +272,7 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::InvalidValue => "invalid-value".into(),
         DiagnosticCode::PageConflict => "page-conflict".into(),
         DiagnosticCode::LocalFirmware => "local-firmware".into(),
+        DiagnosticCode::LocalMeasurements => "local-measurements".into(),
         DiagnosticCode::UnusedPageFile => "unused-page-file".into(),
         DiagnosticCode::PersonalFileInGit => "personal-file-in-git".into(),
     }

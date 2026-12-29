@@ -720,6 +720,22 @@ impl ProjectUi {
         self.stage_object(id, table)
     }
 
+    /// Stage a new or changed measurement list, or its deletion with `None`.
+    /// The ECU definition and symbol index are untouched.
+    pub(crate) fn stage_measurement_list(
+        &mut self,
+        id: ObjectId,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation first".into());
+        }
+        if id.0 != ObjectKind::Measurements {
+            return Err("Expected a measurement list".into());
+        }
+        self.stage_object(id, table)
+    }
+
     /// Triggers by the name of their file, unsaved edits included.
     pub(crate) fn triggers(&self) -> impl Iterator<Item = (&str, &str)> {
         self.objects_of(ObjectKind::Triggers)

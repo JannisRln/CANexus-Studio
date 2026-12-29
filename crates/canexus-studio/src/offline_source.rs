@@ -3385,14 +3385,17 @@ pub(super) mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         hub.with_state(|state| state.select(ecu_signal)).unwrap();
-        // The second acquisition replaces the first one within a pass. Every
-        // later pass starts with the first one again.
+        // The second acquisition continues the series of the first one after a
+        // gap (at 11) within a pass. Every later pass starts anew.
         for pass in 0..3 {
             let base = 19 * pass;
             player.poll(at(base + 6));
             times(&[&[1, 2, 3, 4, 6], &[5]]);
             player.poll(at(base + 18));
-            times(&[&[5, 15], &[11, 12, 13, 14, 16, 17, 18]]);
+            times(&[
+                &[1, 2, 3, 4, 6, 7, 8, 9, 11, 11, 12, 13, 14, 16, 17, 18],
+                &[5, 15],
+            ]);
             assert_eq!(player.status(at(base + 18)).loop_iterations, pass);
         }
     }

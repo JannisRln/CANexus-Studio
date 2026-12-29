@@ -201,12 +201,12 @@ impl IdentityContract {
 }
 
 /// Most read-only ranges of one ECU (TriCore: DSPRs of several cores, LMU).
-pub const MAX_DAQ_RANGES: usize = 8;
-/// Most named event channels of one ECU. At most eight of them can be in
-/// use at once: one DAQ list is used per event.
-pub const MAX_DAQ_EVENTS: usize = 32;
-/// Most per-signal rates of one ECU.
-pub const MAX_DAQ_RATES: usize = 256;
+pub const MAX_DAQ_RANGES: usize = 64;
+/// Most named event channels of one ECU. Bounds the file, far above what an
+/// ECU offers.
+pub const MAX_DAQ_EVENTS: usize = 256;
+/// Most per-signal rates of one ECU. Bounds the file, not a measurement.
+pub const MAX_DAQ_RATES: usize = 65_536;
 /// Longest event name and signal path.
 pub const MAX_DAQ_TEXT: usize = 512;
 
@@ -255,6 +255,9 @@ pub struct DaqSettings {
     pub ranges: Vec<DaqRange>,
     /// Named event channels, in file order.
     pub events: Vec<DaqEvent>,
+    /// Measure the signals that plots and value displays show. This is the
+    /// default of the project; without it only measurement lists count.
+    pub measure_shown: bool,
     /// Event channel per qualified signal path (`scope::root.member[i]`);
     /// other signals use `event`.
     pub rates: std::collections::BTreeMap<String, u16>,
@@ -285,6 +288,7 @@ impl Default for DaqSettings {
             start: DaqStart::Manual,
             ieee754: false,
             timestamp: false,
+            measure_shown: true,
             ranges: Vec::new(),
             events: Vec::new(),
             rates: std::collections::BTreeMap::new(),
@@ -629,6 +633,7 @@ fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
             "start",
             "ieee754",
             "timestamp",
+            "measure_shown",
             "ranges",
             "events",
             "rates",
@@ -705,6 +710,7 @@ fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
         start,
         ieee754: boolean(table, S, "ieee754", err)?.unwrap_or(false),
         timestamp: boolean(table, S, "timestamp", err)?.unwrap_or(false),
+        measure_shown: boolean(table, S, "measure_shown", err)?.unwrap_or(true),
         ranges,
         events,
         rates,
@@ -863,6 +869,7 @@ mode = "automatic"
                 start: DaqStart::WithMeasurement,
                 ieee754: true,
                 timestamp: true,
+                measure_shown: true,
                 ranges: vec![
                     DaqRange {
                         elf_start: 0x7000_0000,

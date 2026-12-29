@@ -876,6 +876,7 @@ pub(super) mod tests {
                 key: key.clone(),
                 unit: "%".into(),
                 labels: Vec::new(),
+                meaning: None,
             }]),
         ));
         acquisition.activate();
@@ -889,39 +890,41 @@ pub(super) mod tests {
         (acquisition, meta)
     }
 
+    /// Polled values of the first signal, by time in milliseconds.
+    pub(crate) fn xcp_samples(values: &[(u64, u64)]) -> Vec<(usize, MeasurementObservation)> {
+        values
+            .iter()
+            .map(|(ms, value)| {
+                let event = frame(0x601, 1, *ms, &[]);
+                let observation = MeasurementObservation {
+                    timestamp: event.timestamp,
+                    uncertainty_ns: None,
+                    provenance: SampleProvenance::XcpPoll {
+                        event_id: RawEventId {
+                            source: SRC,
+                            sequence: *ms,
+                        },
+                        channel: ChannelId::new(1),
+                        message: event.value.id(),
+                        signal: 1,
+                    },
+                    reading: MeasurementReading::Valid {
+                        raw: None,
+                        physical: MeasurementScalar::Unsigned(*value),
+                    },
+                };
+                (0, observation)
+            })
+            .collect()
+    }
+
     #[test]
     fn xcp_and_bus_values_meet_in_the_order_of_their_times() {
         let (acquisition, load) = xcp();
-        let batch = |values: &[(u64, u64)]| {
-            let samples = values
-                .iter()
-                .map(|(ms, value)| {
-                    let event = frame(0x601, 1, *ms, &[]);
-                    let observation = MeasurementObservation {
-                        timestamp: event.timestamp,
-                        uncertainty_ns: None,
-                        provenance: SampleProvenance::XcpPoll {
-                            event_id: RawEventId {
-                                source: SRC,
-                                sequence: *ms,
-                            },
-                            channel: ChannelId::new(1),
-                            message: event.value.id(),
-                            signal: 1,
-                        },
-                        reading: MeasurementReading::Valid {
-                            raw: None,
-                            physical: MeasurementScalar::Unsigned(*value),
-                        },
-                    };
-                    (0, observation)
-                })
-                .collect();
-            XcpBatch {
-                acquisition: Arc::clone(&acquisition),
-                samples,
-                dropped: 0,
-            }
+        let batch = |values: &[(u64, u64)]| XcpBatch {
+            acquisition: Arc::clone(&acquisition),
+            samples: xcp_samples(values),
+            dropped: 0,
         };
         let times = |values: &[u64]| values.iter().map(|ms| ms * 1_000_000).collect::<Vec<_>>();
         let mut rig = Rig::new(100);

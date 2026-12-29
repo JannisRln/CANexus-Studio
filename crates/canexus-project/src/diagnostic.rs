@@ -47,6 +47,8 @@ pub enum DiagnosticCode {
     /// The file with this computer's firmware paths, or one of its entries,
     /// cannot be used.
     LocalFirmware,
+    /// The file with the measurement lists of this computer cannot be used.
+    LocalMeasurements,
     /// A personal file that Git tracks, so that everybody gets it.
     PersonalFileInGit,
 }

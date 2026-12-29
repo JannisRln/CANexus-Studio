@@ -1499,7 +1499,7 @@ fn edit_file(
 }
 
 /// Tables with one entry per name chosen by the user, without own order.
-const SORTED_TABLES: [&str; 4] = ["contracts", "metadata", "rates", "values"];
+const SORTED_TABLES: [&str; 5] = ["contracts", "metadata", "rates", "signals", "values"];
 
 /// Adds an entry before the first greater name. Existing entries keep their
 /// order, comments and form. Two people who add different entries then

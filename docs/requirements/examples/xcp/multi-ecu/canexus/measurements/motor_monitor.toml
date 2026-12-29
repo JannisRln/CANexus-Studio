@@ -2,4 +2,4 @@ schema_version = 1
 id = "motor_monitor"
 ecu = "motor"
 [signals]
-"engine.rpm" = 10
+"engine.rpm" = true

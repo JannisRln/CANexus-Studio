@@ -41,6 +41,8 @@ pub(crate) const EPK_ADDRESS: u32 = 0x8000_0014;
 pub(crate) const EPK_LENGTH: usize = 32;
 /// DAQ event channels of the demo ECU: 0 = 10 ms task, 1 = 100 ms task,
 /// 2 = 1 ms task (A2L EVENT order of the demo project).
+/// DAQ memory of the simulated ECU: as many packets as XCP can tell apart.
+const MAX_ODTS: u8 = 252;
 pub(crate) const EVENT_PERIODS_MS: &[u8] = &[10, 100, 1];
 /// Most DAQ event periods served per worker pass after a stall.
 const MAX_EVENTS_PER_PASS: usize = 4;
@@ -117,6 +119,19 @@ const TORQUE_DNM: [[u16; 5]; 4] = [
 const START: u32 = 0x8000_0001;
 const CAL_IDLE_RPM: u32 = 0x8000_0010;
 
+#[cfg(test)]
+thread_local! {
+    /// DAQ memory of the ECU in captures that this test thread starts.
+    pub(crate) static DAQ_ROOM: std::cell::Cell<u8> = const { std::cell::Cell::new(MAX_ODTS) };
+}
+
+fn daq_room() -> u8 {
+    #[cfg(test)]
+    return DAQ_ROOM.get();
+    #[cfg(not(test))]
+    MAX_ODTS
+}
+
 /// One simulated ECU and its CAN route.
 #[derive(Debug)]
 pub(crate) struct VirtualXcpEcu {
@@ -143,6 +158,7 @@ impl VirtualXcpEcu {
                 max_cto: 8,
                 max_dto: 8,
                 event_periods_ms: EVENT_PERIODS_MS,
+                max_odts: daq_room(),
             },
             vec![
                 SimRegion {
@@ -590,6 +606,29 @@ mod tests {
         );
     }
 
+    /// An ECU with DAQ memory for one packet measures the faster list. The
+    /// signal of the other one is read by polling, live and in a replay.
+    #[test]
+    fn a_signal_without_room_in_the_ecu_is_polled_next_to_daq() {
+        DAQ_ROOM.set(1);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::NoRoom(1),
+        );
+    }
+
+    /// Without any DAQ memory the measurement runs on polling alone.
+    #[test]
+    fn an_ecu_without_daq_memory_is_polled() {
+        DAQ_ROOM.set(0);
+        dynamic_daq_against_the_demo_elf(
+            crate::capture::CaptureSource::Virtual,
+            true,
+            Layout::NoRoom(2),
+        );
+    }
+
     /// A variable without a rate is read by polling next to the DAQ list.
     #[test]
     fn a_variable_without_a_rate_is_polled_next_to_daq() {
@@ -646,6 +685,8 @@ mod tests {
     enum Layout {
         Single,
         Split,
+        /// `Split` on an ECU with room for all signals but this many.
+        NoRoom(usize),
         /// The first variable in a DAQ list, the second polled.
         Mixed,
         Polled,
@@ -937,6 +978,7 @@ mod tests {
                 .unwrap(),
                 unit: String::new(),
                 labels: Vec::new(),
+                meaning: None,
             })
             .collect();
         let prepared = match layout {
@@ -968,7 +1010,12 @@ mod tests {
         };
         let compared = matches!(
             layout,
-            Layout::Split | Layout::Mixed | Layout::Polled | Layout::Pointers | Layout::NullPointer
+            Layout::Split
+                | Layout::NoRoom(_)
+                | Layout::Mixed
+                | Layout::Polled
+                | Layout::Pointers
+                | Layout::NullPointer
         );
         if compared {
             recorded.select(&descriptors);
@@ -993,7 +1040,7 @@ mod tests {
                 signals: vec![1, 2],
             }];
             DynamicPlan::grouped(route, prepared, artifact.monitor(), descriptors, lists)
-        } else if layout == Layout::Split {
+        } else if matches!(layout, Layout::Split | Layout::NoRoom(_)) {
             let lists = vec![
                 ListRequest {
                     spec,
@@ -1036,7 +1083,7 @@ mod tests {
                 );
                 let null = |name: &str| pointers && name == "*knock_map";
                 matches!(status.phase, Phase::Measuring { packets, .. }
-                    if packets >= 5 || polled || layout == Layout::NullPointer)
+                    if packets >= 5 || polled || layout == Layout::NoRoom(2) || layout == Layout::NullPointer)
                     && status
                         .signals
                         .iter()
@@ -1123,7 +1170,12 @@ mod tests {
                     && row.value.data().first() == Some(&1)
                     && row.value.data().len() == 7));
         }
-        if matches!(layout, Layout::Mixed | Layout::Polled) {
+        let without_room = match layout {
+            Layout::NoRoom(count) => count,
+            _ => 0,
+        };
+        assert_eq!(link.probe_status().1.without_room, without_room);
+        if matches!(layout, Layout::Mixed | Layout::Polled | Layout::NoRoom(_)) {
             // The engine model changes the speed, so later rounds read a new
             // value: polling repeats.
             wait(
