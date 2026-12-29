@@ -154,7 +154,7 @@ Measured with the product code and real `git merge`, 400 pairs each, random page
 
 All merged pages opened, with all widgets. CI repeats this with 40 pairs each and a limit (`few_layout_changes_of_two_people_conflict`).
 
-The personal level has the largest effect. The difference in the last two lines is what the merge driver can solve.
+The personal level has the largest effect. The difference in the last two lines is what the merge driver was expected to solve. Measured with the product, it solves conflicts between neighbouring entries of lists, but none in page layouts, where only real contradictions are left ([figures](../development/DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29)).
 
 | Plugin data, 12 objects | Each adds an object | Each changes another object |
 |---|---|---|
@@ -216,4 +216,4 @@ Each stage is usable alone. The state of the work is in [STATUS](../development/
 2. **Personal level:** `canexus/local/`, separate default layout, reset. Largest effect on daily work.
 3. **Page as folder, places instead of the tree:** always opens, docking without conflicts.
 4. **Adaptation** to screen and text size.
-5. **Objects, plugins, profiles, merge driver and project check.** Objects as files exist since 2026-12-29, first for the filter groups of a Trace; the project check reports personal files in Git since the same day. The contract has to be in the public plugin SDK before its first release.
+5. **Objects, plugins, profiles, merge driver and project check.** Objects as files exist since 2026-12-29, first for the filter groups of a Trace; the project check reports personal files in Git and the [merge driver](../development/DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29) exists since the same day. The contract has to be in the public plugin SDK before its first release.
