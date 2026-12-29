@@ -190,6 +190,9 @@ impl Catalog {
                 Kind::Measurements => "signals",
                 _ => return Err(bad("invalid object kind")),
             };
+            if id.0 == Kind::Measurements && table.get("active").is_some_and(|v| !v.is_bool()) {
+                return Err(bad("`active` must be true or false"));
+            }
             let items = table
                 .get(key)
                 .and_then(Value::as_table)
@@ -200,7 +203,7 @@ impl Catalog {
                     || match id.0 {
                         Kind::Symbols => value.as_str().is_none_or(|s| s.trim().is_empty()),
                         Kind::Metadata => !value.is_table(),
-                        Kind::Measurements => value.as_integer().is_none_or(|n| n <= 0),
+                        Kind::Measurements => !crate::measurement_lists::is_entry(name, value),
                         Kind::Calibration => {
                             !value.is_integer()
                                 && !value.is_bool()
@@ -260,7 +263,21 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
 fn render(table: &Table) -> Result<toml_edit::DocumentMut, Error> {
     let mut document = parse_edit(&toml::to_string(table).map_err(edit)?)?;
     rows_on_lines(document.as_table_mut());
+    if let Some(signals) = document.get_mut("signals").and_then(|s| s.as_table_mut()) {
+        variables_on_lines(signals);
+    }
     Ok(document)
+}
+
+/// Puts a variable with details on one line, like the others of its list.
+fn variables_on_lines(signals: &mut toml_edit::Table) {
+    for (mut key, item) in signals.iter_mut() {
+        if let Some(details) = item.as_table() {
+            *item = toml_edit::value(details.clone().into_inline_table());
+            key.leaf_decor_mut().clear();
+        }
+    }
+    signals.sort_values();
 }
 
 /// Puts each row of a table of numbers on its own line, so that a changed

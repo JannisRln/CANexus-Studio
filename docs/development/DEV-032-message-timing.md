@@ -84,7 +84,7 @@ Core: `MessageTimingMonitor::with_windows` and `recent`. Tests: `a_window_holds_
 
 ## Between the Trace and the statistics (2026-12-29)
 
-REQ-TRACE-040, REQ-TRACE-044 (partial), [DEV-DEC-156](DECISIONS.md).
+REQ-TRACE-040, REQ-TRACE-044 (partial), [DEV-DEC-158](DECISIONS.md).
 
 - **…** beside a message leads to its frames in the Trace: **Newest frame in Trace**, for a message in timeout the last one before the gap, and **Longest period in Trace**, the frame that ended the longest period within the chosen Period.
 - **Show in Bus Statistics** in the row menu of a Trace shows the timing of that message. It also finds the widget on another page and adds it if there is none. A message that is not timed says why.

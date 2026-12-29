@@ -5,10 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use canexus_core::xcp::metadata::SymbolKey;
 use canexus_project::{
-    load, widget_payload, ChannelDefinition, ChannelKind, DockAxis, DockNode, ProjectSaveDraft,
+    load, measurement_lists,
+    objects::{Catalog, ObjectEdit, ObjectId},
+    widget_payload, ChannelDefinition, ChannelKind, DockAxis, DockNode, ProjectSaveDraft,
     WidgetInstance, WorkspaceCommand, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
 };
+use toml::Table;
 
 const ROOT: &str = concat!(
     "schema_version = 1\n[project]\nname = \"ECU\" # keep\n",
@@ -525,4 +529,76 @@ fn channels_added_at_different_places_merge() {
     let names: Vec<_> = loaded.definition.channels.keys().collect();
     assert_eq!(names, ["body", "can1", "can2", "powertrain"]);
     assert!(text.find("[channels.body]").unwrap() < text.find("[channels.can1]").unwrap());
+}
+
+const LIST: &str = "canexus/measurements/idle.toml";
+
+/// Changes the measurement lists like the desktop does.
+fn lists(project: &Project, change: impl FnOnce(&Catalog) -> (ObjectId, Table)) {
+    let mut edit = ObjectEdit::shared(&project.manifest()).unwrap();
+    let (id, table) = change(edit.baseline());
+    edit.stage(id, Some(table)).unwrap();
+    edit.save().unwrap();
+}
+
+fn variable(path: &str) -> SymbolKey {
+    measurement_lists::variable(path, &toml::Value::Boolean(true)).unwrap()
+}
+
+fn listed(project: &Project) -> Vec<(String, Vec<String>)> {
+    let loaded = load(&project.manifest()).unwrap();
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    measurement_lists::read(&loaded.objects)
+        .into_iter()
+        .map(|list| (list.name, list.signals.into_keys().collect()))
+        .collect()
+}
+
+#[test]
+fn measurement_lists_of_two_people_merge() {
+    let project = Project::new();
+    let root = project.dir.path();
+    fs::create_dir_all(root.join("canexus/ecus")).unwrap();
+    fs::write(
+        root.join("canexus/ecus/engine.toml"),
+        "schema_version = 1\nid = \"engine\"\n",
+    )
+    .unwrap();
+    lists(&project, |catalog| {
+        let (id, mut table) = measurement_lists::create(catalog, "Idle", "engine").unwrap();
+        let base = ["b_speed", "m_load", "t_oil"].map(variable);
+        measurement_lists::add(&mut table, &base).unwrap();
+        (id, table)
+    });
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "list"]);
+    let add = |path: &'static str, own: &'static str| {
+        move |project: &Project| {
+            lists(project, |catalog| {
+                let (id, mut table) = measurement_lists::stored(catalog, "idle").unwrap();
+                measurement_lists::add(&mut table, &[variable(path)]).unwrap();
+                (id, table)
+            });
+            assert_eq!(project.changed_lines(), [format!("+{path} = true")]);
+            lists(project, |catalog| {
+                let (id, mut table) = measurement_lists::create(catalog, own, "engine").unwrap();
+                measurement_lists::add(&mut table, &[variable(path)]).unwrap();
+                (id, table)
+            });
+        }
+    };
+    let output = project.merge(add("a_first", "Boost"), add("p_rail", "Cold start"));
+    assert!(output.status.success(), "{}", project.read(LIST));
+    let names = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+    assert_eq!(
+        listed(&project),
+        [
+            ("Boost".to_owned(), names(&["a_first"])),
+            ("Cold start".to_owned(), names(&["p_rail"])),
+            (
+                "Idle".to_owned(),
+                names(&["a_first", "b_speed", "m_load", "p_rail", "t_oil"])
+            ),
+        ]
+    );
 }

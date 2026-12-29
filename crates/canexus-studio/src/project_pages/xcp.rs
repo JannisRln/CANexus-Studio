@@ -19,6 +19,7 @@ pub(crate) mod limits;
 mod link;
 mod link_check;
 mod measure;
+pub(crate) mod measurement_lists;
 pub(crate) mod parameter_sets;
 mod resolution;
 mod routes;
@@ -68,14 +69,16 @@ pub(crate) use measure::{
 };
 pub(crate) use routes::{EcuRoutes, Routes};
 pub(crate) use signal_list::{
-    is_unreadable, set_measured_signals, take_setup_request, take_signal_removals,
+    not_measured, set_measured_signals, take_setup_request, take_signal_removals, By as MeasuredBy,
     Place as SignalPlace,
 };
 pub(crate) use variable_search::{
     searchable_ecus, VariableSearch, MAX_RESULTS as MAX_VARIABLE_RESULTS,
 };
 
-const MAX_SELECTIONS: usize = 32;
+/// Most values that one step adds or a saved widget holds. Bounds the work
+/// of a choice such as `[*]`, not what an ECU measures.
+const MAX_SELECTIONS: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 12_000;
 const MAX_SEARCH_BYTES: usize = 512;
 const MAX_WORKERS: usize = 2;
@@ -2496,10 +2499,7 @@ impl XcpView {
                             .map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
                         let mut selected_action = None;
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
-                                "{} / {MAX_SELECTIONS} measurements",
-                                self.selected.len()
-                            ));
+                            ui.label(format!("{} measurements", self.selected.len()));
                             if ui
                                 .add_enabled(
                                     current && state.job.is_none() && !self.selected.is_empty(),
@@ -2996,7 +2996,7 @@ mod tests {
                 "symbols",
                 "ecu='motor'\n[aliases]\nrpm='missing' # retained",
             ),
-            ("measurements", "ecu='motor'\n[signals]\n'alias:rpm'=50"),
+            ("measurements", "ecu='motor'\n[signals]\n'alias:rpm'=true"),
         ] {
             let path = base.join("canexus").join(root);
             fs::create_dir_all(&path).unwrap();
@@ -3240,6 +3240,7 @@ mod tests {
                 title: "Plot".into(),
                 page: None,
                 panel: Some(panel),
+                by: signal_list::By::Display,
             },
             vec![key],
         )]);
@@ -3287,7 +3288,7 @@ mod tests {
         assert!(has(&browse, "Measured (1)"), "{browse:?}");
         assert!(has(&browse, "10 ms"), "{browse:?}");
         let list = render(&mut view, &mut project, true);
-        assert!(has(&list, "1 of 32 signals · 1 of 8 rates"), "{list:?}");
+        assert!(has(&list, "1 signal · 1 rate"), "{list:?}");
         assert!(has(&list, "Plot"), "{list:?}");
 
         // Other views read their firmware just when the list asks again for
@@ -3382,7 +3383,7 @@ mod tests {
                 .id;
             let elements: Vec<String> = elements.iter().map(|e| (*e).to_owned()).collect();
             let generic = page.rows[id].concrete_path.is_some();
-            let result = page.index.values(id, generic, &elements, MAX_SELECTIONS);
+            let result = page.index.values(id, generic, &elements, 32);
             if let Ok(values) = &result {
                 // Every value is a complete, measurable selection.
                 for (&row, path) in values.rows.iter().zip(&values.paths) {
@@ -3430,10 +3431,7 @@ mod tests {
         assert!(values("big", "big", &["*"])
             .unwrap_err()
             .starts_with("More than 32 values"));
-        assert_eq!(
-            values("big", "big", &["68-99"]).unwrap().paths.len(),
-            MAX_SELECTIONS
-        );
+        assert_eq!(values("big", "big", &["68-99"]).unwrap().paths.len(), 32);
         for wrong in ["100", "3-1", "x", ",", "0-18446744073709551615"] {
             assert!(values("big", "big", &[wrong]).is_err(), "{wrong}");
         }

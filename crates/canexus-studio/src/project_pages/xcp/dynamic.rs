@@ -1,7 +1,8 @@
 //! Runtime-only, read-only ELF mapping and guarded DAQ preparation.
 use super::{
-    artifact_index, components, egui, limits::Meaning, ButtonKind, ElfArtifact, LoadedProject,
-    ProjectUi, Selection, StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
+    artifact_index, components, egui, limits::Meaning, signal_list::NotMeasured, ButtonKind,
+    ElfArtifact, LoadedProject, ProjectUi, Selection, StatusKind, WorkerPermit, XcpView,
+    MAX_ELF_BYTES,
 };
 use crate::send_engine::xcp::{DynamicPlan, Expected, Mode, Probe};
 use canexus_core::dbc::import::DbcValueEntry;
@@ -303,16 +304,16 @@ pub(super) fn ecu_memory(
 pub(super) enum Build {
     Working,
     Ready(Arc<DynamicPlan>),
-    /// These variables are not in the readable address ranges of the ECU.
-    /// The others can be measured with a plan without them.
-    Unreadable(Vec<Selection>),
+    /// These variables cannot be measured, for the given reason. The others
+    /// can be measured with a plan without them.
+    LeftOut(NotMeasured, Vec<Selection>),
     Failed(String),
 }
 
 /// Why a plan could not be prepared.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Problem {
-    Unreadable(Vec<Selection>),
+    LeftOut(NotMeasured, Vec<Selection>),
     Other(String),
 }
 
@@ -331,13 +332,9 @@ impl From<&str> for Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreadable(variables) => {
+            Self::LeftOut(reason, variables) => {
                 let names: Vec<_> = variables.iter().map(Selection::label).collect();
-                write!(
-                    f,
-                    "Outside the readable address ranges of this ECU: {}.",
-                    names.join(", ")
-                )
+                write!(f, "{}: {}.", reason.label(), names.join(", "))
             }
             Self::Other(text) => f.write_str(text),
         }
@@ -452,9 +449,22 @@ impl Key {
         let catalog = elf
             .prepare_catalog()
             .map_err(|e| format!("ELF catalog: {e:?}"))?;
+        let (mut missing, mut too_large) = (Vec::new(), Vec::new());
         for selection in &self.selected {
-            super::scalar_facts(catalog.borrow_dependent(), selection)?;
             super::resolution::check_ecu(project, &self.artifact, selection)?;
+            let Ok(facts) = super::scalar_facts(catalog.borrow_dependent(), selection) else {
+                missing.push(selection.clone());
+                continue;
+            };
+            if facts.bytes >= MAX_CTO {
+                too_large.push(selection.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Problem::LeftOut(NotMeasured::NotInFirmware, missing));
+        }
+        if !too_large.is_empty() {
+            return Err(Problem::LeftOut(NotMeasured::TooLarge, too_large));
         }
         let maps = self.memory.maps(elf.bytes())?;
         let session = CalibrationSession::new_prepared(
@@ -493,7 +503,7 @@ impl Key {
             .map(|(selection, _)| selection.clone())
             .collect();
         if !unreadable.is_empty() {
-            return Err(Problem::Unreadable(unreadable));
+            return Err(Problem::LeftOut(NotMeasured::OutsideRanges, unreadable));
         }
         let signals: Vec<_> = symbols
             .iter()
@@ -537,14 +547,18 @@ impl Key {
                     selection.key(),
                 )
                 .ok_or("Invalid measurement object")?;
-                Ok::<_, &str>(XcpSignalDescriptor {
+                let conversion = self.conversion(index);
+                let descriptor = XcpSignalDescriptor {
                     key,
-                    unit: self
-                        .conversion(index)
+                    unit: conversion
                         .map(|conversion| conversion.unit.clone())
                         .unwrap_or_default(),
                     labels: self.labels(index, catalog.borrow_dependent()),
-                })
+                    meaning: None,
+                };
+                // The firmware tells the type.
+                let basis = (&self.revision, conversion, self.ieee);
+                Ok::<_, &str>(descriptor.meaning_from(&basis))
             })
             .collect::<Result<Vec<_>, _>>()?;
         elf.verify_contents()
@@ -707,7 +721,9 @@ impl Setup {
             return Build::Working;
         }
         match &self.problem {
-            Some(Problem::Unreadable(variables)) => return Build::Unreadable(variables.clone()),
+            Some(Problem::LeftOut(reason, variables)) => {
+                return Build::LeftOut(*reason, variables.clone())
+            }
             Some(Problem::Other(message)) => return Build::Failed(message.clone()),
             None => {}
         }
@@ -967,7 +983,7 @@ mod tests {
         let problem = key.prepare(&project).unwrap_err();
         assert_eq!(
             problem,
-            Problem::Unreadable(vec![variable("cal_idle_rpm")]),
+            Problem::LeftOut(NotMeasured::OutsideRanges, vec![variable("cal_idle_rpm")]),
             "{problem}"
         );
         assert!(problem.to_string().contains("cal_idle_rpm"));
@@ -1056,7 +1072,7 @@ mod tests {
         key.selected = vec![variable("cal_idle_rpm")];
         assert_eq!(
             key.prepare(&project).unwrap_err(),
-            Problem::Unreadable(key.selected.clone())
+            Problem::LeftOut(NotMeasured::OutsideRanges, key.selected.clone())
         );
         // Without a check nothing is prepared.
         key.epk_extension = None;
@@ -1146,9 +1162,21 @@ mod tests {
         .unwrap()]);
         assert_eq!(
             key.prepare(&project).unwrap_err(),
-            Problem::Unreadable(key.selected.clone()),
+            Problem::LeftOut(NotMeasured::OutsideRanges, key.selected.clone()),
             "only the variables outside the ranges are named"
         );
+        // A listed variable the firmware lacks does not stop the others.
+        let known = key.selected.clone();
+        let missing = Selection {
+            root: "removed".into(),
+            ..known[0].clone()
+        };
+        key.selected.push(missing.clone());
+        assert_eq!(
+            key.prepare(&project).unwrap_err(),
+            Problem::LeftOut(NotMeasured::NotInFirmware, vec![missing])
+        );
+        key.selected = known;
         key.route.identity = Expected::new(128, &[0]);
         assert!(key
             .prepare(&project)

@@ -1724,6 +1724,7 @@ mod tests {
             title: "Map".into(),
             page: None,
             panel: None,
+            by: crate::project_pages::MeasuredBy::Function,
         };
         let mut view = ArrayView::default();
         view.settings.array = Some(variable("cal_ignition_map_ddeg"));

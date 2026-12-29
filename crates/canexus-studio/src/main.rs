@@ -7393,6 +7393,7 @@ impl App {
         // Shown signals follow a changed XCP route of their ECU.
         let routes = project_pages::Routes::load(&self.project, ctx);
         self.signals.follow_routes(routes.ecus());
+        project_pages::measurement_lists::update(&self.project);
         // The Trace names the XCP frames of these ECUs.
         for trace in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -7413,24 +7414,26 @@ impl App {
         // live signals, all other plots and value displays their saved ones.
         let live = self.signals.project_graphics_preferences();
         let panels: Vec<Panel> = live.iter().map(|(panel, _)| *panel).collect();
-        let mut shown = Vec::new();
         let mut places = Vec::new();
         for (panel, preferences) in &live {
             let signals = self.signals.measured_signals(preferences);
-            shown.extend(signals.iter().cloned());
-            if let Some((_, title, _)) = targets.iter().find(|(target, ..)| target == panel) {
-                let place = project_pages::SignalPlace {
-                    title: title.clone(),
-                    page: None,
-                    panel: Some(*panel),
-                };
-                places.push((place, signals));
-            }
+            let target = targets.iter().find(|(target, ..)| target == panel);
+            let place = project_pages::SignalPlace {
+                title: target.map_or_else(String::new, |(_, title, _)| title.clone()),
+                page: None,
+                panel: target.map(|_| *panel),
+                by: match target {
+                    Some((.., signals::DisplayKind::Calibration)) => {
+                        project_pages::MeasuredBy::Function
+                    }
+                    _ => project_pages::MeasuredBy::Display,
+                },
+            };
+            places.push((place, signals));
         }
         if let Some(pages) = &self.project_pages {
             for (place, preferences) in pages.displays_outside(&panels) {
                 let signals = self.signals.measured_signals(&preferences);
-                shown.extend(signals.iter().cloned());
                 places.push((place, signals));
             }
         }
@@ -7440,11 +7443,11 @@ impl App {
             if signals.is_empty() {
                 continue;
             }
-            shown.extend(signals.iter().cloned());
             let place = project_pages::SignalPlace {
                 title: format!("Trigger {name}"),
                 page: None,
                 panel: None,
+                by: project_pages::MeasuredBy::Function,
             };
             places.push((place, signals));
         }
@@ -7455,7 +7458,6 @@ impl App {
             .map(|pages| pages.xcp_array_inputs(&routes))
             .unwrap_or_default();
         for input in &inputs {
-            shown.push(input.key.clone());
             places.push((input.place.clone(), vec![input.key.clone()]));
         }
         self.signals.show_inputs(
@@ -7468,9 +7470,10 @@ impl App {
             let value = self.signals.input_value(&input.key)?;
             Some((input, value))
         }));
+        places.extend(project_pages::measurement_lists::active(routes.ecus()));
         // The Symbol Explorer offers the destinations and lists the signals.
         project_pages::set_graphics_targets(targets);
-        project_pages::set_measured_signals(places);
+        let signals = project_pages::set_measured_signals(places);
         let running = self
             .capture
             .as_ref()
@@ -7480,11 +7483,13 @@ impl App {
         project_pages::conversion_dialog::show(ctx, &self.project);
         project_pages::limits::apply(&mut self.project);
         project_pages::parameter_sets::apply(&mut self.project);
+        project_pages::measurement_lists::dialogs(ctx);
+        project_pages::measurement_lists::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,
             project_pages::MeasureInputs {
                 project: &self.project,
-                shown,
+                signals,
                 blocks: self
                     .project_pages
                     .as_ref()

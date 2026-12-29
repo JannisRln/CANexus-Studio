@@ -1,4 +1,4 @@
-# XCP CAN/FD dynamic DAQ configuration — single-list profile
+# XCP CAN/FD dynamic DAQ configuration
 
 Owner branch `feat/xcp-dynamic-daq`; REQ-XCP-003, REQ-XCP-007/008,
 REQ-XCP-ELF-001/006 and REQ-TIME-001. The [Studio workflow](xcp-daq-workspace-ui.md)
@@ -22,17 +22,19 @@ Replacement consent is separate from the exclusive diagnostic grant.
   address programming. All selected symbols are resolved through the
   existing ELF/DWARF catalog, aliases/metadata and readable explicit map.
   No raw address configuration API, implicit pointer traversal or STIM.
-- Preflight all scalars before the first CTO: unique signal IDs, maximum
-  128 selections, target ABI/profile, entry granularity/size, negotiated
-  DTO capacity, timestamp and reserved PID range. Preserve order and pack
-  whole scalars, without guessing alignment or splitting values.
+- Preflight all scalars before the first CTO: unique signal IDs, target
+  ABI/profile, entry granularity/size, negotiated DTO capacity, timestamp and
+  reserved PID range. Pack whole scalars, without guessing alignment or
+  splitting values. The number of signals has [no limit of its
+  own](#as-many-signals-as-the-ecu-takes-2026-12-29).
 - Submit FREE_DAQ, ALLOC_DAQ, ALLOC_ODT, every ALLOC_ODT_ENTRY, then
   SET_DAQ_PTR and WRITE_DAQ for each entry, then SET_DAQ_LIST_MODE.
   Each step is advanced explicitly by the owner through the existing
   CanHost scheduler, dispatch, adapter confirmation, ECU response and
   timeout lifecycle. An unsolicited DTO never advances the transaction.
-  Any negative configuration response or uncertain delivery requires
-  recovery; no automatic retry, implicit stop or rollback.
+  Any other negative configuration response than [a refused
+  allocation](#as-many-signals-as-the-ecu-takes-2026-12-29), and uncertain
+  delivery, requires recovery; no automatic retry, implicit stop or rollback.
 - When an earlier session of the same measurement and route ended without a
   disconnect (disturbance, Stop all, timeout), the ECU may still send its
   lists. The next requested session first sends CONNECT and DISCONNECT to end
@@ -105,7 +107,7 @@ optional `extension`. Without address and length, the plan takes them from the
 ELF it is made from (`automatic_epk`,
 [rules](../requirements/xcp-project-storage-contract.md#values-that-follow-the-firmware-2026-12-29-dev-dec-145)).
 
-The read-only address map accepts up to eight ranges (for example DSPR of
+The read-only address map accepts up to 64 ranges (for example DSPR of
 several cores and LMU). An empty ECU start means identity mapping, and lengths
 accept decimal or `0x` hex.
 
@@ -146,9 +148,44 @@ for symbols resolved in their defining compilation unit. With the image above
 623 137 templates / 95.5 M logical entries in under 75 s and reloads from the
 SSD cache.
 
+## As many signals as the ECU takes (2026-12-29)
+
+[DEV-DEC-155](DECISIONS.md): Studio has no fixed number of signals or rates of
+its own. Only the protocol, the ECU and the bus limit a measurement.
+
+- **Packets.** With absolute identification XCP can name 252 packets (PID
+  `0x00`–`0xFB`), over all lists. A list puts its largest signals first, each
+  into the first packet with room. Values of 1, 2 and 4 bytes so fill the 7
+  data bytes of Classic CAN.
+- **Room.** `PreparedDaq::fit` reduces the lists to what fits: the packet
+  identifiers, the entry sizes the ECU reported and what it refused before. The
+  slowest list gives up its signals first; an event without a known period
+  counts as slowest.
+- **Refused allocation.** If the ECU answers `ALLOC_DAQ`, `ALLOC_ODT` or
+  `ALLOC_ODT_ENTRY` with `ERR_MEMORY_OVERFLOW` or `ERR_OUT_OF_RANGE`, the
+  session notes how much was accepted and begins again with `FREE_DAQ`. Every
+  attempt asks for less, so the attempts end. Any other refusal ends the session
+  as before.
+- **The rest is polled.** Signals without room are read one after the other with
+  SHORT_UPLOAD, like signals without a rate. The recorded decode context names
+  them, so a replay has their values too. The state of the ECU says how many
+  there are.
+- **Values of 8 bytes** (`double`, 64-bit integers) fit neither into a packet nor
+  into an answer of Classic CAN. They are left out with this reason; the others
+  are measured.
+
+Bounds that remain protect memory, not the measurement: 256 signals per plot or
+value display, 1024 different shown signals, 4096 values added in one step and
+64 address ranges, 256 named rates and 65,536 signals with their own rate per ECU
+file.
+
+Evidence: unit tests of packing, trimming and refused allocations
+(`dynamic_daq.rs`); the whole path against the simulated ECU with DAQ memory for
+one packet and for none, live and replayed (`virtual_xcp.rs`).
+
 ## Remaining scope
 
 Shared sample publication, persisted per-ECU project configuration
-including maps, A2L-based EPK import, multi-list, event name upload, physical ECU
+including maps, A2L-based EPK import, event name upload, physical ECU
 qualification, synchronized clock and common recording/Graphics/Numeric
 subscriptions remain open. No requirement promoted.

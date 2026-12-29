@@ -365,6 +365,8 @@ pub struct Session {
     daq_events: Vec<dynamic_daq::EventInfo>,
     daq_status: Option<Status>,
     dynamic_daq: Option<dynamic_daq::Transaction>,
+    /// What the connected ECU accepted at most.
+    daq_room: dynamic_daq::Room,
     transport_max_cto: u8,
     transport_max_dto: u16,
     padding: Padding,
@@ -390,6 +392,7 @@ impl Session {
             daq_events: Vec::new(),
             daq_status: None,
             dynamic_daq: None,
+            daq_room: dynamic_daq::Room::default(),
             transport_max_cto: max_cto,
             transport_max_dto: max_dto,
             padding,
@@ -509,6 +512,26 @@ impl Session {
         .map_err(Error::DynamicDaq)?;
         self.dynamic_daq = Some(plan);
         self.continue_dynamic_daq()
+    }
+
+    /// The part of `lists` that this ECU can measure by DAQ.
+    fn fit_dynamic_daq(
+        &self,
+        lists: &[dynamic_daq::ListRequest],
+        targets: &[dynamic_daq::Target],
+    ) -> Result<dynamic_daq::Fitted, Error> {
+        dynamic_daq::fit(
+            self.connection()?,
+            self.daq_processor
+                .ok_or(Error::DaqConfigurationUnverified)?,
+            self.daq_resolution
+                .ok_or(Error::DaqConfigurationUnverified)?,
+            &self.daq_events,
+            lists,
+            targets,
+            self.daq_room,
+        )
+        .map_err(Error::DynamicDaq)
     }
 
     fn continue_dynamic_daq(&mut self) -> Result<Command, Error> {
@@ -731,6 +754,7 @@ impl Session {
                         self.daq_resolution = None;
                         self.daq_events.clear();
                         self.dynamic_daq = None;
+                        self.daq_room = dynamic_daq::Room::default();
                     }
                     Response::Disconnected => {
                         self.state = State::Disconnected;
@@ -771,6 +795,17 @@ impl Session {
                             if let Some((index, _)) = plan.list(*list) {
                                 plan.running[index] = false;
                             }
+                        }
+                    }
+                    // Nothing runs yet: a smaller configuration can follow,
+                    // which begins with FREE_DAQ again.
+                    Response::Rejected {
+                        command: CommandKind::Daq(daq::Control::Configure(step)),
+                        code,
+                        ..
+                    } if step.too_much(*code) => {
+                        if let Some(plan) = self.dynamic_daq.take() {
+                            self.daq_room = plan.room_left(self.daq_room);
                         }
                     }
                     Response::Rejected {

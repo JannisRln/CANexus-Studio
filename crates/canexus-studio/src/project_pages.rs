@@ -363,11 +363,11 @@ mod reveal;
 mod xcp;
 use placement::{NewPage, PageTemplate, Placement};
 pub(crate) use xcp::{
-    calibration, conversion_dialog, from_a2l, is_unreadable, limits, parameter_sets,
-    release_idle_indices, searchable_ecus, set_graphics_targets, set_input_values,
+    calibration, conversion_dialog, from_a2l, limits, measurement_lists, not_measured,
+    parameter_sets, release_idle_indices, searchable_ecus, set_graphics_targets, set_input_values,
     set_measured_signals, take_graphics_additions, take_setup_request, take_signal_removals,
     ArrayInput, EcuMeasurements, EcuRoutes, EcuSetup, InputValue, MeasureInputs, MeasureRequest,
-    Routes, ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
+    MeasuredBy, Routes, ShownArray, SignalPlace, VariableSearch, MAX_VARIABLE_RESULTS,
 };
 use xcp::{ArrayView, XcpView};
 
@@ -2978,6 +2978,11 @@ impl ProjectPages {
                     title: widget.title.clone(),
                     page: Some(page.name.clone()),
                     panel: None,
+                    by: if widget.kind == "builtin.xcp.calibration" {
+                        MeasuredBy::Function
+                    } else {
+                        MeasuredBy::Display
+                    },
                 };
                 Some((place, preferences))
             })
@@ -3033,6 +3038,7 @@ impl ProjectPages {
                     page: Some(page.name.clone()),
                     // The signal list cannot remove an input.
                     panel: None,
+                    by: MeasuredBy::Function,
                 };
                 match open.get(widget.id.as_str()) {
                     Some(Binding {

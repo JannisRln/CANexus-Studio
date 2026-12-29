@@ -313,7 +313,15 @@ impl Chooser {
                     None => "There is no current ECU value any more.".to_owned(),
                 };
                 let title = format!("Update “{}”?", known.name);
-                let answer = confirm(ui, id, &title, &text, "Update set", false, values.is_some());
+                let answer = confirm(
+                    ui.ctx(),
+                    id,
+                    &title,
+                    &text,
+                    "Update set",
+                    false,
+                    values.is_some(),
+                );
                 match (answer, values) {
                     (None, _) => return Some(Dialog::Update(set)),
                     (Some(true), Some(values)) => parameter_sets::request(Request::Update {
@@ -332,7 +340,7 @@ impl Chooser {
                     "The set ({}) is removed from the project. The ECU keeps its values.",
                     content(&known)
                 );
-                match confirm(ui, id, &title, &text, "Delete set", true, true) {
+                match confirm(ui.ctx(), id, &title, &text, "Delete set", true, true) {
                     None => return Some(Dialog::Delete(set)),
                     Some(true) => {
                         self.memory.chosen = None;
@@ -766,8 +774,8 @@ pub(crate) fn safe_button(ui: &mut egui::Ui, label: &str) -> bool {
 }
 
 /// Asks before a change; `None` while the dialog stays open.
-fn confirm(
-    ui: &egui::Ui,
+pub(crate) fn confirm(
+    ctx: &egui::Context,
     id: egui::Id,
     title: &str,
     text: &str,
@@ -776,7 +784,7 @@ fn confirm(
     possible: bool,
 ) -> Option<bool> {
     let mut answer = None;
-    let modal = ds::dialog(ui.ctx(), id, title, |ui| {
+    let modal = ds::dialog(ctx, id, title, |ui| {
         ui.set_max_width(420.0);
         ui.label(text);
         ui.weak("Save Project applies the change to the project folder.");

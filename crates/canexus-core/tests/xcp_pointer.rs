@@ -144,6 +144,7 @@ impl Bench {
                 max_cto,
                 max_dto: 8,
                 event_periods_ms: &[10],
+                max_odts: 252,
             },
             vec![SimRegion {
                 extension,

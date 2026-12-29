@@ -61,8 +61,8 @@ use canexus_firmware_debug::types::BitSlice;
 pub const CONTEXT_VERSION: u32 = 4;
 /// Most contexts kept for one recording.
 pub const MAX_CONTEXTS: usize = 256;
-/// Most entries over all ODTs of one context.
-pub const MAX_ENTRIES: usize = 4096;
+/// Most entries over all ODTs of one context, and most polled signals.
+pub const MAX_ENTRIES: usize = 65_536;
 /// Most address changes of one context. A pointer that changes with every
 /// check reaches it after about five hours.
 pub const MAX_ADDRESS_CHANGES: usize = 200_000;
@@ -71,8 +71,8 @@ pub const MAX_PENDING_SAMPLES: usize = 4096;
 /// Room for the texts of one context, so that [`MAX_CONTEXTS`] fit the file.
 const MAX_LABEL_BYTES: usize = 16 * 1024;
 const MAX_ODTS: usize = 0xfc;
-/// Most DAQ lists of one acquisition.
-pub const MAX_LISTS: usize = 8;
+/// Most DAQ lists of one acquisition: each has a packet of its own.
+pub const MAX_LISTS: usize = MAX_ODTS;
 const MAX_IDENTITY_HEX: usize = 128;
 
 /// Byte order of a recorded field or timestamp.
@@ -622,6 +622,7 @@ impl XcpDaqDecodeContext {
                         label: label.text.clone(),
                     })
                     .collect(),
+                meaning: None,
             });
         }
         if let Some(timestamp) = self.timestamp {
@@ -643,11 +644,44 @@ impl XcpDaqDecodeContext {
                 return Err(ContextError::Identity);
             }
         }
-        let polls = self
+        let polls: Vec<_> = self
             .polls
             .iter()
             .map(|poll| Ok((poll.entry.entry(&self.tables)?, poll.address)))
             .collect::<Result<_, _>>()?;
+        let lists: Vec<PreparedList> = self
+            .lists
+            .iter()
+            .map(|list| {
+                Ok(PreparedList {
+                    list: list.list,
+                    event: list.event,
+                    first_pid: list.first_pid,
+                    timestamped: list.timestamped,
+                    odts: list
+                        .odts
+                        .iter()
+                        .map(|odt| odt.iter().map(|entry| entry.entry(&self.tables)).collect())
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        // A list change during the recording does not begin new series.
+        let listed = lists.iter().flat_map(|list| list.odts.iter().flatten());
+        let entries: HashMap<u64, &daq::Entry> = listed
+            .chain(polls.iter().map(|(entry, _)| entry))
+            .map(|entry| (entry.signal, entry))
+            .collect();
+        let descriptors: Vec<_> = (1..)
+            .zip(descriptors)
+            .map(|(signal, descriptor)| match entries.get(&signal) {
+                Some(entry) => {
+                    let basis = (&self.build_identity, &entry.codec, &entry.conversion);
+                    descriptor.meaning_from(&basis)
+                }
+                None => descriptor,
+            })
+            .collect();
         // The latest entry wins, so the first change of a signal remains.
         let displaced: HashMap<_, _> = self
             .changes
@@ -682,23 +716,7 @@ impl XcpDaqDecodeContext {
             polls,
             displaced,
             timestamp: self.timestamp,
-            lists: self
-                .lists
-                .iter()
-                .map(|list| {
-                    Ok(PreparedList {
-                        list: list.list,
-                        event: list.event,
-                        first_pid: list.first_pid,
-                        timestamped: list.timestamped,
-                        odts: list
-                            .odts
-                            .iter()
-                            .map(|odt| odt.iter().map(|entry| entry.entry(&self.tables)).collect())
-                            .collect::<Result<_, _>>()?,
-                    })
-                })
-                .collect::<Result<_, _>>()?,
+            lists,
             acquisition: Arc::new(XcpAcquisition::new(
                 NEXT.fetch_add(1, Ordering::Relaxed),
                 descriptors.into(),

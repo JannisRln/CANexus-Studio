@@ -32,7 +32,7 @@ First increment of DBC import -> decoding -> signal store -> plot in the egui de
 
 ## Favorites and recently used signals (2026-12-29)
 
-REQ-SIG-004 (favorites), REQ-SIG-012; [DEV-DEC-155](DECISIONS.md). The star of a signal makes it a favorite.
+REQ-SIG-004 (favorites), REQ-SIG-012; [DEV-DEC-157](DECISIONS.md). The star of a signal makes it a favorite.
 
 - The star is in the Signal Explorer (DBC, CANopen, computed signals and ECU variables that are measured) and in every **+ Signal** list, there also for all variables of an ECU.
 - The Signal Explorer lists the favorites above everything else, with their values. The search applies to them too. They can be shown and dragged like any other signal.

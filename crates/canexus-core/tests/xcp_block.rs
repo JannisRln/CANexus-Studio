@@ -97,6 +97,7 @@ fn online() -> (Session, SimEcu) {
             max_cto: 8,
             max_dto: 8,
             event_periods_ms: &[10],
+            max_odts: 252,
         },
         vec![SimRegion {
             extension: 0,

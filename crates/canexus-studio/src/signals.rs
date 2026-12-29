@@ -774,7 +774,7 @@ impl ProjectGraphics {
         if !bindings.contains(binding) {
             bindings.push(binding.clone());
         }
-        if bindings.len() > MAX_SELECTED || keys.len() > MAX_SELECTED {
+        if bindings.len() > MAX_SELECTED || keys.len() > MAX_OBJECTS {
             return Err("Signal binding or shared decoder limit reached.");
         }
         Ok(bindings)
@@ -2684,7 +2684,7 @@ impl SignalWorkspace {
             }
         }
         if bindings.len() > MAX_SELECTED {
-            return Err("A plot or value display holds at most 32 signals.");
+            return Err("A plot or value display holds at most 256 signals.");
         }
         Ok(bindings)
     }
@@ -4397,6 +4397,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                     raw: 2,
                     label: "READY".into(),
                 }],
+                meaning: None,
             }]),
         ));
         acquisition.activate();
@@ -4603,6 +4604,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
                     raw: 2,
                     label: "Ready to start".into(),
                 }],
+                meaning: None,
             }]),
         ));
         changed.activate();

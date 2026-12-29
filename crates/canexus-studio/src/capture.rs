@@ -898,9 +898,13 @@ impl Capture {
         let worker_scripts = Arc::clone(&scripts);
         let (service_link, service_ends) = service_channel();
         tap.reset_epoch();
+        #[cfg(test)]
+        let daq_room = crate::virtual_xcp::DAQ_ROOM.get();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
             .spawn(move || {
+                #[cfg(test)]
+                crate::virtual_xcp::DAQ_ROOM.set(daq_room);
                 let tx = TxPort {
                     commands: &tx_receiver,
                     status: &worker_status,

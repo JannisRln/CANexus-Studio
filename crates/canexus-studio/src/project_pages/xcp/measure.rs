@@ -14,7 +14,7 @@
 //! gate, route, capture evidence and plan.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -38,7 +38,9 @@ use eframe::egui;
 use super::{
     artifact_index, blocks, calibration,
     dynamic::{self, Build},
-    limits, parameter_sets, routes, signal_list, Selection, MAX_SELECTIONS,
+    limits, parameter_sets, routes, signal_list,
+    signal_list::NotMeasured,
+    Selection,
 };
 use crate::{
     capture::TxLink,
@@ -136,16 +138,16 @@ impl Blocker {
     }
 }
 
-/// Variables that a plan preparation found outside the readable address
-/// ranges. They are left out, so one of them does not stop the others.
+/// Variables that a plan preparation found impossible to measure. They are
+/// left out, so one of them does not stop the others.
 #[derive(Debug, Default)]
-struct Unreadable {
+struct LeftOut {
     /// Firmware and ranges the finding is valid for.
     basis: Option<(FileRevision, dynamic::Memory)>,
-    variables: Vec<Selection>,
+    variables: HashMap<Selection, NotMeasured>,
 }
 
-impl Unreadable {
+impl LeftOut {
     /// Forgets the finding when the firmware or the ranges changed.
     fn check(&mut self, revision: FileRevision, memory: &dynamic::Memory) {
         let current = self
@@ -158,21 +160,21 @@ impl Unreadable {
         }
     }
 
-    fn add(&mut self, variables: Vec<Selection>) {
+    fn add(&mut self, reason: NotMeasured, variables: Vec<Selection>) {
         for variable in variables {
-            if !self.variables.contains(&variable) {
-                self.variables.push(variable);
-            }
+            self.variables.entry(variable).or_insert(reason);
         }
     }
 
-    fn contains(&self, key: &XcpSignalKey) -> bool {
-        !self.variables.is_empty()
-            && Selection::from_key(
-                key.symbol().clone(),
-                key.ecu().map(|ecu| ecu.as_str().to_owned()),
-            )
-            .is_some_and(|variable| self.variables.contains(&variable))
+    fn reason(&self, key: &XcpSignalKey) -> Option<NotMeasured> {
+        if self.variables.is_empty() {
+            return None;
+        }
+        let variable = Selection::from_key(
+            key.symbol().clone(),
+            key.ecu().map(|ecu| ecu.as_str().to_owned()),
+        )?;
+        self.variables.get(&variable).copied()
     }
 }
 
@@ -199,9 +201,12 @@ struct Ecu {
     /// Signals behind pointers of the running session that have no value or
     /// are polled instead of measured by DAQ.
     pointers: PointerNotes,
-    unreadable: Unreadable,
-    /// Names of the shown variables that are left out as unreadable.
-    left_out: Vec<String>,
+    left_out: LeftOut,
+    /// The shown variables that are left out, by reason and name.
+    missing: Vec<(NotMeasured, String)>,
+    /// Signals with a rate that the running session polls, because the ECU
+    /// has no DAQ memory left for them.
+    without_room: usize,
     /// `view` as a sentence.
     text: String,
     /// Last evaluation, for the status bar and details.
@@ -245,8 +250,8 @@ enum View {
         changed: bool,
         /// No identity check is configured for this ECU.
         unverified: bool,
-        /// Shown variables outside the readable address ranges.
-        unreadable: usize,
+        /// Shown variables that have no value.
+        missing: usize,
     },
     Waiting(String),
     Failed(String),
@@ -261,8 +266,8 @@ pub(crate) struct EcuMeasurements {
     /// Definitions of the last update, in identity order.
     definitions: Vec<EcuDefinition>,
     request: Option<Request>,
-    /// XCP signals shown in the last update, for the ECU setup.
-    shown: Vec<XcpSignalKey>,
+    /// XCP signals measured in the last update, for the ECU setup.
+    measured: Vec<XcpSignalKey>,
 }
 
 /// An array shown in an XCP Array widget.
@@ -272,8 +277,8 @@ pub(crate) struct ShownArray(pub(super) Selection);
 /// Inputs of one update.
 pub(crate) struct Inputs<'a> {
     pub(crate) project: &'a ProjectUi,
-    /// XCP signals shown in the project's plots and value displays.
-    pub(crate) shown: Vec<XcpSignalKey>,
+    /// XCP signals to measure, and those the user switched off.
+    pub(crate) signals: signal_list::Signals,
     /// Arrays shown in the project's XCP Array widgets.
     pub(crate) blocks: Vec<ShownArray>,
     pub(crate) tx: Option<&'a TxLink>,
@@ -321,7 +326,7 @@ fn assess(
     shown: &[XcpSignalKey],
     arrays: &[ShownArray],
     generation: u64,
-    unreadable: &mut Unreadable,
+    left_out: &mut LeftOut,
 ) -> Result<Ready, Blocker> {
     let setup = |text: &str| Blocker::Setup(text.to_owned());
     let opened = project
@@ -371,23 +376,17 @@ fn assess(
             Blocker::NoSignals
         });
     }
-    if signals.len() > MAX_SELECTIONS {
-        return Err(setup(&format!(
-            "{} signals are shown; dynamic DAQ measures at most {MAX_SELECTIONS} per ECU.",
-            signals.len()
-        )));
-    }
     let index = artifact_index(opened, &artifact)
         .ok_or_else(|| setup(&format!("Firmware {artifact} is missing.")))?;
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
     let memory = dynamic::ecu_memory(&definition.daq.ranges).map_err(setup)?;
-    unreadable.check(revision, &memory);
-    signals.retain(|key| !unreadable.contains(key));
+    left_out.check(revision, &memory);
+    signals.retain(|key| left_out.reason(key).is_none());
     if signals.is_empty() && blocks.is_empty() {
         return Err(setup(
-            "The shown variables are outside the RAM of the firmware, or outside the address ranges entered in the ECU setup. Enter their range there.",
+            "None of the shown variables can be measured: they are outside the RAM of the firmware or the address ranges entered in the ECU setup, or larger than an XCP packet.",
         ));
     }
     // One DAQ list per rate (event channel); signals without a rate of their
@@ -401,16 +400,6 @@ fn assess(
         .iter()
         .map(|key| limits::meaning_of_path(&definition.id, key.name()))
         .collect();
-    let mut distinct: Vec<u16> = events.iter().copied().flatten().collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    if distinct.len() > canexus_core::xcp::dynamic_daq::MAX_LISTS {
-        return Err(setup(&format!(
-            "The shown signals use {} rates; dynamic DAQ supports at most {} per ECU.",
-            distinct.len(),
-            canexus_core::xcp::dynamic_daq::MAX_LISTS
-        )));
-    }
     let mut epk_extension = None;
     let identity = match definition.identity {
         IdentityContract::Epk {
@@ -433,8 +422,8 @@ fn assess(
             ))
         }
     };
-    let mode = match distinct.first() {
-        Some(&event) => Mode::Daq(ListSpec {
+    let mode = match events.iter().copied().flatten().min() {
+        Some(event) => Mode::Daq(ListSpec {
             list: 0,
             event,
             prescaler: definition.daq.prescaler,
@@ -480,11 +469,10 @@ fn assess(
 }
 
 impl EcuMeasurements {
-    /// Qualified paths of the signals of `ecu` shown in plots and value
-    /// displays, sorted and unique.
-    pub(crate) fn shown_paths(&self, ecu: &str) -> Vec<String> {
+    /// Qualified paths of the measured signals of `ecu`, sorted and unique.
+    pub(crate) fn measured_paths(&self, ecu: &str) -> Vec<String> {
         let mut paths: Vec<String> = self
-            .shown
+            .measured
             .iter()
             .filter(|key| key.ecu().map(|key| key.as_str()) == Some(ecu))
             .map(|key| key.name().to_owned())
@@ -522,33 +510,39 @@ impl EcuMeasurements {
         parameter_sets::update(inputs.project);
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
-        self.shown.clone_from(&inputs.shown);
+        self.measured.clone_from(&inputs.signals.measured);
         if let Some(ecu) = signal_list::take_test_request().and_then(|id| self.ecus.get_mut(&id)) {
             ecu.test = Test::Requested;
         }
         let now = Instant::now();
-        let mut unreadable = Vec::new();
+        let mut not_measured: HashMap<_, _> = inputs
+            .signals
+            .unlisted
+            .iter()
+            .map(|key| (key.clone(), NotMeasured::NotListed))
+            .collect();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
-            ecu.left_out.clear();
-            for key in &inputs.shown {
-                if ecu.unreadable.contains(key) {
-                    ecu.left_out.push(key.name().to_owned());
-                    unreadable.push(key.clone());
+            ecu.missing.clear();
+            for key in &inputs.signals.measured {
+                if let Some(reason) = ecu.left_out.reason(key) {
+                    ecu.missing.push((reason, key.name().to_owned()));
+                    not_measured.insert(key.clone(), reason);
                 }
             }
-            ecu.left_out.sort();
-            ecu.left_out.dedup();
+            ecu.missing.sort();
+            ecu.missing.dedup();
             ecu.view = Self::step(ecu, definition, &inputs, ctx, now);
             let running = inputs
                 .tx
                 .filter(|_| matches!(ecu.view, View::Measuring { .. }))
                 .map(|link| link.probe_status().1);
             ecu.refused = running.as_ref().map_or(0, |status| status.refused);
+            ecu.without_room = running.as_ref().map_or(0, |status| status.without_room);
             ecu.pointers = running.map_or_else(Default::default, |status| status.pointers);
             ecu.text = view_text(definition, ecu);
         }
-        signal_list::set_unreadable(unreadable);
+        signal_list::set_not_measured(not_measured);
         self.sync_writes(ctx, inputs.tx);
         signal_list::set_states(
             inputs.tx.is_some() && inputs.generation != 0,
@@ -752,10 +746,10 @@ impl EcuMeasurements {
         let ready = assess(
             definition,
             inputs.project,
-            &inputs.shown,
+            &inputs.signals.measured,
             &inputs.blocks,
             inputs.generation,
-            &mut ecu.unreadable,
+            &mut ecu.left_out,
         )
         .map_err(
             |blocker| match blocker {
@@ -818,7 +812,7 @@ impl EcuMeasurements {
                         packets: *packets,
                         changed,
                         unverified: definition.identity == xcp_ecu::IdentityContract::None,
-                        unreadable: ecu.left_out.len()
+                        missing: ecu.missing.len()
                             + ecu
                                 .pointers
                                 .iter()
@@ -906,9 +900,9 @@ impl EcuMeasurements {
                 ctx.request_repaint_after(Duration::from_millis(100));
                 return View::Preparing;
             }
-            Build::Unreadable(variables) => {
+            Build::LeftOut(reason, variables) => {
                 // Measure the others: the next frame builds without these.
-                ecu.unreadable.add(variables);
+                ecu.left_out.add(reason, variables);
                 ctx.request_repaint();
                 return View::Preparing;
             }
@@ -1033,7 +1027,9 @@ impl EcuMeasurements {
                     View::Blocked(blocker) => Some(blocker.text()),
                     View::Failed(text) => Some(text.as_str()),
                     View::Waiting(_) => ecu.note.as_deref(),
-                    View::Measuring { .. } if !ecu.left_out.is_empty() => Some(ecu.text.as_str()),
+                    View::Measuring { .. } if !ecu.missing.is_empty() || ecu.without_room > 0 => {
+                        Some(ecu.text.as_str())
+                    }
                     _ => None,
                 };
                 response.response.on_hover_text(reason.map_or_else(
@@ -1147,13 +1143,13 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
         View::Measuring {
             signals,
             arrays,
-            unreadable: 1..,
+            missing: 1..,
             ..
         } => (
             StatusKind::Warning,
             ToolbarIcon::Pulse,
             format!(
-                "{id} · DAQ {} · some not readable",
+                "{id} · DAQ {} · some not measured",
                 content(*signals, *arrays)
             ),
         ),
@@ -1185,7 +1181,7 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
 /// Current state of one ECU in a sentence.
 fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
     match &ecu.view {
-        View::Idle => "No signals of this ECU are shown.".to_owned(),
+        View::Idle => "No signals of this ECU are measured: show one in a plot or value display, or switch a measurement list on.".to_owned(),
         View::Blocked(blocker) => blocker.text().to_owned(),
         View::Startable(n) => format!("{n} ready to measure."),
         View::Preparing => "Checking the ELF and the address map…".to_owned(),
@@ -1196,7 +1192,7 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
             packets,
             changed,
             unverified,
-            unreadable: _,
+            missing: _,
         } => {
             let mut text = format!(
                 "Measuring {} · {packets} packets.",
@@ -1218,10 +1214,18 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
                     ecu.refused
                 ));
             }
-            if !ecu.left_out.is_empty() {
+            if ecu.without_room > 0 {
                 text.push_str(&format!(
-                    " Not measured, because outside the RAM of the firmware or the address ranges entered in the ECU setup: {}. Enter their range there.",
-                    ecu.left_out.join(", ")
+                    " The ECU has no DAQ memory left for {} of them: they are read one after the other instead of at their rate.",
+                    ecu.without_room
+                ));
+            }
+            for missing in ecu.missing.chunk_by(|a, b| a.0 == b.0) {
+                let names: Vec<_> = missing.iter().map(|(_, name)| name.as_str()).collect();
+                text.push_str(&format!(
+                    " Not measured: {}. Reason: {}",
+                    named(&names),
+                    missing[0].0.reason()
                 ));
             }
             text.push_str(&pointer_text(&ecu.pointers));
@@ -1233,6 +1237,17 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
         View::Waiting(text) | View::Failed(text) => text.clone(),
         View::OtherSession => "Another XCP session is running on this measurement.".to_owned(),
     }
+}
+
+/// The first names; a long list would hide everything else.
+fn named(names: &[impl AsRef<str>]) -> String {
+    const SHOWN: usize = 5;
+    let shown: Vec<_> = names.iter().take(SHOWN).map(AsRef::as_ref).collect();
+    let mut text = shown.join(", ");
+    if names.len() > SHOWN {
+        text += &format!(" and {} more", names.len() - SHOWN);
+    }
+    text
 }
 
 /// Signals behind pointers that are not measured as requested, and why.
@@ -1248,7 +1263,7 @@ fn pointer_text(notes: &[(String, PointerNote)]) -> String {
     if !missing.is_empty() {
         text += &format!(
             " No value now: {}. It is read as soon as the pointer is valid.",
-            missing.join(", ")
+            named(&missing)
         );
     }
     let polled: Vec<_> = notes
@@ -1259,7 +1274,7 @@ fn pointer_text(notes: &[(String, PointerNote)]) -> String {
     if !polled.is_empty() {
         text += &format!(
             " Read every 100 ms instead of by DAQ, because the pointer changed after the start: {}. Restart DAQ to measure at the selected rate.",
-            polled.join(", ")
+            named(&polled)
         );
     }
     text
@@ -1405,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_variables_are_left_out_until_the_ranges_change() {
+    fn variables_without_an_address_are_left_out_until_the_ranges_change() {
         use canexus_core::{
             can::CanId,
             xcp::{scalar::ElementMap, AddressGranularity},
@@ -1452,19 +1467,25 @@ mod tests {
             .unwrap()
         };
         let first = revision(b"first");
-        let mut unreadable = Unreadable::default();
-        unreadable.check(first, &range(0x1000));
-        unreadable.add(vec![variable("constant")]);
-        unreadable.add(vec![variable("constant"), variable("other")]);
-        assert_eq!(unreadable.variables.len(), 2);
-        unreadable.check(first, &range(0x1000));
-        assert!(unreadable.contains(&key("constant")));
-        assert!(!unreadable.contains(&key("speed")));
-        unreadable.check(first, &range(0x2000));
-        assert!(!unreadable.contains(&key("constant")), "new ranges");
-        unreadable.add(vec![variable("constant")]);
-        unreadable.check(revision(b"second build"), &range(0x2000));
-        assert!(!unreadable.contains(&key("constant")), "new firmware");
+        let mut left_out = LeftOut::default();
+        left_out.check(first, &range(0x1000));
+        left_out.add(NotMeasured::OutsideRanges, vec![variable("constant")]);
+        left_out.add(
+            NotMeasured::OutsideRanges,
+            vec![variable("constant"), variable("other")],
+        );
+        assert_eq!(left_out.variables.len(), 2);
+        left_out.check(first, &range(0x1000));
+        assert_eq!(
+            left_out.reason(&key("constant")),
+            Some(NotMeasured::OutsideRanges)
+        );
+        assert!(left_out.reason(&key("speed")).is_none());
+        left_out.check(first, &range(0x2000));
+        assert!(left_out.reason(&key("constant")).is_none(), "new ranges");
+        left_out.add(NotMeasured::OutsideRanges, vec![variable("constant")]);
+        left_out.check(revision(b"second build"), &range(0x2000));
+        assert!(left_out.reason(&key("constant")).is_none(), "new firmware");
     }
 
     #[test]
@@ -1491,7 +1512,7 @@ mod tests {
                 packets: 1,
                 changed: false,
                 unverified: false,
-                unreadable: 0,
+                missing: 0,
             },
         );
         assert_eq!(kind, StatusKind::Success);
@@ -1504,7 +1525,7 @@ mod tests {
                 packets: 1,
                 changed: false,
                 unverified: true,
-                unreadable: 0,
+                missing: 0,
             },
         );
         assert_eq!(
@@ -1515,5 +1536,7 @@ mod tests {
         assert!(text.ends_with("identity unchecked"));
         assert_eq!(content(1, 2), "1 signal, 2 arrays");
         assert_eq!(content(0, 1), "1 array");
+        assert_eq!(named(&["a", "b"]), "a, b");
+        assert_eq!(named(&["x"; 9]), "x, x, x, x, x and 4 more");
     }
 }

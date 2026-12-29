@@ -1,6 +1,6 @@
 //! Native Explorer and explicit resolution workflow. All view state is local.
 use super::{
-    components, design_system, egui,
+    components, design_system, egui, measurement_lists,
     resolution::{Binding, Evidence},
     signal_list::{self, Measured},
     symbol_index::{is_behind, Access, Candidate, Page, Row, Values, View, MAX_ENTRIES},
@@ -21,8 +21,8 @@ pub(super) use scroll::Go;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    Widget(usize, Selection),
-    Shared(Binding),
+    Widget(usize, Box<Selection>),
+    Shared(Box<Binding>),
 }
 impl Target {
     fn path(&self) -> String {
@@ -322,7 +322,7 @@ impl Explorer {
             let status = index.validate(s);
             count += usize::from(status.is_ok());
             if status.is_err() || self.show_all {
-                issues.push((Target::Widget(i, s.clone()), status.err()))
+                issues.push((Target::Widget(i, Box::new(s.clone())), status.err()))
             }
         }
         let mut total = selected.len();
@@ -379,7 +379,7 @@ impl Explorer {
                             } else {
                                 let (id, problem) = &shared[i - issues.len()];
                                 item = (
-                                    Target::Shared(index.owners.bindings[*id].clone()),
+                                    Target::Shared(Box::new(index.owners.bindings[*id].clone())),
                                     problem.clone(),
                                 );
                                 &item
@@ -560,22 +560,9 @@ impl XcpView {
         &self,
         page: &Page,
         explorer: &mut Explorer,
-        measuring: &Measuring,
         project: &ProjectUi,
     ) -> Result<Vec<crate::plot::SignalBinding>, String> {
         let values = explorer.focused_values(page).map_err(Clone::clone)?;
-        let new = values
-            .rows
-            .iter()
-            .filter_map(|&id| page.index.row(id)?.selection)
-            .filter(|selection| measuring.signal(selection).is_none())
-            .count();
-        let measured = measuring.signals.len();
-        if measured + new > MAX_SELECTIONS {
-            return Err(format!(
-                "{new} more values do not fit: an ECU measures at most {MAX_SELECTIONS} signals and {measured} are shown already. Remove some under Measured, or choose fewer."
-            ));
-        }
         self.plot_bindings(page, &values.rows, project)
     }
 
@@ -620,7 +607,7 @@ impl XcpView {
         let selection = chosen(page, id)?;
         match target {
             Target::Widget(i, before) => {
-                if self.selected.get(*i) != Some(before) {
+                if self.selected.get(*i) != Some(before.as_ref()) {
                     return Err("Binding changed. Inspect again.".into());
                 }
                 if before.ecu.is_some() && before.ecu != selection.ecu {
@@ -638,7 +625,7 @@ impl XcpView {
                 }
                 self.selected[*i] = selection;
                 if !self.valid() {
-                    self.selected[*i] = before.clone();
+                    self.selected[*i] = before.as_ref().clone();
                     return Err("Duplicate binding or configuration limit".into());
                 }
             }
@@ -707,11 +694,11 @@ impl XcpView {
             if ecu.is_some() {
                 for (on, label) in [
                     (false, "Browse".to_owned()),
-                    (true, format!("Measured ({})", measuring.signals.len())),
+                    (true, format!("Measured ({})", measuring.active())),
                 ] {
                     if components::page_tab(ui, explorer.measured == on, &label)
                         .on_hover_text(if on {
-                            "Signals of this ECU in plots and value displays, with their rates"
+                            "Measurement lists and measured signals of this ECU, with their rates"
                         } else {
                             "Find variables of the firmware and choose what to measure"
                         })
@@ -764,7 +751,7 @@ impl XcpView {
         }
         if explorer.measured {
             if let Some(ecu) = &ecu {
-                if let Some(problem) = signal_list::show(ui, project, ecu) {
+                if let Some(problem) = signal_list::show(ui, project, ecu, state.page.as_ref()) {
                     explorer.notice = Some(problem);
                 }
             }
@@ -938,7 +925,7 @@ impl XcpView {
                 }
                 if let Some((id, panel)) = actions.add {
                     explorer.pick(id);
-                    match self.focused_bindings(page, explorer, &measuring, project) {
+                    match self.focused_bindings(page, explorer, project) {
                         // The rate in the list shows the result.
                         Ok(bindings) => {
                             super::GRAPHICS_ADD
@@ -949,6 +936,31 @@ impl XcpView {
                         Err(e) => explorer.notice = Some(e),
                     }
                 }
+                if let Some((id, list)) = actions.list {
+                    explorer.pick(id);
+                    let variables = explorer
+                        .focused_values(page)
+                        .map_err(Clone::clone)
+                        .and_then(|values| {
+                            let rows = values.rows.iter();
+                            rows.map(|&id| Ok(chosen(page, id)?.key())).collect()
+                        });
+                    explorer.notice = None;
+                    match (variables, list, &ecu) {
+                        (Ok(variables), Some(id), _) => {
+                            measurement_lists::request(measurement_lists::Request::Add {
+                                id,
+                                variables,
+                            })
+                        }
+                        (Ok(variables), None, Some(ecu)) => {
+                            measurement_lists::new_list(ecu, variables);
+                        }
+                        (Err(problem), ..) => explorer.notice = Some(problem),
+                        (Ok(_), None, None) => {}
+                    }
+                    ui.ctx().request_repaint();
+                }
                 if let Some((path, event)) = actions.rate {
                     if let Some(ecu) = &ecu {
                         explorer.notice =
@@ -957,7 +969,7 @@ impl XcpView {
                 }
                 if let Some(id) = actions.drag {
                     explorer.pick(id);
-                    match self.focused_bindings(page, explorer, &measuring, project) {
+                    match self.focused_bindings(page, explorer, project) {
                         Ok(bindings) => {
                             explorer.notice = None;
                             egui::DragAndDrop::set_payload(
@@ -1026,6 +1038,8 @@ struct Actions {
     drag: Option<usize>,
     reveal: Option<usize>,
     choose: Option<String>,
+    /// Row to add to a measurement list, a new one if there is no ID.
+    list: Option<(usize, Option<String>)>,
     refresh: bool,
     /// The list needs entries that are not loaded.
     load: bool,
@@ -1038,7 +1052,7 @@ struct Actions {
 /// What is measured on the ECU, for the rows of the browser.
 struct Measuring {
     ecu: Option<String>,
-    signals: Vec<Measured>,
+    signals: Vec<std::rc::Rc<Measured>>,
     /// Rates including unsaved changes.
     daq: canexus_project::xcp_ecu::DaqSettings,
 }
@@ -1055,7 +1069,11 @@ impl Measuring {
         }
     }
 
-    /// The measured signal of a variable, if any widget shows it.
+    fn active(&self) -> usize {
+        self.signals.iter().filter(|signal| signal.active).count()
+    }
+
+    /// The signal of a variable, if a widget or an active list has it.
     fn signal(&self, selection: &Selection) -> Option<&Measured> {
         if self.signals.is_empty() {
             return None;
@@ -1064,6 +1082,7 @@ impl Measuring {
         self.signals
             .iter()
             .find(|signal| *signal.key.symbol() == key)
+            .map(|signal| &**signal)
     }
 }
 
@@ -1149,7 +1168,7 @@ fn drag_note(ui: &mut egui::Ui) {
         components::status(
             ui,
             StatusKind::Info,
-            "Add a plot or value display to this page to measure variables.",
+            "Add a plot or value display to this page, or add variables to a measurement list with Add to.",
         );
     } else {
         ui.add(
@@ -1163,11 +1182,11 @@ fn drag_note(ui: &mut egui::Ui) {
     }
 }
 
-/// Keyboard alternative to dragging: the plots and value displays to add a
-/// row to.
-fn add_menu(ui: &mut egui::Ui, id: usize, enabled: bool, actions: &mut Actions) {
+/// Keyboard alternative to dragging: the plots, value displays and
+/// measurement lists to add a row to.
+fn add_menu(ui: &mut egui::Ui, ecu: Option<&str>, id: usize, enabled: bool, actions: &mut Actions) {
     super::GRAPHICS.with_borrow(|targets| {
-        ui.add_enabled_ui(enabled && !targets.is_empty(), |ui| {
+        ui.add_enabled_ui(enabled && (!targets.is_empty() || ecu.is_some()), |ui| {
             components::icon_menu(ui, ToolbarIcon::Add, "Add to", |ui| {
                 for (panel, title, kind) in targets {
                     let kind = match kind {
@@ -1178,6 +1197,14 @@ fn add_menu(ui: &mut egui::Ui, id: usize, enabled: bool, actions: &mut Actions) 
                     if ui.button(format!("{title} · {kind}")).clicked() {
                         actions.add = Some((id, *panel));
                         ui.close();
+                    }
+                }
+                if let Some(ecu) = ecu {
+                    if !targets.is_empty() {
+                        ui.separator();
+                    }
+                    if let Some(list) = measurement_lists::choose(ui, ecu, |_| false) {
+                        actions.list = Some((id, list));
                     }
                 }
             });
@@ -1500,7 +1527,12 @@ impl Explorer {
                         address(row),
                         c.hit.evidence,
                         signal.map_or_else(String::new, |signal| format!(
-                            "\nShown in {}",
+                            "\n{} {}",
+                            if signal.active {
+                                "Measured for"
+                            } else {
+                                "Not measured; shown in"
+                            },
                             signal.places_label()
                         ))
                     ));
@@ -1519,7 +1551,7 @@ impl Explorer {
                 }
                 response.context_menu(|ui| {
                     if self.target.is_none() && !description {
-                        add_menu(ui, id, true, actions);
+                        add_menu(ui, measuring.ecu.as_deref(), id, true, actions);
                     }
                     self.row_menu(ui, page, id, actions);
                 });
@@ -1696,7 +1728,7 @@ impl Explorer {
                         actions.drag = Some(id);
                     }
                 }
-                add_menu(ui, id, count > 0, actions);
+                add_menu(ui, self.view.ecu.as_deref(), id, count > 0, actions);
             }
             components::icon_menu(ui, ToolbarIcon::More, "More", |ui| {
                 self.row_menu(ui, page, id, actions);

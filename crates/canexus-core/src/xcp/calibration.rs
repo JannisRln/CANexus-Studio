@@ -22,6 +22,8 @@ pub use block::{BlockError, PreparedBlock, MAX_BLOCKS, MAX_BLOCK_ELEMENTS};
 pub use pointer::{PointerFault, Pointers, MAX_POINTERS};
 
 const MAX_MAPS: usize = 256;
+/// Bounds the memory of one plan, far above what a CAN bus can carry.
+const MAX_PREPARED: usize = 65_536;
 
 /// Explicit project/target mapping policy, independent of ECU protection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -352,13 +354,7 @@ impl PreparedDaq {
         for target in &self.targets {
             target.mapped.check_session(session)?;
         }
-        let listed: Vec<_> = self
-            .targets
-            .iter()
-            .filter(|target| !self.polled.contains(&target.id))
-            .cloned()
-            .chain(self.followed(lists, pointers, identity)?)
-            .collect();
+        let listed = self.listed(lists, pointers, identity)?;
         let command = session.begin_dynamic_daq(lists, &listed)?;
         let transaction = session
             .dynamic_daq
@@ -366,6 +362,42 @@ impl PreparedDaq {
             .ok_or(super::Error::DaqConfigurationUnverified)?;
         transaction.owner = Some(self.token.clone());
         Ok(command)
+    }
+
+    /// The part of `lists` for which the ECU of `session` has room, as far as
+    /// it said so. The session must have asked for its DAQ capabilities. The
+    /// other signals can be read with [`Self::poll`]. Use the result for
+    /// [`Self::begin`]; call it again after the ECU refused an allocation.
+    pub fn fit(
+        &self,
+        session: &Session,
+        lists: &[super::dynamic_daq::ListRequest],
+        pointers: &Pointers,
+        identity: IdentityEvidence<'_>,
+    ) -> Result<super::dynamic_daq::Fitted, Error> {
+        let listed = self.listed(lists, pointers, identity)?;
+        Ok(session.fit_dynamic_daq(lists, &listed)?)
+    }
+
+    /// Targets of the signals in `lists` at their addresses now.
+    fn listed(
+        &self,
+        lists: &[super::dynamic_daq::ListRequest],
+        pointers: &Pointers,
+        identity: IdentityEvidence<'_>,
+    ) -> Result<Vec<super::dynamic_daq::Target>, Error> {
+        let wanted: std::collections::HashSet<u64> = lists
+            .iter()
+            .flat_map(|list| list.signals.iter().copied())
+            .collect();
+        let fixed = self
+            .targets
+            .iter()
+            .filter(|target| wanted.contains(&target.id))
+            .cloned();
+        Ok(fixed
+            .chain(self.followed(lists, pointers, identity)?)
+            .collect())
     }
 
     /// Reads these targets with SHORT_UPLOAD instead of measuring them in a
@@ -401,8 +433,8 @@ impl PreparedDaq {
             .or_else(|| self.indirect_entry(id))
     }
 
-    /// Begins the read of one polled target, or of any signal behind a
-    /// pointer at its address now. Like [`Self::begin`], this needs
+    /// Begins the read of one target, or of a signal behind a pointer at its
+    /// address now. Like [`Self::begin`], this needs
     /// matching identity evidence of the exact session; it changes nothing in
     /// the ECU and does not touch a running DAQ list.
     pub fn poll(
@@ -417,7 +449,7 @@ impl PreparedDaq {
         }
         let mapped = match pointers.address(id) {
             Some(address) => address.map_err(|_| Error::ReadDenied)?,
-            None => self.polled_target(id)?.mapped,
+            None => self.fixed(id).ok_or(Error::UnexpectedResponse)?.mapped,
         };
         Ok(mapped.read(session)?)
     }
@@ -431,11 +463,12 @@ impl PreparedDaq {
     }
 
     /// Every signal that a session may read with [`Self::poll`], with its
-    /// address and extension unless it is behind a pointer.
+    /// address and extension unless it is behind a pointer. `left` are the
+    /// signals that [`Self::fit`] left out of the lists.
     #[must_use]
-    pub fn polls(&self) -> Vec<(super::daq::Entry, Option<(u32, u8)>)> {
-        let fixed = self.polled.iter().filter_map(|&id| {
-            let mapped = self.polled_target(id).ok()?.mapped;
+    pub fn polls(&self, left: &[u64]) -> Vec<(super::daq::Entry, Option<(u32, u8)>)> {
+        let fixed = self.polled.iter().chain(left).filter_map(|&id| {
+            let mapped = self.fixed(id)?.mapped;
             Some((id, Some((mapped.address(), mapped.extension()))))
         });
         fixed
@@ -565,11 +598,9 @@ impl PreparedDaq {
         })
     }
 
-    fn polled_target(&self, id: u64) -> Result<&super::dynamic_daq::Target, Error> {
-        self.targets
-            .iter()
-            .find(|target| target.id == id && self.polled.contains(&id))
-            .ok_or(Error::UnexpectedResponse)
+    /// A target whose address does not depend on a pointer.
+    fn fixed(&self, id: u64) -> Option<&super::dynamic_daq::Target> {
+        self.targets.iter().find(|target| target.id == id)
     }
 
     /// One list with every prepared signal, in preparation order.
@@ -872,7 +903,7 @@ impl<'a> CalibrationSession<'a> {
         &self,
         signals: &[super::dynamic_daq::Signal<'s>],
     ) -> Result<(Vec<super::dynamic_daq::Signal<'s>>, pointer::Chains), Error> {
-        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+        if signals.is_empty() || signals.len() > MAX_PREPARED {
             return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
         }
         self.chains(signals)
@@ -1071,7 +1102,7 @@ impl<'a> CalibrationSession<'a> {
         if self.compatibility != Compatibility::Match {
             return Err(Error::DynamicDaqIdentityRequired);
         }
-        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+        if signals.is_empty() || signals.len() > MAX_PREPARED {
             return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
         }
         let targets = self.daq_targets(signals, Some(&self.session))?;
@@ -1499,10 +1530,15 @@ mod prepared_tests {
         let sample = plan.decode_poll(8, &[1, 0, 0, 0]).unwrap();
         assert_eq!(sample.signal, 8);
         assert!(sample.physical.is_ok());
-        // A target that is not polled is never read this way.
+        // One of a list can be read too, for an ECU without room for it.
         let listed = prepared();
+        assert!(listed.polls(&[]).is_empty());
+        assert_eq!(listed.polls(&[8])[0].1, Some((0x104, 2)));
         assert!(listed
             .poll(&mut self::session(), 8, &listed.pointers(), ID)
+            .is_ok());
+        assert!(listed
+            .poll(&mut self::session(), 9, &listed.pointers(), ID)
             .is_err());
     }
 
@@ -1802,9 +1838,8 @@ mod prepared_tests {
             },
             signals: vec![9],
         };
-        // Every target exactly once, lists numbered in order, known events.
+        // No target twice, lists numbered in order, known events.
         for invalid in [
-            vec![fast.clone()],
             vec![slow.clone(), fast.clone()],
             vec![
                 fast.clone(),

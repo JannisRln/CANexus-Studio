@@ -3337,6 +3337,31 @@ mod calibration_tests {
                     code: 0x30
                 }
             );
+            // Too large is no fault: a smaller configuration may follow. It
+            // starts with FREE_DAQ, and any other refusal needs a recovery.
+            assert!(matches!(
+                host.view(TX.endpoint).unwrap().state,
+                State::Connected(_)
+            ));
+            assert!(host.configured_dynamic_daq(TX.endpoint).is_none());
+            dynamic_exchange(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Status,
+                &[0xfd],
+                &[0xff, 0, 0, 0, 0, 0],
+                12,
+            );
+            dynamic_exchange(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                begin,
+                &[0xd6],
+                &[0xfe, 0x24],
+                13,
+            );
             assert_eq!(
                 host.view(TX.endpoint).unwrap().state,
                 State::RecoveryRequired

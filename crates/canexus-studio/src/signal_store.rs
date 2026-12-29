@@ -1,9 +1,9 @@
 //! Desktop access to Core measurement runtime and widget-only limits.
 pub use canexus_core::measurement::runtime::*;
 
-/// Maximum bindings per measurement widget.
-/// Equals the DAQ limit of one ECU, so a whole struct fits in one widget.
-pub const MAX_SELECTED: usize = 32;
+/// Maximum bindings per measurement widget. More curves or rows cannot be
+/// read any more.
+pub const MAX_SELECTED: usize = 256;
 
 #[cfg(test)]
 pub fn live_fixture(hub: &SignalHub) -> (canexus_core::app_service::AppService, SignalFeed) {

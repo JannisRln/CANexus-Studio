@@ -5,6 +5,8 @@
 //! FREE_DAQ affects all dynamic lists on the ECU. The caller must explicitly
 //! reserve the entire DAQ configuration and establish a drained boundary.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{
     can_transport::CanEndpoint,
     daq::{self, Config, Decoder, Entry, ListSpec, Odt, ProcessorInfo, ResolutionInfo},
@@ -13,10 +15,14 @@ use super::{
     AddressGranularity, ByteOrder, ConnectionInfo,
 };
 
-/// Maximum scalar measurements over all lists of one configuration.
-pub const MAX_SIGNALS: usize = 128;
-/// Maximum dynamic lists of one configuration (one per event and rate).
-pub const MAX_LISTS: usize = 8;
+/// Packets with absolute identification that XCP can tell apart (PID 0x00 to
+/// 0xfb). A list has at least one, so this also bounds the lists.
+pub const MAX_PACKETS: usize = 0xfc;
+/// Entries of one packet that XCP can address.
+const MAX_PACKET_ENTRIES: usize = 63;
+/// Refusals of an allocation that a smaller one can avoid.
+const ERR_OUT_OF_RANGE: u8 = 0x22;
+const ERR_MEMORY_OVERFLOW: u8 = 0x30;
 
 /// Logical measurement selection. IDs must be unique within the list.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +48,14 @@ impl EventInfo {
     #[must_use]
     pub const fn supports_daq(self) -> bool {
         self.properties & 4 != 0 && self.max_lists != 0
+    }
+
+    /// Time between two events, if the ECU names one.
+    #[must_use]
+    pub fn period_ns(self) -> Option<u64> {
+        // Unit codes 0 to 9 are 1 ns to 1 s in powers of ten.
+        (self.cycle != 0 && self.unit <= 9)
+            .then(|| u64::from(self.cycle) * 10u64.pow(u32::from(self.unit)))
     }
 }
 
@@ -74,6 +88,15 @@ pub enum Step {
 }
 
 impl Step {
+    /// Whether the ECU refused this step because it asks for too much.
+    pub(super) const fn too_much(self, code: u8) -> bool {
+        matches!(code, ERR_OUT_OF_RANGE | ERR_MEMORY_OVERFLOW)
+            && matches!(
+                self,
+                Self::AllocateLists(_) | Self::AllocateOdts { .. } | Self::AllocateEntries { .. }
+            )
+    }
+
     pub(super) fn request(self, order: ByteOrder) -> ([u8; 8], usize) {
         let word = |value: u16| match order {
             ByteOrder::LittleEndian => value.to_le_bytes(),
@@ -145,7 +168,7 @@ pub fn supports(processor: ProcessorInfo, spec: ListSpec) -> bool {
         && processor.min_daq == 0
         // MAX_DAQ is not a reliable bound for dynamic allocation on every
         // ECU; ALLOC_DAQ refuses a count the ECU cannot provide.
-        && usize::from(spec.list) < MAX_LISTS
+        && usize::from(spec.list) < MAX_PACKETS
         && spec.event < processor.max_event_channel
         && spec.prescaler != 0
         && (spec.prescaler == 1 || processor.properties & 2 != 0)
@@ -248,57 +271,203 @@ pub(super) struct Transaction {
     pub running: Vec<bool>,
 }
 
-/// Packs the targets of one list into ODTs. Only the first ODT carries the
-/// timestamp: pack first a signal that fits next to it; the others keep
-/// their order. Entries carry their signal ID, so decoding does not depend
-/// on this order.
+/// Largest configuration that an ECU accepts, as far as it is known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Room {
+    pub lists: usize,
+    pub packets: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            lists: MAX_PACKETS,
+            packets: MAX_PACKETS,
+        }
+    }
+}
+
 /// Entries per ODT and their mapped scalars, in ODT order.
 type Packed = (Vec<Vec<Entry>>, Vec<Vec<MappedScalar>>);
 
+/// Whether an entry of this size can be measured by DAQ at all.
+fn measurable(bytes: usize, capacity: usize, resolution: ResolutionInfo) -> bool {
+    bytes <= usize::from(resolution.max_entry_size)
+        && bytes.is_multiple_of(usize::from(resolution.daq_granularity))
+        && bytes < capacity
+}
+
+/// Packs the targets of one list into as few ODTs as possible: the largest
+/// first, each into the first ODT with room. Every packet costs bus time and
+/// ECU memory. Only the first ODT carries the timestamp and gets a signal
+/// that fits next to it. Entries carry their signal ID, so decoding does not
+/// depend on the order.
 fn pack(
     targets: &[&Target],
     capacity: usize,
     timestamp: usize,
     resolution: ResolutionInfo,
 ) -> Result<Packed, daq::Error> {
-    let mut entries: Vec<Vec<Entry>> = vec![Vec::new()];
-    let mut mapped: Vec<Vec<MappedScalar>> = vec![Vec::new()];
-    let mut used = 1 + timestamp;
-    let lead = targets
-        .iter()
-        .position(|target| used + target.mapped.codec().kind().bytes() <= capacity)
-        .unwrap_or(0);
-    let order = std::iter::once(lead).chain((0..targets.len()).filter(|&i| i != lead));
-    for target in order.map(|i| targets[i]) {
-        let codec = target.mapped.codec();
-        let bytes = codec.kind().bytes();
-        if bytes > usize::from(resolution.max_entry_size)
-            || !bytes.is_multiple_of(usize::from(resolution.daq_granularity))
-            || !(super::metadata::Metadata {
-                conversion: target.conversion.clone(),
-                ..Default::default()
-            })
-            .is_valid()
-        {
+    let size = |target: &Target| target.mapped.codec().kind().bytes();
+    for target in targets {
+        let valid = super::metadata::Metadata {
+            conversion: target.conversion.clone(),
+            ..Default::default()
+        };
+        if 1 + size(target) > capacity {
+            return Err(daq::Error::DtoTooLarge);
+        }
+        if !measurable(size(target), capacity, resolution) || !valid.is_valid() {
             return Err(daq::Error::InvalidEntry);
         }
-        if used + bytes > capacity || entries.last().unwrap().len() == 63 {
-            if entries.last().unwrap().is_empty() || 1 + bytes > capacity {
-                return Err(daq::Error::DtoTooLarge);
-            }
-            entries.push(Vec::new());
-            mapped.push(Vec::new());
-            used = 1;
-        }
-        entries.last_mut().unwrap().push(Entry {
+    }
+    let mut order: Vec<&Target> = targets.to_vec();
+    order.sort_by_key(|target| std::cmp::Reverse(size(target)));
+    let lead = order
+        .iter()
+        .position(|target| 1 + timestamp + size(target) <= capacity)
+        .ok_or(daq::Error::DtoTooLarge)?;
+    let lead = order.remove(lead);
+    order.insert(0, lead);
+    let mut entries: Vec<Vec<Entry>> = vec![Vec::new()];
+    let mut mapped: Vec<Vec<MappedScalar>> = vec![Vec::new()];
+    let mut used = vec![1 + timestamp];
+    // ODTs before this one are full.
+    let mut open = 0;
+    for target in order {
+        let bytes = size(target);
+        let odt = (open..used.len())
+            .find(|&odt| used[odt] + bytes <= capacity && entries[odt].len() < MAX_PACKET_ENTRIES)
+            .unwrap_or_else(|| {
+                entries.push(Vec::new());
+                mapped.push(Vec::new());
+                used.push(1);
+                used.len() - 1
+            });
+        entries[odt].push(Entry {
             signal: target.id,
-            codec,
+            codec: target.mapped.codec(),
             conversion: target.conversion.clone(),
         });
-        mapped.last_mut().unwrap().push(target.mapped);
-        used += bytes;
+        mapped[odt].push(target.mapped);
+        used[odt] += bytes;
+        while open < used.len()
+            && (used[open] == capacity || entries[open].len() == MAX_PACKET_ENTRIES)
+        {
+            open += 1;
+        }
     }
     Ok((entries, mapped))
+}
+
+/// The members of a list and its timestamp width. On small DTOs (CAN) a list
+/// of only wide values cannot carry the ECU timestamp in its first ODT. Such
+/// a list runs without it.
+fn list_timestamp(
+    members: &[&Target],
+    capacity: usize,
+    processor: ProcessorInfo,
+    resolution: ResolutionInfo,
+    requested: bool,
+) -> Result<usize, daq::Error> {
+    let width = daq::timestamp_width(processor, resolution, requested)?;
+    let fits = members
+        .iter()
+        .any(|member| 1 + width + member.mapped.codec().kind().bytes() <= capacity);
+    Ok(if fits { width } else { 0 })
+}
+
+/// What an ECU can measure by DAQ, and the signals that must be read in
+/// another way.
+#[derive(Clone, Debug, Default)]
+pub struct Fitted {
+    /// Lists numbered from 0; none if the ECU has no room at all.
+    pub lists: Vec<ListRequest>,
+    /// Signals without a place in a list, in request order.
+    pub left: Vec<u64>,
+}
+
+/// Reduces `requests` to what fits into `room`. The slowest lists give up
+/// their signals first, because reading them one by one costs them least.
+pub(super) fn fit(
+    connection: ConnectionInfo,
+    processor: ProcessorInfo,
+    resolution: ResolutionInfo,
+    events: &[EventInfo],
+    requests: &[ListRequest],
+    targets: &[Target],
+    room: Room,
+) -> Result<Fitted, daq::Error> {
+    let capacity = usize::from(connection.max_dto);
+    if !matches!(resolution.daq_granularity, 1 | 2 | 4 | 8) {
+        return Err(daq::Error::UnsupportedProfile);
+    }
+    let targets: HashMap<u64, &Target> = targets.iter().map(|t| (t.id, t)).collect();
+    let period = |event: u16| {
+        let info = events.iter().find(|info| info.event == event);
+        info.and_then(|info| info.period_ns()).unwrap_or(u64::MAX)
+    };
+    let mut keep: Vec<(ListSpec, Vec<Vec<u64>>)> = Vec::new();
+    for request in requests {
+        let members: Vec<&Target> = request
+            .signals
+            .iter()
+            .filter_map(|id| targets.get(id).copied())
+            .filter(|target| measurable(target.mapped.codec().kind().bytes(), capacity, resolution))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let timestamp = list_timestamp(
+            &members,
+            capacity,
+            processor,
+            resolution,
+            request.spec.timestamp,
+        )?;
+        let (entries, _) = pack(&members, capacity, timestamp, resolution)?;
+        let packets = entries
+            .iter()
+            .map(|odt| odt.iter().map(|entry| entry.signal).collect())
+            .collect();
+        keep.push((request.spec, packets));
+    }
+    let packets = room.packets.min(usize::from(processor.max_pid()) + 1);
+    let slowest = |keep: &[(ListSpec, Vec<Vec<u64>>)]| {
+        (0..keep.len()).max_by_key(|&index| (period(keep[index].0.event), index))
+    };
+    while keep.len() > room.lists {
+        let Some(index) = slowest(&keep) else { break };
+        keep.remove(index);
+    }
+    loop {
+        let total: usize = keep.iter().map(|(_, packets)| packets.len()).sum();
+        let Some(index) = slowest(&keep).filter(|_| total > packets) else {
+            break;
+        };
+        // Later packets never decide where a signal of an earlier one goes.
+        let list = &mut keep[index].1;
+        list.truncate(list.len().saturating_sub(total - packets));
+        if list.is_empty() {
+            keep.remove(index);
+        }
+    }
+    let kept: HashSet<u64> = keep
+        .iter()
+        .flat_map(|(_, packets)| packets.iter().flatten().copied())
+        .collect();
+    let mut fitted = Fitted::default();
+    for request in requests {
+        let (signals, left): (Vec<u64>, Vec<u64>) =
+            request.signals.iter().partition(|id| kept.contains(id));
+        fitted.left.extend(left);
+        if !signals.is_empty() {
+            let mut spec = request.spec;
+            spec.list = fitted.lists.len() as u16;
+            fitted.lists.push(ListRequest { spec, signals });
+        }
+    }
+    Ok(fitted)
 }
 
 impl Transaction {
@@ -317,21 +486,18 @@ impl Transaction {
             || !matches!(resolution.daq_granularity, 1 | 2 | 4 | 8)
             || resolution.max_entry_size == 0
             || requests.is_empty()
-            || requests.len() > MAX_LISTS
+            || requests.len() > MAX_PACKETS
         {
             return Err(daq::Error::UnsupportedProfile);
         }
-        if targets.is_empty() || targets.len() > MAX_SIGNALS {
+        if targets.is_empty() || targets.len() > MAX_PACKETS * MAX_PACKET_ENTRIES {
             return Err(daq::Error::InvalidLayout);
         }
-        if targets
-            .iter()
-            .enumerate()
-            .any(|(i, target)| targets[..i].iter().any(|other| other.id == target.id))
-        {
+        let by_id: HashMap<u64, &Target> = targets.iter().map(|t| (t.id, t)).collect();
+        if by_id.len() != targets.len() {
             return Err(daq::Error::InvalidEntry);
         }
-        let mut assigned = Vec::with_capacity(targets.len());
+        let mut assigned = HashSet::with_capacity(targets.len());
         let capacity = usize::from(connection.max_dto);
         let mut lists = Vec::with_capacity(requests.len());
         let mut mapped_lists = Vec::with_capacity(requests.len());
@@ -351,31 +517,20 @@ impl Transaction {
             let members = request
                 .signals
                 .iter()
-                .map(|id| targets.iter().find(|target| target.id == *id))
+                .map(|id| by_id.get(id).copied())
                 .collect::<Option<Vec<_>>>()
                 .ok_or(daq::Error::InvalidEntry)?;
             if members.is_empty() {
                 return Err(daq::Error::InvalidLayout);
             }
-            for member in &members {
-                if assigned.contains(&member.id) {
-                    return Err(daq::Error::InvalidEntry);
-                }
-                assigned.push(member.id);
+            if !members.iter().all(|member| assigned.insert(member.id)) {
+                return Err(daq::Error::InvalidEntry);
             }
             let mut spec = spec;
-            let mut timestamp = daq::timestamp_width(processor, resolution, spec.timestamp)?;
-            // On small DTOs (CAN) a list of only wide values cannot carry
-            // the ECU timestamp in its first ODT. Such a list runs without
-            // it; the layout reports the actual spec.
-            if timestamp != 0
-                && !members
-                    .iter()
-                    .any(|member| 1 + timestamp + member.mapped.codec().kind().bytes() <= capacity)
-            {
-                spec.timestamp = false;
-                timestamp = 0;
-            }
+            let timestamp =
+                list_timestamp(&members, capacity, processor, resolution, spec.timestamp)?;
+            // The layout reports the actual spec.
+            spec.timestamp = timestamp != 0;
             let (entries, mapped) = pack(&members, capacity, timestamp, resolution)?;
             lists.push(ListPlan {
                 spec,
@@ -441,6 +596,30 @@ impl Transaction {
         })
     }
 
+    /// Room of an ECU that refused the pending step as too large. Always
+    /// smaller than this plan, so that repeated attempts end.
+    pub fn room_left(&self, known: Room) -> Room {
+        let before = |list: u16| -> usize {
+            let lists = &self.lists[..usize::from(list).min(self.lists.len())];
+            lists.iter().map(|list| list.entries.len()).sum()
+        };
+        match self.pending_step() {
+            Some(Step::AllocateLists(count)) => Room {
+                lists: usize::from(count).saturating_sub(1),
+                ..known
+            },
+            Some(Step::AllocateOdts { list, count }) => Room {
+                packets: before(list) + usize::from(count) / 2,
+                ..known
+            },
+            Some(Step::AllocateEntries { list, odt, .. }) => Room {
+                packets: before(list) + usize::from(odt),
+                ..known
+            },
+            _ => known,
+        }
+    }
+
     pub fn pending_step(&self) -> Option<Step> {
         self.steps.get(self.next).copied()
     }
@@ -477,5 +656,176 @@ impl Transaction {
             resolution: self.resolution,
             lists: self.lists.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xcp::scalar::{Codec, ElementMap, ScalarType, Width};
+
+    const CONNECTION: ConnectionInfo = ConnectionInfo {
+        resources: daq::RESOURCE,
+        byte_order: ByteOrder::LittleEndian,
+        granularity: AddressGranularity::Byte,
+        max_cto: 8,
+        max_dto: 8,
+        communication_mode: 0,
+        protocol_major: 1,
+        transport_major: 1,
+    };
+    const PROCESSOR: ProcessorInfo = ProcessorInfo {
+        properties: 0x13,
+        max_daq: 0,
+        max_event_channel: 8,
+        min_daq: 0,
+        key_byte: 0,
+    };
+    const RESOLUTION: ResolutionInfo = ResolutionInfo {
+        daq_granularity: 1,
+        max_entry_size: 4,
+        stim_granularity: 1,
+        max_stim_entry_size: 0,
+        timestamp_mode: 0x34,
+        timestamp_ticks: 1,
+    };
+
+    fn target(id: u64, width: Width) -> Target {
+        let map = ElementMap::new(0x2000, 0x1_0000, 0, 0x2000, AddressGranularity::Byte).unwrap();
+        let codec = Codec::new(ScalarType::Unsigned(width), ByteOrder::LittleEndian);
+        Target {
+            id,
+            mapped: map.map(0x2000 + id * 8, codec).unwrap(),
+            conversion: Conversion::default(),
+        }
+    }
+
+    fn event(event: u16, cycle: u8) -> EventInfo {
+        EventInfo {
+            event,
+            properties: 4,
+            max_lists: 1,
+            name_len: 0,
+            cycle,
+            unit: 6,
+            priority: 0,
+        }
+    }
+
+    fn list(event: u16, signals: std::ops::RangeInclusive<u64>) -> ListRequest {
+        ListRequest {
+            spec: ListSpec {
+                list: event,
+                event,
+                prescaler: 1,
+                timestamp: false,
+            },
+            signals: signals.collect(),
+        }
+    }
+
+    fn fitted(lists: &[ListRequest], targets: &[Target], room: Room) -> Fitted {
+        let events = [event(0, 1), event(1, 100), event(2, 10)];
+        fit(
+            CONNECTION, PROCESSOR, RESOLUTION, &events, lists, targets, room,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn packets_are_filled_before_a_new_one_is_used() {
+        // 4 + 2 + 1 bytes fill a packet of Classic CAN, whatever their order.
+        let widths = [Width::One, Width::Four, Width::Two];
+        let targets: Vec<_> = (0..30)
+            .map(|id| target(id + 1, widths[id as usize % 3]))
+            .collect();
+        let members: Vec<_> = targets.iter().collect();
+        let (entries, _) = pack(&members, 8, 0, RESOLUTION).unwrap();
+        assert_eq!(entries.len(), 10);
+        // The timestamp of the first packet leaves room for a small signal.
+        let (entries, _) = pack(&members, 8, 4, RESOLUTION).unwrap();
+        assert_eq!(entries[0][0].codec.kind().bytes(), 2);
+        assert_eq!(entries.iter().map(Vec::len).sum::<usize>(), 30);
+        for (odt, entries) in entries.iter().enumerate() {
+            let bytes: usize = entries.iter().map(|e| e.codec.kind().bytes()).sum();
+            assert!(1 + bytes + if odt == 0 { 4 } else { 0 } <= 8);
+        }
+    }
+
+    #[test]
+    fn a_thousand_signals_use_every_packet_and_the_slowest_give_way() {
+        let targets: Vec<_> = (1..=1000).map(|id| target(id, Width::Four)).collect();
+        let lists = [list(0, 1..=100), list(1, 101..=900), list(2, 901..=1000)];
+        let all = fitted(&lists, &targets, Room::default());
+        let sizes: Vec<_> = all.lists.iter().map(|list| list.signals.len()).collect();
+        // 252 packets: both fast lists are complete.
+        assert_eq!(sizes, [100, 52, 100]);
+        assert_eq!(all.left, (153..=900).collect::<Vec<_>>());
+
+        // The slow list goes first, then part of the 10 ms list.
+        let small = Room {
+            lists: 8,
+            packets: 120,
+        };
+        let some = fitted(&lists, &targets, small);
+        let specs: Vec<_> = some
+            .lists
+            .iter()
+            .map(|list| (list.spec.list, list.spec.event, list.signals.len()))
+            .collect();
+        assert_eq!(specs, [(0, 0, 100), (1, 2, 20)]);
+        assert_eq!(some.left.len(), 880);
+
+        let one = Room {
+            lists: 1,
+            packets: 252,
+        };
+        assert_eq!(fitted(&lists, &targets, one).lists.len(), 1);
+        let none = Room {
+            lists: 8,
+            packets: 0,
+        };
+        let nothing = fitted(&lists, &targets, none);
+        assert!(nothing.lists.is_empty());
+        assert_eq!(nothing.left.len(), 1000);
+    }
+
+    #[test]
+    fn signals_that_daq_cannot_carry_are_left_out_alone() {
+        // Entries of at most 4 bytes; the third signal has 8.
+        let targets = [
+            target(1, Width::Four),
+            target(2, Width::One),
+            target(3, Width::Eight),
+        ];
+        let result = fitted(&[list(0, 1..=3)], &targets, Room::default());
+        assert_eq!(result.lists[0].signals, [1, 2]);
+        assert_eq!(result.left, [3]);
+    }
+
+    #[test]
+    fn a_refused_allocation_always_leaves_less_room() {
+        let targets: Vec<_> = (1..=60).map(|id| target(id, Width::Four)).collect();
+        let lists = [list(0, 1..=20), list(1, 21..=60)];
+        let events = [event(0, 1), event(1, 100)];
+        let mut plan =
+            Transaction::new(CONNECTION, PROCESSOR, RESOLUTION, &events, &lists, &targets).unwrap();
+        let mut found = Vec::new();
+        while let Some(step) = plan.pending_step() {
+            if step.too_much(ERR_MEMORY_OVERFLOW) {
+                let room = plan.room_left(Room::default());
+                assert!(room.lists < 2 || room.packets < 60);
+                found.push(room.packets);
+            }
+            assert!(
+                !step.too_much(0x20),
+                "an unknown command is no lack of memory"
+            );
+            assert!(plan.acknowledge(step));
+        }
+        // ALLOC_DAQ, both ALLOC_ODT, then one ALLOC_ODT_ENTRY per packet.
+        assert_eq!(found[..4], [252, 10, 40, 0]);
+        assert_eq!(found[62], 59);
+        assert!(!Step::Free.too_much(ERR_MEMORY_OVERFLOW));
     }
 }
