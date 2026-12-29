@@ -55,6 +55,7 @@ mod replay_bus;
 mod replay_find;
 mod replay_scripts;
 mod replay_triggers;
+mod replay_uds;
 mod replay_window;
 mod script_modules;
 mod script_tx;
@@ -92,6 +93,7 @@ mod trace_profile;
 mod trace_projection;
 mod trace_query;
 mod trace_query_view;
+mod trace_related;
 mod trace_search;
 mod trace_signal_filter;
 mod trace_signals;
@@ -638,6 +640,7 @@ impl Trace {
                     delta_ns: stat.delta_ns,
                     previous: stat.previous.as_ref(),
                     gap_since_previous: stat.gap_since_previous,
+                    accompanies: stat.accompanies,
                 })
                 .collect());
         }
@@ -3643,6 +3646,10 @@ impl Panels<'_> {
                         let can_expand = view.message_name(event)
                             .is_some();
                         let open = trace.expansion.is_expanded(&key);
+                        if row.accompanies {
+                            // Steps back behind the rows that match.
+                            ui.multiply_opacity(RELATED_OPACITY);
+                        }
                         if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
                             trace.expansion.toggle(key);
                             ui.ctx().request_repaint();
@@ -4573,6 +4580,9 @@ fn fields_without_header(mode: TraceMode, has_dbc: bool, visible: &[Column]) -> 
         .collect()
 }
 
+/// Strength of a row that is only listed with a related frame.
+const RELATED_OPACITY: f32 = 0.7;
+
 /// Column filter commands of the editor toolbar. They stay above the scrolling
 /// rows and remain reachable even when the Trace dock is very short.
 fn column_filter_controls(
@@ -4615,6 +4625,11 @@ fn column_filter_controls(
         controls.clear_filters();
         state.clear_fields();
         ui.ctx().request_repaint();
+    }
+    if mode == TraceMode::Chronological {
+        ds::checkbox(ui, &mut controls.related, "Related frames").on_hover_text(
+            "Also list the other frames of a J1939 message or a diagnostic request with its answer when one of them matches, muted. Frames a Stop rule leaves out stay out.",
+        );
     }
     ui.weak(if whole_history {
         "Whole history"
@@ -14059,6 +14074,7 @@ mod tests {
                     delta_ns: None,
                     previous: None,
                     gap_since_previous: false,
+                    accompanies: false,
                 },
                 Column::Channel,
                 &ViewContext::default(),
@@ -15877,6 +15893,7 @@ mod tests {
                     delta_ns: None,
                     previous: Some(older),
                     gap_since_previous,
+                    accompanies: false,
                 }]
                 .into(),
                 state: Default::default(),

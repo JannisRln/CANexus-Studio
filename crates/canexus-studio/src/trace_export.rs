@@ -50,14 +50,15 @@ use canexus_core::{
 };
 
 use crate::{
-    capture::StoppedHistory,
+    capture::{Snapshot, StoppedHistory},
     dbc_library::DbcSlot,
     j1939_transport::TransferLog,
     spill_pages,
-    trace_controls::TraceFilters,
+    trace_controls::{ModeControls, TraceFilters},
     trace_format::{TimeOrigins, ViewContext},
     trace_projection::TraceRow,
     trace_query::{HistorySource, QueryError},
+    trace_related::{Collector, Related},
 };
 
 /// Frames written between two cancellation checks.
@@ -146,19 +147,52 @@ pub(crate) struct ExportFilter {
     pub(crate) origins: TimeOrigins,
     pub(crate) dbc: Vec<DbcSlot>,
     pub(crate) transfers: TransferLog,
+    /// Also write the frames that belong together with a match.
+    pub(crate) related: bool,
 }
 
 impl ExportFilter {
-    fn matches(&self, event: &Observed<CanFrame>) -> bool {
-        let ctx = ViewContext {
+    /// The filters of a view, or why they cannot be applied: a file with
+    /// other frames than the view shows would mislead.
+    pub(crate) fn of_view(
+        controls: &ModeControls,
+        dbc: &[DbcSlot],
+        snapshot: &Snapshot,
+    ) -> Result<Self, String> {
+        let filters = controls.parse_filters_with(dbc)?;
+        if let Some(error) = controls.signal_filter_error(dbc) {
+            return Err(error);
+        }
+        if let Some(error) = filters.group_error() {
+            return Err(format!("Pass/Stop filter unresolved: {error}"));
+        }
+        Ok(Self {
+            filters,
+            origins: snapshot.time_origins.clone(),
+            dbc: dbc.to_vec(),
+            transfers: snapshot.transfers.clone(),
+            related: controls.related,
+        })
+    }
+
+    fn context(&self) -> ViewContext<'_> {
+        ViewContext {
             origins: Some(&self.origins),
             dbc: &self.dbc,
             xcp: &self.filters.xcp,
             observers: &self.filters.observers,
             transfers: Some(&self.transfers),
             ..ViewContext::default()
-        };
-        self.filters.matches(&TraceRow::new(event), &ctx)
+        }
+    }
+
+    fn matches(&self, event: &Observed<CanFrame>) -> bool {
+        self.filters.matches(&TraceRow::new(event), &self.context())
+    }
+
+    fn keeps(&self, event: &Observed<CanFrame>, related: &Related) -> bool {
+        self.matches(event)
+            || (related.contains(event) && self.filters.may_accompany(event, &self.context()))
     }
 }
 
@@ -650,6 +684,11 @@ struct Sink<'a> {
     progress: &'a Progress,
     cancel: &'a CancelToken,
     filter: Option<&'a ExportFilter>,
+    /// The first pass, which writes nothing: it looks for the messages of
+    /// several frames that have a match.
+    collector: Option<Collector>,
+    /// Their frames, in the second pass.
+    related: Related,
     /// Events looked at, written or not.
     scanned: u64,
     frames: u64,
@@ -665,8 +704,14 @@ impl Sink<'_> {
         }
         self.scanned += 1;
         self.progress.done.store(self.scanned, Ordering::Relaxed);
-        if self.filter.is_some_and(|filter| !filter.matches(event)) {
-            return Ok(());
+        if let Some(filter) = self.filter {
+            if let Some(collector) = &mut self.collector {
+                collector.note(event, || filter.matches(event));
+                return Ok(());
+            }
+            if !filter.keeps(event, &self.related) {
+                return Ok(());
+            }
         }
         self.writer.write(event).map_err(failed)?;
         let stamp = &event.timestamp;
@@ -1142,14 +1187,46 @@ fn write_part(
         progress,
         cancel,
         filter: request.filter.as_ref(),
+        collector: request
+            .filter
+            .as_ref()
+            .filter(|filter| filter.related)
+            .map(|filter| Collector::new(&filter.transfers))
+            .filter(|collector| !collector.is_empty()),
+        related: Related::default(),
         scanned: 0,
         frames: 0,
         time: TimeNotes::default(),
         domain: None,
         last_ns: None,
     };
+    let mut streamed = stream_input(&request.input, page_rows, &mut sink)?;
+    if let Some(collector) = sink.collector.take() {
+        sink.related = collector.finish();
+        sink.scanned = 0;
+        streamed = stream_input(&request.input, page_rows, &mut sink)?;
+    }
+    streamed.frames = sink.frames;
+    streamed.scanned = sink.scanned;
+    streamed.time = sink.time;
+    let mut out = sink.writer.finish().map_err(failed)?;
+    out.flush().map_err(failed)?;
+    out.into_inner()
+        .map_err(|error| failed(error.error()))?
+        .sync_all()
+        .map_err(failed)?;
+    Ok(streamed)
+}
+
+/// Feeds every event of `input` to `sink` once.
+fn stream_input(
+    input: &ExportInput,
+    page_rows: usize,
+    sink: &mut Sink<'_>,
+) -> Result<Streamed, ExportError> {
+    let progress = sink.progress;
     let mut streamed = Streamed::default();
-    match &request.input {
+    match input {
         ExportInput::Frames(frames) => {
             progress.total.store(frames.len() as u64, Ordering::Relaxed);
             for event in frames {
@@ -1157,7 +1234,7 @@ fn write_part(
             }
         }
         ExportInput::Live(input) => {
-            streamed.live = Some(stream_live(input, &mut sink, &mut streamed.gaps)?);
+            streamed.live = Some(stream_live(input, sink, &mut streamed.gaps)?);
         }
         ExportInput::History(input) => {
             let history = input.archive.history();
@@ -1178,20 +1255,11 @@ fn write_part(
                 history,
                 input.spill.as_deref(),
                 page_rows,
-                &mut sink,
+                sink,
                 &mut streamed.gaps,
             )?;
         }
     }
-    streamed.frames = sink.frames;
-    streamed.scanned = sink.scanned;
-    streamed.time = sink.time;
-    let mut out = sink.writer.finish().map_err(failed)?;
-    out.flush().map_err(failed)?;
-    out.into_inner()
-        .map_err(|error| failed(error.error()))?
-        .sync_all()
-        .map_err(failed)?;
     Ok(streamed)
 }
 
@@ -2156,6 +2224,7 @@ mod tests {
             origins: TimeOrigins::default(),
             dbc: Vec::new(),
             transfers: TransferLog::default(),
+            related: false,
         });
         let report = export(filtered).unwrap();
         // Frame i has ID 0x100 + i % 256: sequences 0, 256, 512 and 768 of 1000.
@@ -2168,6 +2237,46 @@ mod tests {
         let report = export(all).unwrap();
         assert_eq!((report.frames, report.scanned), (1000, 1000));
         assert!(!report.message().contains("matching"));
+    }
+
+    #[test]
+    fn matching_rows_can_bring_the_rest_of_their_message() {
+        use crate::{j1939_transport::tests::config_dbc, trace_query::tests::whole_messages};
+        let source = whole_messages::source();
+        let snapshot = Snapshot {
+            transfers: source.transfers.clone(),
+            ..Snapshot::default()
+        };
+        let out = tempfile::tempdir().unwrap();
+        let written = |controls: &ModeControls, name: &str| {
+            let mut request = live_request(out.path().join(name), source.clone(), None);
+            request.format = ExportFormat::Csv;
+            request.filter =
+                Some(ExportFilter::of_view(controls, &[config_dbc(1)], &snapshot).unwrap());
+            let report = export(request).unwrap();
+            (report.frames, report.scanned)
+        };
+        // A signal filter needs the DBC of the view.
+        let mut controls = ModeControls {
+            signal: "EngineConfig.First = 0".into(),
+            ..ModeControls::default()
+        };
+        assert_eq!(written(&controls, "direct.csv"), (2, 14));
+        controls.related = true;
+        assert_eq!(written(&controls, "whole.csv"), (6, 14));
+    }
+
+    #[test]
+    fn an_export_refuses_filters_that_cannot_be_applied() {
+        let refused = |controls: &ModeControls| {
+            ExportFilter::of_view(controls, &[], &Snapshot::default()).err()
+        };
+        let controls = ModeControls {
+            signal: "Unknown.First = 0".into(),
+            ..ModeControls::default()
+        };
+        assert!(refused(&controls).is_some());
+        assert_eq!(refused(&ModeControls::default()), None);
     }
 
     #[test]

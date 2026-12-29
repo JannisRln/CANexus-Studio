@@ -30,6 +30,8 @@ pub(crate) struct TraceRow<'a> {
     /// Unavailable history (a spill gap) lies between `previous` and
     /// `event`, so their comparison is not continuous.
     pub(crate) gap_since_previous: bool,
+    /// Listed with a related frame, not for a match of its own.
+    pub(crate) accompanies: bool,
 }
 
 impl<'a> TraceRow<'a> {
@@ -42,6 +44,7 @@ impl<'a> TraceRow<'a> {
             delta_ns: None,
             previous: None,
             gap_since_previous: false,
+            accompanies: false,
         }
     }
 }

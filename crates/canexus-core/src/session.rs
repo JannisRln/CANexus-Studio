@@ -56,6 +56,16 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct Generation(u64);
 
 impl Generation {
+    /// A new identity for observers of frames that no capture session
+    /// delivers, such as those of a recording. `None` when all are used up.
+    #[must_use]
+    pub fn unique() -> Option<Self> {
+        NEXT_GENERATION
+            .try_update(Relaxed, Relaxed, |next| next.checked_add(1))
+            .map(Self)
+            .ok()
+    }
+
     /// Process-local identity for foreign capture consumers. Not persistent.
     #[must_use]
     pub const fn get(self) -> u64 {
@@ -302,10 +312,7 @@ impl<T: Send + Sync + 'static> TypedCaptureSession<T> {
                 Producer::new(source, config.ingest, budget.clone())?,
             );
         }
-        let generation = NEXT_GENERATION
-            .try_update(Relaxed, Relaxed, |next| next.checked_add(1))
-            .map(Generation)
-            .map_err(|_| StartError::GenerationExhausted)?;
+        let generation = Generation::unique().ok_or(StartError::GenerationExhausted)?;
         let shared = Arc::new(Shared {
             generation,
             config,

@@ -198,12 +198,15 @@ struct Group {
     ids: Vec<RawEventId>,
     omitted: usize,
 }
+/// Most frames kept per exchange. A message of 4095 bytes on classic CAN
+/// takes 585 frames.
+const MAX_FRAMES: usize = 1024;
 impl Group {
     fn push(&mut self, id: RawEventId) {
-        if self.ids.len() < 64 {
+        if self.ids.len() < MAX_FRAMES {
             self.ids.push(id);
         } else {
-            self.ids[63] = id;
+            self.ids[MAX_FRAMES - 1] = id;
             self.omitted += 1;
         }
     }

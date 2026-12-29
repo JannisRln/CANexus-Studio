@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-008 / DEV-039 — Filters that keep whole messages; diagnostics in a replay (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `trace_related.rs`, `replay_uds.rs` (new), `trace_query.rs`, `trace_query_view.rs`, `trace_export.rs`, `trace_controls.rs`, `offline_source.rs`; UDS plugin `capture.rs`, `transaction.rs`; Core `session.rs`. REQ-TRACE-052 (partial), DEV-DEC-160.
+- Added: [Related frames](DEV-008-global-trace-query.md#related-frames-2026-12-29) in the filter bar of the Trace also lists the other frames of a J1939 message or a UDS exchange when one of them matches, muted.
+- Added: a replay recognizes UDS requests with their answers, so the Inspector and the Trace show result, value and timing as in a measurement.
+- Fixed: the export "Matching rows only" ignored a signal filter and wrote nothing with a Pass rule for a DBC message.
+- Evidence (Linux, local): Clippy; 3780 workspace tests passed, 86 ignored. In the running app (Xvfb, dark), a replay of a made-up ASC file: filters on the data of a J1939 packet and of a UDS answer with the option on, the count, the UDS section of the Inspector. Not checked in the running app: a measurement with the option on, the export; native Windows use, real recordings.
+- Remaining for REQ-TRACE-052: CANopen block transfers, XCP and plugins.
+
 ## DEV-032 — Message timing of all received messages (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `msg_timing.rs`, `bus_stats_panel.rs`, `trace_timing.rs`. REQ-TRACE-041 (partial), DEV-DEC-159.

@@ -80,6 +80,8 @@ pub(crate) struct QueryState {
     /// A newer result is being computed while the previous one stays shown.
     pub(crate) refreshing: bool,
     pub(crate) total_matches: u64,
+    /// Those of them that only belong together with a match.
+    pub(crate) related: u64,
     /// Result rows `from..to` are on screen.
     pub(crate) from: usize,
     pub(crate) to: usize,
@@ -142,8 +144,13 @@ impl QueryState {
         } else {
             ""
         };
+        let related = if self.related > 0 {
+            format!(" · {} of them related", self.related)
+        } else {
+            String::new()
+        };
         format!(
-            "Matches {}–{} of {}{hint}",
+            "Matches {}–{} of {}{related}{hint}",
             self.from + 1,
             self.to,
             self.total_matches
@@ -215,6 +222,10 @@ struct SpecKey {
     controls: ModePreferences,
     groups: crate::trace_filter_groups::QueryKey,
     need_delta: bool,
+    /// Messages of several frames decide on the result.
+    related: bool,
+    /// Names decide on the result.
+    names: bool,
     /// The view follows the live end, so truncation keeps the newest rows.
     keep_last: bool,
     /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
@@ -423,6 +434,8 @@ impl ViewQuery {
             } else {
                 Vec::new()
             },
+            related: input.mode == TraceMode::Chronological && input.controls.related,
+            names: name_used,
             hide_xcp,
             observers: if name_used {
                 input.controls.observers.clone()
@@ -498,12 +511,12 @@ impl ViewQuery {
         // read again. That needs a full query.
         // The same applies when a channel turns out to carry CANopen.
         let transfers = &snapshot.transfers;
-        let renamed = name_used(input.controls)
-            && current
+        // So does a message of several frames, which ends with its last one.
+        let renamed = current
             && self
                 .shown
                 .as_ref()
-                .is_some_and(|shown| shown.names != transfers.names_revision());
+                .is_some_and(|shown| shown.names != revision(&key, transfers));
         let names_change =
             renamed || (name_used(input.controls) && transfers.external.iter().next().is_some());
         // Time filters can become meaningful for old frames when a new clock
@@ -566,6 +579,7 @@ impl ViewQuery {
                 descending: input.controls.descending,
                 then: input.controls.then.clone(),
                 need_delta: key.need_delta,
+                related: key.related,
                 max_results: self.max_results,
                 keep_last: input.follow_tail,
                 first_visible: input.first_visible,
@@ -626,7 +640,7 @@ impl ViewQuery {
         }
         self.generation += 1;
         let generation = self.generation;
-        let names = snapshot.transfers.names_revision();
+        let names = revision(&key, &snapshot.transfers);
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let request = QueryRequest {
@@ -908,11 +922,22 @@ impl ViewQuery {
     }
 }
 
+/// Changes when stored frames get other names or turn out to belong together,
+/// as far as the result depends on it.
+fn revision(key: &SpecKey, transfers: &crate::j1939_transport::TransferLog) -> u64 {
+    let names = key.names.then(|| transfers.names_revision());
+    let related = key.related.then(|| transfers.relations_revision());
+    names
+        .unwrap_or_default()
+        .wrapping_add(related.unwrap_or_default())
+}
+
 /// Metadata that belongs to a materialised page, not to a later index.
 fn result_summary(shown: &Shown, page: usize) -> QueryState {
     let result = &shown.result;
     QueryState {
         total_matches: result.total_matches,
+        related: result.related,
         truncated_at: result.truncated().then_some(result.max_results),
         notes: result.notes.clone().into(),
         memory_bytes: result.memory_bytes,

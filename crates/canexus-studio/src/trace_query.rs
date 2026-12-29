@@ -55,6 +55,7 @@ use crate::{
     },
     trace_format::{TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
+    trace_related::{Collector, Related},
     trace_signal_filter::undecodable_note,
 };
 
@@ -95,6 +96,9 @@ pub(crate) struct QuerySpec {
     pub(crate) then: Vec<SortLevel>,
     /// Whether rows need the same-ID delta (Delta column visible or sorted).
     pub(crate) need_delta: bool,
+    /// Also list the frames that belong together with a match, see
+    /// [`crate::trace_related`]. Chronological mode only.
+    pub(crate) related: bool,
     /// Entry cap, `1..=`[`MAX_RESULTS_CEILING`].
     pub(crate) max_results: usize,
     /// When more rows match than fit, keep the newest (highest sequence)
@@ -189,6 +193,8 @@ pub(crate) struct Entry {
     aux: u64,
     /// [`IN_RAM`], or the index of the copied event in `QueryResult::spilled`.
     slot: u32,
+    /// No match of its own, listed with a related frame.
+    accompanies: bool,
 }
 
 /// The finished, immutable index of one query.
@@ -203,6 +209,8 @@ pub(crate) struct QueryResult {
     fixed_previous: HashMap<u64, Observed<CanFrame>>,
     /// All rows that matched (more than `entries.len()` when truncated).
     pub(crate) total_matches: u64,
+    /// Those of them that only belong together with a match.
+    pub(crate) related: u64,
     /// Events read, from disk and RAM.
     pub(crate) scanned_events: u64,
     /// Newest RAM sequence when the query started; later events are not in
@@ -246,6 +254,8 @@ pub(crate) struct RowStat {
     /// Retained predecessor copied with this page, not another result's row.
     pub(crate) previous: Option<Observed<CanFrame>>,
     pub(crate) gap_since_previous: bool,
+    /// Listed with a related frame, not for a match of its own.
+    pub(crate) accompanies: bool,
 }
 
 /// A page of a result, materialised.
@@ -446,6 +456,21 @@ fn order<K: Ord>(a: &Cand<K>, b: &Cand<K>, reverse: bool) -> std::cmp::Ordering 
     }
 }
 
+/// State of a scan that also lists frames that belong together with a match.
+#[derive(Default)]
+struct WholeMessages {
+    /// The first pass, which only looks for messages with a match.
+    collector: Option<Collector>,
+    /// Their frames, in the second pass.
+    related: Related,
+    /// Rows listed without a match of their own.
+    listed: u64,
+    /// Undecodable signal values that a filter counted more than once.
+    recounted: u64,
+    /// Events the first pass read.
+    first_pass: u64,
+}
+
 struct Scanner<'a, K> {
     spec: &'a QuerySpec,
     ctx: ViewContext<'a>,
@@ -459,6 +484,7 @@ struct Scanner<'a, K> {
     cands: Vec<Cand<K>>,
     spilled: Vec<Observed<CanFrame>>,
     total: u64,
+    whole: WholeMessages,
     scanned: u64,
     previous: HashMap<(SourceId, ChannelId, CanId), EventTimestamp>,
     delta_dropped: u64,
@@ -469,7 +495,8 @@ struct Scanner<'a, K> {
 
 impl<'a, K: SortKey<'a>> Scanner<'a, K> {
     fn working_bytes(&self) -> usize {
-        self.cands.capacity() * size_of::<Cand<K>>()
+        self.whole.related.bytes()
+            + self.cands.capacity() * size_of::<Cand<K>>()
             + self.spilled.capacity() * size_of::<Observed<CanFrame>>()
             + self.aggregates.capacity() * (size_of::<(MessageIdentity, Agg)>() + 8)
             + self.previous.capacity()
@@ -508,11 +535,26 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
     }
 
     fn offer(&mut self, row: &TraceRow<'_>, aux: u64, spilled: bool) {
-        if !self.spec.filters.matches(row, &self.ctx) {
+        let event = row.event;
+        let matched = || self.spec.filters.matches(row, &self.ctx);
+        if let Some(collector) = &mut self.whole.collector {
+            collector.note(event, matched);
             return;
         }
+        let accompanies = !matched();
+        if accompanies {
+            if !self.whole.related.contains(event) {
+                return;
+            }
+            let counted = self.spec.filters.signal_undecodable();
+            let allowed = self.spec.filters.may_accompany(event, &self.ctx);
+            self.whole.recounted += self.spec.filters.signal_undecodable() - counted;
+            if !allowed {
+                return;
+            }
+            self.whole.listed += 1;
+        }
         self.total += 1;
-        let event = row.event;
         let slot = if spilled {
             self.spilled.push(*event);
             (self.spilled.len() - 1) as u32
@@ -527,6 +569,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 count: row.count,
                 aux,
                 slot,
+                accompanies,
             },
         });
         let cap = self.spec.max_results;
@@ -547,7 +590,9 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
         self.last_sequence = Some(event.id.sequence);
         self.scanned += 1;
         if self.scanned.is_multiple_of(CHECK_EVERY) {
-            self.progress.done.store(self.scanned, Ordering::Relaxed);
+            self.progress
+                .done
+                .store(self.whole.first_pass + self.scanned, Ordering::Relaxed);
             if self.cancel.is_cancelled() {
                 return Err(QueryError::Cancelled);
             }
@@ -618,6 +663,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 delta_ns: None,
                 previous: agg.previous.as_ref(),
                 gap_since_previous: false,
+                accompanies: false,
             };
             let spilled = agg.latest.id.sequence < self.ram_oldest;
             self.offer(&row, agg.cycle_ticks.unwrap_or(NONE), spilled);
@@ -707,7 +753,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         source,
         cancel,
         progress,
-        observer,
+        ..
     } = request;
     let ctx = ViewContext {
         origins: Some(origins),
@@ -739,6 +785,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         cands: Vec::new(),
         spilled: Vec::new(),
         total: 0,
+        whole: WholeMessages::default(),
         scanned: 0,
         previous: HashMap::new(),
         delta_dropped: 0,
@@ -746,6 +793,55 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         identities_dropped: 0,
         peak_bytes: 0,
     };
+    if spec.related && spec.mode == TraceMode::Chronological {
+        let collector = Collector::new(&source.transfers);
+        // Without a message of several frames there is nothing to add.
+        if !collector.is_empty() {
+            scanner.whole.collector = Some(collector);
+            read_history(&mut scanner, request)?;
+            if let Some(collector) = scanner.whole.collector.take() {
+                scanner.whole.related = collector.finish();
+            }
+            scanner.whole.recounted = spec.filters.signal_undecodable();
+            scanner.whole.first_pass = std::mem::take(&mut scanner.scanned);
+            scanner.last_sequence = spec.first_visible.checked_sub(1);
+            scanner.previous.clear();
+            scanner.delta_dropped = 0;
+            scanner.ram_oldest = u64::MAX;
+            scanner.in_spill = true;
+        }
+    }
+    let read = read_history(&mut scanner, request)?;
+    finish_scan(
+        scanner,
+        read,
+        source.spill.is_none() && matches!(source.ram, RamSource::Live(_)),
+    )
+}
+
+/// What one pass over the history found besides the events.
+struct HistoryRead {
+    oldest_sequence: Option<u64>,
+    newest_sequence: Option<u64>,
+    gaps: Vec<SpillGap>,
+    notes: Vec<String>,
+}
+
+/// Feeds the whole visible history to `scanner` once, in ascending order.
+fn read_history<'a, K: SortKey<'a>>(
+    scanner: &mut Scanner<'a, K>,
+    request: &QueryRequest,
+) -> Result<HistoryRead, QueryError> {
+    let QueryRequest {
+        spec,
+        source,
+        cancel,
+        progress,
+        observer,
+        ..
+    } = request;
+    let before = scanner.whole.first_pass;
+    let passes = 1 + u64::from(scanner.whole.collector.is_some());
     let mut gaps = Vec::new();
     let mut notes = Vec::new();
     let mut spill_events = 0;
@@ -758,7 +854,9 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     let mut spill_ok = true;
     if let Some(spill) = &source.spill {
         spill_events = spill.stats().written_events;
-        progress.total.store(spill_events, Ordering::Relaxed);
+        progress
+            .total
+            .store(before + passes * spill_events, Ordering::Relaxed);
         spill_ok =
             scanner.scan_spill(spill, spec.first_visible, u64::MAX, &mut gaps, &mut notes)?;
     }
@@ -785,9 +883,10 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     let oldest_sequence = view.oldest_sequence();
     scanner.ram_oldest = oldest_sequence.unwrap_or(u64::MAX);
     let newest_sequence = view.newest_sequence();
-    progress
-        .total
-        .store(spill_events + view.len() as u64, Ordering::Relaxed);
+    progress.total.store(
+        before + passes * (spill_events + view.len() as u64),
+        Ordering::Relaxed,
+    );
     // Batches evicted (and written) while the last scan ran sit between its
     // end and the RAM view; read them so the two parts join without a gap.
     // A failed disk scan already reported itself; do not repeat it.
@@ -811,25 +910,25 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
             scanner.event(event)?;
         }
     }
-    finish_scan(
-        scanner,
-        (
-            oldest_sequence.map(|oldest| oldest.max(spec.first_visible)),
-            newest_sequence,
-        ),
+    Ok(HistoryRead {
+        oldest_sequence: oldest_sequence.map(|oldest| oldest.max(spec.first_visible)),
+        newest_sequence,
         gaps,
         notes,
-        source.spill.is_none() && matches!(source.ram, RamSource::Live(_)),
-    )
+    })
 }
 
 fn finish_scan<'a, K: SortKey<'a>>(
     mut scanner: Scanner<'a, K>,
-    (oldest_sequence, newest_sequence): (Option<u64>, Option<u64>),
-    gaps: Vec<SpillGap>,
-    mut notes: Vec<String>,
+    read: HistoryRead,
     allow_live: bool,
 ) -> Result<QueryResult, QueryError> {
+    let HistoryRead {
+        oldest_sequence,
+        newest_sequence,
+        gaps,
+        mut notes,
+    } = read;
     let spec = scanner.spec;
     let aggregates = if spec.mode == TraceMode::Fixed {
         Some(scanner.offer_aggregates()?)
@@ -853,14 +952,17 @@ fn finish_scan<'a, K: SortKey<'a>>(
             scanner.delta_dropped
         ));
     }
-    notes.extend(undecodable_note(spec.filters.signal_undecodable()));
+    let undecodable = spec.filters.signal_undecodable();
+    notes.extend(undecodable_note(
+        undecodable.saturating_sub(scanner.whole.recounted),
+    ));
     if let Some(error) = spec.filters.group_error() {
         notes.push(format!("Pass/Stop filter unresolved: {error}"));
     }
-    scanner
-        .progress
-        .done
-        .store(scanner.scanned, Ordering::Relaxed);
+    scanner.progress.done.store(
+        scanner.whole.first_pass + scanner.scanned,
+        Ordering::Relaxed,
+    );
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
     let fixed_previous: HashMap<_, _> = aggregates
         .iter()
@@ -894,6 +996,7 @@ fn finish_scan<'a, K: SortKey<'a>>(
         spilled: scanner.spilled,
         fixed_previous,
         total_matches: scanner.total,
+        related: scanner.whole.listed,
         scanned_events: scanner.scanned,
         newest_sequence,
         gaps,
@@ -970,6 +1073,7 @@ fn row_stat(result: &QueryResult, entry: &Entry) -> RowStat {
             delta_ns: aux,
             previous: None,
             gap_since_previous: false,
+            accompanies: entry.accompanies,
         },
         TraceMode::Fixed => {
             let previous = result.fixed_previous.get(&entry.seq).copied();
@@ -985,6 +1089,7 @@ fn row_stat(result: &QueryResult, entry: &Entry) -> RowStat {
                 delta_ns: None,
                 previous,
                 gap_since_previous,
+                accompanies: false,
             }
         }
     }
