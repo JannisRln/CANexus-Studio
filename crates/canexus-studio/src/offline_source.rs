@@ -559,14 +559,17 @@ fn open_recording_source(
             ));
         }
         if is_mdf4 && !opened.bus_events.events.is_empty() {
+            use canexus_core::recording::mdf4::provenance::ProvenanceReader;
             let provenance_path = path.join("mdf4-provenance.cnxp");
-            match fs::symlink_metadata(&provenance_path) {
-                Ok(metadata) if metadata.file_type().is_file() => {
-                    let reader = canexus_core::recording::mdf4::provenance::ProvenanceReader::open(
-                        path,
-                        opened.frames,
-                    )
-                    .map_err(|error| io_error(&provenance_path, &error))?;
+            let complete = canexus_core::recording::is_marked_complete(path)
+                .map_err(|error| io_error(path, &error))?;
+            let reader = if complete {
+                ProvenanceReader::open(path, opened.frames)
+            } else {
+                ProvenanceReader::open_unfinished(path)
+            };
+            match reader {
+                Ok(reader) => {
                     let mut mapped = HashMap::new();
                     let mut unmapped = 0_u64;
                     for event in opened.bus_events.events.iter() {
@@ -590,11 +593,6 @@ fn open_recording_source(
                         ));
                     }
                     opened.bus_event_correlations = Arc::new(mapped);
-                }
-                Ok(_) => {
-                    return Err(OpenError::Failed(
-                        "MDF4 provenance companion is not a regular file".into(),
-                    ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     opened.warnings.push(
@@ -714,14 +712,20 @@ fn open_mdf4_set(
 ) -> Result<OpenedRecording, OpenError> {
     use canexus_core::recording::mdf4::index::{IndexConfig, IndexError, RunIndex};
 
-    let index = Arc::new(
-        RunIndex::build(path, IndexConfig::default(), cancel).map_err(|error| match error {
-            IndexError::Cancelled => OpenError::Cancelled,
-            _ => OpenError::Failed(format!(
-                "Cannot open native MDF4 run: {error}. An incomplete run requires recovery."
-            )),
-        })?,
-    );
+    let complete = canexus_core::recording::is_marked_complete(path)
+        .map_err(|error| io_error(path, &error))?;
+    let index = if complete {
+        RunIndex::build(path, IndexConfig::default(), cancel)
+    } else {
+        RunIndex::build_unfinished(path, IndexConfig::default(), cancel)
+    };
+    let index = Arc::new(index.map_err(|error| match error {
+        IndexError::Cancelled => OpenError::Cancelled,
+        IndexError::Stale if !complete => {
+            OpenError::Failed("The MDF4 recording is still being written".into())
+        }
+        _ => OpenError::Failed(format!("Cannot open native MDF4 run: {error}")),
+    })?);
     if !index.ordered() {
         return Err(OpenError::Failed(
             "Native MDF4 run timestamps are not ordered".into(),
@@ -741,7 +745,7 @@ fn open_mdf4_set(
             ordered: index.ordered(),
             channels: None,
         },
-        warnings: Vec::new(),
+        warnings: index.issues().iter().map(describe_issue).collect(),
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
         xcp_contexts: Vec::new(),

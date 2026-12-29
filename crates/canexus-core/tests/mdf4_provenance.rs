@@ -157,6 +157,30 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     let provenance = ProvenanceReader::open(&directory, inventory.sealed_frames).unwrap();
     let companion = directory.join("mdf4-provenance.cnxp");
     let companion_bytes = fs::read(&companion).unwrap();
+    // An interrupted run whose companion lost its last record.
+    let interrupted = root.0.join("interrupted");
+    fs::create_dir(&interrupted).unwrap();
+    for entry in fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, interrupted.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::remove_file(interrupted.join("mdf4-recording.complete")).unwrap();
+    fs::remove_file(interrupted.join("mdf4-provenance.cnxp")).unwrap();
+    fs::write(
+        interrupted.join("mdf4-provenance.cnxp.partial"),
+        &companion_bytes[..companion_bytes.len() - 1],
+    )
+    .unwrap();
+    let cancel = CancelToken::new();
+    let index = RunIndex::build_unfinished(&interrupted, IndexConfig::default(), &cancel).unwrap();
+    let mut reader = std::sync::Arc::new(index).cursor(cancel);
+    let mut originals = Vec::new();
+    while let Some(frame) = FrameSource::next_frame(&mut reader).unwrap() {
+        originals.push(frame.original_provenance.map(|original| original.id));
+    }
+    let mut recorded: Vec<_> = expected.iter().map(|event| Some(event.id)).collect();
+    *recorded.last_mut().unwrap() = None;
+    assert_eq!(originals, recorded);
     let truncated = root.0.join("truncated.cnxp");
     let truncated_destination = root.0.join("prefix.salvaged.cnxp");
     let mut truncated_bytes = companion_bytes.clone();

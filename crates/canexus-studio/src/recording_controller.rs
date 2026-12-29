@@ -1941,9 +1941,16 @@ mod tests {
 
     #[test]
     fn a_recording_that_was_cut_off_opens_with_its_xcp_contexts() {
+        for format in [RecordingFormat::Pcapng, RecordingFormat::Mdf4] {
+            opens_when_cut_off(format);
+        }
+    }
+
+    fn opens_when_cut_off(format: RecordingFormat) {
         let dir = tempfile::tempdir().unwrap();
         let mut rig = rig();
         let mut controller = controller(&rig, dir.path(), 1 << 20);
+        controller.format = format;
         start_recording(&mut controller, &rig);
         let context = crate::recording_fixtures::xcp_context(3);
         rig.tap.note_daq_context(Ok(context.clone()));
@@ -1982,6 +1989,10 @@ mod tests {
         assert!(opened.frames >= 4, "{} frames", opened.frames);
         assert_eq!(opened.xcp_contexts, vec![context.clone()]);
         assert_eq!(opened.bus_events.events[..], [bus_event]);
+        if format == RecordingFormat::Mdf4 {
+            let key = (bus_event.id, bus_event.channel);
+            assert!(opened.bus_event_correlations.contains_key(&key));
+        }
         let warnings = opened.warnings.join("\n");
         assert!(warnings.contains("did not finish"), "{warnings}");
         assert!(warnings.contains("as far as it was written"), "{warnings}");

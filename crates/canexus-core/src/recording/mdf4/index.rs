@@ -1,4 +1,5 @@
-//! Sparse, persistable index for committed native integer-master MDF4 runs.
+//! Sparse index for native integer-master MDF4 runs. That of a committed run
+//! can be saved; an interrupted run is indexed as far as it was written.
 //!
 //! The run must remain inactive and unchanged while an index or cursor is
 //! used. Cache identities detect ordinary changes, not malicious tampering.
@@ -17,11 +18,12 @@ use std::{
 use crate::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    interchange::mdf4::Mdf4Writer,
+    interchange::mdf4::{recovery, Mdf4TimeEncoding, Mdf4Writer},
     recording::{
         index_cache::FileIdentity,
         reader::{CancelToken, ReadError, ReadErrorKind, RecordedFrame},
         replay::FrameSource,
+        segments::SegmentIssue,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
@@ -140,6 +142,10 @@ struct Identity {
     file: FileIdentity,
     data: u64,
     remote: u64,
+    /// Offset after the last valid record.
+    end: u64,
+    /// The file has its pending name.
+    pending: bool,
 }
 
 impl Identity {
@@ -157,8 +163,63 @@ impl Identity {
         if len != file.len || add(data, remote)? == 0 {
             return Err(IndexError::InvalidRun);
         }
-        Ok(Self { file, data, remote })
+        Ok(Self {
+            file,
+            data,
+            remote,
+            end: len,
+            pending: false,
+        })
     }
+
+    /// The segment that an interrupted recording was writing. `None` if it
+    /// has no readable frame.
+    fn capture_pending(
+        directory: &Path,
+        number: u64,
+        cancel: &CancelToken,
+    ) -> Result<Option<Self>> {
+        let path = pending_path(directory, number);
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Ok(None);
+        }
+        // It may have been finalized, but not renamed.
+        if let Ok(sealed) = Self::capture(&path, number) {
+            return Ok(Some(Self {
+                pending: true,
+                ..sealed
+            }));
+        }
+        let file = FileIdentity::capture(&path, number)?;
+        let Ok(report) = recovery::inspect_file(&path, cancel.flag()) else {
+            check(cancel)?;
+            return Ok(None);
+        };
+        if report.frames() == 0 || report.time != Mdf4TimeEncoding::Uint64Nanoseconds {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            file,
+            data: report.data_frames,
+            remote: report.remote_frames,
+            end: report.valid_bytes,
+            pending: true,
+        }))
+    }
+
+    fn path(&self, directory: &Path) -> PathBuf {
+        if self.pending {
+            pending_path(directory, self.file.number)
+        } else {
+            segment_path(directory, self.file.number)
+        }
+    }
+}
+
+fn pending_path(directory: &Path, number: u64) -> PathBuf {
+    let mut path = segment_path(directory, number).into_os_string();
+    path.push(".partial");
+    path.into()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -167,6 +228,96 @@ struct Snapshot {
     marker: CompletionCounts,
     identities: Vec<Identity>,
     provenance: Option<FileIdentity>,
+    /// Empty for a committed run.
+    issues: Vec<SegmentIssue>,
+}
+
+/// Snapshot of a run without a completion marker: its segments up to the
+/// first gap. The counts are those of the files.
+fn unfinished_snapshot(
+    directory: &Path,
+    config: IndexConfig,
+    cancel: &CancelToken,
+) -> Result<Snapshot> {
+    config.validate()?;
+    check(cancel)?;
+    let directory = fs::canonicalize(directory)?;
+    if directory.join(MARKER).try_exists()? {
+        return Err(IndexError::InvalidRun);
+    }
+    let (mut sealed, mut pending) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(&directory)? {
+        check(cancel)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((number, is_pending)) = name.to_str().and_then(segment_name) else {
+            continue;
+        };
+        let list = if is_pending {
+            &mut pending
+        } else {
+            &mut sealed
+        };
+        if list.len() >= config.max_segments {
+            return Err(IndexError::Limit);
+        }
+        list.push(number);
+    }
+    // While a segment is sealed it has both names.
+    sealed.sort_unstable();
+    pending.retain(|number| sealed.binary_search(number).is_err());
+    let mut numbers = [sealed.as_slice(), pending.as_slice()].concat();
+    numbers.sort_unstable();
+    let mut issues = vec![SegmentIssue::MissingMarker];
+    let mut identities = Vec::with_capacity(numbers.len());
+    for (&number, expected) in numbers.iter().zip(1..) {
+        check(cancel)?;
+        if number != expected {
+            issues.push(SegmentIssue::MissingSegments {
+                first: expected,
+                last: numbers.last().copied().unwrap_or(number),
+            });
+            break;
+        }
+        if !pending.contains(&number) {
+            identities.push(Identity::capture(
+                &segment_path(&directory, number),
+                number,
+            )?);
+            continue;
+        }
+        let Some(identity) = Identity::capture_pending(&directory, number, cancel)? else {
+            issues.push(SegmentIssue::PendingSegment { number });
+            break;
+        };
+        issues.push(SegmentIssue::UnfinishedSegment { number });
+        if identity.end < identity.file.len {
+            issues.push(SegmentIssue::TruncatedSegment { number });
+        }
+        identities.push(identity);
+    }
+    let (mut frames, mut bytes) = (0, 0);
+    for identity in &identities {
+        frames = add(frames, identity.frames()?)?;
+        bytes = add(bytes, identity.end)?;
+    }
+    let provenance = super::provenance::ProvenanceReader::unfinished_path(&directory)
+        .map(|path| FileIdentity::capture(&path, 0))
+        .transpose()?;
+    Ok(Snapshot {
+        directory,
+        marker: CompletionCounts {
+            segments: identities.len() as u64,
+            recorded: frames,
+            filtered: 0,
+            bytes,
+            provenance: provenance.is_some(),
+            bus_events: None,
+        },
+        identities,
+        provenance,
+        issues,
+    })
 }
 
 fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Result<Snapshot> {
@@ -244,6 +395,7 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         marker,
         identities,
         provenance,
+        issues: Vec::new(),
     })
 }
 
@@ -264,7 +416,7 @@ struct Segment {
     points: Vec<Point>,
 }
 
-/// Bounded index over a fully committed native MDF4 directory. All offsets
+/// Bounded index over a native MDF4 directory. All offsets
 /// are local to the numbered segment, and all ordinals are run-local.
 #[derive(Debug)]
 pub struct RunIndex {
@@ -272,6 +424,7 @@ pub struct RunIndex {
     config: IndexConfig,
     marker: CompletionCounts,
     provenance: Option<FileIdentity>,
+    issues: Vec<SegmentIssue>,
     header: u64,
     segments: Vec<Segment>,
     bounds: Option<(u64, u64)>,
@@ -367,13 +520,32 @@ fn decode(input: &mut impl Read, ordinal: u64) -> Result<(Observed<CanFrame>, u6
     ))
 }
 
+fn open_provenance(
+    directory: &Path,
+    marker: CompletionCounts,
+    issues: &[SegmentIssue],
+) -> Result<Option<super::provenance::ProvenanceReader>> {
+    use super::provenance::ProvenanceReader;
+    Ok(match (marker.provenance, issues.is_empty()) {
+        (false, _) => None,
+        (true, true) => Some(ProvenanceReader::open(directory, marker.recorded)?),
+        (true, false) => Some(ProvenanceReader::open_unfinished(directory)?),
+    })
+}
+
 fn points_required(identity: Identity, stride: u64) -> Result<usize> {
     usize::try_from(identity.frames()?.div_ceil(stride)).map_err(|_| IndexError::Limit)
 }
 
 fn open_at(directory: &Path, identity: Identity, offset: u64) -> Result<BufReader<File>> {
-    let path = segment_path(directory, identity.file.number);
-    if Identity::capture(&path, identity.file.number)? != identity {
+    let path = identity.path(directory);
+    let current = if identity.pending {
+        // Its records were scanned for the index.
+        FileIdentity::capture(&path, identity.file.number)? == identity.file
+    } else {
+        Identity::capture(&path, identity.file.number)? == identity
+    };
+    if !current {
         return Err(IndexError::Stale);
     }
     let mut file = BufReader::with_capacity(BUFFER, File::open(path)?);
@@ -385,15 +557,29 @@ impl RunIndex {
     /// Validates and scans all records once, retaining at most the configured
     /// sparse points and segment metadata. No file-sized allocation.
     pub fn build(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Result<Self> {
+        Self::scan(directory, config, cancel, snapshot)
+    }
+
+    /// Like [`Self::build`] for a run without a completion marker: its sealed
+    /// segments and the valid records of the one that was being written, up
+    /// to the first gap. [`Self::issues`] names what is missing. Files are
+    /// only read. Fails with [`IndexError::Stale`] while a recorder writes.
+    pub fn build_unfinished(
+        directory: &Path,
+        config: IndexConfig,
+        cancel: &CancelToken,
+    ) -> Result<Self> {
+        Self::scan(directory, config, cancel, unfinished_snapshot)
+    }
+
+    fn scan(
+        directory: &Path,
+        config: IndexConfig,
+        cancel: &CancelToken,
+        snapshot: fn(&Path, IndexConfig, &CancelToken) -> Result<Snapshot>,
+    ) -> Result<Self> {
         let snap = snapshot(directory, config, cancel)?;
-        let mut provenance = if snap.marker.provenance {
-            Some(super::provenance::ProvenanceReader::open(
-                &snap.directory,
-                snap.marker.recorded,
-            )?)
-        } else {
-            None
-        };
+        let mut provenance = open_provenance(&snap.directory, snap.marker, &snap.issues)?;
         let header = Mdf4Writer::<File>::recording_header_bytes();
         let mut segments = Vec::with_capacity(snap.identities.len());
         let mut total_points = 0_usize;
@@ -417,8 +603,9 @@ impl RunIndex {
                 check(cancel)?;
                 let (event, used) = decode(&mut file, add(first, local)?)?;
                 let ns = event.timestamp.ticks;
-                if let Some(provenance) = &mut provenance {
-                    provenance.read_for(add(first, local)?, event.channel, ns)?;
+                let ordinal = add(first, local)?;
+                if let Some(provenance) = provenance.as_mut().filter(|p| ordinal < p.records()) {
+                    provenance.read_for(ordinal, event.channel, ns)?;
                 }
                 if local.is_multiple_of(config.stride) {
                     points.push(Point { offset, ns });
@@ -430,7 +617,7 @@ impl RunIndex {
                 remote += u64::from(event.value.flags().remote);
                 offset = add(offset, used)?;
             }
-            if remote != identity.remote || offset != identity.file.len {
+            if remote != identity.remote || offset != identity.end {
                 return Err(IndexError::InvalidRun);
             }
             segments.push(Segment {
@@ -472,6 +659,7 @@ impl RunIndex {
             config,
             marker: snap.marker,
             provenance: snap.provenance,
+            issues: snap.issues,
             header,
             segments,
             bounds,
@@ -490,6 +678,12 @@ impl RunIndex {
     #[must_use]
     pub const fn completion_counts(&self) -> CompletionCounts {
         self.marker
+    }
+
+    /// What an interrupted run lacks; empty for a committed one.
+    #[must_use]
+    pub fn issues(&self) -> &[SegmentIssue] {
+        &self.issues
     }
 
     /// Number of retained sparse points.
@@ -899,14 +1093,14 @@ impl IndexedReader {
         let offset = self.offset;
         let (observed, used) = decode(self.input.as_mut().expect("open input"), self.ordinal)?;
         if self.index.marker.provenance && self.provenance.is_none() {
-            self.provenance = Some(super::provenance::ProvenanceReader::open(
-                &self.index.directory,
-                self.index.frames(),
-            )?);
+            let index = &self.index;
+            self.provenance = open_provenance(&index.directory, index.marker, &index.issues)?;
         }
         let provenance = self
             .provenance
             .as_mut()
+            // An interruption may lose the last records of the companion.
+            .filter(|reader| self.ordinal < reader.records())
             .map(|reader| reader.read_for(self.ordinal, observed.channel, observed.timestamp.ticks))
             .transpose()?;
         self.offset = add(self.offset, used)?;
@@ -922,7 +1116,7 @@ impl IndexedReader {
             },
         };
         if self.ordinal == add(segment.first, segment.frames)? {
-            if self.offset != segment.identity.file.len {
+            if self.offset != segment.identity.end {
                 return Err(IndexError::InvalidRun);
             }
             self.segment += 1;

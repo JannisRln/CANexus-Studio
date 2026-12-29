@@ -421,28 +421,55 @@ impl ProvenanceReader {
     /// Opens a regular companion and validates its bounded route table and
     /// exact length against the committed MDF4 record count.
     pub fn open(directory: &Path, records: u64) -> io::Result<Self> {
-        let path = directory.join(NAME);
-        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        let (reader, rest) = Self::open_file(&directory.join(NAME))?;
+        if rest != 0 || reader.records != records {
+            return Err(invalid_data("MDF4 provenance record count mismatch"));
+        }
+        Ok(reader)
+    }
+
+    /// Opens the companion of an interrupted run. It may have more or fewer
+    /// records than the segments have frames ([`Self::records`]).
+    pub fn open_unfinished(directory: &Path) -> io::Result<Self> {
+        let path = Self::unfinished_path(directory).ok_or(io::ErrorKind::NotFound)?;
+        Ok(Self::open_file(&path)?.0)
+    }
+
+    /// The companion of an interrupted run, which may be sealed already.
+    pub(super) fn unfinished_path(directory: &Path) -> Option<PathBuf> {
+        [NAME, PENDING]
+            .map(|name| directory.join(name))
+            .into_iter()
+            .find(|path| path.is_file())
+    }
+
+    /// Also gives the number of bytes after the last complete record.
+    fn open_file(path: &Path) -> io::Result<(Self, u64)> {
+        if !fs::symlink_metadata(path)?.file_type().is_file() {
             return Err(invalid_data("MDF4 provenance is not a regular file"));
         }
         let mut input = BufReader::with_capacity(PROVENANCE_BUFFER_BYTES, File::open(path)?);
         let (header, routes, route_inputs) = read_route_header(&mut input)?;
         let data_start = header.len() as u64;
-        let expected = records
-            .checked_mul(RECORD)
-            .and_then(|bytes| bytes.checked_add(data_start))
-            .ok_or_else(|| invalid_data("MDF4 provenance length overflow"))?;
-        if input.get_ref().metadata()?.len() != expected {
-            return Err(invalid_data("MDF4 provenance record count mismatch"));
-        }
-        Ok(Self {
+        let bytes = input.get_ref().metadata()?.len();
+        let bytes = bytes
+            .checked_sub(data_start)
+            .ok_or_else(|| invalid_data("MDF4 provenance is too short"))?;
+        let reader = Self {
             input,
             data_start,
-            records,
+            records: bytes / RECORD,
             next: 0,
             routes,
             route_inputs,
-        })
+        };
+        Ok((reader, bytes % RECORD))
+    }
+
+    /// Number of frames with original metadata.
+    #[must_use]
+    pub const fn records(&self) -> u64 {
+        self.records
     }
 
     /// Correlates a recorded sidecar event using the same persisted route

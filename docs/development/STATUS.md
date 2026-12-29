@@ -1,15 +1,22 @@
 # Implementation status
 
+## DEV-013 / DEV-031 — An interrupted MDF4 recording opens too (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MERGEBASE`; PR opened with this change. Owned scope: Core `recording/mdf4/index.rs`, `recording/mdf4/provenance.rs`; Studio `offline_source.rs`. REQ-LOG-004 (partial).
+- Changed: an MDF4 recording without a completion marker opens directly, with its original times, bus events and XCP values, up to the last complete frame or the first missing segment. Before, only single files could be copied with **Recover recording**, without all of that. Warnings say what is missing.
+- Unchanged: the CLI and the index cache take only completed MDF4 recordings.
+- Evidence (Linux, local): Clippy; 3653 workspace tests passed, 83 ignored. In the running app (Xvfb, dark) the process was killed during an MDF4 recording; after a restart it opened with 15 s of frames and all XCP curves. Not checked: a power loss, native Windows use.
+
 ## DEV-013 — An interrupted recording opens with its XCP values (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `37eb12cc`; PR opened with this change. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/log.rs` (new), `recording/segments.rs`, `recording/bus_events.rs`, `recording.rs`; Studio `recording_controller.rs`, `recording_controller/context_log.rs` (new), `offline_source.rs`, `recording_ui.rs`, `trace_bookmarks.rs`. REQ-LOG-004, REQ-TRACE-020, REQ-MEAS-028 (partial). DEV-DEC-141.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `37eb12cc`; PR #660, merged as `SHA660` with N660 checks passed on `32d8ada3`. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/log.rs` (new), `recording/segments.rs`, `recording/bus_events.rs`, `recording.rs`; Studio `recording_controller.rs`, `recording_controller/context_log.rs` (new), `offline_source.rs`, `recording_ui.rs`, `trace_bookmarks.rs`. REQ-LOG-004, REQ-TRACE-020, REQ-MEAS-028 (partial). DEV-DEC-141.
 - Fixed: if CANexus ended during a recording, or the disk was full, the recording had no XCP layouts, and its XCP values were lost although the packets were recorded. The layouts and pointer changes are now written during the recording, at most half a second late.
 - Changed: an interrupted PCAPNG recording opens directly, including the segment that was being written. Before, that segment had to be copied with **Recover recording** first, which kept neither the bus events nor the XCP layouts. Warnings say that the recording is incomplete.
 - Changed: a segment chosen in **Open recording…** opens its whole recording, not that one file without the other segments and the XCP values. The file dialog also shows unfinished (`.partial`) segments.
 - Fixed: the bus events of an interrupted recording (error frames, controller states) were lost, because they were written in blocks of 8 KiB. They are written when they occur and shown when the recording opens.
 - Fixed: Trace bookmarks of a recording folder were lost when it was closed. They are kept like those of a single file, by the first segment.
 - Evidence (Linux, local, with `cbb1af75` merged): Clippy; 3652 workspace tests passed, 83 ignored. The Windows CI of the first revision failed: a file opened for appending only cannot be truncated there, so no XCP layout was written. Fixed; the Windows CI of the PR covers it. In the running app (Xvfb, dark) the process was killed during a recording; after a restart the recording opened with 15 s of frames and all XCP curves. Bookmarks of a folder are covered by tests only. Not checked: a power loss, a real full disk, native Windows use.
-- Remaining: an interrupted MDF4 recording still needs **Recover recording**, which recovers its frames, but neither XCP values nor bus events.
+- Remaining: interrupted MDF4 recordings (see above).
 
 ## DEV-032 — A measurement and its recording show the same (2026-12-29)
 

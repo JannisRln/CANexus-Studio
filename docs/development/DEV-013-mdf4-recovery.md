@@ -41,6 +41,16 @@ The MDF4 interchange writer still does not preserve original source/clock
 provenance and is not yet a production live recorder sink. PCAPNG remains
 the existing live recording implementation; the format choice is open.
 
+## Opening an interrupted run (2026-12-29)
+
+`RunIndex::build_unfinished` reads a run without a completion marker in place:
+its sealed segments, then the valid records of the segment that was being
+written, up to the first gap. It uses the same record scan as the salvage and
+writes nothing. The provenance companion may have fewer records than there are
+frames; frames without a record have no original metadata. `issues()` names
+what is missing, and the desktop shows it. A run with a marker that does not
+match its files is still refused. An index of an interrupted run is not saved.
+
 ## CLI
 
 ```sh
