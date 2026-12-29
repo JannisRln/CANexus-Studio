@@ -30,9 +30,10 @@ mod inspector_diff;
 mod j1939_frames;
 mod j1939_transport;
 mod j1939_widgets;
+mod keymap;
 #[cfg(test)]
 mod live_offline;
-mod measurement_keys;
+mod macros;
 mod msg_timing;
 mod native_monitors;
 mod native_renderer;
@@ -138,6 +139,7 @@ use eframe::egui;
 use native_renderer::configure_renderer;
 use shell_preferences::Group as ToolbarGroup;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -1450,7 +1452,12 @@ fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
 
 /// What to do next in a Trace without rows, or why it has none. `None` while
 /// the reason is open (a search or page is still loading) or shown elsewhere.
-fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option<&'static str> {
+fn empty_trace_hint(
+    snapshot: &Snapshot,
+    index: usize,
+    filtered: bool,
+    start_key: Option<&str>,
+) -> Option<Cow<'static, str>> {
     if snapshot.waiting_for_release || snapshot.error.is_some() {
         // The status bar reports both.
         return None;
@@ -1462,22 +1469,27 @@ fn empty_trace_hint(snapshot: &Snapshot, index: usize, filtered: bool) -> Option
         let state = &query.state;
         let finished = state.searching.is_none() && !state.loading_page && state.error.is_none();
         return (finished && filtered && state.total_matches == 0)
-            .then_some("No frame passes the filters.");
+            .then_some("No frame passes the filters.".into());
     }
     if snapshot.retained != 0 {
         let page = [&snapshot.rows, &snapshot.comparison_rows][index];
         return (filtered && !page.is_empty())
-            .then_some("No frame on this page passes the filters.");
+            .then_some("No frame on this page passes the filters.".into());
     }
-    Some(if snapshot.cleared != 0 {
+    let text = if snapshot.cleared != 0 {
         "View cleared. New frames appear here."
     } else if snapshot.replay.is_some() {
         "The recording is open. Press Play to show its frames."
     } else if snapshot.probe.is_some() {
         "Waiting for the first frame."
     } else {
-        "No frames yet. Start the measurement (F9) or open a recording from the File menu."
-    })
+        let key = start_key.map_or(String::new(), |key| format!(" ({key})"));
+        let text = format!(
+            "No frames yet. Start the measurement{key} or open a recording from the File menu."
+        );
+        return Some(text.into());
+    };
+    Some(text.into())
 }
 
 /// Reserves one status line independently of the length of live feedback.
@@ -3410,12 +3422,14 @@ impl Panels<'_> {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
                 let filtered = FilterSummary::new(trace.controls.get(mode), mode).total() != 0;
                 let index = usize::from(*panel == Panel::ComparisonTrace);
-                if let Some(hint) = empty_trace_hint(snapshot, index, filtered) {
+                let start_key = keymap::label(ui.ctx(), CommandId::StartCapture);
+                let hint = empty_trace_hint(snapshot, index, filtered, start_key.as_deref());
+                if let Some(hint) = hint {
                     ui.allocate_ui(egui::vec2(viewport, line_height), |ui| {
                         ui.add_space(line_height);
                         ui.horizontal(|ui| {
                             ui.add_space(trace_style::LEAD_WIDTH);
-                            ds::empty_state(ui, hint);
+                            ds::empty_state(ui, &hint);
                         });
                     });
                 }
@@ -5443,6 +5457,7 @@ struct App {
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    running_macro: Option<macros::Running>,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
     generators: generator_panel::GeneratorHost,
@@ -5647,8 +5662,8 @@ const SETUP_NAV_WIDTH: f32 = 200.0;
 const SETUP_NAV_MIN_WIDTH: f32 = 640.0;
 
 /// Toolbar tooltip: the action and its key.
-fn command_tooltip(id: CommandId, name: &str) -> String {
-    match command_palette::shortcut(id) {
+fn command_tooltip(ctx: &egui::Context, id: CommandId, name: &str) -> String {
+    match keymap::label(ctx, id) {
         Some(keys) => format!("{name} ({keys})"),
         None => name.to_owned(),
     }
@@ -5739,64 +5754,90 @@ enum CommandId {
     OpenRecording,
     /// Open the recording completed last in this session.
     OpenLastRecording,
+    /// Run a macro of the user, by its place in the settings.
+    Macro(u8),
+    /// End the running macro. What its steps started goes on.
+    StopMacro,
 }
 
 #[derive(Clone, Copy)]
 struct Command {
     id: CommandId,
+    /// Name in the settings of the user; never changes (REQ-CMD-002).
+    name: &'static str,
     label: &'static str,
     keywords: &'static str,
+}
+
+impl CommandId {
+    /// The stable name of the registered command; empty for a macro.
+    fn name(self) -> &'static str {
+        COMMANDS
+            .iter()
+            .find(|command| command.id == self)
+            .map_or("", |command| command.name)
+    }
 }
 
 const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::StartCapture,
+        name: "measurement.start",
         label: "Start capture",
         keywords: "capture start virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::StopCapture,
+        name: "measurement.stop",
         label: "Stop capture",
         keywords: "capture stop virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::DiscardMeasurement,
+        name: "measurement.discard",
         label: "Discard measurement data",
         keywords: "discard clear empty free release RAM memory capture trace history",
     },
     Command {
         id: CommandId::SaveLayout,
+        name: "project.save",
         label: "Save workspace layout",
-        keywords: "workspace layout save project Ctrl+S",
+        keywords: "workspace layout save project",
     },
     Command {
         id: CommandId::RestoreLayout,
+        name: "project.discard_changes",
         label: "Restore workspace layout",
         keywords: "workspace layout restore discard project changes",
     },
     Command {
         id: CommandId::ResetPanels,
+        name: "panels.reset",
         label: "Reset workspace panels",
         keywords: "workspace panels reset default",
     },
     Command {
         id: CommandId::DockFloatingPanels,
+        name: "panels.dock_all",
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
     },
     Command {
         id: CommandId::SystemDiagnostics,
+        name: "help.system_diagnostics",
         label: "System Diagnostics",
         keywords:
             "queues overflow drops memory loss retention hardware recorder developer diagnostics",
     },
     Command {
         id: CommandId::ShowBusStatistics,
+        name: "bus_statistics.show",
         label: "Show Bus Statistics",
         keywords: "bus statistics load fps rate error counters TEC REC",
     },
     Command {
         id: CommandId::ShowAccessAudit,
+        name: "access_audit.show",
         label: "Show Access & Audit",
         keywords: "access audit approvals revoke service permissions limits query",
     },
@@ -5804,251 +5845,307 @@ const COMMANDS: &[Command] = &[
     // methods as the buttons, so the application service sees one path.
     Command {
         id: CommandId::StopAllTransmit,
+        name: "transmit.stop_all",
         label: "Stop all transmission",
         keywords: "transmit tx stop all send safety",
     },
     Command {
         id: CommandId::StartRecording,
+        name: "recording.start",
         label: "Start recording",
         keywords: "record log logging measurement file pcapng mdf4",
     },
     Command {
         id: CommandId::StopRecording,
+        name: "recording.stop",
         label: "Stop recording",
         keywords: "record log logging measurement file finish",
     },
     Command {
         id: CommandId::OpenRecording,
+        name: "recording.open",
         label: "Open recording",
         keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
     },
     Command {
+        id: CommandId::StopMacro,
+        name: "macro.stop",
+        label: "Stop macro",
+        keywords: "macro sequence cancel abort end",
+    },
+    Command {
         id: CommandId::OpenLastRecording,
+        name: "recording.open_last",
         label: "Open last recording",
         keywords: "replay offline recent log file",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
+        name: "trace.profile.semantic",
         label: "Trace: Semantic profile",
         keywords: "trace view profile semantic decoded signals interpretation summary",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Combined),
+        name: "trace.profile.combined",
         label: "Trace: Combined profile",
         keywords: "trace view profile combined semantic raw evidence id data bytes",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Classic),
+        name: "trace.profile.classic",
         label: "Trace: Classic profile",
         keywords: "trace view profile classic frame columns",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Raw),
+        name: "trace.profile.raw",
         label: "Trace: Raw profile",
         keywords: "trace view profile raw bytes source frames dlc",
     },
     Command {
         id: CommandId::TracePluginView,
+        name: "trace.plugin_view",
         label: "Trace: Next plugin view",
         keywords: "trace view profile plugin extension custom provider",
     },
     Command {
         id: CommandId::TraceClearPins,
+        name: "trace.clear_pins",
         label: "Trace: Clear pinned signals",
         keywords: "trace pin unpin signal rows fixed semantic",
     },
     Command {
         id: CommandId::TraceShowSourceFrame,
+        name: "trace.source_frame",
         label: "Trace: Show source frame",
         keywords: "trace source frame occurrence chronological fixed navigate selected",
     },
     Command {
         id: CommandId::TraceChangedOnly,
+        name: "trace.changed_only",
         label: "Trace: Toggle Changed only",
         keywords: "trace changed only filter changes difference previous fixed",
     },
     Command {
         id: CommandId::TraceSetReference,
+        name: "trace.set_reference",
         label: "Trace: Set selected frame as comparison reference",
         keywords: "trace compare reference pin baseline difference diff selected",
     },
     Command {
         id: CommandId::TraceClearReference,
+        name: "trace.clear_reference",
         label: "Trace: Clear comparison reference",
         keywords: "trace compare reference unpin baseline difference diff clear",
     },
     Command {
         id: CommandId::TraceClearView,
+        name: "trace.clear_view",
         label: "Trace: Clear view",
         keywords: "trace clear empty view hide frames",
     },
     Command {
         id: CommandId::TraceShowCleared,
+        name: "trace.show_cleared",
         label: "Trace: Show cleared frames",
         keywords: "trace clear undo restore view frames",
     },
     Command {
         id: CommandId::TraceToggleAge,
+        name: "trace.age",
         label: "Trace: Toggle Age / Time",
         keywords: "trace age time timestamp column switch fixed",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
+        name: "float.trace",
         label: "Float Trace",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Trace),
+        name: "dock.trace",
         label: "Dock Trace",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::ComparisonTrace),
+        name: "float.comparison_trace",
         label: "Float Comparison Trace",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::ComparisonTrace),
+        name: "dock.comparison_trace",
         label: "Dock Comparison Trace",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Inspector),
+        name: "float.inspector",
         label: "Float Inspector",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Inspector),
+        name: "dock.inspector",
         label: "Dock Inspector",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Diagnostics),
+        name: "float.diagnostics",
         label: "Float Diagnostics",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Diagnostics),
+        name: "dock.diagnostics",
         label: "Dock Diagnostics",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Canopen),
+        name: "float.canopen",
         label: "Float CANopen",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Canopen),
+        name: "dock.canopen",
         label: "Dock CANopen",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Signals),
+        name: "float.signals",
         label: "Float Signals",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Signals),
+        name: "dock.signals",
         label: "Dock Signals",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Plot),
+        name: "float.plot",
         label: "Float Plot",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Plot),
+        name: "dock.plot",
         label: "Dock Plot",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Send),
+        name: "float.send",
         label: "Float Send",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Send),
+        name: "dock.send",
         label: "Dock Send",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trigger),
+        name: "float.trigger",
         label: "Float Trigger",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Trigger),
+        name: "dock.trigger",
         label: "Dock Trigger",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::BusStatistics),
+        name: "float.bus_statistics",
         label: "Float Bus Statistics",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::BusStatistics),
+        name: "dock.bus_statistics",
         label: "Dock Bus Statistics",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::FloatPanel(Panel::AccessAudit),
+        name: "float.access_audit",
         label: "Float Access & Audit",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::AccessAudit),
+        name: "dock.access_audit",
         label: "Dock Access & Audit",
         keywords: "redock panel window",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Device),
+        name: "setup.device",
         label: "Device setup",
         keywords: "configure hardware channels adapter",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Channels),
+        name: "setup.channels",
         label: "Channel setup",
         keywords: "measurement configuration bitrate can fd hardware mapping assignment",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Project),
+        name: "setup.project",
         label: "Project setup",
         keywords: "open project file",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Ecus),
+        name: "setup.ecus",
         label: "ECU setup",
         keywords: "xcp ecu firmware elf a2l daq epk route",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::Recording),
+        name: "setup.recording",
         label: "Recording setup",
         keywords: "open recording logging replay import",
     },
     Command {
         id: CommandId::OpenSetup(SetupSection::History),
+        name: "setup.history",
         label: "Disk history setup",
         keywords: "temporary cache storage quota",
     },
     Command {
         id: CommandId::NewProject,
+        name: "project.new",
         label: "New project",
         keywords: "create project manifest",
     },
     Command {
         id: CommandId::OpenProject,
+        name: "project.open",
         label: "Open project",
         keywords: "load switch project manifest",
     },
     Command {
         id: CommandId::PluginManager,
+        name: "plugins.manage",
         label: "Plugin manager",
         keywords: "plugins extensions capabilities",
     },
     Command {
         id: CommandId::About,
+        name: "help.about",
         label: "About CANexus Studio",
         keywords: "software information version build commit license",
     },
@@ -6196,6 +6293,7 @@ impl App {
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
+            running_macro: None,
             write_console: write_console::Host::default(),
             generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
@@ -6304,13 +6402,31 @@ impl App {
         app
     }
 
+    fn macro_menu(&mut self, ui: &mut egui::Ui) {
+        let keymap = keymap::current(ui.ctx());
+        for (id, item) in (0..).map(CommandId::Macro).zip(keymap.macros()) {
+            self.menu_command(ui, id, &item.name);
+        }
+        if !keymap.macros().is_empty() {
+            ui.separator();
+            self.menu_command(ui, CommandId::StopMacro, "Stop macro");
+        }
+        ds::quiet_controls(ui);
+        if ui
+            .add(icon_button(ToolbarIcon::Edit, "Edit macros…"))
+            .clicked()
+        {
+            self.shell_preferences.open_macros();
+        }
+    }
+
     /// Route menu actions through the same checked commands as the palette.
     fn menu_command(&mut self, ui: &mut egui::Ui, id: CommandId, label: &str) {
         let unavailable = self.command_availability(id);
         let response = if self.project_first {
             // Every entry has an icon, so the labels of a menu line up.
             let entry = icon_button(command_palette::icon(id), label);
-            let entry = match command_palette::shortcut(id) {
+            let entry = match keymap::label(ui.ctx(), id) {
                 Some(keys) => entry.shortcut_text(keys),
                 None => entry,
             };
@@ -6451,6 +6567,13 @@ impl App {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
                 }
                 self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
+                if self.project_first {
+                    ds::quiet_controls(ui);
+                    let button = icon_button(ToolbarIcon::Bolt, "Macros")
+                        .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None));
+                    egui::containers::menu::SubMenuButton::from_button(button)
+                        .ui(ui, |ui| self.macro_menu(ui));
+                }
                 ui.separator();
                 self.menu_command(ui, CommandId::SystemDiagnostics, "System Diagnostics…");
             });
@@ -6531,43 +6654,132 @@ impl App {
             || self.plugins.confirmation_open()
     }
 
-    /// F9 starts and Shift+F9 stops the measurement, also while the user types.
-    /// Stop always works; Start replaces the previous measurement, so it does
-    /// not run behind a dialog. A key without effect says why.
-    fn measurement_shortcuts(&mut self, ctx: &egui::Context) {
-        let Some(id) = measurement_keys::take(ctx) else {
+    /// Why a command cannot run without a click on it. Behind a dialog only
+    /// commands that stop something run.
+    fn command_refusal(&self, id: CommandId) -> Option<&'static str> {
+        if (self.dialog_open() || self.workspace_exit_pending) && !keymap::stops(id) {
+            return Some("Close the open dialog first.");
+        }
+        self.command_availability(id)
+    }
+
+    fn macro_note(&mut self, severity: write_console::Severity, text: String) {
+        self.write_console.console.push(severity, "Macro", text);
+    }
+
+    fn start_macro(&mut self, index: u8) {
+        let macros = &self.shell_preferences.commands().macros;
+        let Some(item) = macros.get(usize::from(index)) else {
             return;
         };
-        let reason = if id == CommandId::StartCapture
-            && (self.dialog_open() || self.workspace_exit_pending)
-        {
-            Some("Close the open dialog first.")
-        } else {
-            self.command_availability(id)
-        };
-        match reason {
-            Some(reason) => self.layout_message = Some(reason.to_owned()),
-            None => self.execute_command(id),
+        let name = item.name.clone();
+        match macros::Running::start(item, Instant::now()) {
+            Ok(running) => {
+                let steps = running.progress().1;
+                self.running_macro = Some(running);
+                let text = format!("{name}: started, {steps} steps");
+                self.macro_note(write_console::Severity::Info, text);
+            }
+            Err(error) => {
+                let text = format!("{name}: {error}");
+                self.layout_message = Some(text.clone());
+                self.macro_note(write_console::Severity::Error, text);
+            }
         }
     }
 
-    /// Ctrl+N / Ctrl+O open the matching form of the launcher or of the project
-    /// setup. Neither closes the open project.
-    fn project_shortcuts(&mut self, ctx: &egui::Context) {
-        // Never act behind a modal or while the user types in a field.
-        if self.dialog_open() || ctx.text_edit_focused() {
-            return;
+    fn stop_macro(&mut self, reason: &str) {
+        if let Some(running) = self.running_macro.take() {
+            let (step, count) = running.progress();
+            let text = format!(
+                "{}: ended at step {step} of {count}, {reason}",
+                running.name()
+            );
+            self.macro_note(write_console::Severity::Warning, text);
         }
-        let (new, open) = ctx.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-            )
+    }
+
+    /// Whether a start or stop would change nothing.
+    fn command_reached(&self, id: CommandId) -> bool {
+        let measuring = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
+        let recording = matches!(
+            self.recording.recording_view().phase,
+            recording_controller::RecordingPhaseView::Starting
+                | recording_controller::RecordingPhaseView::Recording
+        );
+        match id {
+            CommandId::StartCapture => measuring,
+            CommandId::StopCapture | CommandId::StopAllTransmit => !measuring,
+            CommandId::StartRecording => recording,
+            CommandId::StopRecording => !recording,
+            _ => false,
+        }
+    }
+
+    /// Runs at most one step of the macro per frame, through the same checks as
+    /// a shortcut.
+    fn advance_macro(&mut self, ctx: &egui::Context) {
+        // Taken out: a stop command of the macro itself does not end it.
+        let Some(mut running) = self.running_macro.take() else {
+            return;
+        };
+        let (step, count) = running.progress();
+        let next = running.next(Instant::now(), |id| {
+            if self.command_reached(id) {
+                macros::Readiness::Reached
+            } else {
+                match self.command_refusal(id) {
+                    None => macros::Readiness::Ready,
+                    Some(reason) => macros::Readiness::Unavailable(reason),
+                }
+            }
         });
-        if new {
-            self.execute_command(CommandId::NewProject);
-        } else if open {
-            self.execute_command(CommandId::OpenProject);
+        let at = format!("{}: step {step} of {count}", running.name());
+        let label = |id: CommandId| {
+            let command = COMMANDS.iter().find(|command| command.id == id);
+            command.map_or("", |command| command.label)
+        };
+        match next {
+            macros::Next::Run(id) => {
+                self.macro_note(
+                    write_console::Severity::Info,
+                    format!("{at}, {}", label(id)),
+                );
+                self.execute_command(id);
+                ctx.request_repaint();
+            }
+            macros::Next::Skip(id) => {
+                let text = format!("{at}, {} was not needed", label(id));
+                self.macro_note(write_console::Severity::Info, text);
+                ctx.request_repaint();
+            }
+            macros::Next::Wait(time) => ctx.request_repaint_after(time),
+            macros::Next::Finished => {
+                let text = format!("{}: finished", running.name());
+                self.macro_note(write_console::Severity::Info, text);
+                return;
+            }
+            macros::Next::Failed(reason) => {
+                let text = format!("{at} {reason}");
+                self.layout_message = Some(text.clone());
+                self.macro_note(write_console::Severity::Error, text);
+                return;
+            }
+        }
+        self.running_macro = Some(running);
+    }
+
+    /// Runs the command whose key was pressed in any window. Behind a dialog
+    /// only commands that stop something run. A key without effect says why.
+    fn command_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(id) = keymap::take(ctx) else {
+            return;
+        };
+        match self.command_refusal(id) {
+            None => self.execute_command(id),
+            // The start page has no line for messages.
+            Some(_) if self.project_first && self.project.open_project().is_none() => {}
+            Some(reason) => self.layout_message = Some(reason.to_owned()),
         }
     }
 
@@ -6593,7 +6805,7 @@ impl App {
         label: &str,
     ) {
         let unavailable = self.command_availability(id);
-        let tooltip = command_tooltip(id, label);
+        let tooltip = command_tooltip(ui.ctx(), id, label);
         let response = toolbar_icon(ui, icon, label, &tooltip, None, unavailable.is_none());
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
@@ -6621,7 +6833,7 @@ impl App {
             reserve,
             None,
             name,
-            &command_tooltip(id, name),
+            &command_tooltip(ui.ctx(), id, name),
             accent,
             unavailable.is_none(),
         );
@@ -7399,6 +7611,14 @@ impl App {
                 );
             }
             self.recording.status(ui);
+            if let Some(running) = &self.running_macro {
+                let (step, count) = running.progress();
+                let text = format!("{} · step {step} of {count}", running.name());
+                ds::status(ui, StatusKind::Info, &text);
+                if ds::stop_button(ui, "Stop macro", true, true).clicked() {
+                    self.execute_command(CommandId::StopMacro);
+                }
+            }
             if self.frozen[0].is_some() {
                 ui.label("View frozen");
             }
@@ -9067,6 +9287,12 @@ impl App {
         if id == CommandId::DiscardMeasurement {
             return self.discard_unavailable();
         }
+        if matches!(id, CommandId::Macro(_)) && self.running_macro.is_some() {
+            return Some("Another macro is running.");
+        }
+        if id == CommandId::StopMacro && self.running_macro.is_none() {
+            return Some("No macro is running.");
+        }
         match id {
             CommandId::StartRecording => {
                 return self.recording.start_unavailable(
@@ -9199,6 +9425,10 @@ impl App {
     fn execute_command(&mut self, id: CommandId) {
         if self.command_availability(id).is_some() {
             return;
+        }
+        // A macro must not start again what the user stops.
+        if keymap::stops(id) {
+            self.stop_macro("stopped by the user");
         }
         if self.project.open_project().is_some()
             && matches!(
@@ -9395,6 +9625,9 @@ impl App {
                     capture.stop();
                 }
             }
+            CommandId::Macro(index) => self.start_macro(index),
+            // Ended above, like for every stop command.
+            CommandId::StopMacro => {}
             CommandId::DiscardMeasurement => self.discard_open = true,
             CommandId::StartRecording => {
                 if let Ok(manager) = &self.resource_manager {
@@ -9579,6 +9812,7 @@ impl App {
         let mut focus_ids = Vec::new();
         let mut keep_open = true;
         let available = self.palette_entries();
+        let keymap = keymap::current(ctx);
         let width = (ctx.content_rect().width() - 48.0).clamp(280.0, 560.0);
         egui::Window::new("Command palette")
             .open(&mut keep_open)
@@ -9654,7 +9888,7 @@ impl App {
                                                 icon: item.icon,
                                                 label: &item.label,
                                                 detail,
-                                                shortcut: item.shortcut(),
+                                                shortcut: item.shortcut(&keymap).as_deref(),
                                                 enabled: item.unavailable.is_none(),
                                             },
                                         )
@@ -9702,6 +9936,10 @@ impl App {
         let project_open = self.project.open_project().is_some();
         let mut entries =
             command_palette::command_entries(project_open, |id| self.command_availability(id));
+        let macros = &self.shell_preferences.commands().macros;
+        entries.extend(command_palette::macro_entries(macros, |id| {
+            self.command_availability(id)
+        }));
         if let Some(pages) = self.project_pages.as_ref().filter(|_| project_open) {
             let busy = self
                 .project
@@ -10261,6 +10499,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
+        keymap::install(ui.ctx(), self.shell_preferences.commands());
+        // Before the views, so that Ctrl+Shift+K does not also open the palette.
+        if !self.shell_preferences.reads_key() {
+            keymap::note(ui.ctx());
+        }
         if design_system::text_scale_keys(ui.ctx()) {
             self.shell_preferences.remember_appearance(ui.ctx());
         }
@@ -10439,7 +10682,9 @@ impl eframe::App for App {
                 console.push(severity, source, text)
             });
         if self.project_first && self.project.open_project().is_none() {
-            self.project_shortcuts(ui.ctx());
+            self.command_shortcuts(ui.ctx());
+            // Never go on in the next project.
+            self.stop_macro("the project was closed");
             self.update_window_title(ui.ctx(), false);
             design_system::native_scope(ui, |ui| {
                 ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
@@ -10465,17 +10710,8 @@ impl eframe::App for App {
             self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
         }
-        self.measurement_shortcuts(ui.ctx());
-        if self.project_first && !self.workspace_exit_pending {
-            self.project_shortcuts(ui.ctx());
-        }
-        if !self.workspace_exit_pending
-            && ui
-                .ctx()
-                .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-        {
-            self.execute_command(CommandId::SaveLayout);
-        }
+        self.command_shortcuts(ui.ctx());
+        self.advance_macro(ui.ctx());
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
                 && self
@@ -11153,7 +11389,7 @@ impl eframe::App for App {
                     viewport,
                     builder,
                     |ui, class| {
-                        measurement_keys::note(ui.ctx());
+                        keymap::note(ui.ctx());
                         if ui.input(|input| input.viewport().close_requested()) {
                             if busy {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -12503,7 +12739,8 @@ mod tests {
     #[test]
     fn an_empty_trace_says_what_to_do_or_why_it_is_empty() {
         let mut snapshot = Snapshot::default();
-        let hint = |snapshot: &Snapshot, filtered| empty_trace_hint(snapshot, 0, filtered);
+        let hint =
+            |snapshot: &Snapshot, filtered| empty_trace_hint(snapshot, 0, filtered, Some("F9"));
         assert!(hint(&snapshot, false).unwrap().contains("F9"));
         snapshot.cleared = 4;
         assert!(hint(&snapshot, false).unwrap().starts_with("View cleared"));
@@ -12527,7 +12764,7 @@ mod tests {
                 stats: Arc::from([]),
                 state: query.clone(),
             }));
-            assert_eq!(hint(&snapshot, filtered), expected);
+            assert_eq!(hint(&snapshot, filtered).as_deref(), expected);
         }
         snapshot.waiting_for_release = true;
         assert_eq!(hint(&snapshot, true), None);
@@ -12973,12 +13210,13 @@ mod tests {
     fn f9_starts_and_shift_f9_stops_but_start_waits_for_dialogs() {
         let press = |app: &mut App, modifiers| {
             let input = egui::RawInput {
-                events: vec![measurement_keys::key_event(modifiers)],
+                events: vec![keymap::key_event(egui::Key::F9, modifiers)],
                 ..Default::default()
             };
             // A new context has no held key from the previous press.
             run_ui_frame(&egui::Context::default(), input, |ui| {
-                app.measurement_shortcuts(ui.ctx());
+                keymap::note(ui.ctx());
+                app.command_shortcuts(ui.ctx());
             });
         };
         let mut app = App::new(false, None);
@@ -13005,6 +13243,134 @@ mod tests {
         press(&mut app, egui::Modifiers::SHIFT);
         assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
         stop_and_join(&mut app);
+    }
+
+    #[test]
+    fn a_changed_key_runs_its_command_and_the_start_page_only_opens_projects() {
+        let ctx = egui::Context::default();
+        let mut custom = keymap::Custom::default();
+        let keys = "Ctrl+Shift+D".parse().unwrap();
+        custom.assign(CommandId::SystemDiagnostics, keys).unwrap();
+        keymap::install(&ctx, &custom);
+        let press = |app: &mut App, key, modifiers| {
+            let input = egui::RawInput {
+                events: vec![keymap::key_event(key, modifiers)],
+                ..Default::default()
+            };
+            run_ui_frame(&ctx, input, |ui| {
+                keymap::note(ui.ctx());
+                app.command_shortcuts(ui.ctx());
+            });
+        };
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let mut app = App::new(false, None);
+        press(&mut app, egui::Key::D, both);
+        assert!(app.developer_diagnostics_open);
+
+        let mut launcher = App::new_with_project_mode(false, None, true);
+        launcher.project = project_ui::ProjectUi::with_store_path(None);
+        press(&mut launcher, egui::Key::F9, egui::Modifiers::NONE);
+        assert!(launcher.capture.is_none() && launcher.layout_message.is_none());
+        press(&mut launcher, egui::Key::N, egui::Modifiers::COMMAND);
+        assert_eq!(launcher.setup_section, Some(SetupSection::Project));
+    }
+
+    /// An app with one macro and a function that draws frames until `done`.
+    fn app_with_macro(steps: &[&str]) -> App {
+        let steps = steps.iter().map(|name| match name.parse() {
+            Ok(ms) => macros::Step::WaitMs(ms),
+            Err(_) => macros::Step::Run((*name).to_owned()),
+        });
+        let mut app = App::new(false, None);
+        app.shell_preferences.commands_mut().macros = vec![macros::Macro {
+            name: "Run".into(),
+            keys: None,
+            steps: steps.collect(),
+        }];
+        app
+    }
+
+    fn advance_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "macro timed out");
+            app.advance_macro(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_macro_runs_commands_of_two_modules_in_order_and_logs_them() {
+        let mut app = app_with_macro(&[
+            "measurement.start",
+            "measurement.start",
+            "20",
+            "help.system_diagnostics",
+            "measurement.stop",
+        ]);
+        app.execute_command(CommandId::Macro(0));
+        assert!(app.capture.is_none(), "steps run frame by frame");
+        let another = app.command_availability(CommandId::Macro(0));
+        assert_eq!(another, Some("Another macro is running."));
+        advance_until(&mut app, |app| app.running_macro.is_none());
+        assert!(app.developer_diagnostics_open);
+        assert!(app.capture.as_ref().is_some_and(Capture::is_stopping));
+        let log = app.write_console.console.texts("Macro");
+        assert_eq!(
+            log,
+            [
+                "Run: started, 5 steps",
+                "Run: step 1 of 5, Start capture",
+                "Run: step 2 of 5, Start capture was not needed",
+                "Run: step 4 of 5, System Diagnostics",
+                "Run: step 5 of 5, Stop capture",
+                "Run: finished",
+            ]
+        );
+        stop_and_join(&mut app);
+    }
+
+    #[test]
+    fn a_stop_by_the_user_also_ends_the_macro() {
+        for stop in [CommandId::StopCapture, CommandId::StopMacro] {
+            let mut app = app_with_macro(&["measurement.start", "60000", "measurement.start"]);
+            app.execute_command(CommandId::Macro(0));
+            advance_until(&mut app, |app| {
+                let running = app.running_macro.as_ref();
+                running.is_some_and(|running| running.progress().0 == 2)
+            });
+            app.execute_command(stop);
+            assert!(app.running_macro.is_none());
+            let log = app.write_console.console.texts("Macro");
+            assert_eq!(
+                log.last().map(String::as_str),
+                Some("Run: ended at step 2 of 3, stopped by the user")
+            );
+            // Ending the macro alone leaves the measurement running.
+            let stopping = app.capture.as_ref().is_some_and(Capture::is_stopping);
+            assert_eq!(stopping, stop == CommandId::StopCapture);
+            app.execute_command(CommandId::StopCapture);
+            stop_and_join(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_macro_waits_behind_a_dialog_and_does_not_start_with_an_unknown_command() {
+        let mut app = app_with_macro(&["measurement.start"]);
+        app.execute_command(CommandId::Macro(0));
+        app.about_open = true;
+        app.advance_macro(&egui::Context::default());
+        assert!(app.capture.is_none() && app.running_macro.is_some());
+        app.execute_command(CommandId::StopMacro);
+
+        let mut app = app_with_macro(&["measurement.start", "measurement.discard"]);
+        app.execute_command(CommandId::Macro(0));
+        assert!(app.running_macro.is_none() && app.capture.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Run: No command measurement.discard for macros in this version")
+        );
     }
 
     #[test]

@@ -71,10 +71,6 @@ pub(crate) enum WelcomeAction {
 
 /// Below this logical width the launcher stacks its start and history panes.
 const WELCOME_TWO_PANE_WIDTH: f32 = 760.0;
-/// Launcher shortcut hints; the host binds the same keys to the checked commands.
-pub(crate) const SHORTCUT_NEW: &str = "Ctrl+N";
-pub(crate) const SHORTCUT_OPEN: &str = "Ctrl+O";
-
 /// Product mark, name, purpose and build version.
 fn welcome_brand(ui: &mut egui::Ui) {
     let tokens = design_system::theme_for(ui.visuals());
@@ -2302,7 +2298,7 @@ impl ProjectUi {
                         ui,
                         ToolbarIcon::NewProject,
                         "New project",
-                        Some(SHORTCUT_NEW),
+                        crate::keymap::label(ui.ctx(), crate::CommandId::NewProject).as_deref(),
                         Some(self.creating),
                         true,
                     )
@@ -2318,7 +2314,7 @@ impl ProjectUi {
                         ui,
                         ToolbarIcon::OpenProject,
                         "Open project",
-                        Some(SHORTCUT_OPEN),
+                        crate::keymap::label(ui.ctx(), crate::CommandId::OpenProject).as_deref(),
                         Some(!self.creating),
                         true,
                     )
