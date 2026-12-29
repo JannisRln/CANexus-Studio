@@ -2,9 +2,9 @@
 
 ## DEV-029 — Notice when project files change on disk (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-166.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-166.
 - Added: the status bar names [pages, objects and new DBC files that changed outside of CANexus](DEV-029-modular-page-storage.md#changes-from-outside-2026-12-29), for example by `git pull`, and has a button to reload the project. Before, only `canexus.toml` and the listed resources were watched, and the reload was only in the setup.
-- Evidence (Linux, local): Clippy; 3801 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): a page and an ECU file changed outside; the button locked during a measurement and with an unsaved page; saving kept the page name from outside and the own new page; the reload; a page file with conflict markers. Not checked: a network drive, native Windows use.
+- Evidence (Linux, local): Clippy; 3801 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, demo project): a page and an ECU file changed outside; the button locked during a measurement and with an unsaved page; saving kept the page name from outside and the own new page; the reload; a page file with conflict markers. Not checked: a network drive, native Windows use.
 - Remaining for REQ-GIT-006: show both values of a conflict and choose one.
 
 ## DEV-025 — Frame Difference as a widget (2026-12-29)
