@@ -14,7 +14,10 @@ use std::sync::Arc;
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    measurement::xcp::poll_observation,
+    measurement::{
+        xcp::poll_observation,
+        xcp_replay::{AddressChange, ContextPlace},
+    },
     xcp::{
         calibration::{PointerFault, Pointers, PreparedDaq},
         dynamic_daq::ListRequest,
@@ -222,12 +225,20 @@ impl Pending {
                 .any(|entry| entry.signal == id);
             if listed && !dynamic.following.displaced.contains(&id) {
                 dynamic.following.displaced.push(id);
-                self.context.displaced(frame.id.sequence);
             }
+            let place = match now {
+                Some(Ok(at)) => ContextPlace::At(at.address(), at.extension()),
+                Some(Err(PointerFault::Unread)) | None => ContextPlace::Unread,
+                Some(Err(_)) => ContextPlace::Lost,
+            };
+            self.context.changes.push(AddressChange {
+                sequence: frame.id.sequence,
+                signal: id,
+                place,
+            });
             // The old value must not stand as the current one. `Unread` only
             // lasts until the next pointer of this round was read.
-            let lost = matches!(now, Some(Err(fault)) if fault != PointerFault::Unread);
-            if lost && self.stream.is_some() {
+            if place == ContextPlace::Lost && self.stream.is_some() {
                 let at = index(id)
                     .filter(|at| *at < dynamic.output.values.len())
                     .ok_or("Unknown polled signal")?;
@@ -244,30 +255,11 @@ impl Pending {
     }
 }
 
-/// Decode contexts a recording needs of one acquisition.
+/// What a recording was told about one acquisition.
 #[derive(Default)]
 pub(super) struct Contexts {
-    taken: bool,
-    /// Frame that showed the latest displaced signal.
-    from: Option<u64>,
-}
-
-impl Contexts {
-    fn displaced(&mut self, sequence: u64) {
-        // Without the first context, one from the start covers both. It
-        // leaves out the signal from the start, never shows a wrong value.
-        if self.taken {
-            self.from = Some(sequence);
-            self.taken = false;
-        }
-    }
-
-    /// First frame of a context that was not handed out yet.
-    pub(super) fn due(&self, start: u64) -> Option<u64> {
-        (!self.taken).then(|| self.from.unwrap_or(start))
-    }
-
-    pub(super) fn take(&mut self) {
-        self.taken = true;
-    }
+    /// The decode context was handed out.
+    pub(super) taken: bool,
+    /// Places of the signals behind pointers that were not handed out yet.
+    pub(super) changes: Vec<AddressChange>,
 }

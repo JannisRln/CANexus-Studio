@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::send_engine::xcp::ContextNews;
 use canexus_core::{
     can::CanId,
     event::ChannelId,
@@ -165,6 +166,25 @@ impl RecordingTap {
                 slot.error.get_or_insert_with(|| {
                     format!("XCP DAQ decode context unavailable: {error:?}")
                 });
+            }
+        }
+    }
+
+    /// Notes what a recording needs of the running XCP acquisition.
+    pub(crate) fn note_xcp(&self, news: ContextNews) {
+        match news {
+            ContextNews::Started(context) => {
+                self.note_daq_context(context.map(|context| *context));
+            }
+            ContextNews::Moved(changes) => {
+                let mut slot = lock(&self.daq_contexts);
+                // After an error the last context may be of another session,
+                // and the recording is incomplete anyway.
+                if slot.error.is_none() {
+                    if let Some(context) = slot.contexts.last_mut() {
+                        Arc::make_mut(context).follow(&changes);
+                    }
+                }
             }
         }
     }

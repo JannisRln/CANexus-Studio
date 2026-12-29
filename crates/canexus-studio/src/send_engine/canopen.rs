@@ -1776,7 +1776,7 @@ mod tests {
     }
     mod xcp_sessions {
         use super::{frame, ms, probe, EventDirection, Fixture, TxCommand};
-        use crate::send_engine::xcp::{Expected, Mode, Phase, Probe};
+        use crate::send_engine::xcp::{ContextNews, Expected, Mode, Phase, Probe};
         use canexus_core::xcp::{
             daq::{ListSpec, RESOURCE},
             identity::Compatibility,
@@ -2224,11 +2224,13 @@ mod tests {
             );
             // DEV-DEC-049: the decode context is handed out once and decodes
             // the recorded raw DTO to the same value as the live session.
-            let context = f.engine.take_xcp_context().unwrap().unwrap();
+            let Some(ContextNews::Started(Ok(context))) = f.engine.take_xcp_context() else {
+                panic!("no decode context");
+            };
             assert!(f.engine.take_xcp_context().is_none());
             assert!(context.from_sequence < dto.id.sequence);
             let mut replay =
-                canexus_core::measurement::xcp_replay::XcpReplayDecoder::new(vec![context])
+                canexus_core::measurement::xcp_replay::XcpReplayDecoder::new(vec![*context])
                     .unwrap();
             replay.offer(&dto, 7);
             let replayed = replay.take_batches();
@@ -2331,6 +2333,13 @@ mod tests {
                 batch.samples[0].1.provenance,
                 canexus_core::measurement::SampleProvenance::XcpPoll { signal: 1, .. }
             ));
+            // A recording needs to know which signal is at the address.
+            let Some(ContextNews::Started(Ok(context))) = f.engine.take_xcp_context() else {
+                panic!("no decode context");
+            };
+            assert!(context.lists.is_empty() && context.changes.is_empty());
+            assert_eq!(context.polls[0].address, Some((0x138, 2)));
+            assert!(context.from_sequence > 0);
             assert!(f.engine.take_xcp_context().is_none());
             // Not before the period is over.
             f.tick(300);

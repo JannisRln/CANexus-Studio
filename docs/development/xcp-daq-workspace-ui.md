@@ -262,7 +262,7 @@ pointers are read again at least every 100 ms:
 | Pointer | Value |
 | --- | --- |
 | Unchanged | Measured by DAQ at its rate |
-| Changed | Read every 100 ms at the new address, until DAQ is restarted |
+| Changed | Read every 100 ms at the new address, until DAQ is restarted; a recording replays these values as well |
 | Null, misaligned, outside the ranges or refused by the ECU | None, until the pointer is valid again |
 
 To change a value, drag it to a [Calibration Table](#calibration-table) and

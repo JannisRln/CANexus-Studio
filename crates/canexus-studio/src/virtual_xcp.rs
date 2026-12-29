@@ -408,8 +408,11 @@ fn pointer_data() -> [(u32, Vec<u8>); 5] {
 
 #[cfg(test)]
 mod tests {
+    mod recorded;
+
     use super::*;
     use canexus_core::xcp::symbols::{Catalog, Limits};
+    use recorded::Recorded;
 
     #[test]
     fn symbols_match_the_demo_elf() {
@@ -704,7 +707,6 @@ mod tests {
         let layout = if loaded { Layout::Calibrated } else { layout };
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
-            recording_ui::RecordingUi,
             send_engine::{
                 xcp::{DynamicPlan, Expected, Mode, Phase, Probe},
                 RowJob, RowState, Schedule, TxCommand,
@@ -737,13 +739,15 @@ mod tests {
             }
         };
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-        let tap = RecordingUi::new().tap();
+        let mut recorded = Recorded::new();
+        let tap = recorded.tap();
+        let manager = ResourceManager::new(manual_profile(32).unwrap());
         let mut capture = Capture::start_with_source(
             Arc::clone(&snapshot),
-            ResourceManager::new(manual_profile(32).unwrap()),
+            manager.clone(),
             Arc::new(Mutex::new(PageRequests::default())),
             Arc::clone(&tap),
-            None,
+            Some(recorded.feed()),
             None,
             source,
         )
@@ -921,7 +925,7 @@ mod tests {
             exclusive_confirmed: false,
             allocation_confirmed: false,
         };
-        let descriptors = keys
+        let descriptors: Vec<_> = keys
             .iter()
             .map(|key| XcpSignalDescriptor {
                 key: XcpSignalKey::new(
@@ -964,6 +968,13 @@ mod tests {
                 .unwrap(),
             _ => prepared,
         };
+        let compared = matches!(
+            layout,
+            Layout::Split | Layout::Mixed | Layout::Polled | Layout::Pointers | Layout::NullPointer
+        );
+        if compared {
+            recorded.start(manager.recorder_budget(), &descriptors);
+        }
         let polled = matches!(layout, Layout::Polled | Layout::Arrays);
         let pointers = matches!(layout, Layout::Pointers | Layout::NullPointer);
         let plan = if polled {
@@ -1052,13 +1063,14 @@ mod tests {
                 values_behind_pointers_are_written(&link, target, &plan);
             } else {
                 assert_eq!(status.pointers.len(), 1);
-                assert!(tap.daq_contexts().0.is_empty());
+                assert!(tap.daq_contexts().0[0].lists.is_empty());
             }
             link.send(TxCommand::XcpEnd(target)).unwrap();
             wait(
                 "stop of the pointer session",
                 Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
             );
+            recorded.finish();
             capture.stop();
             wait("capture end", Box::new(|| capture.is_finished()));
             return;
@@ -1236,6 +1248,9 @@ mod tests {
             "verified stop and disconnect",
             Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
         );
+        if compared {
+            recorded.finish();
+        }
         capture.stop();
         wait("capture end", Box::new(|| capture.is_finished()));
     }
@@ -1246,7 +1261,7 @@ mod tests {
         tap: &crate::recording_controller::RecordingTap,
     ) {
         use crate::send_engine::xcp::{Phase, PointerNote};
-        use canexus_core::xcp::calibration::PointerFault;
+        use canexus_core::{measurement::xcp_replay::ContextPlace, xcp::calibration::PointerFault};
         let note = |name: &str| {
             let (_, status) = link.probe_status();
             assert!(status.busy(), "{:?} {:?}", status.phase, status.reason);
@@ -1286,20 +1301,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(note("fault_list->next->value"), None);
-        // A recording knows from which frame on the old address is stale.
+        // A recording knows from which frame on the old address is stale, and
+        // where the value is since then.
         let (contexts, error) = tap.daq_contexts();
-        assert_eq!((contexts.len(), error), (2, None));
-        assert!(contexts[0].from_sequence < contexts[1].from_sequence);
-        let moved = |context: &canexus_core::measurement::xcp_replay::XcpDaqDecodeContext| {
-            let entries = context
-                .lists
-                .iter()
-                .flat_map(|list| list.odts.iter().flatten());
-            let moved = entries.filter(|entry| entry.moved);
-            moved.map(|entry| entry.signal).collect::<Vec<_>>()
-        };
-        assert!(moved(&contexts[0]).is_empty());
-        assert_eq!(moved(&contexts[1]), [4]);
+        assert_eq!((contexts.len(), error), (1, None));
+        let moved: Vec<_> = contexts[0]
+            .changes
+            .iter()
+            .filter(|change| change.sequence > contexts[0].from_sequence)
+            .collect();
+        assert!(!moved.is_empty());
+        assert!(moved
+            .iter()
+            .all(|change| change.signal == 4 && matches!(change.place, ContextPlace::At(_, 0))));
     }
 
     /// Writes in the session of [`pointer_keys`] while DAQ runs.

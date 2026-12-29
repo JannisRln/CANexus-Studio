@@ -1,8 +1,17 @@
 # Implementation status
 
+## DEV-044 — Polled XCP values are replayed (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `73a08a44`; PR opened with this change. Owned scope: Core `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs` (new), `xcp/calibration.rs` (`polls`); Studio `send_engine/xcp.rs`, `send_engine/xcp/follow.rs`, `recording_controller.rs`, `offline_source.rs`. REQ-MEAS-028 (partial), DEV-DEC-139.
+- Fixed: a value behind a pointer became invalid in a recording as soon as the pointer changed, while it went on in the measurement. The Signal Explorer counted every following packet as a decoder issue. In the demo project this was `active_gear→ratio` after the first gear change.
+- Fixed: variables without a rate, which are polled, had no values in a recording at all.
+- Changed: the format of the XCP context in a recording. XCP values of recordings made before are not replayed any more; their frames and DBC signals are.
+- Evidence (Linux, local): Clippy; 3624 workspace tests passed, 83 ignored. New tests record a measurement of the simulated ECU and compare every live value with the replay: DAQ, polling, both together, a changed pointer (about 2,250 values) and a null pointer. Tried in the running app under Xvfb (dark theme) with a 30 s recording of the demo ECU. Not checked: a real ECU or adapter, native Windows use, light theme.
+- Remaining for DEV-044: UDS and SDO providers, qualification.
+
 ## DEV-032 — Trace and Graphics linked over pages (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d7d3c615`; PR opened with this change. Owned scope: `project_pages/reveal.rs` (new), `signals.rs`, `main.rs`, `extra_trace.rs`. REQ-CAN-012, REQ-TRACE-020 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d7d3c615`; PR #656, merged as `73a08a44` with 7 of 7 checks passed on `890365dc`. Owned scope: `project_pages/reveal.rs` (new), `signals.rs`, `main.rs`, `extra_trace.rs`. REQ-CAN-012, REQ-TRACE-020 (partial).
 - Fixed: "Inspect sample" of a plot and "Show exact frame in Plot" of the Inspector only found widgets on the same page. In the demo project, Trace and Graphics are on different pages, so neither worked. Both now open the page of the other widget.
 - Implemented: "Show in Graphics" in the menu of a Trace row.
 - Checked: saving and restoring the layout of project pages is covered by existing tests (split, floating and minimized widgets, settings per widget, sample project without changes). No gap found in them.
