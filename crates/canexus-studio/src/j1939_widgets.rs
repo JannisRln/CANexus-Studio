@@ -172,6 +172,7 @@ impl Host<'_> {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct J1939View {
     /// Zero-based channel number, as in the Trace.
+    #[serde(with = "crate::channel_names")]
     pub(crate) channel: u32,
     pub(crate) ecu: Option<u8>,
     /// Diagnostics shows the previously active faults (DM2).

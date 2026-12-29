@@ -264,7 +264,11 @@ impl CalibrationSession<'_> {
         let write = if raw {
             Err(WriteBlock::UnsupportedType)
         } else if !map.writable {
-            Err(WriteBlock::ReadOnly)
+            Err(if self.declared_constant(&first) {
+                WriteBlock::ReadOnly
+            } else {
+                WriteBlock::MeasureOnly
+            })
         } else {
             let writable = identity::elf_writable_ranges(artifact).unwrap_or_default();
             self.write_target(&first, &writable).and_then(|_| {

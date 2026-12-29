@@ -10,12 +10,13 @@ use std::collections::BTreeMap;
 
 use canexus_core::measurement::{
     formula::{valid_input_name, Formula, MAX_FORMULA_BYTES, MAX_FORMULA_INPUTS},
-    frame_source::{CanopenSignal, CanopenSignalKey},
+    frame_source::CanopenSignalKey,
     xcp::XcpSignalReference,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    channel_ref::{CanopenReference, ChannelRef},
     generator_sequence::typed_id,
     interactive_generator::{portable_path, valid_name},
     valid_page_name,
@@ -57,7 +58,7 @@ pub struct ComputedDefinition {
 pub enum ComputedInput {
     Dbc(DbcInput),
     Xcp(XcpSignalReference),
-    Canopen(CanopenSignal),
+    Canopen(CanopenReference),
     /// Another computed signal of the project.
     Computed {
         id: String,
@@ -72,7 +73,7 @@ pub struct DbcInput {
     pub path: String,
     /// Channel the DBC is assigned to; absent if it applies to all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<u32>,
+    pub channel: Option<ChannelRef>,
     pub can_id: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extended: bool,
@@ -88,7 +89,7 @@ impl ComputedInput {
                     && typed_id(dbc.can_id, dbc.extended).is_some()
             }
             Self::Xcp(_) => true,
-            Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
+            Self::Canopen(signal) => CanopenSignalKey::new(signal.on(0)).is_some(),
             Self::Computed { id } => valid_page_name(id),
         }
     }

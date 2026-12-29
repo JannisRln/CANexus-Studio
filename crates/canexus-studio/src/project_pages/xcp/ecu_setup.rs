@@ -15,7 +15,11 @@ use super::{
     ecu_create::{self, ResourceField},
     signal_list,
 };
-use crate::{project_ui::ProjectUi, toolbar_icons::ToolbarIcon};
+use crate::{
+    file_picker::{FileFilter, FilePicker},
+    project_ui::ProjectUi,
+    toolbar_icons::ToolbarIcon,
+};
 
 /// The ECUs tab of the Measurement setup dialog.
 #[derive(Default)]
@@ -64,6 +68,7 @@ struct Form {
     extended: bool,
     timeout_ms: u64,
     identity: Identity,
+    /// Without an address, the check uses the EPK the ELF declares.
     epk_address: String,
     epk_length: u8,
     epk_extension: String,
@@ -83,6 +88,8 @@ struct Form {
     a2l_events: Option<A2lEvents>,
     /// Result of the last A2L import.
     a2l_note: Option<(StatusKind, String)>,
+    /// Dialog for the place of the ELF on this computer.
+    local_elf: FilePicker,
     /// RAM ranges being read from the ELF off the GUI thread.
     elf_ranges: Option<ElfRanges>,
     elf_note: Option<(StatusKind, String)>,
@@ -91,19 +98,9 @@ struct Form {
 
 type ElfRanges = std::sync::mpsc::Receiver<Result<Vec<(u64, u64)>, String>>;
 
-/// Joins neighbouring RAM ranges across the smallest gaps until they fit the
-/// ECU definition. Only ELF variables are ever read, so a range that also
-/// covers a gap admits nothing in the gap.
-fn ranges_from_elf(mut found: Vec<(u64, u64)>) -> Vec<Range> {
-    while found.len() > xcp_ecu::MAX_DAQ_RANGES {
-        let gap = |i: usize| found[i + 1].0 - (found[i].0 + found[i].1);
-        let at = (0..found.len() - 1)
-            .min_by_key(|&i| gap(i))
-            .expect("more than one range");
-        let (start, length) = found.remove(at + 1);
-        found[at].1 = start + length - found[at].0;
-    }
-    found
+/// RAM of an ELF as entered ranges, at most as many as a definition can have.
+fn ranges_from_elf(found: Vec<(u64, u64)>) -> Vec<Range> {
+    super::dynamic::join_ranges(found, xcp_ecu::MAX_DAQ_RANGES)
         .into_iter()
         .map(|(start, length)| Range {
             elf_start: hex(start),
@@ -153,6 +150,9 @@ impl Form {
                 extension,
                 length,
             } => (Identity::Epk, hex(address), length, hex(extension)),
+            xcp_ecu::IdentityContract::EpkFromElf { extension } => {
+                (Identity::Epk, String::new(), 32, hex(extension))
+            }
             xcp_ecu::IdentityContract::VendorGetIdBuildId { .. } => {
                 (Identity::BuildId, String::new(), 32, "0".into())
             }
@@ -201,6 +201,7 @@ impl Form {
             rates: ecu.daq.rates.clone(),
             a2l_events: None,
             a2l_note: None,
+            local_elf: FilePicker::default(),
             elf_ranges: None,
             elf_note: None,
             error: None,
@@ -274,11 +275,13 @@ impl Form {
             Identity::Epk => {
                 let mut identity = Table::new();
                 identity.insert("kind".into(), Value::String("epk".into()));
-                identity.insert(
-                    "address".into(),
-                    Value::Integer(parse_hex("EPK address", &self.epk_address)?),
-                );
-                identity.insert("length".into(), Value::Integer(self.epk_length.into()));
+                if !self.epk_address.trim().is_empty() {
+                    identity.insert(
+                        "address".into(),
+                        Value::Integer(parse_hex("EPK address", &self.epk_address)?),
+                    );
+                    identity.insert("length".into(), Value::Integer(self.epk_length.into()));
+                }
                 let extension = parse_hex("EPK extension", &self.epk_extension)?;
                 if extension != 0 {
                     identity.insert("extension".into(), Value::Integer(extension));
@@ -596,9 +599,30 @@ impl EcuSetup {
         } else {
             None
         };
-        form_ui(ui, form, &channels, &directory, &shown, |ui| {
+        let saved_elf = table.get("elf").and_then(Value::as_str);
+        let mut local = LocalElf {
+            // A path that was only typed has no place to change yet.
+            known: saved_elf == Some(form.elf.value.trim())
+                && opened_elf(project, form.elf.value.trim()),
+            path: project
+                .local_elf(form.elf.value.trim())
+                .map(std::path::Path::to_owned),
+            busy: project.workspace_busy(),
+            change: None,
+        };
+        form_ui(ui, form, &mut local, &channels, &directory, &shown, |ui| {
             signal_list::connection_test(ui, &id, hint);
         });
+        if let Some(path) = local.change {
+            let expression = form.elf.value.trim().to_owned();
+            if let Err(error) = project.set_local_elf(expression, path) {
+                form.error = Some(error);
+            }
+        }
+        if local.busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // Compare meaning, not formatting: key order and implicit defaults
         // are no change.
         let parsed = |table: &Table| {
@@ -899,8 +923,14 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
     }
 }
 
-/// Fills the address ranges with the RAM of the chosen ELF.
-fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path) {
+/// Says where the memory comes from, and enters the RAM of the chosen ELF on
+/// request.
+fn elf_ranges_ui(
+    ui: &mut egui::Ui,
+    form: &mut Form,
+    local: Option<&std::path::Path>,
+    directory: &std::path::Path,
+) {
     if let Some(receiver) = &form.elf_ranges {
         match receiver.try_recv() {
             Ok(result) => {
@@ -914,7 +944,10 @@ fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path
                         form.ranges = ranges_from_elf(found);
                         (
                             StatusKind::Success,
-                            format!("RAM ranges taken from the ELF: {}.", form.ranges.len()),
+                            format!(
+                                "RAM ranges entered from the ELF: {}. They do not follow a new build.",
+                                form.ranges.len()
+                            ),
                         )
                     }
                     Err(error) => (StatusKind::Error, format!("ELF: {error}")),
@@ -935,14 +968,14 @@ fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path
     } else if ui
         .add_enabled(
             !elf.is_empty(),
-            crate::toolbar_icons::icon_button(ToolbarIcon::Refresh, "RAM from ELF"),
+            crate::toolbar_icons::icon_button(ToolbarIcon::Refresh, "Enter RAM of the ELF"),
         )
-        .on_hover_text("Replace the ranges with the writable memory of the firmware ELF")
+        .on_hover_text("Enter the writable memory of the firmware ELF as ranges, so that Calibration Tables can write there")
         .on_disabled_hover_text("Choose the ELF of this ECU first")
         .clicked()
     {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let path = directory.join(&elf);
+        let path = local.map_or_else(|| directory.join(&elf), std::path::Path::to_owned);
         std::thread::spawn(move || {
             let _ = sender.send(
                 std::fs::read(&path)
@@ -961,15 +994,86 @@ fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path
     } else if form.ranges.is_empty() && form.elf_ranges.is_none() {
         components::status(
             ui,
-            StatusKind::Warning,
-            "No range set: no variable can be measured.",
+            StatusKind::Neutral,
+            "Measures the whole RAM of the firmware, also after a new build. Writing needs an entered range.",
         );
     }
 }
 
+/// Where this computer has the ELF of the shown ECU.
+struct LocalElf {
+    /// Whether the project knows the ELF, so that it can have a place here.
+    known: bool,
+    path: Option<std::path::PathBuf>,
+    busy: bool,
+    /// The choice of the user; `Some(None)` returns to the project's path.
+    change: Option<Option<std::path::PathBuf>>,
+}
+
+fn opened_elf(project: &ProjectUi, expression: &str) -> bool {
+    project.open_project().is_some_and(|opened| {
+        opened.resources.iter().any(|resource| {
+            resource.kind == canexus_project::ResourceKind::Elf && resource.expression == expression
+        })
+    })
+}
+
+/// The place of the ELF on this computer. A choice applies at once, because
+/// it changes no project file.
+fn local_elf_ui(
+    ui: &mut egui::Ui,
+    picker: &mut FilePicker,
+    local: &mut LocalElf,
+    directory: &std::path::Path,
+) {
+    if !local.known {
+        return;
+    }
+    const TITLE: &str = "Choose the ELF on this computer";
+    ui.horizontal_wrapped(|ui| {
+        ui.small("This computer").on_hover_text(
+            "Where you have this firmware, if your build folder is another one. It applies at once, only to you, and is not part of the project. Signals and settings keep the path of the project.",
+        );
+        match &local.path {
+            Some(path) => ui.small(path.display().to_string()),
+            None => ui.weak("uses the path of the project"),
+        };
+        if components::button(ui, ButtonKind::Quiet, "Choose…", !local.busy)
+            .on_hover_text(TITLE)
+            .clicked()
+        {
+            picker.open(
+                ui,
+                TITLE,
+                FileFilter {
+                    extensions: ELF_EXTENSIONS,
+                },
+                "",
+                local
+                    .path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .or(Some(directory)),
+            );
+        }
+        if local.path.is_some()
+            && components::button(ui, ButtonKind::Quiet, "Use the project's path", !local.busy)
+                .clicked()
+        {
+            local.change = Some(None);
+        }
+    });
+    if let Some(path) = picker.ui(ui) {
+        local.change = Some(Some(path));
+    }
+}
+
+const ELF_EXTENSIONS: &[&str] = &["elf", "axf", "out"];
+
 fn form_ui(
     ui: &mut egui::Ui,
     form: &mut Form,
+    local: &mut LocalElf,
     channels: &[String],
     directory: &std::path::Path,
     shown: &[String],
@@ -987,10 +1091,11 @@ fn form_ui(
             directory,
             "ELF / DWARF",
             "Choose firmware ELF",
-            &["elf", "axf", "out"],
+            ELF_EXTENSIONS,
         ) {
             form.error = Some(error);
         }
+        local_elf_ui(ui, &mut form.local_elf, local, directory);
         if let Err(error) = form.a2l.show(ui, directory, "A2L", "Choose A2L", &["a2l"]) {
             form.error = Some(error);
         }
@@ -1068,10 +1173,16 @@ fn form_ui(
                         ui.add(
                             egui::TextEdit::singleline(&mut form.epk_address)
                                 .char_limit(10)
+                                .hint_text("from the ELF")
                                 .desired_width(110.0),
+                        )
+                        .on_hover_text(
+                            "Leave it empty to use the EPK text of the firmware ELF, also after a new build. Enter address and length if the ELF does not name it.",
                         );
-                        ui.label("Length");
-                        ui.add(egui::DragValue::new(&mut form.epk_length).range(1..=128));
+                        if !form.epk_address.trim().is_empty() {
+                            ui.label("Length");
+                            ui.add(egui::DragValue::new(&mut form.epk_length).range(1..=128));
+                        }
                         ui.label("Extension (hex)");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.epk_extension)
@@ -1145,9 +1256,9 @@ fn form_ui(
                 components::checkbox(ui, &mut form.ieee754, "IEEE-754 floats and 0/1 booleans");
             });
             ui.label("Address ranges").on_hover_text(
-            "Only variables inside these ranges are measured, or written from a Calibration Table. Constants and read-only memory of the ELF are never written. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
+            "Without a range, the RAM of the firmware ELF is measured and nothing is written. With ranges, only variables inside them are measured, or written from a Calibration Table. Constants and read-only memory of the ELF are never written. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
         );
-            elf_ranges_ui(ui, form, directory);
+            elf_ranges_ui(ui, form, local.path.as_deref(), directory);
             let mut remove = None;
             let field =
                 |ui: &mut egui::Ui, value: &mut String, width: f32, limit: usize, hint: &str| {
@@ -1265,6 +1376,7 @@ mod tests {
     #[test]
     fn edits_replace_only_their_fields_and_are_validated() {
         let mut form = form();
+        let original = form.original.clone();
         form.with_measurement = false;
         form.event = "3".into();
         form.ranges.push(Range {
@@ -1277,14 +1389,25 @@ mod tests {
         assert_eq!(ecu.daq.start, xcp_ecu::DaqStart::Manual);
         assert_eq!(ecu.daq.event, Some(3));
         assert_eq!(ecu.daq.ranges.len(), 2);
-        assert!(matches!(
+        assert_eq!(
             ecu.identity,
-            xcp_ecu::IdentityContract::Epk {
-                address: 0x8000_0014,
-                ..
-            }
-        ));
+            xcp_ecu::IdentityContract::EpkFromElf { extension: 0 }
+        );
         assert_eq!(ecu.connection.mode, xcp_ecu::ConnectionMode::Manual);
+
+        // An entered EPK keeps its numbers; an emptied address follows the ELF.
+        form.epk_address = "80000014".into();
+        let edited = form.table().unwrap();
+        let ecu = xcp_ecu::parse_ecu("demo_ecu", &toml::to_string(&edited).unwrap()).unwrap();
+        let entered = xcp_ecu::IdentityContract::Epk {
+            address: 0x8000_0014,
+            extension: 0,
+            length: 32,
+        };
+        assert_eq!(ecu.identity, entered);
+        let mut again = Form::new("demo_ecu", edited, &ecu);
+        again.epk_address = " ".into();
+        assert_eq!(again.table().unwrap()["identity"], original["identity"]);
 
         form.ranges[1].length = "0".into();
         assert!(form.table().is_err(), "zero-length range must be rejected");

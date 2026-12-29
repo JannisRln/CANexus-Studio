@@ -4,6 +4,7 @@
 use std::fs;
 
 use canexus_project::{
+    channel_ref::ChannelRef,
     computed_definition::{ComputedDefinition, ComputedInput, DbcInput, MAX_COMPUTED},
     discovery::Kind,
     objects::{ObjectEdit, ObjectId},
@@ -13,7 +14,7 @@ fn power() -> ComputedDefinition {
     let dbc = |signal: &str| {
         ComputedInput::Dbc(DbcInput {
             path: "dbc/engine.dbc".into(),
-            channel: Some(1),
+            channel: Some(ChannelRef::Name("can2".to_owned().try_into().unwrap())),
             can_id: 0x18F0_0400,
             extended: true,
             signal: signal.into(),
@@ -23,7 +24,7 @@ fn power() -> ComputedDefinition {
         "kind": "xcp", "ecu": "ecu1", "signal": "load.now", "unit": "src/main.c"
     });
     let pdo = serde_json::json!({
-        "kind": "canopen", "resource": "eds/drive.eds", "channel": 0, "node": 5,
+        "kind": "canopen", "resource": "eds/drive.eds", "channel": "can1", "node": 5,
         "direction": "transmit", "pdo": 1, "index": 24641, "subindex": 0, "name": "Status"
     });
     let other = ComputedInput::Computed { id: "loss".into() };

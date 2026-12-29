@@ -461,6 +461,8 @@ impl PreparedDaq {
         } else if self.chains.writable.is_empty() {
             // Without the artifact bytes, writable memory is unknown.
             Err(WriteBlock::NotMapped)
+        } else if !self.chains.ranges.iter().any(|range| range.writable) {
+            Err(WriteBlock::MeasureOnly)
         } else {
             Ok(signal.codec.kind())
         };

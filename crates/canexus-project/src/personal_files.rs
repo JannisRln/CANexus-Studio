@@ -145,6 +145,29 @@ fn existing(path: PathBuf) -> Result<Option<PathBuf>, LoadError> {
     }
 }
 
+/// The personal folder, made if needed. Its `.gitignore` comes before any
+/// other file, so that Git never sees one.
+pub(crate) fn local_folder(project: &Path) -> Result<PathBuf, LoadError> {
+    let local =
+        directory(project, LOCAL, true)?.ok_or_else(|| invalid("personal folder unavailable"))?;
+    let ignore = local.join(".gitignore");
+    if fs::symlink_metadata(&ignore).is_err() {
+        write(
+            &ignore,
+            "# Personal settings, never part of the project.\n*\n",
+        )?;
+    }
+    Ok(local)
+}
+
+pub(crate) fn existing_file(path: &Path) -> Result<bool, LoadError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(failed(path, &error)),
+        Ok(_) => Ok(true),
+    }
+}
+
 fn page_name(path: &Path) -> Option<&str> {
     (path.extension()? == "toml")
         .then(|| path.file_stem()?.to_str())
@@ -254,16 +277,7 @@ impl PersonalView {
             return Ok(());
         }
         if new {
-            // Before any other file, so that Git never sees one.
-            let local = directory(project, LOCAL, true)?
-                .ok_or_else(|| invalid("personal folder unavailable"))?;
-            let ignore = local.join(".gitignore");
-            if fs::symlink_metadata(&ignore).is_err() {
-                write(
-                    &ignore,
-                    "# Personal settings, never part of the project.\n*\n",
-                )?;
-            }
+            local_folder(project)?;
         }
         let folder = directory(project, PAGES, true)?
             .ok_or_else(|| invalid("personal folder unavailable"))?;
@@ -293,22 +307,21 @@ impl PersonalView {
 
 /// Whether the file exists; an error if it is not one of ours.
 fn replaceable(path: &Path) -> Result<bool, LoadError> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(failed(path, &error)),
-        Ok(_) => read_project_text(path)
-            .and_then(|text| decode(&text))
-            .map(|_| true)
-            .map_err(|error| {
-                invalid(&format!(
-                    "{} is not overwritten, delete it to continue: {error}",
-                    path.display()
-                ))
-            }),
+    if !existing_file(path)? {
+        return Ok(false);
     }
+    read_project_text(path)
+        .and_then(|text| decode(&text))
+        .map(|_| true)
+        .map_err(|error| {
+            invalid(&format!(
+                "{} is not overwritten, delete it to continue: {error}",
+                path.display()
+            ))
+        })
 }
 
-fn write(path: &Path, text: &str) -> Result<(), LoadError> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), LoadError> {
     let folder = path.parent().unwrap_or(path);
     let run = || -> io::Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(folder)?;

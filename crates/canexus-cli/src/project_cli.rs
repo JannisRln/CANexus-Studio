@@ -240,7 +240,9 @@ fn resource_line(resource: &ResolvedResource, instance: &ProjectInstance) -> Str
             ResourceStatus::NotAFile => "not-a-file",
             ResourceStatus::Unreadable => "unreadable",
         },
-        if resource.is_outside(instance) {
+        if resource.personal {
+            " (only on this computer)"
+        } else if resource.is_outside(instance) {
             " (outside the project folder, not portable)"
         } else {
             ""
@@ -269,6 +271,7 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::InvalidBitrate => "invalid-bitrate".into(),
         DiagnosticCode::InvalidValue => "invalid-value".into(),
         DiagnosticCode::PageConflict => "page-conflict".into(),
+        DiagnosticCode::LocalFirmware => "local-firmware".into(),
         DiagnosticCode::UnusedPageFile => "unused-page-file".into(),
         DiagnosticCode::PersonalFileInGit => "personal-file-in-git".into(),
     }

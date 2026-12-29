@@ -723,7 +723,7 @@ fn details(row: &NumericRow, slots: &[DbcSlot]) -> String {
     }
     if row.key.as_xcp().is_some_and(is_unreadable) {
         lines.push(
-            "Not measured: outside the readable address ranges of the ECU. Add its range in the ECU setup."
+            "Not measured: outside the RAM of the firmware or the address ranges entered in the ECU setup. Enter its range there."
                 .to_owned(),
         );
     }
@@ -1174,7 +1174,10 @@ fn edit_cells(
             "Read-only"
         };
         cell(ui, columns.edit, false, |ui| {
-            text(ui, egui::RichText::new(label).weak());
+            let response = text(ui, egui::RichText::new(label).weak());
+            if let Some(reason) = &entry.blocked {
+                response.on_hover_text(reason);
+            }
         });
         if columns.edit_physical > 0.0 {
             cell(ui, columns.edit_physical, false, |_| {});

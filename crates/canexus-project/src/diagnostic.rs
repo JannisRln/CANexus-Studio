@@ -44,6 +44,9 @@ pub enum DiagnosticCode {
     PageConflict,
     /// A page file that is not shown. It is kept.
     UnusedPageFile,
+    /// The file with this computer's firmware paths, or one of its entries,
+    /// cannot be used.
+    LocalFirmware,
     /// A personal file that Git tracks, so that everybody gets it.
     PersonalFileInGit,
 }

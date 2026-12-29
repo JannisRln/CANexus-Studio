@@ -26,7 +26,6 @@ use canexus_core::{
     xcp::{
         calibration::{WriteBlock, MAX_BLOCKS},
         daq::ListSpec,
-        scalar::ElementMap,
     },
 };
 use canexus_project::{
@@ -142,19 +141,19 @@ impl Blocker {
 #[derive(Debug, Default)]
 struct Unreadable {
     /// Firmware and ranges the finding is valid for.
-    basis: Option<(FileRevision, Vec<ElementMap>)>,
+    basis: Option<(FileRevision, dynamic::Memory)>,
     variables: Vec<Selection>,
 }
 
 impl Unreadable {
     /// Forgets the finding when the firmware or the ranges changed.
-    fn check(&mut self, revision: FileRevision, ranges: &[ElementMap]) {
+    fn check(&mut self, revision: FileRevision, memory: &dynamic::Memory) {
         let current = self
             .basis
             .as_ref()
-            .is_some_and(|(known, map)| *known == revision && map == ranges);
+            .is_some_and(|(known, last)| *known == revision && last == memory);
         if !current {
-            self.basis = Some((revision, ranges.to_vec()));
+            self.basis = Some((revision, memory.clone()));
             self.variables.clear();
         }
     }
@@ -383,12 +382,12 @@ fn assess(
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
-    let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
-    unreadable.check(revision, &mapping);
+    let memory = dynamic::ecu_memory(&definition.daq.ranges).map_err(setup)?;
+    unreadable.check(revision, &memory);
     signals.retain(|key| !unreadable.contains(key));
     if signals.is_empty() && blocks.is_empty() {
         return Err(setup(
-            "The shown variables are outside the readable address ranges. Add their range in the ECU setup.",
+            "The shown variables are outside the RAM of the firmware, or outside the address ranges entered in the ECU setup. Enter their range there.",
         ));
     }
     // One DAQ list per rate (event channel); signals without a rate of their
@@ -412,14 +411,22 @@ fn assess(
             canexus_core::xcp::dynamic_daq::MAX_LISTS
         )));
     }
+    let mut epk_extension = None;
     let identity = match definition.identity {
         IdentityContract::Epk {
             address,
             extension,
             length,
-        } => Expected::epk(address, extension, usize::from(length))
-            .ok_or_else(|| setup("The EPK length must be 1–128 bytes."))?,
-        IdentityContract::None => Expected::Unverified,
+        } => Some(
+            Expected::epk(address, extension, usize::from(length))
+                .ok_or_else(|| setup("The EPK length must be 1–128 bytes."))?,
+        ),
+        // The plan finds the EPK in the ELF it is made from.
+        IdentityContract::EpkFromElf { extension } => {
+            epk_extension = Some(extension);
+            None
+        }
+        IdentityContract::None => Some(Expected::Unverified),
         IdentityContract::VendorGetIdBuildId { .. } => {
             return Err(setup(
                 "GET_ID build ID checks are started from the XCP Session Manager.",
@@ -437,7 +444,7 @@ fn assess(
     };
     let route = Probe {
         mode,
-        identity: Some(identity),
+        identity,
         generation,
         source: crate::capture::SOURCE,
         channel,
@@ -460,7 +467,8 @@ fn assess(
             artifact: artifact.clone(),
             selected,
             route,
-            mapping,
+            epk_extension,
+            memory,
             ieee: definition.daq.ieee754,
             events,
             meanings,
@@ -919,7 +927,7 @@ impl EcuMeasurements {
             exclusive_confirmed: true,
             // FREE_DAQ is needed, and allowed, only with DAQ lists.
             allocation_confirmed: matches!(mode, Mode::Dynamic(..)),
-            ..ready.key.route
+            ..plan.route()
         };
         if status.probe == Some(probe) {
             // A retry repeats the ended request. Clear the old result first,
@@ -1212,7 +1220,7 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
             }
             if !ecu.left_out.is_empty() {
                 text.push_str(&format!(
-                    " Not measured, because outside the readable address ranges: {}. Add their range in the ECU setup.",
+                    " Not measured, because outside the RAM of the firmware or the address ranges entered in the ECU setup: {}. Enter their range there.",
                     ecu.left_out.join(", ")
                 ));
             }
@@ -1398,7 +1406,10 @@ mod tests {
 
     #[test]
     fn unreadable_variables_are_left_out_until_the_ranges_change() {
-        use canexus_core::{can::CanId, xcp::AddressGranularity};
+        use canexus_core::{
+            can::CanId,
+            xcp::{scalar::ElementMap, AddressGranularity},
+        };
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
         let revision = |elf: &[u8]| {
@@ -1413,8 +1424,16 @@ mod tests {
                 .unwrap()
                 .revision()
         };
-        let range =
-            |start| vec![ElementMap::new(start, 64, 0, 0, AddressGranularity::Byte).unwrap()];
+        let range = |start| {
+            dynamic::Memory::Entered(vec![ElementMap::new(
+                start,
+                64,
+                0,
+                0,
+                AddressGranularity::Byte,
+            )
+            .unwrap()])
+        };
         let variable = |name: &str| Selection {
             root: name.to_owned(),
             unit: Some("main.c".to_owned()),

@@ -62,13 +62,24 @@ fn prepare(
     max_cto: u8,
     signals: &[SymbolKey],
 ) -> Result<PreparedDaq, Error> {
+    prepare_with(true, elf, ranges, identity, max_cto, signals)
+}
+
+fn prepare_with(
+    writable: bool,
+    elf: &[u8],
+    ranges: &[ElementMap],
+    identity: DaqIdentity,
+    max_cto: u8,
+    signals: &[SymbolKey],
+) -> Result<PreparedDaq, Error> {
     let catalog = Catalog::parse(elf, Limits::default()).unwrap();
     let maps: Vec<_> = ranges
         .iter()
         .map(|&mapping| MemoryMap {
             mapping,
             readable: true,
-            writable: true,
+            writable,
         })
         .collect();
     let session = CalibrationSession::new_prepared(
@@ -508,6 +519,17 @@ fn only_writable_memory_is_written_through_pointers() {
     pointers.accept(0, Ok(&GEAR_TABLE.to_le_bytes())).unwrap();
     plan.prepare_write(&mut bench.session, 1, value, &pointers, EPK, TX)
         .unwrap();
+
+    // Neither is memory that only permits measuring.
+    let plan = prepare_with(false, ELF, &ranges, EPK_CHECK, 8, &signals).unwrap();
+    assert_eq!(plan.write_type(1), Some(Err(WriteBlock::MeasureOnly)));
+    let mut measured = plan.pointers();
+    measured.accept(0, Ok(&GEAR_TABLE.to_le_bytes())).unwrap();
+    assert!(address(&measured, 1).is_ok());
+    assert_eq!(
+        plan.prepare_write(&mut bench.session, 1, value, &measured, EPK, TX),
+        Err(Error::TargetReadOnly)
+    );
 
     // Without an identity check nothing is written.
     let plan = prepare(ELF, &ranges, DaqIdentity::Unverified, 8, &signals).unwrap();

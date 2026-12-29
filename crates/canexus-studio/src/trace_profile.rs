@@ -229,6 +229,7 @@ pub(crate) const MAX_CHOICES: usize = 64;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SummaryChoice {
+    #[serde(with = "crate::channel_names")]
     pub(crate) channel: u32,
     pub(crate) id: u32,
     pub(crate) extended: bool,

@@ -66,7 +66,7 @@ impl ProjectPages {
                 let panel = self.slots.ids.get(&widget.id);
                 let shown = panel.and_then(|&slot| open(Panel::ProjectWidget(slot)));
                 shown.map_or_else(
-                    || match read_view(widget, &self.directory, None) {
+                    || match read_view(widget, &self.home, None) {
                         Ok(View::Trace(view)) => {
                             let mut trace = Trace::default();
                             view.restore(&mut trace, false);
@@ -84,7 +84,7 @@ impl ProjectPages {
     pub(crate) fn plot_with(&self, wanted: impl Fn(&SignalBinding) -> bool) -> Option<String> {
         self.reachable_widgets("builtin.graphics")
             .find(|widget| {
-                decode_plot(&widget.configuration, &self.directory)
+                decode_plot(&widget.configuration, &self.home)
                     .is_ok_and(|view| view.bindings.iter().any(&wanted))
             })
             .map(|widget| widget.id.clone())

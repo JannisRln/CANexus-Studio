@@ -1,6 +1,6 @@
 # DEV-044 · Computed signals
 
-REQ-SIG-013 ([DEV-DEC-142 and 144](DECISIONS.md)): signals calculated by a formula or a Python script.
+REQ-SIG-013 ([DEV-DEC-142 and 147](DECISIONS.md)): signals calculated by a formula or a Python script.
 
 ## Use
 
@@ -72,14 +72,14 @@ formula = "BatteryVoltage * BatteryCurrent"
 [inputs.BatteryVoltage]
 kind = "dbc"
 path = "demo-vehicle.dbc"
-channel = 0
+channel = "can1_powertrain"
 can_id = 1000
 signal = "BatteryVoltage"
 
 [inputs.BatteryCurrent]
 kind = "dbc"
 path = "demo-vehicle.dbc"
-channel = 0
+channel = "can1_powertrain"
 can_id = 1000
 signal = "BatteryCurrent"
 ```

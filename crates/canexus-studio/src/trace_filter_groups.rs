@@ -117,10 +117,9 @@ impl Target {
 
     pub(crate) fn label(&self) -> String {
         let id = format!("0x{:X}{}", self.id, if self.extended { " ext" } else { "" });
-        let channel = self.channel.map_or_else(
-            || "all channels".to_owned(),
-            |channel| format!("CAN {}", u64::from(channel) + 1),
-        );
+        let channel = self
+            .channel
+            .map_or_else(|| "all channels".to_owned(), crate::channel_names::label);
         match &self.dbc {
             Some(binding) => {
                 let name = binding.signal.as_ref().map_or_else(

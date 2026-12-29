@@ -494,7 +494,7 @@ impl Requests {
             ds::property_grid(ui, "j1939-clear-scope", |ui| {
                 for (label, value) in [
                     ("ECU", format!("{} \u{b7} {ecu}", address_text(target.ecu))),
-                    ("Channel", format!("CAN {}", target.channel + 1)),
+                    ("Channel", crate::channel_names::label(target.channel)),
                     ("Own address", address_text(target.own)),
                     ("Message", group_name(clear.pgn())),
                 ] {

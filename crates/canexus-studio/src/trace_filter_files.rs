@@ -10,6 +10,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use canexus_project::channel_ref::{ChannelName, ChannelRef};
+
+use crate::channel_names;
 use crate::trace_filter_groups::{
     parse_id, DbcBinding, FilterGroups, FilterKind, Group, Rule, Target, MAX_NAME,
 };
@@ -27,7 +30,7 @@ struct GroupFile {
     name: String,
     /// Channel of the rules that do not name one; absent for all channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    channel: Option<String>,
+    channel: Option<ChannelRef>,
     // An empty list is written, so that the first rules of two people do not
     // meet at the same place.
     #[serde(default)]
@@ -41,11 +44,11 @@ struct GroupFile {
 struct RuleFile {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    channel: Option<String>,
+    channel: Option<ChannelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dbc: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    dbc_channel: Option<String>,
+    dbc_channel: Option<ChannelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,22 +57,28 @@ struct RuleFile {
     condition: String,
 }
 
-/// A channel as the application shows it.
-pub(crate) fn channel_name(channel: Option<u32>) -> String {
-    channel.map_or_else(
-        || ALL.to_owned(),
-        |channel| format!("CAN {}", u64::from(channel) + 1),
-    )
+fn is_all(channel: &ChannelRef) -> bool {
+    matches!(channel, ChannelRef::Name(name) if name.as_str() == ALL)
 }
 
-fn parse_channel(text: &str) -> Result<Option<u32>, String> {
-    if text == ALL {
-        return Ok(None);
-    }
-    text.strip_prefix("CAN ")
-        .and_then(|number| number.trim().parse::<u32>().ok()?.checked_sub(1))
-        .map(Some)
-        .ok_or_else(|| format!("\"{text}\" is no channel, use \"CAN 1\" or \"{ALL}\""))
+fn stored_channel(channel: Option<u32>) -> Option<ChannelRef> {
+    let Some(channel) = channel else {
+        return ChannelName::try_from(ALL.to_owned())
+            .ok()
+            .map(ChannelRef::Name);
+    };
+    let stored = channel_names::reference(channel);
+    // Here the name of such a channel would mean all of them.
+    let ambiguous = is_all(&stored);
+    Some(if ambiguous {
+        ChannelRef::Number(channel)
+    } else {
+        stored
+    })
+}
+
+fn read_channel(channel: &ChannelRef) -> Option<u32> {
+    (!is_all(channel)).then(|| channel_names::number(channel))
 }
 
 impl RuleFile {
@@ -83,11 +92,13 @@ impl RuleFile {
         let path = binding.and_then(|binding| binding.path.as_deref());
         Ok(Self {
             id: format!("0x{}", target.id_text()),
-            channel: (target.channel != group).then(|| channel_name(target.channel)),
+            channel: (target.channel != group)
+                .then(|| stored_channel(target.channel))
+                .flatten(),
             dbc: path.map(stored).transpose()?,
             dbc_channel: binding
                 .filter(|binding| binding.scope != target.channel)
-                .map(|binding| channel_name(binding.scope)),
+                .and_then(|binding| stored_channel(binding.scope)),
             message: binding.map(|binding| binding.message.clone()),
             signal: binding.and_then(|binding| binding.signal.clone()),
             condition: rule.condition.clone(),
@@ -100,11 +111,8 @@ impl RuleFile {
         opened: &dyn Fn(&Path) -> Result<PathBuf, String>,
     ) -> Result<Rule, String> {
         let id = parse_id(&self.id).ok_or_else(|| format!("\"{}\" is no CAN ID", self.id))?;
-        let channel = self.channel.as_deref().map_or(Ok(group), parse_channel)?;
-        let scope = self
-            .dbc_channel
-            .as_deref()
-            .map_or(Ok(channel), parse_channel)?;
+        let channel = self.channel.as_ref().map_or(group, read_channel);
+        let scope = self.dbc_channel.as_ref().map_or(channel, read_channel);
         let dbc = match self.message {
             Some(message) => Some(DbcBinding {
                 path: self.dbc.as_deref().map(opened).transpose()?,
@@ -147,7 +155,9 @@ pub(crate) fn write(
     };
     let file = GroupFile {
         name: group.name.clone(),
-        channel: group.channel.map(|channel| channel_name(Some(channel))),
+        channel: group
+            .channel
+            .and_then(|channel| stored_channel(Some(channel))),
         pass: rules(FilterKind::Pass)?,
         stop: rules(FilterKind::Stop)?,
     };
@@ -165,7 +175,7 @@ pub(crate) fn read(
     if content.name.trim().is_empty() || content.name.chars().count() > MAX_NAME {
         return Err(format!("the name must have 1 to {MAX_NAME} characters"));
     }
-    let channel = content.channel.as_deref().map_or(Ok(None), parse_channel)?;
+    let channel = content.channel.as_ref().and_then(read_channel);
     let rules = |rules: Vec<RuleFile>| {
         rules
             .into_iter()
@@ -283,12 +293,14 @@ mod tests {
 
     #[test]
     fn a_file_names_the_channel_once_and_comes_back_unchanged() {
+        let names = channel_names::ChannelNames::new(["aux", "body"].map(str::to_owned));
+        names.scope(|| {
         let content = json!({
-            "name": "Engine", "channel": "CAN 2",
+            "name": "Engine", "channel": "body",
             "pass": [
                 {"id": "0x100"},
                 {"id": "0x200", "channel": "all"},
-                {"id": "0x18FEF100x", "channel": "CAN 1"},
+                {"id": "0x18FEF100x", "channel": "aux"},
                 {"id": "0x300", "dbc": "db/a.dbc", "message": "M", "signal": "S", "condition": "> 3"}
             ],
             "stop": [{"id": "0x400", "dbc": "db/a.dbc", "dbc_channel": "all", "message": "N"}]
@@ -304,6 +316,32 @@ mod tests {
         let group = read("x", &json!({"name": "X", "stop": [{"id": "7DF"}]}), &same).unwrap();
         assert_eq!((group.channel, group.pass.len()), (None, 0));
         assert_eq!(group.stop[0].target.id, 0x7DF);
+        });
+    }
+
+    /// "all" is every channel, also in a project with a channel of this name.
+    #[test]
+    fn a_channel_named_all_is_not_every_channel() {
+        let names = channel_names::ChannelNames::new(["aux", "all"].map(str::to_owned));
+        names.scope(|| {
+            for group in [None, Some(1)] {
+                for channel in [None, Some(0), Some(1)] {
+                    assert_eq!(
+                        stored_channel(channel).as_ref().and_then(read_channel),
+                        channel
+                    );
+                    let mut content = json!({"name": "A", "pass": [{"id": "0x1"}]});
+                    if let Some(group) = group {
+                        content["channel"] = json!(group);
+                    }
+                    let mut group = read("a", &content, &same).unwrap();
+                    group.pass[0].target.channel = channel;
+                    let again = read("a", &write(&group, &same).unwrap(), &same).unwrap();
+                    assert_eq!(again.pass[0].target.channel, channel);
+                    assert_eq!(again.channel, group.channel);
+                }
+            }
+        });
     }
 
     #[test]
@@ -311,8 +349,10 @@ mod tests {
         for (content, reason) in [
             (json!({}), "name"),
             (json!({"name": " "}), "name"),
-            (json!({"name": "A", "channel": "3"}), "no channel"),
-            (json!({"name": "A", "channel": "CAN 0"}), "no channel"),
+            (
+                json!({"name": "A", "channel": "CAN 0"}),
+                "name of a channel",
+            ),
             (json!({"name": "A", "colour": 1}), "colour"),
             (json!({"name": "A", "pass": [{"id": "0xZZ"}]}), "no CAN ID"),
             (

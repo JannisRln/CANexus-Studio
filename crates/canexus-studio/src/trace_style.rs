@@ -444,6 +444,7 @@ pub(crate) const MAX_COLORED: usize = 64;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ColoredMessage {
+    #[serde(with = "crate::channel_names")]
     channel: u32,
     id: u32,
     extended: bool,

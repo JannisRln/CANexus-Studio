@@ -83,6 +83,15 @@ Pages of an earlier version are not converted (DEV-DEC-041). The bundled demo pr
 
 Tests: `page_storage_tests.rs` (200 random layouts saved and opened, 300 random mixtures of file versions, limits, interruptions, conflict limits with real Git merges), `tests/version_control.rs`, `tests/page_storage.rs`.
 
+## Channels by name (2026-12-29)
+
+Plots, value displays, computed signals, CANopen and J1939 widgets, XCP tools and all settings of a Trace name a channel as `canexus.toml` does ([DEV-DEC-144](DECISIONS.md)). The application counts channels by their order, so a number would mean another channel as soon as somebody adds one.
+
+- A channel that the project does not have (removed, renamed, not merged yet) keeps its name. The setting applies to no channel and shows, for example, `can1_powertrain (not in the project)`. It works again when the channel is back.
+- A zero-based number is written only for traffic on a channel that the project does not define. It is read, too.
+- After channels were added or removed in the application, the shown widgets are read again, with their unsaved changes.
+- Renaming a channel does not change the settings that name it.
+
 ## Objects of a widget (2026-12-29)
 
 [ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 5; REQ-GIT-012, REQ-GIT-017, REQ-GIT-020, DEV-DEC-140. Used by the filter groups of a Trace; other widgets and plugins can use the same form.
@@ -97,7 +106,7 @@ schema_version = 1
 
 name = "Motor"
 
-channel = "CAN 1"         # absent for all channels
+channel = "can1_powertrain"   # absent for all channels
 
 pass = [
   { id = "0x100" },
