@@ -1113,7 +1113,11 @@ fn state_label(ui: &mut egui::Ui, (kind, label): &(StatusKind, String), written:
 /// the state of the measured value.
 fn calibration_state(entry: &Entry, row: &NumericRow) -> Option<(StatusKind, String)> {
     let problem = match (entry.kind, entry.parsed()) {
-        (Some(kind), Some(Err(error))) => Some(parse_error_text(kind, error)),
+        (Some(kind), Some(Err(error))) => {
+            let conversion = entry.conversion.as_ref().and_then(|own| own.as_ref().ok());
+            let reason = conversion.and_then(|own| limits::no_stored(own, &entry.draft));
+            Some(reason.map_or_else(|| parse_error_text(kind, error), str::to_owned))
+        }
         _ => None,
     };
     if let Some(problem) = problem {
@@ -1694,6 +1698,16 @@ mod tests {
         assert_eq!(
             calibration_state(&entry, &row).unwrap().1,
             "Not written yet"
+        );
+        // A physical value that a table does not have.
+        let gears = "[metadata.g]\ntable = [[1, 3.5], [2, 2]]\ninterpolate = false\n";
+        limits::set_for_test(gears, "e");
+        entry.conversion = limits::conversion_of_path("e", "g");
+        let conversion = entry.conversion.clone().unwrap().unwrap();
+        entry.draft = limits::stored_text(&conversion, entry.kind.unwrap(), 3.0);
+        assert_eq!(
+            calibration_state(&entry, &row).unwrap().1,
+            "The table has no such value"
         );
     }
 }
