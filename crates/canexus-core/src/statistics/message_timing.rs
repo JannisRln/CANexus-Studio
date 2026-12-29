@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::Duration};
 
 use crate::{
     can::{CanFormat, CanFrame, CanId},
-    event::{EventDirection, Observed},
+    event::{EventDirection, Observed, RawEventId},
     statistics::traffic::TrafficChannel,
     time::{EventTimestamp, TimestampQuality},
 };
@@ -68,25 +68,31 @@ pub struct PeriodStatistics {
     pub minimum_ns: f64,
     pub maximum_ns: f64,
     pub mean_ns: f64,
+    /// The frame that ended the longest period, the first one of equal ones.
+    pub maximum_at: RawEventId,
     squared_deviation: f64,
 }
 
 impl PeriodStatistics {
-    fn first(ns: f64) -> Self {
+    fn first(ns: f64, at: RawEventId) -> Self {
         Self {
             count: 1,
             minimum_ns: ns,
             maximum_ns: ns,
             mean_ns: ns,
+            maximum_at: at,
             squared_deviation: 0.0,
         }
     }
 
-    fn add(&mut self, ns: f64) {
+    fn add(&mut self, ns: f64, at: RawEventId) {
         if self.count == u64::MAX {
             return;
         }
         self.count += 1;
+        if ns > self.maximum_ns {
+            self.maximum_at = at;
+        }
         self.minimum_ns = self.minimum_ns.min(ns);
         self.maximum_ns = self.maximum_ns.max(ns);
         let delta = ns - self.mean_ns;
@@ -99,6 +105,9 @@ impl PeriodStatistics {
         let count = self.count.saturating_add(other.count);
         let delta = other.mean_ns - self.mean_ns;
         let share = other.count as f64 / count as f64;
+        if other.maximum_ns > self.maximum_ns {
+            self.maximum_at = other.maximum_at;
+        }
         self.minimum_ns = self.minimum_ns.min(other.minimum_ns);
         self.maximum_ns = self.maximum_ns.max(other.maximum_ns);
         self.squared_deviation +=
@@ -136,6 +145,8 @@ pub struct MessageTiming {
     pub observations: u64,
     pub discontinuities: u64,
     pub periods: Option<PeriodStatistics>,
+    /// The newest frame of the stream, also after a gap.
+    pub newest: Option<RawEventId>,
     last: Option<EventTimestamp>,
 }
 
@@ -172,7 +183,8 @@ impl MessageTiming {
     }
 
     /// Counts a frame; returns the period that ended with it.
-    fn observe(&mut self, timestamp: EventTimestamp) -> Option<f64> {
+    fn observe(&mut self, at: RawEventId, timestamp: EventTimestamp) -> Option<f64> {
+        self.newest = Some(at);
         self.observations = self.observations.saturating_add(1);
         if timestamp.quality == TimestampQuality::Discontinuous {
             self.fence();
@@ -183,8 +195,8 @@ impl MessageTiming {
             period = delta_ns(timestamp, last);
             if let Some(ns) = period {
                 match &mut self.periods {
-                    Some(periods) => periods.add(ns),
-                    None => self.periods = Some(PeriodStatistics::first(ns)),
+                    Some(periods) => periods.add(ns, at),
+                    None => self.periods = Some(PeriodStatistics::first(ns, at)),
                 }
             } else {
                 self.fence();
@@ -272,6 +284,7 @@ impl MessageTimingMonitor {
             observations: 0,
             discontinuities: 0,
             periods: None,
+            newest: None,
             last: None,
         });
         self.recent.push(Box::default());
@@ -280,10 +293,16 @@ impl MessageTimingMonitor {
 
     /// Observes one ordered, unique frame; returns whether it was selected.
     pub fn observe(&mut self, event: &Observed<CanFrame>) -> bool {
+        self.observe_as(event, event.id)
+    }
+
+    /// [`observe`](Self::observe) for a consumer that knows the frame by
+    /// another identity, which the statistics then name.
+    pub fn observe_as(&mut self, event: &Observed<CanFrame>, at: RawEventId) -> bool {
         let Some(&index) = self.indices.get(&MessageKey::from_observation(event)) else {
             return false;
         };
-        let period = self.rows[index].observe(event.timestamp);
+        let period = self.rows[index].observe(at, event.timestamp);
         if !self.windows.is_empty() && event.timestamp.quality != TimestampQuality::Discontinuous {
             let recent = &mut self.recent[index];
             if recent.is_empty() {
@@ -291,7 +310,7 @@ impl MessageTimingMonitor {
                 *recent = windows.map(|&length| recent::Window::new(length)).collect();
             }
             for window in recent.iter_mut() {
-                window.observe(event.timestamp, period);
+                window.observe(at, event.timestamp, period);
             }
         }
         true
@@ -384,6 +403,8 @@ mod tests {
         assert_eq!(periods.count, 3);
         assert_eq!(periods.minimum_ns, 8_000_000.0);
         assert_eq!(periods.maximum_ns, 12_000_000.0);
+        assert_eq!(periods.maximum_at, event(20).id);
+        assert_eq!(row.newest, Some(event(30).id));
         assert_eq!(periods.mean_ns, 10_000_000.0);
         assert_eq!(periods.jitter_peak_to_peak_ns(), 4_000_000.0);
         assert!((periods.jitter_stddev_ns() - (8e12_f64 / 3.0).sqrt()).abs() < 1e-8);

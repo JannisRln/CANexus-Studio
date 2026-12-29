@@ -349,6 +349,8 @@ struct Trace {
     add_to_widget: Option<trace_signals::AddRequest>,
     /// Frame chosen in the row menu to be shown in a plot.
     show_in_plot: Option<Observed<CanFrame>>,
+    /// Frame whose message is to be shown in the Bus Statistics.
+    show_in_statistics: Option<Observed<CanFrame>>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -396,6 +398,7 @@ impl Default for Trace {
             measurement_widgets: Rc::from(Vec::new()),
             add_to_widget: None,
             show_in_plot: None,
+            show_in_statistics: None,
             provider_reply: None,
             provider_pending: None,
             provider_values: Default::default(),
@@ -1050,7 +1053,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
-    timing_choice: &'a mut msg_timing::TimingChoice,
+    timing_view: &'a mut bus_stats_panel::TimingView,
     write_console: &'a mut write_console::Host,
     generators: &'a mut generator_panel::GeneratorHost,
     /// Generator rows a trigger may start, while its form is open.
@@ -1251,7 +1254,7 @@ impl DockContent<Panel> for Panels<'_> {
                 self.bus_stats,
                 self.snapshot,
                 self.bus_stats_capture_active,
-                self.timing_choice,
+                self.timing_view,
             ),
             Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
             Panel::ProjectWidget(_) => {
@@ -3943,6 +3946,20 @@ for candidate in rows.iter().filter(|candidate| {
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
+                                if ui
+                                    .button("Show in Bus Statistics")
+                                    .on_hover_text(
+                                        "Show the measured cycle time, jitter and timeout of \
+                                         this message",
+                                    )
+                                    .clicked()
+                                {
+                                    trace.expansion.clear_signal_focus();
+                                    trace.select(*event);
+                                    trace.show_in_statistics = Some(*event);
+                                    *inspector_source = *panel;
+                                    ui.close();
+                                }
                                 if mode == TraceMode::Fixed
                                     && ui
                                         .button("Show source frame")
@@ -5446,7 +5463,8 @@ fn inspector(
 struct PendingPlotJump {
     panel: Panel,
     id: RawEventId,
-    generation: u64,
+    /// Decoded dataset of a jump from a plot; `None` from the Bus Statistics.
+    generation: Option<u64>,
     epoch: u64,
     deadline: Instant,
 }
@@ -5495,7 +5513,7 @@ struct App {
     measurement_time: Option<(Instant, Duration)>,
     developer_diagnostics_open: bool,
     /// Timeout policy and shown period of the message timing table (DEV-032).
-    timing_choice: msg_timing::TimingChoice,
+    timing_view: bus_stats_panel::TimingView,
     recording: recording_ui::RecordingUi,
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
@@ -6329,7 +6347,7 @@ impl App {
             replay_stats: None,
             measurement_time: None,
             developer_diagnostics_open: false,
-            timing_choice: msg_timing::TimingChoice::default(),
+            timing_view: bus_stats_panel::TimingView::default(),
             recording: recording_ui::RecordingUi::new(),
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
@@ -10098,11 +10116,26 @@ impl App {
     /// or silently unfreezing it. The exact source/sequence is checked again
     /// when the asynchronous page is available.
     fn request_plot_jump(&mut self, snapshot: &Snapshot, request: (u64, RawEventId)) {
-        self.pending_plot_jump = None;
         let (generation, id) = request;
-        if self.signals.data_generation() != Some(generation) {
-            self.signals
-                .report_link("Raw frame navigation cancelled; dataset changed.");
+        self.request_frame_jump(snapshot, id, Some(generation));
+    }
+
+    /// Tells the view a jump came from how it went: the plot of `generation`,
+    /// else the Bus Statistics.
+    fn report_jump(&mut self, generation: Option<u64>, message: &str) {
+        match generation {
+            Some(_) => self.signals.report_link(message),
+            None => self.timing_view.notice = Some(message.to_owned()),
+        }
+    }
+
+    fn request_frame_jump(&mut self, snapshot: &Snapshot, id: RawEventId, generation: Option<u64>) {
+        self.pending_plot_jump = None;
+        if generation.is_some() && self.signals.data_generation() != generation {
+            self.report_jump(
+                generation,
+                "Raw frame navigation cancelled; dataset changed.",
+            );
             return;
         }
         let retained = snapshot
@@ -10110,8 +10143,10 @@ impl App {
             .zip(snapshot.newest)
             .is_some_and(|(lo, hi)| (lo..=hi).contains(&id.sequence));
         if !retained {
-            self.signals.report_link(
-                "Raw frame is outside retained Trace history. In a recording, jump to that time first.",
+            self.report_jump(
+                generation,
+                "Raw frame is outside retained Trace history. In a recording, jump to that \
+                 time first.",
             );
             return;
         }
@@ -10133,7 +10168,7 @@ impl App {
                     epoch: snapshot.epoch,
                     deadline: Instant::now() + Duration::from_secs(5),
                 });
-                self.signals.report_link("Loading exact raw frame…");
+                self.report_jump(generation, "Loading exact raw frame…");
                 return;
             }
             for panel in panels {
@@ -10143,8 +10178,7 @@ impl App {
                     .is_some_and(|trace| trace.select_exact_plot_sample(id))
                 {
                     self.inspector_source = panel;
-                    self.signals
-                        .report_link("Exact raw frame selected in Trace Inspector.");
+                    self.report_jump(generation, "Exact raw frame selected in Trace Inspector.");
                     return;
                 }
             }
@@ -10153,7 +10187,10 @@ impl App {
                 .project_pages
                 .as_ref()
                 .and_then(|pages| pages.trace_for_frame(|panel| self.extra_traces.get(&panel)));
-            let panel = elsewhere.and_then(|widget| self.reveal_widget(&widget));
+            let mut panel = elsewhere.and_then(|widget| self.reveal_widget(&widget));
+            if panel.is_none() {
+                panel = self.list_frames_in_a_trace();
+            }
             if let Some(trace) = panel.and_then(|panel| self.extra_traces.get_mut(&panel)) {
                 trace.catch_up(snapshot);
             }
@@ -10166,11 +10203,13 @@ impl App {
                     epoch: snapshot.epoch,
                     deadline: Instant::now() + Duration::from_secs(5),
                 });
-                self.signals.report_link("Loading exact raw frame…");
+                self.report_jump(generation, "Loading exact raw frame…");
                 return;
             }
-            self.signals.report_link(
-                "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
+            self.report_jump(
+                generation,
+                "Open an unfiltered chronological Trace, resume it and clear any query to \
+                 page to the frame.",
             );
             return;
         }
@@ -10200,8 +10239,7 @@ impl App {
                 && self.trace.select_exact_plot_sample(primary, id)
             {
                 self.inspector_source = Panel::Trace;
-                self.signals
-                    .report_link("Exact raw frame selected in Trace Inspector.");
+                self.report_jump(generation, "Exact raw frame selected in Trace Inspector.");
                 return;
             }
             if self.layout.contains(&Panel::ComparisonTrace)
@@ -10210,12 +10248,16 @@ impl App {
                     .select_exact_plot_sample(&comparison, id)
             {
                 self.inspector_source = Panel::ComparisonTrace;
-                self.signals
-                    .report_link("Exact raw frame selected in Comparison Trace Inspector.");
+                self.report_jump(
+                    generation,
+                    "Exact raw frame selected in Comparison Trace Inspector.",
+                );
                 return;
             }
-            self.signals.report_link(
-                "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
+            self.report_jump(
+                generation,
+                "Open an unfiltered chronological Trace, resume it and clear any query to \
+                 page to the frame.",
             );
             return;
         };
@@ -10227,7 +10269,27 @@ impl App {
             epoch: snapshot.epoch,
             deadline: Instant::now() + Duration::from_secs(5),
         });
-        self.signals.report_link("Loading exact raw frame…");
+        self.report_jump(generation, "Loading exact raw frame…");
+    }
+
+    /// Lets a Trace of this page that shows the latest frame per message list
+    /// the single frames, if it can go to every one of them then.
+    fn list_frames_in_a_trace(&mut self) -> Option<Panel> {
+        let mut panels = self.project_trace_panels();
+        panels.sort_by_key(|panel| !trace_panel_visible(&self.layout, *panel));
+        let panel = panels.into_iter().find(|panel| {
+            let trace = self.extra_traces.get(panel);
+            self.layout.contains(panel)
+                && trace.is_some_and(extra_trace::ExtraTrace::can_list_every_frame)
+        })?;
+        if !trace_panel_visible(&self.layout, panel) {
+            let widget = self.project_pages.as_ref()?.widget_of(panel)?.to_owned();
+            self.reveal_widget(&widget)?;
+        }
+        let trace = self.extra_traces.get_mut(&panel)?.trace_mut();
+        trace.mode = TraceMode::Chronological;
+        trace.expansion.clear_signal_focus();
+        Some(panel)
     }
 
     /// Shows a widget of the main window; `None` if that is not possible.
@@ -10262,6 +10324,41 @@ impl App {
         }
     }
 
+    /// The frame a Trace wants to be shown in the Bus Statistics.
+    fn take_statistics_request(&mut self) -> Option<Observed<CanFrame>> {
+        let extra = self.extra_traces.values_mut();
+        [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(extra.map(extra_trace::ExtraTrace::trace_mut))
+            .find_map(|trace| trace.show_in_statistics.take())
+    }
+
+    /// Brings the Bus Statistics into view with the message of `event`; adds
+    /// the widget if the project has none.
+    fn show_frame_in_statistics(&mut self, event: &Observed<CanFrame>) {
+        let stats = self.replay_stats.as_ref().unwrap_or(&self.bus_stats);
+        self.timing_view.focus(&stats.timing, event);
+        let elsewhere = self
+            .project_pages
+            .as_ref()
+            .filter(|_| !self.layout.contains(&Panel::BusStatistics))
+            .and_then(project_pages::ProjectPages::statistics_widget);
+        match elsewhere {
+            Some(widget) => {
+                self.reveal_widget(&widget);
+            }
+            None => self.execute_command(CommandId::ShowBusStatistics),
+        }
+    }
+
+    /// Whether the frames are still those of the request.
+    fn jump_is_current(&self, request: &PendingPlotJump, snapshot: &Snapshot) -> bool {
+        match request.generation {
+            None => snapshot.epoch == request.epoch,
+            generation => self.signals.data_generation() == generation,
+        }
+    }
+
     fn poll_plot_jump(&mut self, snapshot: &Snapshot) {
         let Some(request) = self.pending_plot_jump.take() else {
             return;
@@ -10271,48 +10368,62 @@ impl App {
             // A paused replay delivers the signals of another page again; the
             // frames stay the same.
             let same_frames = snapshot.epoch == request.epoch
-                && (snapshot.replay.is_some()
-                    || self.signals.data_generation() == Some(request.generation));
+                && (snapshot.replay.is_some() || self.jump_is_current(&request, snapshot));
             if !same_frames || !self.layout.contains(&request.panel) {
-                self.signals
-                    .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+                self.report_jump(
+                    request.generation,
+                    "Raw frame navigation cancelled; dataset or Trace view changed.",
+                );
                 return;
             }
             let Some(extra) = self.extra_traces.get_mut(&request.panel) else {
-                self.signals
-                    .report_link("Raw frame navigation cancelled; Trace was closed.");
+                self.report_jump(
+                    request.generation,
+                    "Raw frame navigation cancelled; Trace was closed.",
+                );
                 return;
             };
             if !extra.can_page_for_plot() {
-                self.signals
-                    .report_link("Raw frame navigation cancelled; Trace view changed.");
+                self.report_jump(
+                    request.generation,
+                    "Raw frame navigation cancelled; Trace view changed.",
+                );
                 return;
             }
             let (trace, page, _) = extra.parts();
             if trace.page_anchor != anchor {
-                self.signals
-                    .report_link("Raw frame navigation cancelled; Trace view changed.");
+                self.report_jump(
+                    request.generation,
+                    "Raw frame navigation cancelled; Trace view changed.",
+                );
                 return;
             }
             if page.anchors[0] != anchor {
                 if Instant::now() < request.deadline {
                     self.pending_plot_jump = Some(request);
                 } else {
-                    self.signals
-                        .report_link("Exact raw frame page was not available.");
+                    self.report_jump(
+                        request.generation,
+                        "Exact raw frame page was not available.",
+                    );
                 }
                 return;
             }
             if trace.select_exact_plot_sample(page, request.id) {
                 self.inspector_source = request.panel;
-                self.signals
-                    .report_link("Exact raw frame selected in Trace Inspector.");
+                self.report_jump(
+                    request.generation,
+                    "Exact raw frame selected in Trace Inspector.",
+                );
             } else {
-                self.signals
-                    .report_link("Exact raw frame unavailable in the retained page.");
+                self.report_jump(
+                    request.generation,
+                    "Exact raw frame unavailable in the retained page.",
+                );
             }
             return;
         }
+        let current = self.jump_is_current(&request, snapshot);
         let view = usize::from(request.panel == Panel::ComparisonTrace);
         let trace = if view == 0 {
             &mut self.trace
@@ -10320,7 +10431,7 @@ impl App {
             &mut self.comparison_trace
         };
         let anchor = SequenceAnchor::AtOrAfter(request.id.sequence);
-        if self.signals.data_generation() != Some(request.generation)
+        if !current
             || trace.page_anchor != anchor
             || trace.mode != TraceMode::Chronological
             || self.frozen[view].is_some()
@@ -10328,16 +10439,20 @@ impl App {
             || !self.layout.contains(&request.panel)
             || has_active_filters(trace)
         {
-            self.signals
-                .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+            self.report_jump(
+                request.generation,
+                "Raw frame navigation cancelled; dataset or Trace view changed.",
+            );
             return;
         }
         if snapshot.anchors[view] != anchor {
             if Instant::now() < request.deadline {
                 self.pending_plot_jump = Some(request);
             } else {
-                self.signals
-                    .report_link("Exact raw frame page was not available.");
+                self.report_jump(
+                    request.generation,
+                    "Exact raw frame page was not available.",
+                );
             }
             return;
         }
@@ -10348,11 +10463,15 @@ impl App {
         };
         if trace.select_exact_plot_sample(&page, request.id) {
             self.inspector_source = request.panel;
-            self.signals
-                .report_link("Exact raw frame selected in Trace Inspector.");
+            self.report_jump(
+                request.generation,
+                "Exact raw frame selected in Trace Inspector.",
+            );
         } else {
-            self.signals
-                .report_link("Exact raw frame unavailable in the retained page.");
+            self.report_jump(
+                request.generation,
+                "Exact raw frame unavailable in the retained page.",
+            );
         }
     }
 
@@ -10538,6 +10657,8 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         self.sync_trace_measurements();
+        let selected = self.selected_trace_mut().and_then(|trace| trace.selected);
+        self.timing_view.selected = selected;
         let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -10555,7 +10676,7 @@ impl eframe::App for App {
             // Includes the final snapshot published when the capture ends.
             capture.configure_message_timing(
                 self.signals.dbc_library().slots(),
-                self.timing_choice.timeout,
+                self.timing_view.choice.timeout,
             );
             self.bus_stats = capture.bus_statistics();
             if let Some((started, elapsed)) = &mut self.measurement_time {
@@ -10572,7 +10693,7 @@ impl eframe::App for App {
             .recording
             .offline_statistics(
                 self.signals.dbc_library().slots(),
-                self.timing_choice.timeout,
+                self.timing_view.choice.timeout,
             )
             .filter(|_| self.capture.is_none());
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
@@ -10591,7 +10712,7 @@ impl eframe::App for App {
         }
         let replay = self.replay_stats.as_mut();
         for stats in replay.into_iter().chain([&mut self.bus_stats]) {
-            stats.timing.period = self.timing_choice.period;
+            stats.timing.period = self.timing_view.choice.period;
         }
         // Decode either the live capture or the open replay, never both.
         let project_changed = if let Some(dbcs) = self.project.poll() {
@@ -11280,7 +11401,7 @@ impl eframe::App for App {
                     plot_jump: &mut plot_jump,
                     bus_stats: self.replay_stats.as_ref().unwrap_or(&self.bus_stats),
                     bus_stats_capture_active: capture_running,
-                    timing_choice: &mut self.timing_choice,
+                    timing_view: &mut self.timing_view,
                     write_console: &mut self.write_console,
                     generators: &mut self.generators,
                     generator_rows: &generator_rows,
@@ -11558,6 +11679,14 @@ impl eframe::App for App {
         self.apply_bookmark_requests(&snapshot);
         if let Some(request) = plot_jump {
             self.request_plot_jump(&snapshot, request);
+            ui.ctx().request_repaint();
+        }
+        if let Some(id) = self.timing_view.jump.take() {
+            self.request_frame_jump(&snapshot, id, None);
+            ui.ctx().request_repaint();
+        }
+        if let Some(event) = self.take_statistics_request() {
+            self.show_frame_in_statistics(&event);
             ui.ctx().request_repaint();
         }
         if let Some(event) = self.signals.take_frame_request() {
@@ -13762,6 +13891,68 @@ mod tests {
         let second = panel(&app, "trace-2").unwrap();
         assert!(trace_panel_visible(&app.layout, second));
         assert_eq!(app.pending_plot_jump.as_ref().unwrap().panel, second);
+    }
+
+    #[test]
+    fn the_bus_statistics_and_a_trace_lead_to_each_other() {
+        let mut snapshot = captured_fixture();
+        let event = snapshot.rows[0];
+        snapshot.oldest = Some(event.id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        let (mut app, _directory) = app_with_plot(&event);
+        let panel = |app: &App, id: &str| app.project_pages.as_ref().unwrap().panel_of(id);
+        let first = panel(&app, "trace-1").unwrap();
+
+        // From the statistics. The result is told there, not in a plot.
+        app.request_frame_jump(&snapshot, event.id, None);
+        assert!(trace_panel_visible(&app.layout, first));
+        assert_eq!(app.pending_plot_jump.as_ref().unwrap().panel, first);
+        assert!(app.timing_view.notice.is_some());
+        app.signals.reset_session();
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_some(), "independent of signals");
+        snapshot.epoch += 1;
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+
+        // Every Trace shows only the latest frames: one of them, in front,
+        // lists all. Not one with a filter.
+        let ids = ["trace-1", "trace-2"];
+        let traces = ids.map(|id| panel(&app, id).unwrap());
+        for trace in app.extra_traces.values_mut() {
+            trace.trace_mut().mode = TraceMode::Fixed;
+        }
+        let filter = |app: &mut App, id: &str| {
+            let trace = app.extra_traces.get_mut(&first).unwrap().trace_mut();
+            trace.controls.get_mut(TraceMode::Fixed).id = id.into();
+        };
+        let page = active_page(&app).to_owned();
+        filter(&mut app, "123");
+        app.request_frame_jump(&snapshot, event.id, None);
+        let other = app.pending_plot_jump.take().map(|request| request.panel);
+        assert_ne!(other, Some(first));
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage { page });
+        filter(&mut app, "");
+        for panel in traces {
+            if let Some(trace) = app.extra_traces.get_mut(&panel) {
+                trace.trace_mut().mode = TraceMode::Fixed;
+            }
+        }
+        app.request_frame_jump(&snapshot, event.id, None);
+        let shown = app.pending_plot_jump.as_ref().unwrap().panel;
+        assert!(trace_panel_visible(&app.layout, shown));
+        let trace = app.extra_traces.get_mut(&shown).unwrap().trace_mut();
+        assert_eq!(trace.mode, TraceMode::Chronological);
+
+        // And back: a message without a cycle time says why.
+        app.timing_view.notice = None;
+        let trace = app.extra_traces.get_mut(&first).unwrap();
+        trace.trace_mut().show_in_statistics = Some(event);
+        let request = app.take_statistics_request().unwrap();
+        assert!(app.take_statistics_request().is_none());
+        app.show_frame_in_statistics(&request);
+        assert!(app.layout.contains(&Panel::BusStatistics));
+        assert!(app.timing_view.notice.is_some());
     }
 
     #[test]

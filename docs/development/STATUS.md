@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-032 / DEV-008 — From the Bus Statistics to the Trace and back (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`; PR #671. Owned scope: Core `statistics/message_timing.rs`, `statistics/message_timing/recent.rs`; Studio `msg_timing.rs`, `bus_stats_panel.rs`, `extra_trace.rs`, `project_pages/reveal.rs`, frame jumps and the Trace row menu in `main.rs`. REQ-TRACE-040, REQ-TRACE-044 (partial), DEV-DEC-156.
+- Added: Bus Statistics [shows the newest frame and the end of the longest period](DEV-032-message-timing.md#between-the-trace-and-the-statistics-2026-12-29) of a message in the Trace. The Trace shows a message in the Bus Statistics, and the message of the selected frame is marked there.
+- Fixed: a jump to a frame, also from a plot, did nothing but give a hint if the only Trace showed the latest frame per message. That Trace now changes to chronological order.
+- Evidence (Linux, local): Clippy; 3751 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project with a cycle time added for one message): both directions during a measurement, a message without a cycle time, the only Trace in the Combined view. A test checks the frames of a replay. Not checked in the running app: a replay, a message in timeout; native Windows use.
+- Remaining for REQ-TRACE-044: jumps by time to a panel without that frame.
+
 ## DEV-032 — Favorite and recently used signals (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: Studio `signal_favorites.rs`, `signals/favorites.rs`, `project_record.rs` (new), `signals.rs`, `signal_picker.rs`, `value_table.rs`, `script_ui/preferences.rs`. REQ-SIG-004, REQ-SIG-012 (partial), DEV-DEC-155.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b5bfa8fc`; PR #671. Owned scope: Studio `signal_favorites.rs`, `signals/favorites.rs`, `project_record.rs` (new), `signals.rs`, `signal_picker.rs`, `value_table.rs`, `script_ui/preferences.rs`. REQ-SIG-004, REQ-SIG-012 (partial), DEV-DEC-155.
 - Added: a star makes a signal a [favorite](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29). The Signal Explorer lists the favorites first, and **+ Signal** offers them together with the signals used last. Kept for the user per project, outside of the project.
 - Fixed: Numeric Display and Calibration Table showed their signals after opening a project in the order in which the files were loaded, not in the saved one.
 - Evidence (Linux, local): Clippy; 3748 workspace tests passed, 86 ignored. In the running app (Xvfb, light and dark, demo vehicle and ECU): stars on a DBC signal, an ECU variable and a computed signal, shown from the favorites, the last used signals, kept after a restart, the order of a Numeric Display after opening. Not checked: CANopen signals in the running app, native Windows use.
@@ -10,7 +18,7 @@
 
 ## DEV-025 — Keyboard shortcuts can be changed; macros (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4d2df13e`; PR #670. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `macros.rs`, `macros/editor.rs` (new), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-004, REQ-CMD-001/002/003/005 (partial), DEV-DEC-153/154.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4d2df13e`; PR #670, merged as `b5bfa8fc` with 7 of 7 checks passed on `1759e0b2`. Owned scope: Studio `keymap.rs`, `keymap/editor.rs` (new, replace `measurement_keys.rs`), `macros.rs`, `macros/editor.rs` (new), `shell_preferences.rs`, `command_palette.rs`, command table and shortcuts in `main.rs`. REQ-CMD-004, REQ-CMD-001/002/003/005 (partial), DEV-DEC-153/154.
 - Added: the application settings list all commands and [change their keys](DEV-025-application-shell.md#keyboard-shortcuts-2026-12-29), name a conflict and can take a key over. Menus, tooltips and the palette show the key in effect.
 - Added: [macros](DEV-025-application-shell.md#macros-2026-12-29) run commands one after the other with waiting times, for example start, wait, record, stop. They start from Tools > Macros, from the palette or by key, can be stopped, and log each step.
 - Changed: Ctrl+S, Ctrl+N and Ctrl+O also work in floating windows and say why if they have no effect. Ctrl+S no longer saves behind an open dialog.

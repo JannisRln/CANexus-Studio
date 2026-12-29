@@ -16,7 +16,7 @@ use crate::msg_timing::{self, Period, TimeoutChoice, TimingRow, TimingSnapshot};
 const NONE: &str = "\u{2014}";
 
 /// The timed stream of the frame, or why there is none.
-fn stream<'a>(
+pub(crate) fn stream<'a>(
     timing: Option<&'a TimingSnapshot>,
     event: &Observed<CanFrame>,
 ) -> Result<&'a TimingRow, &'static str> {
@@ -185,6 +185,7 @@ mod tests {
             discontinuities: 0,
             periods: None,
             recent: Default::default(),
+            newest: None,
             state,
         }
     }

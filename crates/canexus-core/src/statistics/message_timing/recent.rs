@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use super::{delta_ns, PeriodStatistics};
-use crate::time::EventTimestamp;
+use crate::{event::RawEventId, time::EventTimestamp};
 
 /// Slots of one window.
 const SLOTS: usize = 20;
@@ -62,7 +62,7 @@ impl Window {
     }
 
     /// Counts a frame and the period that ended with it.
-    pub(super) fn observe(&mut self, now: EventTimestamp, period_ns: Option<f64>) {
+    pub(super) fn observe(&mut self, at: RawEventId, now: EventTimestamp, period_ns: Option<f64>) {
         let first = match self.clock {
             Some((first, newest)) if delta_ns(now, newest).is_some() => first,
             // Another clock, or one that went back, such as a repeated replay:
@@ -83,7 +83,7 @@ impl Window {
         }
         slot.timing.merge(RecentTiming {
             observations: 1,
-            periods: period_ns.map(PeriodStatistics::first),
+            periods: period_ns.map(|ns| PeriodStatistics::first(ns, at)),
         });
     }
 
