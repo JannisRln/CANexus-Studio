@@ -3164,8 +3164,8 @@ fn run(
                 feed.submit_xcp(batch);
             }
         }
-        if let Some(context) = runtime.engine.take_xcp_context() {
-            tap.note_daq_context(context);
+        if let Some(news) = runtime.engine.take_xcp_context() {
+            tap.note_xcp(news);
         }
         let emissions = match hw.as_deref() {
             Some(hw) => {

@@ -5,7 +5,9 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, poll_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
-        xcp_replay::{ContextError, LiveDaq, LiveList as LiveDaqList, XcpDaqDecodeContext},
+        xcp_replay::{
+            AddressChange, ContextError, LiveDaq, LiveList as LiveDaqList, XcpDaqDecodeContext,
+        },
         MeasurementObservation, MeasurementScalar, XcpDaqOrigin,
     },
     transmit::{JobId, RequestId, TxAuthorization, TxRequest, TxScheduler},
@@ -503,6 +505,13 @@ struct Relayed {
     delivered: Option<u64>,
 }
 
+/// What a recording needs to know about the running acquisition.
+pub(crate) enum ContextNews {
+    Started(Result<Box<XcpDaqDecodeContext>, ContextError>),
+    /// Signals of the started acquisition are at other addresses.
+    Moved(Vec<AddressChange>),
+}
+
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) status: Status,
@@ -535,11 +544,11 @@ impl TxEngine {
     }
 
     /// Captures the decode context of the verified dynamic acquisition once,
-    /// after the actual START transition (DEV-DEC-049), and again when a
-    /// signal's pointer changed. Recordings store it
-    /// so replay can decode the raw DAQ frames. A capture failure is
+    /// after the actual START transition (DEV-DEC-049), and then the places of
+    /// signals whose pointers changed. Recordings store both so that replay
+    /// can decode the raw frames. A capture failure is
     /// returned, never hidden, so a recording cannot claim decodable output.
-    pub(crate) fn take_xcp_context(&mut self) -> Option<Result<XcpDaqDecodeContext, ContextError>> {
+    pub(crate) fn take_xcp_context(&mut self) -> Option<ContextNews> {
         let ready = self.xcp.current() && matches!(self.xcp.status.phase, Phase::Measuring { .. });
         let pending = self.xcp.pending.as_mut()?;
         if !ready || pending.end {
@@ -547,11 +556,16 @@ impl TxEngine {
         }
         let dynamic = pending.dynamic.as_ref()?;
         let stream = pending.stream.as_ref()?;
-        // Polled values have no DAQ frames a recording could decode.
-        if dynamic.lists.is_empty() {
+        if pending.context.taken {
+            let changes = std::mem::take(&mut pending.context.changes);
+            return (!changes.is_empty()).then_some(ContextNews::Moved(changes));
+        }
+        let polls = dynamic.plan.prepared.polls();
+        if dynamic.lists.is_empty() && polls.is_empty() {
             return None;
         }
-        let from_sequence = pending.context.due(stream.start_sequence)?;
+        pending.context.taken = true;
+        let changes = std::mem::take(&mut pending.context.changes);
         let lists: Vec<_> = dynamic
             .lists
             .iter()
@@ -564,23 +578,23 @@ impl TxEngine {
             .collect();
         let probe = pending.probe;
         let context = match pending.info {
-            Some(info) => XcpDaqDecodeContext::capture(&LiveDaq {
+            Some(info) => XcpDaqDecodeContext::capture(LiveDaq {
                 source: probe.source,
                 channel: probe.channel,
                 master: probe.master,
                 slave: probe.slave,
-                from_sequence,
+                from_sequence: stream.start_sequence,
                 lists: &lists,
                 byte_order: info.byte_order,
                 resolution: pending.resolution,
                 descriptors: &dynamic.plan.descriptors,
-                moved: &dynamic.following.displaced,
+                polls,
+                changes,
                 build_identity: probe.identity.as_ref().and_then(Expected::build_id),
             }),
             None => Err(ContextError::Timestamp),
         };
-        pending.context.take();
-        Some(context)
+        Some(ContextNews::Started(context.map(Box::new)))
     }
 
     /// Refreshes the evidence of one channel of a multi-channel capture.
@@ -1096,7 +1110,8 @@ impl Controller {
 
 struct Stream {
     history: VecDeque<(u64, CanFrame)>,
-    /// Original capture sequence of the slave's first START response.
+    /// Original capture sequence of the slave's first START response, or of
+    /// the last response before the first polled read.
     start_sequence: u64,
     /// First absolute PID of every started list, in START order.
     first_pids: Vec<u8>,
@@ -1108,10 +1123,10 @@ struct Stream {
 
 impl Stream {
     /// A measurement whose values are all polled.
-    fn without_lists() -> Self {
+    fn without_lists(start_sequence: u64) -> Self {
         Self {
             history: VecDeque::new(),
-            start_sequence: 0,
+            start_sequence,
             first_pids: Vec::new(),
             stopped: 0,
             packets: 0,
@@ -1526,7 +1541,7 @@ impl Pending {
     ) -> Result<Next, &'static str> {
         if let Some(pointer) = self.dynamic.as_ref().and_then(|d| d.following.active) {
             self.accept_pointer(pointer, &frame, status)?;
-            return self.start_acquisition(status);
+            return self.start_acquisition(frame.id.sequence, status);
         }
         let reply = self
             .session
@@ -1676,11 +1691,16 @@ impl Pending {
                 ));
             }
         }
-        self.start_acquisition(status)
+        self.start_acquisition(frame.id.sequence, status)
     }
 
     /// Continues after the identity check, or after a pointer was read.
-    fn start_acquisition(&mut self, status: &mut Status) -> Result<Next, &'static str> {
+    /// `sequence` is that of the last response.
+    fn start_acquisition(
+        &mut self,
+        sequence: u64,
+        status: &mut Status,
+    ) -> Result<Next, &'static str> {
         Ok(match self.probe.mode {
             Mode::Check => Next::Disconnect,
             Mode::Session => Next::Stay,
@@ -1689,7 +1709,7 @@ impl Pending {
                     .info
                     .is_some_and(|info| info.granularity == AddressGranularity::Byte) =>
             {
-                self.stream = Some(Stream::without_lists());
+                self.stream = Some(Stream::without_lists(sequence));
                 Next::Stay
             }
             Mode::Poll(_) => refuse(
@@ -1707,7 +1727,7 @@ impl Pending {
                         Some(read) => read,
                         None if self.lists.is_empty() => {
                             // Nothing has an address yet: like polling only.
-                            self.stream = Some(Stream::without_lists());
+                            self.stream = Some(Stream::without_lists(sequence));
                             Next::Stay
                         }
                         None => Next::Control(Control::ProcessorInfo),
