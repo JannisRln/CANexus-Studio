@@ -12,6 +12,7 @@ use super::{
         blocks::{self, Block},
         limits, Selection,
     },
+    points::{FixedPoints, Source},
     values,
 };
 
@@ -31,7 +32,11 @@ pub(super) struct Axis {
 
 impl Axis {
     /// `count` is the number of columns or rows of `array`.
-    pub(super) fn load(axis: &Selection, array: &Selection, count: u32, read: bool) -> Self {
+    pub(super) fn load(axis: &Source, array: &Selection, count: u32, read: bool) -> Self {
+        let axis = match axis {
+            Source::Fixed(fixed) => return Self::fixed(fixed, count),
+            Source::Array(axis) => axis,
+        };
         let mut loaded = Self {
             name: axis.label(),
             ..Self::default()
@@ -48,6 +53,18 @@ impl Axis {
         loaded.take(axis, &block, count);
         blocks::checkin(axis.clone(), block);
         loaded
+    }
+
+    fn fixed(fixed: &FixedPoints, count: u32) -> Self {
+        let problem = fixed.problem(count);
+        let fits = fixed.points.len() == count as usize;
+        Self {
+            // Its points say what it is.
+            name: String::new(),
+            unit: fixed.unit.clone(),
+            points: fixed.points.iter().copied().filter(|_| fits).collect(),
+            problem,
+        }
     }
 
     fn take(&mut self, key: &Selection, block: &Block, count: u32) {
@@ -115,13 +132,25 @@ impl Axis {
     /// `name 2000 rpm`, for the active cell.
     pub(super) fn describe(&self, at: u32) -> Option<String> {
         let value = self.points.get(at as usize)?;
-        Some(format!("{} {value}{}", self.name, self.suffix()))
+        Some(format!("{}{value}{}", self.prefix(), self.suffix()))
     }
 
     /// First and last point with the unit.
     pub(super) fn ends(&self) -> Option<String> {
         let (first, last) = (self.points.first()?, self.points.last()?);
-        Some(format!("{} {first} to {last}{}", self.name, self.suffix()))
+        Some(format!(
+            "{}{first} to {last}{}",
+            self.prefix(),
+            self.suffix()
+        ))
+    }
+
+    fn prefix(&self) -> String {
+        if self.name.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", self.name)
+        }
     }
 
     fn suffix(&self) -> String {
