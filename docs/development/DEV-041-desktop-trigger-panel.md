@@ -17,7 +17,7 @@ A dockable **Trigger** tab (default layout: Inspector / Diagnostics / Send / Tri
 
 ### Conditions offered (REQ-TX-011)
 
-Frame (channel / ID / optional data+mask / direction), DBC signal from the Signals panel library (compare, rising, falling, crossing), time after start, count-in-window (N matching frames), and one level of AND/OR over 2 to 4 conditions. AND accepts at most one event condition (frame, count, rising/falling/crossing) because two events never coincide (see the engine design); the form reports this instead of building a trigger that can never fire. Re-arm: Once / Every / Holdoff. Pre/post frame counts (each at most 1 000, which also bounds retained snapshot memory). Per-trigger enable/disable.
+Frame (channel / ID / optional data+mask / direction), DBC signal from the Signals panel library (compare, rising, falling, crossing), [measured value](#measured-values-2026-12-29) (the same tests), bus error, time after start, count-in-window (N matching frames), and one level of AND/OR over 2 to 4 conditions. AND accepts at most one event condition (frame, bus error, count, rising/falling/crossing) because two events never coincide (see the engine design); the form reports this instead of building a trigger that can never fire. Re-arm: Once / Every / Holdoff. Pre/post frame counts (each at most 1 000, which also bounds retained snapshot memory). Per-trigger enable/disable.
 
 ### Engine hosting
 
@@ -76,7 +76,7 @@ holdoff_ms = 500           # only with "holdoff"
 pre_frames = 5
 post_frames = 5
 
-[[conditions]]             # 1 to 4: "frame", "signal", "after_start", "count"
+[[conditions]]             # 1 to 4: "frame", "signal", "value", "bus", "after_start", "count"
 kind = "signal"
 test = "greater"
 value = 110.0
@@ -114,6 +114,28 @@ window_ms = 1000        # only with a count above 1
 - The worker evaluates a bus event after the frames that arrived before it. At most 4096 events wait; events beyond that, and those shed with the backlog, are counted and shown.
 - In a replay (2026-12-28) the condition fires on the recorded error frames and states, also after the last message. Their time must be comparable with the messages: by the clock of the device or the saved calibration of an MDF4 recording; other events are left out. An open recording keeps its last 4096 bus events, earlier ones do not fire. After a seek only later events count.
 
+## Measured values (2026-12-29)
+
+The condition **Measured value** tests an ECU variable, a CANopen value, a [computed signal](DEV-044-computed-signals.md), also one of a script, or a DBC signal. **Choose signal…** opens the picker of the plots. In the project file:
+
+```toml
+[[conditions]]
+kind = "value"
+test = "rising"         # as for "signal"
+value = 30.0
+signal = { kind = "xcp", ecu = "demo_ecu", signal = "engine.throttle_pct" }
+# or { kind = "computed", id = "battery-power" }, "canopen", "dbc"
+```
+
+- No widget has to show the signal. ECU variables of a trigger that is on, also those behind a computed signal, are measured like shown ones; the list of the measured signals names the trigger as the reason. A trigger that is off measures nothing.
+- The trigger uses the values of the signal store, so it sees what plots and value displays show ([DEV-DEC-148](DECISIONS.md)). Every value counts once, in the order of its time.
+- During a measurement the values arrive a little after the frames that carried them: ECU variables and computed signals usually within a tenth of a second. The bookmark has the time of the value and leads to its frame; the snapshot begins at the newest frame when the trigger fires. The condition **Signal (DBC)** is evaluated with the frame itself and stays the better choice where every frame counts.
+- In a replay the values are put between the frames by their time. The same recording gives the same firings at every speed.
+- If a signal is no longer measured, for example because the ECU does not answer, `Compare` is false, and the next value is no edge.
+- If a signal is missing in the project, only that trigger is off; the list says why.
+- At most 16,384 values wait for the triggers. Lost ones are counted and shown.
+- The **Wait for** step of a send sequence still offers only frames and DBC signals.
+
 ## Review fixes
 
 - **Final status:** the App keeps the last capture's `TriggerLink` (a read-only status handle) after the capture ends, so the status published by the worker's final flush (`post_incomplete` snapshots, last counters) reaches the panel. Test: `the_final_status_reaches_the_panel_after_the_capture_ended`.
@@ -139,7 +161,7 @@ Headless tests: `trigger_model` (form validation, bounds, AND rule), `trigger_ho
 
 | Requirement | Status |
 |---|---|
-| REQ-TX-011 | UI for frame, signal, bus error, time, count, AND/OR; no text syntax; bus errors not yet checked with a real adapter |
+| REQ-TX-011 | UI for frame, signal, measured value, bus error, time, count, AND/OR; no text syntax; bus errors not yet checked with a real adapter |
 | REQ-TX-012 | partial: Bookmark, Notify, StartTx/StopTx (armed sessions only), StartLogging/StopLogging and Run script (Script Manager gates) dispatched; opt-in replay evaluation (TX/logging suppressed). No native GUI evidence for the script and replay increments yet |
 | REQ-TX-013 | partial: snapshots with flags shown, bounded |
 

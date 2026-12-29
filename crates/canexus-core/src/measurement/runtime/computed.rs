@@ -33,8 +33,8 @@ pub struct ComputedSignal {
     pub meta: SeriesMeta,
     /// Name shown to the user.
     pub name: String,
-    /// What is computed.
-    pub formula: Formula,
+    /// What is computed; `None` for a signal a script sets.
+    pub formula: Option<Formula>,
     /// The signal of every input of the formula, in its order.
     pub inputs: Vec<SeriesMeta>,
 }
@@ -44,8 +44,11 @@ struct Entry {
     signal: ComputedSignal,
     /// The measured signals it needs, also through other computed ones.
     sources: Vec<SignalKey>,
-    /// It needs XCP values and signals decoded from frames.
+    /// Its inputs reach the store on different ways: from frames, from XCP
+    /// or from scripts.
     mixed: bool,
+    /// It needs a value that a script sets.
+    script: bool,
 }
 
 /// Computed signals in an order in which each comes after its inputs.
@@ -67,18 +70,24 @@ impl ComputedSet {
             let mut later = Vec::new();
             let before = set.entries.len();
             for signal in open {
+                // A script sets the signal itself, so that is what is needed.
+                let by_script = signal.formula.is_none();
+                let wanted = signal.formula.as_ref().map_or(0, |f| f.inputs().len());
                 let ready = signal.meta.key.as_computed().is_some()
                     && signal.meta.fits_budget()
                     && !set.index.contains_key(&signal.meta.key)
                     && set.entries.len() < MAX_COMPUTED
-                    && !signal.inputs.is_empty()
-                    && signal.inputs.len() == signal.formula.inputs().len()
+                    && by_script == signal.inputs.is_empty()
+                    && signal.inputs.len() == wanted
                     && signal.inputs.iter().all(|input| {
                         input.fits_budget()
                             && (input.key.as_computed().is_none()
                                 || set.index.contains_key(&input.key))
                     });
                 let mut sources: Vec<SignalKey> = Vec::new();
+                if by_script {
+                    sources.push(signal.meta.key.clone());
+                }
                 for input in signal.inputs.iter().filter(|_| ready) {
                     let own = std::slice::from_ref(&input.key);
                     let needed = match input.key.as_computed() {
@@ -96,10 +105,16 @@ impl ComputedSet {
                     continue;
                 }
                 let xcp = sources.iter().filter(|key| key.as_xcp().is_some()).count();
+                let scripts = sources
+                    .iter()
+                    .filter(|key| key.as_computed().is_some())
+                    .count();
+                let other = sources.len() - scripts;
                 set.index.insert(signal.meta.key.clone(), set.entries.len());
                 set.entries.push(Entry {
                     signal,
-                    mixed: xcp > 0 && xcp < sources.len(),
+                    mixed: scripts > 1 || (scripts > 0 && other > 0) || (xcp > 0 && xcp < other),
+                    script: scripts > 0,
                     sources,
                 });
             }
@@ -154,8 +169,21 @@ impl StoreState {
         if Arc::ptr_eq(&self.computed, &set) {
             return;
         }
-        self.series
-            .retain(|series| series.meta.key.as_computed().is_none());
+        let kept = |state: &Self, key: &SignalKey| {
+            // Nobody can compute the values of a script again.
+            state.is_script(key) && set.get(key).is_some_and(|signal| signal.formula.is_none())
+        };
+        let mut series = std::mem::take(&mut self.series);
+        series.retain(|series| {
+            let key = &series.meta.key;
+            key.as_computed().is_none() || kept(self, key)
+        });
+        for series in &mut series {
+            if let Some(signal) = set.get(&series.meta.key) {
+                series.meta.unit.clone_from(&signal.meta.unit);
+            }
+        }
+        self.series = series;
         self.computed = set;
         self.computed_revision += 1;
         for meta in &mut self.selection {
@@ -180,36 +208,38 @@ impl StoreState {
         &self.computed
     }
 
-    /// Selects the inputs of the selected computed signals behind the visible
-    /// selection and drops the series that nothing needs any more.
+    /// Selects the watched signals and the inputs of the selected computed
+    /// signals behind the visible selection and drops the series that nothing needs any more.
     pub(super) fn settle_inputs(&mut self) {
         self.selection.truncate(self.visible);
         let mut known: HashSet<SignalKey> =
             self.selection.iter().map(|meta| meta.key.clone()).collect();
+        self.add_hidden(&mut known, self.watched());
         let mut at = 0;
         while let Some(meta) = self.selection.get(at) {
             at += 1;
             let Some(signal) = self.computed.get(&meta.key) else {
                 continue;
             };
-            let mut added = Vec::new();
-            for input in &signal.inputs {
-                if self.selection.len() + added.len() < self.visible + MAX_SERIES
-                    && known.insert(input.key.clone())
-                {
-                    added.push(input.clone());
-                }
-            }
-            for mut input in added {
-                // No visible signal loses its color to a hidden one.
-                input.color = MAX_SERIES + self.selection.len() - self.visible;
-                self.recolor(&input.key, input.color);
-                self.selection.push(input);
-            }
+            let inputs = signal.inputs.clone();
+            self.add_hidden(&mut known, inputs);
         }
         self.series
             .retain(|series| known.contains(&series.meta.key));
         self.computed_open = true;
+    }
+
+    fn add_hidden(&mut self, known: &mut HashSet<SignalKey>, signals: Vec<SeriesMeta>) {
+        for mut meta in signals {
+            if self.selection.len() >= self.visible + MAX_SERIES || !known.insert(meta.key.clone())
+            {
+                continue;
+            }
+            // No visible signal loses its color to a hidden one.
+            meta.color = MAX_SERIES + self.selection.len() - self.visible;
+            self.recolor(&meta.key, meta.color);
+            self.selection.push(meta);
+        }
     }
 
     /// Whether every input can currently have values.
@@ -281,26 +311,33 @@ impl StoreState {
         }
         let live = matches!(self.session, Some(MeasurementSessionId::Live(_)));
         let hold = match self.newest_frame_t {
-            _ if live && idle => f64::INFINITY,
+            _ if idle => f64::INFINITY,
             None => f64::NEG_INFINITY,
-            Some(t) if live => t - LIVE_HOLD_S,
-            // XCP values of a recording are queued before its frames.
-            Some(t) => t,
+            Some(t) => t - LIVE_HOLD_S,
         };
+        // XCP values of a recording are queued before its frames; scripts
+        // answer later there too.
+        let recorded = self.newest_frame_t.unwrap_or(f64::NEG_INFINITY);
         let set = Arc::clone(&self.computed);
         for entry in &set.entries {
             let key = &entry.signal.meta.key;
             let Some(selection) = self.selection.iter().position(|meta| &meta.key == key) else {
                 continue;
             };
-            let first = &entry.signal.inputs[0].key;
+            let Some(first) = entry.signal.inputs.first().map(|input| &input.key) else {
+                continue;
+            };
             let buses: Vec<Bus> = self
                 .series
                 .iter()
                 .filter(|series| &series.meta.key == first)
                 .map(|series| series.bus)
                 .collect();
-            let horizon = if entry.mixed { hold } else { f64::INFINITY };
+            let horizon = match entry.mixed {
+                false => f64::INFINITY,
+                true if live || entry.script => hold,
+                true => recorded,
+            };
             for bus in buses {
                 self.compute_on(&entry.signal, selection, bus, horizon);
             }
@@ -309,7 +346,7 @@ impl StoreState {
 
     /// Until when an input has values: a recording shows where its XCP
     /// measurement stopped, and one that stopped live ends with its last value.
-    fn input_end(&self, key: &SignalKey, series: usize) -> f64 {
+    pub(super) fn input_end(&self, key: &SignalKey, series: usize) -> f64 {
         if !self.object_available(key) {
             let last = self.series[series].latest();
             return last.map_or(f64::NEG_INFINITY, |sample| sample.t);
@@ -321,6 +358,9 @@ impl StoreState {
     }
 
     fn compute_on(&mut self, signal: &ComputedSignal, selection: usize, bus: Bus, horizon: f64) {
+        let Some(formula) = &signal.formula else {
+            return;
+        };
         let inputs: Option<Vec<usize>> = signal
             .inputs
             .iter()
@@ -421,7 +461,7 @@ impl StoreState {
                 }
             }
             let reading = reading.unwrap_or_else(|| {
-                let value = signal.formula.compute(&values);
+                let value = formula.compute(&values);
                 if value.is_finite() {
                     MeasurementReading::Valid {
                         raw: None,
@@ -500,7 +540,7 @@ fn result(cause: &Sample, reading: MeasurementReading, uncertainty_ns: Option<u6
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         catalog::{import_text, ChannelScope, DbcLibrary},
         test_support::{observed, SRC},
@@ -579,7 +619,7 @@ mod tests {
                             .iter()
                             .map(|input| self.signals[input].clone())
                             .collect(),
-                        formula,
+                        formula: Some(formula),
                     }
                 })
                 .collect();
@@ -822,7 +862,7 @@ mod tests {
         assert_eq!(values, wanted);
     }
 
-    fn xcp() -> (Arc<XcpAcquisition>, SeriesMeta) {
+    pub(crate) fn xcp() -> (Arc<XcpAcquisition>, SeriesMeta) {
         let binding: XcpSignalBinding = serde_json::from_value(serde_json::json!({
             "artifact": "firmware", "ecu": "ecu1", "channel": 1,
             "master": 1536, "slave": 1537, "extended": false,

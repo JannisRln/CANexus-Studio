@@ -50,7 +50,9 @@ use crate::{
     capture::StoppedHistory,
     dbc_library::DbcSlot,
     j1939_transport::TransferLog,
-    trace_controls::{numeric_sort_key, Column, TraceFilters},
+    trace_controls::{
+        numeric_sort_key, Column, ModeControls, SortLevel, TraceFilters, MAX_SORT_COLUMNS,
+    },
     trace_format::{TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
     trace_signal_filter::undecodable_note,
@@ -89,6 +91,8 @@ pub(crate) struct QuerySpec {
     pub(crate) filters: TraceFilters,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
+    /// Further sort columns, see [`ModeControls::then`].
+    pub(crate) then: Vec<SortLevel>,
     /// Whether rows need the same-ID delta (Delta column visible or sorted).
     pub(crate) need_delta: bool,
     /// Entry cap, `1..=`[`MAX_RESULTS_CEILING`].
@@ -265,9 +269,15 @@ struct NumKey(Option<u64>);
 
 impl SortKey<'_> for NumKey {
     fn of(row: &TraceRow<'_>, spec: &QuerySpec, _: &ViewContext<'_>) -> Self {
-        Self(match spec.sort {
+        Self::in_column(spec.sort, spec.mode, row)
+    }
+}
+
+impl NumKey {
+    fn in_column(column: Column, mode: TraceMode, row: &TraceRow<'_>) -> Self {
+        Self(match column {
             // Fixed rows by first appearance, as the page sort does.
-            Column::Sequence if spec.mode == TraceMode::Fixed => Some(row.first_sequence),
+            Column::Sequence if mode == TraceMode::Fixed => Some(row.first_sequence),
             column => numeric_sort_key(column, row),
         })
     }
@@ -282,6 +292,12 @@ struct DataKey {
 
 impl SortKey<'_> for DataKey {
     fn of(row: &TraceRow<'_>, _: &QuerySpec, _: &ViewContext<'_>) -> Self {
+        Self::of_row(row)
+    }
+}
+
+impl DataKey {
+    fn of_row(row: &TraceRow<'_>) -> Self {
         let data = row.event.value.data();
         let mut bytes = [0_u8; 64];
         let len = data.len().min(64);
@@ -300,6 +316,109 @@ struct NameKey<'a>(Option<Name<'a>>);
 impl<'a> SortKey<'a> for NameKey<'a> {
     fn of(row: &TraceRow<'_>, _: &QuerySpec, ctx: &ViewContext<'a>) -> Self {
         Self(ctx.frame_name(row.event))
+    }
+}
+
+/// Key of one of several sort columns.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum LevelKey<'a> {
+    None,
+    Num(NumKey),
+    Name(NameKey<'a>),
+    /// Kept beside the levels: at most one of them needs this large key.
+    Data,
+}
+
+/// Keys of several sort columns (REQ-TRACE-007).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct MultiKey<'a> {
+    levels: [LevelKey<'a>; MAX_SORT_COLUMNS],
+    data: DataKey,
+    /// Columns that sort against the direction of the first one, which the
+    /// caller applies to the whole key.
+    turned: [bool; MAX_SORT_COLUMNS],
+}
+
+impl<'a> MultiKey<'a> {
+    fn new(
+        row: &TraceRow<'_>,
+        columns: impl Iterator<Item = SortLevel>,
+        mode: TraceMode,
+        ctx: &ViewContext<'a>,
+    ) -> Self {
+        let mut key = Self {
+            levels: [LevelKey::None; MAX_SORT_COLUMNS],
+            data: DataKey {
+                bytes: [0; 64],
+                len: 0,
+            },
+            turned: [false; MAX_SORT_COLUMNS],
+        };
+        let mut first = None;
+        for (place, level) in columns.take(MAX_SORT_COLUMNS).enumerate() {
+            key.turned[place] = level.descending != *first.get_or_insert(level.descending);
+            key.levels[place] = match level.column {
+                Column::Data => {
+                    key.data = DataKey::of_row(row);
+                    LevelKey::Data
+                }
+                Column::Name => LevelKey::Name(NameKey(ctx.frame_name(row.event))),
+                column => LevelKey::Num(NumKey::in_column(column, mode, row)),
+            };
+        }
+        key
+    }
+}
+
+impl<'a> SortKey<'a> for MultiKey<'a> {
+    fn of(row: &TraceRow<'_>, spec: &QuerySpec, ctx: &ViewContext<'a>) -> Self {
+        let first = SortLevel {
+            column: spec.sort,
+            descending: spec.descending,
+        };
+        let columns = std::iter::once(first).chain(spec.then.iter().copied());
+        Self::new(row, columns, spec.mode, ctx)
+    }
+}
+
+impl Ord for MultiKey<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let levels = self.levels.iter().zip(&other.levels).zip(self.turned);
+        let mut orders = levels.map(|((own, other_level), turned)| {
+            let order = match (own, other_level) {
+                (LevelKey::Data, LevelKey::Data) => self.data.cmp(&other.data),
+                _ => own.cmp(other_level),
+            };
+            if turned {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        let decided = orders.find(|order| order.is_ne());
+        decided.unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+impl PartialOrd for MultiKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Sorts the rows of one page by several columns, like a query.
+pub(crate) fn sort_page(
+    rows: &mut [TraceRow<'_>],
+    controls: &ModeControls,
+    mode: TraceMode,
+    ctx: &ViewContext<'_>,
+) {
+    rows.sort_by_cached_key(|row| {
+        let key = MultiKey::new(row, controls.sort_columns(), mode, ctx);
+        (key, row.first_sequence)
+    });
+    if controls.descending {
+        rows.reverse();
     }
 }
 
@@ -573,6 +692,7 @@ pub(crate) struct QueryRequest {
 /// Runs a query to completion or cancellation.
 pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
     match request.spec.sort {
+        _ if !request.spec.then.is_empty() => scan::<MultiKey<'_>>(&request),
         Column::Data => scan::<DataKey>(&request),
         Column::Name => scan::<NameKey<'_>>(&request),
         _ => scan::<NumKey>(&request),

@@ -18,7 +18,23 @@ struct Bench {
     files: BTreeMap<String, String>,
     channels: Vec<&'static str>,
     dbcs: Vec<DbcSlot>,
+    values: fn(&ComputedInput) -> Result<ValueSignal, String>,
     busy: bool,
+}
+
+fn power() -> ComputedInput {
+    ComputedInput::Computed { id: "power".into() }
+}
+
+fn measured(input: &ComputedInput) -> Result<ValueSignal, String> {
+    let ComputedInput::Computed { id } = input else {
+        return Err("unknown".into());
+    };
+    Ok(ValueSignal {
+        input: input.clone(),
+        name: "Power".into(),
+        meta: crate::computed_signals::meta(id, "kW"),
+    })
 }
 
 impl Bench {
@@ -29,6 +45,7 @@ impl Bench {
             files: BTreeMap::new(),
             channels: vec!["Body", "Drive"],
             dbcs: slots_of(1, DBC),
+            values: measured,
             busy: false,
         }
     }
@@ -49,6 +66,7 @@ impl Bench {
                 dbcs: &self.dbcs,
             },
             generators: &mut self.host,
+            values: &self.values,
         }
     }
 
@@ -134,9 +152,11 @@ fn full(bench: &mut Bench) -> TriggerDraft {
                 source: Some(bench.signal()),
                 signal: "Speed".into(),
                 channel: 1,
-                test: SignalTestKind::Compare,
-                op: CompareOp::Le,
-                value_text: "800.5".into(),
+                test: TestDraft {
+                    op: CompareOp::Le,
+                    value_text: "800.5".into(),
+                    ..TestDraft::default()
+                },
             }),
             LeafDraft::AfterStart { ms: 5 },
             LeafDraft::Count {
@@ -213,9 +233,15 @@ fn an_applied_trigger_becomes_a_file_and_comes_back_when_the_project_opens() {
     // Every signal test survives, too.
     for test in SignalTestKind::ALL {
         for (op, _) in crate::trigger_model::COMPARE_OPS {
-            let (kind, operator) = test_draft(test_config(test, op));
-            assert_eq!(kind, test);
-            assert!(test != SignalTestKind::Compare || operator == op);
+            let draft = TestDraft {
+                kind: test,
+                op,
+                value_text: "0.1".into(),
+            };
+            let again = test_draft(test_config(&draft), 0.1);
+            assert_eq!(again.kind, test);
+            assert_eq!(again.value_text, "0.1");
+            assert!(test != SignalTestKind::Compare || again.op == op);
         }
     }
 }
@@ -375,6 +401,78 @@ fn a_trigger_is_off_while_its_channel_or_message_is_missing() {
     bench.frame();
     let frame = bench.panel.defs.iter().find(|d| d.key == key).unwrap();
     assert!(matches!(&frame.origin, Origin::Session(why) if why.contains("channel 2")));
+}
+
+#[test]
+fn a_trigger_on_a_measured_value_waits_for_its_signal() {
+    let missing = |_: &ComputedInput| Err("The computed signal does not exist".to_owned());
+    let mut bench = Bench::new();
+    let value = ValueDraft {
+        signal: Some(Box::new(measured(&power()).unwrap())),
+        test: TestDraft {
+            kind: SignalTestKind::Falling,
+            value_text: "-2.5".into(),
+            ..TestDraft::default()
+        },
+    };
+    let draft = TriggerDraft {
+        leaves: vec![LeafDraft::Value(value)],
+        ..TriggerDraft::new("Load")
+    };
+    assert!(
+        matches!(&draft.leaves[0], LeafDraft::Value(v) if v.summary() == "Power falling through -2.5 kW")
+    );
+    let key = bench.panel.add_definition(draft.clone()).unwrap();
+    assert_eq!(bench.frame(), 1);
+    let files = bench.files.clone();
+    let measures = |bench: &Bench| bench.panel.measured().flat_map(|(_, keys)| keys).count();
+    assert_eq!(measures(&bench), 1);
+
+    bench.values = missing;
+    assert_eq!(bench.frame(), 0);
+    let def = &bench.panel.defs[0];
+    let problem = def.problem.as_deref();
+    assert_eq!(problem, Some("The computed signal does not exist"));
+    assert_eq!(measures(&bench), 0);
+    assert_eq!(bench.files, files, "the file keeps the signal");
+
+    bench.values = measured;
+    assert_eq!(bench.frame(), 0);
+    assert_eq!(bench.panel.defs[0].problem, None);
+    assert_eq!(bench.panel.defs[0].draft.leaves, draft.leaves);
+    bench.panel.set_enabled(key, false);
+    assert_eq!(
+        measures(&bench),
+        0,
+        "a trigger that is off measures nothing"
+    );
+}
+
+#[test]
+fn a_chosen_signal_goes_into_the_condition_it_was_chosen_for() {
+    let mut panel = TriggerPanel::new();
+    let value = || LeafDraft::Value(ValueDraft::default());
+    let draft = TriggerDraft {
+        leaves: vec![value(), value()],
+        ..TriggerDraft::new("Load")
+    };
+    let signal = measured(&power()).unwrap();
+    panel.editor = Some(super::super::Editor::new(None, draft));
+    panel.picked(signal.clone());
+    let chosen = |panel: &TriggerPanel| {
+        let leaves = &panel.editor.as_ref().unwrap().draft.leaves;
+        let mut signals = leaves.iter().map(|leaf| match leaf {
+            LeafDraft::Value(value) => value.signal.is_some(),
+            _ => false,
+        });
+        [signals.next().unwrap(), signals.next().unwrap()]
+    };
+    assert_eq!(chosen(&panel), [false, false], "nothing was asked for");
+    panel.editor.as_mut().unwrap().picking = Some(1);
+    assert!(panel.is_picking());
+    panel.picked(signal);
+    assert_eq!(chosen(&panel), [false, true]);
+    assert!(!panel.is_picking());
 }
 
 #[test]

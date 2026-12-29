@@ -1531,7 +1531,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             return self.read_lead(now, lead);
         }
         if let Some(scripts) = &mut self.scripts {
-            if let Err(error) = scripts.sync() {
+            if let Err(error) = scripts.sync(self.signals.as_ref(), self.first_ns) {
                 self.error = Some(error);
                 self.dirty = true;
             }
@@ -1546,21 +1546,26 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 None
             }
         };
+        let mut gaps = self.engine.last_poll_gaps().to_vec();
         // A loop wrap moves the timeline back like a seek: every pass starts
-        // again for the views, and frames before the wrap are not shown.
-        // Triggers detect the wrap themselves and still see its last frames.
-        let wrap = self.engine.last_poll_wrap();
-        let start = wrap.unwrap_or(0).min(self.scratch.len());
-        if wrap.is_some() {
+        // again for the views. Triggers and scripts still get the end of the
+        // last pass with its measured values.
+        if let Some(wrap) = self.engine.last_poll_wrap() {
+            let wrap = wrap.min(self.scratch.len());
+            let next = self.scratch.split_off(wrap);
+            let later = gaps.split_off(gaps.partition_point(|&gap| gap < wrap));
+            self.deliver(&gaps, Delivery::Played);
+            self.scratch = next;
+            gaps = later.into_iter().map(|gap| gap - wrap).collect();
             self.clear_window();
             self.restart_measurements();
             self.shown_from = self.bounds().0;
             self.played_to = None;
         }
-        if let Some(last) = self.scratch.get(start..).and_then(<[_]>::last) {
+        if let Some(last) = self.scratch.last() {
             self.played_to = Some(last.timeline_ns);
         }
-        self.deliver(start, Delivery::Played);
+        self.deliver(&gaps, Delivery::Played);
         if self.engine.state() == ReplayState::Finished {
             if let Some(triggers) = &mut self.triggers {
                 triggers.finish();
@@ -1599,25 +1604,31 @@ impl<S: FrameSource> OfflinePlayer<S> {
         } else {
             Delivery::Lead
         };
-        self.deliver(0, delivery);
+        let gaps = self.engine.last_poll_gaps().to_vec();
+        self.deliver(&gaps, delivery);
         Some(Duration::ZERO)
     }
 
-    /// Hands the frames just read to the views, from `start` on to all that
-    /// measure time.
-    fn deliver(&mut self, start: usize, delivery: Delivery) {
+    /// Hands the frames just read, of one pass, to all that use them. Frames
+    /// are missing before each index in `gaps`.
+    fn deliver(&mut self, gaps: &[usize], delivery: Delivery) {
         let played = delivery == Delivery::Played;
         if self.scratch.is_empty() {
             return;
         }
         self.dirty = true;
+        if let Some(triggers) = &mut self.triggers {
+            triggers.prepare(played);
+        }
+        if let Some(scripts) = &mut self.scripts {
+            scripts.prepare(played);
+        }
         if let Some(feed) = &self.signals {
             let first = self.first_ns;
             // Computed signals expect the XCP values before their frames.
             if let Some(decoder) = &mut self.xcp {
-                let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
-                while gaps.next_if(|&gap| gap < start).is_some() {}
-                for (index, frame) in self.scratch.iter().enumerate().skip(start) {
+                let mut gaps = gaps.iter().copied().peekable();
+                for (index, frame) in self.scratch.iter().enumerate() {
                     if gaps.next_if_eq(&index).is_some() {
                         decoder.note_gap();
                     }
@@ -1635,9 +1646,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
                     feed.submit_xcp_timeline(batch, timeline);
                 }
             }
-            let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
-            while gaps.next_if(|&gap| gap < start).is_some() {}
-            feed.submit_timeline_with_gaps(self.scratch.iter().enumerate().skip(start).map(
+            let mut gaps = gaps.iter().copied().peekable();
+            feed.submit_timeline_with_gaps(self.scratch.iter().enumerate().map(
                 |(index, frame)| {
                     let time = frame.timeline_ns.saturating_sub(first);
                     (frame.observed, time, gaps.next_if_eq(&index).is_some())
@@ -1648,7 +1658,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             triggers.feed(&self.scratch);
         }
         if let Some(scripts) = self.scripts.as_mut().filter(|_| played) {
-            scripts.feed(&self.scratch, self.engine.last_poll_gaps());
+            scripts.feed(&self.scratch, gaps);
         }
         if delivery == Delivery::Signals {
             self.scratch.clear();
@@ -1657,10 +1667,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         // A configuration offered since the last batch applies first.
         self.timing.refresh();
         // No period or message may span a record the reader skipped.
-        let gaps = self.engine.last_poll_gaps().iter().copied();
-        let mut gaps = gaps.skip_while(|&gap| gap < start).peekable();
+        let mut gaps = gaps.iter().copied().peekable();
         let mut message_gaps = gaps.clone();
-        for (index, frame) in self.scratch.iter().enumerate().skip(start) {
+        for (index, frame) in self.scratch.iter().enumerate() {
             if gaps.next_if_eq(&index).is_some() {
                 self.timing.note_gap();
             }
@@ -1669,8 +1678,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 .observe(&frame.observed, Duration::from_nanos(frame.timeline_ns));
         }
         // From here on the frames have the numbers that the views show.
-        self.window.extend(&mut self.scratch[start..]);
-        for (index, frame) in self.scratch.iter().enumerate().skip(start) {
+        self.window.extend(&mut self.scratch);
+        for (index, frame) in self.scratch.iter().enumerate() {
             if message_gaps.next_if_eq(&index).is_some() {
                 self.transfers.note_gap();
             }
@@ -1678,7 +1687,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 .observe(std::slice::from_ref(&frame.observed));
         }
         self.statistics_dirty = true;
-        for frame in &self.scratch[start..] {
+        for frame in &self.scratch {
             // Only adds clocks not seen before; existing origins stay.
             let hint = self.wall_hint;
             self.time_origins
@@ -1869,6 +1878,7 @@ impl OfflineSession {
         let (mut replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         replay_triggers.set_bus(bus.clone());
+        replay_triggers.set_signals(signal_feed.as_ref(), player.first_ns);
         player.set_triggers(replay_triggers);
         let (mut replay_scripts, scripts, scripts_enabled) =
             crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
@@ -2292,7 +2302,7 @@ pub(super) mod tests {
         assert_eq!(row.observations, 3, "frames 0, 256 and 512");
         let periods = row.periods.unwrap();
         assert!((periods.mean_ns - 256e6).abs() < 1.0);
-        assert!((row.mean_error_ns.unwrap() - 6e6).abs() < 1.0);
+        assert!((row.mean_error_ns(crate::msg_timing::Period::Start).unwrap() - 6e6).abs() < 1.0);
         // The newest channel-0 frame (598 ms) is 86 ms after the last 0x100,
         // within 1.5 x 250 ms.
         assert_eq!(
@@ -2538,6 +2548,122 @@ pub(super) mod tests {
             triggers.pump(true);
         }
         assert_eq!(link.status().bookmarks.len(), 1);
+    }
+
+    #[test]
+    fn measured_values_fire_the_triggers_of_a_replay_the_same_at_every_speed() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            recording_fixtures::record_frames,
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        use canexus_core::{
+            can::{CanFrame, CanFrameFlags, CanId},
+            trigger::{
+                Condition, FrameCondition, IdMatch, RearmPolicy, SignalTest, TriggerAction,
+                TriggerBuilder, TriggerId, ValueCondition,
+            },
+        };
+        // One message every millisecond that counts them.
+        let id = CanId::standard(0x100).unwrap();
+        let frames: Vec<_> = (0..200)
+            .map(|i| {
+                let mut event = frame(i);
+                event.channel = ChannelId::new(0);
+                event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 1, &[i as u8]).unwrap();
+                event
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let set = record_frames(dir.path(), &frames, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let dbc = "BO_ 256 M: 1 X\n SG_ V : 0|8@1+ (1,0) [0|255] \"\" X\n";
+        let mut library = DbcLibrary::default();
+        let entry = import_text(library.allocate_id(), "t".into(), None, dbc, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        let hub = SignalHub::with_capacity(1024).unwrap();
+        hub.set_active_origin(FeedOrigin::Replay);
+        let slots = library.snapshot();
+        let message = slots[0].entry.message(id).unwrap();
+        let signal = &message.message.signals[0];
+        let meta = SeriesMeta::new(slots[0].entry.id.get(), id, &message.message, signal);
+        // No display shows the signal.
+        hub.with_state(|state| state.set_dbc(Arc::clone(&slots)));
+        let feed = hub.feed(FeedOrigin::Replay);
+        player.set_signal_feed(Some(feed)).unwrap();
+
+        let (mut triggers, link, enabled) = crate::replay_triggers::ReplayTriggers::new();
+        triggers.set_signals(player.signals.as_ref(), player.first_ns);
+        player.set_triggers(triggers);
+        enabled.store(true, std::sync::atomic::Ordering::Release);
+        // The message 60 comes after the value 50 and before the value 100.
+        let rising = |value| ValueCondition::new(meta.clone(), SignalTest::Rising(value)).unwrap();
+        for (id, value) in [(1, 50.0), (2, 100.0)] {
+            link.send(crate::trigger_host::TriggerCommand::Add {
+                config: TriggerBuilder::new(TriggerId(id), Condition::value(rising(value)))
+                    .rearm(RearmPolicy::Every)
+                    .action(TriggerAction::bookmark("Value"))
+                    .build(),
+                enabled: true,
+            })
+            .unwrap();
+        }
+        link.send(crate::trigger_host::TriggerCommand::Add {
+            config: TriggerBuilder::new(
+                TriggerId(3),
+                Condition::frame(
+                    FrameCondition::any()
+                        .with_id(IdMatch::exact(id))
+                        .with_data(canexus_core::trigger::DataMatch::new(&[60], &[0xFF]).unwrap()),
+                ),
+            )
+            .rearm(RearmPolicy::Every)
+            .action(TriggerAction::bookmark("Frame"))
+            .build(),
+            enabled: true,
+        })
+        .unwrap();
+        player.pump_triggers();
+
+        let mut passes = 0;
+        let mut fired = |player: &mut OfflinePlayer<RecordingSource>| {
+            player.triggers.as_mut().unwrap().pump(true);
+            let bookmarks = link.status().bookmarks.clone();
+            let new: Vec<_> = bookmarks.iter().skip(passes).map(|b| b.sequence).collect();
+            passes = bookmarks.len();
+            new
+        };
+        let expected = [Some(50), Some(60), Some(100)];
+        drain(&mut player);
+        assert_eq!(fired(&mut player), expected);
+        // Again in real time, a few frames per step.
+        player.seek(Duration::ZERO, 0);
+        player.set_speed(Duration::ZERO, Speed::Milli(1_000));
+        player.play(Duration::ZERO);
+        for ms in (0..=210).step_by(7) {
+            player.poll(Duration::from_millis(ms));
+        }
+        assert_eq!(fired(&mut player), expected);
+        // The values before a jump target are only shown: nothing rises.
+        player.seek(Duration::ZERO, 80 * STEP_NS);
+        drain(&mut player);
+        assert_eq!(fired(&mut player), [Some(100)]);
+        player.seek(Duration::ZERO, 120 * STEP_NS);
+        drain(&mut player);
+        assert_eq!(fired(&mut player), []);
+        // Several passes of a loop in few steps: none loses its end.
+        player.seek(Duration::ZERO, 0);
+        player.set_loop(Duration::ZERO, true);
+        player.play(Duration::ZERO);
+        while player.status(Duration::ZERO).loop_iterations < 4 {
+            player.poll(Duration::ZERO);
+        }
+        let passes = fired(&mut player);
+        assert!(passes.len() >= 4 * expected.len());
+        for (index, sequence) in passes.into_iter().enumerate() {
+            assert_eq!(sequence, expected[index % expected.len()]);
+        }
+        assert_eq!(link.status().values_lost, 0);
     }
 
     #[test]

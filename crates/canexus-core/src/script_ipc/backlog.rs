@@ -49,6 +49,8 @@ pub enum ScriptList {
     Values,
     /// Changes of the channel and recording state.
     States,
+    /// Values of computed signals.
+    Computed,
 }
 
 /// What one script has not read yet.
@@ -79,6 +81,7 @@ impl ScriptStatus {
             self.readers
                 .backlogs(ScriptList::States, self.next_change()),
         );
+        all.extend(self.signals.backlogs());
         all
     }
 

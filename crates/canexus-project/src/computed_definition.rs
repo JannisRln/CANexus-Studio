@@ -42,13 +42,17 @@ pub struct ComputedDefinition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
     /// See [`Formula::parse`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub formula: String,
+    /// A script sets the value with `canexus.set_signal`; there is no formula.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script: bool,
     /// Signals by their name in the formula.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, ComputedInput>,
 }
 
-/// A signal a formula uses.
+/// A signal a formula or a trigger uses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComputedInput {
@@ -77,7 +81,7 @@ pub struct DbcInput {
 }
 
 impl ComputedInput {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Dbc(dbc) => {
                 portable_path(&dbc.path)
@@ -117,6 +121,7 @@ impl ComputedDefinition {
             name: name.into(),
             unit: String::new(),
             formula: String::new(),
+            script: false,
             inputs: BTreeMap::new(),
         }
     }
@@ -151,6 +156,10 @@ impl ComputedDefinition {
         ensure(
             self.formula.len() <= MAX_FORMULA_BYTES,
             "the formula is too long",
+        )?;
+        ensure(
+            !self.script || (self.formula.is_empty() && self.inputs.is_empty()),
+            "a signal set by a script has no formula",
         )?;
         ensure(self.inputs.len() <= MAX_FORMULA_INPUTS, "too many inputs")?;
         for (name, input) in &self.inputs {

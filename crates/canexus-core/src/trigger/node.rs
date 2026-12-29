@@ -4,10 +4,13 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use super::condition::{
     BusCondition, Condition, FrameCondition, SignalCondition, SignalTest, TimeCondition,
+    ValueCondition,
 };
 use crate::{
     can::{bus_event::CanBusEvent, CanFrame},
-    event::Observed,
+    event::{ChannelId, Observed},
+    measurement::runtime::watch::WatchedValue,
+    SourceId,
 };
 
 /// Result of evaluating one node for one event.
@@ -23,6 +26,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) epoch: Duration,
     pub(crate) frame: Option<&'a Observed<CanFrame>>,
     pub(crate) bus: Option<&'a Observed<CanBusEvent>>,
+    pub(crate) value: Option<&'a WatchedValue>,
     pub(crate) signal_decode_errors: u64,
     /// Per-frame decode cache keyed by message address; one decode per message.
     pub(crate) cache: &'a mut Vec<(usize, Vec<Sample>)>,
@@ -52,6 +56,11 @@ pub(crate) enum Node {
     Signal {
         cond: Box<SignalCondition>,
         last: Option<f64>,
+    },
+    Value {
+        cond: ValueCondition,
+        /// Valid values by the bus they come from.
+        last: Vec<(SourceId, ChannelId, f64)>,
     },
     And(Vec<Node>),
     Or(Vec<Node>),
@@ -85,6 +94,10 @@ impl Node {
                 cond: Box::new(s.clone()),
                 last: None,
             },
+            Condition::Value(v) => Self::Value {
+                cond: v.clone(),
+                last: Vec::new(),
+            },
             Condition::Bus(b) => Self::Bus(*b),
             Condition::And(c) => Self::And(c.iter().map(Self::compile).collect()),
             Condition::Or(c) => Self::Or(c.iter().map(Self::compile).collect()),
@@ -111,7 +124,8 @@ impl Node {
             | Self::AfterStart(_)
             | Self::Frame(_)
             | Self::Bus(_)
-            | Self::Signal { .. } => {}
+            | Self::Signal { .. }
+            | Self::Value { .. } => {}
             Self::Periodic { next, .. } => *next = next.map(shift),
             Self::And(children) | Self::Or(children) => {
                 for child in children {
@@ -161,6 +175,7 @@ impl Node {
                 _ => Out::default(),
             },
             Self::Signal { cond, last } => eval_signal(cond, last, ctx),
+            Self::Value { cond, last } => eval_value(cond, last, ctx),
             Self::And(children) => {
                 let mut all = true;
                 let mut any_pulse = false;
@@ -313,6 +328,37 @@ fn eval_signal(cond: &SignalCondition, last: &mut Option<f64>, ctx: &mut Ctx<'_>
     }
     match cond.test {
         SignalTest::Compare(op, rhs) => level(last.is_some_and(|v| op.apply(v, rhs))),
+        _ if edge => pulse(),
+        _ => Out::default(),
+    }
+}
+
+/// Like [`eval_signal`] for values the host measured. The buses are bounded by
+/// the series of the store that decodes them.
+fn eval_value(
+    cond: &ValueCondition,
+    last: &mut Vec<(SourceId, ChannelId, f64)>,
+    ctx: &Ctx<'_>,
+) -> Out {
+    let mut edge = false;
+    if let Some(new) = ctx.value.filter(|new| new.signal == cond.signal.key) {
+        let known = last
+            .iter()
+            .position(|(source, channel, _)| (*source, *channel) == (new.source, new.channel));
+        match (known, new.value) {
+            (Some(index), Some(value)) => {
+                let previous = std::mem::replace(&mut last[index].2, value);
+                edge = edge_test(cond.test, previous, value);
+            }
+            (Some(index), None) => {
+                last.swap_remove(index);
+            }
+            (None, Some(value)) => last.push((new.source, new.channel, value)),
+            (None, None) => {}
+        }
+    }
+    match cond.test {
+        SignalTest::Compare(op, rhs) => level(last.iter().any(|(.., v)| op.apply(*v, rhs))),
         _ if edge => pulse(),
         _ => Out::default(),
     }

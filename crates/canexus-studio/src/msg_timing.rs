@@ -46,7 +46,8 @@ use canexus_core::{
     statistics::{
         dbc_timing::{timeout_for, TimeoutPolicy, MAX_DBC_TIMING_MESSAGES},
         message_timing::{
-            MessageKey, MessageTimingMonitor, PeriodStatistics, TimeoutState, TimingConfig,
+            MessageKey, MessageTimingMonitor, PeriodStatistics, RecentTiming, TimeoutState,
+            TimingConfig,
         },
         traffic::TrafficChannel,
     },
@@ -104,6 +105,54 @@ impl TimeoutChoice {
             Self::Cycles300 => TimeoutPolicy::CycleMultiple { percent: 300 },
         }
     }
+}
+
+/// Frames that count for the measured periods of a table.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Period {
+    /// All since the start of the measurement, or the last jump of a replay.
+    #[default]
+    Start,
+    /// The last ten seconds.
+    Last10,
+    /// The last minute.
+    Last60,
+}
+
+/// Lengths of the windows that every monitor keeps, see [`Period::window`].
+const WINDOWS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
+
+impl Period {
+    /// Choices in menu order.
+    pub const ALL: [Self; 3] = [Self::Start, Self::Last10, Self::Last60];
+
+    /// Menu label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Since start",
+            Self::Last10 => "Last 10 s",
+            Self::Last60 => "Last 60 s",
+        }
+    }
+
+    /// Index in [`WINDOWS`].
+    const fn window(self) -> Option<usize> {
+        match self {
+            Self::Start => None,
+            Self::Last10 => Some(0),
+            Self::Last60 => Some(1),
+        }
+    }
+}
+
+/// What the user chose for the timing table.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimingChoice {
+    /// Limit; a change starts the statistics again.
+    pub timeout: TimeoutChoice,
+    /// Shown period; only a matter of presentation.
+    pub period: Period,
 }
 
 /// One configuration published by the UI.
@@ -284,6 +333,12 @@ fn cycle_messages(set: &DbcSet) -> usize {
     ids.len()
 }
 
+/// Monitor of the messages that also keeps the last seconds.
+fn monitor(configs: &[TimingConfig]) -> Option<MessageTimingMonitor> {
+    let monitor = MessageTimingMonitor::new(configs).ok()?;
+    Some(monitor.with_windows(&WINDOWS))
+}
+
 struct ChannelTiming {
     traffic: TrafficChannel,
     monitor: Option<MessageTimingMonitor>,
@@ -319,10 +374,32 @@ pub struct TimingRow {
     pub discontinuities: u64,
     /// Period statistics, `None` before the second comparable frame.
     pub periods: Option<PeriodStatistics>,
-    /// Signed mean deviation from the cycle time in ns.
-    pub mean_error_ns: Option<f64>,
+    /// The same for the last seconds before the newest frame of the channel,
+    /// see [`Self::measured`].
+    pub recent: [RecentTiming; WINDOWS.len()],
     /// Timeout state at the newest frame of the channel.
     pub state: TimeoutState,
+}
+
+impl TimingRow {
+    /// Frames and period statistics within `period`.
+    #[must_use]
+    pub fn measured(&self, period: Period) -> RecentTiming {
+        period.window().map_or(
+            RecentTiming {
+                observations: self.observations,
+                periods: self.periods,
+            },
+            |window| self.recent[window],
+        )
+    }
+
+    /// Signed mean deviation from the cycle time in ns within `period`.
+    #[must_use]
+    pub fn mean_error_ns(&self, period: Period) -> Option<f64> {
+        let mean = self.measured(period).periods?.mean_ns;
+        Some(mean - self.expected?.as_nanos() as f64)
+    }
 }
 
 /// Published timing table of one capture session.
@@ -347,6 +424,9 @@ pub struct TimingSnapshot {
     pub untimed_channels: bool,
     /// The rows come from an offline replay, not a live measurement.
     pub replay: bool,
+    /// Period that a view shows. The capture always publishes all of them;
+    /// the host sets the one the user chose.
+    pub period: Period,
 }
 
 /// Capture-thread consumer; a new one is created for every session.
@@ -430,7 +510,7 @@ impl TimingCollector {
         self.truncated |= plan.truncated;
         let used = plan.configs.len();
         // An empty plan is valid: this channel has no cycle-time message.
-        channel.monitor = MessageTimingMonitor::new(&plan.configs).ok();
+        channel.monitor = monitor(&plan.configs);
         channel.names = plan.names;
         channel.planned = used;
         channel.j1939 = channel_slots(&setup.dbc, channel.traffic.channel).any(|slot| {
@@ -472,7 +552,7 @@ impl TimingCollector {
             Some(monitor) => monitor.add(config).is_ok(),
             // Every planned message of this channel may be hidden.
             None => {
-                channel.monitor = MessageTimingMonitor::new(&[config]).ok();
+                channel.monitor = monitor(&[config]);
                 channel.monitor.is_some()
             }
         };
@@ -567,7 +647,7 @@ impl TimingCollector {
                 continue;
             };
             let first = rows.len();
-            for (timing, name) in monitor.rows().iter().zip(&channel.names) {
+            for (index, (timing, name)) in monitor.rows().iter().zip(&channel.names).enumerate() {
                 let state = match (timing.config.timeout, channel.newest) {
                     (None, _) => TimeoutState::Disabled,
                     (Some(_), None) => TimeoutState::Unknown,
@@ -584,7 +664,11 @@ impl TimingCollector {
                     observations: timing.observations,
                     discontinuities: timing.discontinuities,
                     periods: timing.periods,
-                    mean_error_ns: timing.mean_error_ns(),
+                    recent: std::array::from_fn(|window| {
+                        channel.newest.map_or_else(RecentTiming::default, |now| {
+                            monitor.recent(index, window, now)
+                        })
+                    }),
                     state,
                 });
             }
@@ -601,6 +685,7 @@ impl TimingCollector {
             loss_fences: self.loss_fences,
             untimed_channels: self.untimed_channels,
             replay: self.replay,
+            period: Period::default(),
         }
     }
 }
@@ -769,13 +854,14 @@ fn finite(value: Option<f64>) -> Option<f64> {
 fn compare_rows(
     a: &TimingRow,
     b: &TimingRow,
+    TimingSort { descending, .. }: TimingSort,
     column: TimingColumn,
-    descending: bool,
+    period: Period,
 ) -> std::cmp::Ordering {
-    let float = |value: fn(&TimingRow) -> Option<f64>| {
-        present_first(finite(value(a)), finite(value(b)), descending, |a, b| {
-            a.total_cmp(b)
-        })
+    let compare = |a, b| present_first(finite(a), finite(b), descending, f64::total_cmp);
+    let float = |value: fn(PeriodStatistics) -> f64| {
+        let of = |row: &TimingRow| row.measured(period).periods.map(value);
+        compare(of(a), of(b))
     };
     match column {
         TimingColumn::Channel => {
@@ -794,16 +880,16 @@ fn compare_rows(
         ),
         TimingColumn::Cycle => present_first(a.expected, b.expected, descending, Ord::cmp),
         TimingColumn::Received => present_first(
-            Some(a.observations),
-            Some(b.observations),
+            Some(a.measured(period).observations),
+            Some(b.measured(period).observations),
             descending,
             Ord::cmp,
         ),
-        TimingColumn::Mean => float(|row| row.periods.map(|p| p.mean_ns)),
-        TimingColumn::Min => float(|row| row.periods.map(|p| p.minimum_ns)),
-        TimingColumn::Max => float(|row| row.periods.map(|p| p.maximum_ns)),
-        TimingColumn::Jitter => float(|row| row.periods.map(|p| p.jitter_stddev_ns())),
-        TimingColumn::Deviation => float(|row| row.mean_error_ns),
+        TimingColumn::Mean => float(|periods| periods.mean_ns),
+        TimingColumn::Min => float(|periods| periods.minimum_ns),
+        TimingColumn::Max => float(|periods| periods.maximum_ns),
+        TimingColumn::Jitter => float(PeriodStatistics::jitter_stddev_ns),
+        TimingColumn::Deviation => compare(a.mean_error_ns(period), b.mean_error_ns(period)),
         TimingColumn::Timeout => {
             let rank = |row: &TimingRow| (row.observations > 0).then(|| attention_rank(row));
             present_first(rank(a), rank(b), descending, Ord::cmp)
@@ -813,10 +899,10 @@ fn compare_rows(
 
 /// Sorts `rows` (in snapshot order) for display: attention order first, so
 /// equal values of a sorted column keep it, then the sorted column if any.
-pub fn order_rows(rows: &mut [&TimingRow], sort: TimingSort) {
+pub fn order_rows(rows: &mut [&TimingRow], sort: TimingSort, period: Period) {
     rows.sort_by_key(|row| attention_rank(row));
     if let Some(column) = sort.column {
-        rows.sort_by(|a, b| compare_rows(a, b, column, sort.descending));
+        rows.sort_by(|a, b| compare_rows(a, b, sort, column, period));
     }
 }
 
@@ -934,14 +1020,60 @@ BA_ "GenMsgCycleTime" BO_ 512 100;
         assert_eq!(periods.count, 3);
         assert!((periods.minimum_ns - 9e6).abs() < 1.0);
         assert!((periods.maximum_ns - 11e6).abs() < 1.0);
-        assert!(fast.mean_error_ns.unwrap().abs() < 1.0);
+        assert!(fast.mean_error_ns(Period::Start).unwrap().abs() < 1.0);
         assert_eq!(fast.state, TimeoutState::WithinLimit);
         assert_eq!(state_text(fast), "OK");
         assert_eq!(ms_text(Some(periods.mean_ns)), "10.00 ms");
+        // The Trace names the same values.
+        let shown = crate::trace_timing::details(Some(&snapshot), &batch[0]).unwrap();
+        let shown: Vec<_> = shown.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "10.00 ms",
+                "10.00 ms (9.00 ms to 11.00 ms)",
+                "+0.00 ms",
+                "0.82 ms",
+                "OK (limit 15.00 ms, 1.5 \u{d7} cycle time)",
+                "4"
+            ]
+        );
         // Slow was never received on this channel.
         assert_eq!(snapshot.rows[1].state, TimeoutState::Unknown);
         assert_eq!(state_text(&snapshot.rows[1]), "Not seen");
         assert_eq!(attention_rank(&snapshot.rows[1]), 3);
+    }
+
+    #[test]
+    fn the_last_seconds_show_a_disturbance_that_the_totals_hide() {
+        let set = vec![slot(1, CYCLES, ChannelScope::All, true)];
+        let (mut timing, _) = collector(set, TimeoutChoice::Off);
+        // A minute at 10 ms, then twenty seconds at 14 ms.
+        let times = (0..6_000).map(|n| n * 10);
+        let times = times.chain((0..1_400).map(|n| 60_000 + n * 14));
+        for (n, ms) in times.enumerate() {
+            timing.observe(&[frame(0, 0x100, ms, n as u64)]);
+        }
+        let mut snapshot = timing.snapshot();
+        let fast = snapshot.rows[0].clone();
+        let mean = |period| fast.measured(period).periods.unwrap().mean_ns / 1e6;
+        assert_eq!(fast.measured(Period::Start).observations, 7_400);
+        assert!((mean(Period::Start) - 10.75).abs() < 0.01);
+        assert!((mean(Period::Last10) - 14.0).abs() < 1e-6);
+        assert!((fast.mean_error_ns(Period::Last10).unwrap() - 4e6).abs() < 1.0);
+        let received = fast.measured(Period::Last10).observations;
+        assert!((9_500 / 14..=10_000 / 14 + 1).contains(&received));
+        assert!((57_000 / 14 / 4..6_000).contains(&fast.measured(Period::Last60).observations));
+        // The Trace shows the chosen period too.
+        snapshot.period = Period::Last10;
+        let event = frame(0, 0x100, 0, 0);
+        let shown = crate::trace_timing::details(Some(&snapshot), &event).unwrap();
+        assert_eq!(shown[1], ("Period", "Last 10 s".to_owned()));
+        assert_eq!(shown[2].1, "14.00 ms (14.00 ms to 14.00 ms)");
+        // Silent for a while, the message leaves the last seconds.
+        timing.observe(&[frame(0, 0x200, 95_000, 9_999)]);
+        let recent = timing.snapshot().rows[0].measured(Period::Last10);
+        assert_eq!(recent, RecentTiming::default());
     }
 
     #[test]

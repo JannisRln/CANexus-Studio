@@ -25,6 +25,7 @@ use crate::{
         signal::DbcValueType,
     },
     event::{ChannelId, EventDirection, Observed},
+    measurement::runtime::SeriesMeta,
 };
 
 /// Maximum data bytes a frame condition can match.
@@ -212,6 +213,20 @@ pub enum SignalTest {
     Change,
 }
 
+impl SignalTest {
+    fn check(self) -> Result<(), TriggerError> {
+        let finite = match self {
+            Self::Compare(_, v) | Self::Rising(v) | Self::Falling(v) | Self::Crossing(v) => {
+                v.is_finite()
+            }
+            Self::Change => true,
+        };
+        finite.then_some(()).ok_or(TriggerError::InvalidParameter(
+            "non-finite signal threshold",
+        ))
+    }
+}
+
 /// Signal condition on one DBC signal of one message and channel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignalCondition {
@@ -256,18 +271,7 @@ impl SignalCondition {
                 message: message.name.clone(),
                 signal: signal.to_owned(),
             })?;
-        let finite = match test {
-            SignalTest::Compare(_, v)
-            | SignalTest::Rising(v)
-            | SignalTest::Falling(v)
-            | SignalTest::Crossing(v) => v.is_finite(),
-            SignalTest::Change => true,
-        };
-        if !finite {
-            return Err(TriggerError::InvalidParameter(
-                "non-finite signal threshold",
-            ));
-        }
+        test.check()?;
         Ok(Self {
             channel,
             id: id.into(),
@@ -307,6 +311,35 @@ fn on_raw_step(test: SignalTest, signal: &DbcSignal) -> SignalTest {
         SignalTest::Falling(value) => SignalTest::Falling(step(value)),
         SignalTest::Crossing(value) => SignalTest::Crossing(step(value)),
         SignalTest::Change => SignalTest::Change,
+    }
+}
+
+/// Condition on a value from the measurement, fed with
+/// [`TriggerEngine::on_value`]: an ECU variable, a computed signal or any
+/// other signal the store of the host decodes.
+///
+/// A signal can come from several channels. They are followed separately and
+/// the condition holds if one of them meets it.
+///
+/// [`TriggerEngine::on_value`]: super::TriggerEngine::on_value
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueCondition {
+    pub(crate) signal: Arc<SeriesMeta>,
+    pub(crate) test: SignalTest,
+}
+
+impl ValueCondition {
+    /// Tests the physical value of `signal`.
+    ///
+    /// # Errors
+    ///
+    /// The threshold is not a finite number.
+    pub fn new(signal: SeriesMeta, test: SignalTest) -> Result<Self, TriggerError> {
+        test.check()?;
+        Ok(Self {
+            signal: Arc::new(signal),
+            test,
+        })
     }
 }
 
@@ -379,6 +412,8 @@ pub enum Condition {
     Frame(FrameCondition),
     /// Signal condition.
     Signal(SignalCondition),
+    /// Value from the measurement.
+    Value(ValueCondition),
     /// Error frame or controller state change.
     Bus(BusCondition),
     /// All children (all evaluated, no short circuit).
@@ -422,6 +457,28 @@ impl Condition {
     #[must_use]
     pub fn signal(signal: SignalCondition) -> Self {
         Self::Signal(signal)
+    }
+
+    /// Condition on a measured value.
+    #[must_use]
+    pub const fn value(value: ValueCondition) -> Self {
+        Self::Value(value)
+    }
+
+    /// Adds the signals whose values the condition needs.
+    pub fn measured_signals<'a>(&'a self, into: &mut Vec<&'a SeriesMeta>) {
+        match self {
+            Self::Value(value) => into.push(&value.signal),
+            Self::And(children) | Self::Or(children) => {
+                for child in children {
+                    child.measured_signals(into);
+                }
+            }
+            Self::Not(child) | Self::Count { child, .. } | Self::Within { child, .. } => {
+                child.measured_signals(into);
+            }
+            Self::Time(_) | Self::Frame(_) | Self::Signal(_) | Self::Bus(_) => {}
+        }
     }
 
     /// Absolute-time level.
@@ -519,7 +576,10 @@ impl Condition {
             }
             Self::Time(_) => Ok(true),
             Self::Frame(_) | Self::Bus(_) => Ok(false),
-            Self::Signal(s) => Ok(matches!(s.test, SignalTest::Compare(..))),
+            Self::Signal(SignalCondition { test, .. })
+            | Self::Value(ValueCondition { test, .. }) => {
+                Ok(matches!(test, SignalTest::Compare(..)))
+            }
             Self::And(c) | Self::Or(c) => {
                 if c.is_empty() {
                     return Err(TriggerError::InvalidParameter("empty and/or"));

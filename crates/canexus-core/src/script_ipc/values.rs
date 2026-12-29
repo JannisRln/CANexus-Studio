@@ -1,14 +1,17 @@
-//! Values of a running XCP measurement for scripts (REQ-SCR-003,
-//! REQ-SCR-005, DEV-DEC-109).
+//! Values of a running XCP measurement and of computed signals for scripts
+//! (REQ-SCR-003, REQ-SCR-005, REQ-SCR-017, DEV-DEC-109).
 //!
 //! The measurement host hands over every batch it decoded. Scripts only
 //! listen: nothing here starts, changes or prolongs an XCP measurement. The
 //! host never waits; a script that falls behind loses the oldest samples.
 
-use super::{Binding, ScriptStatus};
+use super::{computed::Reader, Binding, ScriptStatus};
 use crate::event::ChannelId;
+use crate::measurement::runtime::watch::WatchedValue;
 use crate::measurement::xcp::{XcpAcquisition, XcpBatch, XcpSignalDescriptor};
-use crate::measurement::{MeasurementObservation, MeasurementReading, MeasurementScalar};
+use crate::measurement::{
+    MeasurementObjectKey, MeasurementObservation, MeasurementReading, MeasurementScalar,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +25,7 @@ const SCAN: usize = 16_384;
 /// Encoded bytes of one answer, well below the response limit.
 const PAGE_BYTES: usize = 40_000;
 /// Values one script can listen to.
-const MAX_WATCHED: usize = 64;
+pub(super) const MAX_WATCHED: usize = 64;
 /// Longest name, ECU key or file of a selector.
 const MAX_TEXT: usize = 1024;
 
@@ -206,9 +209,9 @@ impl ScriptStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selector {
-    name: String,
-    ecu: Option<String>,
-    file: Option<String>,
+    pub(super) name: String,
+    pub(super) ecu: Option<String>,
+    pub(super) file: Option<String>,
 }
 
 impl Selector {
@@ -256,6 +259,7 @@ impl Watch {
         &mut self,
         acquisition: &Arc<XcpAcquisition>,
         asked: &[Option<Asked>],
+        computed: &[usize],
     ) -> Vec<(usize, Option<String>)> {
         if self
             .checked
@@ -266,6 +270,7 @@ impl Watch {
         }
         self.checked = Some(Arc::clone(acquisition));
         (0..self.selectors.len())
+            .filter(|index| !computed.contains(index))
             .filter(|index| {
                 !asked
                     .iter()
@@ -403,6 +408,7 @@ impl Binding {
         let mut watched = self.watched.lock().map_err(|_| "unavailable")?;
         if params.first {
             *watched = Watch::default();
+            self.read_computed(&[], Reader::restart)?;
         }
         if !watched.selectors.contains(&params.value) {
             if watched.selectors.len() >= MAX_WATCHED {
@@ -410,6 +416,7 @@ impl Binding {
             }
             watched.selectors.push(params.value);
         }
+        self.read_computed(&watched.selectors, |_| ())?;
         let next = values.next();
         values.readers.note(self.client, next);
         Ok(json!({"next": next}))
@@ -420,6 +427,13 @@ impl Binding {
         let values = self.values()?;
         let names = self.readable_channels()?;
         let mut watch = self.watched.lock().map_err(|_| "unavailable")?;
+        // Which selectors mean a computed signal.
+        let computed: Vec<usize> = self
+            .read_computed(&watch.selectors, |reader| {
+                let asked = reader.asked.values();
+                asked.flat_map(|asked| asked.positions.clone()).collect()
+            })?
+            .unwrap_or_default();
         let mut missing = Vec::new();
         let (chunks, end) = values.chunks(params.after);
         if params.after > end {
@@ -436,7 +450,11 @@ impl Binding {
             if !acquisition.is_some_and(|seen| Arc::ptr_eq(seen, &chunk.acquisition)) {
                 acquisition = Some(&chunk.acquisition);
                 let asked = watched(&chunk.acquisition, &watch.selectors, &names)?;
-                missing.extend(watch.missing(&chunk.acquisition, &asked));
+                let mut found = asked.iter().flatten().flat_map(|(_, positions)| positions);
+                if found.any(|position| computed.contains(position)) {
+                    return Err("ambiguous_value");
+                }
+                missing.extend(watch.missing(&chunk.acquisition, &asked, &computed));
                 references = asked.into_iter().map(|asked| asked.map(Err)).collect();
             }
             lost += chunk.first.saturating_sub(next);
@@ -460,11 +478,17 @@ impl Binding {
                 page.sample(signal, reading.json(descriptor));
             }
         }
+        let more = !chunks.is_empty() && next < end;
+        let left = self.read_computed(&watch.selectors, |reader| {
+            lost += std::mem::take(&mut reader.lost);
+            computed_page(reader, &names, &mut page);
+            !reader.waiting.is_empty()
+        })?;
         Ok(json!({
             "next": next,
             "lost": lost,
             "missing": missing,
-            "more": !chunks.is_empty() && next < end,
+            "more": more || left == Some(true),
             "signals": page.signals,
             "samples": page.samples,
         }))
@@ -476,13 +500,16 @@ impl Binding {
             return Err("invalid_params");
         }
         let names = self.readable_channels()?;
-        let Some((acquisition, latest)) = self.values()?.latest() else {
-            return Ok(json!({"next": null, "signals": [], "samples": []}));
+        let running = self.values()?.latest();
+        let (descriptors, latest) = match &running {
+            Some((acquisition, latest)) => (acquisition.descriptors(), latest.as_slice()),
+            None => (&[][..], &[][..]),
         };
-        let descriptors = acquisition.descriptors();
-        let selected = match &params.only {
-            Some(only) => watched(&acquisition, std::slice::from_ref(only), &names)?,
-            None => descriptors
+        let selected = match (&params.only, &running) {
+            (Some(only), Some((acquisition, _))) => {
+                watched(acquisition, std::slice::from_ref(only), &names)?
+            }
+            _ => descriptors
                 .iter()
                 .map(|descriptor| {
                     let channel = names.get(&descriptor.key.channel())?;
@@ -508,7 +535,100 @@ impl Binding {
             );
             page.sample(signal, reading);
         }
+        if next.is_none() {
+            let found = selected.iter().any(Option::is_some);
+            next = self.list_computed(params, found, descriptors.len(), &names, &mut page)?;
+        }
         Ok(json!({"next": next, "signals": page.signals, "samples": page.samples}))
+    }
+}
+
+impl Binding {
+    /// Runs `read` with the computed signals the selectors mean; `None` if
+    /// they mean none or there is no signal store.
+    fn read_computed<R>(
+        &self,
+        selectors: &[Selector],
+        read: impl FnOnce(&mut Reader) -> R,
+    ) -> Result<Option<R>, &'static str> {
+        let status = self.status.as_ref().ok_or("no_measurement")?;
+        status.signals.read(self.client, selectors, read)
+    }
+
+    /// Computed signals after the `before` measured values. `found` tells
+    /// that the name already means one of those.
+    fn list_computed(
+        &self,
+        params: &ListParams,
+        found: bool,
+        before: usize,
+        names: &HashMap<ChannelId, String>,
+        page: &mut Page,
+    ) -> Result<Option<usize>, &'static str> {
+        let status = self.status.as_ref().ok_or("no_measurement")?;
+        let Some(set) = status.signals.computed() else {
+            return Ok(None);
+        };
+        let signals: Vec<_> = match &params.only {
+            Some(only) => only.computed_in(&set)?.into_iter().collect(),
+            None => set.signals().collect(),
+        };
+        if found && params.only.is_some() && !signals.is_empty() {
+            return Err("ambiguous_value");
+        }
+        let start = params.start.saturating_sub(before);
+        for (index, signal) in signals.into_iter().enumerate().skip(start) {
+            if page.full() {
+                return Ok(Some(before + index));
+            }
+            if params.only.is_some() {
+                status.signals.poll(self.client, signal, &set)?;
+            }
+            let newest = status.signals.newest(signal);
+            let newest = newest.filter(|value| names.contains_key(&value.channel));
+            let channel = newest.as_ref().and_then(|value| names.get(&value.channel));
+            let described = describe_computed(&signal.name, &signal.meta.unit, channel);
+            let reference = page.signal(json!([[], described]));
+            page.sample(
+                reference,
+                newest.map_or_else(
+                    || json!([null, null, null, null]),
+                    |value| computed_json(&value),
+                ),
+            );
+        }
+        Ok(None)
+    }
+}
+
+fn describe_computed(name: &str, unit: &str, channel: Option<&String>) -> Value {
+    json!({"name": name, "ecu": null, "file": null, "channel": channel, "unit": unit})
+}
+
+fn computed_json(value: &WatchedValue) -> Value {
+    json!([value.value, value.value, null, value.timestamp.elapsed_ns()])
+}
+
+/// Moves the waiting values of computed signals into an answer.
+fn computed_page(reader: &mut Reader, names: &HashMap<ChannelId, String>, page: &mut Page) {
+    let mut references: HashMap<(MeasurementObjectKey, ChannelId), usize> = HashMap::new();
+    while !page.full() {
+        let Some(value) = reader.waiting.pop_front() else {
+            break;
+        };
+        reader.read += 1;
+        // The signal may be gone, or its channel not for this script.
+        let asked = reader.asked.get(&value.signal);
+        let Some((asked, channel)) = asked.zip(names.get(&value.channel)) else {
+            continue;
+        };
+        let reading = computed_json(&value);
+        let reference = references.entry((value.signal, value.channel));
+        let reference = *reference.or_insert_with(|| {
+            let described = describe_computed(&asked.name, &asked.unit, Some(channel));
+            page.signal(json!([asked.positions, described]))
+        });
+        page.sample(reference, reading);
     }
 }
 
@@ -687,10 +807,10 @@ mod tests {
             let acquisition = test_acquisition(generation, CAN, &measured);
             let asked = watched(&acquisition, &watch.selectors, &names).unwrap();
             assert_eq!(
-                watch.missing(&acquisition, &asked),
+                watch.missing(&acquisition, &asked, &[]),
                 [(1, None), (2, Some("fault->active".into()))]
             );
-            assert!(watch.missing(&acquisition, &asked).is_empty());
+            assert!(watch.missing(&acquisition, &asked, &[]).is_empty());
         }
     }
 

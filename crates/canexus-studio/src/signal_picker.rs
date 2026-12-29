@@ -21,6 +21,7 @@ enum Source {
     Dbc,
     Ecu,
     Computed,
+    Canopen,
 }
 
 /// One result row, independent of its source.
@@ -121,7 +122,7 @@ impl SignalPicker {
                         }
                         ui.weak(match self.target {
                             PickerTarget::Panel(_) => "↑ ↓ choose, Enter adds. Added signals are measured while the measurement runs.",
-                            PickerTarget::Formula => "↑ ↓ choose, Enter adds.",
+                            PickerTarget::Formula | PickerTarget::Trigger => "↑ ↓ choose, Enter adds.",
                         });
                     });
                     let escape = (egui::Modifiers::NONE, egui::Key::Escape);
@@ -136,8 +137,10 @@ impl SignalPicker {
         }
         if let Some((name, binding)) = add {
             let result = binding.and_then(|binding| workspace.picker_add(self.target, binding));
-            // The next thing to do in a formula is to write an operator.
-            close |= result.is_ok() && self.target == PickerTarget::Formula;
+            // The next thing to do in a formula is to write an operator, and a
+            // condition has one signal.
+            let one = matches!(self.target, PickerTarget::Formula | PickerTarget::Trigger);
+            close |= result.is_ok() && one;
             self.notice = Some(match result {
                 Ok(()) => (StatusKind::Success, format!("Added {name}")),
                 Err(error) => (StatusKind::Error, format!("{name} not added: {error}")),
@@ -183,6 +186,15 @@ impl SignalPicker {
                 self.source = Source::Computed;
                 self.focus = true;
             }
+            let enabled = !workspace.canopen_candidates("").is_empty();
+            let selected = self.source == Source::Canopen;
+            if ds::toggle_button(ui, selected, "CANopen", enabled)
+                .on_disabled_hover_text("Assign a device description in Measurement setup")
+                .clicked()
+            {
+                self.source = Source::Canopen;
+                self.focus = true;
+            }
         };
         if !self.ecu_only {
             ui.horizontal_wrapped(sources);
@@ -207,6 +219,7 @@ impl SignalPicker {
             Source::Dbc => "Signal, message, ID or unit",
             Source::Ecu => "Variable name or path, e.g. speed or engine.rpm",
             Source::Computed => "Name, unit or formula",
+            Source::Canopen => "Object, node, PDO or unit",
         };
         let response = ui.add(
             ds::line_edit(&mut self.query)
@@ -249,7 +262,7 @@ impl SignalPicker {
                 // A signal cannot be calculated from itself.
                 let own = match self.target {
                     PickerTarget::Formula => workspace.edited_formula(),
-                    PickerTarget::Panel(_) => None,
+                    PickerTarget::Panel(_) | PickerTarget::Trigger => None,
                 };
                 let choices: Vec<_> = workspace
                     .computed_candidates(&self.query)
@@ -258,13 +271,33 @@ impl SignalPicker {
                     .map(|entry| Choice {
                         name: entry.definition.name.clone(),
                         detail: match entry.definition.unit.as_str() {
-                            "" => entry.definition.formula.clone(),
-                            unit => format!("{} · {unit}", entry.definition.formula),
+                            "" => entry.origin(),
+                            unit => format!("{} · {unit}", entry.origin()),
                         },
                         binding: Ok(entry.binding()),
                     })
                     .collect();
                 let total = choices.len();
+                (choices, total, false)
+            }
+            Source::Canopen => {
+                let found = workspace.canopen_candidates(&self.query);
+                let total = found.len();
+                let choices = found
+                    .into_iter()
+                    .take(MAX_VARIABLE_RESULTS)
+                    .map(|meta| Choice {
+                        name: meta.key.name().to_owned(),
+                        detail: match meta.unit.as_str() {
+                            "" => meta.message_name.clone(),
+                            unit => format!("{} · {unit}", meta.message_name),
+                        },
+                        binding: match meta.key.as_canopen() {
+                            Some(key) => Ok(SignalBinding::Canopen(key.signal().clone())),
+                            None => Err("Not a CANopen signal".to_owned()),
+                        },
+                    })
+                    .collect();
                 (choices, total, false)
             }
             Source::Ecu => {

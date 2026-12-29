@@ -5,8 +5,10 @@
 //! it is `factor / stored + offset`, for example a speed of a stored period.
 //! With `table = [[stored, physical], ...]` it lies on the lines between the
 //! points, for example the temperature of a sensor; outside the table is no
-//! physical value. An ECU has the stored value, and limits and parameter sets hold it too. A conversion therefore
-//! only changes what is shown and typed, never what a stored value means.
+//! physical value. With `interpolate = false` there is none between the points
+//! either. An ECU has the stored value, and limits and parameter sets hold it
+//! too. A conversion therefore only changes what is shown and typed, never what
+//! a stored value means.
 //! Like limits, the conversion of an array applies to its elements.
 
 use std::collections::BTreeMap;
@@ -207,26 +209,41 @@ fn conversion(entry: &Value) -> Option<Result<Conversion, Unreadable>> {
         Some([stored, physical]) => Ok([real(stored)?, real(physical)?]),
         _ => Err(Unreadable),
     };
-    if ["table", "reciprocal", "factor", "offset", "unit"]
-        .iter()
-        .all(|key| entry.get(key).is_none())
+    if [
+        "table",
+        "interpolate",
+        "reciprocal",
+        "factor",
+        "offset",
+        "unit",
+    ]
+    .iter()
+    .all(|key| entry.get(key).is_none())
     {
         return None;
     }
+    let flag = |key: &str| {
+        let flag = entry
+            .get(key)
+            .map(|value| value.as_bool().ok_or(Unreadable));
+        flag.transpose()
+    };
     let read = || {
+        let interpolate = flag("interpolate")?;
+        if interpolate.is_some() && entry.get("table").is_none() {
+            return Err(Unreadable);
+        }
         let conversion = Conversion {
             table: match entry.get("table") {
                 None => None,
                 Some(table) => {
                     let points = table.as_array().ok_or(Unreadable)?.iter().map(point);
                     let points: Vec<_> = points.collect::<Result<_, _>>()?;
-                    Some(points.try_into().map_err(|_| Unreadable)?)
+                    let points = Points::try_from(points).map_err(|_| Unreadable)?;
+                    Some(points.single(interpolate == Some(false)))
                 }
             },
-            reciprocal: match entry.get("reciprocal") {
-                None => false,
-                Some(reciprocal) => reciprocal.as_bool().ok_or(Unreadable)?,
-            },
+            reciprocal: flag("reciprocal")?.unwrap_or(false),
             factor: number("factor", 1.0)?,
             offset: number("offset", 0.0)?,
             unit: match entry.get("unit") {
@@ -258,6 +275,11 @@ pub fn with_conversion(
             entry.insert("table".into(), Value::Array(points.collect()));
         } else {
             entry.remove("table");
+        }
+        if conversion.table.as_ref().is_some_and(Points::is_single) {
+            entry.insert("interpolate".into(), Value::Boolean(false));
+        } else {
+            entry.remove("interpolate");
         }
         if conversion.reciprocal {
             entry.insert("reciprocal".into(), Value::Boolean(true));
@@ -385,6 +407,15 @@ mod tests {
             .to_string()
             .contains("[[0.0, 150.0], [1023.0, -40.0]]"));
         assert_eq!(conversion(entry), Some(Ok(sensor.clone())));
+        assert!(entry.get("interpolate").is_none());
+        let single = Conversion {
+            table: sensor.table.clone().map(|table| table.single(true)),
+            ..sensor.clone()
+        };
+        let (_, table) = set("map", &single).unwrap().unwrap();
+        let entry = &table["metadata"]["map"];
+        assert_eq!(entry["interpolate"].as_bool(), Some(false));
+        assert_eq!(conversion(entry), Some(Ok(single)));
         let both = Conversion {
             factor: 2.0,
             ..sensor
@@ -393,6 +424,8 @@ mod tests {
         for wrong in [
             "reciprocal = 1",
             "table = 1",
+            "interpolate = false",
+            "table = [[0, 1], [1, 2]]\ninterpolate = 0",
             "table = [[0, 1]]",
             "table = [[0, 1], [1, 2, 3]]",
             "table = [[0, 1], [1, \"2\"]]",
@@ -402,7 +435,8 @@ mod tests {
             assert_eq!(conversion(&wrong), Some(Err(Unreadable)), "{wrong}");
         }
         let whole: Value = toml::from_str("table = [[0, 1], [1, 2.5]]").unwrap();
-        assert!(conversion(&whole).unwrap().is_ok());
+        let lines = conversion(&whole).unwrap().unwrap();
+        assert!(!lines.table.unwrap().is_single());
         for wrong in [0.0, f64::NAN, f64::INFINITY] {
             let factor = Conversion {
                 factor: wrong,

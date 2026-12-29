@@ -294,7 +294,7 @@ pub(crate) struct ViewQuery {
 /// query.
 fn name_used(controls: &ModeControls) -> bool {
     !controls.name.trim().is_empty()
-        || controls.sort == Column::Name
+        || controls.sort_place(Column::Name).is_some()
         || !controls.signal.trim().is_empty()
         || controls.groups.active()
 }
@@ -417,7 +417,7 @@ impl ViewQuery {
             mode: input.mode,
             keep_last: input.follow_tail,
             need_delta: input.mode == TraceMode::Chronological
-                && (input.delta_visible || controls.sort == Column::Delta),
+                && (input.delta_visible || input.controls.sort_place(Column::Delta).is_some()),
             dbc: if name_used {
                 crate::dbc_library::set_key(input.dbc)
             } else {
@@ -564,6 +564,7 @@ impl ViewQuery {
                 filters,
                 sort: input.controls.sort,
                 descending: input.controls.descending,
+                then: input.controls.then.clone(),
                 need_delta: key.need_delta,
                 max_results: self.max_results,
                 keep_last: input.follow_tail,

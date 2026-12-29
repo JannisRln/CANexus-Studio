@@ -71,6 +71,17 @@ Not covered: no native GUI walkthrough.
 
 Every column header of the Message timing table sorts the table: the first click ascending, the second descending, the third returns to the default order (timeouts first, never-seen messages last). Rows without a value (no period yet, no cycle time, never seen for Timeout) stay last in both directions, and equal values keep the default order. Names compare case-insensitively without allocation; the sort is view state of the panel (egui memory), independent of the filter, and **Copy table** uses the same order. Sorting re-runs over at most `MAX_DBC_TIMING_MESSAGES` rows per frame. Tests: `bus_stats_panel::tests::timing_columns_sort_both_ways_with_empty_values_last`, `header_clicks_cycle_ascending_descending_default`; the existing theme/density render test draws the clickable headers. No native GUI walkthrough; the sort is not persisted across restarts.
 
+## Last 10 or 60 seconds (2026-12-29)
+
+REQ-TRACE-041, [DEV-DEC-152](DECISIONS.md). **Period** beside Timeout chooses which frames count: **Since start** (default), **Last 10 s** or **Last 60 s**. It applies to Received, mean, shortest and longest period, jitter and deviation, to sorting and **Copy table**, and to the message timing in the Trace. A disturbance shows there that the values since the start hide.
+
+- The capture always keeps all three, so a change starts nothing again and also works after Stop and in a replay. The timeout, the gaps and "messages received" stay those of the whole measurement.
+- The last seconds end with the newest frame of the channel, on its own clock, not with the wall clock. They consist of 20 slots, the running one included, so "10 s" is the last 9.5 to 10 s.
+- After a repeated replay or with another clock they start again. No period spans a loss, but the frames before it still count.
+- Cost: about 2.7 KB per received message and, in one run of a release build in a cloud container, 95 ns instead of 49 ns per timed frame.
+
+Core: `MessageTimingMonitor::with_windows` and `recent`. Tests: `a_window_holds_exactly_the_last_frames` (compares every step with a direct calculation), `a_window_starts_again_with_another_or_earlier_clock`, `the_last_seconds_show_a_disturbance_that_the_totals_hide`.
+
 ## Remaining product gates
 
 - Live and replay consumer binding, including replay reader-skip fencing: see above.

@@ -56,9 +56,12 @@ use crate::{
 
 pub mod catalog;
 pub mod computed;
+pub mod script;
 mod transfers;
+pub mod watch;
 use catalog::{build_catalog, DbcSet, FrameMatch};
 use computed::{ComputedSet, Held};
+use script::ScriptSample;
 
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
@@ -152,7 +155,7 @@ impl HistorySample for Sample {
 }
 
 /// Static description of a selected signal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SeriesMeta {
     /// Identity.
     pub key: SignalKey,
@@ -504,6 +507,8 @@ pub struct StoreState {
     computed_revision: u64,
     /// Kept inputs may allow values that were not computed yet.
     computed_open: bool,
+    /// Computed signals a running script sets.
+    script_signals: Vec<SignalKey>,
     series: Vec<Series>,
     /// Series created so far.
     serials: u64,
@@ -512,6 +517,8 @@ pub struct StoreState {
     counters: Counters,
     origin: Option<(ClockDomainId, u64)>,
     newest_t: Option<f64>,
+    /// Timestamp of the last sample or frame, for its clock.
+    newest_stamp: Option<EventTimestamp>,
     /// Like `newest_t`, but of frames only.
     newest_frame_t: Option<f64>,
     last_frame: Option<Instant>,
@@ -529,6 +536,10 @@ pub struct StoreState {
     frame_index: HashMap<SignalKey, usize>,
     /// Changes with every accepted replacement of `frame_sources`.
     frame_revision: u64,
+    watches: Vec<watch::Watch>,
+    watch_ids: u64,
+    /// The producer whose input was processed last.
+    feeder: Option<u64>,
 }
 
 impl StoreState {
@@ -552,6 +563,7 @@ impl StoreState {
             computed: Arc::default(),
             computed_revision: 0,
             computed_open: false,
+            script_signals: Vec::new(),
             series: Vec::new(),
             serials: 0,
             capacity: capacity.clamp(1, SAMPLE_CAPACITY),
@@ -559,6 +571,7 @@ impl StoreState {
             counters: Counters::default(),
             origin: None,
             newest_t: None,
+            newest_stamp: None,
             newest_frame_t: None,
             last_frame: None,
             revision: 0,
@@ -572,6 +585,9 @@ impl StoreState {
             frame_sources: Arc::new([]),
             frame_index: HashMap::new(),
             frame_revision: 0,
+            watches: Vec::new(),
+            watch_ids: 0,
+            feeder: None,
         })
     }
 
@@ -640,6 +656,7 @@ impl StoreState {
         self.selection.clear();
         self.visible = 0;
         self.series.clear();
+        self.settle_inputs();
         self.revision += 1;
     }
 
@@ -705,6 +722,9 @@ impl StoreState {
     pub fn object_available(&self, key: &SignalKey) -> bool {
         if key.as_canopen().is_some() {
             return self.frame_source(key).is_some();
+        }
+        if self.is_script(key) {
+            return self.script_signals.contains(key);
         }
         if key.as_computed().is_some() {
             return self.computed_available(key);
@@ -778,7 +798,7 @@ impl StoreState {
     /// The latest-value freshness, including provider retirement.
     #[must_use]
     pub fn freshness(&self, series: &Series) -> Freshness {
-        if series.meta.key.as_computed().is_some() {
+        if series.meta.key.as_computed().is_some() && !self.is_script(&series.meta.key) {
             return self.computed_freshness(&series.meta.key, series.bus);
         }
         if self.object_available(&series.meta.key) {
@@ -791,6 +811,10 @@ impl StoreState {
 
     /// Longest time between two updates of a signal in seconds.
     fn update_deadline(&self, key: &SignalKey) -> f64 {
+        if self.is_script(key) {
+            // A script sets values when it wants to.
+            return f64::INFINITY;
+        }
         if key.as_computed().is_some() {
             // Each input causes a value, so the fastest one sets the pace.
             let sources = self.computed.sources(key).iter();
@@ -1047,8 +1071,11 @@ impl StoreState {
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
+        self.newest_stamp = None;
+        self.script_signals.clear();
         self.newest_frame_t = None;
         self.last_frame = None;
+        self.reset_watches();
     }
 
     /// Index of the series of `key` on `bus`, creating it if the selection
@@ -1275,6 +1302,7 @@ impl StoreState {
                 t
             };
             self.newest_t = Some(self.newest_t.map_or(t, |newest| newest.max(t)));
+            self.newest_stamp = Some(observation.timestamp);
             self.last_frame = Some(Instant::now());
             let bus = Bus {
                 source: event_id.source.get(),
@@ -1451,6 +1479,7 @@ impl Decoder {
                 t
             };
             state.newest_t = Some(state.newest_t.map_or(t, |newest| newest.max(t)));
+            state.newest_stamp = Some(event.timestamp);
             state.newest_frame_t = Some(state.newest_frame_t.map_or(t, |newest| newest.max(t)));
             let frame = &event.value;
             if frame.flags().remote {
@@ -1684,6 +1713,10 @@ enum Input {
         batch: XcpBatch,
         timeline_ns: Option<Vec<u64>>,
     },
+    /// A value a script set, on the bus its series belongs to.
+    Script { sample: ScriptSample, bus: Bus },
+    /// No script sets these signals any more.
+    ScriptEnded(Vec<super::ComputedSignalKey>),
 }
 
 /// Frames resolved for one decode step.
@@ -2088,7 +2121,7 @@ impl SignalFeed {
     /// as lost and marks a gap. Replay input waits until there is space or
     /// the owner is fenced, so offline decoding never loses data.
     fn push(&self, producer: Producer, epoch: u64, input: Input, count: u64) {
-        let frames = !matches!(input, Input::Xcp { .. });
+        let frames = matches!(input, Input::Frames { .. } | Input::Batch { .. });
         let chunk = Chunk {
             epoch,
             origin: self.origin,
@@ -2138,6 +2171,14 @@ impl SignalFeed {
         let producer = self.producer?;
         let epoch = self.shared.epoch.load(Ordering::SeqCst);
         self.accepts(producer, epoch).then_some((producer, epoch))
+    }
+
+    /// Like [`Self::admission`], also while no signal is selected.
+    fn owner_admission(&self) -> Option<(Producer, u64)> {
+        let producer = self.producer?;
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        self.accepts_owner(producer, epoch)
+            .then_some((producer, epoch))
     }
 
     fn send(
@@ -2313,68 +2354,86 @@ fn run_worker(shared: &Shared) {
     let mut decoder = Decoder::default();
     let mut continuity = Continuity::default();
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let Some(chunk) = shared.queue.pop_timeout(Duration::from_millis(50)) else {
-            let mut state = lock(&shared.state);
-            if state.computed_waits() {
-                state.compute(true);
-            }
-            continue;
-        };
+        let chunk = shared.queue.pop_timeout(Duration::from_millis(50));
         let mut state = lock(&shared.state);
-        if shared.shutdown.load(Ordering::SeqCst)
-            || chunk.epoch != shared.epoch.load(Ordering::SeqCst)
-            || !shared.active_origin(chunk.origin)
-            || !shared.owns(chunk.origin, chunk.producer)
-        {
-            continue;
+        match chunk {
+            Some(chunk) => run_chunk(shared, &mut state, &mut decoder, &mut continuity, chunk),
+            None if state.computed_waits() => state.compute(true),
+            None => {}
         }
-        state.session = Some(chunk.producer.session);
-        if chunk.origin == FeedOrigin::Live && state.origin.is_none() {
-            if let Some(start) = shared.live_start(chunk.producer) {
-                state.start_at(start);
-            }
-        }
-        let (events, timeline_ns, gaps) = match chunk.input {
-            Input::Xcp { batch, timeline_ns } => {
-                state.process_xcp(batch, timeline_ns.as_deref());
-                continue;
-            }
-            Input::Frames {
-                events,
-                timeline_ns,
-                gaps,
-            } => (Frames::Copied(events), timeline_ns, gaps),
-            Input::Batch { batch, len, source } => match batch.upgrade() {
-                Some(batch) => (Frames::Shared(batch), None, Vec::new()),
-                None => {
-                    // The retained history released this batch before the
-                    // decoder reached it: account it once as a gap.
-                    state.counters.retention_lost_frames = state
-                        .counters
-                        .retention_lost_frames
-                        .saturating_add(len as u64);
-                    state.mark_gap(Some(source));
-                    decoder.transfers.interrupt(Some(source));
-                    continuity.next.remove(&source);
-                    continue;
-                }
-            },
-        };
-        let events = events.as_slice();
-        if shared.frame_gap.swap(false, Ordering::SeqCst) {
-            state.mark_gap(None);
-            decoder.transfers.interrupt(None);
-            // Already marked: resynchronize instead of counting twice.
-            continuity.next.clear();
-        }
-        let losses = if chunk.origin == FeedOrigin::Live {
-            continuity.check(&mut state, chunk.epoch, events)
-        } else {
-            gaps
-        };
-        decoder.transfers.note_losses(losses);
-        decoder.process_timed(&mut state, events, timeline_ns.as_deref());
+        state.forward_watched();
     }
+}
+
+fn run_chunk(
+    shared: &Shared,
+    state: &mut StoreState,
+    decoder: &mut Decoder,
+    continuity: &mut Continuity,
+    chunk: Chunk,
+) {
+    if shared.shutdown.load(Ordering::SeqCst)
+        || chunk.epoch != shared.epoch.load(Ordering::SeqCst)
+        || !shared.active_origin(chunk.origin)
+        || !shared.owns(chunk.origin, chunk.producer)
+    {
+        return;
+    }
+    state.session = Some(chunk.producer.session);
+    state.feeder = Some(chunk.producer.id);
+    if chunk.origin == FeedOrigin::Live && state.origin.is_none() {
+        if let Some(start) = shared.live_start(chunk.producer) {
+            state.start_at(start);
+        }
+    }
+    let (events, timeline_ns, gaps) = match chunk.input {
+        Input::Xcp { batch, timeline_ns } => {
+            state.process_xcp(batch, timeline_ns.as_deref());
+            return;
+        }
+        Input::Script { sample, bus } => {
+            state.process_script(sample, bus);
+            return;
+        }
+        Input::ScriptEnded(signals) => {
+            state.end_script(&signals);
+            return;
+        }
+        Input::Frames {
+            events,
+            timeline_ns,
+            gaps,
+        } => (Frames::Copied(events), timeline_ns, gaps),
+        Input::Batch { batch, len, source } => match batch.upgrade() {
+            Some(batch) => (Frames::Shared(batch), None, Vec::new()),
+            None => {
+                // The retained history released this batch before the
+                // decoder reached it: account it once as a gap.
+                state.counters.retention_lost_frames = state
+                    .counters
+                    .retention_lost_frames
+                    .saturating_add(len as u64);
+                state.mark_gap(Some(source));
+                decoder.transfers.interrupt(Some(source));
+                continuity.next.remove(&source);
+                return;
+            }
+        },
+    };
+    let events = events.as_slice();
+    if shared.frame_gap.swap(false, Ordering::SeqCst) {
+        state.mark_gap(None);
+        decoder.transfers.interrupt(None);
+        // Already marked: resynchronize instead of counting twice.
+        continuity.next.clear();
+    }
+    let losses = if chunk.origin == FeedOrigin::Live {
+        continuity.check(state, chunk.epoch, events)
+    } else {
+        gaps
+    };
+    decoder.transfers.note_losses(losses);
+    decoder.process_timed(state, events, timeline_ns.as_deref());
 }
 
 /// Most live sources whose raw sequence continuity is tracked at once.

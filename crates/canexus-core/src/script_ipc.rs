@@ -3,6 +3,7 @@
 
 mod backlog;
 mod can_buffer;
+mod computed;
 mod cyclic;
 mod data_transport;
 mod load;
@@ -10,6 +11,7 @@ mod modules;
 mod pdo;
 mod replay;
 mod sequence;
+mod signals;
 mod status;
 mod transmit;
 mod uds;
@@ -501,6 +503,7 @@ impl Binding {
         }
         if let Some(status) = &self.status {
             status.forget_reader(self.client);
+            status.signals.release(self.client);
         }
     }
 
@@ -1281,6 +1284,11 @@ impl Binding {
                 let params =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 self.list_values(&params)
+            }
+            "set_signal" => {
+                let params =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.set_signal(params)
             }
             "signal_channels" => {
                 let key: SignalSelector =

@@ -63,6 +63,7 @@ pub struct ScriptStatus {
     pub(super) modules: super::modules::ModuleEvents,
     pub(super) layouts: super::pdo::Layouts,
     pub(super) replay: super::replay::Replay,
+    pub(super) signals: super::signals::Signals,
 }
 
 impl ScriptStatus {

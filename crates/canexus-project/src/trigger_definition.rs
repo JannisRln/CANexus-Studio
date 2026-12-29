@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    computed_definition::ComputedInput,
     generator_sequence::{typed_id, SignalReference},
     valid_channel_name, valid_page_name,
 };
@@ -81,6 +82,14 @@ pub enum ConditionConfig {
     Frame(FrameMatch),
     Signal {
         signal: SignalReference,
+        test: SignalTest,
+        /// Physical value.
+        value: f64,
+    },
+    /// A value from the measurement: an ECU variable, a computed signal or
+    /// any other signal of the project.
+    Value {
+        signal: ComputedInput,
         test: SignalTest,
         /// Physical value.
         value: f64,
@@ -230,6 +239,7 @@ impl ConditionConfig {
         match self {
             Self::Frame(frame) => frame.is_valid(),
             Self::Signal { signal, value, .. } => signal.is_valid() && value.is_finite(),
+            Self::Value { signal, value, .. } => signal.is_valid() && value.is_finite(),
             Self::AfterStart { ms } => *ms <= MAX_AFTER_START_MS,
             Self::Count {
                 frame,

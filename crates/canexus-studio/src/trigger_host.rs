@@ -34,14 +34,17 @@
 //! complete as incomplete.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
 
+pub(crate) mod values;
+
 use canexus_core::{
     can::{bus_event::CanBusEvent, CanFrame},
     event::Observed,
+    measurement::runtime::{watch::WatchedValue, SeriesMeta},
     trigger::{
         EngineLimits, EngineStats, RearmPolicy, ScriptId, TriggerAction, TriggerConfig,
         TriggerEngine, TriggerFiring, TriggerId, TriggerOutput, TriggerSnapshot, TriggerStats,
@@ -342,6 +345,8 @@ pub struct TriggerStatus {
     pub frames_shed: u64,
     /// Bus events never evaluated for the same reason.
     pub bus_events_shed: u64,
+    /// Measured values never evaluated for the same reason.
+    pub values_lost: u64,
     /// Host-level problem to show to the user.
     pub notice: Option<String>,
     /// StartTx actions are refused since a Stop all.
@@ -380,6 +385,9 @@ pub struct TriggerHost {
     batches_shed: u64,
     frames_shed: u64,
     bus_events_shed: u64,
+    values_lost: u64,
+    /// Changes with every definition and its enabled state.
+    definitions: u64,
 }
 
 impl Default for TriggerHost {
@@ -411,6 +419,8 @@ impl TriggerHost {
             batches_shed: 0,
             frames_shed: 0,
             bus_events_shed: 0,
+            values_lost: 0,
+            definitions: 0,
         }
     }
 
@@ -428,6 +438,34 @@ impl TriggerHost {
     pub fn shed_bus(&mut self, events: usize) {
         self.bus_events_shed += events as u64;
         self.dirty = true;
+    }
+
+    /// Counts measured values that were never evaluated.
+    pub fn lost_values(&mut self, values: u64) {
+        if values > 0 {
+            self.values_lost += values;
+            self.dirty = true;
+        }
+    }
+
+    /// Signals whose values the enabled triggers need, without duplicates.
+    #[must_use]
+    pub fn signals(&self) -> Vec<SeriesMeta> {
+        let mut needed = Vec::new();
+        for row in self.rows.values().filter(|row| row.enabled) {
+            if let Some(config) = &row.config {
+                config.condition.measured_signals(&mut needed);
+            }
+        }
+        let mut known = HashSet::new();
+        let needed = needed.into_iter().filter(|meta| known.insert(&meta.key));
+        needed.cloned().collect()
+    }
+
+    /// Changes when [`Self::signals`] can have changed.
+    #[must_use]
+    pub const fn definitions(&self) -> u64 {
+        self.definitions
     }
 
     /// Records a host-level problem for the UI.
@@ -452,6 +490,7 @@ impl TriggerHost {
     /// Applies one UI command.
     pub fn apply(&mut self, command: TriggerCommand) {
         self.dirty = true;
+        self.definitions += 1;
         match command {
             TriggerCommand::Add { config, enabled } => self.add(config, enabled),
             TriggerCommand::Replace {
@@ -625,6 +664,18 @@ impl TriggerHost {
             let outputs = self.engine.on_bus_event(event, now);
             self.last_time = Some((self.engine.now(), wall));
             for output in outputs {
+                self.handle(output);
+            }
+        }
+    }
+
+    /// Feeds measured values, after the frames that carried them. `wall` is
+    /// the clock of [`Self::feed`].
+    pub fn feed_values(&mut self, values: &[WatchedValue], wall: Duration) {
+        for value in values {
+            self.dirty = true;
+            let now = self.engine_time(wall).unwrap_or_default();
+            for output in self.engine.on_value(value, now) {
                 self.handle(output);
             }
         }
@@ -974,6 +1025,7 @@ impl TriggerHost {
             batches_shed: self.batches_shed,
             frames_shed: self.frames_shed,
             bus_events_shed: self.bus_events_shed,
+            values_lost: self.values_lost,
             notice: self.notice.clone(),
             tx_paused: self.tx_paused,
         })
