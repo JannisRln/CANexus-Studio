@@ -40,7 +40,7 @@ use crate::{
     },
     xcp::{
         daq::{self, EcuTimestamp, ResolutionInfo},
-        metadata::Conversion,
+        metadata::{Conversion, Points},
         scalar::{Codec, ScalarType, Width},
         ByteOrder,
     },
@@ -158,25 +158,39 @@ pub enum ContextConversion {
     Linear { scale: f64, offset: f64 },
     /// Physical = scale / raw + offset.
     Reciprocal { scale: f64, offset: f64 },
+    /// Between the points of this one of [`XcpDaqDecodeContext::tables`].
+    Table { table: usize },
 }
 
-impl From<Conversion> for ContextConversion {
-    fn from(conversion: Conversion) -> Self {
+impl ContextConversion {
+    /// Adds a table to `tables` unless it is there; elements of an array
+    /// share one.
+    fn of(conversion: &Conversion, tables: &mut Vec<Points>) -> Self {
         match conversion {
             Conversion::Identity {} => Self::Identity,
-            Conversion::Linear { scale, offset } => Self::Linear { scale, offset },
-            Conversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
+            &Conversion::Linear { scale, offset } => Self::Linear { scale, offset },
+            &Conversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
+            Conversion::Table { points } => Self::Table {
+                table: tables
+                    .iter()
+                    .position(|table| table == points)
+                    .unwrap_or_else(|| {
+                        tables.push(points.clone());
+                        tables.len() - 1
+                    }),
+            },
         }
     }
-}
 
-impl From<ContextConversion> for Conversion {
-    fn from(conversion: ContextConversion) -> Self {
-        match conversion {
-            ContextConversion::Identity => Self::Identity {},
-            ContextConversion::Linear { scale, offset } => Self::Linear { scale, offset },
-            ContextConversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
-        }
+    fn conversion(self, tables: &[Points]) -> Option<Conversion> {
+        Some(match self {
+            Self::Identity => Conversion::Identity {},
+            Self::Linear { scale, offset } => Conversion::Linear { scale, offset },
+            Self::Reciprocal { scale, offset } => Conversion::Reciprocal { scale, offset },
+            Self::Table { table } => Conversion::Table {
+                points: tables.get(table)?.clone(),
+            },
+        })
     }
 }
 
@@ -202,7 +216,7 @@ pub struct ContextEntry {
 }
 
 impl ContextEntry {
-    fn entry(self) -> Result<daq::Entry, ContextError> {
+    fn entry(self, tables: &[Points]) -> Result<daq::Entry, ContextError> {
         let mut codec = Codec::new(self.scalar.into(), self.byte_order.into());
         if let Some((shift, width)) = self.bits {
             codec = BitSlice::new(shift, width)
@@ -212,7 +226,10 @@ impl ContextEntry {
         Ok(daq::Entry {
             signal: self.signal,
             codec,
-            conversion: self.conversion.into(),
+            conversion: self
+                .conversion
+                .conversion(tables)
+                .ok_or(ContextError::Layout)?,
         })
     }
 }
@@ -316,6 +333,9 @@ pub struct XcpDaqDecodeContext {
     pub lists: Vec<ContextList>,
     /// Signals referenced by one-based entry index.
     pub signals: Vec<ContextSignal>,
+    /// Conversion tables of the entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<Points>,
     /// Verified firmware build identity as lowercase hex, if checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_identity: Option<String>,
@@ -377,7 +397,11 @@ pub struct LiveList<'a> {
     pub entries: &'a [Vec<daq::Entry>],
 }
 
-fn context_odts(entries: &[Vec<daq::Entry>], moved: &[u64]) -> Vec<Vec<ContextEntry>> {
+fn context_odts(
+    entries: &[Vec<daq::Entry>],
+    moved: &[u64],
+    tables: &mut Vec<Points>,
+) -> Vec<Vec<ContextEntry>> {
     entries
         .iter()
         .map(|odt| {
@@ -386,7 +410,7 @@ fn context_odts(entries: &[Vec<daq::Entry>], moved: &[u64]) -> Vec<Vec<ContextEn
                     signal: entry.signal,
                     scalar: entry.codec.kind().into(),
                     byte_order: entry.codec.order().into(),
-                    conversion: entry.conversion.into(),
+                    conversion: ContextConversion::of(&entry.conversion, tables),
                     bits: entry.codec.bits().map(|bits| (bits.shift(), bits.width())),
                     moved: moved.contains(&entry.signal),
                 })
@@ -399,6 +423,7 @@ impl XcpDaqDecodeContext {
     /// Captures the exact acknowledged layout of a running acquisition.
     pub fn capture(live: &LiveDaq<'_>) -> Result<Self, ContextError> {
         let mut labels_left = MAX_LABEL_BYTES;
+        let mut tables = Vec::new();
         let context = Self {
             version: CONTEXT_VERSION,
             source: live.source.get(),
@@ -425,7 +450,7 @@ impl XcpDaqDecodeContext {
                     event: list.spec.event,
                     first_pid: list.first_pid,
                     timestamped: list.spec.timestamp,
-                    odts: context_odts(list.entries, live.moved),
+                    odts: context_odts(list.entries, live.moved, &mut tables),
                 })
                 .collect(),
             signals: live
@@ -437,6 +462,7 @@ impl XcpDaqDecodeContext {
                     labels: context_labels(descriptor, &mut labels_left),
                 })
                 .collect(),
+            tables,
             build_identity: live
                 .build_identity
                 .map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect()),
@@ -491,6 +517,7 @@ impl XcpDaqDecodeContext {
             || entries > MAX_ENTRIES
             || self.signals.is_empty()
             || self.signals.len() > MAX_ENTRIES
+            || self.tables.len() > MAX_ENTRIES
             || self
                 .lists
                 .iter()
@@ -570,7 +597,7 @@ impl XcpDaqDecodeContext {
                             .iter()
                             .map(|odt| {
                                 odt.iter()
-                                    .map(|entry| Ok((entry.entry()?, entry.moved)))
+                                    .map(|entry| Ok((entry.entry(&self.tables)?, entry.moved)))
                                     .collect()
                             })
                             .collect::<Result<_, _>>()?,
@@ -798,12 +825,15 @@ impl XcpReplayDecoder {
 }
 
 /// Appends one context to the companion file of a recording run directory
-/// and syncs it. Refuses to grow beyond [`MAX_CONTEXTS`] entries.
+/// and syncs it. Refuses to grow beyond what [`load_contexts`] takes.
 pub fn append_context(run_dir: &Path, context: &XcpDaqDecodeContext) -> io::Result<()> {
     let path = run_dir.join(CONTEXT_FILE);
-    let existing = match fs::read(&path) {
-        Ok(bytes) => bytes.iter().filter(|&&byte| byte == b'\n').count(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+    let (existing, size) = match fs::read(&path) {
+        Ok(bytes) => (
+            bytes.iter().filter(|&&byte| byte == b'\n').count(),
+            bytes.len(),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (0, 0),
         Err(error) => return Err(error),
     };
     if existing >= MAX_CONTEXTS {
@@ -813,6 +843,12 @@ pub fn append_context(run_dir: &Path, context: &XcpDaqDecodeContext) -> io::Resu
     }
     let mut line = serde_json::to_vec(context).map_err(io::Error::other)?;
     line.push(b'\n');
+    if (size + line.len()) as u64 > MAX_CONTEXT_FILE_BYTES {
+        // Otherwise the earlier ones could not be read any more either.
+        return Err(io::Error::other(
+            "the XCP DAQ contexts of one recording are too large",
+        ));
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
     file.sync_data()
@@ -931,6 +967,7 @@ mod tests {
                         .into(),
                 },
             ],
+            tables: Vec::new(),
             build_identity: Some("0a1b".into()),
         }
     }
@@ -1150,6 +1187,61 @@ mod tests {
             .collect();
         // 0 has no value; the next one has.
         assert_eq!(values, [Some(31.0), None, Some(31.0)]);
+    }
+
+    #[test]
+    fn a_companion_stays_small_enough_to_be_read() {
+        let dir = std::env::temp_dir().join(format!("canexus-contexts-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        append_context(&dir, &context(0, false)).unwrap();
+        let path = dir.join(CONTEXT_FILE);
+        // Empty lines are no contexts.
+        let mut text = fs::read(&path).unwrap();
+        text.resize(MAX_CONTEXT_FILE_BYTES as usize - 100, b' ');
+        text.push(b'\n');
+        fs::write(&path, &text).unwrap();
+        assert!(append_context(&dir, &context(1, false)).is_err());
+        assert_eq!(load_contexts(&dir).unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_table_is_recorded_once() {
+        let points = |end| Points::try_from(vec![[10.0, 0.0], [50.0, end]]).unwrap();
+        let mut tables = Vec::new();
+        let mut add = |points| {
+            let conversion = Conversion::Table { points };
+            let context = ContextConversion::of(&conversion, &mut tables);
+            assert_eq!(context.conversion(&tables), Some(conversion));
+            context
+        };
+        let table = add(points(80.0));
+        assert_eq!(table, ContextConversion::Table { table: 0 });
+        assert_eq!(add(points(90.0)), ContextConversion::Table { table: 1 });
+        assert_eq!(add(points(80.0)), table);
+        let mut recorded = context(0, false);
+        recorded.lists[0].odts[0][0].conversion = table;
+        assert_eq!(
+            XcpReplayDecoder::new(vec![recorded.clone()]).err(),
+            Some(ContextError::Layout),
+            "the table is missing"
+        );
+        recorded.tables = tables;
+        let line = serde_json::to_string(&recorded).unwrap();
+        let mut decoder =
+            XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
+        decoder.take_batches();
+        for raw in [20, 51, 50] {
+            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), 0);
+        }
+        let batches = decoder.take_batches();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|(batch, _)| batch.samples.iter())
+            .map(|(_, observation)| observation.reading.physical().map(|value| value.as_f64()))
+            .collect();
+        // Outside the table is no value.
+        assert_eq!(values, [Some(20.0), None, Some(80.0)]);
     }
 
     #[test]

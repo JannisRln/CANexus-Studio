@@ -115,6 +115,7 @@ const XCP_ARRAY: &[Setting<'static>] = &[
     Setting::personal("stored", "Number format"),
     Setting::personal("heat", "Cell colors"),
     Setting::personal("chart", "Chart"),
+    Setting::personal("follow", "Shown area"),
 ];
 
 const GENERATOR: &[Setting<'static>] = &[

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use canexus_core::xcp::scalar::RawValue;
+use canexus_core::xcp::{metadata::Points, scalar::RawValue};
 use canexus_project::{
     xcp_conversions::{Conversion, MAX_UNIT_BYTES},
     xcp_labels::{self, Labels},
@@ -27,13 +27,43 @@ use crate::{
 /// Stored value of the example if the one of the ECU is not known.
 const EXAMPLE: RawValue = RawValue::Unsigned(100);
 
+/// How the physical value is calculated.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Way {
+    #[default]
+    Factor,
+    Reciprocal,
+    Table,
+}
+
+impl Way {
+    const ALL: [Self; 3] = [Self::Factor, Self::Reciprocal, Self::Table];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Factor => "Stored value × factor + offset",
+            Self::Reciprocal => "Factor / stored value + offset",
+            Self::Table => "Table",
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Factor => "The usual calculation",
+            Self::Reciprocal => "For example a speed the ECU stores as the time of one turn",
+            Self::Table => "For example the temperature of a sensor",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Fields {
     unit: String,
-    /// The stored value divides the factor.
-    reciprocal: bool,
+    way: Way,
     factor: String,
     offset: String,
+    /// One line `stored physical` each.
+    points: String,
     /// One line `value = text` each.
     texts: String,
 }
@@ -43,9 +73,18 @@ impl Fields {
         let mut fields = Self::default();
         if let Some(conversion) = &meaning.conversion {
             fields.unit.clone_from(&conversion.unit);
-            fields.reciprocal = conversion.reciprocal;
-            fields.factor = conversion.factor.to_string();
-            fields.offset = conversion.offset.to_string();
+            if let Some(table) = &conversion.table {
+                fields.way = Way::Table;
+                for [stored, physical] in table.as_slice() {
+                    fields.points.push_str(&format!("{stored} {physical}\n"));
+                }
+            } else {
+                if conversion.reciprocal {
+                    fields.way = Way::Reciprocal;
+                }
+                fields.factor = conversion.factor.to_string();
+                fields.offset = conversion.offset.to_string();
+            }
         }
         for (value, text) in meaning.texts.iter().flatten() {
             fields.texts.push_str(&format!("{value} = {text}\n"));
@@ -79,25 +118,67 @@ impl Fields {
         Ok(labels)
     }
 
+    /// The typed table, or what is wrong with it. A spreadsheet copies its
+    /// cells with tabs between them.
+    fn table(&self) -> Result<Points, String> {
+        let mut points = Vec::new();
+        for (number, line) in (1..).zip(self.points.lines()) {
+            let mut parts = line
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .filter(|part| !part.is_empty())
+                .map(|part| part.parse::<f64>().ok().filter(|part| part.is_finite()));
+            let point = match (parts.next(), parts.next(), parts.next()) {
+                (None, ..) => continue,
+                (Some(Some(stored)), Some(Some(physical)), None) => [stored, physical],
+                _ => {
+                    return Err(format!(
+                        "Table, line {number}: write a stored and a physical value like 100 12.5"
+                    ))
+                }
+            };
+            points.push(point);
+        }
+        points.try_into().map_err(|error| format!("Table: {error}"))
+    }
+
     /// The typed conversion, or what is wrong with it.
-    fn conversion(&self) -> Result<Conversion, &'static str> {
-        let number = |text: &str, default: f64, wrong: &'static str| match limits::parse(text) {
+    fn conversion(&self) -> Result<Conversion, String> {
+        let number = |text: &str, default: f64, wrong: &str| match limits::parse(text) {
             Ok(number) => Ok(number.unwrap_or(default)),
-            Err(()) => Err(wrong),
+            Err(()) => Err(wrong.to_owned()),
         };
-        let conversion = Conversion {
-            reciprocal: self.reciprocal,
-            factor: number(&self.factor, 1.0, "Factor: enter a number such as 0.1")?,
-            offset: number(&self.offset, 0.0, "Offset: enter a number such as -40")?,
+        let mut conversion = Conversion {
             unit: self.unit.trim().to_owned(),
+            ..Conversion::default()
         };
+        if self.way == Way::Table {
+            conversion.table = Some(self.table()?);
+        } else {
+            conversion.reciprocal = self.way == Way::Reciprocal;
+            conversion.factor = number(&self.factor, 1.0, "Factor: enter a number such as 0.1")?;
+            conversion.offset = number(&self.offset, 0.0, "Offset: enter a number such as -40")?;
+        }
         if conversion.factor == 0.0 {
-            return Err("The factor must not be 0");
+            return Err("The factor must not be 0".to_owned());
         }
         if !conversion.valid() {
-            return Err("The unit is too long or has characters that cannot be shown");
+            return Err("The unit is too long or has characters that cannot be shown".to_owned());
         }
         Ok(conversion)
+    }
+}
+
+/// A stored value that has a physical one: with a table, one between its ends.
+fn example_of(conversion: &Conversion) -> RawValue {
+    let Some(table) = &conversion.table else {
+        return EXAMPLE;
+    };
+    let middle = table.as_slice()[table.as_slice().len() / 2][0];
+    #[allow(clippy::cast_possible_truncation)]
+    if middle.fract() == 0.0 && middle.abs() < 1e15 {
+        RawValue::Signed(middle as i64)
+    } else {
+        RawValue::Float64Bits(middle.to_bits())
     }
 }
 
@@ -177,7 +258,7 @@ impl Dialog {
         let texts = self.fields.labels()?;
         let (what, stored) = match self.stored {
             Some(stored) => ("The ECU value", stored),
-            None => ("For example,", EXAMPLE),
+            None => ("For example,", example_of(&conversion)),
         };
         let physical = limits::physical_text(&conversion, stored);
         let whole = match stored {
@@ -215,23 +296,28 @@ impl Dialog {
                 ui.set_width(380.0);
                 ui.add(egui::Label::new(egui::RichText::new(&self.path).strong()).truncate())
                     .on_hover_text(format!("{} of {}", self.path, self.ecu));
-                ui.weak(if self.fields.reciprocal {
-                    "Physical value = factor / stored value + offset"
-                } else {
-                    "Physical value = stored value × factor + offset"
-                });
                 for (unusable, what) in self.unusable.into_iter().zip(["conversion", "texts"]) {
                     if unusable {
                         let text = format!("The {what} in the project cannot be used.");
                         ds::status(ui, StatusKind::Error, &text);
                     }
                 }
+                ds::combo(ui, "way", "Physical value", self.fields.way.name(), |ui| {
+                    for way in Way::ALL {
+                        ui.selectable_value(&mut self.fields.way, way, way.name())
+                            .on_hover_text(way.hint());
+                    }
+                });
                 let mut enter = false;
+                let numbers = if self.fields.way == Way::Table { 1 } else { 3 };
                 for (label, text, hint, limit) in [
                     ("Unit", &mut self.fields.unit, "none", MAX_UNIT_BYTES),
                     ("Factor", &mut self.fields.factor, "1", 32),
                     ("Offset", &mut self.fields.offset, "0", 32),
-                ] {
+                ]
+                .into_iter()
+                .take(numbers)
+                {
                     let edit = egui::TextEdit::singleline(text)
                         .hint_text(hint)
                         .char_limit(limit);
@@ -241,26 +327,22 @@ impl Dialog {
                     }
                     enter |= entered(ui, &field);
                 }
-                ds::checkbox(
+                if self.fields.way == Way::Table {
+                    lines(
+                        ui,
+                        "Stored and physical value",
+                        &mut self.fields.points,
+                        "0 150\n1023 -40",
+                        "One point per line, for example copied from a spreadsheet. Between the points is a straight line, outside is no value.",
+                    );
+                }
+                lines(
                     ui,
-                    &mut self.fields.reciprocal,
-                    "Divide the factor by the stored value",
-                )
-                .on_hover_text("For example a speed the ECU stores as the time of one turn");
-                let label = ui.label("Texts");
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.fields.texts)
-                                .font(TypographyRole::MonoMd.font())
-                                .hint_text("0 = Off\n1 = On")
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .labelled_by(label.id)
-                        .on_hover_text("Text of a stored value, one per line. They replace the names of the firmware.");
-                    });
+                    "Texts",
+                    &mut self.fields.texts,
+                    "0 = Off\n1 = On",
+                    "Text of a stored value, one per line. They replace the names of the firmware.",
+                );
                 let change = self.change();
                 match self.example() {
                     Ok(example) => ui.weak(example),
@@ -302,6 +384,25 @@ impl Dialog {
         let typed = self.fields != Fields::of(&self.saved);
         open && (typed || !modal.should_close())
     }
+}
+
+/// Field for entries with a line each.
+fn lines(ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, hover: &str) {
+    let name = ui.label(label);
+    egui::ScrollArea::vertical()
+        .id_salt(label)
+        .max_height(140.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(TypographyRole::MonoMd.font())
+                    .hint_text(hint)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(name.id)
+            .on_hover_text(hover);
+        });
 }
 
 /// Opens the dialog for a variable; an element shares conversion and texts of
@@ -385,6 +486,48 @@ mod tests {
         let change = dialog.change().unwrap();
         assert_eq!(change.conversion, Some(Conversion::default()));
         assert_eq!(change.texts, None);
+    }
+
+    #[test]
+    fn a_table_is_typed_one_point_per_line() {
+        let metadata = "[metadata.\"temp\"]\nunit = \"°C\"\ntable = [[0, 150], [1000, -50]]\n";
+        limits::set_for_test(metadata, "ecu");
+        let mut dialog = Dialog::new("ecu", "temp", Some(RawValue::Unsigned(500)));
+        assert_eq!(dialog.fields.way, Way::Table);
+        assert_eq!(dialog.fields.points, "0 150\n1000 -50\n");
+        assert_eq!(dialog.change(), Ok(Change::default()));
+        assert_eq!(dialog.example().unwrap(), "The ECU value 500 is 50 °C");
+        dialog.stored = Some(RawValue::Unsigned(1001));
+        let example = dialog.example().unwrap();
+        assert_eq!(example, "The ECU value 1001 is outside the table");
+        dialog.stored = None;
+        assert_eq!(dialog.example().unwrap(), "For example, 1000 is -50 °C");
+        // As copied from a spreadsheet.
+        dialog.fields.points = "0\t150\r\n\r\n 500; 0\n1000\t-50.5".into();
+        let conversion = dialog.change().unwrap().conversion.unwrap();
+        assert_eq!(
+            conversion.table.unwrap().as_slice(),
+            [[0.0, 150.0], [500.0, 0.0], [1000.0, -50.5]]
+        );
+        for (wrong, reason) in [
+            ("0 150\n1000", "Table, line 2: write a stored and"),
+            ("0 1 2\n1 2 3", "Table, line 1: write a stored and"),
+            ("0 1,5\n1 2", "Table, line 1: write a stored and"),
+            ("0 150", "Table: a table needs 2 to 1024 points"),
+            (
+                "1 150\n0 1",
+                "Table: the stored values of the table must rise",
+            ),
+            ("0 1\n1 2\n2 0", "Table: the physical values of the table"),
+        ] {
+            dialog.fields.points = wrong.into();
+            let error = dialog.change().unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+        }
+        // Another way does not need the points.
+        dialog.fields.way = Way::Reciprocal;
+        let conversion = dialog.change().unwrap().conversion.unwrap();
+        assert!(conversion.reciprocal && conversion.table.is_none());
     }
 
     #[test]

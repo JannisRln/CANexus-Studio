@@ -137,6 +137,8 @@ impl Marked {
 struct Editor {
     index: u32,
     text: String,
+    /// The text the field was opened with, if it stands for the value.
+    known: Option<String>,
     /// What the text means, also if the unit changes meanwhile.
     numbers: Numbers,
     /// Different for each edit, so the text cursor starts at the end.
@@ -151,6 +153,8 @@ pub(super) struct Grid {
     editor: Option<Editor>,
     edits: u64,
     reveal: bool,
+    /// Row and column before the operating point that was last scrolled to.
+    followed: Option<(u32, u32)>,
     /// Why the last input was refused.
     pub(super) notice: Option<String>,
 }
@@ -170,6 +174,8 @@ pub(super) struct Content<'a> {
     pub(super) columns: Option<&'a Axis>,
     pub(super) rows: Option<&'a Axis>,
     pub(super) point: Option<&'a super::Point>,
+    /// Scroll to the operating point when it moves to other cells.
+    pub(super) follow: bool,
 }
 
 impl Content<'_> {
@@ -436,9 +442,50 @@ impl Grid {
                 None,
             );
         }
+        self.follow(ui, origin, metrics, content);
         self.edit_field(ui, id, origin, metrics, content, block);
         self.headers(ui, visible, origin, metrics, content, rows, columns);
         operating_point(ui, visible, area, origin, metrics, content);
+    }
+
+    /// Scrolls to the cells around the operating point once it is between
+    /// others. Until then the user can look elsewhere, and typing or marking
+    /// is never disturbed.
+    fn follow(
+        &mut self,
+        ui: &egui::Ui,
+        origin: egui::Pos2,
+        metrics: &Metrics,
+        content: &Content<'_>,
+    ) {
+        let shape = content.shape;
+        let Some(point) = content.point.filter(|_| content.follow) else {
+            self.followed = None;
+            return;
+        };
+        let Some((column, row)) = point.position(shape.rows()).filter(|_| point.current) else {
+            return;
+        };
+        let first = (row as u32, column as u32);
+        if self.followed == Some(first)
+            || self.editor.is_some()
+            || ui.input(|input| input.pointer.any_down())
+        {
+            return;
+        }
+        self.followed = Some(first);
+        let last = (
+            (first.0 + 1).min(shape.rows().saturating_sub(1)),
+            (first.1 + 1).min(shape.columns.saturating_sub(1)),
+        );
+        let cells = metrics
+            .cell_rect(origin, first.0, first.1)
+            .union(metrics.cell_rect(origin, last.0, last.1));
+        // The headers cover the first cells of the view.
+        ui.scroll_to_rect(
+            egui::Rect::from_min_max(cells.min - metrics.header, cells.max),
+            None,
+        );
     }
 
     /// Row and column headers, which stay in view.
@@ -786,7 +833,7 @@ impl Grid {
         self.edits += 1;
         let index = self.marked.cursor;
         let id = ui.scope_id().with(("array-edit", self.edits));
-        let text = typed.unwrap_or_else(|| {
+        let known = typed.is_none().then(|| {
             block
                 .shown(index)
                 .map(|value| content.numbers.exact(value))
@@ -796,7 +843,8 @@ impl Grid {
         self.reveal = true;
         self.editor = Some(Editor {
             index,
-            text,
+            text: typed.or_else(|| known.clone()).unwrap_or_default(),
+            known,
             numbers: content.numbers.clone(),
             id,
             shown: false,
@@ -861,7 +909,9 @@ impl Grid {
         if escape {
             return;
         }
-        if editor.text.trim().is_empty() {
+        if editor.known.as_ref() == Some(&editor.text) {
+            // Nothing was typed.
+        } else if editor.text.trim().is_empty() {
             // An empty field takes the new value back.
             block.edit([(editor.index, None)]);
         } else {
@@ -963,7 +1013,10 @@ fn span(from: f32, to: f32, size: f32, count: u32) -> std::ops::Range<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_pages::xcp::blocks::tests::{block, key, prepared};
+    use crate::project_pages::xcp::{
+        array::point::{Input, Point},
+        blocks::tests::{block, key, prepared},
+    };
     use egui::{Event, Key, Modifiers};
 
     const MAP: &str = "cal_ignition_map_ddeg";
@@ -976,6 +1029,9 @@ mod tests {
         numbers: Numbers,
         writable: bool,
         copied: Option<String>,
+        size: egui::Vec2,
+        point: Option<Point>,
+        follow: bool,
     }
 
     impl Fixture {
@@ -987,6 +1043,9 @@ mod tests {
                 numbers: Numbers::stored(prepared(MAP).kind(), false),
                 writable: true,
                 copied: None,
+                size: egui::vec2(700.0, 400.0),
+                point: None,
+                follow: false,
             };
             fixture.frame(Modifiers::NONE, vec![]);
             // Into the first cell.
@@ -1009,13 +1068,11 @@ mod tests {
                 reference: None,
                 columns: None,
                 rows: None,
-                point: None,
+                point: self.point.as_ref(),
+                follow: self.follow,
             };
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(700.0, 400.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             };
@@ -1059,6 +1116,35 @@ mod tests {
             }
         }
 
+        /// Moves the operating point and waits until the grid stands still.
+        fn point_at(&mut self, column: f32, row: f32) {
+            let input = |at| {
+                Some(Input {
+                    text: String::new(),
+                    problem: false,
+                    at: Some(at),
+                })
+            };
+            self.point = Some(Point {
+                columns: input(column),
+                rows: input(row),
+                current: true,
+            });
+            self.wait();
+        }
+
+        fn wait(&mut self) {
+            for _ in 0..90 {
+                self.frame(Modifiers::NONE, vec![]);
+            }
+        }
+
+        /// The first cell that is fully in view.
+        fn first_cell(&mut self) -> (u32, u32) {
+            self.click(egui::pos2(90.0, 35.0), Modifiers::NONE);
+            (self.grid.marked.cursor / 8, self.grid.marked.cursor % 8)
+        }
+
         fn draft(&self, index: u32) -> Option<i64> {
             match self.block.drafts.get(&index) {
                 Some(RawValue::Signed(value)) => Some(*value),
@@ -1066,6 +1152,39 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_small_grid_follows_the_operating_point() {
+        let mut fixture = Fixture::new();
+        fixture.size = egui::vec2(260.0, 120.0);
+        fixture.point_at(6.5, 4.5);
+        assert_eq!(fixture.first_cell(), (0, 0), "only if the user wants it");
+        fixture.follow = true;
+        fixture.wait();
+        let shown = fixture.first_cell();
+        assert!(shown.0 >= 2 && shown.1 >= 4, "{shown:?}");
+        // The user looks elsewhere; the point moves only between its cells.
+        fixture.press(Key::Home, Modifiers::COMMAND);
+        fixture.point_at(6.6, 4.4);
+        assert_eq!(fixture.first_cell(), (0, 0));
+        // Not while a cell is edited.
+        fixture.press(Key::F2, Modifiers::NONE);
+        fixture.point_at(6.5, 3.5);
+        assert!(fixture.grid.editor.is_some());
+        assert_eq!(fixture.grid.followed, Some((4, 6)));
+        fixture.press(Key::Escape, Modifiers::NONE);
+        assert!(fixture.grid.editor.is_none());
+        fixture.wait();
+        let shown = fixture.first_cell();
+        assert!(shown.0 >= 1 && shown.1 >= 4, "{shown:?}");
+        // The last value of an ended measurement does not move it.
+        fixture.press(Key::Home, Modifiers::COMMAND);
+        let point = fixture.point.as_mut().unwrap();
+        point.current = false;
+        point.rows.as_mut().unwrap().at = Some(5.0);
+        fixture.wait();
+        assert_eq!(fixture.first_cell(), (0, 0));
     }
 
     #[test]

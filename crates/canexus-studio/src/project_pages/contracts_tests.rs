@@ -196,6 +196,7 @@ fn array() -> (Value, Vec<(String, Apply)>) {
         set("stored", json!(true)),
         set("heat", json!(true)),
         set("chart", json!(true)),
+        set("follow", json!(true)),
     ];
     (base, changes)
 }

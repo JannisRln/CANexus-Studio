@@ -2,13 +2,16 @@
 //! (`canexus/metadata/*.toml`, REQ-CAL-011).
 //!
 //! `physical = stored * factor + offset`, in `unit`. With `reciprocal = true`
-//! it is `factor / stored + offset`, for example a speed of a stored period. An ECU has the stored
-//! value, and limits and parameter sets hold it too. A conversion therefore
+//! it is `factor / stored + offset`, for example a speed of a stored period.
+//! With `table = [[stored, physical], ...]` it lies on the lines between the
+//! points, for example the temperature of a sensor; outside the table is no
+//! physical value. An ECU has the stored value, and limits and parameter sets hold it too. A conversion therefore
 //! only changes what is shown and typed, never what a stored value means.
 //! Like limits, the conversion of an array applies to its elements.
 
 use std::collections::BTreeMap;
 
+use canexus_core::xcp::metadata::Points;
 use toml::{Table, Value};
 
 use crate::{
@@ -22,6 +25,8 @@ pub const MAX_UNIT_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversion {
+    /// Replaces factor and offset, which have their defaults then.
+    pub table: Option<Points>,
     /// The stored value divides the factor.
     pub reciprocal: bool,
     pub factor: f64,
@@ -33,6 +38,7 @@ pub struct Conversion {
 impl Default for Conversion {
     fn default() -> Self {
         Self {
+            table: None,
             reciprocal: false,
             factor: 1.0,
             offset: 0.0,
@@ -50,27 +56,41 @@ impl Conversion {
             && self.offset.is_finite()
             && self.unit.len() <= MAX_UNIT_BYTES
             && !self.unit.chars().any(char::is_control)
+            && (self.table.is_none()
+                || !self.reciprocal && self.factor == 1.0 && self.offset == 0.0)
     }
 
     /// Whether the physical value is the stored one.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        !self.reciprocal && self.factor == 1.0 && self.offset == 0.0
+        self.is_linear() && self.factor == 1.0 && self.offset == 0.0
     }
 
-    /// Not finite for a stored 0 of a reciprocal.
+    /// Whether equal stored steps are equal physical ones. Every stored value
+    /// has a physical one then, and the other way round.
+    #[must_use]
+    pub fn is_linear(&self) -> bool {
+        !self.reciprocal && self.table.is_none()
+    }
+
+    /// Not finite for a stored 0 of a reciprocal and outside a table.
     #[must_use]
     pub fn to_physical(&self, stored: f64) -> f64 {
-        if self.reciprocal {
+        if let Some(table) = &self.table {
+            table.physical(stored)
+        } else if self.reciprocal {
             self.factor / stored + self.offset
         } else {
             stored * self.factor + self.offset
         }
     }
 
+    /// Not finite if no single stored value has this physical one.
     #[must_use]
     pub fn to_stored(&self, physical: f64) -> f64 {
-        if self.reciprocal {
+        if let Some(table) = &self.table {
+            table.stored(physical)
+        } else if self.reciprocal {
             self.factor / (physical - self.offset)
         } else {
             (physical - self.offset) / self.factor
@@ -81,7 +101,20 @@ impl Conversion {
     /// reciprocal this is so on each side of 0.
     #[must_use]
     pub fn falls(&self) -> bool {
-        (self.factor < 0.0) != self.reciprocal
+        match &self.table {
+            Some(table) => table.falls(),
+            None => (self.factor < 0.0) != self.reciprocal,
+        }
+    }
+
+    /// Physical value of one stored step near `stored`.
+    #[must_use]
+    pub fn step(&self, stored: f64) -> f64 {
+        match &self.table {
+            Some(table) => table.step(stored),
+            None if self.reciprocal => self.factor.abs() / (stored * stored),
+            None => self.factor.abs(),
+        }
     }
 }
 
@@ -163,14 +196,18 @@ impl ConversionTable {
 
 /// `None` if the entry has no field of a conversion.
 fn conversion(entry: &Value) -> Option<Result<Conversion, Unreadable>> {
-    let number = |key: &str, default: f64| match entry.get(key) {
-        None => Ok(default),
+    let real = |value: &Value| match value {
         #[allow(clippy::cast_precision_loss)]
-        Some(Value::Integer(value)) => Ok(*value as f64),
-        Some(Value::Float(value)) => Ok(*value),
-        Some(_) => Err(Unreadable),
+        Value::Integer(value) => Ok(*value as f64),
+        Value::Float(value) => Ok(*value),
+        _ => Err(Unreadable),
     };
-    if ["reciprocal", "factor", "offset", "unit"]
+    let number = |key: &str, default: f64| entry.get(key).map_or(Ok(default), real);
+    let point = |point: &Value| match point.as_array().map(Vec::as_slice) {
+        Some([stored, physical]) => Ok([real(stored)?, real(physical)?]),
+        _ => Err(Unreadable),
+    };
+    if ["table", "reciprocal", "factor", "offset", "unit"]
         .iter()
         .all(|key| entry.get(key).is_none())
     {
@@ -178,6 +215,14 @@ fn conversion(entry: &Value) -> Option<Result<Conversion, Unreadable>> {
     }
     let read = || {
         let conversion = Conversion {
+            table: match entry.get("table") {
+                None => None,
+                Some(table) => {
+                    let points = table.as_array().ok_or(Unreadable)?.iter().map(point);
+                    let points: Vec<_> = points.collect::<Result<_, _>>()?;
+                    Some(points.try_into().map_err(|_| Unreadable)?)
+                }
+            },
             reciprocal: match entry.get("reciprocal") {
                 None => false,
                 Some(reciprocal) => reciprocal.as_bool().ok_or(Unreadable)?,
@@ -207,6 +252,13 @@ pub fn with_conversion(
     }
     let removes = *conversion == Conversion::default();
     with_entry(catalog, ecu, path, removes, |entry| {
+        if let Some(table) = &conversion.table {
+            let points = table.as_slice().iter();
+            let points = points.map(|point| point.map(Value::Float).to_vec().into());
+            entry.insert("table".into(), Value::Array(points.collect()));
+        } else {
+            entry.remove("table");
+        }
         if conversion.reciprocal {
             entry.insert("reciprocal".into(), Value::Boolean(true));
         } else {
@@ -318,8 +370,39 @@ mod tests {
         let (_, table) = set("map", &speed).unwrap().unwrap();
         let entry = &table["metadata"]["map"];
         assert_eq!(conversion(entry), Some(Ok(speed)));
-        let wrong: Value = toml::from_str("reciprocal = 1").unwrap();
-        assert_eq!(conversion(&wrong), Some(Err(Unreadable)));
+        // A sensor.
+        let sensor = Conversion {
+            table: Some(vec![[0.0, 150.0], [1023.0, -40.0]].try_into().unwrap()),
+            unit: "°C".into(),
+            ..Conversion::default()
+        };
+        assert!(sensor.falls() && !sensor.is_identity() && !sensor.is_linear());
+        assert!(sensor.to_physical(1024.0).is_nan() && sensor.to_stored(151.0).is_nan());
+        let (_, table) = set("map", &sensor).unwrap().unwrap();
+        let entry = &table["metadata"]["map"];
+        assert!(entry.get("factor").is_none() && entry.get("offset").is_none());
+        assert!(entry
+            .to_string()
+            .contains("[[0.0, 150.0], [1023.0, -40.0]]"));
+        assert_eq!(conversion(entry), Some(Ok(sensor.clone())));
+        let both = Conversion {
+            factor: 2.0,
+            ..sensor
+        };
+        assert!(set("map", &both).is_err());
+        for wrong in [
+            "reciprocal = 1",
+            "table = 1",
+            "table = [[0, 1]]",
+            "table = [[0, 1], [1, 2, 3]]",
+            "table = [[0, 1], [1, \"2\"]]",
+            "table = [[0, 1], [1, 2]]\nfactor = 2",
+        ] {
+            let wrong: Value = toml::from_str(wrong).unwrap();
+            assert_eq!(conversion(&wrong), Some(Err(Unreadable)), "{wrong}");
+        }
+        let whole: Value = toml::from_str("table = [[0, 1], [1, 2.5]]").unwrap();
+        assert!(conversion(&whole).unwrap().is_ok());
         for wrong in [0.0, f64::NAN, f64::INFINITY] {
             let factor = Conversion {
                 factor: wrong,

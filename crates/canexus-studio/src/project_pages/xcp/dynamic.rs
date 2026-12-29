@@ -306,6 +306,10 @@ impl Key {
                 let symbol = SymbolRef::Direct { selector: key };
                 let conversion = if conversion.is_identity() {
                     metadata::Conversion::Identity {}
+                } else if let Some(points) = &conversion.table {
+                    metadata::Conversion::Table {
+                        points: points.clone(),
+                    }
                 } else if conversion.reciprocal {
                     metadata::Conversion::Reciprocal {
                         scale: conversion.factor,

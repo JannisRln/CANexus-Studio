@@ -505,7 +505,7 @@ impl PreparedDaq {
                     mapped: pointers
                         .locate(signal.pointer, signal.offset, signal.codec)
                         .map_err(|_| Error::Mapping(MapError::OutsideRange))?,
-                    conversion: signal.metadata.conversion,
+                    conversion: signal.metadata.conversion.clone(),
                 })
             })
             .collect()
@@ -518,7 +518,7 @@ impl PreparedDaq {
             .map(|signal| super::super::daq::Entry {
                 signal: id,
                 codec: signal.codec,
-                conversion: signal.metadata.conversion,
+                conversion: signal.metadata.conversion.clone(),
             })
     }
 }

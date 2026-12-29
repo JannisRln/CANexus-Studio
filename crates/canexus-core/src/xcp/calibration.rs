@@ -351,7 +351,7 @@ impl PreparedDaq {
             .targets
             .iter()
             .filter(|target| !self.polled.contains(&target.id))
-            .copied()
+            .cloned()
             .chain(self.followed(lists, pointers, identity)?)
             .collect();
         let command = session.begin_dynamic_daq(lists, &listed)?;
@@ -391,7 +391,7 @@ impl PreparedDaq {
             .map(|target| super::daq::Entry {
                 signal: id,
                 codec: target.mapped.codec(),
-                conversion: target.conversion,
+                conversion: target.conversion.clone(),
             })
             .or_else(|| self.indirect_entry(id))
     }
@@ -1022,7 +1022,7 @@ impl<'a> CalibrationSession<'a> {
             targets.push(super::dynamic_daq::Target {
                 id: signal.id,
                 mapped: target.mapped,
-                conversion: target.metadata.conversion,
+                conversion: target.metadata.conversion.clone(),
             });
         }
         Ok(targets)
@@ -1164,7 +1164,7 @@ impl<'a> CalibrationSession<'a> {
             .map_or_else(Metadata::default, |semantic| Metadata {
                 min: semantic.metadata.min,
                 max: semantic.metadata.max,
-                conversion: semantic.metadata.conversion,
+                conversion: semantic.metadata.conversion.clone(),
                 ..Metadata::default()
             }))
     }

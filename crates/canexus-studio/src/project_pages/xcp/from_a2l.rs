@@ -362,6 +362,7 @@ fn take_conversion(ecu: &str, path: &str, part: &str, facts: &Facts, named: bool
         }
     };
     let new = Conversion {
+        table: scale.table.clone(),
         reciprocal: scale.reciprocal,
         factor: scale.factor,
         offset: scale.offset,
@@ -573,6 +574,7 @@ pub(super) mod tests {
             symbol: symbol.map(Into::into),
             limits: limits.map_err(Option::unwrap),
             scale: symbol.map(|_| Scale {
+                table: None,
                 reciprocal: false,
                 factor: 2.0,
                 offset: 0.0,
@@ -659,8 +661,11 @@ pub(super) mod tests {
         };
         let a2l = [
             "/begin COMPU_METHOD state \"\" TAB_VERB \"%1.0\" \"\" COMPU_TAB_REF state /end COMPU_METHOD\n\
-             /begin COMPU_VTAB state \"\" TAB_VERB 2 0 \"Off\" 1 \"On\" /end COMPU_VTAB\n"
+             /begin COMPU_VTAB state \"\" TAB_VERB 2 0 \"Off\" 1 \"On\" /end COMPU_VTAB\n\
+             /begin COMPU_METHOD sensor \"\" TAB_INTP \"%1.0\" \"C\" COMPU_TAB_REF sensor /end COMPU_METHOD\n\
+             /begin COMPU_TAB sensor \"\" TAB_INTP 2 0 150 255 -40 /end COMPU_TAB\n"
                 .to_owned(),
+            measurement("fan_active", "sensor"),
             measurement("cal_idle_rpm", "state"),
             measurement("engine.gear", "state"),
             measurement("battery_voltage_v", "tenth"),
@@ -679,6 +684,7 @@ pub(super) mod tests {
             "engine.gear",
             "battery_voltage_v",
             "lambda_ppm",
+            "fan_active",
         ];
         let targets = targets.map(|path| ("demo_ecu".to_owned(), path.to_owned()));
         request(place, targets.into(), false);
@@ -696,11 +702,16 @@ pub(super) mod tests {
         assert_eq!(of("cal_idle_rpm").texts, Some(texts.into()));
         assert_eq!(of("engine.gear").texts, Some(own));
         assert_eq!(of("battery_voltage_v").conversion.unwrap().unit, "V");
+        let sensor = of("fan_active").conversion.unwrap();
+        assert_eq!(
+            limits::formula(&sensor),
+            "table of 2 points from 150 to -40 in C"
+        );
         assert_eq!(limits::of_path("demo_ecu", "battery_voltage_v"), None);
         let note = note(place).unwrap();
         assert_eq!(
             note.text,
-            "Conversion of 1 variable and texts of 1 variable taken from the A2L file. \
+            "Conversion of 2 variables and texts of 1 variable taken from the A2L file. \
              1 variable with other entries unchanged. 1 variable not or not fully found in it."
         );
         assert_eq!(

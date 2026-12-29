@@ -152,7 +152,7 @@ pub fn supports(processor: ProcessorInfo, spec: ListSpec) -> bool {
         && (!spec.timestamp || processor.properties & 0x10 != 0)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Target {
     pub id: u64,
     pub mapped: MappedScalar,
@@ -275,7 +275,7 @@ fn pack(
         if bytes > usize::from(resolution.max_entry_size)
             || !bytes.is_multiple_of(usize::from(resolution.daq_granularity))
             || !(super::metadata::Metadata {
-                conversion: target.conversion,
+                conversion: target.conversion.clone(),
                 ..Default::default()
             })
             .is_valid()
@@ -293,7 +293,7 @@ fn pack(
         entries.last_mut().unwrap().push(Entry {
             signal: target.id,
             codec,
-            conversion: target.conversion,
+            conversion: target.conversion.clone(),
         });
         mapped.last_mut().unwrap().push(target.mapped);
         used += bytes;
