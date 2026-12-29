@@ -41,7 +41,7 @@ use crate::{
 
 /// Recording files and segment directories accepted by offline open.
 const RECORDING_FILTER: FileFilter = FileFilter {
-    extensions: &["pcapng", "asc", "blf", "mf4"],
+    extensions: &["pcapng", "asc", "blf", "mf4", "partial"],
 };
 
 /// Speed menu entries: label and milli-units (`None` is unbounded "Max").
@@ -761,7 +761,7 @@ impl RecordingUi {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.open_path)
                             .desired_width(ui.available_width().clamp(120.0, 536.0))
-                            .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
+                            .hint_text("recording folder, .pcapng, .asc, .blf or .mf4"),
                     )
                     .labelled_by(label);
                 });
@@ -790,7 +790,7 @@ impl RecordingUi {
                         .clicked()
                     {
                         self.file_picker
-                            .folder(ui, "Choose a segment folder", &self.open_path);
+                            .folder(ui, "Choose a recording folder", &self.open_path);
                     }
                     if let Some(last) = last_completed_recording(&self.controller.view()) {
                         let response =

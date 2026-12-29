@@ -6,7 +6,8 @@
 //! raw frames, but their layout is negotiated per session and cannot be
 //! derived from the frames. The live owner therefore captures the exact
 //! acknowledged layout, signal bindings and firmware identity when its
-//! acquisition starts, and the recorder stores that context next to the run.
+//! acquisition starts, and the recorder stores that context next to the run
+//! ([`ContextLog`]).
 //! Each context applies to frames of its route from the original capture
 //! sequence of the slave's START response onwards, until a later context of
 //! the same route takes over. Recordings keep original sequences (PCAPNG
@@ -21,16 +22,15 @@
 //! taken from the recorded responses ([`polls`]). Unexpected or truncated packets are counted and skipped,
 //! never decoded with a guessed layout.
 
+mod log;
 mod polls;
 
+pub use log::{load_contexts, ContextLog, ContextRecord, CONTEXT_FILE, MAX_CONTEXT_FILE_BYTES};
 use polls::Polls;
 pub use polls::{AddressChange, ContextPlace, ContextPoll};
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -58,15 +58,11 @@ use crate::{
 use canexus_firmware_debug::types::BitSlice;
 
 /// Version of the serialized context.
-pub const CONTEXT_VERSION: u32 = 3;
-/// Companion file name inside a recording run directory.
-pub const CONTEXT_FILE: &str = "xcp-daq-contexts.jsonl";
+pub const CONTEXT_VERSION: u32 = 4;
 /// Most contexts kept for one recording.
 pub const MAX_CONTEXTS: usize = 256;
 /// Most entries over all ODTs of one context.
 pub const MAX_ENTRIES: usize = 4096;
-/// Largest accepted companion file.
-pub const MAX_CONTEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Most address changes of one context. A pointer that changes with every
 /// check reaches it after about five hours.
 pub const MAX_ADDRESS_CHANGES: usize = 200_000;
@@ -523,6 +519,12 @@ impl XcpDaqDecodeContext {
         }));
     }
 
+    /// Whether it reads values at places that a pointer gives.
+    #[must_use]
+    pub fn follows_pointers(&self) -> bool {
+        self.polls.iter().any(|poll| poll.address.is_none())
+    }
+
     fn route(&self) -> Result<(CanId, CanId), ContextError> {
         let id = |raw: u32| {
             if self.extended {
@@ -972,70 +974,6 @@ impl XcpReplayDecoder {
     }
 }
 
-/// Appends one context to the companion file of a recording run directory
-/// and syncs it. Refuses to grow beyond what [`load_contexts`] takes.
-pub fn append_context(run_dir: &Path, context: &XcpDaqDecodeContext) -> io::Result<()> {
-    let path = run_dir.join(CONTEXT_FILE);
-    let (existing, size) = match fs::read(&path) {
-        Ok(bytes) => (
-            bytes.iter().filter(|&&byte| byte == b'\n').count(),
-            bytes.len(),
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (0, 0),
-        Err(error) => return Err(error),
-    };
-    if existing >= MAX_CONTEXTS {
-        return Err(io::Error::other(
-            "too many XCP DAQ contexts in one recording",
-        ));
-    }
-    let mut line = serde_json::to_vec(context).map_err(io::Error::other)?;
-    line.push(b'\n');
-    if (size + line.len()) as u64 > MAX_CONTEXT_FILE_BYTES {
-        // Otherwise the earlier ones could not be read any more either.
-        return Err(io::Error::other(
-            "the XCP DAQ contexts of one recording are too large",
-        ));
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
-    file.sync_data()
-}
-
-/// Loads the contexts of a recording run directory. A missing companion is
-/// an empty list; a malformed or oversized one is an error, never ignored.
-pub fn load_contexts(run_dir: &Path) -> io::Result<Vec<XcpDaqDecodeContext>> {
-    let path = run_dir.join(CONTEXT_FILE);
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    if metadata.len() > MAX_CONTEXT_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "XCP DAQ context companion is too large",
-        ));
-    }
-    let text = fs::read_to_string(path)?;
-    let mut contexts = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        if contexts.len() == MAX_CONTEXTS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "too many XCP DAQ contexts",
-            ));
-        }
-        let context: XcpDaqDecodeContext = serde_json::from_str(line)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        context
-            .prepare()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid XCP DAQ context"))?;
-        contexts.push(context);
-    }
-    Ok(contexts)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,7 +994,7 @@ mod tests {
         .unwrap()
     }
 
-    fn context(from_sequence: u64, timestamp: bool) -> XcpDaqDecodeContext {
+    pub(super) fn context(from_sequence: u64, timestamp: bool) -> XcpDaqDecodeContext {
         XcpDaqDecodeContext {
             version: CONTEXT_VERSION,
             source: 1,
@@ -1349,22 +1287,6 @@ mod tests {
             .collect();
         // 0 has no value; the next one has.
         assert_eq!(values, [Some(31.0), None, Some(31.0)]);
-    }
-
-    #[test]
-    fn a_companion_stays_small_enough_to_be_read() {
-        let dir = std::env::temp_dir().join(format!("canexus-contexts-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        append_context(&dir, &context(0, false)).unwrap();
-        let path = dir.join(CONTEXT_FILE);
-        // Empty lines are no contexts.
-        let mut text = fs::read(&path).unwrap();
-        text.resize(MAX_CONTEXT_FILE_BYTES as usize - 100, b' ');
-        text.push(b'\n');
-        fs::write(&path, &text).unwrap();
-        assert!(append_context(&dir, &context(1, false)).is_err());
-        assert_eq!(load_contexts(&dir).unwrap().len(), 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1708,43 +1630,6 @@ mod tests {
         assert_eq!(
             XcpReplayDecoder::new(vec![c]).err(),
             Some(ContextError::Timestamp)
-        );
-    }
-
-    #[test]
-    fn companion_file_round_trips_and_rejects_corruption() {
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        impl Dir {
-            fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        let dir = Dir(std::env::temp_dir().join(format!(
-            "canexus-xcp-replay-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        )));
-        let _ = fs::remove_dir_all(dir.path());
-        fs::create_dir_all(dir.path()).unwrap();
-        assert!(load_contexts(dir.path()).unwrap().is_empty());
-        append_context(dir.path(), &context(0, true)).unwrap();
-        append_context(dir.path(), &context(7, false)).unwrap();
-        assert_eq!(
-            load_contexts(dir.path()).unwrap(),
-            vec![context(0, true), context(7, false)]
-        );
-        let path = dir.path().join(CONTEXT_FILE);
-        let mut text = fs::read_to_string(&path).unwrap();
-        text.push_str("{\"version\":1}\n");
-        fs::write(&path, text).unwrap();
-        assert_eq!(
-            load_contexts(dir.path()).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
         );
     }
 }

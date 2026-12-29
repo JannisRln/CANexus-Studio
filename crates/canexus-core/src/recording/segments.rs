@@ -23,7 +23,7 @@ use super::{
     replay::FrameSource,
 };
 
-const MARKER_NAME: &str = "recording.complete";
+pub(super) const MARKER_NAME: &str = "recording.complete";
 const MAX_MARKER_BYTES: u64 = 4096;
 const MAX_REPORTED_ENTRIES: usize = 64;
 /// Largest total number of index entries across a set.
@@ -79,6 +79,12 @@ pub enum SegmentIssue {
     UnsupportedEntry {
         /// Entry name (lossy for non-UTF-8).
         name: String,
+    },
+    /// An unsealed (`.partial`) segment that [`SegmentSet::open_unfinished`]
+    /// reads as far as it was written.
+    UnfinishedSegment {
+        /// Segment number.
+        number: u64,
     },
     /// A segment ends in a truncated block.
     TruncatedSegment {
@@ -198,6 +204,14 @@ fn parse_marker(text: &str) -> Option<Marker> {
     })
 }
 
+fn has_frame(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = PcapNgReader::new(BufReader::new(file));
+    matches!(reader.next_frame(), Ok(Some(_)))
+}
+
 impl SegmentSet {
     /// Scans `directory` without reading segment contents.
     ///
@@ -205,6 +219,18 @@ impl SegmentSet {
     /// are reported through [`SegmentSet::issues`], not as errors, so a
     /// partially written recording remains readable.
     pub fn open(directory: &Path) -> Result<Self, SetError> {
+        Self::scan(directory, false)
+    }
+
+    /// Like [`Self::open`], but the unsealed segments of a recording without
+    /// a completion marker are segments like the others, if they hold at
+    /// least one frame. Files are only read. The recorder may still write to
+    /// them, which makes an index stale.
+    pub fn open_unfinished(directory: &Path) -> Result<Self, SetError> {
+        Self::scan(directory, true)
+    }
+
+    fn scan(directory: &Path, unfinished: bool) -> Result<Self, SetError> {
         let io_err = |e: io::Error| SetError::Io(e.kind());
         let mut sealed = Vec::new();
         let mut pending = Vec::new();
@@ -253,8 +279,25 @@ impl SegmentSet {
             list.push(file);
         }
         sealed.sort_by_key(|file| file.number);
-        pending.sort_by_key(|file| file.number);
         let mut issues = Vec::new();
+        if unfinished && marker_text.is_none() {
+            // A sealed segment may still have its pending name as well.
+            let numbers: Vec<_> = sealed.iter().map(|file| file.number).collect();
+            pending.retain(|file| {
+                let include = numbers.binary_search(&file.number).is_err()
+                    && sealed.len() < MAX_SEGMENTS
+                    && has_frame(&file.path);
+                if include {
+                    issues.push(SegmentIssue::UnfinishedSegment {
+                        number: file.number,
+                    });
+                    sealed.push(file.clone());
+                }
+                !include
+            });
+            sealed.sort_by_key(|file| file.number);
+        }
+        pending.sort_by_key(|file| file.number);
         let marker = match marker_text {
             None => {
                 issues.push(SegmentIssue::MissingMarker);
@@ -328,7 +371,7 @@ impl SegmentSet {
         })
     }
 
-    /// Sealed segments in playback order.
+    /// Sealed segments, and unfinished ones if asked for, in playback order.
     #[must_use]
     pub fn segments(&self) -> &[SegmentFile] {
         &self.sealed

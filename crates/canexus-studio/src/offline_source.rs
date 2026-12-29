@@ -411,6 +411,9 @@ fn describe_issue(issue: &SegmentIssue) -> String {
         SegmentIssue::PendingSegment { number } => {
             format!("Segment {number} was never sealed (.partial) and is not replayed")
         }
+        SegmentIssue::UnfinishedSegment { number } => {
+            format!("Segment {number} was never sealed; it is replayed as far as it was written")
+        }
         SegmentIssue::SegmentCountMismatch { expected, found } => {
             format!("Marker declares {expected} segments but {found} were found")
         }
@@ -489,6 +492,16 @@ pub(crate) fn open_recording_in(
                             .into(),
                     );
                 }
+                if contexts.iter().any(XcpDaqDecodeContext::follows_pointers)
+                    && !canexus_core::recording::is_marked_complete(path)
+                        .map_err(|error| io_error(path, &error))?
+                {
+                    opened.warnings.push(
+                        "The last pointer changes may be missing; values behind pointers may be \
+                         wrong in the last second"
+                            .into(),
+                    );
+                }
                 opened.xcp_contexts = contexts;
             }
             Err(error) => opened.warnings.push(format!(
@@ -533,25 +546,30 @@ fn open_recording_source(
         match fs::symlink_metadata(&companion) {
             Ok(_) => {
                 opened.bus_events = read_bus_history(&companion, cancel)?;
-                if opened.bus_events.evicted != 0 {
-                    opened.warnings.push(format!(
-                        "Bus-event overview retains the last 4096 records; {} earlier records remain on disk",
-                        opened.bus_events.evicted
-                    ));
-                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                opened.bus_events = read_unfinished_bus_history(path, cancel)?;
+            }
             Err(error) => return Err(io_error(&companion, &error)),
         }
+        if opened.bus_events.evicted != 0 {
+            opened.warnings.push(format!(
+                "Bus-event overview retains the last 4096 records; {} earlier records remain on disk",
+                opened.bus_events.evicted
+            ));
+        }
         if is_mdf4 && !opened.bus_events.events.is_empty() {
+            use canexus_core::recording::mdf4::provenance::ProvenanceReader;
             let provenance_path = path.join("mdf4-provenance.cnxp");
-            match fs::symlink_metadata(&provenance_path) {
-                Ok(metadata) if metadata.file_type().is_file() => {
-                    let reader = canexus_core::recording::mdf4::provenance::ProvenanceReader::open(
-                        path,
-                        opened.frames,
-                    )
-                    .map_err(|error| io_error(&provenance_path, &error))?;
+            let complete = canexus_core::recording::is_marked_complete(path)
+                .map_err(|error| io_error(path, &error))?;
+            let reader = if complete {
+                ProvenanceReader::open(path, opened.frames)
+            } else {
+                ProvenanceReader::open_unfinished(path)
+            };
+            match reader {
+                Ok(reader) => {
                     let mut mapped = HashMap::new();
                     let mut unmapped = 0_u64;
                     for event in opened.bus_events.events.iter() {
@@ -575,11 +593,6 @@ fn open_recording_source(
                         ));
                     }
                     opened.bus_event_correlations = Arc::new(mapped);
-                }
-                Ok(_) => {
-                    return Err(OpenError::Failed(
-                        "MDF4 provenance companion is not a regular file".into(),
-                    ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     opened.warnings.push(
@@ -614,6 +627,66 @@ fn read_bus_history(path: &Path, cancel: &CancelToken) -> Result<BusEventSet, Op
     }
 }
 
+/// Bus events of an interrupted recording, as far as they can be read.
+fn read_unfinished_bus_history(
+    directory: &Path,
+    cancel: &CancelToken,
+) -> Result<BusEventSet, OpenError> {
+    let mut ring = BusEventRing::new(4096);
+    let path = directory.join(canexus_core::recording::bus_events::PENDING);
+    if let Ok(mut reader) = BusEventReader::open_unfinished(&path) {
+        while let Ok(Some(event)) = reader.next_event() {
+            if cancel.is_cancelled() {
+                return Err(OpenError::Cancelled);
+            }
+            ring.push(event);
+        }
+    }
+    Ok(ring.snapshot())
+}
+
+/// The directory of the recording that a chosen file is a segment or the
+/// completion marker of; any other path as it is. One segment alone would lack
+/// the others, the bus events and the XCP contexts.
+fn whole_recording(path: PathBuf) -> PathBuf {
+    let part = path.file_name().and_then(|name| name.to_str());
+    let part = part.is_some_and(|name| {
+        name.starts_with("segment-")
+            || matches!(name, "recording.complete" | "mdf4-recording.complete")
+    });
+    let Some(directory) = path.parent().filter(|_| part && path.is_file()) else {
+        return path;
+    };
+    // A segment that was copied somewhere else has no recording around it.
+    let recorded = canexus_core::recording::is_marked_complete(directory).unwrap_or(false)
+        || directory.join(BUS_EVENT_FILE).is_file()
+        || directory
+            .join(canexus_core::recording::bus_events::PENDING)
+            .is_file();
+    if recorded {
+        directory.to_path_buf()
+    } else {
+        path
+    }
+}
+
+/// The file that a recording is recognized by: of a directory its first
+/// segment, which does not change any more. Imported logs have none.
+fn identity_file(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        let entries = fs::read_dir(path).ok()?.filter_map(Result::ok);
+        return entries
+            .filter(|entry| {
+                let name = entry.file_name();
+                name.to_str()
+                    .is_some_and(|name| name.starts_with("segment-"))
+            })
+            .map(|entry| entry.path())
+            .min();
+    }
+    (import::format_of(path).is_none() && path.is_file()).then(|| path.to_path_buf())
+}
+
 fn is_mdf4_directory(path: &Path, cancel: &CancelToken) -> Result<bool, OpenError> {
     for entry in fs::read_dir(path).map_err(|error| io_error(path, &error))? {
         if cancel.is_cancelled() {
@@ -639,14 +712,20 @@ fn open_mdf4_set(
 ) -> Result<OpenedRecording, OpenError> {
     use canexus_core::recording::mdf4::index::{IndexConfig, IndexError, RunIndex};
 
-    let index = Arc::new(
-        RunIndex::build(path, IndexConfig::default(), cancel).map_err(|error| match error {
-            IndexError::Cancelled => OpenError::Cancelled,
-            _ => OpenError::Failed(format!(
-                "Cannot open native MDF4 run: {error}. An incomplete run requires recovery."
-            )),
-        })?,
-    );
+    let complete = canexus_core::recording::is_marked_complete(path)
+        .map_err(|error| io_error(path, &error))?;
+    let index = if complete {
+        RunIndex::build(path, IndexConfig::default(), cancel)
+    } else {
+        RunIndex::build_unfinished(path, IndexConfig::default(), cancel)
+    };
+    let index = Arc::new(index.map_err(|error| match error {
+        IndexError::Cancelled => OpenError::Cancelled,
+        IndexError::Stale if !complete => {
+            OpenError::Failed("The MDF4 recording is still being written".into())
+        }
+        _ => OpenError::Failed(format!("Cannot open native MDF4 run: {error}")),
+    })?);
     if !index.ordered() {
         return Err(OpenError::Failed(
             "Native MDF4 run timestamps are not ordered".into(),
@@ -666,7 +745,7 @@ fn open_mdf4_set(
             ordered: index.ordered(),
             channels: None,
         },
-        warnings: Vec::new(),
+        warnings: index.issues().iter().map(describe_issue).collect(),
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
         xcp_contexts: Vec::new(),
@@ -743,10 +822,32 @@ fn open_set(
     progress: &Arc<Progress>,
     limits: ReaderLimits,
 ) -> Result<OpenedRecording, OpenError> {
-    let set = SegmentSet::open(path).map_err(|error| set_error(&error))?;
+    let set = SegmentSet::open_unfinished(path).map_err(|error| set_error(&error))?;
+    match open_segments(&set, path, &label, cancel, progress, limits) {
+        // A recorder still writes to it: only its sealed segments are fixed.
+        Ok(None) => {
+            let set = SegmentSet::open(path).map_err(|error| set_error(&error))?;
+            progress.done.store(0, Ordering::Relaxed);
+            open_segments(&set, path, &label, cancel, progress, limits)?
+                .ok_or_else(|| set_error(&SetError::StaleIndex))
+        }
+        Ok(Some(opened)) => Ok(opened),
+        Err(error) => Err(error),
+    }
+}
+
+/// `None`: the files changed meanwhile.
+fn open_segments(
+    set: &SegmentSet,
+    path: &Path,
+    label: &str,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+    limits: ReaderLimits,
+) -> Result<Option<OpenedRecording>, OpenError> {
     let total: u64 = set.segments().iter().map(|segment| segment.len).sum();
     progress.total.store(total, Ordering::Relaxed);
-    let index = build_set_index(&set, limits, cancel, progress)?;
+    let index = build_set_index(set, limits, cancel, progress)?;
     let mut warnings: Vec<String> = set.issues().iter().map(describe_issue).collect();
     warnings.extend(set.verify_frames(&index).iter().map(describe_issue));
     warnings.extend(
@@ -776,17 +877,21 @@ fn open_set(
             index.files.iter().flat_map(|file| &file.tables),
         )),
     };
-    let reader = SegmentReader::new(&set, index, limits).map_err(|error| set_error(&error))?;
-    Ok(OpenedRecording {
+    let reader = match SegmentReader::new(set, index, limits) {
+        Ok(reader) => reader,
+        Err(SetError::StaleIndex) => return Ok(None),
+        Err(error) => return Err(set_error(&error)),
+    };
+    Ok(Some(OpenedRecording {
         source: RecordingSource::Set(reader),
         frames,
-        label,
+        label: label.to_owned(),
         metadata,
         warnings,
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
         xcp_contexts: Vec::new(),
-    })
+    }))
 }
 
 /// Builds a [`SetIndex`] segment by segment so byte progress can be shown.
@@ -883,13 +988,11 @@ impl OpenJob {
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
-                // Imported logs and directory sets retain session-local bookmarks.
+                let path = whole_recording(path);
+                // Imported logs retain session-local bookmarks.
                 // Keep path metadata and canonicalization off the GUI thread.
-                let key = if import::format_of(&path).is_none() && path.is_file() {
-                    crate::trace_bookmarks::RecordingKey::of(&path).ok()
-                } else {
-                    None
-                };
+                let key = identity_file(&path)
+                    .and_then(|file| crate::trace_bookmarks::RecordingKey::of(&file).ok());
                 let outcome =
                     open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
                 if outcome.is_ok() {
@@ -2768,7 +2871,9 @@ pub(super) mod tests {
     fn job_to_session_path_plays_after_the_job_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 30, 2048);
-        for path in [set.clone(), first_segment(&set)] {
+        let single = dir.path().join("single.pcapng");
+        std::fs::copy(first_segment(&set), &single).unwrap();
+        for path in [set.clone(), single] {
             let job = OpenJob::start(path.clone()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let opened = loop {
@@ -2778,8 +2883,14 @@ pub(super) mod tests {
                 assert!(Instant::now() < deadline, "index job timed out");
                 thread::sleep(Duration::from_millis(5));
             };
-            // Single native files have a bookmark identity; sets remain session-local.
-            assert_eq!(job.identity().is_some(), path != set);
+            // A set is recognized by its first segment.
+            let file = if path == set {
+                first_segment(&set)
+            } else {
+                path.clone()
+            };
+            let key = crate::trace_bookmarks::RecordingKey::of(&file).unwrap();
+            assert_eq!(job.identity(), Some(key));
             // The UI drops the job (which cancels its token) before replaying.
             drop(job);
             assert_eq!(opened.metadata.path, path);
@@ -3001,7 +3112,9 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let set = record_frames(dir.path(), &frames, 1 << 20);
         let context = crate::recording_fixtures::xcp_context(0);
-        canexus_core::measurement::xcp_replay::append_context(&set, &context).unwrap();
+        canexus_core::measurement::xcp_replay::ContextLog::new(&set)
+            .sync(&[Arc::new(context)])
+            .unwrap();
         let opened = open(&set).unwrap();
         assert_eq!(opened.xcp_contexts.len(), 1, "{:?}", opened.warnings);
         let contexts = opened.xcp_contexts.clone();
@@ -3154,6 +3267,30 @@ pub(super) mod tests {
             player.poll(at(base + 18));
             times(&[&[5, 15], &[11, 12, 13, 14, 16, 17, 18]]);
             assert_eq!(player.status(at(base + 18)).loop_iterations, pass);
+        }
+    }
+
+    #[test]
+    fn a_chosen_segment_opens_its_whole_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 10, 1 << 20);
+        let segment = first_segment(&set);
+        assert_eq!(whole_recording(segment.clone()), set);
+        assert_eq!(whole_recording(set.join("recording.complete")), set);
+        assert_eq!(whole_recording(set.clone()), set);
+        // The recording was cut off.
+        std::fs::remove_file(set.join("recording.complete")).unwrap();
+        let partial = segment.with_extension("pcapng.partial");
+        std::fs::rename(&segment, &partial).unwrap();
+        let pending = canexus_core::recording::bus_events::PENDING;
+        std::fs::write(set.join(pending), "").unwrap();
+        assert_eq!(whole_recording(partial.clone()), set);
+        // Other files, and a segment that was copied out of its recording.
+        let other = set.join("other.pcapng");
+        let copy = dir.path().join(segment.file_name().unwrap());
+        for path in [&other, &copy] {
+            std::fs::copy(&partial, path).unwrap();
+            assert_eq!(whole_recording(path.clone()), *path);
         }
     }
 

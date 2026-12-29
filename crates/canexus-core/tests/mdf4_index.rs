@@ -17,6 +17,7 @@ use canexus_core::{
         mdf4::index::{load_or_build, IndexConfig, IndexError, IndexOrigin, RunIndex},
         reader::CancelToken,
         replay::{FrameSource, ReplayEngine, Speed},
+        segments::SegmentIssue,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
@@ -203,6 +204,89 @@ fn sparse_ordinal_and_time_seek_across_mixed_records_and_segments() {
     assert_eq!(first.seek_ordinal(10_001), Err(IndexError::InvalidSeek));
     first.seek_ordinal(1).unwrap();
     verify(&first.read_next().unwrap().unwrap().frame.observed, 1, 100);
+}
+
+#[test]
+fn an_interrupted_run_is_read_as_far_as_it_was_written() {
+    let temp = TempDir::new();
+    let directory = temp.0.join("run");
+    let time = |n: u64| n / 3 + 100;
+    fixture(&directory, &[40, 60], time);
+    let cancel = CancelToken::new();
+    let build = |directory: &Path| RunIndex::build_unfinished(directory, config(), &cancel);
+    assert!(build(&directory).is_err(), "it is complete");
+    fs::remove_file(directory.join("mdf4-recording.complete")).unwrap();
+    assert!(RunIndex::build(&directory, config(), &cancel).is_err());
+    assert_eq!(
+        build(&directory).unwrap().issues(),
+        [SegmentIssue::MissingMarker]
+    );
+
+    // The third segment was being written, and its last record is torn.
+    let partial = |number: u64| directory.join(format!("segment-{number:020}.mf4.partial"));
+    let mut writer = Mdf4Writer::new(
+        File::create(partial(3)).unwrap(),
+        &Mdf4WriterOptions {
+            origin: TimeOrigin::Raw,
+            time: Mdf4TimeEncoding::Uint64Nanoseconds,
+            buffer_bytes: 1,
+        },
+    )
+    .unwrap();
+    for ordinal in 100..150 {
+        writer.write_frame(&event(ordinal, time(ordinal))).unwrap();
+    }
+    drop(writer);
+    let written = fs::read(partial(3)).unwrap();
+    fs::write(partial(3), &written[..written.len() - 1]).unwrap();
+    // A segment that had both names when the process ended.
+    fs::copy(segment_path(&directory, 2), partial(2)).unwrap();
+
+    let index = std::sync::Arc::new(build(&directory).unwrap());
+    assert_eq!(index.frames(), 149);
+    assert!(index.ordered());
+    assert_eq!(
+        index.issues(),
+        [
+            SegmentIssue::MissingMarker,
+            SegmentIssue::UnfinishedSegment { number: 3 },
+            SegmentIssue::TruncatedSegment { number: 3 },
+        ]
+    );
+    assert!(index.save(&temp.0.join("run.cnxmfi"), &cancel).is_err());
+    let mut reader = index.cursor(cancel.clone());
+    for ordinal in 0..149 {
+        let frame = reader.read_next().unwrap().unwrap().frame;
+        verify(&frame.observed, ordinal, time(ordinal));
+    }
+    assert!(reader.read_next().unwrap().is_none());
+    reader.seek_time(time(144)).unwrap();
+    let frame = reader.read_next().unwrap().unwrap().frame;
+    verify(&frame.observed, 144, time(144));
+    // The recorder goes on writing.
+    fs::write(partial(3), &written).unwrap();
+    let mut reader = index.cursor(cancel.clone());
+    assert_eq!(reader.seek_ordinal(120), Err(IndexError::Stale));
+
+    // Finalized, but not renamed.
+    fs::copy(segment_path(&directory, 1), partial(3)).unwrap();
+    assert_eq!(build(&directory).unwrap().frames(), 140);
+    // Without a frame, and behind a gap.
+    fs::write(partial(3), b"").unwrap();
+    let index = build(&directory).unwrap();
+    assert_eq!(index.frames(), 100);
+    assert_eq!(
+        index.issues()[1..],
+        [SegmentIssue::PendingSegment { number: 3 }]
+    );
+    fs::remove_file(partial(3)).unwrap();
+    fs::copy(segment_path(&directory, 2), segment_path(&directory, 5)).unwrap();
+    let index = build(&directory).unwrap();
+    assert_eq!(index.frames(), 100);
+    assert_eq!(
+        index.issues()[1..],
+        [SegmentIssue::MissingSegments { first: 3, last: 5 }]
+    );
 }
 
 #[test]

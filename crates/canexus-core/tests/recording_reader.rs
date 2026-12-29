@@ -713,6 +713,57 @@ fn incomplete_sets_report_issues_and_stale_indexes_are_rejected() {
 }
 
 #[test]
+fn unfinished_segments_are_read_only_on_request_and_without_a_marker() {
+    let temp = TempDir::new();
+    let directory = record_segments(&temp.0, 40);
+    let set = SegmentSet::open(&directory).unwrap();
+    let last = set.segments().last().unwrap().clone();
+    let partial = |number: u64| directory.join(format!("segment-{number:020}.pcapng.partial"));
+    fs::rename(&last.path, partial(last.number)).unwrap();
+    // One that was sealed as well, and one without a frame.
+    fs::copy(&set.segments()[0].path, partial(1)).unwrap();
+    fs::write(partial(last.number + 1), b"").unwrap();
+
+    let marked = SegmentSet::open_unfinished(&directory).unwrap();
+    assert_eq!(marked.segments().len(), set.segments().len() - 1);
+    assert_eq!(marked.pending().len(), 3);
+
+    fs::remove_file(directory.join("recording.complete")).unwrap();
+    let sealed = SegmentSet::open(&directory).unwrap();
+    assert_eq!(sealed.segments().len(), set.segments().len() - 1);
+    // The process ended within a write.
+    let bytes = fs::read(partial(last.number)).unwrap();
+    fs::write(partial(last.number), &bytes[..bytes.len() - 5]).unwrap();
+    let unfinished = SegmentSet::open_unfinished(&directory).unwrap();
+    assert_eq!(unfinished.segments().len(), set.segments().len());
+    assert_eq!(
+        unfinished.issues(),
+        [
+            SegmentIssue::UnfinishedSegment {
+                number: last.number
+            },
+            SegmentIssue::MissingMarker,
+            SegmentIssue::PendingSegment { number: 1 },
+            SegmentIssue::PendingSegment {
+                number: last.number + 1
+            },
+        ]
+    );
+    let config = IndexConfig::default();
+    let limits = ReaderLimits::default();
+    let index = unfinished
+        .build_index(config, limits, &CancelToken::new())
+        .unwrap();
+    assert_eq!(index.truncated, [last.number]);
+    let mut reader = SegmentReader::new(&unfinished, index, limits).unwrap();
+    let mut decoded = Vec::new();
+    while let Ok(Some(frame)) = reader.next_frame() {
+        decoded.push(frame.observed);
+    }
+    assert_eq!(decoded, frames(40)[..39]);
+}
+
+#[test]
 fn trailing_missing_segment_and_bad_marker() {
     let temp = TempDir::new();
     let directory = record_segments(&temp.0, 40);

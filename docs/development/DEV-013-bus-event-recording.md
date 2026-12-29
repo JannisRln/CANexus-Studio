@@ -4,6 +4,8 @@ PCAPNG and MDF4 data-frame files remain native standard files. Desktop runs addi
 
 The completion marker binds the companion count (PCAPNG v2, MDF4 v3 with provenance, v4 without provenance). Older recording markers remain readable. A missing, pending, nonregular, malformed-length or count-mismatched companion prevents successful completeness verification. The streaming core reader validates each record and retains exact original clock metadata. A bounded queue is charged to the recorder budget; input rejection, upstream bus-event loss, or failed sealing prevents a completion marker. Data-only ID/format/direction filters do not hide controller state; source/channel selection still applies.
 
+The worker writes to the file whenever its queue is empty. So the pending companion of an interrupted recording holds what was seen until then; a record that is cut off at its end is left out. The desktop shows these events when such a PCAPNG recording opens (2026-12-29).
+
 During recorder startup a bounded bus-event queue is fenced with the frame hand-off. Trigger prehistory includes comparable bus-event timestamps; missing bus-event history or incomparable domains conservatively fence completion. The hardware capture worker submits its typed observations before pushing to the independent RAM bus-event ring. This does not claim standardized bus-event encoding inside external PCAPNG/MDF4 data files or synchronized replay of the separate bus-event stream in the desktop. Hardware qualification requires the real adapter and a controlled CAN test bench.
 
 ## Integrity continuation — 2026-12-12

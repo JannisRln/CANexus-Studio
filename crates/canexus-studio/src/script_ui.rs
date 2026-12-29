@@ -3178,7 +3178,9 @@ canexus.run()
             &frames,
             |set| {
                 let context = crate::recording_fixtures::xcp_context(0);
-                canexus_core::measurement::xcp_replay::append_context(set, &context).unwrap();
+                canexus_core::measurement::xcp_replay::ContextLog::new(set)
+                    .sync(&[std::sync::Arc::new(context)])
+                    .unwrap();
             },
         );
         rig.play("ready");
