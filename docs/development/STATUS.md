@@ -151,6 +151,15 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-025 — Filter groups as files, ADR-015 stage 5, first part (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner decision: filter groups stay separate for each Trace, a file can be copied to another one); branch `claude/friendly-brahmagupta-b227f5`; base `73a08a44`. Owned scope: `canexus-project` (`widget_objects.rs`, `page_storage.rs`, `widget_payload.rs`, `contract.rs`, `merge_test.rs`), Studio `trace_filter_files.rs`, `trace_filter_groups.rs`, `trace_filter_ui.rs`, `project_pages/contracts.rs`. REQ-TRACE-060, REQ-GIT-012, REQ-GIT-016, REQ-GIT-017, REQ-GIT-020, DEV-DEC-140.
+- Implemented: one file for each filter group in the folder of its Trace, with an optional channel; Copy and Paste between Traces; which groups are on is personal; missing and unreadable files are named in the Trace ([format](DEV-029-modular-page-storage.md#objects-of-a-widget-2026-12-29)). The storage of objects is not limited to filters.
+- Corrected: two people who added a rule to different groups could merge without a conflict into a Trace that did not open.
+- Tests: files of their own, a copied file, a folder without its widget, two sessions, an interrupted save and conflict markers; reading, naming, channel change and paste of groups; pairs of filter changes merged with Git in the test of the built-in widgets.
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3639 passed, 0 failed, 83 ignored. X11 workflow of the Trace filters passed with a debug build. The workflows for a new project (step with larger text) and for Trace preferences (time limit with a debug build) failed in this container, in the same way with `main` at `73a08a44` without this change, whose CI passed; CI decides. Tried in the running app (Xvfb, demo project): a file written by hand, on and off without a change in `git status`, Copy and Paste into another Trace, another channel, save, a copied file, a deleted file of a group that is on, an unreadable file.
+- Remaining: contract in the plugin SDK, layout profiles, merge driver and project check. Drag and drop of rules and native Windows by hand.
+
 ## DEV-029 / DEV-025 — Pages adapt to screen and text size, ADR-015 stage 4 (2026-12-28)
 
 - In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `babbb018`; PR #642, merged as `881a2e01`; all Windows/Linux jobs passed on the PR and on main. Owned scope: Studio `area_fit.rs`, `craft_next_host.rs`, `craft_next_transfer.rs`, text size in `design_system.rs` and `shell_preferences.rs`, smallest sizes in `project_pages.rs`. REQ-GIT-019, DEV-DEC-131.

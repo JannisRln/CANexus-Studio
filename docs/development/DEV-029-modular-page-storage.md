@@ -85,7 +85,7 @@ Tests: `page_storage_tests.rs` (200 random layouts saved and opened, 300 random 
 
 ## Objects of a widget (2026-12-29)
 
-[ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 5; REQ-GIT-012, REQ-GIT-017, REQ-GIT-020, DEV-DEC-139. Used by the filter groups of a Trace; other widgets and plugins can use the same form.
+[ADR-015](../requirements/30-adr-015-versionable-projects.md), stage 5; REQ-GIT-012, REQ-GIT-017, REQ-GIT-020, DEV-DEC-140. Used by the filter groups of a Trace; other widgets and plugins can use the same form.
 
 ```text
 canexus/pages/<page>/<widget file>/<collection>/<name>.toml

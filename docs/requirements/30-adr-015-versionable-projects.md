@@ -190,7 +190,7 @@ Approved by the owner together with this ADR. The first line applies since stage
 | ADR-014, REQ-GIT-001, REQ-GIT-002, REQ-PROJ-011 | A page is a folder with one file per widget; the dock topology is stored as places |
 | REQ-PROJ-005, REQ-GIT-009, REQ-GIT-013 | Personal view and pages may be stored in the project folder if Git ignores them |
 | REQ-UX-023 | The default layout has its own save action; personal layout is no unsaved change |
-| REQ-TRACE-060 | A filter group is a file of its Trace, with an optional channel; which groups are on is personal (stage 5, [DEV-DEC-139](../development/DECISIONS.md)) |
+| REQ-TRACE-060 | A filter group is a file of its Trace, with an optional channel; which groups are on is personal (stage 5, [DEV-DEC-140](../development/DECISIONS.md)) |
 | REQ-TRACE-068 | Column widths, sorting and active filters are personal with a project default |
 | REQ-PLG-013 | State serialization follows the contract above |
 
