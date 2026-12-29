@@ -3,7 +3,7 @@
 //! Only visible cells are drawn, so large arrays stay fast. The grid is one
 //! focusable control; it changes new values only and never writes.
 
-use canexus_core::xcp::scalar::{RawValue, ScalarType};
+use canexus_core::xcp::scalar::RawValue;
 use canexus_studio::design_system::{
     components::{self as ds},
     theme_for, TypographyRole,
@@ -13,6 +13,7 @@ use eframe::egui;
 use super::super::blocks::{self, Block, ElementLimits};
 use super::{
     axes::{self, Axis},
+    numbers::Numbers,
     values,
 };
 
@@ -136,6 +137,8 @@ impl Marked {
 struct Editor {
     index: u32,
     text: String,
+    /// What the text means, also if the unit changes meanwhile.
+    numbers: Numbers,
     /// Different for each edit, so the text cursor starts at the end.
     id: egui::Id,
     /// The field has been shown with focus.
@@ -156,10 +159,9 @@ pub(super) struct Grid {
 pub(super) struct Content<'a> {
     pub(super) shape: Shape,
     pub(super) dimensions: &'a [u32],
-    pub(super) kind: ScalarType,
     pub(super) name: &'a str,
     pub(super) writable: bool,
-    pub(super) hex: bool,
+    pub(super) numbers: &'a Numbers,
     pub(super) heat: bool,
     pub(super) limits: &'a ElementLimits,
     /// Values of the chosen parameter set.
@@ -178,6 +180,12 @@ impl Content<'_> {
             .filter_map(|(axis, at)| axis?.describe(at))
             .collect();
         (!points.is_empty()).then(|| points.join(", "))
+    }
+
+    /// Why the limits forbid a value, in the shown unit.
+    pub(super) fn refusal(&self, index: u32, value: RawValue) -> Option<String> {
+        self.limits
+            .problem_in(index, value, self.numbers.conversion())
     }
 
     fn row_header(&self, row: u32) -> String {
@@ -210,7 +218,7 @@ impl Grid {
             .layout_no_wrap("0".into(), font.clone(), egui::Color32::WHITE)
             .size()
             .x;
-        let characters = values::width(content.kind, content.hex);
+        let characters = content.numbers.width();
         let header = content
             .rows
             .map_or(0, Axis::width)
@@ -275,7 +283,10 @@ impl Grid {
         let tokens = theme_for(ui.visuals());
         let font = TypographyRole::MonoMd.font();
         let focused = response.has_focus() || self.editor.is_some();
-        let range = content.heat.then(|| values::range(block)).flatten();
+        let range = content
+            .heat
+            .then(|| values::range(block, content.numbers))
+            .flatten();
         let grid_line = egui::Stroke::new(1.0, tokens.outline_variant);
         for row in rows.clone() {
             for column in columns.clone() {
@@ -288,7 +299,7 @@ impl Grid {
                 }
                 let draft = block.drafts.get(&index).copied();
                 let shown = draft.or_else(|| block.value(index));
-                let refused = draft.and_then(|value| content.limits.problem(index, value));
+                let refused = draft.and_then(|value| content.refusal(index, value));
                 let failed = block
                     .results
                     .get(&index)
@@ -297,7 +308,7 @@ impl Grid {
                 let mut ink = tokens.on_surface;
                 let mut fill = shown
                     .zip(range)
-                    .and_then(|(value, range)| values::share(value, range))
+                    .and_then(|(value, range)| values::share(content.numbers.number(value)?, range))
                     .map(|share| super::heat(&tokens, share));
                 if draft.is_some() {
                     (fill, ink) = if refused.is_some() {
@@ -347,7 +358,7 @@ impl Grid {
                 }
                 let text = shown.map_or_else(
                     || "–".to_owned(),
-                    |value| values::fitted(value, content.kind, content.hex, metrics.characters),
+                    |value| content.numbers.fitted(value, metrics.characters),
                 );
                 painter.text(
                     rect.right_center() - egui::vec2(8.0, 0.0),
@@ -359,11 +370,12 @@ impl Grid {
                 // One readable element per visible cell for assistive tools.
                 let cell = ui.interact(rect, id.with(index), egui::Sense::hover());
                 cell.widget_info(|| {
+                    let text = |value| content.numbers.with_unit(value);
                     let mut name = format!(
                         "{}{}: {}",
                         content.name,
                         blocks::subscript(index, content.dimensions),
-                        shown.map_or_else(|| "not read".to_owned(), |value| value.to_string()),
+                        shown.map_or_else(|| "not read".to_owned(), text),
                     );
                     if let Some(at) = content.at_axes(index) {
                         name.push_str(&format!(" at {at}"));
@@ -378,7 +390,7 @@ impl Grid {
                         name.push_str(", last write failed");
                     }
                     if let Some(stored) = stored {
-                        name.push_str(&format!(", the set has {stored}"));
+                        name.push_str(&format!(", the set has {}", text(stored)));
                     }
                     if selected {
                         name.push_str(", selected");
@@ -386,7 +398,7 @@ impl Grid {
                     egui::WidgetInfo::labeled(egui::Role::Label, true, name)
                 });
                 if let Some(stored) = stored {
-                    let text = |value| values::text(value, content.kind, content.hex);
+                    let text = |value| content.numbers.with_unit(value);
                     let ecu = block.value(index).map_or_else(String::new, text);
                     cell.on_hover_text(format!("Set: {}\nECU: {ecu}", text(stored)));
                 }
@@ -638,11 +650,12 @@ impl Grid {
         for event in events {
             match event {
                 Event::Copy | Event::Cut => {
-                    ui.ctx().copy_text(values::copy(block, shape, self.marked));
+                    ui.ctx()
+                        .copy_text(values::copy(block, content.numbers, shape, self.marked));
                 }
                 Event::Paste(text) => {
                     if self.may_edit(content) {
-                        let pasted = values::paste(content.kind, &text, shape, self.marked);
+                        let pasted = values::paste(content.numbers, &text, shape, self.marked);
                         self.apply(block, pasted);
                     }
                 }
@@ -774,7 +787,7 @@ impl Grid {
         let text = typed.unwrap_or_else(|| {
             block
                 .shown(index)
-                .map(|value| values::text(value, content.kind, content.hex))
+                .map(|value| content.numbers.exact(value))
                 .unwrap_or_default()
         });
         self.marked = Marked::cell(index);
@@ -782,6 +795,7 @@ impl Grid {
         self.editor = Some(Editor {
             index,
             text,
+            numbers: content.numbers.clone(),
             id,
             shown: false,
         });
@@ -805,7 +819,7 @@ impl Grid {
             ui.memory_mut(|memory| memory.request_focus(editor.id));
             editor.shown = true;
         }
-        let parsed = content.kind.parse(&editor.text);
+        let parsed = editor.numbers.parse(&editor.text);
         let response = ui
             .scope(|ui| {
                 if parsed.is_err() && !editor.text.trim().is_empty() {
@@ -849,13 +863,12 @@ impl Grid {
             // An empty field takes the new value back.
             block.edit([(editor.index, None)]);
         } else {
-            match content.kind.parse(&editor.text) {
+            match editor.numbers.parse(&editor.text) {
                 Ok(value) => block.edit([(editor.index, Some(value))]),
-                Err(error) => {
+                Err(reason) => {
                     self.notice = Some(format!(
-                        "{} was not taken over: {}",
-                        editor.text.trim(),
-                        values::parse_problem(error, content.kind)
+                        "{} was not taken over: {reason}",
+                        editor.text.trim()
                     ));
                     if enter || tab {
                         // Stay in the cell to correct it.
@@ -913,6 +926,7 @@ mod tests {
         ctx: egui::Context,
         grid: Grid,
         block: Block,
+        numbers: Numbers,
         writable: bool,
         copied: Option<String>,
     }
@@ -923,6 +937,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 grid: Grid::default(),
                 block: block(Some(prepared(MAP)), (0..48).map(RawValue::Signed).collect()),
+                numbers: Numbers::stored(prepared(MAP).kind(), false),
                 writable: true,
                 copied: None,
             };
@@ -939,10 +954,9 @@ mod tests {
             let content = Content {
                 shape: Shape::new(info.len(), info.dimensions(), false, 0),
                 dimensions: info.dimensions(),
-                kind: info.kind(),
+                numbers: &self.numbers,
                 name: MAP,
                 writable: self.writable,
-                hex: false,
                 heat: true,
                 limits: &limits,
                 reference: None,
@@ -1072,6 +1086,32 @@ mod tests {
         assert!(f.block.drafts.is_empty());
         f.press(Key::Z, Modifiers::COMMAND);
         assert_eq!(f.block.drafts.len(), 2);
+    }
+
+    #[test]
+    fn a_map_with_a_unit_is_edited_and_copied_in_it() {
+        crate::project_pages::xcp::limits::set_for_test(
+            "[metadata.cal_ignition_map_ddeg]\nfactor = 0.1\nunit = \"°\"\n",
+            "ecu",
+        );
+        let mut f = Fixture::new();
+        f.numbers = Numbers::of(Some("ecu"), MAP, prepared(MAP).kind(), false, false);
+        assert!(f.numbers.conversion().is_some());
+        f.frame(Modifiers::NONE, vec![Event::Text("12.34".into())]);
+        f.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(f.draft(0), Some(123), "the nearest stored value");
+        // An unchanged text changes nothing.
+        f.press(Key::F2, Modifiers::NONE);
+        assert_eq!(f.grid.editor.as_ref().unwrap().text, "0.8");
+        f.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(f.block.drafts.len(), 1);
+        f.press(Key::Home, Modifiers::COMMAND);
+        f.press(Key::ArrowRight, Modifiers::SHIFT);
+        f.frame(Modifiers::COMMAND, vec![Event::Copy]);
+        assert_eq!(f.copied.as_deref(), Some("12.3\t0.1"));
+        f.press(Key::ArrowDown, Modifiers::NONE);
+        f.frame(Modifiers::COMMAND, vec![Event::Paste("1.5\t-2".into())]);
+        assert_eq!((f.draft(8), f.draft(9)), (Some(15), Some(-20)));
     }
 
     #[test]

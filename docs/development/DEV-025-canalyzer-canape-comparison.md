@@ -39,7 +39,7 @@ column was checked in the code or in the running demo project.
 
 ## Largest remaining gaps, in suggested order
 
-1. Texts from A2L tables, and physical values outside the Calibration Table
+1. Texts from A2L tables, and physical values in the plots and value displays
    (REQ-CAL-011).
 2. Curve and map editor (REQ-CAL-003, REQ-CAL-004, REQ-CAL-009).
 

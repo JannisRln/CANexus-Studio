@@ -96,6 +96,18 @@ impl ConversionTable {
         result
     }
 
+    /// Whether an element or member inside `path` has a conversion of its own.
+    #[must_use]
+    pub fn inside(&self, ecu: &str, path: &str) -> bool {
+        let prefix = format!("{path}[");
+        self.0.get(ecu).is_some_and(|paths| {
+            paths
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&prefix))
+        })
+    }
+
     /// Conversion that applies to `path`: its own or that of the array it is
     /// in.
     #[must_use]
@@ -209,6 +221,9 @@ mod tests {
         assert_eq!(whole.to_physical(100.0), 10.0);
         let own = of("map[3][1]").unwrap().unwrap();
         assert!(own.is_identity() && own.unit == "K");
+        // The limits of an element are no conversion.
+        assert!(table.inside("motor", "map") && !table.inside("motor", "map[2]"));
+        assert!(!table.inside("motor", "zero"));
         assert_eq!(of("zero"), Some(Err(Unreadable)));
         assert_eq!(of("text"), Some(Err(Unreadable)));
         assert_eq!(of("limit"), None);

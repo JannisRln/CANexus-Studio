@@ -110,6 +110,7 @@ const XCP_ARRAY: &[Setting<'static>] = &[
     Setting::project("live", Shape::Value, "Periodic reading"),
     Setting::personal("columns", "Values per row"),
     Setting::personal("hex", "Number format"),
+    Setting::personal("stored", "Number format"),
     Setting::personal("heat", "Cell colors"),
     Setting::personal("chart", "Chart"),
 ];

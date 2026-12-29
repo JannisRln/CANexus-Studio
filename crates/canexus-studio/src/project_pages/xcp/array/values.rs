@@ -4,7 +4,10 @@
 use canexus_core::xcp::scalar::{ParseError, RawValue, ScalarType};
 
 use super::super::blocks::Block;
-use super::grid::{Marked, Shape};
+use super::{
+    grid::{Marked, Shape},
+    numbers::Numbers,
+};
 
 /// Change of all selected values at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub(super) fn parse_problem(error: ParseError, kind: ScalarType) -> String {
     }
 }
 
-fn number(value: RawValue) -> f64 {
+pub(super) fn number(value: RawValue) -> f64 {
     match value {
         RawValue::Unsigned(value) => value as f64,
         RawValue::Signed(value) => value as f64,
@@ -150,10 +153,10 @@ pub(super) fn fitted(value: RawValue, kind: ScalarType, hex: bool, width: usize)
 }
 
 /// Smallest and largest shown value.
-pub(super) fn range(block: &Block) -> Option<(f64, f64)> {
+pub(super) fn range(block: &Block, numbers: &Numbers) -> Option<(f64, f64)> {
     let values = block.values.as_ref()?;
     (0..values.len() as u32)
-        .filter_map(|index| finite(block.shown(index)?))
+        .filter_map(|index| numbers.number(block.shown(index)?))
         .fold(None, |range, value| {
             let (min, max) = range.unwrap_or((value, value));
             Some((min.min(value), max.max(value)))
@@ -161,15 +164,14 @@ pub(super) fn range(block: &Block) -> Option<(f64, f64)> {
 }
 
 /// Position of a value in the range, 0 to 1; none if all values are equal.
-pub(super) fn share(value: RawValue, (min, max): (f64, f64)) -> Option<f32> {
-    let value = finite(value)?;
+pub(super) fn share(value: f64, (min, max): (f64, f64)) -> Option<f32> {
     // Halved, because the range of two large values may not be finite.
     let span = max / 2.0 - min / 2.0;
     (span > 0.0).then(|| (((value / 2.0 - min / 2.0) / span) as f32).clamp(0.0, 1.0))
 }
 
 /// The selected values as tab-separated text, new values included.
-pub(super) fn copy(block: &Block, shape: Shape, marked: Marked) -> String {
+pub(super) fn copy(block: &Block, numbers: &Numbers, shape: Shape, marked: Marked) -> String {
     let (rows, columns) = marked.bounds(shape);
     (rows[0]..=rows[1])
         .map(|row| {
@@ -178,7 +180,7 @@ pub(super) fn copy(block: &Block, shape: Shape, marked: Marked) -> String {
                 .map(|index| {
                     block
                         .shown(index)
-                        .map(|value| value.to_string())
+                        .map(|value| numbers.exact(value))
                         .unwrap_or_default()
                 })
                 .collect::<Vec<_>>()
@@ -191,7 +193,7 @@ pub(super) fn copy(block: &Block, shape: Shape, marked: Marked) -> String {
 /// New values from tab-separated text, starting at the first selected cell.
 /// A single value fills the selection. One unusable cell refuses all.
 pub(super) fn paste(
-    kind: ScalarType,
+    numbers: &Numbers,
     text: &str,
     shape: Shape,
     marked: Marked,
@@ -209,13 +211,13 @@ pub(super) fn paste(
             if cells > shape.len {
                 return Err("The pasted text has more values than the array".into());
             }
-            values.push(kind.parse(cell).map_err(|error| {
+            values.push(numbers.parse(cell).map_err(|reason| {
                 format!(
                     "Nothing pasted: row {}, column {} ({}): {}",
                     row + 1,
                     column + 1,
                     cell.trim().chars().take(24).collect::<String>(),
-                    parse_problem(error, kind)
+                    reason
                 )
             })?);
         }
@@ -250,6 +252,10 @@ mod tests {
 
     const U16: ScalarType = ScalarType::Unsigned(Width::Two);
     const I16: ScalarType = ScalarType::Signed(Width::Two);
+
+    fn u16() -> Numbers {
+        Numbers::stored(U16, false)
+    }
 
     fn float(value: f32) -> RawValue {
         RawValue::Float32Bits(value.to_bits())
@@ -319,14 +325,17 @@ mod tests {
         let at = |index| Marked::cell(index);
         let u = RawValue::Unsigned;
         assert_eq!(
-            paste(U16, "1\t2\r\n3\t4\r\n", shape, at(1)),
+            paste(&u16(), "1\t2\r\n3\t4\r\n", shape, at(1)),
             Ok(vec![(1, u(1)), (2, u(2)), (4, u(3)), (5, u(4))])
         );
-        assert!(paste(U16, "1\t2\n3\t4", shape, at(2)).is_err());
-        assert!(paste(U16, "1\t2\t3\n4\t5\t6\n7", shape, at(0)).is_err());
-        let error = paste(U16, "1\t2,5", shape, at(0)).unwrap_err();
+        assert!(paste(&u16(), "1\t2\n3\t4", shape, at(2)).is_err());
+        assert!(paste(&u16(), "1\t2\t3\n4\t5\t6\n7", shape, at(0)).is_err());
+        let error = paste(&u16(), "1\t2,5", shape, at(0)).unwrap_err();
         assert!(error.contains("row 1, column 2"), "{error}");
-        assert_eq!(paste(U16, "7", shape, Marked::all(shape)).unwrap().len(), 6);
+        assert_eq!(
+            paste(&u16(), "7", shape, Marked::all(shape)).unwrap().len(),
+            6
+        );
     }
 
     #[test]
@@ -334,8 +343,9 @@ mod tests {
         let shape = Shape::new(4, &[2, 2], false, 0);
         let values = vec![float(0.1), float(-1.5), float(3e20), float(7.0)];
         let block = super::super::super::blocks::tests::block(None, values.clone());
-        let text = copy(&block, shape, Marked::all(shape));
-        let back = paste(ScalarType::Float32, &text, shape, Marked::cell(0)).unwrap();
+        let numbers = Numbers::stored(ScalarType::Float32, false);
+        let text = copy(&block, &numbers, shape, Marked::all(shape));
+        let back = paste(&numbers, &text, shape, Marked::cell(0)).unwrap();
         assert_eq!(back.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), values);
     }
 }

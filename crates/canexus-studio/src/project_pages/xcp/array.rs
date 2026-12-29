@@ -8,6 +8,7 @@
 mod axes;
 mod from_a2l;
 mod grid;
+mod numbers;
 mod sets;
 mod values;
 
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     blocks::{self, Block, ElementLimits},
-    calibration::state_text,
+    calibration::{state_text, state_text_as},
     limits,
     measure::ShownArray,
     parameter_sets::Cells,
@@ -51,6 +52,7 @@ use crate::{
 use axes::Axis;
 use from_a2l::{Outcome, Transfer};
 use grid::{Content, Grid, Shape};
+use numbers::Numbers;
 use values::Operation;
 
 /// A wider chart only flattens the curve.
@@ -79,6 +81,9 @@ struct Settings {
     columns: u32,
     #[serde(skip_serializing_if = "is_default")]
     hex: bool,
+    /// Show stored values, although the project has a conversion.
+    #[serde(skip_serializing_if = "is_default")]
+    stored: bool,
     /// Color cells by their value.
     #[serde(skip_serializing_if = "is_default")]
     heat: bool,
@@ -113,6 +118,13 @@ struct Runtime {
     /// Axes that are looked up in the A2L file, and the last result.
     transfer: Option<Transfer>,
     transferred: Option<(StatusKind, String)>,
+}
+
+/// What the firmware and the project say about the array.
+struct Ready {
+    info: PreparedBlock,
+    limits: ElementLimits,
+    numbers: Numbers,
 }
 
 /// What an array is chosen for.
@@ -249,13 +261,27 @@ impl ArrayView {
                 });
                 Chooser::new(ui, current, Some(ecu))
             });
+        let label = key.label();
+        let (stored, hex) = (self.settings.stored, self.settings.hex);
+        let ready = info.clone().zip(element_limits).map(|(info, limits)| {
+            let numbers = if info.raw() {
+                Numbers::stored(info.kind(), true)
+            } else {
+                Numbers::of(key.ecu.as_deref(), &label, info.kind(), stored, hex)
+            };
+            Ready {
+                info,
+                limits,
+                numbers,
+            }
+        });
         self.toolbar(
             ui,
             project,
             runtime,
             key,
             block,
-            info.as_ref().zip(element_limits.as_ref()),
+            ready.as_ref(),
             chooser.as_mut(),
         );
         let chosen = chooser.as_ref().and_then(Chooser::chosen);
@@ -263,14 +289,17 @@ impl ArrayView {
             chooser.finish(ui);
             sets::problem(ui);
         }
-        let (Some(info), Some(element_limits)) = (info, element_limits) else {
+        let Some(Ready {
+            info,
+            limits,
+            numbers,
+        }) = ready
+        else {
             unavailable(ui, key, block);
             return;
         };
         let reference = chosen.map(|set| runtime.lookup.cells(&set, key, &info));
-        let raw = info.raw();
         let shape = self.shape(&info);
-        let name = key.label();
         let read_axes = std::mem::take(&mut runtime.read_axes);
         let [columns, rows] = {
             let [columns, rows] = axis_lengths(shape, info.dimensions());
@@ -283,12 +312,11 @@ impl ArrayView {
         let content = Content {
             shape,
             dimensions: info.dimensions(),
-            kind: info.kind(),
-            name: &name,
+            numbers: &numbers,
+            name: &label,
             writable: info.write().is_ok(),
-            hex: self.settings.hex || raw,
             heat: self.settings.heat,
-            limits: &element_limits,
+            limits: &limits,
             reference: reference.as_deref(),
             columns: columns.as_ref(),
             rows: rows.as_ref(),
@@ -367,13 +395,25 @@ impl ArrayView {
             });
             return;
         }
+        let path = key.label();
+        let unit = key
+            .ecu
+            .as_deref()
+            .is_some_and(|ecu| limits::conversion_of_path(ecu, &path).is_some());
         // Not as wide as the menu.
         let button = ui
-            .horizontal(|ui| ds::button(ui, ButtonKind::Secondary, "From A2L", !empty.is_empty()))
+            .horizontal(|ui| {
+                ds::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "From A2L",
+                    !(empty.is_empty() && unit),
+                )
+            })
             .inner;
         if button
-            .on_hover_text("Take the axes and their units from the A2L file of the ECU")
-            .on_disabled_hover_text("All axes are set")
+            .on_hover_text("Take missing axes and the units of the axes and values from the A2L file of the ECU")
+            .on_disabled_hover_text("The axes and the unit of the values are set")
             .clicked()
         {
             runtime.transferred = None;
@@ -408,7 +448,7 @@ impl ArrayView {
         runtime: &mut Runtime,
         key: &Selection,
         block: &mut Block,
-        ready: Option<(&PreparedBlock, &ElementLimits)>,
+        ready: Option<&Ready>,
         chooser: Option<&mut Chooser>,
     ) {
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
@@ -442,9 +482,9 @@ impl ArrayView {
                 // Another try after a failed read.
                 block.problem = None;
             }
-            if let Some((info, element_limits)) = ready.filter(|(info, _)| info.write().is_ok()) {
+            if let Some(ready) = ready.filter(|ready| ready.info.write().is_ok()) {
                 ui.separator();
-                write_controls(ui, block, element_limits, offline);
+                write_controls(ui, block, &ready.limits, offline);
                 for (redo, icon, label) in [
                     (false, ToolbarIcon::Reset, "Undo"),
                     (true, ToolbarIcon::Refresh, "Redo"),
@@ -460,7 +500,7 @@ impl ArrayView {
                     }
                 }
                 ui.separator();
-                let whole = element_limits.whole;
+                let whole = ready.limits.whole;
                 let caption = if whole.is_some() {
                     "Limits set"
                 } else {
@@ -468,13 +508,13 @@ impl ArrayView {
                 };
                 ds::form_menu(ui, caption, |ui| {
                     // Fields keep their frame inside the menu.
-                    design_system::native_scope(ui, |ui| limit_menu(ui, key, info, whole));
+                    design_system::native_scope(ui, |ui| limit_menu(ui, key, ready, whole));
                 });
             }
             if let Some(chooser) = chooser {
                 chooser.menu(ui);
             }
-            if let Some((info, _)) = ready.filter(|(info, _)| !info.raw()) {
+            if let Some(info) = ready.map(|ready| &ready.info).filter(|info| !info.raw()) {
                 let used = [&self.settings.column_axis, &self.settings.row_axis]
                     .iter()
                     .any(|axis| axis.is_some());
@@ -489,7 +529,7 @@ impl ArrayView {
                 });
             }
             ds::form_menu(ui, "View", |ui| {
-                design_system::native_scope(ui, |ui| self.view_menu(ui, ready.map(|r| r.0)));
+                design_system::native_scope(ui, |ui| self.view_menu(ui, ready));
             });
         });
     }
@@ -559,13 +599,24 @@ impl ArrayView {
         chosen
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui, info: Option<&PreparedBlock>) {
+    fn view_menu(&mut self, ui: &mut egui::Ui, ready: Option<&Ready>) {
         ui.set_min_width(220.0);
         let settings = &mut self.settings;
+        let info = ready.map(|ready| &ready.info);
         let integer = info.is_none_or(|info| info.kind().integer_range().is_some() && !info.raw());
         ui.add_enabled_ui(integer, |ui| {
             ds::checkbox(ui, &mut settings.hex, "Hexadecimal");
         });
+        if ready.is_some_and(|ready| ready.numbers.convertible()) {
+            // Hexadecimal numbers are always the stored ones.
+            let hex = settings.hex;
+            ui.add_enabled_ui(!hex, |ui| {
+                let mut stored = settings.stored || hex;
+                if ds::checkbox(ui, &mut stored, "Stored values").changed() {
+                    settings.stored = stored;
+                }
+            });
+        }
         ds::checkbox(ui, &mut settings.heat, "Color cells by value");
         ds::checkbox(ui, &mut settings.chart, "Chart of the selected row");
         ui.separator();
@@ -637,19 +688,22 @@ fn write_controls(ui: &mut egui::Ui, block: &mut Block, limits: &ElementLimits, 
 fn limit_menu(
     ui: &mut egui::Ui,
     key: &Selection,
-    info: &PreparedBlock,
+    ready: &Ready,
     whole: Option<Result<Limits, canexus_project::xcp_limits::Unreadable>>,
 ) {
     ui.set_width(220.0);
     let Some(ecu) = &key.ecu else {
         return;
     };
-    let what = if info.len() == 1 {
+    let what = if ready.info.len() == 1 {
         "Allowed range"
     } else {
         "Allowed range of every element"
     };
     ui.label(what);
+    if ready.numbers.conversion().is_some() {
+        ui.weak("In stored values");
+    }
     let range = whole.and_then(Result::ok).unwrap_or_default();
     let path = key.label();
     let hover = "Values outside the limits are not written. Saved with the project.";
@@ -697,7 +751,14 @@ fn operations(ui: &mut egui::Ui, runtime: &mut Runtime, content: &Content<'_>, b
                 .char_limit(64)
                 .desired_width(90.0),
         );
-        edit.clone().accessible_name("Value for the selected cells");
+        let unit = content.numbers.unit();
+        if unit.is_empty() {
+            edit.clone().accessible_name("Value for the selected cells");
+        } else {
+            ui.add(egui::Label::new(unit).truncate());
+            edit.clone()
+                .accessible_name(format!("Value for the selected cells in {unit}"));
+        }
         let entered = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let ready = !runtime.operand.trim().is_empty();
         let mut chosen = (entered && ready).then_some(Operation::Set);
@@ -729,7 +790,9 @@ fn operations(ui: &mut egui::Ui, runtime: &mut Runtime, content: &Content<'_>, b
                 .into_iter()
                 .map(|index| {
                     let current = block.shown(index);
-                    values::calculate(content.kind, operation, &runtime.operand, current)
+                    content
+                        .numbers
+                        .calculate(operation, &runtime.operand, current)
                         .map(|value| (index, value))
                         .map_err(|reason| {
                             format!(
@@ -810,6 +873,12 @@ fn footer(
         ds::status(ui, kind, &text);
         ui.separator();
         ui.weak(describe(info));
+        if let Some(text) = content.numbers.describe() {
+            ui.weak(format!("· {text}"));
+        }
+        if let Some((kind, note)) = content.numbers.note {
+            ds::status(ui, kind, note);
+        }
         if let Err(reason) = info.write() {
             ui.weak(format!("Read only: {reason}"));
         }
@@ -852,7 +921,7 @@ fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Bloc
     let mut text = format!(
         "{} = {}",
         blocks::subscript(index, content.dimensions),
-        values::text(shown, content.kind, content.hex)
+        content.numbers.with_unit(shown)
     );
     if let Some(at) = content.at_axes(index) {
         text.push_str(&format!(" at {at}"));
@@ -860,20 +929,20 @@ fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Bloc
     if block.drafts.contains_key(&index) {
         match block.value(index) {
             Some(value) => {
-                let value = values::text(value, content.kind, content.hex);
+                let value = content.numbers.with_unit(value);
                 text.push_str(&format!(" · new value, the ECU holds {value}"));
             }
             None => text.push_str(" · new value"),
         }
     }
     if let Some(stored) = sets::different(content.reference, index, block) {
-        let stored = values::text(stored, content.kind, content.hex);
+        let stored = content.numbers.with_unit(stored);
         text.push_str(&format!(" · the set has {stored}"));
     }
     let problem = block
         .drafts
         .get(&index)
-        .and_then(|&value| content.limits.problem(index, value));
+        .and_then(|&value| content.refusal(index, value));
     let failed = block
         .results
         .get(&index)
@@ -882,7 +951,11 @@ fn cell_state(ui: &mut egui::Ui, content: &Content<'_>, index: u32, block: &Bloc
     if let Some(problem) = problem {
         ds::status(ui, StatusKind::Error, &problem);
     } else if let Some(&state) = failed {
-        ds::status(ui, StatusKind::Error, &state_text(shown, state));
+        ds::status(
+            ui,
+            StatusKind::Error,
+            &state_text_as(shown, state, |value| content.numbers.with_unit(value)),
+        );
     }
 }
 
@@ -987,15 +1060,23 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
     let indices: Vec<u32> = (0..content.shape.columns)
         .filter_map(|column| content.shape.at(row, column))
         .collect();
-    let held = |index: &u32| block.value(*index).and_then(values::finite);
-    let shown = |index: &u32| block.shown(*index).and_then(values::finite);
+    let held = |index: &u32| {
+        block
+            .value(*index)
+            .and_then(|value| content.numbers.number(value))
+    };
+    let shown = |index: &u32| {
+        block
+            .shown(*index)
+            .and_then(|value| content.numbers.number(value))
+    };
     let changed = indices.iter().any(|index| block.drafts.contains_key(index));
     // Keep the raw values for exact labels.
     let numbers: Vec<(f64, RawValue)> = indices
         .iter()
         .flat_map(|index| [block.value(*index), block.shown(*index)])
         .flatten()
-        .filter_map(|raw| Some((values::finite(raw)?, raw)))
+        .filter_map(|raw| Some((content.numbers.number(raw)?, raw)))
         .collect();
     let (min, min_raw) = *numbers.iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
     let (max, max_raw) = *numbers.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -1033,14 +1114,16 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
             egui::Role::Image,
             true,
             format!(
-                "Chart of row {row} of {}, {min_raw} to {max_raw}",
-                content.name
+                "Chart of row {row} of {}, {} to {}",
+                content.name,
+                content.numbers.with_unit(min_raw),
+                content.numbers.with_unit(max_raw)
             ),
         )
     });
     let painter = ui.painter_at(area);
     let labels = [max_raw, min_raw].map(|value| {
-        let text = values::fitted(value, content.kind, false, 11);
+        let text = content.numbers.fitted(value, 11);
         painter.layout_no_wrap(text, font.clone(), tokens.on_surface_variant)
     });
     let left = labels[0].size().x.max(labels[1].size().x) + 12.0;
@@ -1131,13 +1214,14 @@ fn chart(ui: &mut egui::Ui, content: &Content<'_>, grid: &Grid, block: &Block) -
         blocks::subscript(index, content.dimensions),
         block
             .shown(index)
-            .map_or_else(|| "–".into(), |value| value.to_string())
+            .map_or_else(|| "–".into(), |value| content.numbers.with_unit(value))
     );
     if let Some(at) = content.at_axes(index) {
         text.push_str(&format!("\nat {at}"));
     }
     if block.drafts.contains_key(&index) {
         if let Some(value) = block.value(index) {
+            let value = content.numbers.with_unit(value);
             text.push_str(&format!("\nIn the ECU: {value}"));
         }
     }

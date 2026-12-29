@@ -164,9 +164,9 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
 6. **Write** sends the changed elements only and reads them back. The line
    above the grid shows the result, and for the active cell the reason if its
    value was not written.
-7. **Limits** sets one allowed range for all elements. **View** has
-   hexadecimal numbers, colors by value, a chart of the selected row and the
-   number of values per row.
+7. **Limits** sets one allowed range for all elements, in stored values.
+   **View** has hexadecimal numbers, stored values, colors by value, a chart of
+   the selected row and the number of values per row.
 8. **Parameter sets** is the menu of the
    [Calibration Table](#calibration-table), here for the whole array. A set takes
    the values read last while the ECU is measured; the dialog says how old they
@@ -176,11 +176,17 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
 9. **Axes** assigns an array of the ECU to the columns and one to the rows, for
    example `cal_speed_axis_rpm` and `cal_load_axis_pct` in the demo
    (DEV-DEC-122). **From A2L** fills the empty ones with the arrays the A2L file
-   of the ECU names, and takes their units. The headers then show the points of the axis and the chart is
-   to scale. An axis needs one number for each column or row; otherwise the line
+   of the ECU names, and takes missing units and conversions of the axes and the
+   values. The headers then show the points of the axis and the chart is to scale. An axis needs one number for each column or row; otherwise the line
    above the grid says why it is not used. The unit and conversion of the points
-   come from the project, see [Calibration Table](#calibration-table). The cells
-   stay the stored values of the ECU.
+   come from the project, see [Calibration Table](#calibration-table).
+10. If the project has a conversion of the array, the cells, the chart and the
+   tooltips show the values in their unit (DEV-DEC-123). The line above the grid
+   names the calculation. Typed, calculated and pasted values are in this unit
+   too and become the nearest stored value. **View > Stored values** switches
+   back to the values as the ECU has them. Hexadecimal numbers are always stored
+   values, and so are 64 bit integers and arrays in which single elements have
+   their own conversion.
 
 Structures are shown as bytes and are read only. Up to 16 arrays per ECU with
 up to 16,384 elements each are supported; axes count too. Rows and columns are
