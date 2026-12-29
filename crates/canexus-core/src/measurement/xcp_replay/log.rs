@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -121,9 +121,10 @@ impl ContextLog {
                 ));
             }
             if self.file.is_none() {
+                // Not `append`: Windows then refuses `set_len`.
                 let file = OpenOptions::new()
                     .create_new(true)
-                    .append(true)
+                    .write(true)
                     .open(&self.path)?;
                 self.file = Some(file);
             }
@@ -132,6 +133,7 @@ impl ContextLog {
             };
             // Also removes what an earlier failed attempt left.
             file.set_len(self.size)?;
+            file.seek(SeekFrom::Start(self.size))?;
             if let Err(error) = file.write_all(&line).and_then(|()| file.sync_data()) {
                 let _ = file.set_len(self.size);
                 return Err(error);
@@ -308,8 +310,13 @@ mod tests {
     fn only_an_unfinished_recording_may_end_within_a_record() {
         let dir = Dir::new();
         let contexts = [Arc::new(context(0, true)), Arc::new(context(7, false))];
-        ContextLog::new(&dir.0).sync(&contexts).unwrap();
         let path = dir.0.join(CONTEXT_FILE);
+        let mut log = ContextLog::new(&dir.0);
+        log.sync(&contexts[..1]).unwrap();
+        // A failed attempt left a part of its record.
+        log.file.as_mut().unwrap().write_all(b"{\"cont").unwrap();
+        assert_eq!(dir.load().unwrap().len(), 1);
+        log.sync(&contexts).unwrap();
         let whole = fs::read(&path).unwrap();
         let first = whole.iter().position(|&byte| byte == b'\n').unwrap() + 1;
         for end in [1, first - 1, first, first + 1, whole.len() - 1] {
