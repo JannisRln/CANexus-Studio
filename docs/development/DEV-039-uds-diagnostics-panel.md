@@ -204,3 +204,24 @@ separately, including bytes beyond the row preview. Combine with **Issues only**
 to narrow the results. **Reset filters** keeps the history and selection.
 Selecting a row scrolls to the numbered exchange. Filtering leaves the
 inspected exchange available even if it falls outside the results.
+
+### Service browser and fault memory (REQ-DIAG-007)
+
+In **Console**, choose **Service form** and **Browse services** to find a
+service by name, group or hexadecimal SID. **Favorite** pins the selected
+service while this panel stays open. **Change session** and **Tester Present**
+open their forms with positive responses enabled. Check the target and
+preview before sending. The live session label reports the last recorded session
+for a single route, including requests with a suppressed positive response.
+It cannot detect an ECU timing out silently.
+
+In **Fault memory**, **Prepare read** opens the console with `19 02 FF`.
+Send it explicitly, then return to **Fault memory**. **Latest** follows the
+newest DTC request in the history across all targets, including counts,
+clear attempts and failures. Check the target and request bytes, or select
+a numbered exchange to keep that result in view while new replies arrive.
+When an entry leaves the bounded history, the view returns to Latest.
+The status buttons filter records in the chosen response locally. An empty
+filter result says nothing about other responses. **Inspect exchange** opens
+the matching console detail. Neither selecting an exchange nor filtering it
+changes the target, grants permission or sends a request.

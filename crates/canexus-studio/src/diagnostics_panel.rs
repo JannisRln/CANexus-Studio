@@ -3,6 +3,8 @@
 //! All state and logic live in the toolkit-independent
 //! [`crate::diagnostics`] module; this file only draws it.
 
+mod workspace;
+
 use canexus_core::uds::{DidAccess, ResetType, SessionType};
 use canexus_studio::design_system::{
     self,
@@ -29,6 +31,7 @@ enum Mode {
 #[derive(Default)]
 pub(crate) struct DiagnosticsPanel {
     controller: Diagnostics,
+    workspace: workspace::Workspace,
     mode: Mode,
     form: FormState,
     raw: String,
@@ -69,6 +72,11 @@ impl DiagnosticsPanel {
                 match live {
                     Some((snapshot, tx)) => self.bus.target(ui, snapshot, tx),
                     None => self.target(ui, measurement.is_some()),
+                }
+                self.navigation(ui);
+                if self.workspace.faults {
+                    self.fault_memory(ui);
+                    return;
                 }
                 ui.separator();
                 if ui.available_width() >= 800.0 {
@@ -298,6 +306,7 @@ impl DiagnosticsPanel {
                 }
             },
         );
+        self.service_browser(ui);
         match self.form.service {
             Service::SessionControl => {
                 ui.horizontal_wrapped(|ui| {
@@ -641,6 +650,33 @@ fn vin(entry: &HistoryEntry) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+fn dtc_table(ui: &mut egui::Ui, entry: &HistoryEntry, mask: u8) {
+    egui::ScrollArea::both()
+        .id_salt("diag-dtcs")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            egui::Grid::new("diag-dtc-table")
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in ["DTC", "Code", "Status", "Meaning"] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for dtc in entry
+                        .dtcs
+                        .iter()
+                        .filter(|dtc| mask == 0 || dtc.status & mask != 0)
+                    {
+                        ui.monospace(dtc_label(dtc.code));
+                        ui.monospace(format!("{:06X}", dtc.code));
+                        ui.monospace(format!("{:02X}", dtc.status));
+                        ui.label(dtc_status_text(dtc.status));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
 fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry, has_draft: bool) -> bool {
     ui.strong(format!(
         "#{} {} (SID 0x{:02X})",
@@ -656,26 +692,7 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry, has_draft: bool) -> bool
         components::status(ui, StatusKind::Success, &text);
     }
     if !entry.dtcs.is_empty() {
-        egui::ScrollArea::both()
-            .id_salt("diag-dtcs")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                egui::Grid::new("diag-dtc-table")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for title in ["DTC", "Code", "Status", "Meaning"] {
-                            ui.strong(title);
-                        }
-                        ui.end_row();
-                        for dtc in &entry.dtcs {
-                            ui.monospace(dtc_label(dtc.code));
-                            ui.monospace(format!("{:06X}", dtc.code));
-                            ui.monospace(format!("{:02X}", dtc.status));
-                            ui.label(dtc_status_text(dtc.status));
-                            ui.end_row();
-                        }
-                    });
-            });
+        dtc_table(ui, entry, 0);
     }
     let mut edit = false;
     components::toolbar_group(ui, |ui| {

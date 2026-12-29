@@ -8,6 +8,9 @@
 
 ## DEV-039 — Search UDS history
 
+- Follow-up on fd97990, same owner and branch. Diagnostics panel, service browser, fault snapshots and live session labels in uds_live.rs. REQ-DIAG-007. No transmission changes.
+- Local Linux follow-up: 52 tests matched by uds or diagnostics passed with the native mock adapter, including both capture cases and headless 320/1200 point panel rendering. Debug symbols stripped for disk space. Physical ECU and manual desktop checks remain open.
+
 - In Progress. Codex, `feat/DEV-039-uds-history-search`, base `2b10e689`. REQ-DIAG-007, existing Diagnostics panel and its tests only. No transport changes.
 - PR #676. Linux at dc02dcf: 35 diagnostics tests passed (including 8 panel tests) with test binary debug symbols stripped after local storage exhaustion. Formatting, project state and diff checks passed. Refreshed against 363d73c. Workspace and native CI pending. No hardware qualification.
 
