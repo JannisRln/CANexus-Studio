@@ -479,6 +479,13 @@ impl PageStore {
         Ok(store)
     }
 
+    /// Every used file by its path relative to the project folder.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = (String, &str)> {
+        self.files
+            .iter()
+            .map(|(key, file)| (format!("{}/{key}.toml", file.root), file.text.as_str()))
+    }
+
     /// The pages by their order, with the widget files of each.
     fn pages(&self) -> Vec<Folder<'_>> {
         let mut pages: BTreeMap<&str, (Option<&PageHead>, Vec<_>)> = BTreeMap::new();

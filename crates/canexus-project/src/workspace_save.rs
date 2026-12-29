@@ -222,6 +222,11 @@ impl WorkspaceEdit {
         }
     }
 
+    /// The page files this session has read or written last.
+    pub(crate) fn pages(&self) -> &PageStore {
+        &self.pages
+    }
+
     /// The currently loaded workspace, if present.
     #[must_use]
     pub fn workspace(&self) -> Option<&WorkspaceDefinition> {

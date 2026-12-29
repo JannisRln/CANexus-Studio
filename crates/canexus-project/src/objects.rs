@@ -58,7 +58,7 @@ impl Catalog {
         Ok((catalog, resources))
     }
 
-    fn scan(project: &Path, discovery: &Discovery) -> Result<Self, LoadError> {
+    pub(crate) fn scan(project: &Path, discovery: &Discovery) -> Result<Self, LoadError> {
         let mut files = BTreeMap::new();
         let mut bytes = 0;
         let mut entries = 0;

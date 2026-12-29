@@ -7452,6 +7452,7 @@ impl App {
         // Without room for everything, details that Bus Statistics and the
         // tooltips have as well give way, so that the project stays readable.
         let narrow = self.project_first && ui.available_width() < STATUS_FULL_WIDTH;
+        let project_dirty = self.project.changed_on_disk() && self.project_workspace_dirty();
         // Measurement counters must not wrap and move every docked panel.
         stable_status_strip(ui, "measurement-status", |ui| {
             if self.project_first {
@@ -7648,8 +7649,24 @@ impl App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            self.project
-                .status(ui, self.signals.project_dbc_count(), narrow);
+            let locked = if self.project_locked() {
+                Some("Stop measurement and recording, and close replay, before reloading.")
+            } else if project_dirty {
+                Some(
+                    "Save or discard your changes before reloading. Saving keeps both when the \
+                     changed files and your changes set different things.",
+                )
+            } else if self.project.workspace_busy() || self.project.navigation_busy() {
+                Some("Wait for the current project operation.")
+            } else {
+                None
+            };
+            if self
+                .project
+                .status(ui, self.signals.project_dbc_count(), narrow, locked)
+            {
+                self.project.request_reload();
+            }
             self.spill.status(ui, self.recording.directory());
             if self.project_first {
                 if let Some(message) = &self.layout_message {
@@ -8719,10 +8736,7 @@ impl App {
                 );
             }
             SetupSection::Project => {
-                let locked = self.capture.is_some()
-                    && (self.project_first || self.source_choice == SourceChoice::Vector)
-                    || self.project_first
-                        && (self.recording.is_active() || self.recording.is_offline_open());
+                let locked = self.project_locked();
                 if locked {
                     ds::notification(ui, StatusKind::Info, "Project is locked", |ui| {
                         ui.label(
@@ -8770,6 +8784,14 @@ impl App {
                     .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
             }
         }
+    }
+
+    /// Whether opening, reloading or closing a project must wait for the
+    /// measurement, recording or replay.
+    fn project_locked(&self) -> bool {
+        self.capture.is_some() && (self.project_first || self.source_choice == SourceChoice::Vector)
+            || self.project_first
+                && (self.recording.is_active() || self.recording.is_offline_open())
     }
 
     /// Whether channel edits must wait for the measurement, recording or replay.

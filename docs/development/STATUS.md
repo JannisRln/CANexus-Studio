@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-029 — Notice when project files change on disk (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `canexus-project` `files_watch.rs` (new); Studio `project_ui/disk_changes.rs` (new), resource scan and `status` in `project_ui.rs`, status bar in `main.rs`. REQ-GIT-006, REQ-GIT-014 (partial), DEV-DEC-166.
+- Added: the status bar names [pages, objects and new DBC files that changed outside of CANexus](DEV-029-modular-page-storage.md#changes-from-outside-2026-12-29), for example by `git pull`, and has a button to reload the project. Before, only `canexus.toml` and the listed resources were watched, and the reload was only in the setup.
+- Evidence (Linux, local): Clippy; 3801 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): a page and an ECU file changed outside; the button locked during a measurement and with an unsaved page; saving kept the page name from outside and the own new page; the reload; a page file with conflict markers. Not checked: a network drive, native Windows use.
+- Remaining for REQ-GIT-006: show both values of a conflict and choose one.
+
 ## DEV-025 — Frame Difference as a widget (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
@@ -72,7 +79,6 @@
 - Added: a star makes a signal a [favorite](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29). The Signal Explorer lists the favorites first, and **+ Signal** offers them together with the signals used last. Kept for the user per project, outside of the project.
 - Fixed: Numeric Display and Calibration Table showed their signals after opening a project in the order in which the files were loaded, not in the saved one.
 - Evidence (Linux, local): Clippy; 3748 workspace tests passed, 86 ignored. In the running app (Xvfb, light and dark, demo vehicle and ECU): stars on a DBC signal, an ECU variable and a computed signal, shown from the favorites, the last used signals, kept after a restart, the order of a Numeric Display after opening. Not checked: CANopen signals in the running app, native Windows use.
-- Remaining: the favorites of the Symbol Explorer and of the CANopen object list are not kept.
 
 ## DEV-025 — Keyboard shortcuts can be changed; macros (2026-12-29)
 
