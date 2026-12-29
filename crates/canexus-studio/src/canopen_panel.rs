@@ -154,6 +154,16 @@ impl CanopenPanel {
         }
     }
 
+    /// Starts to keep the favorite objects in `directory`.
+    pub(crate) fn keep_favorites_in(&mut self, directory: std::path::PathBuf) {
+        self.descriptions.keep_favorites_in(directory);
+    }
+
+    /// Follows the open project. Call it every frame.
+    pub(crate) fn follow_favorites(&mut self, project: Option<&canexus_project::LoadedProject>) {
+        self.descriptions.follow_favorites(project);
+    }
+
     /// EDS/DCF assignments currently shown in this explorer.
     pub(crate) fn device_bindings(&self) -> &[DeviceBinding] {
         self.descriptions.bindings()

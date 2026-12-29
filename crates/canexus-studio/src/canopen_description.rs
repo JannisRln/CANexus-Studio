@@ -26,6 +26,7 @@ use std::{
 };
 
 pub(crate) mod binding;
+mod favorites;
 mod live_pdo;
 
 use binding::{DeviceBinding, MAX_BINDINGS};
@@ -110,19 +111,20 @@ const OBJECT_COLUMNS: [grid::Column; 6] = [
     grid::column("File value", 70.0, 1.0),
 ];
 
-/// Virtualized Object Dictionary list. Returns whether a favorite changed.
+/// Virtualized Object Dictionary list. Returns an object to add to the favorites,
+/// or to take out.
 fn object_table(
     ui: &mut egui::Ui,
     loaded: &Loaded,
     matching: &[Address],
-    favorites: &mut std::collections::BTreeSet<Address>,
+    favorites: &std::collections::BTreeSet<Address>,
     selected: &mut Option<Address>,
     max_height: f32,
-) -> bool {
+) -> Option<Address> {
     let height = grid::row_height(ui);
     let lead = height + ui.spacing().item_spacing.x;
     let widths = grid::widths(ui.available_width() - lead, &OBJECT_COLUMNS);
-    let mut changed = false;
+    let mut toggled = None;
     egui::ScrollArea::horizontal()
         .id_salt("canopen-object-columns")
         .show(ui, |ui| {
@@ -144,12 +146,7 @@ fn object_table(
                             ui.horizontal(|ui| {
                                 let favorite = favorites.contains(&address);
                                 if favorite_button(ui, favorite, height).clicked() {
-                                    if favorite {
-                                        favorites.remove(&address);
-                                    } else {
-                                        favorites.insert(address);
-                                    }
-                                    changed = true;
+                                    toggled = Some(address);
                                 }
                                 let value = match loaded.description.value(address) {
                                     Ok(Some(value)) => Cell::mono(value_text(value)),
@@ -184,7 +181,7 @@ fn object_table(
                     }
                 });
         });
-    changed
+    toggled
 }
 
 /// Painted star: the bundled fonts have no star glyph.
@@ -797,7 +794,7 @@ pub(crate) struct DescriptionWorkbench {
     loaded: Option<Loaded>,
     error: Option<String>,
     filter: String,
-    favorites: std::collections::BTreeSet<Address>,
+    favorites: favorites::ObjectFavorites,
     favorites_only: bool,
     hide_details: bool,
     queued_target: Option<(ChannelId, Option<NodeId>)>,
@@ -839,9 +836,12 @@ impl DescriptionWorkbench {
         if self.project_dir == project_dir && self.bindings == bindings {
             return;
         }
+        let mut favorites = std::mem::take(&mut self.favorites);
+        favorites.show(None);
         *self = Self {
             project_dir,
             bindings,
+            favorites,
             ..Self::default()
         };
     }
@@ -973,7 +973,7 @@ impl DescriptionWorkbench {
                         .sort_by_key(|entry| (entry.channel, entry.node));
                     self.loaded_binding = Some(binding);
                 }
-                self.favorites.clear();
+                self.favorites.show(self.selected_route());
                 self.favorites_only = false;
                 self.matching = loaded.filter(&self.filter);
                 self.loaded = Some(loaded);
@@ -985,6 +985,21 @@ impl DescriptionWorkbench {
         }
         if let Some((channel, node)) = self.queued_target.take() {
             self.select_target(channel, node);
+        }
+    }
+
+    /// Starts to keep the favorites in `directory`.
+    pub(crate) fn keep_favorites_in(&mut self, directory: PathBuf) {
+        self.favorites.keep_in(directory);
+    }
+
+    /// Follows the open project. Call it every frame.
+    pub(crate) fn follow_favorites(&mut self, project: Option<&canexus_project::LoadedProject>) {
+        if self.favorites.follow(project) && self.favorites_only {
+            if let Some(loaded) = &self.loaded {
+                self.matching = loaded.filter(&self.filter);
+                self.matching.retain(|a| self.favorites.shown().contains(a));
+            }
         }
     }
 
@@ -1002,7 +1017,7 @@ impl DescriptionWorkbench {
         if self.matches_target(target) {
             if let Some(loaded) = &self.loaded {
                 self.live_pdo
-                    .favorites(ui, snapshot, loaded, &self.favorites, target.0);
+                    .favorites(ui, snapshot, loaded, self.favorites.shown(), target.0);
             }
         }
     }
@@ -1093,8 +1108,12 @@ impl DescriptionWorkbench {
             if changed || search.changed() {
                 self.matching = loaded.filter(&self.filter);
                 if self.favorites_only {
-                    self.matching.retain(|a| self.favorites.contains(a));
+                    self.matching.retain(|a| self.favorites.shown().contains(a));
                 }
+            }
+            if let Some(error) = self.favorites.error() {
+                let text = format!("Favorites: {error}");
+                components::status(ui, StatusKind::Error, &text);
             }
             ui.add(
                 egui::Label::new(format!("{} matching objects", self.matching.len()))
@@ -1121,16 +1140,19 @@ impl DescriptionWorkbench {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(width);
-                    if object_table(
+                    let toggled = object_table(
                         ui,
                         loaded,
                         &self.matching,
-                        &mut self.favorites,
+                        self.favorites.shown(),
                         &mut self.selected,
                         max_height,
-                    ) && self.favorites_only
-                    {
-                        self.matching.retain(|a| self.favorites.contains(a));
+                    );
+                    if let Some(address) = toggled {
+                        self.favorites.toggle(address);
+                        if self.favorites_only {
+                            self.matching.retain(|a| self.favorites.shown().contains(a));
+                        }
                     }
                 },
             );
