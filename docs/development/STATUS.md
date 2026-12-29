@@ -49,13 +49,21 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-025 — Pages adapt to screen and text size, ADR-015 stage 4 (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `babbb018`; PR #642. Owned scope: Studio `area_fit.rs`, `craft_next_host.rs`, `craft_next_transfer.rs`, text size in `design_system.rs` and `shell_preferences.rs`, smallest sizes in `project_pages.rs`. REQ-GIT-019, DEV-DEC-131.
+- Implemented: where a page has not enough room, the smallest neighbour becomes a tab and returns with more room; dividers keep the smallest useful size of each widget; the adaptation is never stored, a change by the user in the adapted view applies to the full layout ([rules](DEV-029-modular-page-storage.md#adaptation-to-the-room-2026-12-28)). Text size of 90 to 200 % in the View menu, the settings and by keyboard; there was no way to enlarge the text before.
+- Tests: random pages, windows and moves for the adaptation and its reversal; text size settings and keys; new step in the X11 workflow of CI (larger text, smaller window, save, return: no project or personal file changes).
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3546 passed, 0 failed, 82 ignored; X11 workflow for a new project with the new step and the native window smoke test passed with a debug build. Tried in the running app (Xvfb, demo project) at 100, 110, 150 and 200 % and in a window of 800 by 480: tabs, divider, a tab dragged to another group during a simulated measurement, save, return, restart; `git status` stays empty and only the moved divider or widget is in the personal view.
+- Remaining: use on native Windows, on Wayland and with several monitors of different scale. Smallest sizes of the widgets are estimates to be corrected in use.
+
 ## DEV-029 / DEV-025 — Page as a folder, places instead of the dock tree, ADR-015 stage 3 (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: merge stages 1 and 2, then improve further); branch `claude/friendly-brahmagupta-b227f5`; base `6d6cbdd3`. Owned scope: `canexus-project` (`page_storage.rs`, `workspace.rs`, `places.rs`, `personal_files.rs`, `merge_test.rs`), bundled demo pages. REQ-GIT-001, REQ-GIT-002, REQ-GIT-017, REQ-GIT-021, DEV-DEC-130.
+- In Progress; owner/session: Claude Code session (owner request: merge stages 1 and 2, then improve further); branch `claude/friendly-brahmagupta-b227f5`; base `6d6cbdd3`; PR #641, merged as `babbb018`; all thirteen Windows/Linux jobs passed on the head `1c9d135c`. Owned scope: `canexus-project` (`page_storage.rs`, `workspace.rs`, `places.rs`, `personal_files.rs`, `merge_test.rs`), bundled demo pages. REQ-GIT-001, REQ-GIT-002, REQ-GIT-017, REQ-GIT-021, DEV-DEC-130.
 - Implemented: one file per widget with its place; any combination of valid files opens, contradictions are shown as problems of the project ([format and fallbacks](DEV-029-modular-page-storage.md#page-as-a-folder-2026-12-28)). `page_order.rs` with the names of dock nodes is removed.
 - Measured with `git merge`, 400 pairs each: both dock a widget 0 % conflicts (before 49 %), both change the layout 15 % (before 47 %), one arranges and one renames 3.5 %. All results open with all widgets (before 1 to 2 % did not open). CI repeats 40 pairs each with a limit.
 - Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3541 passed, 0 failed, 81 ignored. The X11 workflow for a new project, restart, minimizing and deleting a widget passed with a debug build. Tried in the running app (Xvfb): the demo project with a missing widget file, the same widget on two pages and a page file of the former form opens, names each of them with advice, and changes no file.
-- Remaining: adaptation to screen and text size (stage 4); filter groups as objects, contract in the plugin SDK, profiles, merge driver and project check (stage 5). Native Windows check, CI.
+- Remaining: filter groups as objects, contract in the plugin SDK, profiles, merge driver and project check (stage 5). Manual use on native Windows.
 
 ## DEV-029 / DEV-025 — Personal view and declared settings, ADR-015 stages 1 and 2 (2026-12-28)
 
