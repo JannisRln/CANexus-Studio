@@ -15,8 +15,10 @@ use canexus_studio::design_system::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::{keymap, macros};
+
 const VERSION: u32 = 1;
-const MAX_BYTES: u64 = 4096;
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,7 +64,7 @@ enum ThemeChoice {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preferences {
     version: u32,
@@ -72,6 +74,9 @@ pub(crate) struct Preferences {
     /// Size of text and controls in percent.
     #[serde(default = "native_text")]
     text_percent: u16,
+    /// Changed keys and macros.
+    #[serde(default)]
+    commands: keymap::Custom,
 }
 
 fn native_text() -> u16 {
@@ -89,6 +94,7 @@ impl Default for Preferences {
             comfortable: false,
             theme: ThemeChoice::System,
             text_percent: native_text(),
+            commands: keymap::Custom::default(),
         }
     }
 }
@@ -98,7 +104,7 @@ fn invalid(message: &str) -> io::Error {
 }
 
 impl Preferences {
-    fn validate(self) -> io::Result<()> {
+    fn validate(&self) -> io::Result<()> {
         if self.version != VERSION {
             return Err(invalid("Unsupported shell preferences version"));
         }
@@ -114,11 +120,12 @@ impl Preferences {
         if !design_system::TEXT_SCALES.contains(&self.text_percent) {
             return Err(invalid("Unsupported text size"));
         }
+        macros::validate(&self.commands.macros).map_err(|error| invalid(&error))?;
         Ok(())
     }
 
     /// Keep actions reachable in the overflow menu, even when hidden or too wide.
-    pub(crate) fn partition(self, available: f32, widths: [f32; 3]) -> (Vec<Group>, Vec<Group>) {
+    pub(crate) fn partition(&self, available: f32, widths: [f32; 3]) -> (Vec<Group>, Vec<Group>) {
         let mut visible = Vec::with_capacity(3);
         let mut overflow = Vec::with_capacity(3);
         let mut remaining = available.max(0.0);
@@ -155,7 +162,7 @@ impl Preferences {
         Ok(Some(preferences))
     }
 
-    fn save(self, path: &Path) -> io::Result<()> {
+    fn save(&self, path: &Path) -> io::Result<()> {
         self.validate()?;
         let directory = path
             .parent()
@@ -167,7 +174,7 @@ impl Preferences {
         {
             return Err(invalid("Shell preferences must be outside ECU projects"));
         }
-        let bytes = serde_json::to_vec_pretty(&self).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&bytes)?;
@@ -182,16 +189,26 @@ enum Category {
     #[default]
     Appearance,
     Toolbars,
+    Keyboard,
+    Macros,
     Plugins,
 }
 
 impl Category {
-    const ALL: [Self; 3] = [Self::Appearance, Self::Toolbars, Self::Plugins];
+    const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Toolbars,
+        Self::Keyboard,
+        Self::Macros,
+        Self::Plugins,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance & density",
             Self::Toolbars => "Toolbars",
+            Self::Keyboard => "Keyboard",
+            Self::Macros => "Macros",
             Self::Plugins => "Plugin Manager",
         }
     }
@@ -202,6 +219,8 @@ impl Category {
                 "appearance density theme light dark system compact comfortable text font size zoom"
             }
             Self::Toolbars => "toolbar groups visibility order project measurement recording",
+            Self::Keyboard => "keyboard shortcuts keys hotkeys commands bindings",
+            Self::Macros => "macros commands sequence steps automation",
             Self::Plugins => "plugin manager extensions local packages trust",
         };
         terms.contains(query) || self.label().to_ascii_lowercase().contains(query)
@@ -214,20 +233,25 @@ struct SettingsDraft {
     value: Preferences,
     category: Category,
     query: String,
+    shortcuts: keymap::editor::Editor,
+    macros: macros::editor::Editor,
 }
 
 impl SettingsDraft {
     fn new(value: Preferences) -> Self {
         Self {
-            baseline: value,
+            baseline: value.clone(),
             value,
             category: Category::default(),
             query: String::new(),
+            shortcuts: keymap::editor::Editor::default(),
+            macros: macros::editor::Editor::default(),
         }
     }
 
     fn reset(&mut self) {
         self.value = Preferences::default();
+        self.shortcuts.rest();
     }
 
     fn dirty(&self) -> bool {
@@ -247,7 +271,7 @@ enum SettingsAction {
 fn render_settings(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
-    current: Preferences,
+    current: &Preferences,
     error: Option<&str>,
     saving: bool,
     plugins_available: bool,
@@ -259,7 +283,7 @@ fn render_settings(
         "application-settings-search",
         "Find settings",
         &mut draft.query,
-        "Theme, density, toolbar, plugins",
+        "Theme, density, toolbar, keys, plugins",
     );
     let query = draft.query.trim().to_ascii_lowercase();
     let categories: Vec<_> = Category::ALL
@@ -278,6 +302,9 @@ fn render_settings(
             }
         }
     });
+    if draft.category != Category::Keyboard {
+        draft.shortcuts.rest();
+    }
     ui.separator();
     let mut action = SettingsAction::None;
     if categories.is_empty() {
@@ -334,6 +361,10 @@ fn render_settings(
                         draft.value.groups.swap(from, to);
                     }
                 }
+                Category::Keyboard => {
+                    draft.shortcuts.show(ui, &mut draft.value.commands);
+                }
+                Category::Macros => draft.macros.show(ui, &mut draft.value.commands.macros),
                 Category::Plugins => {
                     ui.heading("Plugin Manager");
                     ui.label("Use the existing manager for local packages, trust status and native providers.");
@@ -355,7 +386,7 @@ fn render_settings(
                 }
             });
     }
-    let conflict = draft.baseline != current;
+    let conflict = draft.baseline != *current;
     if conflict {
         ds::status(
             ui,
@@ -378,9 +409,10 @@ fn render_settings(
     } else if saving {
         ds::status(ui, StatusKind::Info, "Saving local preferences");
     }
-    let valid = draft.value.validate().is_ok();
-    if !valid {
-        ds::status(ui, StatusKind::Error, "Invalid toolbar group configuration");
+    let problem = draft.value.validate().err();
+    let valid = problem.is_none();
+    if let Some(problem) = problem {
+        ds::status(ui, StatusKind::Error, &problem.to_string());
     }
     ui.separator();
     ui.horizontal_wrapped(|ui| {
@@ -422,8 +454,8 @@ impl ShellPreferences {
             Err(error) => (Preferences::default(), Some(error.to_string())),
         };
         Self {
+            attempted: Some(value.clone()),
             value,
-            attempted: Some(value),
             path,
             pending: None,
             error,
@@ -433,12 +465,34 @@ impl ShellPreferences {
 
     pub(crate) fn open_settings(&mut self) {
         if self.settings.is_none() {
-            self.settings = Some(SettingsDraft::new(self.value));
+            self.settings = Some(SettingsDraft::new(self.value.clone()));
         }
     }
 
     pub(crate) fn settings_open(&self) -> bool {
         self.settings.is_some()
+    }
+
+    /// Whether the settings read the next key themselves.
+    pub(crate) fn reads_key(&self) -> bool {
+        let settings = self.settings.as_ref();
+        settings.is_some_and(|draft| draft.shortcuts.waiting())
+    }
+
+    pub(crate) fn commands(&self) -> &keymap::Custom {
+        &self.value.commands
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commands_mut(&mut self) -> &mut keymap::Custom {
+        &mut self.value.commands
+    }
+
+    pub(crate) fn open_macros(&mut self) {
+        self.open_settings();
+        if let Some(draft) = &mut self.settings {
+            draft.category = Category::Macros;
+        }
     }
 
     /// Apply only a valid draft based on the current committed preferences.
@@ -450,8 +504,8 @@ impl ShellPreferences {
             return;
         }
         let density_changed = self.value.comfortable != draft.value.comfortable;
-        self.value = draft.value;
-        draft.baseline = self.value;
+        self.value = draft.value.clone();
+        draft.baseline = self.value.clone();
         if self.error.is_some() {
             self.attempted = None;
         }
@@ -477,7 +531,7 @@ impl ShellPreferences {
                     render_settings(
                         ui,
                         draft,
-                        self.value,
+                        &self.value,
                         self.error.as_deref(),
                         self.pending.is_some(),
                         plugins_available,
@@ -488,7 +542,7 @@ impl ShellPreferences {
         );
         match response.inner {
             SettingsAction::Apply => self.apply_settings(ctx),
-            SettingsAction::Reload => self.settings = Some(SettingsDraft::new(self.value)),
+            SettingsAction::Reload => self.settings = Some(SettingsDraft::new(self.value.clone())),
             SettingsAction::OpenPlugins => {
                 self.settings = None;
                 return true;
@@ -540,15 +594,15 @@ impl ShellPreferences {
             }
             self.pending = None;
         }
-        if Some(self.value) == self.attempted {
+        if self.attempted.as_ref() == Some(&self.value) {
             return;
         }
-        self.attempted = Some(self.value);
+        self.attempted = Some(self.value.clone());
         let Some(path) = self.path.clone() else {
             self.error = Some("No user-local shell preference directory".into());
             return;
         };
-        let value = self.value;
+        let value = self.value.clone();
         let context = ctx.clone();
         let (send, receive) = mpsc::channel();
         match std::thread::Builder::new()
@@ -595,7 +649,7 @@ mod tests {
         preferences.comfortable = true;
         preferences.theme = ThemeChoice::Dark;
         preferences.save(&path).unwrap();
-        assert_eq!(Preferences::load(&path).unwrap(), Some(preferences));
+        assert_eq!(Preferences::load(&path).unwrap(), Some(preferences.clone()));
         preferences.groups[1] = preferences.groups[0];
         assert!(preferences.save(&path).is_err());
     }
@@ -605,7 +659,7 @@ mod tests {
         let ctx = egui::Context::default();
         design_system::configure_theme(&ctx);
         let mut preferences = ShellPreferences::new(None);
-        let baseline = preferences.value;
+        let baseline = preferences.value.clone();
         preferences.open_settings();
         let draft = preferences.settings.as_mut().unwrap();
         draft.value.theme = ThemeChoice::Dark;
@@ -628,6 +682,31 @@ mod tests {
         preferences.apply_settings(&ctx);
         assert_eq!(preferences.value, baseline);
         assert_eq!(design_system::current_density(&ctx), Density::Compact);
+    }
+
+    #[test]
+    fn changed_keys_are_kept_with_the_other_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shell.json");
+        // A file without keys has the defaults.
+        Preferences::default().save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json.as_object_mut().unwrap().remove("commands").unwrap();
+        fs::write(&path, json.to_string()).unwrap();
+        let mut value = Preferences::load(&path).unwrap().unwrap();
+        assert_eq!(value, Preferences::default());
+
+        let id = crate::CommandId::StartRecording;
+        value
+            .commands
+            .assign(id, "Ctrl+R".parse().unwrap())
+            .unwrap();
+        value.save(&path).unwrap();
+        let loaded = ShellPreferences::new(Some(path));
+        let ctx = egui::Context::default();
+        keymap::install(&ctx, loaded.commands());
+        assert_eq!(keymap::label(&ctx, id).as_deref(), Some("Ctrl+R"));
     }
 
     #[test]
@@ -683,7 +762,7 @@ mod tests {
         let mut preferences = ShellPreferences::new(None);
         preferences.open_settings();
         preferences.value.groups[0].visible = false;
-        let current = preferences.value;
+        let current = preferences.value.clone();
         preferences.settings.as_mut().unwrap().value.theme = ThemeChoice::Light;
         preferences.apply_settings(&ctx);
         assert_eq!(preferences.value, current);

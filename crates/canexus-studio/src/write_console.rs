@@ -198,6 +198,13 @@ impl WriteConsole {
         self.entries.iter()
     }
 
+    /// Texts of one source from oldest to newest.
+    #[cfg(test)]
+    pub(crate) fn texts(&self, source: &str) -> Vec<String> {
+        let entries = self.iter().filter(|entry| entry.source == source);
+        entries.map(|entry| entry.text.clone()).collect()
+    }
+
     /// Entry at `index` counted from the oldest retained one.
     pub(crate) fn get(&self, index: usize) -> Option<&Entry> {
         self.entries.get(index)

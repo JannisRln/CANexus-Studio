@@ -336,7 +336,7 @@ impl Host {
             }
             let local = window_layout(window);
             let mut draw = |ui: &mut egui::Ui, class: egui::ViewportClass| {
-                crate::measurement_keys::note(ui.ctx());
+                crate::keymap::note(ui.ctx());
                 let close = class != egui::ViewportClass::EmbeddedWindow
                     && ui.input(|input| input.viewport().close_requested());
                 if close {
