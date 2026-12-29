@@ -1,12 +1,14 @@
 # Implementation status
 
-## DEV-029 / DEV-025 — Pages adapt to screen and text size, ADR-015 stage 4 (2026-12-28)
+## DEV-025 — Axes of curves and maps (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `babbb018`; PR #642. Owned scope: Studio `area_fit.rs`, `craft_next_host.rs`, `craft_next_transfer.rs`, text size in `design_system.rs` and `shell_preferences.rs`, smallest sizes in `project_pages.rs`. REQ-GIT-019, DEV-DEC-131.
-- Implemented: where a page has not enough room, the smallest neighbour becomes a tab and returns with more room; dividers keep the smallest useful size of each widget; the adaptation is never stored, a change by the user in the adapted view applies to the full layout ([rules](DEV-029-modular-page-storage.md#adaptation-to-the-room-2026-12-28)). Text size of 90 to 200 % in the View menu, the settings and by keyboard; there was no way to enlarge the text before.
-- Tests: random pages, windows and moves for the adaptation and its reversal; text size settings and keys; new step in the X11 workflow of CI (larger text, smaller window, save, return: no project or personal file changes).
-- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3546 passed, 0 failed, 82 ignored; X11 workflow for a new project with the new step and the native window smoke test passed with a debug build. Tried in the running app (Xvfb, demo project) at 100, 110, 150 and 200 % and in a window of 800 by 480: tabs, divider, a tab dragged to another group during a simulated measurement, save, return, restart; `git status` stays empty and only the moved divider or widget is in the personal view.
-- Remaining: use on native Windows, on Wayland and with several monitors of different scale. Smallest sizes of the widgets are estimates to be corrected in use.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `84d4e181`; PR opened with this change. Owned scope: `project_pages/xcp/array/axes.rs` and `array/from_a2l.rs` (new), `array.rs`, `array/grid.rs`, `symbol_search/a2l.rs`, demo firmware and `demo-project-v12`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-122.
+- Implemented: in the XCP Array widget the user assigns an array of the ECU to the columns and one to the rows ("Axes"). The headers show their points, the chart is to scale, and the line of the active cell names both points with their unit. "Read" and the start of a measurement read the axes too.
+- "From A2L" in the same menu fills the empty axes with the arrays the A2L file names for common axes, and takes their unit and conversion. Fixed axes and axes stored together with the values are not taken.
+- An axis with another number of values, a structure or a value that is no number is not used, with the reason. If the points do not rise, the chart has equal distances.
+- The demo has a speed and a load axis for its ignition map and boost curve. They are behind all other data of the firmware, so its addresses are unchanged. The demo project gets a new folder.
+- Evidence (Linux, local): Clippy; 3555 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: map and curve with axes, an axis of the wrong length, one that does not rise, and axes from a small A2L file, saved with the project. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
+- Remaining: fixed axes of the A2L file, maps stored together with their axes, physical values in the cells, interpolation at the operating point.
 
 ## DEV-042 — Script timers started again during a replay (2026-12-28)
 
@@ -18,7 +20,7 @@
 
 ## DEV-025 — Physical values in the Calibration Table (2026-12-28)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8811fe35`; PR opened with this change. Owned scope: `canexus-project` `xcp_conversions.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/from_a2l.rs` (was `a2l_limits.rs`), `limits.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-121.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8811fe35`; PR #644, merged as `84d4e181` with 11 of 11 checks passed on `eddbfcb0`. Owned scope: `canexus-project` `xcp_conversions.rs` (new), `symbol_search/a2l.rs`, `project_pages/xcp/from_a2l.rs` (was `a2l_limits.rs`), `limits.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-121.
 - Implemented: a parameter can have a factor, an offset and a unit in the project. "From A2L" takes them together with the limits; own entries stay. The column Physical shows the value in its unit beside the stored one. New physical takes a new value in the unit and enters the nearest stored value.
 - Evidence (Linux, local): Clippy; 3549 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file, wide and narrow: taking over, typing, writing and two refused values. Not checked: a real A2L file, native Windows use, light theme.
 - Remaining: a dialog for own conversions, tables of texts from A2L, physical values in other displays.
@@ -38,6 +40,14 @@
 - Not used, with the reason in the hint: conversions that are not linear, text, single bits, curves and maps stored together with their axes, and different limits for one variable.
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
+
+## DEV-029 / DEV-025 — Pages adapt to screen and text size, ADR-015 stage 4 (2026-12-28)
+
+- In Progress; owner/session: Claude Code session (owner request: merge if ok and improve); branch `claude/friendly-brahmagupta-b227f5`; base `babbb018`; PR #642. Owned scope: Studio `area_fit.rs`, `craft_next_host.rs`, `craft_next_transfer.rs`, text size in `design_system.rs` and `shell_preferences.rs`, smallest sizes in `project_pages.rs`. REQ-GIT-019, DEV-DEC-131.
+- Implemented: where a page has not enough room, the smallest neighbour becomes a tab and returns with more room; dividers keep the smallest useful size of each widget; the adaptation is never stored, a change by the user in the adapted view applies to the full layout ([rules](DEV-029-modular-page-storage.md#adaptation-to-the-room-2026-12-28)). Text size of 90 to 200 % in the View menu, the settings and by keyboard; there was no way to enlarge the text before.
+- Tests: random pages, windows and moves for the adaptation and its reversal; text size settings and keys; new step in the X11 workflow of CI (larger text, smaller window, save, return: no project or personal file changes).
+- Evidence (Linux, local): fmt check, project state and workspace Clippy with `-D warnings` passed; full workspace test run, 3546 passed, 0 failed, 82 ignored; X11 workflow for a new project with the new step and the native window smoke test passed with a debug build. Tried in the running app (Xvfb, demo project) at 100, 110, 150 and 200 % and in a window of 800 by 480: tabs, divider, a tab dragged to another group during a simulated measurement, save, return, restart; `git status` stays empty and only the moved divider or widget is in the personal view.
+- Remaining: use on native Windows, on Wayland and with several monitors of different scale. Smallest sizes of the widgets are estimates to be corrected in use.
 
 ## DEV-029 / DEV-025 — Page as a folder, places instead of the dock tree, ADR-015 stage 3 (2026-12-28)
 
