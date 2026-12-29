@@ -106,7 +106,10 @@ The XCP Workspace page and the demo project contain one.
    `table = [[stored, physical], ...]` gives points instead, for example of a
    temperature sensor (DEV-DEC-135). Between them is a straight line. Outside the
    table is no physical value: tables and arrays show "outside", a measured
-   value is "invalid" and a plot has a gap. A physical value that several stored ones share cannot be entered.
+   value is "invalid" and a plot has a gap. A physical value that several stored
+   ones share cannot be entered. With `interpolate = false` there is no value
+   between the points either, for example for the ratio of each gear
+   (DEV-DEC-150).
    **Unit, conversion, texts…** changes it, or removes it. It is in the row menu of
    this table and of a Numeric Display, in the menu of a plotted signal and in
    **View** of an XCP Array. The dialog shows what becomes of the ECU value. All

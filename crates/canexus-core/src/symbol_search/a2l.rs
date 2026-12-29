@@ -66,7 +66,7 @@ impl Event {
 pub enum NoLimits {
     /// The file gives none: no numbers in order, or 0 for both.
     None,
-    /// The file calculates the value with a formula, a table of single values
+    /// The file calculates the value with a formula, a table that rises and falls
     /// or a function that is neither linear nor a reciprocal, or its
     /// conversion is missing.
     Conversion,
@@ -78,7 +78,7 @@ pub enum NoLimits {
 }
 
 /// The physical value of a stored one: `stored * factor + offset`, or
-/// `factor / stored + offset`, or between the points of a table.
+/// `factor / stored + offset`, or from a table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scale {
     /// Used instead of the other numbers.
@@ -537,7 +537,9 @@ fn conversion(module: &Module, name: &str) -> Option<Scale> {
                 return None;
             }
         }
-        ConversionType::TabIntp => {
+        // The file does not say what a value between single points means, so
+        // it has none.
+        kind @ (ConversionType::TabIntp | ConversionType::TabNointp) => {
             let table = &method.compu_tab_ref.as_ref()?.conversion_table;
             let mut points: Vec<_> = module
                 .compu_tab
@@ -547,8 +549,9 @@ fn conversion(module: &Module, name: &str) -> Option<Scale> {
                 .map(|entry| [entry.in_val, entry.out_val])
                 .collect();
             points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let points: Points = points.try_into().ok()?;
             Scale {
-                table: Some(points.try_into().ok()?),
+                table: Some(points.single(kind == ConversionType::TabNointp)),
                 ..linear(1.0, 0.0)
             }
         }
@@ -926,7 +929,8 @@ mod tests {
     /begin CHARACTERISTIC beyond "" VALUE 0 RL 0 sensor -100 300 /end CHARACTERISTIC
     /begin CHARACTERISTIC never "" VALUE 0 RL 0 sensor 200 300 /end CHARACTERISTIC
     /begin CHARACTERISTIC turns "" VALUE 0 RL 0 turns 1 4 /end CHARACTERISTIC
-    /begin CHARACTERISTIC steps "" VALUE 0 RL 0 steps 1 4 /end CHARACTERISTIC
+    /begin CHARACTERISTIC steps "" VALUE 0 RL 0 steps 0 100 /end CHARACTERISTIC
+    /begin CHARACTERISTIC between "" VALUE 0 RL 0 steps 60 100 /end CHARACTERISTIC
   /end MODULE
 /end PROJECT
 "#;
@@ -961,7 +965,8 @@ mod tests {
                 ("beyond", Ok((0.0, 1000.0))),
                 ("never", Err(NoLimits::Conversion)),
                 ("turns", Err(NoLimits::Conversion)),
-                ("steps", Err(NoLimits::Conversion)),
+                ("steps", Ok((200.0, 200.0))),
+                ("between", Err(NoLimits::Conversion)),
             ]
         );
         let scales: Vec<_> = parameters
@@ -989,6 +994,8 @@ mod tests {
                 ("sensor", (1.0, 0.0), "C"),
                 ("beyond", (1.0, 0.0), "C"),
                 ("never", (1.0, 0.0), "C"),
+                ("steps", (1.0, 0.0), "C"),
+                ("between", (1.0, 0.0), "C"),
             ]
         );
         let reciprocal =
@@ -998,6 +1005,11 @@ mod tests {
         let table = sensor.unwrap().scale.as_ref().unwrap().table.as_ref();
         let points = [[0.0, 150.0], [200.0, 50.0], [1000.0, -40.0]];
         assert_eq!(table.unwrap().as_slice(), points);
+        let single = parameters.iter().filter(|item| {
+            let table = item.scale.as_ref().and_then(|scale| scale.table.as_ref());
+            table.is_some_and(Points::is_single)
+        });
+        assert_eq!(single.count(), 2);
         assert_eq!(parameters[1].symbol.as_deref(), Some("cal.volt"));
         assert_eq!(parameters[2].symbol, None, "somewhere inside the variable");
     }

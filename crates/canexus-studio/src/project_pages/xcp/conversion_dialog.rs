@@ -34,16 +34,22 @@ enum Way {
     Factor,
     Reciprocal,
     Table,
+    Single,
 }
 
 impl Way {
-    const ALL: [Self; 3] = [Self::Factor, Self::Reciprocal, Self::Table];
+    const ALL: [Self; 4] = [Self::Factor, Self::Reciprocal, Self::Table, Self::Single];
+
+    const fn is_table(self) -> bool {
+        matches!(self, Self::Table | Self::Single)
+    }
 
     const fn name(self) -> &'static str {
         match self {
             Self::Factor => "Stored value × factor + offset",
             Self::Reciprocal => "Factor / stored value + offset",
-            Self::Table => "Table",
+            Self::Table => "Table, with lines between the points",
+            Self::Single => "Table, only these values",
         }
     }
 
@@ -52,6 +58,7 @@ impl Way {
             Self::Factor => "The usual calculation",
             Self::Reciprocal => "For example a speed the ECU stores as the time of one turn",
             Self::Table => "For example the temperature of a sensor",
+            Self::Single => "For example the ratio of each gear",
         }
     }
 }
@@ -74,7 +81,11 @@ impl Fields {
         if let Some(conversion) = &meaning.conversion {
             fields.unit.clone_from(&conversion.unit);
             if let Some(table) = &conversion.table {
-                fields.way = Way::Table;
+                fields.way = if table.is_single() {
+                    Way::Single
+                } else {
+                    Way::Table
+                };
                 for [stored, physical] in table.as_slice() {
                     fields.points.push_str(&format!("{stored} {physical}\n"));
                 }
@@ -138,7 +149,8 @@ impl Fields {
             };
             points.push(point);
         }
-        points.try_into().map_err(|error| format!("Table: {error}"))
+        let points = Points::try_from(points).map_err(|error| format!("Table: {error}"))?;
+        Ok(points.single(self.way == Way::Single))
     }
 
     /// The typed conversion, or what is wrong with it.
@@ -151,7 +163,7 @@ impl Fields {
             unit: self.unit.trim().to_owned(),
             ..Conversion::default()
         };
-        if self.way == Way::Table {
+        if self.way.is_table() {
             conversion.table = Some(self.table()?);
         } else {
             conversion.reciprocal = self.way == Way::Reciprocal;
@@ -309,7 +321,7 @@ impl Dialog {
                     }
                 });
                 let mut enter = false;
-                let numbers = if self.fields.way == Way::Table { 1 } else { 3 };
+                let numbers = if self.fields.way.is_table() { 1 } else { 3 };
                 for (label, text, hint, limit) in [
                     ("Unit", &mut self.fields.unit, "none", MAX_UNIT_BYTES),
                     ("Factor", &mut self.fields.factor, "1", 32),
@@ -327,13 +339,20 @@ impl Dialog {
                     }
                     enter |= entered(ui, &field);
                 }
-                if self.fields.way == Way::Table {
+                if self.fields.way.is_table() {
+                    let between = if self.fields.way == Way::Single {
+                        "Other stored values have no physical one."
+                    } else {
+                        "Between the points is a straight line, outside is no value."
+                    };
                     lines(
                         ui,
                         "Stored and physical value",
                         &mut self.fields.points,
                         "0 150\n1023 -40",
-                        "One point per line, for example copied from a spreadsheet. Between the points is a straight line, outside is no value.",
+                        &format!(
+                            "One point per line, for example copied from a spreadsheet. {between}"
+                        ),
                     );
                 }
                 lines(
@@ -524,6 +543,23 @@ mod tests {
             let error = dialog.change().unwrap_err();
             assert!(error.starts_with(reason), "{error}");
         }
+        // Only the values of the points.
+        dialog.fields.points = "0 150\n1000 -50.5".into();
+        dialog.fields.way = Way::Single;
+        let conversion = dialog.change().unwrap().conversion.unwrap();
+        assert!(conversion.table.as_ref().unwrap().is_single());
+        dialog.stored = Some(RawValue::Unsigned(1000));
+        assert_eq!(dialog.example().unwrap(), "The ECU value 1000 is -50.5 °C");
+        dialog.stored = Some(RawValue::Unsigned(500));
+        assert_eq!(
+            dialog.example().unwrap(),
+            "The ECU value 500 is not in the table"
+        );
+        let meaning = Meaning {
+            conversion: Some(conversion),
+            ..Meaning::default()
+        };
+        assert_eq!(Fields::of(&meaning).way, Way::Single);
         // Another way does not need the points.
         dialog.fields.way = Way::Reciprocal;
         let conversion = dialog.change().unwrap().conversion.unwrap();

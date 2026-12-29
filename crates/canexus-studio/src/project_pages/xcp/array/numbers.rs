@@ -200,8 +200,9 @@ impl Numbers {
 
     pub(super) fn with_unit(&self, value: RawValue) -> String {
         let text = self.text(value);
-        if text == limits::OUTSIDE {
-            "outside the table".to_owned()
+        let conversion = self.conversion().filter(|_| text == limits::OUTSIDE);
+        if let Some(conversion) = conversion {
+            limits::no_value(conversion).to_owned()
         } else if self.unit.is_empty() {
             text
         } else {
@@ -296,7 +297,7 @@ impl Numbers {
         let operand = decimal(operand)?;
         let now = conversion.to_physical(values::number(stored));
         if now.is_nan() {
-            return Err("the value is outside the table".into());
+            return Err(format!("the value is {}", limits::no_value(conversion)));
         }
         if operation == Operation::Multiply {
             return self.nearest(conversion, now * operand);
@@ -322,6 +323,9 @@ impl Numbers {
         let text = limits::stored_text(conversion, self.kind, physical);
         self.kind.parse(&text).map_err(|error| {
             if let Some(table) = &conversion.table {
+                if table.is_single() {
+                    return "the table has no single stored value for it".into();
+                }
                 let mut ends = table.ends().map(|end| end[1]);
                 ends.sort_by(f64::total_cmp);
                 let [min, max] = ends;
@@ -557,6 +561,25 @@ mod tests {
         let none = Err("the value is outside the table".to_owned());
         assert_eq!(run(9, Add, "1"), none);
         assert_eq!(shown.describe_limits().as_deref(), Some("In stored values"));
+    }
+
+    #[test]
+    fn a_table_of_single_values_takes_only_these() {
+        use Operation::Add;
+        let shown = numbers(
+            ScalarType::Unsigned(Width::One),
+            "[metadata.map]\ntable = [[1, 3.52], [2, 2.1], [4, 1]]\ninterpolate = false\n",
+        );
+        let value = RawValue::Unsigned;
+        assert_eq!(shown.text(value(1)), "3.52");
+        assert_eq!(shown.with_unit(value(3)), "not in the table");
+        assert_eq!(shown.parse("2.1"), Ok(value(2)));
+        let none = Err("the table has no single stored value for it".to_owned());
+        assert_eq!(shown.parse("1.5"), none);
+        let run = |stored, operand| shown.calculate(Add, operand, Some(value(stored)));
+        assert_eq!(run(2, "-1.1"), Ok(value(4)));
+        assert_eq!(run(2, "0.1"), none);
+        assert_eq!(run(3, "1"), Err("the value is not in the table".to_owned()));
     }
 
     #[test]

@@ -168,6 +168,8 @@ pub enum ContextConversion {
     Reciprocal { scale: f64, offset: f64 },
     /// Between the points of this one of [`XcpDaqDecodeContext::tables`].
     Table { table: usize },
+    /// Only the points of this one, nothing between them.
+    Points { table: usize },
 }
 
 impl ContextConversion {
@@ -178,15 +180,19 @@ impl ContextConversion {
             Conversion::Identity {} => Self::Identity,
             &Conversion::Linear { scale, offset } => Self::Linear { scale, offset },
             &Conversion::Reciprocal { scale, offset } => Self::Reciprocal { scale, offset },
-            Conversion::Table { points } => Self::Table {
-                table: tables
-                    .iter()
-                    .position(|table| table == points)
-                    .unwrap_or_else(|| {
-                        tables.push(points.clone());
-                        tables.len() - 1
-                    }),
-            },
+            Conversion::Table { points } => {
+                let lines = points.clone().single(false);
+                let known = tables.iter().position(|table| *table == lines);
+                let table = known.unwrap_or_else(|| {
+                    tables.push(lines);
+                    tables.len() - 1
+                });
+                if points.is_single() {
+                    Self::Points { table }
+                } else {
+                    Self::Table { table }
+                }
+            }
         }
     }
 
@@ -197,6 +203,9 @@ impl ContextConversion {
             Self::Reciprocal { scale, offset } => Conversion::Reciprocal { scale, offset },
             Self::Table { table } => Conversion::Table {
                 points: tables.get(table)?.clone(),
+            },
+            Self::Points { table } => Conversion::Table {
+                points: tables.get(table)?.clone().single(true),
             },
         })
     }
@@ -1306,6 +1315,8 @@ mod tests {
         assert_eq!(table, ContextConversion::Table { table: 0 });
         assert_eq!(add(points(90.0)), ContextConversion::Table { table: 1 });
         assert_eq!(add(points(80.0)), table);
+        let single = add(points(80.0).single(true));
+        assert_eq!(single, ContextConversion::Points { table: 0 });
         let mut recorded = context(0, false);
         recorded.lists[0].odts[0][0].conversion = table;
         assert_eq!(
@@ -1314,21 +1325,25 @@ mod tests {
             "the table is missing"
         );
         recorded.tables = tables;
-        let line = serde_json::to_string(&recorded).unwrap();
-        let mut decoder =
-            XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
-        decoder.take_batches();
-        for raw in [20, 51, 50] {
-            decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), None, 0);
-        }
-        let batches = decoder.take_batches();
-        let values: Vec<_> = batches
-            .iter()
-            .flat_map(|(batch, _)| batch.samples.iter())
-            .map(|(_, observation)| observation.reading.physical().map(|value| value.as_f64()))
-            .collect();
+        let values = |recorded: &XcpDaqDecodeContext| -> Vec<_> {
+            let line = serde_json::to_string(recorded).unwrap();
+            let mut decoder =
+                XcpReplayDecoder::new(vec![serde_json::from_str(&line).unwrap()]).unwrap();
+            decoder.take_batches();
+            for raw in [20, 51, 50] {
+                decoder.offer(&frame(50, 0x601, &[4, raw, 0], EventDirection::Rx), None, 0);
+            }
+            let batches = decoder.take_batches();
+            let samples = batches.iter().flat_map(|(batch, _)| batch.samples.iter());
+            let readings = samples.map(|(_, observation)| observation.reading.physical());
+            readings
+                .map(|value| value.map(|value| value.as_f64()))
+                .collect()
+        };
         // Outside the table is no value.
-        assert_eq!(values, [Some(20.0), None, Some(80.0)]);
+        assert_eq!(values(&recorded), [Some(20.0), None, Some(80.0)]);
+        recorded.lists[0].odts[0][0].conversion = single;
+        assert_eq!(values(&recorded), [None, None, Some(80.0)]);
     }
 
     #[test]

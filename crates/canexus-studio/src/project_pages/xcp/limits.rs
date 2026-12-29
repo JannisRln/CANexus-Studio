@@ -9,7 +9,10 @@ use std::cell::RefCell;
 
 use canexus_core::{
     measurement::xcp::XcpSignalKey,
-    xcp::scalar::{RawValue, ScalarType},
+    xcp::{
+        metadata::Points,
+        scalar::{RawValue, ScalarType},
+    },
 };
 use canexus_project::{
     discovery::Kind,
@@ -274,8 +277,13 @@ pub(crate) fn formula(conversion: &Conversion) -> String {
     let mut text = "stored value".to_owned();
     if let Some(table) = &conversion.table {
         let [first, last] = table.ends();
+        let points = if table.is_single() {
+            "single values"
+        } else {
+            "points"
+        };
         text = format!(
-            "table of {} points from {} to {}",
+            "table of {} {points} from {} to {}",
             table.as_slice().len(),
             first[1],
             last[1]
@@ -298,11 +306,20 @@ pub(crate) fn formula(conversion: &Conversion) -> String {
 /// Shown instead of a physical value outside the table.
 pub(super) const OUTSIDE: &str = "outside";
 
+/// Why a stored value has no physical one in the table.
+pub(super) fn no_value(conversion: &Conversion) -> &'static str {
+    if conversion.table.as_ref().is_some_and(Points::is_single) {
+        "not in the table"
+    } else {
+        "outside the table"
+    }
+}
+
 /// The physical value with its unit.
 pub(crate) fn physical_text(conversion: &Conversion, stored: RawValue) -> String {
     let text = physical_number(conversion, stored);
     if text == OUTSIDE {
-        return "outside the table".to_owned();
+        return no_value(conversion).to_owned();
     }
     if conversion.unit.is_empty() {
         text
