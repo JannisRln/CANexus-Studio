@@ -203,10 +203,12 @@ impl Polls {
     }
 
     /// Takes a response or error of the slave and gives the values it shows.
+    /// `sequence` is the one from the capture, like in [`Self::request`].
     /// `false` if the response does not fit its request.
     pub(super) fn response(
         &mut self,
         frame: &Observed<CanFrame>,
+        sequence: u64,
         mut value: impl FnMut(u64, MeasurementObservation),
     ) -> bool {
         let mut observed = |signal, sample| {
@@ -231,7 +233,6 @@ impl Polls {
                 _ => observed(entry.signal, None),
             }
         }
-        let sequence = frame.id.sequence;
         let first = self.lost.partition_point(|lost| lost.0 < sequence);
         for &(_, signal) in self.lost[first..]
             .iter()

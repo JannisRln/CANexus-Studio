@@ -1881,25 +1881,47 @@ mod tests {
 
     #[test]
     fn xcp_daq_contexts_are_written_before_the_completion_marker() {
-        use canexus_core::measurement::xcp_replay::load_contexts;
-        let dir = tempfile::tempdir().unwrap();
-        let mut rig = rig();
-        let mut controller = controller(&rig, dir.path(), 4096);
-        start_recording(&mut controller, &rig);
-        wait_until("some frames", || controller.view().counters.frames >= 4);
-        let context = crate::recording_fixtures::xcp_context(3);
-        rig.tap.note_daq_context(Ok(context.clone()));
-        controller.stop();
-        rig.finish();
-        wait_until("finalized", || {
-            controller.poll();
-            controller.view().phase != RecordingPhaseView::Finalizing
-        });
-        let view = controller.view();
-        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
-        let directory = view.directory.unwrap();
-        assert!(directory.join("recording.complete").exists());
-        assert_eq!(load_contexts(&directory).unwrap(), vec![context]);
+        use canexus_core::{
+            measurement::xcp_replay::load_contexts,
+            recording::{mdf4::inventory, recovery},
+        };
+        let never = std::sync::atomic::AtomicBool::new(false);
+        for format in [RecordingFormat::Pcapng, RecordingFormat::Mdf4] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig();
+            let mut controller = controller(&rig, dir.path(), 1 << 20);
+            controller.format = format;
+            start_recording(&mut controller, &rig);
+            wait_until("some frames", || controller.view().counters.frames >= 4);
+            let context = crate::recording_fixtures::xcp_context(3);
+            rig.tap.note_daq_context(Ok(context.clone()));
+            controller.stop();
+            rig.finish();
+            wait_until("finalized", || {
+                controller.poll();
+                controller.view().phase != RecordingPhaseView::Finalizing
+            });
+            let view = controller.view();
+            assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+            let directory = view.directory.unwrap();
+            assert_eq!(load_contexts(&directory).unwrap(), vec![context]);
+            // The file belongs to the recording, which is complete with it.
+            match format {
+                RecordingFormat::Pcapng => {
+                    let report = recovery::inspect_run(&directory, &never).unwrap();
+                    assert_eq!(report.state, recovery::RunState::Committed);
+                }
+                RecordingFormat::Mdf4 => {
+                    let report = inventory::inspect_run(&directory, &never).unwrap();
+                    assert_eq!(report.state, inventory::RunState::Committed);
+                }
+            }
+            let progress = Arc::new(crate::offline_source::Progress::default());
+            let opened =
+                crate::offline_source::open_recording(&directory, &CancelToken::new(), &progress)
+                    .unwrap();
+            assert_eq!(opened.xcp_contexts.len(), 1);
+        }
     }
 
     /// The capture ends before the window notices it and stops the recording.

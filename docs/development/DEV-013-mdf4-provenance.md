@@ -54,6 +54,10 @@ mutated or malicious files are unsupported. The per-segment size cap applies
 to MDF4 data files; the companion is an additional 32 bytes per recorded
 frame plus bounded metadata and does not roll independently.
 
+The run directory may also contain `xcp-daq-contexts.jsonl`, the XCP decode
+contexts (DEV-DEC-049). It is no part of the marker and does not make a run
+inconsistent.
+
 Cross-platform test: source and domain IDs beyond 32 bits, original
 rational ticks, nonzero uncertainty, source channel remapping, filter,
 rollover, persisted index reopen, random ordinal lookup and missing

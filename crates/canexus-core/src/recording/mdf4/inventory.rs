@@ -289,7 +289,9 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
         };
         if matches!(
             name,
-            crate::recording::bus_events::NAME | crate::recording::bus_events::PENDING
+            crate::recording::bus_events::NAME
+                | crate::recording::bus_events::PENDING
+                | crate::measurement::xcp_replay::CONTEXT_FILE
         ) && kind.is_file()
         {
             continue;

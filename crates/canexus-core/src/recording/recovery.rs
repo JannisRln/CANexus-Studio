@@ -496,7 +496,13 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
             report.unexpected_entries = checked_add(report.unexpected_entries, 1)?;
             continue;
         };
-        if matches!(name, super::bus_events::NAME | super::bus_events::PENDING) && kind.is_file() {
+        if matches!(
+            name,
+            super::bus_events::NAME
+                | super::bus_events::PENDING
+                | crate::measurement::xcp_replay::CONTEXT_FILE
+        ) && kind.is_file()
+        {
             continue;
         }
         if name == "recording.complete" {
