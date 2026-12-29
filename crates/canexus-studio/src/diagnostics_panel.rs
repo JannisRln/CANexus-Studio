@@ -34,6 +34,8 @@ pub(crate) struct DiagnosticsPanel {
     raw: String,
     selected: Option<u64>,
     issues_only: bool,
+    history_query: String,
+    reveal_detail: bool,
     focus_raw: bool,
     error: Option<String>,
     bus: Bus,
@@ -372,6 +374,7 @@ impl DiagnosticsPanel {
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
+        let previous_issues = self.issues_only;
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong(format!("History ({})", self.controller.history().len()));
             components::checkbox(ui, &mut self.issues_only, "Issues only")
@@ -379,7 +382,7 @@ impl DiagnosticsPanel {
             if components::button(
                 ui,
                 ButtonKind::Quiet,
-                "Clear",
+                "Clear history",
                 !self.controller.history().is_empty(),
             )
             .on_hover_text("Clear request history")
@@ -388,66 +391,95 @@ impl DiagnosticsPanel {
                 self.controller.clear_history();
                 self.selected = None;
                 self.issues_only = false;
+                self.history_query.clear();
             }
         });
         if self.controller.history().is_empty() {
             components::empty_state(ui, "No requests yet. Send a request to start the history.");
             return;
         }
-        // Keep the selected response reachable even with a full history.
-        egui::ScrollArea::vertical()
-            .id_salt("diagnostics-history-scroll")
-            .max_height(240.0)
-            .show(ui, |ui| {
-                let mut visible = 0;
-                for entry in self.controller.history().iter().rev() {
-                    if self.issues_only && !is_issue(&entry.outcome) {
-                        continue;
-                    }
-                    visible += 1;
-                    ui.push_id(entry.number, |ui| {
-                        let selected = self.selected == Some(entry.number);
-                        components::toolbar_group(ui, |ui| {
-                            if components::toggle_button(
-                                ui,
-                                selected,
-                                &format!("#{} {}", entry.number, entry.service),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.selected = Some(entry.number);
-                            }
-                            components::status(
-                                ui,
-                                outcome_status(&entry.outcome),
-                                &short_result(&entry.outcome),
-                            );
-                            ui.monospace(elapsed_text(entry));
-                            ui.label(entry.link.as_deref().unwrap_or("Demo ECU"));
-                        });
-                        let direction = if matches!(entry.outcome, Outcome::Blocked(_)) {
-                            "Blocked"
-                        } else {
-                            "TX"
-                        };
-                        ui.monospace(format!(
-                            "{direction}  {}",
-                            history_preview(&entry.request_bytes)
-                        ));
-                        if !entry.response_bytes.is_empty() {
-                            ui.monospace(format!("RX  {}", history_preview(&entry.response_bytes)));
-                        }
-                        if entry.pending_count != 0 {
-                            ui.label(format!("{} pending responses", entry.pending_count));
-                        }
-                        ui.separator();
-                    });
-                }
-                if visible == 0 {
-                    components::empty_state(ui, "No issues in history.");
-                }
+        let search = components::text_field(
+            ui,
+            "Search history",
+            egui::TextEdit::singleline(&mut self.history_query)
+                .hint_text("Service, target, result or hex bytes")
+                .char_limit(128)
+                .desired_width(f32::INFINITY),
+            false,
+        )
+        .on_hover_text("Search complete requests and responses, e.g. F190 or 7F 22 31");
+        let history = self.controller.history();
+        let filter = HistoryFilter::new(&self.history_query, self.issues_only);
+        let mut entries: Vec<_> = history
+            .iter()
+            .rev()
+            .filter(|entry| filter.matches(entry))
+            .collect();
+        let mut reset = false;
+        if self.issues_only || !self.history_query.is_empty() {
+            components::toolbar_group(ui, |ui| {
+                ui.label(format!("{} of {}", entries.len(), history.len()));
+                reset = components::button(ui, ButtonKind::Quiet, "Reset filters", true).clicked();
             });
+            if reset {
+                self.history_query.clear();
+                self.issues_only = false;
+                entries = history.iter().rev().collect();
+                ui.ctx().request_repaint();
+            }
+        }
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("diagnostics-history-scroll")
+            .max_height(240.0);
+        if reset || search.changed() || previous_issues != self.issues_only {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            if entries.is_empty() {
+                components::empty_state(ui, "No matches. Reset filters to see all requests.");
+            }
+            for entry in entries {
+                ui.push_id(entry.number, |ui| {
+                    let selected = self.selected == Some(entry.number);
+                    components::toolbar_group(ui, |ui| {
+                        if components::toggle_button(
+                            ui,
+                            selected,
+                            &format!("#{} {}", entry.number, entry.service),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.selected = Some(entry.number);
+                            self.reveal_detail = true;
+                        }
+                        components::status(
+                            ui,
+                            outcome_status(&entry.outcome),
+                            &short_result(&entry.outcome),
+                        );
+                        ui.monospace(elapsed_text(entry));
+                        ui.label(entry.link.as_deref().unwrap_or("Demo ECU"));
+                    });
+                    let direction = if matches!(entry.outcome, Outcome::Blocked(_)) {
+                        "Blocked"
+                    } else {
+                        "TX"
+                    };
+                    ui.monospace(format!(
+                        "{direction}  {}",
+                        history_preview(&entry.request_bytes)
+                    ));
+                    if !entry.response_bytes.is_empty() {
+                        ui.monospace(format!("RX  {}", history_preview(&entry.response_bytes)));
+                    }
+                    if entry.pending_count != 0 {
+                        ui.label(format!("{} pending responses", entry.pending_count));
+                    }
+                    ui.separator();
+                });
+            }
+        });
     }
 
     fn load_raw(&mut self, bytes: &[u8]) {
@@ -459,7 +491,13 @@ impl DiagnosticsPanel {
 
     fn detail(&mut self, ui: &mut egui::Ui) {
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
-            ui.strong("Selected exchange");
+            let heading = ui.strong(match self.selected {
+                Some(number) => format!("Selected exchange #{number}"),
+                None => "Selected exchange".into(),
+            });
+            if std::mem::take(&mut self.reveal_detail) {
+                heading.scroll_to_me(Some(egui::Align::Min));
+            }
         });
         let Some(entry) = self
             .selected
@@ -484,6 +522,44 @@ impl DiagnosticsPanel {
             self.load_raw(&bytes);
             ui.ctx().request_repaint();
         }
+    }
+}
+
+struct HistoryFilter {
+    text: String,
+    bytes: Vec<u8>,
+    issues_only: bool,
+}
+
+impl HistoryFilter {
+    fn new(query: &str, issues_only: bool) -> Self {
+        let text = query.trim().to_ascii_lowercase();
+        let bytes = parse_hex_bytes(&text).unwrap_or_default();
+        Self {
+            text,
+            bytes,
+            issues_only,
+        }
+    }
+
+    fn matches(&self, entry: &HistoryEntry) -> bool {
+        if self.issues_only && !is_issue(&entry.outcome) {
+            return false;
+        }
+        let contains = |value: &str| value.to_ascii_lowercase().contains(&self.text);
+        self.text.is_empty()
+            || contains(entry.service)
+            || contains(entry.link.as_deref().unwrap_or("Demo ECU"))
+            || contains(&short_result(&entry.outcome))
+            || vin(entry).is_some_and(contains)
+            || (!self.bytes.is_empty()
+                && [&entry.request_bytes, &entry.response_bytes]
+                    .iter()
+                    .any(|payload| {
+                        payload
+                            .windows(self.bytes.len())
+                            .any(|window| window == self.bytes)
+                    }))
     }
 }
 
@@ -703,6 +779,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_combines_text_and_complete_payloads_with_issue_filter() {
+        let mut panel = DiagnosticsPanel::default();
+        panel.send(None);
+        let entry = panel.controller.history().back().unwrap();
+        for query in [
+            " ", "demo ecu", "F190", "0xf1 90", "Wcnx", "30 30 31", "positive",
+        ] {
+            assert!(HistoryFilter::new(query, false).matches(entry), "{query}");
+        }
+        for query in [",", "90 62", "F19", "7F 22"] {
+            assert!(!HistoryFilter::new(query, false).matches(entry), "{query}");
+        }
+        assert!(!HistoryFilter::new("F190", true).matches(entry));
+        let mut long = entry.clone();
+        long.response_bytes.resize(64, 0);
+        long.response_bytes.extend([0xab, 0xcd]);
+        assert!(HistoryFilter::new("AB CD", false).matches(&long));
+        panel.load_raw(&[0x22, 0xff, 0xff]);
+        panel.send(None);
+        let negative = panel.controller.history().back().unwrap();
+        assert!(HistoryFilter::new("7f2231", true).matches(negative));
+        assert!(HistoryFilter::new("nrc 0x31", true).matches(negative));
+        assert!(!HistoryFilter::new("F190", true).matches(negative));
+    }
+
+    #[test]
     fn inspect_vin_and_edit_without_transmitting_or_granting_permissions() {
         let mut panel = DiagnosticsPanel::default();
         panel.send(None);
@@ -806,6 +908,8 @@ mod tests {
         panel.mode = Mode::Form;
         let number = panel.controller.submit_form(&panel.form).unwrap();
         panel.selected = Some(number);
+        panel.history_query = "F190".into();
+        panel.issues_only = true;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             panel.show(ui, &Snapshot::default(), None)
         });

@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-039 — Search UDS history
+
+- In Progress. Codex, `feat/DEV-039-uds-history-search`, base `2b10e689`. REQ-DIAG-007, existing Diagnostics panel and its tests only. No transport changes.
+- Linux: isolated VIN search fixture passed, project state and diff checks passed. Panel tests, workspace and native CI pending. No hardware qualification.
+
 ## DEV-029 / DEV-032 — Kept favorites of the Symbol Explorer (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.

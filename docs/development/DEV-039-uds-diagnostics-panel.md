@@ -194,3 +194,13 @@ frames of a request to all ECUs, but does not join them to one transaction. The 
 the request. It cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
 would answer as well. Tests use the virtual bus and the mock adapter; no real ECU
 or driver is qualified. Test on an authorized bench before physical use.
+
+### Search history (REQ-DIAG-007)
+
+Search by service, target, result label, VIN or contiguous hex bytes. For
+example, enter `F190` for the VIN identifier or `7F 22 31` for a negative
+read response. Search checks the entire retained request and final response
+separately, including bytes beyond the row preview. Combine with **Issues only**
+to narrow the results. **Reset filters** keeps the history and selection.
+Selecting a row scrolls to the numbered exchange. Filtering leaves the
+inspected exchange available even if it falls outside the results.
