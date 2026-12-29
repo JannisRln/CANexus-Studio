@@ -30,6 +30,7 @@ use canexus_core::{
     },
 };
 use canexus_project::{
+    xcp_conversions::Conversion,
     xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract},
     FileRevision,
 };
@@ -72,6 +73,7 @@ struct Sent {
     probe: Probe,
     signals: Vec<XcpSignalKey>,
     events: Vec<Option<u16>>,
+    conversions: Vec<Option<Conversion>>,
     /// Plan of the session and which of its signals can be written.
     plan: u64,
     access: calibration::Access,
@@ -84,6 +86,7 @@ impl Sent {
         Wanted {
             signals: self.signals.clone(),
             events: self.events.clone(),
+            conversions: self.conversions.clone(),
             blocks: self.blocks.iter().map(|(key, _)| key.clone()).collect(),
         }
     }
@@ -104,11 +107,12 @@ fn settled<T: PartialEq>(pending: &mut Option<(T, Instant)>, wanted: T, now: Ins
     }
 }
 
-/// Signals, event channels and arrays a restart would use.
+/// Signals, event channels, conversions and arrays a restart would use.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Wanted {
     signals: Vec<XcpSignalKey>,
     events: Vec<Option<u16>>,
+    conversions: Vec<Option<Conversion>>,
     blocks: Vec<Selection>,
 }
 
@@ -394,6 +398,11 @@ fn assess(
         .iter()
         .map(|key| definition.daq.event_of(key.name()))
         .collect();
+    // An unusable conversion leaves the stored values without a unit.
+    let conversions = signals
+        .iter()
+        .map(|key| limits::conversion_of(key)?.ok())
+        .collect();
     let mut distinct: Vec<u16> = events.iter().copied().flatten().collect();
     distinct.sort_unstable();
     distinct.dedup();
@@ -455,6 +464,7 @@ fn assess(
             mapping,
             ieee: definition.daq.ieee754,
             events,
+            conversions,
             blocks,
         },
         channel,
@@ -784,6 +794,7 @@ impl EcuMeasurements {
                         .map(|ready| Wanted {
                             signals: ready.signals,
                             events: ready.key.events,
+                            conversions: ready.key.conversions,
                             blocks: ready.key.blocks,
                         })
                         .unwrap_or_default();
@@ -944,6 +955,7 @@ impl EcuMeasurements {
                     probe,
                     signals: ready.signals,
                     events: ready.key.events,
+                    conversions: ready.key.conversions,
                     plan: id,
                     access,
                     blocks,
@@ -1186,9 +1198,11 @@ fn view_text(definition: &EcuDefinition, ecu: &Ecu) -> String {
             if *changed {
                 text.push_str(match definition.daq.start {
                     DaqStart::WithMeasurement => {
-                        " The signals or rates changed: DAQ restarts to apply them."
+                        " The signals, rates or units changed: DAQ restarts to apply them."
                     }
-                    DaqStart::Manual => " The signals or rates changed: restart DAQ to apply them.",
+                    DaqStart::Manual => {
+                        " The signals, rates or units changed: restart DAQ to apply them."
+                    }
                 });
             }
             if ecu.refused > 0 {

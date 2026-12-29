@@ -14,6 +14,17 @@ max = 450.0
 factor = 0.1
 unit = "°"
 
+# Measured variables.
+[metadata."engine.engine_speed_rpm"]
+unit = "rpm"
+
+[metadata."engine.coolant_temp_dc"]
+factor = 0.1
+unit = "°C"
+
+[metadata."vehicle_speed_kmh"]
+unit = "km/h"
+
 # Axes of the calibration arrays.
 [metadata."cal_speed_axis_rpm"]
 unit = "rpm"

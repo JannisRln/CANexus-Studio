@@ -44,7 +44,7 @@ pub(crate) struct DynamicPlan {
     route: Probe,
     pub monitor: canexus_project::ElfRevisionMonitor,
     prepared: PreparedDaq,
-    descriptors: Arc<[XcpSignalDescriptor]>,
+    pub(crate) descriptors: Arc<[XcpSignalDescriptor]>,
     /// One DAQ list per event channel; list 0 has the route's spec.
     lists: Vec<dynamic_daq::ListRequest>,
 }

@@ -10,11 +10,11 @@ use canexus_core::xcp::{
     dwarf,
     dynamic_daq::Signal,
     identity::{elf_build_id, BuildIdContract, DaqIdentity},
-    metadata::{Definitions, SymbolRef},
+    metadata::{self, Definitions, Metadata, SymbolRef},
     scalar::{ElementMap, MapError},
     AddressGranularity, Padding,
 };
-use canexus_project::{ElfWatchWorker, FileRevision};
+use canexus_project::{xcp_conversions::Conversion, ElfWatchWorker, FileRevision};
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -143,7 +143,7 @@ impl Mapping {
 }
 
 /// Everything a dynamic DAQ plan depends on; a change rebuilds the plan.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Key {
     pub(super) generation: u64,
     pub(super) revision: FileRevision,
@@ -157,6 +157,8 @@ pub(super) struct Key {
     /// event. The route's spec must use the lowest of these events: it
     /// becomes list 0. Without any event the route's mode is polling.
     pub(super) events: Vec<Option<u16>>,
+    /// Conversion of the project per selection; empty for none.
+    pub(super) conversions: Vec<Option<Conversion>>,
     /// Arrays and data blocks, which are read and written on request.
     pub(super) blocks: Vec<Selection>,
 }
@@ -266,6 +268,44 @@ impl std::fmt::Display for Problem {
 }
 
 impl Key {
+    fn conversion(&self, index: usize) -> Option<&Conversion> {
+        self.conversions.get(index)?.as_ref()
+    }
+
+    /// The conversions in the form the decoder of the ECU answers takes.
+    fn definitions(&self) -> Result<Definitions, String> {
+        let entries = self
+            .selected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, selection)| {
+                let conversion = self.conversion(index)?;
+                let key = selection.key();
+                if self.selected[..index]
+                    .iter()
+                    .any(|other| other.key() == key)
+                {
+                    return None;
+                }
+                let symbol = SymbolRef::Direct { selector: key };
+                let conversion = if conversion.is_identity() {
+                    metadata::Conversion::Identity {}
+                } else {
+                    metadata::Conversion::Linear {
+                        scale: conversion.factor,
+                        offset: conversion.offset,
+                    }
+                };
+                let metadata = Metadata {
+                    conversion,
+                    ..Metadata::default()
+                };
+                Some((symbol, metadata))
+            });
+        Definitions::from_metadata("project", entries)
+            .map_err(|error| format!("Conversions of the project: {error:?}"))
+    }
+
     fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, Problem> {
         let expected = self.route.identity.ok_or("Choose an ECU identity check")?;
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
@@ -322,7 +362,7 @@ impl Key {
         let session = CalibrationSession::new_prepared(
             elf.bytes(),
             catalog.borrow_dependent(),
-            Definitions::default(),
+            self.definitions()?,
             Config {
                 endpoint: self.route.generation,
                 maps: &maps,
@@ -382,7 +422,8 @@ impl Key {
         let descriptors = self
             .selected
             .iter()
-            .map(|selection| {
+            .enumerate()
+            .map(|(index, selection)| {
                 let ecu = selection
                     .ecu
                     .as_deref()
@@ -400,7 +441,10 @@ impl Key {
                 .ok_or("Invalid measurement object")?;
                 Ok::<_, &str>(XcpSignalDescriptor {
                     key,
-                    unit: String::new(),
+                    unit: self
+                        .conversion(index)
+                        .map(|conversion| conversion.unit.clone())
+                        .unwrap_or_default(),
                     labels: super::value_labels(catalog.borrow_dependent(), selection),
                 })
             })
@@ -630,6 +674,14 @@ impl Setup {
             mapping,
             ieee: self.mapping.ieee,
             events: Vec::new(),
+            conversions: view
+                .selected
+                .iter()
+                .map(|selection| {
+                    let ecu = selection.ecu.as_deref()?;
+                    super::limits::conversion_of_path(ecu, &selection.label())?.ok()
+                })
+                .collect(),
             blocks: Vec::new(),
         };
         if self.key.as_ref() != Some(&key) {
@@ -800,6 +852,7 @@ mod tests {
             mapping: ecu_ranges(&ecu.daq.ranges).unwrap(),
             ieee: true,
             events: vec![None, None],
+            conversions: Vec::new(),
             blocks: Vec::new(),
         };
         let problem = key.prepare(&project).unwrap_err();
@@ -811,7 +864,25 @@ mod tests {
         assert!(problem.to_string().contains("cal_idle_rpm"));
         key.selected.pop();
         key.events.pop();
-        key.prepare(&project).unwrap();
+        let stored = key.prepare(&project).unwrap();
+        assert_eq!(stored.descriptors[0].unit, "");
+
+        // With a conversion the project gets the value in its unit.
+        let before = key.clone();
+        key.conversions = vec![Some(Conversion {
+            factor: 0.1,
+            offset: -40.0,
+            unit: "°C".into(),
+        })];
+        assert_ne!(key, before, "a new conversion needs a new plan");
+        let plan = key.prepare(&project).unwrap();
+        assert_eq!(plan.descriptors[0].unit, "°C");
+        let symbol = SymbolRef::Direct {
+            selector: key.selected[0].key(),
+        };
+        let definitions = key.definitions().unwrap();
+        let metadata = &definitions.metadata(&symbol).unwrap().metadata;
+        assert_eq!(metadata.physical(500.0), Ok(10.0));
     }
 
     #[test]
@@ -857,6 +928,7 @@ mod tests {
             mapping: vec![ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap()],
             ieee: false,
             events: Vec::new(),
+            conversions: Vec::new(),
             blocks: Vec::new(),
         };
         let mut polling = key.clone();

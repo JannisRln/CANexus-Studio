@@ -99,6 +99,10 @@ The XCP Workspace page and the demo project contain one.
    show what will be written.
    A conversion is `factor`, `offset` and `unit` in the entry of the parameter
    in `canexus/metadata`: physical = stored × factor + offset.
+   Plots, value displays and scripts get the physical value of
+   a variable with a conversion (DEV-DEC-124). The column **Raw** of a Numeric
+   Display and `raw` in a script are the stored value. A change of a conversion
+   restarts a running measurement like a change of the signals.
 8. **Parameter sets** keeps a named state of the parameters in this table.
    **Save ECU values as set…** takes the current ECU values. Choose a set to
    compare it with the ECU: a line above the table counts the differences, and
