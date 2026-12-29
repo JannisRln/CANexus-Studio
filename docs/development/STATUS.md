@@ -1,20 +1,25 @@
 # Implementation status
 
+## DEV-032 — Kept favorites of the CANopen object list (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2b10e689`; PR #675. Owned scope: Studio `canopen_description/favorites.rs` (new), favorites in `canopen_description.rs`. REQ-SIG-012 (partial), following DEV-DEC-157.
+- Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
+- Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
+
 ## DEV-039 — Search UDS history
 
 - In Progress. Codex, `feat/DEV-039-uds-history-search`, base `2b10e689`. REQ-DIAG-007, existing Diagnostics panel and its tests only. No transport changes.
-- Linux: isolated VIN search fixture passed, project state and diff checks passed. Panel tests, workspace and native CI pending. No hardware qualification.
+- PR #676. Linux at dc02dcf: 35 diagnostics tests passed (including 8 panel tests) with test binary debug symbols stripped after local storage exhaustion. Formatting, project state and diff checks passed. Refreshed against 363d73c. Workspace and native CI pending. No hardware qualification.
 
 ## DEV-029 / DEV-032 — Kept favorites of the Symbol Explorer (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674, merged as `2b10e689` with 7 of 7 checks passed on `7785f555`. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.
 - Changed: the favorite variables of the Symbol Explorer [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends and after a new build of the firmware, and are the same in all Symbol Explorers of the project.
 - Evidence (Linux, local): Clippy; 3783 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): adding, listing and removing, also for a table, and one after a restart. Not checked in the running app: a changed firmware, two Symbol Explorers; native Windows use.
-- Remaining: the favorites of the CANopen object list are not kept.
 
 ## DEV-008 — Presets of a Trace (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674. Owned scope: Studio `trace_presets.rs` (new), `project_record.rs`, `signal_favorites.rs`, `trace_filter_groups.rs`, `workspace_layout.rs`, Trace menu and column editor in `main.rs`. REQ-TRACE-057, REQ-TRACE-005, REQ-TRACE-027, DEV-DEC-161.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674, merged as `2b10e689` with 7 of 7 checks passed on `7785f555`. Owned scope: Studio `trace_presets.rs` (new), `project_record.rs`, `signal_favorites.rs`, `trace_filter_groups.rs`, `workspace_layout.rs`, Trace menu and column editor in `main.rs`. REQ-TRACE-057, REQ-TRACE-005, REQ-TRACE-027, DEV-DEC-161.
 - Added: [presets](DEV-008-trace-presets.md) in the menu of a Trace keep its columns, filters and colors, each if wanted, for the other Traces of the project and the next start. They replace the presets of the Classic columns, which a project did not keep.
 - Changed: a `workspace-layout.json` with the earlier column presets is no longer read (pre-release, DEV-DEC-041).
 - Evidence (Linux, local): Clippy; 3781 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): saving, replacing, applying and deleting; a preset with a filter group applied after a restart to a Trace without that group. Not checked: row colors and a second Trace in the running app, native Windows use, the installed-app X11 tests.
