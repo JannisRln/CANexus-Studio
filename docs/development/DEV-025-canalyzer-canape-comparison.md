@@ -40,7 +40,7 @@ column was checked in the code or in the running demo project.
 ## Largest remaining gaps, in suggested order
 
 1. Conversions with a table or another formula (REQ-CAL-011).
-2. Scrolling a large map to the operating point (REQ-CAL-009).
+2. An optional 3D view of maps (REQ-CAL-005, P2).
 
 ## Public sources for the Vector tools
 

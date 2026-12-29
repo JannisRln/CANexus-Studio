@@ -102,6 +102,9 @@ struct Settings {
     heat: bool,
     #[serde(skip_serializing_if = "is_default")]
     chart: bool,
+    /// Scroll to the operating point.
+    #[serde(skip_serializing_if = "is_default")]
+    follow: bool,
     /// Read the values again every second.
     #[serde(skip_serializing_if = "is_default")]
     live: bool,
@@ -395,6 +398,7 @@ impl ArrayView {
             columns: columns.as_ref(),
             rows: rows.as_ref(),
             point: point.as_ref(),
+            follow: self.settings.follow,
         };
         if content.writable {
             operations(ui, runtime, &content, block);
@@ -776,6 +780,12 @@ impl ArrayView {
         }
         ds::checkbox(ui, &mut settings.heat, "Color cells by value");
         ds::checkbox(ui, &mut settings.chart, "Chart of the selected row");
+        let inputs = settings.column_input.is_some() || settings.row_input.is_some();
+        ui.add_enabled_ui(inputs, |ui| {
+            ds::checkbox(ui, &mut settings.follow, "Follow the operating point")
+                .on_hover_text("Scroll to it when it moves to other cells")
+                .on_disabled_hover_text("Choose the inputs under Axes first");
+        });
         ui.separator();
         ui.horizontal(|ui| {
             let edit = egui::DragValue::new(&mut settings.columns)

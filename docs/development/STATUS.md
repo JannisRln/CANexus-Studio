@@ -1,11 +1,16 @@
 # Implementation status
 
+## DEV-025 — A large map follows the operating point (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MERGEBASE`; PR opened with this change. Owned scope: `project_pages/xcp/array/grid.rs`, `array.rs`, `contracts.rs`. REQ-CAL-003, REQ-CAL-009 (partial).
+- Implemented: "View > Follow the operating point" of an XCP Array scrolls to the cells around the point when it moves to others. It does not scroll while a cell is edited, while the mouse is pressed or after the measurement. The setting is personal and off at first.
+- Evidence (Linux, local): Clippy; 3598 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a map with three visible rows followed the load up and down. Not checked: a real ECU, native Windows use, light theme.
+
 ## DEV-025 — Limits of a whole array in its unit (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `342385cf`; PR opened with this change. Owned scope: `project_pages/xcp/array.rs`, `array/numbers.rs`, `array/from_a2l.rs`, `from_a2l.rs`. REQ-CAL-011 (partial).
 - Implemented: the limits of an XCP Array are shown and typed in the unit of its values. The project keeps them as stored values. "From A2L" takes them if the project has none. The limits of a reciprocal conversion stay stored values, because 0 can be between them.
 - Evidence (Linux, local): Clippy; 3597 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: limits from the file, another maximum, a refused value, saving. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
-- Remaining: scrolling a large map to the operating point.
 
 ## DEV-025 — Curves and maps stored together with their axes (2026-12-29)
 
@@ -13,7 +18,6 @@
 - Implemented: "From A2L" of an XCP Array finds the axes of a curve or map with `STD_AXIS`, with their inputs, units and conversions. It compares the places of the record layout with the structure in the firmware and takes nothing if they differ.
 - The demo firmware has such a map, `cal_torque_map`. The addresses of its other variables stay. The demo project gets a new folder.
 - Evidence (Linux, local): Clippy; 3596 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: axes, inputs, units and operating point of the new map. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
-- Remaining: scrolling a large map to the operating point.
 
 ## DEV-025 — Reciprocal conversions (2026-12-29)
 
@@ -27,7 +31,6 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `08cd6dc5`; PR #650, merged as `d393799b` with 10 of 10 checks passed on `fb81e052`. Owned scope: `project_pages/xcp/array/points.rs` (new), `array.rs`, `array/axes.rs`, `array/from_a2l.rs`, `xcp/from_a2l.rs`, `symbol_search/a2l.rs`. REQ-CAL-003, REQ-CAL-004, REQ-CAL-009 (partial), DEV-DEC-132.
 - Implemented: an axis can have points that the ECU does not store. They are typed or pasted in a dialog, or taken from the A2L file (`FIX_AXIS_PAR`, `FIX_AXIS_PAR_DIST`, `FIX_AXIS_PAR_LIST`) with the unit and the linear conversion of the axis. Headers, chart, copied text and operating point use them like the points of an array.
 - Evidence (Linux, local): Clippy; 3590 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU and a small A2L file: a curve with a fixed axis and its input from the file, other points in the dialog, saving, and a map with both axes and inputs from the file. Not checked: a real ECU, a real A2L file, native Windows use, light theme.
-- Remaining: scrolling a large map to the operating point.
 
 ## DEV-025 — Operating point in curves and maps (2026-12-29)
 

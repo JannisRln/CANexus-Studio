@@ -215,7 +215,9 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    shows it in the chart. The line above the grid has the inputs and the value
    at this point, linear between the values of the ECU; the ECU may calculate it
    in another way. An input in another unit than its axis is not placed. **From
-   A2L** also takes the inputs (`InputQuantity`).
+   A2L** also takes the inputs (`InputQuantity`). **View > Follow the operating
+   point** scrolls a large map when the point moves to other cells, but not while
+   you type or drag. This setting is personal.
 10. If the project has a conversion of the array, the cells, the chart and the
    tooltips show the values in their unit (DEV-DEC-123). The line above the grid
    names the calculation. **Limits** are in this unit too and are saved as
