@@ -162,8 +162,10 @@ the value does not change. The Numeric Display and a live XCP Array have it too.
 Written values are in the working memory of the ECU and lost on a reset.
 A variable is read-only when it is constant or in read-only memory of the ELF,
 larger than 6 bytes, or when the ECU setup has no firmware identity check.
+It is "measured only" while no address range is entered in the ECU setup:
+**Enter RAM of the ELF** there permits writing.
 
-A variable outside the readable address ranges of the ECU setup is not
+A variable outside the RAM of the ELF, or outside the entered address ranges, is not
 measured: its row says "Outside readable ranges", and the ECU in the status bar
 says "some not readable". The other variables are measured. Add the range in the
 ECU setup to read it.

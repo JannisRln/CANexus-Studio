@@ -127,10 +127,7 @@ impl ElfArtifact {
             .iter()
             .find(|resource| resource.kind == ResourceKind::Elf && resource.index == index)
             .ok_or(ElfArtifactError::UnknownResource)?;
-        let input = project
-            .instance
-            .input(&resource.expression)
-            .map_err(|_| ElfArtifactError::Unavailable)?
+        let input = crate::ProjectInput::new(resource.path.clone())
             .at_revision(resource.revision)
             .ok_or(ElfArtifactError::Unavailable)?;
         let actual = input.expected().length();

@@ -7,13 +7,13 @@ formula = "BatteryVoltage * BatteryCurrent"
 [inputs.BatteryVoltage]
 kind = "dbc"
 path = "demo-vehicle.dbc"
-channel = 0
+channel = "can1_powertrain"
 can_id = 1000
 signal = "BatteryVoltage"
 
 [inputs.BatteryCurrent]
 kind = "dbc"
 path = "demo-vehicle.dbc"
-channel = 0
+channel = "can1_powertrain"
 can_id = 1000
 signal = "BatteryCurrent"

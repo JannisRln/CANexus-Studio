@@ -555,10 +555,7 @@ fn paint_cell(
 }
 
 fn channel_text(channel: Option<u32>) -> String {
-    channel.map_or_else(
-        || "All".to_owned(),
-        |channel| format!("CAN {}", u64::from(channel) + 1),
-    )
+    channel.map_or_else(|| "All".to_owned(), crate::channel_names::label)
 }
 
 impl GroupEditor<'_> {

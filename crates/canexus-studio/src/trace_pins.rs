@@ -28,6 +28,7 @@ const MAX_NAME: usize = 128;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SignalPin {
+    #[serde(with = "crate::channel_names")]
     pub(crate) channel: u32,
     pub(crate) id: u32,
     pub(crate) extended: bool,

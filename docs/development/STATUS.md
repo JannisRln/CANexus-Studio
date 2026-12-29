@@ -195,8 +195,27 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-044 — The ECU file no longer depends on a build (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts; proposal approved, parts 3 and 4 of 4); branch `claude/friendly-brahmagupta-b227f5`; follows PR #664. Owned scope: Core `xcp/identity.rs`, `xcp/calibration.rs`; `canexus-project` `local_firmware.rs`, `xcp_ecu.rs`; Studio `project_pages/xcp/{dynamic,ecu_setup,measure}.rs`, `project_ui.rs`. REQ-GIT-012, REQ-GIT-016, DEV-DEC-145, DEV-DEC-146.
+- Implemented: without entries, the [RAM and the EPK address come from the ELF](../requirements/xcp-project-storage-contract.md#values-that-follow-the-firmware-2026-12-29-dev-dec-145), for measuring only. Each person can choose [their own place of the ELF](../requirements/xcp-project-storage-contract.md#firmware-path-of-one-computer-2026-12-29-dev-dec-146) without changing the project.
+- Safety: writing still needs an address range that a person entered and a matching identity. New reason `WriteBlock::MeasureOnly`, tested for single values, arrays and values behind pointers.
+- Tests: two clones with different builds in different folders (`builds_tests.rs`). Each checks the ECU for its own build, a rebuild leaves `git status` empty, and changes of both to the ECU merge.
+- Evidence (Linux, local): fmt, clippy with `-D warnings`, project state and all workspace tests (3701 passed, 0 failed, 83 ignored). In the running app (Xvfb, demo project, simulated ECU, scripted file dialog): the ELF of another folder chosen and `git status` empty; measured without entered ranges, the Calibration Table read-only; back to the path of the project while measuring, which connected again.
+- The demo project gets a new folder. Remaining: the A2L path has no personal place; a clear EPK depends on the name of the object in the ELF; real ECU and native Windows by hand.
+
+## DEV-029 / DEV-025 — Channels saved by name (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts; proposal approved, part 2 of 4); branch `claude/friendly-brahmagupta-b227f5`; follows PR #664. Owned scope: `canexus-project` `channel_ref.rs`, `computed_definition.rs`; Studio `channel_names.rs`, `project_pages.rs`, `project_pages/contracts.rs`, `trace_filter_files.rs`, `computed_signals.rs`. REQ-GIT-012, REQ-GIT-015, DEV-DEC-144.
+- Implemented: every setting in a project file names its channel ([rules](DEV-029-modular-page-storage.md#channels-by-name-2026-12-29)). A channel that is not in the project keeps its name and matches no frame. The shown widgets are read again when channels were added or removed in the application.
+- Corrected: after somebody added a channel that sorts first, a Trace filter for "CAN 1" silently applied to the new channel.
+- Tests: every widget with a channel, with another channel added before, without the channels and with a channel named "all"; a filter file and a project whose channels change.
+- Evidence (Linux, local): fmt, clippy with `-D warnings`, project state and all workspace tests (3694 passed, 0 failed, 83 ignored). Tried in the running app (Xvfb, demo project): a filter for the first channel, a channel added before it and saved; only `canexus.toml` changed, and the open filter followed its channel.
+- The demo project gets a new folder. Remaining: the application still labels channels "CAN 1"; frames of a finished measurement keep the numbers they had; native Windows by hand.
+
 ## DEV-029 / DEV-044 — ECU variables saved by name, independent of the build (2026-12-29)
 
+- Integrated: PR #664 (`fb96eb8f`), all CI jobs green on Windows and Linux.
 - In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts when the ELF changes; proposal approved); branch `claude/friendly-brahmagupta-b227f5`; base `4060547f`. Owned scope: `canexus-firmware-debug` `selector.rs`, Core `measurement/xcp.rs`, `canexus-project` `computed_definition.rs`, Studio `project_pages/xcp.rs`, `xcp/routes.rs`, `xcp/signal_list.rs`, `xcp/symbol_index.rs`, `signals.rs`. REQ-GIT-012, REQ-GIT-015, REQ-XCP-UX-014, DEV-DEC-143.
 - Found with real GCC builds and `git merge`: a signal saved with the ELF of one person was missing in the ELF of another one, because the build folder was part of its name; a new channel changed 12 signal lines in 3 files and conflicted with a signal added by someone else.
 - Implemented: plots, value displays, the Calibration Table, computed signals and XCP tools save ECU and variable only ([format](../requirements/xcp-project-storage-contract.md#names-of-variables-2026-12-29-dev-dec-143)). Firmware and route come from the ECU definition. **Use current firmware** is gone, because a changed firmware or route applies at once. The Symbol Explorer names the source file of a variable.

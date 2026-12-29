@@ -404,6 +404,7 @@ pub(crate) struct DbcSignalBinding {
     /// Absolute DBC path, or None for the bundled demo.
     pub(crate) path: Option<PathBuf>,
     /// None means all channels; otherwise the exact configured channel.
+    #[serde(with = "crate::channel_names::optional")]
     pub(crate) channel: Option<u32>,
     pub(crate) message: u32,
     pub(crate) extended: bool,
@@ -437,7 +438,7 @@ impl DbcSignalBinding {
 pub(crate) enum SignalBinding {
     Dbc(DbcSignalBinding),
     Xcp(canexus_core::measurement::xcp::XcpSignalReference),
-    Canopen(CanopenSignal),
+    Canopen(#[serde(with = "crate::channel_names::canopen")] CanopenSignal),
     Computed(ComputedBinding),
 }
 

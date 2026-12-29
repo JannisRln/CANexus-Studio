@@ -462,6 +462,8 @@ pub struct ProjectUi {
     /// Last view that was read or written without an error.
     personal_stored: PersonalView,
     personal_save: Option<PersonalSave>,
+    /// A changed place of an ELF on this computer, being written and read.
+    local_elf: Option<mpsc::Receiver<Result<LoadedProject, String>>>,
     /// Time of the next write.
     personal_due: Option<Instant>,
     channel_draft: ChannelDefinitions,
@@ -554,6 +556,7 @@ impl ProjectUi {
             personal: PersonalView::default(),
             personal_stored: PersonalView::default(),
             personal_save: None,
+            local_elf: None,
             personal_due: None,
             channel_draft: BTreeMap::new(),
             channel_history: ChannelHistory::default(),
@@ -1072,9 +1075,112 @@ impl ProjectUi {
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
             || self.dbc_reload.is_some()
+            || self.local_elf.is_some()
             || self.scripts.borrow().pending_reference_edit()
             || self.job.is_some()
             || self.close_pending
+    }
+
+    /// Path of the ELF that this computer has at another place than the
+    /// project says.
+    pub(crate) fn local_elf(&self, expression: &str) -> Option<&Path> {
+        self.open
+            .as_ref()?
+            .resources
+            .iter()
+            .find(|resource| {
+                resource.kind == ResourceKind::Elf
+                    && resource.personal
+                    && resource.expression == expression
+            })
+            .map(|resource| resource.path.as_path())
+    }
+
+    /// Says where this computer has an ELF of the project; `None` returns to
+    /// the path of the project. Changes no project file and no draft.
+    pub(crate) fn set_local_elf(
+        &mut self,
+        expression: String,
+        path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() {
+            return Err("The project is busy. Try again.".into());
+        }
+        let file = self
+            .open
+            .as_ref()
+            .ok_or("No project is open.")?
+            .instance
+            .project_file()
+            .to_path_buf();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("project-local-elf".into())
+            .spawn(move || {
+                let result = canexus_project::set_local_elf(&file, &expression, path.as_deref())
+                    .and_then(|()| canexus_project::load(&file))
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })
+            .map_err(|error| error.to_string())?;
+        self.local_elf = Some(receiver);
+        Ok(())
+    }
+
+    /// Takes over the ELF files, and nothing else, of the project as read
+    /// again: other files keep their revision, and drafts stay.
+    fn poll_local_elf(&mut self) {
+        let Some(receiver) = &self.local_elf else {
+            return;
+        };
+        let loaded = match receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("worker stopped".into()),
+        };
+        self.local_elf = None;
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.workspace_message = Some(format!("Firmware of this computer: {error}"));
+                return;
+            }
+        };
+        let Some(project) = &mut self.open else {
+            return;
+        };
+        let resources = &loaded.resources;
+        for resource in &mut project.resources {
+            if resource.kind != ResourceKind::Elf {
+                continue;
+            }
+            // The project files can have changed on disk; those stay as open.
+            if let Some(new) = resources
+                .iter()
+                .find(|new| new.kind == resource.kind && new.expression == resource.expression)
+            {
+                let index = resource.index;
+                *resource = new.clone();
+                resource.index = index;
+            }
+        }
+        let is_elf = |diagnostic: &Diagnostic| {
+            diagnostic.key_path.starts_with("resources.elf[")
+                || diagnostic.code == canexus_project::DiagnosticCode::LocalFirmware
+        };
+        project.diagnostics.retain(|diagnostic| !is_elf(diagnostic));
+        project
+            .diagnostics
+            .extend(loaded.diagnostics.into_iter().filter(is_elf));
+        for monitor in self.xcp_monitors.get_mut().drain(..) {
+            monitor.invalidate();
+        }
+        self.watch_generation += 1;
+        self.watch = Some(Arc::new(ResourceWatch::new(project)));
+        self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
+        self.changes
+            .retain(|(kind, _), _| *kind != ResourceKind::Elf);
+        self.publish_facts();
     }
 
     fn dbc_draft_dirty(&self) -> bool {
@@ -1859,6 +1965,7 @@ impl ProjectUi {
         self.stage_script_references();
         self.poll_navigation_save();
         self.poll_personal_save();
+        self.poll_local_elf();
         if self.close_pending {
             self.close_pending = false;
             if let Some(flush) = self.personal_flush() {
@@ -2950,7 +3057,9 @@ fn resource_line(
         .path
         .strip_prefix(instance.context().project_dir())
         .unwrap_or(&resource.path);
-    let outside = if resource.is_outside(instance) {
+    let outside = if resource.personal {
+        " (only on this computer)"
+    } else if resource.is_outside(instance) {
         " (outside the project folder, not portable)"
     } else {
         ""
@@ -4605,6 +4714,62 @@ mod tests {
         assert_eq!(ui.open_project().unwrap().resources[0].revision, baseline);
         assert!(ui.elf_revision(0).is_none());
         assert!(!ui.configuration_dirty());
+    }
+
+    #[test]
+    fn a_chosen_elf_of_this_computer_applies_at_once_and_keeps_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("ecu/canexus.toml");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let manifest =
+            "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['firmware.elf']\n";
+        fs::write(&file, manifest).unwrap();
+        fs::write(file.with_file_name("firmware.elf"), b"of the project").unwrap();
+        let own = root.join("own.elf");
+        fs::write(&own, b"of this computer").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        ui.channel_draft.insert(
+            "can1".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        assert!(ui.configuration_dirty());
+        let read = |ui: &ProjectUi| {
+            let opened = ui.open_project().unwrap();
+            canexus_project::ElfArtifact::load(opened, 0, 1 << 10).unwrap()
+        };
+        let artifact = read(&ui);
+        let monitor = artifact.monitor();
+        ui.track_xcp_elf(monitor.clone());
+        for (path, bytes) in [
+            (Some(own.clone()), &b"of this computer"[..]),
+            (None, b"of the project"),
+        ] {
+            let generation = ui.elf_generation();
+            ui.set_local_elf("firmware.elf".into(), path.clone())
+                .unwrap();
+            assert!(ui.workspace_busy(), "nothing is saved in between");
+            assert!(ui.set_local_elf("firmware.elf".into(), None).is_err());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.local_elf.is_some() {
+                ui.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(ui.workspace_message, None);
+            assert_eq!(ui.local_elf("firmware.elf"), path.as_deref());
+            assert_eq!(read(&ui).bytes(), bytes);
+            assert!(ui.elf_revision(0).is_some());
+            assert_ne!(ui.elf_generation(), generation, "plans are made again");
+            assert!(!monitor.is_current());
+            assert!(ui.configuration_dirty(), "drafts stay");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), manifest);
     }
 
     #[test]

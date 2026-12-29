@@ -12,11 +12,10 @@ slave_id = 2033
 extended = false
 timeout_ms = 250
 
-# EPK string in PFLASH (A2L ADDR_EPK); the firmware has no GNU build ID.
+# The ECU must have the EPK text of the firmware file; the firmware has no GNU
+# build ID. Its place comes from the ELF, so a new build changes nothing here.
 [identity]
 kind = "epk"
-address = 0x80000014
-length = 32
 
 [connection]
 mode = "manual"
@@ -24,8 +23,7 @@ mode = "manual"
 # Dynamic DAQ: the measured signals follow from the plots and value displays.
 # The simulated ECU has a 10 ms, a 100 ms and a 1 ms event channel. Each
 # rate in use is measured as its own DAQ list; signals without a rate use
-# the default event 0. Its DSPR RAM is read at the ELF addresses. DAQ starts
-# with the measurement.
+# the default event 0. DAQ starts with the measurement.
 [daq]
 event = 0
 prescaler = 1
@@ -33,6 +31,8 @@ start = "with_measurement"
 ieee754 = true
 timestamp = true
 
+# Measuring needs no range: it follows the RAM of the ELF. This one permits the
+# Calibration Table to write.
 [[daq.ranges]]
 elf_start = 0x70000000
 length = 338

@@ -10,6 +10,7 @@ mod canopen_panel;
 mod canopen_sources;
 mod capture;
 mod channel_map_ui;
+mod channel_names;
 mod command_palette;
 mod computed_signals;
 mod craft_next_host;
@@ -7589,10 +7590,10 @@ impl App {
         let project = self.project.open_project().map(|project| {
             (
                 project.definition.workspace.clone(),
-                project.instance.context().project_dir().to_path_buf(),
+                project_pages::Home::of(project),
             )
         });
-        if let Some((model, directory)) = project {
+        if let Some((model, home)) = project {
             if !self.project_first && self.standalone_workspace.is_none() {
                 self.standalone_workspace =
                     Some((self.layout.clone(), self.current_workspace_views()));
@@ -7600,20 +7601,18 @@ impl App {
             self.project_pages = None;
             let personal = self.project.personal().clone();
             let model = model.map(|model| {
-                let contracts = project_pages::Contracts {
-                    directory: &directory,
-                };
+                let contracts = project_pages::Contracts { home: &home };
                 personal.apply(&model, &contracts)
             });
             let opened = if let Some(navigation) = self.project.navigation() {
                 let model = model.map(|model| navigation.apply(&model));
                 project_pages::ProjectPages::open_with_windows(
                     model,
-                    directory,
+                    home,
                     navigation.windows().clone(),
                 )
             } else {
-                project_pages::ProjectPages::open(model, directory)
+                project_pages::ProjectPages::open(model, home)
             };
             match opened {
                 Ok((mut pages, layout, views)) => {
@@ -7764,6 +7763,29 @@ impl App {
         let dirty = pages.dirty(saved);
         self.project.queue_personal(pages.personal());
         dirty || self.project.configuration_dirty()
+    }
+
+    /// Settings count the channels, so a channel that was added or removed
+    /// gives others a new number. The shown widgets are read again.
+    fn follow_project_channels(&mut self) {
+        let Some((pages, project)) = self.project_pages.as_ref().zip(self.project.open_project())
+        else {
+            return;
+        };
+        if pages.home().is_of(project) {
+            return;
+        }
+        let channels = project_pages::Home::of(project).channels;
+        let result = self.sync_project_page().and_then(|()| {
+            let pages = self.project_pages.as_mut().ok_or("No project is open")?;
+            pages.set_channels(channels)
+        });
+        match result {
+            Ok((layout, views)) => self.install_workspace_page(layout, views, true),
+            Err(error) => {
+                self.layout_message = Some(format!("Unable to follow the new channels: {error}"));
+            }
+        }
     }
 
     fn save_project_workspace(&mut self) {
@@ -10271,6 +10293,7 @@ impl eframe::App for App {
         if self.project.personal_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        self.follow_project_channels();
         // Frames of a deleted generator widget or page must not stay on the bus.
         let live_tx = self.capture.as_ref().map(Capture::tx);
         let pages = self.project_pages.as_ref();
@@ -10792,12 +10815,9 @@ impl eframe::App for App {
             let result = self.project.stage_trigger(&id, table);
             self.trigger.change_accepted(&id, result);
         }
-        let changes = self.signals.follow_computed(
-            self.project
-                .open_project()
-                .and_then(|project| project.instance.project_file().parent()),
-            self.project.computed(),
-        );
+        let changes = self
+            .signals
+            .follow_computed(self.project.open_project(), self.project.computed());
         for (id, table) in changes {
             let result = self.project.stage_computed(&id, table);
             self.signals.computed_accepted(&id, result);

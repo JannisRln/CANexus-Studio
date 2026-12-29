@@ -1,12 +1,11 @@
-use std::path::PathBuf;
-
 use canexus_project::contract::Scope;
 use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig};
 use canexus_project::merge_test::{self, json, Change, Report};
 use serde_json::{json, Value};
 
-use super::super::CATALOG;
+use super::super::{View, CATALOG};
 use super::*;
+use crate::channel_names::ChannelNames;
 
 type Apply = Box<dyn Fn(&str) -> String>;
 
@@ -20,8 +19,11 @@ fn widget(kind: &str, configuration: impl ToString) -> WidgetInstance {
     }
 }
 
-fn folder() -> PathBuf {
-    std::env::temp_dir().join("canexus-contract-test")
+fn home(channels: &[&str]) -> Home {
+    Home {
+        directory: std::env::temp_dir().join("canexus-contract-test"),
+        channels: ChannelNames::new(channels.iter().map(|&name| name.to_owned())),
+    }
 }
 
 fn set(path: &'static str, value: Value) -> (String, Apply) {
@@ -68,15 +70,14 @@ fn remove(path: &'static str, name: &str, entry: Value) -> (String, Apply) {
 
 /// One view with signals, groups and colors, and the changes users make.
 fn trace() -> (Value, Vec<(String, Apply)>) {
-    let pin = |id: u32, signal: &str| json!({"channel": 0, "id": id, "extended": false, "message": "M", "signal": signal});
-    let color =
-        |id: u32, color: &str| json!({"channel": 0, "id": id, "extended": false, "color": color});
+    let pin = |id: u32, signal: &str| json!({"channel": "can1", "id": id, "extended": false, "message": "M", "signal": signal});
+    let color = |id: u32, color: &str| json!({"channel": "can1", "id": id, "extended": false, "color": color});
     let group = |name: &str, first: u32| {
         let rules = |ids: std::ops::Range<u32>| -> Vec<Value> {
             ids.map(|id| json!({"id": format!("0x{:X}", first + 16 * id)}))
                 .collect()
         };
-        json!({"name": name, "channel": "CAN 1", "pass": rules(0..6), "stop": rules(8..9)})
+        json!({"name": name, "channel": "can1", "pass": rules(0..6), "stop": rules(8..9)})
     };
     let rule = |path: &'static str, name: &str, id: &str| {
         let (label, _) = add(path, name, json!({}));
@@ -134,7 +135,7 @@ fn trace() -> (Value, Vec<(String, Apply)>) {
 }
 
 fn plot() -> (Value, Vec<(String, Apply)>) {
-    let signal = |message: u32, signal: &str| json!({"path": "db/a.dbc", "channel": 0, "message": message, "extended": false, "signal": signal});
+    let signal = |message: u32, signal: &str| json!({"path": "db/a.dbc", "channel": "can1", "message": message, "extended": false, "signal": signal});
     let base = json!({
         "lanes": "overlay", "follow": true, "follow_window": 30.0,
         "bindings": [signal(1, "a"), signal(2, "b"), signal(3, "c"), signal(4, "d")]
@@ -161,7 +162,7 @@ fn xcp() -> (Value, Vec<(String, Apply)>) {
         "selected": [symbol("a"), symbol("b"), symbol("c")]
     });
     let changes = vec![
-        set("channel", json!(1)),
+        set("channel", json!("can2")),
         set("response_id", json!("7F2")),
         set("prescaler", json!(2)),
         remove("selected", "a", json!({"signal": "a"})),
@@ -172,7 +173,8 @@ fn xcp() -> (Value, Vec<(String, Apply)>) {
 }
 
 fn canopen() -> (Value, Vec<(String, Apply)>) {
-    let device = |node: u8| json!({"channel": 0, "node": node, "path": format!("eds/{node}.eds")});
+    let device =
+        |node: u8| json!({"channel": "can1", "node": node, "path": format!("eds/{node}.eds")});
     let base = json!({"bindings": [device(1), device(2), device(3)]});
     let changes = vec![
         set("timeout_ms", json!(500)),
@@ -190,7 +192,7 @@ fn canopen() -> (Value, Vec<(String, Apply)>) {
 
 fn j1939() -> (Value, Vec<(String, Apply)>) {
     let changes = vec![
-        set("channel", json!(1)),
+        set("channel", json!("can2")),
         set("own_address", json!(10)),
         set("ecu", json!(3)),
         set("previous", json!(true)),
@@ -277,8 +279,8 @@ fn report(kind: &str, base: &str, changes: &[(String, Apply)]) -> Report {
         .iter()
         .map(|(object, apply)| Change { object, apply })
         .collect();
-    let folder = folder();
-    let contracts = Contracts { directory: &folder };
+    let home = home(&["can1", "can2"]);
+    let contracts = Contracts { home: &home };
     merge_test::run(&contracts, &widget(kind, base), &changes)
         .unwrap_or_else(|error| panic!("{kind}: {error}"))
 }
@@ -311,13 +313,80 @@ fn changes_of_the_built_in_widgets_merge() {
             entry.kind
         );
         let settings = Contracts {
-            directory: &folder(),
+            home: &home(&["can1"]),
         }
         .contract(entry.kind)
         .settings
         .len();
         assert_eq!(settings == 0, changes.is_empty(), "{}", entry.kind);
     }
+}
+
+/// All settings that name a channel, and the names of `value` itself.
+fn channels(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                // A Trace also has a column and a text filter of this name.
+                let names = matches!(name.as_str(), "channel" | "dbc_channel");
+                if names && !value.is_boolean() && value != "" {
+                    found.push(value.clone());
+                }
+                channels(value, found);
+            }
+        }
+        Value::Array(entries) => entries.iter().for_each(|entry| channels(entry, found)),
+        _ => {}
+    }
+}
+
+/// Somebody else adds a channel that the application counts first. No widget
+/// changes, and each one still means the same channel.
+#[test]
+fn another_channel_changes_no_widget() {
+    let (old, new) = (home(&["can1", "can2"]), home(&["aux", "can1", "can2"]));
+    let canopen_signal = json!({
+        "resource": "a.eds", "channel": "can2", "node": 1, "direction": "transmit",
+        "pdo": 1, "index": 0x6041, "subindex": 0, "name": "Status"
+    });
+    let mut plot = plot().0;
+    let bindings = plot["bindings"].as_array_mut().unwrap();
+    bindings[0]["channel"] = Value::Null;
+    bindings.push(canopen_signal);
+    let mut trace = trace().0;
+    trace["preferences"]["summary_signals"] =
+        json!([{"channel": "can2", "id": 1, "extended": false, "message": "M", "signals": ["a"]}]);
+    trace["objects"]["filters"]["engine-1"]["pass"][1]["channel"] = json!("all");
+    trace["objects"]["filters"]["engine-1"]["pass"][2]["channel"] = json!("can2");
+    let j1939 = json!({"channel": "can2"});
+    for (kind, value, count) in [
+        ("builtin.trace", trace, 11),
+        ("builtin.graphics", plot.clone(), 5),
+        ("builtin.xcp.calibration", plot, 5),
+        ("builtin.canopen", canopen().0, 3),
+        (NETWORK_KIND, j1939.clone(), 1),
+        (DIAGNOSTICS_KIND, j1939.clone(), 1),
+        ("builtin.xcp.session", j1939, 1),
+    ] {
+        let saved = |home, text: &str| Contracts { home }.complete(&widget(kind, text)).unwrap();
+        let text = saved(&old, &value.to_string());
+        let mut names = Vec::new();
+        channels(&serde_json::from_str(&text).unwrap(), &mut names);
+        assert_eq!(names.len(), count, "{kind}: {text}");
+        assert!(names.iter().all(|name| !name.is_number()), "{kind}: {text}");
+        assert!(names.contains(&json!("can1")) || count == 1, "{kind}");
+        assert_eq!(saved(&new, &text), text, "{kind}");
+        // Without the channels the names stay, too.
+        assert_eq!(saved(&home(&[]), &text), text, "{kind}");
+    }
+    let shown = |home| {
+        let widget = widget(NETWORK_KIND, r#"{"channel":"can2"}"#);
+        let Ok(View::J1939(view)) = read_view(&widget, home, None) else {
+            panic!("no J1939 view");
+        };
+        view.view.channel
+    };
+    assert_eq!((shown(&old), shown(&new)), (1, 2));
 }
 
 /// One user adds the axis of the columns, another one that of the rows.
@@ -334,12 +403,12 @@ fn new_axes_of_an_array_merge() {
 
 /// Field names that a widget reads at `path`, from its own error message.
 fn fields(kind: &str, path: &str) -> Vec<String> {
-    let folder = folder();
-    let contracts = Contracts { directory: &folder };
+    let home = home(&["can1", "can2"]);
+    let contracts = Contracts { home: &home };
     let complete = contracts.complete(&widget(kind, "")).unwrap();
     let mut value: Value = serde_json::from_str(&complete).unwrap();
     value.pointer_mut(path).unwrap()["__probe"] = Value::Null;
-    let error = read_view(&widget(kind, value), &folder, Some(Panel::Canopen))
+    let error = read_view(&widget(kind, value), &home, Some(Panel::Canopen))
         .err()
         .unwrap();
     let names = error.split_once("expected").unwrap().1;
@@ -354,8 +423,8 @@ fn fields(kind: &str, path: &str) -> Vec<String> {
 /// A new setting has to be declared (REQ-GIT-016).
 #[test]
 fn every_setting_of_the_built_in_widgets_is_declared() {
-    let folder = folder();
-    let contracts = Contracts { directory: &folder };
+    let home = home(&["can1", "can2"]);
+    let contracts = Contracts { home: &home };
     for entry in CATALOG {
         let contract = contracts.contract(entry.kind);
         if contract.settings.is_empty() || entry.kind == GENERATOR_KIND {
@@ -401,8 +470,8 @@ fn every_setting_of_the_built_in_widgets_is_declared() {
 /// file (REQ-GIT-016).
 #[test]
 fn routes_and_messages_are_never_personal() {
-    let folder = folder();
-    let contracts = Contracts { directory: &folder };
+    let home = home(&["can1", "can2"]);
+    let contracts = Contracts { home: &home };
     for (kinds, settings) in [
         (&["builtin.xcp.array"][..], &["array", "live"][..]),
         (&["builtin.canopen"], &["bindings", "timeout_ms"]),

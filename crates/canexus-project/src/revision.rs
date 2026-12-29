@@ -175,14 +175,11 @@ impl ResourceWatch {
         let entries = project
             .resources
             .iter()
-            .filter_map(|resource| {
-                let input = project.instance.input(&resource.expression).ok()?;
-                Some(WatchedResource {
-                    kind: resource.kind,
-                    index: resource.index,
-                    input,
-                    baseline: resource.revision,
-                })
+            .map(|resource| WatchedResource {
+                kind: resource.kind,
+                index: resource.index,
+                input: ProjectInput::new(resource.path.clone()),
+                baseline: resource.revision,
             })
             .collect();
         Self { entries }

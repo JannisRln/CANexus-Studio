@@ -101,7 +101,9 @@ Dynamic DAQ now requires one explicit identity mode before FREE_DAQ
 prepared (`prepare_daq_with`); `begin` accepts only evidence of the same kind.
 EPK and unverified identities are invalid outside dynamic DAQ. The ECU project
 schema accepts `[identity] kind = "epk"` with `address`, `length` (1–128) and
-optional `extension`.
+optional `extension`. Without address and length, the plan takes them from the
+ELF it is made from (`automatic_epk`,
+[rules](../requirements/xcp-project-storage-contract.md#values-that-follow-the-firmware-2026-12-29-dev-dec-145)).
 
 The read-only address map accepts up to eight ranges (for example DSPR of
 several cores and LMU). An empty ECU start means identity mapping, and lengths

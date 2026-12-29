@@ -12,7 +12,7 @@ use eframe::egui;
 
 use super::{short_name, Check, ComputedSignals, Resolve};
 use crate::{
-    dbc_library::ChannelScope,
+    channel_names,
     plot::SignalBinding,
     toolbar_icons::{compact_icon, ToolbarIcon},
 };
@@ -337,8 +337,12 @@ impl Editor {
                     format!("Computed · {}", signals.name(id).unwrap_or(id))
                 }
                 ComputedInput::Dbc(dbc) => {
-                    let scope = dbc.channel.map_or(ChannelScope::All, ChannelScope::Channel);
-                    format!("{} · {} · {}", dbc.signal, scope.label(), dbc.path)
+                    let channel = match &binding {
+                        SignalBinding::Dbc(dbc) => dbc.channel,
+                        _ => None,
+                    };
+                    let channel = channel.map_or("all channels".into(), channel_names::label);
+                    format!("{} · {channel} · {}", dbc.signal, dbc.path)
                 }
                 _ => binding.label(),
             };

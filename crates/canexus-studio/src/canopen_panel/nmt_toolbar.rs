@@ -44,7 +44,7 @@ impl Selection {
 }
 
 pub(crate) fn channel_label(channel: ChannelId, name: Option<&str>) -> String {
-    let logical = format!("CAN {}", channel.get() + 1);
+    let logical = crate::channel_names::label(channel.get());
     match name {
         Some(name) if !name.trim().is_empty() && name != logical => format!("{name} · {logical}"),
         _ => logical,

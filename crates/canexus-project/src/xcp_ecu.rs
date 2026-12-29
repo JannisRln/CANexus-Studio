@@ -173,6 +173,9 @@ pub enum IdentityContract {
         extension: u8,
         length: u8,
     },
+    /// The same check with the EPK the loaded ELF declares: address and
+    /// length are not stored, because they can move with every build.
+    EpkFromElf { extension: u8 },
 }
 
 impl IdentityContract {
@@ -191,7 +194,7 @@ impl IdentityContract {
     #[must_use]
     pub fn build_id_contract(self) -> Option<BuildIdContract> {
         match self {
-            Self::None | Self::Epk { .. } => None,
+            Self::None | Self::Epk { .. } | Self::EpkFromElf { .. } => None,
             Self::VendorGetIdBuildId { get_id_type } => BuildIdContract::new(get_id_type),
         }
     }
@@ -533,19 +536,23 @@ fn parse_identity(table: &Table, err: ErrFn) -> Result<IdentityContract, EcuErro
         }
         Some("epk") => {
             reject_unknown(table, S, &["kind", "address", "length", "extension"], err)?;
-            let address = integer(table, S, "address", err)?
-                .ok_or_else(|| err("identity.address", EcuErrorReason::Missing))?;
+            let extension = integer(table, S, "extension", err)?.unwrap_or(0);
+            let extension = u8::try_from(extension)
+                .map_err(|_| err("identity.extension", EcuErrorReason::OutOfRange))?;
+            let address = integer(table, S, "address", err)?;
+            let length = integer(table, S, "length", err)?;
+            if address.is_none() && length.is_none() {
+                return Ok(IdentityContract::EpkFromElf { extension });
+            }
+            let address =
+                address.ok_or_else(|| err("identity.address", EcuErrorReason::Missing))?;
             let address = u32::try_from(address)
                 .map_err(|_| err("identity.address", EcuErrorReason::OutOfRange))?;
-            let length = integer(table, S, "length", err)?
-                .ok_or_else(|| err("identity.length", EcuErrorReason::Missing))?;
+            let length = length.ok_or_else(|| err("identity.length", EcuErrorReason::Missing))?;
             let length = u8::try_from(length)
                 .ok()
                 .filter(|length| (1..=128).contains(length))
                 .ok_or_else(|| err("identity.length", EcuErrorReason::OutOfRange))?;
-            let extension = integer(table, S, "extension", err)?.unwrap_or(0);
-            let extension = u8::try_from(extension)
-                .map_err(|_| err("identity.extension", EcuErrorReason::OutOfRange))?;
             Ok(IdentityContract::Epk {
                 address,
                 extension,
@@ -981,7 +988,19 @@ mode = "automatic"
             }
         );
         assert_eq!(epk.build_id_contract(), None);
+        for (body, extension) in [("", 0), ("\nextension = 2", 2)] {
+            let from_elf = parse_ecu("motor", &identity(&format!("kind = \"epk\"{body}"))).unwrap();
+            assert_eq!(
+                from_elf.identity,
+                IdentityContract::EpkFromElf { extension }
+            );
+        }
         for (body, field, expected) in [
+            (
+                "kind = \"epk\"\naddress = 1",
+                "identity.length",
+                EcuErrorReason::Missing,
+            ),
             (
                 "kind = \"epk\"\nlength = 4",
                 "identity.address",

@@ -9,8 +9,8 @@ use std::{
 
 use canexus_project::{
     interactive_generator::{GeneratorConfig, WIDGET_KIND as GENERATOR_KIND},
-    DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
-    WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+    DockAxis, DockNode, FloatingGroup, LoadedProject, WidgetInstance, WorkspaceCommand,
+    WorkspaceDefinition, WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
 use canexus_studio::design_system::{
     self,
@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
+    channel_names::ChannelNames,
     command_palette,
     generator_panel::{
         triggers::{Definition, Source},
@@ -521,7 +522,39 @@ pub(crate) fn portable_path(path: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(parts?.join("/")))
 }
 
-fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPreferences, String> {
+/// Folder and channels of a project: what saved settings refer to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Home {
+    pub(crate) directory: PathBuf,
+    pub(crate) channels: ChannelNames,
+}
+
+impl Home {
+    pub(crate) fn of(project: &LoadedProject) -> Self {
+        Self {
+            directory: project.instance.context().project_dir().to_path_buf(),
+            channels: ChannelNames::of(project),
+        }
+    }
+
+    /// Whether folder and channels are still those of the project.
+    pub(crate) fn is_of(&self, project: &LoadedProject) -> bool {
+        self.directory == project.instance.context().project_dir() && self.channels.are_of(project)
+    }
+}
+
+/// A folder without channels.
+#[cfg(test)]
+impl<T: AsRef<Path>> From<T> for Home {
+    fn from(directory: T) -> Self {
+        Self {
+            directory: directory.as_ref().to_path_buf(),
+            channels: ChannelNames::default(),
+        }
+    }
+}
+
+fn portable_plot(mut value: PlotPreferences, home: &Home) -> Result<PlotPreferences, String> {
     if !value.valid() {
         return Err("Invalid graphics configuration".into());
     }
@@ -530,7 +563,7 @@ fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPre
             continue;
         };
         if let Some(path) = &binding.path {
-            let relative = path.strip_prefix(directory).map_err(|_| {
+            let relative = path.strip_prefix(&home.directory).map_err(|_| {
                 "Graphics uses a DBC outside this project; remove that binding before saving"
             })?;
             binding.path = Some(portable_path(relative)?);
@@ -539,15 +572,15 @@ fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPre
     Ok(value)
 }
 
-fn decode_plot(configuration: &str, directory: &Path) -> Result<PlotPreferences, String> {
-    let mut value: PlotPreferences = decode(configuration)?;
+fn decode_plot(configuration: &str, home: &Home) -> Result<PlotPreferences, String> {
+    let mut value: PlotPreferences = home.channels.scope(|| decode(configuration))?;
     for binding in &mut value.bindings {
         let crate::plot::SignalBinding::Dbc(binding) = binding else {
             continue;
         };
         if let Some(path) = &binding.path {
             let relative = portable_path(path)?;
-            binding.path = Some(directory.join(relative));
+            binding.path = Some(home.directory.join(relative));
         }
     }
     if !value.valid() {
@@ -587,9 +620,13 @@ fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
     .find(|panel| static_kind(*panel) == Some(kind) && !used.contains(panel))
 }
 
-fn read_view(
+fn read_view(instance: &WidgetInstance, home: &Home, slot: Option<Panel>) -> Result<View, String> {
+    home.channels.scope(|| decode_view(instance, home, slot))
+}
+
+fn decode_view(
     instance: &WidgetInstance,
-    directory: &Path,
+    home: &Home,
     slot: Option<Panel>,
 ) -> Result<View, String> {
     if instance.configuration_version != 1 {
@@ -611,7 +648,7 @@ fn read_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             let files = std::mem::take(&mut value.objects).filters;
-            let opened = |path: &Path| Ok(directory.join(portable_path(path)?));
+            let opened = |path: &Path| Ok(home.directory.join(portable_path(path)?));
             value.preferences.groups.put_files(files, &opened);
             value.validate()?;
             // Match the live renderer's normalization before taking its projection
@@ -632,12 +669,12 @@ fn read_view(
         "builtin.database" => Err("Database does not accept instance settings".into()),
         "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
-        "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
-        "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
-        "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, directory)?)),
+        "builtin.graphics" => Ok(View::Plot(decode_plot(config, home)?)),
+        "builtin.numeric" => Ok(View::Numeric(decode_plot(config, home)?)),
+        "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, home)?)),
         "builtin.canopen" if slot.is_some() => {
             let mut value: CanopenPreferences = decode(config)?;
-            value.project_dir = Some(directory.to_path_buf());
+            value.project_dir = Some(home.directory.clone());
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
             Ok(View::Canopen(value))
         }
@@ -674,13 +711,17 @@ fn read_view(
     }
 }
 
-fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
+fn encode_view(view: &View, home: &Home) -> Result<String, String> {
+    home.channels.scope(|| view_text(view, home))
+}
+
+fn view_text(view: &View, home: &Home) -> Result<String, String> {
     match view {
         View::Trace(value) => {
             let mut value = value.as_ref().clone();
             value.validate()?;
             let stored = |path: &Path| {
-                let relative = path.strip_prefix(directory).map_err(|_| {
+                let relative = path.strip_prefix(&home.directory).map_err(|_| {
                     "Trace uses a DBC outside this project; remove that filter binding before saving"
                 })?;
                 portable_path(relative)
@@ -689,7 +730,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
             encode(&value)
         }
         View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
-            encode(&portable_plot(value.clone(), directory)?)
+            encode(&portable_plot(value.clone(), home)?)
         }
         View::Canopen(value) => {
             if !value.valid() {
@@ -750,14 +791,14 @@ fn projected_binding(
     instance: WidgetInstance,
     slots: &mut WidgetSlots,
     used: &mut HashSet<Panel>,
-    directory: &Path,
+    home: &Home,
     allow_trace: bool,
 ) -> Result<Binding, String> {
     let slot = candidate(&instance.kind, used);
     let view = if instance.kind == "builtin.trace" && !allow_trace {
         View::Unavailable("Trace limit reached (16 per page)".into())
     } else {
-        read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
+        read_view(&instance, home, slot).unwrap_or_else(View::Unavailable)
     };
     let panel = match &view {
         View::Unavailable(_)
@@ -778,7 +819,7 @@ fn projected_binding(
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
-    let baseline = encode_view(&view, directory)?;
+    let baseline = encode_view(&view, home)?;
     Ok(Binding {
         panel,
         instance,
@@ -966,11 +1007,11 @@ fn empty_projection() -> Projection {
 
 fn root_projection(
     model: &WorkspaceDefinition,
-    directory: &Path,
+    home: &Home,
     slots: &mut WidgetSlots,
 ) -> Result<Projection, String> {
     if WindowPlacement::root_has_pages(model) {
-        project(active_page(model), directory, slots)
+        project(active_page(model), home, slots)
     } else {
         Ok(empty_projection())
     }
@@ -979,7 +1020,7 @@ fn root_projection(
 fn build_detached(
     model: &WorkspaceDefinition,
     windows: &WindowPlacement,
-    directory: &Path,
+    home: &Home,
     slots: &mut WidgetSlots,
     previous: &mut Vec<DetachedPage>,
 ) -> Result<Vec<DetachedPage>, String> {
@@ -993,7 +1034,7 @@ fn build_detached(
                 .iter()
                 .find(|page| page.id == window.active)
                 .ok_or("Detached window has no active page")?;
-            Ok::<_, String>((window.clone(), project(page, directory, slots)?))
+            Ok::<_, String>((window.clone(), project(page, home, slots)?))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(projections
@@ -1057,7 +1098,7 @@ fn combined_views(mut root: Views, detached: &[DetachedPage]) -> Views {
 
 fn project(
     page: &WorkspacePage,
-    directory: &Path,
+    home: &Home,
     slots: &mut WidgetSlots,
 ) -> Result<Projection, String> {
     let mut used = HashSet::new();
@@ -1077,7 +1118,7 @@ fn project(
                 instance,
                 slots,
                 &mut used,
-                directory,
+                home,
                 trace_count <= MAX_TRACES_PER_PAGE,
             )
         })
@@ -2459,7 +2500,7 @@ pub(crate) fn widget_header_actions(
 pub(crate) struct ProjectPages {
     model: WorkspaceDefinition,
     unconfigured: bool,
-    directory: PathBuf,
+    home: Home,
     pub(crate) bindings: Vec<Binding>,
     slots: WidgetSlots,
     graph: Graph,
@@ -2481,7 +2522,7 @@ fn capture_projection(
     old_graph: &Graph,
     layout: &Layout<Panel>,
     views: &Views,
-    directory: &Path,
+    home: &Home,
 ) -> Result<(WorkspacePage, Vec<Binding>, Graph), String> {
     let mut bindings = old_bindings.to_vec();
     // A widget that left the dock without an explicit command is minimized,
@@ -2510,8 +2551,8 @@ fn capture_projection(
             configuration_version: 1,
             configuration: String::new(),
         };
-        let view = read_view(&instance, directory, Some(panel))?;
-        let baseline = encode_view(&view, directory)?;
+        let view = read_view(&instance, home, Some(panel))?;
+        let baseline = encode_view(&view, home)?;
         bindings.push(Binding {
             panel,
             instance,
@@ -2552,7 +2593,7 @@ fn capture_projection(
             }
             _ => {}
         }
-        let encoded = encode_view(&binding.view, directory)?;
+        let encoded = encode_view(&binding.view, home)?;
         if encoded != binding.baseline {
             binding.instance.configuration.clone_from(&encoded);
             binding.baseline = encoded;
@@ -2595,16 +2636,17 @@ fn capture_projection(
 impl ProjectPages {
     pub(crate) fn open(
         model: Option<WorkspaceDefinition>,
-        directory: PathBuf,
+        home: impl Into<Home>,
     ) -> Result<(Self, Layout<Panel>, Views), String> {
-        Self::open_with_windows(model, directory, WindowPlacement::default())
+        Self::open_with_windows(model, home, WindowPlacement::default())
     }
 
     pub(crate) fn open_with_windows(
         model: Option<WorkspaceDefinition>,
-        directory: PathBuf,
+        home: impl Into<Home>,
         mut windows: WindowPlacement,
     ) -> Result<(Self, Layout<Panel>, Views), String> {
+        let home = home.into();
         let unconfigured = model.is_none();
         let mut model = match model {
             Some(model) => model,
@@ -2612,14 +2654,14 @@ impl ProjectPages {
         };
         windows.reconcile(&mut model)?;
         let mut slots = WidgetSlots::default();
-        let projection = root_projection(&model, &directory, &mut slots)?;
-        let detached = build_detached(&model, &windows, &directory, &mut slots, &mut Vec::new())?;
+        let projection = root_projection(&model, &home, &mut slots)?;
+        let detached = build_detached(&model, &windows, &home, &mut slots, &mut Vec::new())?;
         let views = combined_views(projection.views, &detached);
         Ok((
             Self {
                 model,
                 unconfigured,
-                directory,
+                home,
                 bindings: projection.bindings,
                 slots,
                 graph: projection.graph,
@@ -2639,7 +2681,7 @@ impl ProjectPages {
     pub(crate) fn dock_id(&self) -> egui::Id {
         egui::Id::unique((
             "project-workspace",
-            &self.directory,
+            &self.home.directory,
             self.model.active_page(),
         ))
     }
@@ -2710,7 +2752,7 @@ impl ProjectPages {
 
     /// The OS window identity must not depend on the selected Page.
     pub(crate) fn window_namespace(&self) -> egui::Id {
-        egui::Id::unique(("project-page-windows", &self.directory))
+        egui::Id::unique(("project-page-windows", &self.home.directory))
     }
 
     pub(crate) fn observe_window(&mut self, id: u64, size: [u32; 2], position: Option<[i32; 2]>) {
@@ -2931,7 +2973,7 @@ impl ProjectPages {
                 )
             })
             .filter_map(|(page, widget)| {
-                let preferences = decode_plot(&widget.configuration, &self.directory).ok()?;
+                let preferences = decode_plot(&widget.configuration, &self.home).ok()?;
                 let place = SignalPlace {
                     title: widget.title.clone(),
                     page: Some(page.name.clone()),
@@ -3009,7 +3051,26 @@ impl ProjectPages {
 
     /// Project folder that portable references are relative to.
     pub(crate) fn directory(&self) -> &Path {
-        &self.directory
+        &self.home.directory
+    }
+
+    pub(crate) fn home(&self) -> &Home {
+        &self.home
+    }
+
+    /// Shows the pages again after the channels of the project changed. The
+    /// caller has captured what is shown: it was read with the old channels.
+    pub(crate) fn set_channels(
+        &mut self,
+        channels: ChannelNames,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        let old = std::mem::replace(&mut self.home.channels, channels);
+        let model = self.model.clone();
+        let shown = self.install_model(model, self.windows.clone(), self.unconfigured);
+        if shown.is_err() {
+            self.home.channels = old;
+        }
+        shown
     }
 
     /// EDS/DCF assignments of the CANopen Network Explorers on every page.
@@ -3046,7 +3107,8 @@ impl ProjectPages {
                 widget.kind == "builtin.canopen" && !live.contains(widget.id.as_str())
             });
         for widget in hidden {
-            if let Ok(view) = decode::<CanopenPreferences>(&widget.configuration) {
+            let view = || decode::<CanopenPreferences>(&widget.configuration);
+            if let Ok(view) = self.home.channels.scope(view) {
                 if view.valid() {
                     result.extend(view.bindings);
                 }
@@ -3092,7 +3154,7 @@ impl ProjectPages {
                 &self.graph,
                 layout,
                 views,
-                &self.directory,
+                &self.home,
             )?;
             let index = pages
                 .iter()
@@ -3120,7 +3182,7 @@ impl ProjectPages {
                 &window.graph,
                 &window.layout,
                 &view,
-                &self.directory,
+                &self.home,
             )?;
             *page = updated;
             secondary.push((bindings, graph));
@@ -3322,14 +3384,9 @@ impl ProjectPages {
         self.keep_j1939();
         windows.reconcile(&mut model)?;
         let mut slots = self.slots.clone();
-        let projection = root_projection(&model, &self.directory, &mut slots)?;
-        let detached = build_detached(
-            &model,
-            &windows,
-            &self.directory,
-            &mut slots,
-            &mut self.detached,
-        )?;
+        let projection = root_projection(&model, &self.home, &mut slots)?;
+        let detached =
+            build_detached(&model, &windows, &self.home, &mut slots, &mut self.detached)?;
         let views = combined_views(projection.views, &detached);
         slots.retain(&model);
         self.slots = slots;
@@ -4017,18 +4074,18 @@ mod tests {
         assert_eq!(ids.len(), page.widgets.len());
         for instance in &page.widgets {
             assert!(widget_room(instance, &page), "{}", instance.kind);
-            assert!(read_view(instance, Path::new("."), None).is_ok());
+            assert!(read_view(instance, &".".into(), None).is_ok());
             assert_ne!(widget_icon(&instance.kind), ToolbarIcon::Plugin);
         }
         assert!(matches!(
-            read_view(&page.widgets[0], Path::new("."), None),
+            read_view(&page.widgets[0], &".".into(), None),
             Ok(View::Xcp(_))
         ));
     }
 
     #[test]
     fn j1939_widgets_keep_their_own_settings_across_save_and_reopen() {
-        let directory = Path::new(".");
+        let directory = &Home::from(".");
         for kind in [NETWORK_KIND, DIAGNOSTICS_KIND] {
             assert_ne!(widget_icon(kind), ToolbarIcon::Plugin);
             // Two instances on one page, next to other widgets.
@@ -4216,16 +4273,29 @@ mod tests {
         let mut used = HashSet::new();
         let first = widget("inspector-a", "builtin.inspector", "Inspector A");
         let second = widget("inspector-b", "builtin.inspector", "Inspector B");
-        let a = projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
-            .unwrap();
-        let b = projected_binding(second, &mut slots, &mut used, directory.path(), true).unwrap();
+        let a = projected_binding(
+            first.clone(),
+            &mut slots,
+            &mut used,
+            &directory.path().into(),
+            true,
+        )
+        .unwrap();
+        let b = projected_binding(
+            second,
+            &mut slots,
+            &mut used,
+            &directory.path().into(),
+            true,
+        )
+        .unwrap();
         assert!(a.is_inspector() && b.is_inspector());
         assert_ne!(a.panel(), b.panel());
         let moved = projected_binding(
             first,
             &mut slots,
             &mut HashSet::new(),
-            directory.path(),
+            &directory.path().into(),
             true,
         )
         .unwrap();
@@ -4366,14 +4436,19 @@ mod tests {
         let second = widget("configuration-b", kind, "Another configuration view");
         let mut slots = WidgetSlots::default();
         let mut used = HashSet::new();
-        let first_binding =
-            projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
-                .unwrap();
+        let first_binding = projected_binding(
+            first.clone(),
+            &mut slots,
+            &mut used,
+            &directory.path().into(),
+            true,
+        )
+        .unwrap();
         let second_binding = projected_binding(
             second.clone(),
             &mut slots,
             &mut used,
-            directory.path(),
+            &directory.path().into(),
             true,
         )
         .unwrap();
@@ -4390,14 +4465,14 @@ mod tests {
             first,
             &mut slots,
             &mut HashSet::new(),
-            directory.path(),
+            &directory.path().into(),
             true,
         )
         .unwrap();
         assert_eq!(restored.panel(), first_binding.panel());
         let mut unsupported = second;
         unsupported.configuration = "{}".into();
-        assert!(read_view(&unsupported, directory.path(), None).is_err());
+        assert!(read_view(&unsupported, &directory.path().into(), None).is_err());
     }
 
     #[test]
@@ -4490,11 +4565,13 @@ mod tests {
         assert_ne!(widget_icon(kind), ToolbarIcon::Plugin);
         let mut instance = widget("database", kind, entry.label);
         let directory = tempfile::tempdir().unwrap();
-        let view = read_view(&instance, directory.path(), None).unwrap();
+        let view = read_view(&instance, &directory.path().into(), None).unwrap();
         assert!(matches!(view, View::Database(_)));
-        assert!(encode_view(&view, directory.path()).unwrap().is_empty());
+        assert!(encode_view(&view, &directory.path().into())
+            .unwrap()
+            .is_empty());
         instance.configuration = "{}".into();
-        assert!(read_view(&instance, directory.path(), None).is_err());
+        assert!(read_view(&instance, &directory.path().into(), None).is_err());
     }
 
     #[test]
@@ -5043,11 +5120,13 @@ mod tests {
         view.preferences.groups.groups[0].name = "Engine signals".into();
         view.preferences.groups.groups[0].pass[0].condition = "> 42".into();
         let mut instance = widget("trace-a", "builtin.trace", "A");
-        instance.configuration = encode_view(&View::Trace(Box::new(view)), first.path()).unwrap();
+        instance.configuration =
+            encode_view(&View::Trace(Box::new(view)), &first.path().into()).unwrap();
         assert!(!instance
             .configuration
             .contains(&first.path().display().to_string()));
-        let View::Trace(relocated) = read_view(&instance, second.path(), None).unwrap() else {
+        let View::Trace(relocated) = read_view(&instance, &second.path().into(), None).unwrap()
+        else {
             panic!("expected Trace configuration");
         };
         let groups = &relocated.preferences.groups;
@@ -5074,7 +5153,15 @@ mod tests {
         use crate::trace_filter_groups::{FilterKind, Target};
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("canexus.toml");
-        std::fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let channels = |names: &[&str]| {
+            let mut text = "schema_version = 1\n[project]\nname = 'ECU'\n".to_owned();
+            for name in names {
+                text += &format!("[channels.{name}]\ntype = 'can'\nbitrate = 500000\n");
+            }
+            std::fs::write(&project, text).unwrap();
+            canexus_project::load(&project).unwrap()
+        };
+        let home = Home::of(&channels(&["body"]));
         let mut view = TraceView::default();
         let groups = &mut view.preferences.groups;
         let target = Target {
@@ -5089,7 +5176,7 @@ mod tests {
         groups.renamed(1);
         let name = format!("{}.toml", groups.groups[0].file);
         let mut a = widget("a", "builtin.trace", "A");
-        a.configuration = encode_view(&View::Trace(Box::new(view)), directory.path()).unwrap();
+        a.configuration = encode_view(&View::Trace(Box::new(view)), &home).unwrap();
         let page = tab_page("main", "Main", vec![a, widget("b", "builtin.trace", "B")]);
         let model = WorkspaceDefinition::new("main".into(), vec![page]).unwrap();
         let mut editor = canexus_project::WorkspaceEdit::open(&project).unwrap();
@@ -5098,22 +5185,22 @@ mod tests {
         let file = folder.join("trace-a/filters").join(&name);
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "schema_version = 1\n\nname = \"Motor\"\n\nchannel = \"CAN 1\"\n\npass = [\n]\n\nstop = [\n  { id = \"0x123\" },\n]\n"
+            "schema_version = 1\n\nname = \"Motor\"\n\nchannel = \"body\"\n\npass = [\n]\n\nstop = [\n  { id = \"0x123\" },\n]\n"
         );
         std::fs::create_dir_all(folder.join("trace-b/filters")).unwrap();
         std::fs::copy(&file, folder.join("trace-b/filters").join(&name)).unwrap();
-        let opened = canexus_project::load(&project)
-            .unwrap()
-            .definition
-            .workspace;
+        // Somebody else adds a channel that is counted first.
+        let project = channels(&["aux", "body"]);
+        let home = Home::of(&project);
+        let opened = project.definition.workspace;
         let widgets = &opened.as_ref().unwrap().pages()[0].widgets;
         for (widget, enabled) in widgets.iter().zip([true, false]) {
-            let View::Trace(view) = read_view(widget, directory.path(), None).unwrap() else {
+            let View::Trace(view) = read_view(widget, &home, None).unwrap() else {
                 panic!("expected Trace configuration");
             };
             let groups = &view.preferences.groups.groups;
             assert_eq!((groups.len(), groups[0].name.as_str()), (1, "Motor"));
-            assert_eq!(groups[0].stop[0].target.channel, Some(0));
+            assert_eq!(groups[0].stop[0].target.channel, Some(1));
             // Which groups are on is not a part of the file.
             assert_eq!(groups[0].enabled, enabled);
         }
@@ -5140,7 +5227,7 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         let restored = project(
             &pages.model().pages()[0],
-            directory.path(),
+            &directory.path().into(),
             &mut WidgetSlots::default(),
         )
         .unwrap();
@@ -5340,7 +5427,8 @@ mod tests {
             }
         ));
         assert_eq!(page.floating_groups[0].width, 640);
-        let restored = project(page, directory.path(), &mut WidgetSlots::default()).unwrap();
+        let restored =
+            project(page, &directory.path().into(), &mut WidgetSlots::default()).unwrap();
         let restored_inspector = restored
             .bindings
             .iter()
@@ -5773,7 +5861,7 @@ mod demo_page_tests {
         for page in workspace.pages() {
             for widget in &page.widgets {
                 let slot = candidate(&widget.kind, &HashSet::new());
-                let view = read_view(widget, dir.path(), slot)
+                let view = read_view(widget, &dir.path().into(), slot)
                     .unwrap_or_else(|error| panic!("{}: {error}", widget.kind));
                 if let View::Plot(preferences)
                 | View::Numeric(preferences)

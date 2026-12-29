@@ -5,6 +5,8 @@
 mod address_names;
 mod array;
 mod blocks;
+#[cfg(test)]
+mod builds_tests;
 pub(crate) mod calibration;
 pub(crate) mod conversion_dialog;
 mod dynamic;
@@ -584,6 +586,7 @@ struct Runtime {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct XcpView {
+    #[serde(with = "crate::channel_names")]
     channel: u32,
     request_id: String,
     response_id: String,
