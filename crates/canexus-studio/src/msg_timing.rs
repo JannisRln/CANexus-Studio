@@ -938,6 +938,20 @@ BA_ "GenMsgCycleTime" BO_ 512 100;
         assert_eq!(fast.state, TimeoutState::WithinLimit);
         assert_eq!(state_text(fast), "OK");
         assert_eq!(ms_text(Some(periods.mean_ns)), "10.00 ms");
+        // The Trace names the same values.
+        let shown = crate::trace_timing::details(Some(&snapshot), &batch[0]).unwrap();
+        let shown: Vec<_> = shown.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "10.00 ms",
+                "10.00 ms (9.00 ms to 11.00 ms)",
+                "+0.00 ms",
+                "0.82 ms",
+                "OK (limit 15.00 ms, 1.5 \u{d7} cycle time)",
+                "4"
+            ]
+        );
         // Slow was never received on this channel.
         assert_eq!(snapshot.rows[1].state, TimeoutState::Unknown);
         assert_eq!(state_text(&snapshot.rows[1]), "Not seen");

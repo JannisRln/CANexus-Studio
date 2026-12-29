@@ -138,6 +138,7 @@ pub(crate) fn run_append(
     match request.spec.mode {
         TraceMode::Chronological => append_chronological(&request, &input),
         TraceMode::Fixed => match request.spec.sort {
+            _ if !request.spec.then.is_empty() => append_fixed::<MultiKey<'_>>(&request, &input),
             Column::Data => append_fixed::<DataKey>(&request, &input),
             Column::Name => append_fixed::<NameKey<'_>>(&request, &input),
             _ => append_fixed::<NumKey>(&request, &input),

@@ -93,6 +93,7 @@ mod trace_search;
 mod trace_signal_filter;
 mod trace_signals;
 mod trace_style;
+mod trace_timing;
 mod trace_tools;
 mod trace_unseen;
 mod trace_values;
@@ -481,17 +482,17 @@ impl Trace {
     fn jump_to_live(&mut self) {
         self.mode = TraceMode::Chronological;
         let controls = self.controls.get_mut(self.mode);
-        controls.sort = Column::Sequence;
-        controls.descending = false;
+        controls.sort_only(Column::Sequence, false);
         controls.follow = true;
         self.jump_to_live_pending = true;
         self.page_anchor = SequenceAnchor::Latest;
         self.edge_landing = None;
     }
 
-    /// Applies a header sort. Manual chronological sorting pauses only this
+    /// Applies a header sort; `further` adds the column to the ones sorted by
+    /// instead of replacing them. Manual chronological sorting pauses only this
     /// Trace's live following; Fixed row ordering remains independent.
-    fn set_sort(&mut self, column: Column) {
+    fn set_sort(&mut self, column: Column, further: bool) {
         let sequence_drawn = {
             let provider = self.provider_view().and_then(Result::ok);
             self.drawn_columns(provider.as_ref(), self.mode)
@@ -499,13 +500,14 @@ impl Trace {
                 .any(|(column, _, _)| *column == Column::Sequence)
         };
         let controls = self.controls.get_mut(self.mode);
-        if controls.sort == column && controls.descending && !sequence_drawn {
+        let alone = controls.sort == column && controls.then.is_empty();
+        if further {
+            controls.cycle_sort(column);
+        } else if alone && controls.descending && !sequence_drawn {
             // Without a Sequence header the third click restores its order.
-            controls.sort = Column::Sequence;
-            controls.descending = false;
+            controls.sort_only(Column::Sequence, false);
         } else {
-            controls.descending = controls.sort == column && !controls.descending;
-            controls.sort = column;
+            controls.sort_only(column, alone && !controls.descending);
         }
         if self.mode == TraceMode::Chronological {
             controls.follow = false;
@@ -650,7 +652,7 @@ impl Trace {
             trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
         }
         if self.mode == TraceMode::Chronological
-            && (self.delta_drawn() || controls.sort == Column::Delta)
+            && (self.delta_drawn() || controls.sort_place(Column::Delta).is_some())
         {
             trace_projection::annotate_same_id_deltas(
                 &mut rows,
@@ -672,6 +674,10 @@ impl Trace {
             if controls.descending {
                 rows.reverse();
             }
+            return Ok(rows);
+        }
+        if !controls.then.is_empty() {
+            trace_query::sort_page(&mut rows, controls, self.mode, ctx);
             return Ok(rows);
         }
         if controls.sort == Column::Data {
@@ -1666,16 +1672,19 @@ impl Panels<'_> {
             self.project.database_inspector(ui, view, self.signals);
             return;
         }
-        let (trace, snapshot) = if let Some(extra) = self.extra_traces.get_mut(&source) {
-            let (trace, snapshot, _) = extra.parts();
-            (trace, snapshot)
+        let (trace, snapshot, frozen) = if let Some(extra) = self.extra_traces.get_mut(&source) {
+            extra.parts()
         } else if self.project_bindings.is_some() {
             ds::status(ui, StatusKind::Warning, "Trace view unavailable");
             return;
         } else if source == Panel::ComparisonTrace {
-            (&mut *self.comparison, self.comparison_snapshot)
+            (
+                &mut *self.comparison,
+                self.comparison_snapshot,
+                self.frozen[1],
+            )
         } else {
-            (&mut *self.primary, self.snapshot)
+            (&mut *self.primary, self.snapshot, self.frozen[0])
         };
         let controls = trace.controls.get(trace.mode);
         let (xcp, observers) = (controls.xcp.clone(), controls.observers.clone());
@@ -1687,6 +1696,7 @@ impl Panels<'_> {
             transfers: Some(&snapshot.transfers),
             base: trace.controls.display.base,
             zone: trace_format::Zone::for_view(trace.controls.display.utc),
+            timing: (!frozen).then_some(&self.bus_stats.timing),
             ..ViewContext::default()
         };
         // Source frame of a multi-frame message chosen in the Inspector.
@@ -2428,7 +2438,8 @@ impl Panels<'_> {
             if toolbar_icon(ui, icon, label, tooltip, None, true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
-            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
+            // Directly in the row: a group would stack its buttons at the edge.
+            Self::page_controls(ui, snapshot, trace, page_index, frozen);
             ui.separator();
             Self::trace_more_menu(ui, trace, panel, clear_request);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
@@ -3116,18 +3127,21 @@ impl Panels<'_> {
                             .and_then(|provider| provider.title(column))
                             .unwrap_or_else(|| label.to_owned())
                     };
-                    let (sort, descending) = {
+                    let sorting = {
                         let controls = trace.controls.get(mode);
-                        (controls.sort, controls.descending)
+                        let place = controls.sort_place(column);
+                        place.map(|(place, descending)| Sorting {
+                            descending,
+                            // Only several columns need to be told apart.
+                            place: (!controls.then.is_empty()).then_some(place + 1),
+                        })
                     };
-                    let sorted = sort == column;
                     let active_filter = trace.controls.get(mode).column_filter_active(column);
                     // Draw sort/filter indicators as geometry, not font-dependent glyphs.
                     // Keep the accessible name (and keyboard contract) unchanged.
-                    let accessible_label = if sorted {
-                        format!("{label} {}", if descending { "↓" } else { "↑" })
-                    } else {
-                        label.clone()
+                    let accessible_label = match sorting {
+                        Some(sorting) => format!("{label} {sorting}"),
+                        None => label.clone(),
                     };
                     let background = ui.painter().add(egui::Shape::Noop);
                     let header = trace_header_button(
@@ -3141,14 +3155,14 @@ impl Panels<'_> {
                     if header.gained_focus() {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
-                    paint_trace_header(ui, &header, background, sorted, descending);
+                    paint_trace_header(ui, &header, background, sorting);
                     let filter_shown = column.filterable()
                         && (active_filter
                             || header.has_focus()
                             || ui.rect_contains_pointer(header.rect)
                             || header.rect.width() >= HEADER_FILTER_SHOWN_FROM);
                     let areas = trace_header_areas(
-                        header.rect, column_align(column), filter_shown, sorted,
+                        header.rect, column_align(column), filter_shown, sorting,
                     );
                     paint_trace_header_label(ui, areas.label, &label, column);
                     let filter_clicked = column.filterable()
@@ -3157,14 +3171,15 @@ impl Panels<'_> {
                         );
                     header.clone().on_hover_text(if column.sortable() {
                         format!(
-                            "{}Click to sort; funnel, right-click or Shift+F10 to filter",
+                            "{}Click to sort, Shift+click to sort by a further column; funnel, right-click or Shift+F10 to filter",
                             column_tooltip(column)
                         )
                     } else {
                         column_tooltip(column).to_owned()
                     });
                     if header.clicked() && column.sortable() {
-                        trace.set_sort(column);
+                        let further = ui.input(|input| input.modifiers.shift);
+                        trace.set_sort(column, further);
                     }
                     // Only a Classic layout can be rearranged; the other
                     // profiles keep their fixed column order.
@@ -3760,6 +3775,8 @@ impl Panels<'_> {
                                     let error = plugin_cells.and_then(|cells| cells.error(event));
                                     response.on_hover_text(error.unwrap_or(&cell))
                                 }
+                            } else if column == Column::Status {
+                                response.on_hover_ui(|ui| trace_timing::show(ui, view.timing, event))
                             } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
                             {
@@ -4187,6 +4204,25 @@ struct TraceHeaderAreas {
     label: egui::Rect,
 }
 
+/// How a header shows that its column is sorted by.
+#[derive(Clone, Copy, Debug)]
+struct Sorting {
+    descending: bool,
+    /// Place among several sort columns, from 1.
+    place: Option<usize>,
+}
+
+impl std::fmt::Display for Sorting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.descending { "↓" } else { "↑" })?;
+        self.place.map_or(Ok(()), |place| write!(f, " {place}"))
+    }
+}
+
+const SORT_ARROW_WIDTH: f32 = 12.0;
+/// Additional width for the place among several sort columns.
+const SORT_PLACE_WIDTH: f32 = 8.0;
+
 /// Splits a header into funnel and label. The funnel sits opposite the text:
 /// right of a left-aligned title, else at the left edge, so titles keep the
 /// edge of their cells. A sort indicator occupies the right edge.
@@ -4194,22 +4230,23 @@ fn trace_header_areas(
     rect: egui::Rect,
     align: egui::Align,
     filter_shown: bool,
-    sorted: bool,
+    sorting: Option<Sorting>,
 ) -> TraceHeaderAreas {
-    const SORT_INDICATOR_WIDTH: f32 = 12.0;
+    let numbered = sorting.is_some_and(|sorting| sorting.place.is_some());
+    let indicator = SORT_ARROW_WIDTH + if numbered { SORT_PLACE_WIDTH } else { 0.0 };
     const FILTER_WIDTH: f32 = 16.0;
     let filter_width = FILTER_WIDTH.min(rect.width() / 2.0);
     let at_right = align == egui::Align::Min;
     let filter = if at_right {
         // Fixed place, so sorting does not move the funnel.
-        let right = (rect.right() - SORT_INDICATOR_WIDTH).max(rect.left() + filter_width);
+        let right = (rect.right() - indicator).max(rect.left() + filter_width);
         rect.with_max_x(right).with_min_x(right - filter_width)
     } else {
         rect.with_max_x(rect.left() + filter_width)
     };
     let mut label = rect;
-    if sorted {
-        label.max.x -= SORT_INDICATOR_WIDTH;
+    if sorting.is_some() {
+        label.max.x -= indicator;
     }
     if filter_shown {
         if at_right {
@@ -4244,12 +4281,11 @@ fn paint_trace_header(
     ui: &egui::Ui,
     header: &egui::Response,
     background: egui::layers::ShapeIdx,
-    sorted: bool,
-    descending: bool,
+    sorting: Option<Sorting>,
 ) {
     let visuals = ui.visuals();
     let theme = design_system::theme_for(visuals);
-    let fill = if sorted || header.hovered() || header.has_focus() {
+    let fill = if sorting.is_some() || header.hovered() || header.has_focus() {
         theme.surface_container_high
     } else {
         theme.surface_container
@@ -4263,9 +4299,18 @@ fn paint_trace_header(
         visuals.widgets.noninteractive.bg_stroke,
     );
     let ink = visuals.selection.stroke.color;
-    if sorted {
+    if let Some(Sorting { descending, place }) = sorting {
         let x = rect.right() - 7.0;
         let y = rect.center().y;
+        if let Some(place) = place {
+            ui.painter().text(
+                egui::pos2(rect.right() - SORT_ARROW_WIDTH, y),
+                egui::Align2::RIGHT_CENTER,
+                place,
+                design_system::TypographyRole::LabelSm.font(),
+                ink,
+            );
+        }
         let sign = if descending { 1.0 } else { -1.0 };
         ui.painter().add(egui::Shape::convex_polygon(
             vec![
@@ -4660,7 +4705,7 @@ fn column_tooltip(column: Column) -> &'static str {
             "Seconds since the newest frame of this row, measured against the newest frame drawn in this view on the same clock. \"—\" when the clock is discontinuous.\n"
         }
         Column::Status => {
-            "Message timing from a configured timeout (Bus Statistics → Message timing): Timeout, OK or Unknown (gap). \"—\" without a configured timeout or while this view is frozen or paged back. Measured cycles alone never raise a warning.\n"
+            "Message timing from a configured timeout (Bus Statistics → Message timing): Timeout, OK or Unknown (gap). \"—\" without a configured timeout or while this view is frozen or paged back. Measured cycles alone never raise a warning. Point at a cell for the cycle time, the measured periods and the limit; the Property Inspector shows them too.\n"
         }
         Column::Interpretation => {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
@@ -4734,7 +4779,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Interpretation => trace_observers::detail(view, event)
             .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
-        Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
+        Column::Status => trace_timing::status(view.timing, event).to_owned(),
         Column::Change => trace_change::row_change(view.dbc, row).text(),
         Column::Reference => reference_cell(view, event),
         Column::Plugin { index, .. } => view
@@ -5291,6 +5336,7 @@ fn inspector(
         ));
         ui.end_row();
     });
+    trace_timing::show(ui, view.timing, event);
     ui.strong("Payload");
     let theme = design_system::theme_for(ui.visuals());
     for (index, line) in event.value.data().chunks(8).enumerate() {
@@ -11792,18 +11838,35 @@ mod tests {
     fn header_funnel_never_overlaps_the_title_or_sort_indicator() {
         for align in [egui::Align::Min, egui::Align::Center, egui::Align::Max] {
             for width in [72.0, 90.0, 300.0] {
-                for sorted in [false, true] {
+                for (sorting, indicator) in [
+                    (None, 0.0),
+                    (
+                        Some(Sorting {
+                            descending: false,
+                            place: None,
+                        }),
+                        12.0,
+                    ),
+                    (
+                        Some(Sorting {
+                            descending: true,
+                            place: Some(3),
+                        }),
+                        20.0,
+                    ),
+                ] {
                     let rect =
                         egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(width, 20.0));
-                    let areas = trace_header_areas(rect, align, true, sorted);
+                    let areas = trace_header_areas(rect, align, true, sorting);
                     assert!(rect.contains_rect(areas.filter) && rect.contains_rect(areas.label));
                     assert!(
                         areas.filter.right() <= areas.label.left()
                             || areas.label.right() <= areas.filter.left()
                     );
-                    if sorted {
+                    if sorting.is_some() {
                         assert!(
-                            areas.filter.right().max(areas.label.right()) <= rect.right() - 12.0
+                            areas.filter.right().max(areas.label.right())
+                                <= rect.right() - indicator
                         );
                     }
                 }
@@ -14525,7 +14588,7 @@ mod tests {
     fn chronological_manual_sort_pauses_only_that_trace() {
         let mut primary = Trace::default();
         let comparison = Trace::default();
-        primary.set_sort(Column::Id);
+        primary.set_sort(Column::Id, false);
 
         assert_eq!(
             primary.controls.get(TraceMode::Chronological).sort,
@@ -14535,7 +14598,7 @@ mod tests {
         assert!(comparison.controls.get(TraceMode::Chronological).follow);
 
         // Toggling direction remains a manual sort and keeps following paused.
-        primary.set_sort(Column::Id);
+        primary.set_sort(Column::Id, false);
         assert!(primary.controls.get(TraceMode::Chronological).descending);
         assert!(!primary.controls.get(TraceMode::Chronological).follow);
     }
@@ -14546,9 +14609,71 @@ mod tests {
             mode: TraceMode::Fixed,
             ..Trace::default()
         };
-        trace.set_sort(Column::Data);
+        trace.set_sort(Column::Data, false);
         assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
         assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn a_further_header_click_adds_turns_and_removes_a_sort_column() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        let order = |trace: &Trace| -> Vec<_> {
+            let columns = trace.controls.get(TraceMode::Fixed).sort_columns();
+            columns
+                .map(|level| (level.column, level.descending))
+                .collect()
+        };
+        // The capture order leaves no equal rows, so the click replaces it.
+        trace.set_sort(Column::Channel, true);
+        trace.set_sort(Column::Id, true);
+        trace.set_sort(Column::Id, true);
+        assert_eq!(
+            order(&trace),
+            [(Column::Channel, false), (Column::Id, true)]
+        );
+        trace.set_sort(Column::Count, true);
+        // A fourth column is not taken.
+        trace.set_sort(Column::Dlc, true);
+        assert_eq!(order(&trace).len(), trace_controls::MAX_SORT_COLUMNS);
+        trace.set_sort(Column::Id, true);
+        assert_eq!(
+            order(&trace),
+            [(Column::Channel, false), (Column::Count, false)]
+        );
+        trace.set_sort(Column::Channel, true);
+        trace.set_sort(Column::Channel, true);
+        assert_eq!(order(&trace), [(Column::Count, false)]);
+        trace.set_sort(Column::Id, true);
+        // Without Shift the clicked column sorts alone, ascending at first.
+        trace.set_sort(Column::Count, false);
+        assert_eq!(order(&trace), [(Column::Count, false)]);
+        trace.set_sort(Column::Count, true);
+        trace.set_sort(Column::Count, true);
+        assert_eq!(order(&trace), [(Column::Sequence, false)]);
+    }
+
+    #[test]
+    fn one_page_sorts_by_several_columns() {
+        let snapshot = captured_fixture();
+        let mut trace = Trace {
+            mode: TraceMode::Chronological,
+            ..Trace::default()
+        };
+        trace.set_sort(Column::Channel, true);
+        trace.set_sort(Column::Data, true);
+        trace.set_sort(Column::Data, true);
+        let rows = trace.rows(&snapshot).unwrap();
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.event.channel.get(), row.event.value.data().to_vec()))
+            .collect();
+        assert!(shown.len() > 2);
+        let mut expected = shown.clone();
+        expected.sort_by(|a, b| (a.0, &b.1).cmp(&(b.0, &a.1)));
+        assert_eq!(shown, expected);
     }
 
     /// Chronological page `first..=last` of a session holding `0..=newest`.
@@ -14810,7 +14935,7 @@ mod tests {
     #[test]
     fn manual_sort_then_jump_to_live_resumes_latest_sequence_follow() {
         let mut trace = Trace::default();
-        trace.set_sort(Column::Time);
+        trace.set_sort(Column::Time, false);
         assert!(!trace.controls.get(TraceMode::Chronological).follow);
 
         trace.jump_to_live();
@@ -15996,10 +16121,10 @@ mod tests {
         assert_eq!(columns[0].0, Column::Time);
         assert_eq!(anchor_column(&columns), 0);
         // The third click on a header restores the hidden Sequence order.
-        trace.set_sort(Column::Time);
-        trace.set_sort(Column::Time);
+        trace.set_sort(Column::Time, false);
+        trace.set_sort(Column::Time, false);
         assert!(trace.controls.get(trace.mode).descending);
-        trace.set_sort(Column::Time);
+        trace.set_sort(Column::Time, false);
         let controls = trace.controls.get(trace.mode);
         assert_eq!(controls.sort, Column::Sequence);
         assert!(!controls.descending);
