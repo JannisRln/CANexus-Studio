@@ -204,7 +204,10 @@ for `cal_ignition_map_ddeg`, in the tab next to the Calibration Table.
    come from the project, see [Calibration Table](#calibration-table).
    **Enter points…** is for an axis the ECU does not store (DEV-DEC-132): type or
    paste the points in the unit of the axis. **From A2L** also takes the fixed
-   axes of the file (`FIX_AXIS`).
+   axes of the file (`FIX_AXIS`). If the ECU stores a map together with its
+   axes (`STD_AXIS`), choose the array with the values, for example
+   `cal_torque_map.torque_dnm` in the demo. **From A2L** then takes the axes if
+   the structure in the firmware is the one the file describes (DEV-DEC-134).
    **Input** below an axis assigns the variable the ECU looks up on it, for
    example the engine speed (DEV-DEC-126). It is measured like a shown signal.
    A mark at each header and a ring show the operating point in the grid, a line

@@ -35,3 +35,14 @@ unit = "rpm"
 
 [metadata."cal_load_axis_pct"]
 unit = "%"
+
+# A map that the ECU stores together with its axes.
+[metadata."cal_torque_map.torque_dnm"]
+factor = 0.1
+unit = "Nm"
+
+[metadata."cal_torque_map.speed_rpm"]
+unit = "rpm"
+
+[metadata."cal_torque_map.load_pct"]
+unit = "%"

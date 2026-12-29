@@ -4,17 +4,22 @@
 //! The user starts this. The file names variables; they are looked up in the
 //! firmware like any other, and no address of the file is used. An axis or a
 //! conversion the user has set already stays.
+//!
+//! For a map that is stored together with its axes the file has the places
+//! in the structure. They count only if the firmware has the same: arrays of
+//! this type and length exactly there.
 
 use std::sync::mpsc;
 
-use canexus_core::symbol_search::a2l::AxisPoints;
+use canexus_core::symbol_search::a2l::{AxisPoints, Part};
 use eframe::egui;
 
 use super::{
     super::{
         from_a2l::{self, Facts, Files},
-        variable_search::VariableSearch,
-        Selection,
+        symbol_index::Numbers,
+        variable_search::{Inside, VariableSearch},
+        Selection, Step,
     },
     points::{FixedPoints, Source},
     Role,
@@ -27,6 +32,14 @@ struct Wanted {
     role: Role,
     path: String,
     facts: Option<Facts>,
+}
+
+/// The structure that holds the array and its axes.
+#[derive(Debug)]
+struct Record {
+    path: String,
+    values: Part,
+    axes: Vec<(Role, Part)>,
 }
 
 #[derive(Debug)]
@@ -42,8 +55,13 @@ enum Stage {
 pub(super) struct Transfer {
     ecu: String,
     path: String,
+    /// The structures around the array, from the inside.
+    around: Vec<String>,
     roles: Vec<Role>,
     stage: Stage,
+    record: Option<Record>,
+    /// The array got its conversion.
+    converted: bool,
     found: Vec<(Role, Source)>,
     problems: Vec<String>,
 }
@@ -72,7 +90,10 @@ impl Transfer {
             stage: Stage::File(from_a2l::start(opened, &targets, ctx)?),
             ecu,
             path,
+            around: around(array),
             roles,
+            record: None,
+            converted: false,
             found: Vec::new(),
             problems: Vec::new(),
         })
@@ -103,6 +124,24 @@ impl Transfer {
         let Stage::Firmware { search, left } = &mut self.stage else {
             return None;
         };
+        if let Some(record) = &self.record {
+            search.update(project, ctx, &record.path);
+            let inside = search.inside(&record.path)?;
+            let (ecu, path) = (&self.ecu, &self.path);
+            match inside.and_then(|inside| record.find(path, &inside)) {
+                Ok(axes) => {
+                    let facts = Facts::from(&record.values);
+                    self.converted = from_a2l::take_array_conversion(ecu, path, &facts);
+                    for ((role, part), selection) in record.axes.iter().zip(axes) {
+                        let facts = Facts::from(part);
+                        from_a2l::take_array_conversion(ecu, &selection.label(), &facts);
+                        self.found.push((*role, Source::Array(selection)));
+                    }
+                }
+                Err(reason) => self.problems.push(reason),
+            }
+            self.record = None;
+        }
         while let Some(next) = left.first() {
             let input = next.role.is_input();
             if input != search.finds_values() {
@@ -131,7 +170,15 @@ impl Transfer {
             }
             left.remove(0);
         }
-        let (kind, text) = if self.problems.is_empty() {
+        let nothing = self.found.is_empty() && !self.converted;
+        let (kind, text) = if nothing && self.problems.is_empty() {
+            let text = if self.roles.is_empty() {
+                format!("The A2L file has no unit of {} to take", self.path)
+            } else {
+                format!("The A2L file has no axis of {}", self.path)
+            };
+            (StatusKind::Error, text)
+        } else if self.problems.is_empty() {
             (StatusKind::Success, "Taken from the A2L file".to_owned())
         } else {
             (StatusKind::Warning, self.problems.join("; "))
@@ -149,9 +196,19 @@ impl Transfer {
             .get(&self.ecu)
             .map(|parameters| from_a2l::by_path(parameters))
             .unwrap_or_default();
-        let facts = paths
-            .remove(&self.path)
-            .ok_or_else(|| format!("{} is not in the A2L file", self.path))?;
+        let (facts, record) = match paths.remove(&self.path) {
+            Some(facts) => (facts, None),
+            None => self
+                .around
+                .iter()
+                .find_map(|path| {
+                    let facts = paths.remove(path)?;
+                    let values = facts.values.clone().ok()??;
+                    Some((facts, Some((path.clone(), values))))
+                })
+                .ok_or_else(|| format!("{} is not in the A2L file", self.path))?,
+        };
+        let mut inside = Vec::new();
         let [columns, rows] = facts
             .axes
             .clone()
@@ -169,6 +226,10 @@ impl Transfer {
         .filter_map(|(role, points)| {
             let path = match points? {
                 AxisPoints::Variable(path) => path,
+                AxisPoints::Inside(part) => {
+                    inside.push((role, part));
+                    return None;
+                }
                 AxisPoints::Fixed(axis) => {
                     let fixed = FixedPoints::from(&axis);
                     self.found.push((role, Source::Fixed(fixed)));
@@ -182,22 +243,66 @@ impl Transfer {
             })
         })
         .collect();
-        let converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
-        if wanted.is_empty() && self.found.is_empty() && !converted {
-            return Err(if self.roles.is_empty() {
-                format!("The A2L file has no unit of {} to take", self.path)
-            } else {
-                format!("The A2L file has no axis of {}", self.path)
-            });
+        match record {
+            Some((path, values)) => {
+                self.record = Some(Record {
+                    path,
+                    values,
+                    axes: inside,
+                });
+            }
+            // Without the firmware nobody knows that it is the same map.
+            None => {
+                self.converted = from_a2l::take_array_conversion(&self.ecu, &self.path, &facts);
+            }
         }
         Ok(wanted)
     }
 }
 
+impl Record {
+    /// The arrays of the axes if everything is where the file has it. `path`
+    /// is the array with the values.
+    fn find(&self, path: &str, inside: &Inside) -> Result<Vec<Selection>, String> {
+        let find = |part: &Part| {
+            let there = |numbers: &Numbers| {
+                numbers.address.checked_sub(inside.start) == u64::try_from(part.offset).ok()
+                    && (numbers.kind, numbers.count) == (part.kind, part.count)
+            };
+            let mut arrays = inside.arrays.iter();
+            arrays.find(|(_, numbers)| there(numbers))
+        };
+        find(&self.values)
+            .filter(|(selection, _)| selection.label() == path)
+            .and_then(|_| {
+                let axes = self.axes.iter().map(|(_, part)| find(part));
+                axes.map(|found| Some(found?.0.clone())).collect()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "The A2L file has other places, types or lengths in {} than the firmware",
+                    self.path
+                )
+            })
+    }
+}
+
+/// The structures around an array, from the inside.
+fn around(array: &Selection) -> Vec<String> {
+    let mut around = array.clone();
+    let mut paths = Vec::new();
+    while matches!(around.steps.pop(), Some(Step::Member { .. })) {
+        paths.push(around.label());
+    }
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_pages::xcp::{from_a2l::tests::demo_with_a2l, limits};
+    use crate::project_pages::xcp::{
+        from_a2l::tests::demo_with_a2l, limits, variable_search::tests::reopen,
+    };
     use std::{
         thread,
         time::{Duration, Instant},
@@ -205,8 +310,12 @@ mod tests {
 
     fn transfer(project: &ProjectUi, array: &str, roles: &[Role]) -> Outcome {
         let ctx = egui::Context::default();
+        let mut path = array.split('.');
         let array = Selection {
-            root: array.into(),
+            root: path.next().unwrap().into(),
+            steps: path
+                .map(|name| Step::Member { name: name.into() })
+                .collect(),
             unit: "demo_ecu.c".into(),
             ecu: Some("demo_ecu".into()),
             ..Selection::default()
@@ -219,6 +328,82 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "{transfer:?}");
             thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn axes_stored_with_the_map_are_found_by_their_place() {
+        let map = |name: &str, speeds: u16, first: &str| {
+            format!(
+                "/begin RECORD_LAYOUT R_{name} NO_AXIS_PTS_X 1 UBYTE NO_AXIS_PTS_Y 2 UBYTE\n\
+                 AXIS_PTS_X 3 {first} INDEX_INCR DIRECT AXIS_PTS_Y 4 UBYTE INDEX_INCR DIRECT\n\
+                 FNC_VALUES 5 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+                 /begin CHARACTERISTIC {name} \"\" MAP 0 R_{name} 0 tenth 0 200\n\
+                 SYMBOL_LINK \"cal_torque_map\" 0\n\
+                 /begin AXIS_DESCR STD_AXIS speed revs {speeds} 0 9000 /end AXIS_DESCR\n\
+                 /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 0 100\n\
+                 /end AXIS_DESCR /end CHARACTERISTIC\n\
+                 /begin COMPU_METHOD revs \"\" IDENTICAL \"%5.0\" \"rpm\" /end COMPU_METHOD\n\
+                 /begin MEASUREMENT speed \"\" UWORD revs 0 0 0 9000\n\
+                 SYMBOL_LINK \"engine.engine_speed_rpm\" 0 /end MEASUREMENT\n"
+            )
+        };
+        // The demo without the units of its map.
+        let open = |dir: &std::path::Path, objects: &str| {
+            demo_with_a2l(dir, objects);
+            let file = dir.join("canexus/metadata/demo_ecu.toml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let own = text.find("[metadata.\"cal_torque_map").unwrap();
+            std::fs::write(file, &text[..own]).unwrap();
+            reopen(dir)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = open(dir.path(), &map("Torque", 5, "UWORD"));
+        limits::update(&project);
+        let all = [Role::Columns, Role::Rows, Role::ColumnInput, Role::RowInput];
+        let array = "cal_torque_map.torque_dnm";
+        let outcome = transfer(&project, array, &all);
+        assert_eq!(outcome.kind, StatusKind::Success, "{}", outcome.text);
+        let mut axes: Vec<_> = outcome
+            .axes
+            .iter()
+            .map(|(role, source)| (*role, source.array().unwrap().label()))
+            .collect();
+        axes.sort_by_key(|(_, path)| path.clone());
+        assert_eq!(
+            axes,
+            [
+                (Role::Rows, "cal_torque_map.load_pct".into()),
+                (Role::Columns, "cal_torque_map.speed_rpm".into()),
+                (Role::ColumnInput, "engine.engine_speed_rpm".into()),
+            ]
+        );
+        limits::apply(&mut project);
+        limits::update(&project);
+        let conversion = |path| limits::conversion_of_path("demo_ecu", path);
+        let speed = conversion("cal_torque_map.speed_rpm").unwrap().unwrap();
+        assert!(speed.is_identity() && speed.unit == "rpm");
+        assert_eq!(conversion(array).unwrap().unwrap().factor, 0.1);
+        assert_eq!(conversion("cal_torque_map.load_pct"), None);
+
+        // Another member of the structure is not the map.
+        let outcome = transfer(&project, "cal_torque_map.speed_rpm", &all[..2]);
+        assert_eq!(outcome.kind, StatusKind::Warning);
+        assert!(outcome.axes.is_empty());
+
+        // Nothing is taken from a file for another firmware.
+        for (speeds, kind) in [(6, "UWORD"), (5, "SWORD"), (5, "ULONG")] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = open(dir.path(), &map("Torque", speeds, kind));
+            limits::update(&project);
+            let outcome = transfer(&project, array, &all[..2]);
+            assert!(outcome.axes.is_empty(), "{speeds} {kind}");
+            assert_eq!(
+                outcome.text,
+                "The A2L file has other places, types or lengths in cal_torque_map than the \
+                 firmware"
+            );
+            assert_eq!(conversion(array), None);
         }
     }
 

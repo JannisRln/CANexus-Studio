@@ -68,7 +68,7 @@ pub(crate) const FILES: [(&str, &[u8]); 14] = [
 /// Version of the bundled demo content. A new version uses a new folder, so
 /// an older demo (with edits the user may want to keep) is never overwritten
 /// and never mixed with firmware the simulated ECU no longer serves.
-const DEMO_VERSION: u32 = 16;
+const DEMO_VERSION: u32 = 17;
 
 /// Default location: `<state dir>/demo-project-v<version>`.
 pub(crate) fn default_dir() -> Option<PathBuf> {
@@ -153,6 +153,24 @@ pub(crate) fn spawn() -> mpsc::Receiver<Result<PathBuf, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_demo_may_read_the_whole_ram_of_its_ecu() {
+        let (_, ecu) = FILES
+            .iter()
+            .find(|(path, _)| path.ends_with("ecus/demo_ecu.toml"))
+            .unwrap();
+        let ecu: toml::Table = std::str::from_utf8(ecu).unwrap().parse().unwrap();
+        let ranges = ecu["daq"]["ranges"].as_array().unwrap();
+        let has = |start: u32, length: usize| {
+            ranges.iter().any(|range| {
+                range["elf_start"].as_integer() == Some(start.into())
+                    && range["length"].as_integer() == i64::try_from(length).ok()
+            })
+        };
+        use crate::virtual_xcp::{RAM_BASE, RAM_LEN};
+        assert!(has(RAM_BASE, RAM_LEN), "{ranges:?}");
+    }
 
     #[test]
     fn only_older_demo_folders_are_outdated() {

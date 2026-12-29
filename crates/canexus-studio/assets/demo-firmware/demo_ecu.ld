@@ -10,5 +10,6 @@ SECTIONS {
   .cal : { *(.cal*) } > DSPR AT > PFLASH
   .ptr : { *(.ptr*) } > DSPR AT > PFLASH
   .axis : { *(.axis*) } > DSPR AT > PFLASH
+  .map : { *(.map*) } > DSPR AT > PFLASH
   /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.comment) }
 }

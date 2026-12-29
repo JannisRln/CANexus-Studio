@@ -94,6 +94,25 @@ AXIS_RAM volatile uint16_t cal_speed_axis_rpm[8] = {
 /* Rows of the ignition map. */
 AXIS_RAM volatile uint8_t cal_load_axis_pct[6] = {10, 25, 40, 60, 80, 100};
 
+/* A map that is stored together with its axes, as an A2L file describes it
+ * with STD_AXIS. */
+#define MAP_RAM __attribute__((section(".map")))
+typedef struct {
+    uint8_t speed_points;
+    uint8_t load_points;
+    uint16_t speed_rpm[5];
+    uint8_t load_pct[4];
+    uint16_t torque_dnm[4][5]; /* 0.1 Nm, rows by load */
+} torque_map_t;
+MAP_RAM volatile torque_map_t cal_torque_map = {
+    5, 4,
+    {800, 1500, 2500, 4000, 6000},
+    {10, 40, 70, 100},
+    {{120, 180, 210, 190, 140},
+     {480, 640, 720, 690, 560},
+     {850, 1120, 1290, 1240, 1010},
+     {1100, 1480, 1760, 1690, 1380}}};
+
 /* Calibration parameter in flash (reference page). */
 volatile const uint16_t cal_idle_rpm = 800;
 

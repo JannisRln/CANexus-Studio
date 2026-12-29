@@ -6,6 +6,8 @@
 //! A2L addresses are never a binding source: symbols are always resolved
 //! from the ELF.
 
+mod record;
+
 use std::{collections::BTreeMap, path::Path};
 
 use a2lfile::{
@@ -13,6 +15,8 @@ use a2lfile::{
     ConversionType, Deposit, DepositMode, GenericIfData, IndexMode, Measurement, Module, PhysUnit,
     SymbolLink,
 };
+
+use crate::xcp::scalar::ScalarType;
 
 /// Largest accepted A2L file (including resolved `/include` files are not
 /// counted separately; the parser reads them itself).
@@ -118,7 +122,22 @@ pub struct FixedAxis {
 pub enum AxisPoints {
     /// The variable of the ECU that holds them.
     Variable(String),
+    /// Stored together with the values, see [`Parameter::values`].
+    Inside(Part),
     Fixed(FixedAxis),
+}
+
+/// Numbers inside a curve or map that is stored together with its axes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// Bytes from the start of the curve or map.
+    pub offset: usize,
+    pub kind: ScalarType,
+    pub count: usize,
+    /// As [`Parameter::limits`].
+    pub limits: Result<(f64, f64), NoLimits>,
+    /// As [`Parameter::scale`].
+    pub scale: Option<Scale>,
 }
 
 /// Facts of one MEASUREMENT, CHARACTERISTIC or AXIS_PTS.
@@ -137,8 +156,10 @@ pub struct Parameter {
     /// Texts of stored values (`TAB_VERB`), ascending by value. `None` if
     /// there are none or too many.
     pub texts: Option<Vec<(i64, String)>>,
-    /// The points of the columns and of the rows, for a curve or map with
-    /// common or fixed axes. Columns and rows are those of the declaration
+    /// The values of a curve or map that is stored together with an axis,
+    /// if the record layout is one whose places are known.
+    pub values: Option<Part>,
+    /// The points of the columns and of the rows of a curve or map. Columns and rows are those of the declaration
     /// `map[rows][columns]`.
     pub axes: [Option<AxisPoints>; 2],
     /// Measured variables that choose the place on these axes, in the same
@@ -225,6 +246,7 @@ fn extract(file: &a2lfile::A2lFile) -> Result<A2l, String> {
                     item.into(),
                 )
                 .with_axes(axes(module, item))
+                .with_parts(module, item)
             }));
         result.parameters.extend(module.axis_pts.iter().map(|item| {
             parameter(
@@ -345,6 +367,7 @@ fn parameter(
         limits,
         scale: scale(module, &values),
         texts,
+        values: None,
         axes: [None, None],
         inputs: [None, None],
     }
@@ -357,6 +380,20 @@ impl Parameter {
             inputs,
             ..self
         }
+    }
+
+    /// Adds the values and axes that are stored together.
+    fn with_parts(mut self, module: &Module, item: &Characteristic) -> Self {
+        let Some((values, [x, y])) = record::parts(module, item) else {
+            return self;
+        };
+        self.values = Some(values);
+        for (axis, inside) in self.axes.iter_mut().zip(ordered(module, item, x, y)) {
+            if axis.is_none() {
+                *axis = inside.map(AxisPoints::Inside);
+            }
+        }
+        self
     }
 }
 
@@ -751,6 +788,7 @@ fn collect_events(data: &GenericIfData, events: &mut Vec<Event>) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xcp::scalar::Width;
 
     const MODULE: &str = r#"ASAP2_VERSION 1 71
 /begin PROJECT p ""
@@ -914,6 +952,91 @@ mod tests {
     }
 
     #[test]
+    fn a_map_stored_with_its_axes_has_places() {
+        let module = |common: &str, layout: &str, mode: &str| {
+            let text = format!(
+                r#"ASAP2_VERSION 1 71
+/begin PROJECT p ""
+  /begin MODULE m ""
+    {common}
+    /begin COMPU_METHOD tenth "" LINEAR "%5.1" "Nm" COEFFS_LINEAR 0.1 0 /end COMPU_METHOD
+    /begin RECORD_LAYOUT R
+      FNC_VALUES 6 SWORD {mode} DIRECT
+      NO_AXIS_PTS_X 1 UBYTE NO_AXIS_PTS_Y 2 UBYTE
+      AXIS_PTS_X 3 UWORD INDEX_INCR DIRECT {layout}
+    /end RECORD_LAYOUT
+    /begin CHARACTERISTIC map "" MAP 0 R 0 tenth 0 100
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 5 0 9000 /end AXIS_DESCR
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY tenth 3 0 10 /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC mixed "" MAP 0 R 0 tenth 0 100
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 5 0 9000 /end AXIS_DESCR
+      /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 0 10
+        FIX_AXIS_PAR_DIST 0 1 3 /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#
+            );
+            parse(&text).unwrap().parameters
+        };
+        let places = |item: &Parameter| {
+            let axes = item.axes.each_ref().map(|axis| match axis {
+                Some(AxisPoints::Inside(part)) => Some((part.offset, part.count)),
+                _ => None,
+            });
+            let values = item.values.as_ref();
+            (values.map(|part| (part.offset, part.count)), axes)
+        };
+        let y = "AXIS_PTS_Y 4 UBYTE INDEX_INCR DIRECT RESERVED 5 BYTE";
+        // 1 + 1, 5 * 2, 3 and 1 bytes; the values start at an even place.
+        let found = module("", y, "ROW_DIR");
+        let map = &found[0];
+        assert_eq!(places(map), (Some((16, 15)), [Some((2, 5)), Some((12, 3))]));
+        assert_eq!(
+            map.limits,
+            Err(NoLimits::Meaning),
+            "not of the whole record"
+        );
+        let values = map.values.as_ref().unwrap();
+        assert_eq!(values.kind, ScalarType::Signed(Width::Two));
+        assert_eq!(values.limits, Ok((0.0, 1000.0)));
+        assert_eq!(values.scale.as_ref().unwrap().unit, "Nm");
+        let Some(AxisPoints::Inside(rows)) = &map.axes[1] else {
+            panic!("{map:?}");
+        };
+        assert_eq!(rows.kind, ScalarType::Unsigned(Width::One));
+        assert_eq!(rows.limits, Ok((0.0, 100.0)));
+        // The layout has a second axis that this map does not have.
+        assert_eq!(places(&found[1]), (None, [None, None]));
+        // The next value is that of the next y.
+        let turned = module("", y, "COLUMN_DIR");
+        assert_eq!(places(&turned[0]).1, [Some((12, 3)), Some((2, 5))]);
+        // Own alignment: of the module, and that of the layout before it.
+        let common = "/begin MOD_COMMON \"\" ALIGNMENT_WORD 4 /end MOD_COMMON";
+        let wide = module(common, y, "ROW_DIR");
+        assert_eq!(places(&wide[0]).1, [Some((4, 5)), Some((14, 3))]);
+        assert_eq!(wide[0].values.as_ref().unwrap().offset, 20);
+        let packed = module(common, &format!("{y} ALIGNMENT_WORD 1"), "ROW_DIR");
+        assert_eq!(places(&packed[0]).1[0], Some((2, 5)));
+        // One axis in the record and one only in the file.
+        let one = module("", "RESERVED 5 BYTE", "ROW_DIR");
+        assert_eq!(places(&one[0]).0, None);
+        assert_eq!(places(&one[1]), (Some((14, 15)), [Some((2, 5)), None]));
+        assert!(matches!(one[1].axes[1], Some(AxisPoints::Fixed(_))));
+        // Places that depend on the ECU, or two at one place.
+        for (layout, mode) in [
+            (y, "ALTERNATE_WITH_X"),
+            ("AXIS_PTS_Y 4 UBYTE INDEX_DECR DIRECT", "ROW_DIR"),
+            ("AXIS_PTS_Y 4 UBYTE INDEX_INCR PLONG", "ROW_DIR"),
+            ("AXIS_PTS_Y 3 UBYTE INDEX_INCR DIRECT", "ROW_DIR"),
+        ] {
+            let found = module("", layout, mode);
+            assert_eq!(places(&found[0]), (None, [None, None]), "{layout} {mode}");
+        }
+    }
+
+    #[test]
     fn axes_belong_to_the_declared_columns_and_rows() {
         let text = r#"ASAP2_VERSION 1 71
 /begin PROJECT p ""
@@ -978,6 +1101,7 @@ mod tests {
             .map(|item| {
                 let [columns, rows] = item.axes.each_ref().map(|axis| match axis {
                     Some(AxisPoints::Variable(name)) => Some(name.as_str()),
+                    Some(AxisPoints::Inside(_)) => Some("inside"),
                     Some(AxisPoints::Fixed(_)) => Some("fixed"),
                     None => None,
                 });

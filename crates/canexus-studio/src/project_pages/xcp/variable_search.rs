@@ -9,7 +9,7 @@ use eframe::egui;
 
 use super::{
     artifact_index, plot_binding, share_index, shared_index,
-    symbol_index::{Access, Page, Request, View},
+    symbol_index::{Access, Numbers, Page, Request, View},
     Job, Selection, WorkerPermit, MAX_SEARCH_BYTES,
 };
 use crate::project_ui::ProjectUi;
@@ -32,6 +32,13 @@ pub(crate) struct Variable {
     pub path: String,
     pub ty: String,
     pub binding: Result<crate::plot::SignalBinding, String>,
+}
+
+/// A structure of the firmware.
+#[derive(Debug)]
+pub(super) struct Inside {
+    pub(super) start: u64,
+    pub(super) arrays: Vec<(Selection, Numbers)>,
 }
 
 /// State of one picker's variable search.
@@ -292,6 +299,46 @@ impl VariableSearch {
         let arrays = self.aggregates().into_iter();
         let found = arrays.map(|(name, _, selection)| (name, selection.map_err(str::to_owned)));
         Some(only(path, found, "array"))
+    }
+
+    /// The address of the structure `path` and the arrays of numbers in it.
+    /// `None` until the search for exactly this path is done.
+    pub(super) fn inside(&self, path: &str) -> Option<Result<Inside, String>> {
+        if self.busy() {
+            return None;
+        }
+        if let Some(message) = &self.message {
+            return Some(Err(message.clone()));
+        }
+        let missing = || format!("no structure {path} in the firmware");
+        let page = match &self.page {
+            Some(page) => page,
+            None => return Some(Err(missing())),
+        };
+        let mut wholes = page.candidates.iter().filter(|found| found.name == path);
+        let start = match (wholes.next(), wholes.next()) {
+            (Some(_), Some(_)) => {
+                return Some(Err(format!("several variables {path} in the firmware")))
+            }
+            (whole, _) => whole.and_then(|whole| page.index.address(whole.id)),
+        };
+        let Some(start) = start else {
+            return Some(Err(missing()));
+        };
+        let arrays = page
+            .candidates
+            .iter()
+            .filter(|found| {
+                let rest = found.name.strip_prefix(path);
+                rest.is_some_and(|rest| rest.starts_with('.'))
+            })
+            .filter_map(|found| {
+                let mut selection = page.rows[found.id].selection.clone()?;
+                selection.ecu.clone_from(&page.request.view.ecu);
+                Some((selection, page.index.numbers(found.id)?))
+            })
+            .collect();
+        Some(Ok(Inside { start, arrays }))
     }
 
     /// Like [`Self::aggregate`] for a single value.

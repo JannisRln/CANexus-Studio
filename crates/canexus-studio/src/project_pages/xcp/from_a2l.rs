@@ -12,7 +12,7 @@ use std::{
     thread,
 };
 
-use canexus_core::symbol_search::a2l::{AxisPoints, NoLimits, Parameter, Scale};
+use canexus_core::symbol_search::a2l::{AxisPoints, NoLimits, Parameter, Part, Scale};
 use canexus_project::{
     xcp_conversions::Conversion,
     xcp_ecu,
@@ -422,11 +422,27 @@ pub(super) struct Facts {
     limits: FoundLimits,
     scale: FoundScale,
     texts: FoundTexts,
+    /// The values if they are stored together with their axes.
+    pub(super) values: Result<Option<Part>, ()>,
     /// Points of the columns and rows, with the paths of the arrays that hold
     /// them. `Err`: different ones for one variable.
     pub(super) axes: Result<[Option<AxisPoints>; 2], ()>,
     /// Measured variables that choose the place on the axes.
     pub(super) inputs: Result<[Option<String>; 2], ()>,
+}
+
+impl From<&Part> for Facts {
+    fn from(part: &Part) -> Self {
+        Self {
+            measured: false,
+            limits: part.limits.map_err(Some),
+            scale: Ok(part.scale.clone()),
+            texts: Ok(None),
+            values: Ok(None),
+            axes: Ok([None, None]),
+            inputs: Ok([None, None]),
+        }
+    }
 }
 
 /// The facts by the path a variable has here. Those of a parameter count more
@@ -444,9 +460,10 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
         let axes = Ok(parameter.axes.clone().map(|axis| {
             axis.map(|axis| match axis {
                 AxisPoints::Variable(name) => AxisPoints::Variable(subscripts(&name)),
-                fixed @ AxisPoints::Fixed(_) => fixed,
+                other => other,
             })
         }));
+        let values = Ok(parameter.values.clone());
         let inputs = Ok(parameter
             .inputs
             .each_ref()
@@ -458,6 +475,7 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                     limits,
                     scale,
                     texts,
+                    values,
                     axes,
                     inputs,
                 });
@@ -475,6 +493,9 @@ pub(super) fn by_path(parameters: &[Parameter]) -> BTreeMap<String, Facts> {
                 }
                 if known.texts != texts {
                     known.texts = Err(());
+                }
+                if known.values != values {
+                    known.values = Err(());
                 }
                 if known.axes != axes {
                     known.axes = Err(());
@@ -553,6 +574,7 @@ pub(super) mod tests {
                 unit: if name == "y" { "V" } else { "A" }.into(),
             }),
             axes: [Some(AxisPoints::Variable(format!("{name}._1_"))), None],
+            values: None,
             inputs: [None, None],
         }
     }
