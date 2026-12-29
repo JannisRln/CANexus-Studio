@@ -54,6 +54,7 @@ canexus.run()
 - Only one script at a time can set a signal; another one gets `signal_in_use`. The name must be unique among the computed signals, which the editor checks.
 - A value older than the last one, before the measurement or more than 1 s ahead of the newest message is dropped and counted by the Signal Explorer.
 - Formulas can use these signals. If a formula also uses others, it waits 0.1 s for the script, also in a recording. A script that is slower than that gives values that count from the next one on.
+- Scripts can also [read](DEV-042-script-engine.md) computed signals, with `canexus.on_value` and `canexus.value`.
 - The values are not recorded. In a recording they exist where it was played with **Run scripts during replay**. The times do not depend on the speed.
 - The value goes directly to the displays, never on the bus. A slow display or script does not delay the capture.
 - Changing the unit or a formula keeps the values of scripts; nobody could compute them again.

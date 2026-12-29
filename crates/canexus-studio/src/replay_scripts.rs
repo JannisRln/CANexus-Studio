@@ -68,6 +68,8 @@ const WAITING_EVENTS: u64 = 256;
 const WAITING_VALUES: u64 = 16 * 1024;
 /// State changes that may wait for a script; the host keeps 256.
 const WAITING_STATES: u64 = 32;
+/// Longest wait for the store to compute the signals of one step.
+const COMPUTED_WAIT: Duration = Duration::from_secs(1);
 /// Batches one script channel may have waiting.
 const QUEUE_BATCHES: usize =
     WAITING_FRAMES + crate::offline_source::POLL_BATCH.div_ceil(BATCH_EVENTS) + 2;
@@ -94,6 +96,10 @@ struct Runtime {
     session: SessionHandle,
     status: Arc<ScriptStatus>,
     protocols: Protocols,
+    /// The store that computes signals for the scripts.
+    signals: Option<SignalFeed>,
+    /// It read frames that are not played for the scripts.
+    skipped: bool,
     /// Time of the last frame.
     last_ns: u64,
     /// What holds the replay: how far it was read and since when no further.
@@ -203,7 +209,8 @@ impl ReplayScripts {
             return Ok(());
         }
         match Runtime::start(&self.channels) {
-            Ok((runtime, live)) => {
+            Ok((mut runtime, live)) => {
+                runtime.signals = signals.cloned();
                 if let Some((feed, &channel)) = signals.zip(self.channels.first()) {
                     let channel = ChannelId::new(channel);
                     let status = &runtime.status;
@@ -238,6 +245,14 @@ impl ReplayScripts {
         self.runtime
             .as_mut()
             .is_none_or(|runtime| runtime.ready(now))
+    }
+
+    /// Call it before the signal store gets frames, `played` or only for the
+    /// views.
+    pub(crate) fn prepare(&mut self, played: bool) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.prepare(played);
+        }
     }
 
     /// Submits replayed frames in replay order. Frames are missing before each
@@ -346,6 +361,8 @@ impl Runtime {
             session,
             protocols: Protocols::new(session.generation(), channels, &status),
             status,
+            signals: None,
+            skipped: false,
             last_ns: 0,
             holds: HashMap::new(),
         };
@@ -367,7 +384,7 @@ impl Runtime {
             entry.waiting
                 > match entry.list {
                     ScriptList::Events => WAITING_EVENTS,
-                    ScriptList::Values => WAITING_VALUES,
+                    ScriptList::Values | ScriptList::Computed => WAITING_VALUES,
                     ScriptList::States => WAITING_STATES,
                 }
         });
@@ -384,6 +401,24 @@ impl Runtime {
             ready &= now.duration_since(*since) >= HOLD_LIMIT;
         }
         ready
+    }
+
+    /// Whether scripts listen to computed signals, once the store has decoded
+    /// all it got.
+    fn computed(&self) -> bool {
+        let signals = self.signals.as_ref();
+        let signals = signals.filter(|_| self.status.reads_computed());
+        signals.is_some_and(|signals| {
+            signals.drain(COMPUTED_WAIT);
+            true
+        })
+    }
+
+    fn prepare(&mut self, played: bool) {
+        if played && std::mem::take(&mut self.skipped) && self.computed() {
+            self.status.discard_computed();
+        }
+        self.skipped |= !played;
     }
 
     fn restart_protocols(&mut self, channels: &[u32]) {
@@ -440,6 +475,10 @@ impl Runtime {
                 self.protocols.observe(event, frame.timeline_ns);
             }
             self.status.set_replay_position(frame.timeline_ns);
+        }
+        // Before the store can start again, and before `ready` counts them.
+        if self.computed() {
+            self.status.collect_computed();
         }
     }
 }

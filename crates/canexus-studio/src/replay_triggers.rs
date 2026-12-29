@@ -148,6 +148,7 @@ impl ReplayTriggers {
     }
 
     /// Evaluates replayed frames (in replay order) if evaluation is enabled.
+    /// A loop wrap can only lie between two calls.
     pub(crate) fn feed(&mut self, frames: &[RecordedFrame]) {
         let enabled = self.enabled.load(Ordering::Acquire);
         if enabled != self.was_enabled {
@@ -174,26 +175,8 @@ impl ReplayTriggers {
         }
         let values = std::mem::take(&mut self.values.taken);
         let mut values = values.as_slice();
-        // The store starts again where the recording does.
-        let pass = frames
-            .windows(2)
-            .rposition(|pair| pair[1].timeline_ns < pair[0].timeline_ns)
-            .map_or(0, |last| last + 1);
         self.scratch.clear();
-        for (index, frame) in frames.iter().enumerate() {
-            if self
-                .last_timeline
-                .is_some_and(|last| frame.timeline_ns < last)
-                && !self.scratch.is_empty()
-            {
-                // A loop wrap inside one batch: evaluate the part before it,
-                // then restart for the part after it.
-                self.host.feed(&self.scratch, Duration::ZERO);
-                self.scratch.clear();
-                self.finish();
-                self.host.restart_evaluation();
-                self.bus.restart();
-            }
+        for frame in frames {
             self.last_timeline = Some(frame.timeline_ns);
             self.bus.observe(
                 frame.observed.timestamp,
@@ -206,15 +189,13 @@ impl ReplayTriggers {
                 self.scratch.clear();
                 self.feed_bus();
             }
-            if index >= pass {
-                let t = frame.timeline_ns.saturating_sub(self.first_ns) as f64 / 1e9;
-                let before = values.partition_point(|value| value.t < t);
-                if before > 0 {
-                    self.host.feed(&self.scratch, Duration::ZERO);
-                    self.scratch.clear();
-                    self.host.feed_values(&values[..before], Duration::ZERO);
-                    values = &values[before..];
-                }
+            let t = frame.timeline_ns.saturating_sub(self.first_ns) as f64 / 1e9;
+            let before = values.partition_point(|value| value.t < t);
+            if before > 0 {
+                self.host.feed(&self.scratch, Duration::ZERO);
+                self.scratch.clear();
+                self.host.feed_values(&values[..before], Duration::ZERO);
+                values = &values[before..];
             }
             self.scratch.push(frame.observed);
         }
@@ -409,8 +390,9 @@ mod tests {
         runtime.feed(&[recorded(0, 10, 0x10), recorded(1, 20, 0x10)]);
         runtime.pump(true);
         assert_eq!(link.status().bookmarks.len(), 1, "Once fires once");
-        // Loop wrap inside one batch, then an explicit seek.
-        runtime.feed(&[recorded(2, 30, 1), recorded(3, 5, 0x10)]);
+        // Loop wrap, then an explicit seek.
+        runtime.feed(&[recorded(2, 30, 1)]);
+        runtime.feed(&[recorded(3, 5, 0x10)]);
         runtime.pump(true);
         assert_eq!(link.status().bookmarks.len(), 2);
         runtime.jumped();

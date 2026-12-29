@@ -1,10 +1,10 @@
-//! Signals a script computes, `canexus.set_signal` (REQ-SIG-013,
-//! REQ-SCR-017).
+//! Signals a script computes, `canexus.set_signal`, and the store that
+//! scripts read computed signals from (REQ-SIG-013, REQ-SCR-017).
 //!
 //! The project names the signals; the measurement host connects its signal
 //! store. A value goes there directly and never through the capture path.
 
-use super::{Binding, ScriptStatus};
+use super::{computed::Reader, Binding, ScriptBacklog, ScriptList, ScriptStatus};
 use crate::app_service::ClientHandle;
 use crate::event::ChannelId;
 use crate::measurement::runtime::script::{ScriptSample, ScriptTime};
@@ -13,7 +13,7 @@ use crate::measurement::ComputedSignalKey;
 use crate::SourceId;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Where the values go.
@@ -30,6 +30,8 @@ struct Inner {
     output: Option<Output>,
     /// The script that sets each signal.
     writers: HashMap<ComputedSignalKey, ClientHandle>,
+    /// Scripts that read computed signals.
+    readers: HashMap<ClientHandle, Reader>,
 }
 
 /// Signals set by the scripts of one measurement or replay.
@@ -47,6 +49,50 @@ impl Signals {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn feed(&self) -> Option<SignalFeed> {
+        let inner = self.lock();
+        inner.output.as_ref().map(|output| output.feed.clone())
+    }
+
+    pub(super) fn has_reader(&self, client: ClientHandle) -> bool {
+        self.lock().readers.contains_key(&client)
+    }
+
+    /// `None` without a signal store.
+    pub(super) fn with_reader<R>(
+        &self,
+        client: ClientHandle,
+        with: impl FnOnce(&mut Reader) -> R,
+    ) -> Option<R> {
+        let mut inner = self.lock();
+        let Inner {
+            output, readers, ..
+        } = &mut *inner;
+        let reader = match readers.entry(client) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Reader::new(&output.as_ref()?.feed)?),
+        };
+        Some(with(reader))
+    }
+
+    pub(super) fn each_reader<R>(&self, with: impl FnMut(&mut Reader) -> R) -> Vec<R> {
+        self.lock().readers.values_mut().map(with).collect()
+    }
+
+    /// How far every script has read, and how much it has not.
+    pub(super) fn backlogs(&self) -> Vec<ScriptBacklog> {
+        let inner = self.lock();
+        let readers = inner.readers.iter();
+        readers
+            .map(|(&client, reader)| ScriptBacklog {
+                client,
+                list: ScriptList::Computed,
+                position: reader.read,
+                waiting: reader.backlog(),
+            })
+            .collect()
+    }
+
     /// The script ended: nobody sets its signals any more.
     pub(super) fn release(&self, client: ClientHandle) {
         let mut inner = self.lock();
@@ -59,7 +105,9 @@ impl Signals {
             keep
         });
         let output = inner.output.clone();
+        let reader = inner.readers.remove(&client);
         drop(inner);
+        drop(reader);
         if let Some(output) = output {
             output.feed.end_script(ended);
         }

@@ -659,6 +659,28 @@ def report():
 - One script listens to at most 64 values, and only to those of channels it may
   receive.
 
+**Computed signals** ([DEV-DEC-149](DECISIONS.md)). `on_value`, `value()` and
+`values()` also know the [computed signals](DEV-044-computed-signals.md) of the
+project by their name, for example `canexus.on_value("Battery power")`:
+
+- No plot has to show the signal; it is computed while a handler listens to it.
+  The first `value()` starts that too, so its `value` can still be `None`.
+- `ecu` and `file` are `None`, and `raw` is the same as `value`. `value` is
+  `None` while there is no valid one, also when the ECU variables behind the
+  signal are no longer measured. The script does not start their measurement.
+- If an ECU variable has the same name, the script stops with
+  `ambiguous_value`; `ecu="..."` names the variable.
+- A handler first gets the value of now, if there is one, then every new one,
+  usually within 0.15 s. In a replay
+  it gets every value at every speed.
+- A script that sets a signal and listens to a formula of it gets its own
+  values back.
+
+**Triggers.** A script that recognizes something sets a computed signal, for
+example to 1 and back to 0. A [trigger](DEV-041-desktop-trigger-panel.md#measured-values-2026-12-29)
+on this signal then bookmarks, records or sends. The rules for sending and
+recording stay those of the trigger.
+
 **Diagnostic requests.** A script can follow the UDS traffic of a measurement:
 
 ```python

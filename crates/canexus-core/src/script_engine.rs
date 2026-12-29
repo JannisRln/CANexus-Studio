@@ -3058,6 +3058,12 @@ def refused(code, *args, **more):
 
 refused("unknown_signal", "Power", 1)
 refused("signal_has_formula", "Double", 1)
+assert canexus.value("Power") is None
+listed = {entry["name"]: entry for entry in canexus.values()}
+assert listed.keys() == {"Battery power", "Double"}, listed
+# Nothing shows this signal, so it is not computed yet.
+double = canexus.value("Double")
+assert (double["value"], double["unit"], double["ecu"]) == (None, "W", None), double
 canexus.set_signal("Battery power", 1.5, timestamp_ns=120_000_000)
 canexus.set_signal("Battery power", float("nan"), timestamp_ns=130_000_000)
 seen = []
@@ -3073,6 +3079,16 @@ def listening():
         Path("listening").touch()
 
 canexus.run(stop=lambda: len(seen) >= 1)
+heard = []
+
+@canexus.on_value("Double")
+def doubled(sample):
+    if sample["value"] == 14:
+        assert (sample["raw"], sample["unit"], sample["channel"]) == (14, "W", "Drive")
+        assert sample["timestamp_ns"] == 150_000_000
+        assert canexus.value("Double") == sample
+        Path("heard").touch()
+
 canexus.set_signal("Battery power", 7)
 Path("done").touch()
 
@@ -3156,8 +3172,39 @@ canexus.run(stop=lambda: Path("end").exists())
             errors += &String::from_utf8_lossy(&part);
         }
         assert!(errors.contains("signal_in_use"), "{errors}");
+        wait_until(|| fixture.0.join("heard").exists());
+        assert!(status.reads_computed());
         std::fs::write(fixture.0.join("end"), "").unwrap();
         finished(&mut engine, 1);
+        wait_until(|| !status.reads_computed());
+        // An ECU variable with the name of a computed signal.
+        let acquisition = test_acquisition(2, ChannelId::new(1), &[("Double", "Motor", "m.c")]);
+        status.push_values(&test_batch(&acquisition, &[(0, 21)], 0));
+        fixture.write(
+            "mixed.py",
+            r#"import canexus
+
+@canexus.on_value("Double")
+def double(sample):
+    pass
+
+for read in (lambda: canexus.value("Double"), canexus.run):
+    try:
+        read()
+    except canexus.ScriptApiError as error:
+        assert error.code == "ambiguous_value", error.code
+    else:
+        raise AssertionError("two signals mixed up")
+assert canexus.value("Double", ecu="Motor")["raw"] == 21
+"#,
+        );
+        start(&mut engine, 4, "mixed.py");
+        // Only new samples tell that there are two.
+        wait_until(|| {
+            status.push_values(&test_batch(&acquisition, &[(0, 21)], 0));
+            engine.poll(4).unwrap() != ScriptState::Running
+        });
+        finished(&mut engine, 4);
         start(&mut engine, 3, "other.py");
         finished(&mut engine, 3);
         store::wait("the other script", || {

@@ -59,6 +59,37 @@ impl SignalFeed {
     /// bound to one. Values arrive only while the store decodes this feed.
     #[must_use]
     pub fn watch(&self) -> Option<ValueWatch> {
+        self.add_watch(true)
+    }
+
+    /// Like [`Self::watch`], but only keeps the signals measured, for
+    /// [`Self::newest`]; there is nothing to take.
+    #[must_use]
+    pub fn hold(&self) -> Option<ValueWatch> {
+        self.add_watch(false)
+    }
+
+    /// The newest value of a signal that is selected or watched, with `None`
+    /// as its value if it is no longer measured.
+    #[must_use]
+    pub fn newest(&self, key: &SignalKey) -> Option<WatchedValue> {
+        let producer = self.producer?.id;
+        let state = lock(&self.shared.state);
+        if state.feeder != Some(producer) {
+            return None;
+        }
+        let series = state.series.iter().filter(|series| &series.meta.key == key);
+        let newest = series.filter_map(|series| {
+            let gap = |sample: &&Sample| sample.observation.reading != MeasurementReading::Gap;
+            Some((series.bus, *series.samples().iter().rev().find(gap)?))
+        });
+        let (bus, sample) = newest.max_by(|(_, a), (_, b)| a.t.total_cmp(&b.t))?;
+        let measured = state.is_measured(key);
+        let value = Some(sample.value()).filter(|value| measured && value.is_finite());
+        Some(watched_value(key, bus, &sample, value))
+    }
+
+    fn add_watch(&self, collects: bool) -> Option<ValueWatch> {
         let producer = self.producer?;
         let queue = Arc::new(Mutex::new(Queue::default()));
         let mut state = lock(&self.shared.state);
@@ -67,6 +98,7 @@ impl SignalFeed {
         state.watches.push(Watch {
             id,
             producer: producer.id,
+            collects,
             signals: Vec::new(),
             queue: Arc::clone(&queue),
         });
@@ -93,6 +125,12 @@ impl ValueWatch {
         std::mem::take(&mut queue.lost)
     }
 
+    /// Number of values that wait.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        lock(&self.queue).values.len()
+    }
+
     fn change(&self, change: impl FnOnce(&mut StoreState)) {
         let mut state = lock(&self.shared.state);
         change(&mut state);
@@ -115,6 +153,7 @@ impl Drop for ValueWatch {
 pub(super) struct Watch {
     id: u64,
     producer: u64,
+    collects: bool,
     signals: Vec<Watched>,
     queue: Arc<Mutex<Queue>>,
 }
@@ -145,15 +184,19 @@ struct Track {
 
 impl Watched {
     fn value(&self, bus: Bus, sample: &Sample, value: Option<f64>) -> WatchedValue {
-        WatchedValue {
-            signal: self.meta.key.clone(),
-            source: SourceId::new(bus.source),
-            channel: ChannelId::new(bus.channel),
-            timestamp: sample.observation.timestamp,
-            t: sample.t,
-            event_id: sample.event_id(),
-            value,
-        }
+        watched_value(&self.meta.key, bus, sample, value)
+    }
+}
+
+fn watched_value(key: &SignalKey, bus: Bus, sample: &Sample, value: Option<f64>) -> WatchedValue {
+    WatchedValue {
+        signal: key.clone(),
+        source: SourceId::new(bus.source),
+        channel: ChannelId::new(bus.channel),
+        timestamp: sample.observation.timestamp,
+        t: sample.t,
+        event_id: sample.event_id(),
+        value,
     }
 }
 
@@ -224,7 +267,7 @@ impl StoreState {
         }
         let mut watches = std::mem::take(&mut self.watches);
         for watch in &mut watches {
-            if Some(watch.producer) != self.feeder || watch.signals.is_empty() {
+            if Some(watch.producer) != self.feeder || !watch.collects {
                 continue;
             }
             let mut queue = lock(&watch.queue);

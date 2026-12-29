@@ -1,8 +1,23 @@
 # Implementation status
 
+## DEV-025 — Conversion tables of single values (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0f62647e`; PR #667. Owned scope: Core `xcp/metadata/points.rs`, `measurement/xcp_replay.rs`, `symbol_search/a2l.rs`; `canexus-project` `xcp_conversions.rs`; Studio `conversion_dialog.rs`, `limits.rs`, `array/numbers.rs`, `value_table.rs`. REQ-CAL-011 (partial), DEV-DEC-150.
+- Implemented: a [conversion table](xcp-daq-workspace-ui.md) can hold single values without anything between them, chosen in the dialog or taken from the A2L file (`TAB_NOINTP`) together with the limits. Displays, calibration, arrays and recordings use it.
+- Fixed: a new physical value that a table or a reciprocal does not have was called "Too large for this variable" in the Calibration Table. It now says that there is none.
+- Evidence (Linux, local): see the entry below for the full test run. In the running app (Xvfb, light, demo ECU): a table typed in the dialog, the physical value and its input in the Calibration Table, the saved project. The A2L file and the recording were only tested by tests. Not checked: a real ECU or A2L file, native Windows use.
+- Remaining: general formulas (`FORM`, `RAT_FUNC` with a square or a shifted reciprocal) stay in stored values.
+
+## DEV-042 / DEV-041 — Scripts read computed signals; values at the end of a loop (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `0f62647e`; PR #667. Owned scope: Core `script_ipc/computed.rs` (new), `script_ipc/values.rs`, `script_ipc/signals.rs`, `script_ipc/backlog.rs`, `measurement/runtime/watch.rs`, `measurement/runtime/script.rs`, `script_engine/worker.py`, `script_engine/canexus.pyi`; Studio `replay_scripts.rs`, `replay_triggers.rs`, `offline_source.rs`. DEV-DEC-149. REQ-SCR-017.
+- Added: scripts read [computed signals](DEV-042-script-engine.md) with `canexus.on_value`, `value` and `values`, during a measurement and in a replay. With a trigger on a signal that the script sets, a script can define its own triggers.
+- Fixed: when a replay started its loop again, triggers on measured values and `on_value` missed the values of the last messages before that, up to 512 messages at full speed.
+- Evidence (Linux, local): Clippy; 3718 workspace tests passed, 86 ignored; the ignored tests of the script engine (74 in total) and the Script Manager (23) passed with CPython 3.13. They run a real Python worker: a signal nobody shows, an ECU variable of the same name, and all 10000 values of a recording at full speed, twice. A replay in a loop fires the same triggers in every pass. In the running app (Xvfb, light): a script reported the sign changes of `Battery power` during a measurement of the demo ECU, and with the same times and values in seven loop passes at full speed. Not checked: a loaded bus, a real ECU or adapter, native Windows use.
+
 ## DEV-041 — Triggers on measured values (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3983758d`; PR #666. Owned scope: Core `measurement/runtime/watch.rs` (new), `measurement/runtime.rs`, `measurement/runtime/computed.rs`, `trigger.rs`, `trigger/condition.rs`, `trigger/node.rs`; `canexus-project` `trigger_definition.rs`; Studio `trigger_host.rs`, `trigger_host/values.rs` (new), `trigger_model.rs`, `trigger_panel.rs`, `trigger_panel/project.rs`, `replay_triggers.rs`, `signal_picker.rs`, `signals.rs`. DEV-DEC-148. REQ-TX-011.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3983758d`; PR #666, merged as `0f62647e` with 11 of 11 checks passed on `0a795ea1`. Owned scope: Core `measurement/runtime/watch.rs` (new), `measurement/runtime.rs`, `measurement/runtime/computed.rs`, `trigger.rs`, `trigger/condition.rs`, `trigger/node.rs`; `canexus-project` `trigger_definition.rs`; Studio `trigger_host.rs`, `trigger_host/values.rs` (new), `trigger_model.rs`, `trigger_panel.rs`, `trigger_panel/project.rs`, `replay_triggers.rs`, `signal_picker.rs`, `signals.rs`. DEV-DEC-148. REQ-TX-011.
 - Added: a trigger condition can test an [ECU variable, a CANopen value or a computed signal](DEV-041-desktop-trigger-panel.md#measured-values-2026-12-29), not only DBC signals. No widget has to show the signal. Works during a measurement and in a replay.
 - Added: the "+ Signal" picker of plots, value displays and formulas also offers CANopen signals.
 - Evidence (Linux, local): Clippy; 3716 workspace tests passed, 85 ignored. One of them plays a recording at full speed and in real time and compares the firings; another follows the values of a running measurement. In the running app (Xvfb, light): a trigger on an ECU variable that no widget shows and one on `Battery power` fired during a measurement of the demo ECU, were saved, and fired at the same times and frames in the replay at 1x and at full speed. Not checked: CANopen values in the running app, a real ECU or adapter, native Windows use.
@@ -13,7 +28,7 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4060547f`, later `fc3be0a6`; PR #663, merged as `3983758d` with 14 of 14 checks passed on `f8a753f4`. Owned scope: Core `measurement/runtime/script.rs` (new), `script_ipc/signals.rs` (new), `measurement/runtime.rs`, `measurement/runtime/computed.rs`, `script_ipc.rs`, `script_ipc/replay.rs`, `script_ipc/status.rs`, `script_engine/worker.py`, `script_engine/canexus.pyi`; Project `computed_definition.rs`; Studio `computed_signals.rs`, `computed_signals/editor.rs`, `signals.rs`, `signal_picker.rs`, `capture.rs`, `replay_scripts.rs`, `offline_source.rs`. REQ-SIG-013, REQ-SCR-017 (partial), DEV-DEC-147.
 - Added: a computed signal gets its values from a [script](DEV-044-computed-signals.md#signals-of-a-script) instead of a formula, with `canexus.set_signal`. The values have the times of the events the script works on, during a measurement and in a replay.
 - Evidence (Linux, local): with `fc3be0a6` merged: Clippy; 3704 workspace tests passed, 85 ignored; the ignored tests of the script engine and Script Manager passed with CPython 3.13. Tests run a real Python worker: time, invalid values, a second script, the end of the script, and a replay at full speed, twice with the same times. In the running app (Xvfb, light): created a signal, measured the demo vehicle with a script that smooths the battery voltage, stopped the script, saved. Not checked: a loaded bus, a real adapter or ECU, native Windows use.
-- Remaining for REQ-SCR-017: scripts cannot read computed signals or define triggers yet.
+- Remaining for REQ-SCR-017: see above.
 
 ## DEV-044 — Computed signals by formula (2026-12-29)
 
@@ -21,7 +36,7 @@
 - Added: [computed signals](DEV-044-computed-signals.md) from DBC signals, ECU variables, CANopen signals and other computed signals, with unit, time and quality. Created in the Signal Explorer, saved with the project, shown in Graphics and Numeric Display, live and in recordings.
 - The demo project shows one, `Battery power`. It gets a new folder.
 - Evidence (Linux, local): Clippy; 3684 workspace tests passed, 83 ignored. The tests record the demo vehicle as PCAPNG and MDF4 and compare five computed signals live and in the replay, one of them over other computed ones. In the running app (Xvfb): created and changed signals from DBC and XCP, a wrong formula, a missing signal and different units; saved, measured, recorded and replayed; dark and light. Not checked: a loaded bus, a real adapter or ECU, native Windows use.
-- Remaining: signals computed by Python (see above). Scripts cannot read computed signals yet; triggers can (see above).
+- Remaining: signals computed by Python (see above). Triggers and scripts can use computed signals since then (see above).
 
 ## DEV-013 / DEV-031 — An interrupted MDF4 recording opens too (2026-12-29)
 
@@ -96,7 +111,7 @@
 - Implemented: a conversion can be a table of points with straight lines between them, typed or pasted in the dialog or taken from the A2L file (`TAB_INTP`) together with the limits. Plots, displays, calibration tables, arrays, recordings and replays use it. Outside the table is no physical value, and values that cannot be told apart are refused.
 - Fixed: the file with the XCP layouts of a recording could grow beyond the size that is read again, which made all of them unusable. A new layout that does not fit is refused instead. Pressing Enter in an array cell without typing leaves the value as it is.
 - Evidence (Linux, local): Clippy; 3606 workspace tests passed, 82 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: a table typed in the dialog, the plot, the value display, the saved project and the recorded table. The replay was tried later and shows the values of the table. The A2L file was only tested by tests. Not checked: a real ECU or A2L file, native Windows use, light theme.
-- Remaining: tables of single values (`TAB_NOINTP`) and general formulas.
+- Remaining: general formulas; tables of single values came later (see above).
 
 ## DEV-025 — A large map follows the operating point (2026-12-29)
 
