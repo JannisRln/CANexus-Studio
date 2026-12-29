@@ -12,10 +12,11 @@ pub enum Kind {
     Measurements,
     Triggers,
     Computed,
+    TracePresets,
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pages,
         Self::Ecus,
         Self::Symbols,
@@ -24,6 +25,7 @@ impl Kind {
         Self::Measurements,
         Self::Triggers,
         Self::Computed,
+        Self::TracePresets,
     ];
     pub fn key(self) -> &'static str {
         match self {
@@ -35,6 +37,7 @@ impl Kind {
             Self::Measurements => "measurements",
             Self::Triggers => "triggers",
             Self::Computed => "computed",
+            Self::TracePresets => "trace-presets",
         }
     }
 }

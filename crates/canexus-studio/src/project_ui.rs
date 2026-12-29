@@ -772,6 +772,23 @@ impl ProjectUi {
         self.stage_object(ObjectId(ObjectKind::Computed, id.to_owned()), table)
     }
 
+    /// Trace presets by the name of their file, unsaved edits included.
+    pub(crate) fn trace_presets(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.objects_of(ObjectKind::TracePresets)
+    }
+
+    /// Stage a new or changed Trace preset, or its deletion with `None`.
+    pub(crate) fn stage_trace_preset(
+        &mut self,
+        id: &str,
+        table: Option<toml::Table>,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("finish the pending project operation first".into());
+        }
+        self.stage_object(ObjectId(ObjectKind::TracePresets, id.to_owned()), table)
+    }
+
     fn objects_of(&self, kind: ObjectKind) -> impl Iterator<Item = (&str, &str)> {
         let files = self.symbol_catalog().map(SymbolCatalog::files);
         files
@@ -1254,9 +1271,9 @@ impl ProjectUi {
     }
 
     /// Whether an unsaved change could affect a running measurement. Limits,
-    /// parameter sets, triggers and computed signals apply as soon as they are
-    /// entered and are only written to their files, so they can be saved at any
-    /// time.
+    /// parameter sets, triggers, computed signals and Trace presets apply as
+    /// soon as they are entered and are only written to their files, so they can
+    /// be saved at any time.
     pub(crate) fn save_needs_stop(&self) -> bool {
         let objects = self.symbol_draft.as_ref().is_some_and(|(edit, _)| {
             edit.drafts().keys().any(|id| {
@@ -1266,6 +1283,7 @@ impl ProjectUi {
                         | ObjectKind::Metadata
                         | ObjectKind::Triggers
                         | ObjectKind::Computed
+                        | ObjectKind::TracePresets
                 )
             })
         });

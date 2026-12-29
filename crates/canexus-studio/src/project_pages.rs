@@ -537,6 +537,17 @@ impl Home {
         }
     }
 
+    /// How the project saves the path of one of its files.
+    pub(crate) fn stored(&self, path: &Path) -> Result<PathBuf, String> {
+        let relative = path.strip_prefix(&self.directory);
+        portable_path(relative.map_err(|_| "The file is outside this project")?)
+    }
+
+    /// The path of a file from a saved one.
+    pub(crate) fn opened(&self, path: &Path) -> Result<PathBuf, String> {
+        Ok(self.directory.join(portable_path(path)?))
+    }
+
     /// Whether folder and channels are still those of the project.
     pub(crate) fn is_of(&self, project: &LoadedProject) -> bool {
         self.directory == project.instance.context().project_dir() && self.channels.are_of(project)
@@ -648,7 +659,7 @@ fn decode_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             let files = std::mem::take(&mut value.objects).filters;
-            let opened = |path: &Path| Ok(home.directory.join(portable_path(path)?));
+            let opened = |path: &Path| home.opened(path);
             value.preferences.groups.put_files(files, &opened);
             value.validate()?;
             // Match the live renderer's normalization before taking its projection
@@ -721,10 +732,10 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
             let mut value = value.as_ref().clone();
             value.validate()?;
             let stored = |path: &Path| {
-                let relative = path.strip_prefix(&home.directory).map_err(|_| {
-                    "Trace uses a DBC outside this project; remove that filter binding before saving"
-                })?;
-                portable_path(relative)
+                if !path.starts_with(&home.directory) {
+                    return Err("Trace uses a DBC outside this project; remove that filter binding before saving".into());
+                }
+                home.stored(path)
             };
             value.objects.filters = value.preferences.groups.take_files(&stored)?;
             encode(&value)

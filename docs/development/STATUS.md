@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `trace_presets.rs`, `trace_presets/shared.rs`, object kind `trace-presets` in `canexus-project`. REQ-TRACE-028, DEV-DEC-164.
+- Added: [presets in the project](DEV-008-trace-presets.md#shared-with-the-project), one file each, with channel names and relative DBC paths. The menu lists them apart from the own ones.
+- Evidence (Linux, local): Clippy; 3792 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): an own preset shared, saved, applied after a restart; a file with an unknown entry shown with the reason, then deleted and saved during a measurement. Filter groups in a shared preset only by tests. Not checked: native Windows use.
+
 ## DEV-032 — From any frame of the Trace to its time in a plot (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `363d73c5`; PR #678. Owned scope: Core `measurement/runtime.rs` (`StoreState::time_of_frame`), Studio `signals.rs` and `plot.rs` (frame link), `show_frame_in_plot` in `main.rs`. REQ-TRACE-044, REQ-TRACE-020 (partial), DEV-DEC-163.
@@ -30,7 +36,6 @@
 - Added: [presets](DEV-008-trace-presets.md) in the menu of a Trace keep its columns, filters and colors, each if wanted, for the other Traces of the project and the next start. They replace the presets of the Classic columns, which a project did not keep.
 - Changed: a `workspace-layout.json` with the earlier column presets is no longer read (pre-release, DEV-DEC-041).
 - Evidence (Linux, local): Clippy; 3781 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, demo project): saving, replacing, applying and deleting; a preset with a filter group applied after a restart to a Trace without that group. Not checked: row colors and a second Trace in the running app, native Windows use, the installed-app X11 tests.
-- Remaining for REQ-TRACE-028: sharing a preset with the project.
 
 ## DEV-008 / DEV-039 — Filters that keep whole messages; diagnostics in a replay (2026-12-29)
 

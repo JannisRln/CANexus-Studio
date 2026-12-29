@@ -10811,7 +10811,12 @@ impl eframe::App for App {
         if let Some(disabled) = self.project.take_dbc_overrides() {
             self.signals.set_project_dbc_overrides(disabled);
         }
-        self.trace_presets.follow(self.project.open_project());
+        self.trace_presets
+            .follow(self.project.open_project(), self.project.trace_presets());
+        for (id, table) in self.trace_presets.take_shared_changes() {
+            let result = self.project.stage_trace_preset(&id, table);
+            self.trace_presets.shared_accepted(result);
+        }
         self.project.follow_symbol_favorites();
         self.canopen.follow_favorites(self.project.open_project());
         self.signals.poll();

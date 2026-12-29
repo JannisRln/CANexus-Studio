@@ -21,6 +21,8 @@ use std::{
 use toml::{Table, Value};
 
 const MAX_FILES: usize = 1024;
+/// Most Trace presets of a project.
+pub const MAX_TRACE_PRESETS: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -114,6 +116,7 @@ impl Catalog {
         let mut owners = BTreeSet::new();
         let mut triggers = 0;
         let mut computed = 0;
+        let mut trace_presets = 0;
         let mut bytes = 0;
         for (id, file) in &self.0 {
             let path = Path::new(&file.root).join(format!("{}.toml", id.1));
@@ -149,6 +152,19 @@ impl Catalog {
                     return Err(bad("too many computed signals"));
                 }
                 ComputedDefinition::decode(&id.1, &file.text).map_err(|e| invalid(&path, e))?;
+                continue;
+            }
+            if id.0 == Kind::TracePresets {
+                trace_presets += 1;
+                if trace_presets > MAX_TRACE_PRESETS {
+                    return Err(bad("too many Trace presets"));
+                }
+                // The Trace reads the rest. A preset it cannot use does not
+                // keep the project from opening.
+                let name = table.get("name").and_then(Value::as_str);
+                if name.is_none_or(|name| name.trim().is_empty()) {
+                    return Err(bad("a Trace preset needs a name"));
+                }
                 continue;
             }
             if id.0 == Kind::Ecus {
