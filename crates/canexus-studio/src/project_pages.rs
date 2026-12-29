@@ -504,7 +504,7 @@ fn decode<T: Default + for<'de> Deserialize<'de>>(configuration: &str) -> Result
     }
 }
 
-fn portable_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn portable_path(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("Empty project-relative signal binding".into());
     }
@@ -2908,16 +2908,10 @@ impl ProjectPages {
             .filter_map(|binding| matches!(binding.view, View::Trace(_)).then_some(binding.panel))
     }
 
-    /// XCP signals of the plots and value displays on every page of the
-    /// project, as saved in the page model, except widgets shown in one of
-    /// the `live` panels: their current signals come from the open views.
-    pub(crate) fn xcp_signals_outside(
-        &self,
-        live: &[Panel],
-    ) -> Vec<(
-        SignalPlace,
-        Vec<canexus_core::measurement::xcp::XcpSignalKey>,
-    )> {
+    /// The plots and value displays on every page of the project, as saved in
+    /// the page model, except widgets shown in one of the `live` panels: their
+    /// current signals come from the open views.
+    pub(crate) fn displays_outside(&self, live: &[Panel]) -> Vec<(SignalPlace, PlotPreferences)> {
         let shown: HashSet<&str> = self
             .bindings
             .iter()
@@ -2943,7 +2937,7 @@ impl ProjectPages {
                     page: Some(page.name.clone()),
                     panel: None,
                 };
-                Some((place, preferences.xcp_signals()))
+                Some((place, preferences))
             })
             .collect()
     }

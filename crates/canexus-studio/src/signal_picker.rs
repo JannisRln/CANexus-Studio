@@ -12,8 +12,7 @@ use crate::{
     plot::SignalBinding,
     project_pages::{self, VariableSearch, MAX_VARIABLE_RESULTS},
     project_ui::ProjectUi,
-    signals::{dbc_candidates, SignalWorkspace},
-    Panel,
+    signals::{dbc_candidates, PickerTarget, SignalWorkspace},
 };
 
 /// Where the picker searches.
@@ -21,6 +20,7 @@ use crate::{
 enum Source {
     Dbc,
     Ecu,
+    Computed,
 }
 
 /// One result row, independent of its source.
@@ -30,9 +30,9 @@ struct Choice {
     binding: Result<SignalBinding, String>,
 }
 
-/// Open picker for one plot or value display.
+/// Open picker for one plot, value display or formula.
 pub(crate) struct SignalPicker {
-    panel: Panel,
+    target: PickerTarget,
     query: String,
     source: Source,
     variables: VariableSearch,
@@ -45,16 +45,21 @@ pub(crate) struct SignalPicker {
 }
 
 impl SignalPicker {
-    /// A picker for `panel`; it searches ECU variables first when the
+    /// A picker for `target`; it searches ECU variables first when the
     /// project has firmware but no DBC signals.
-    pub(crate) fn new(panel: Panel, workspace: &SignalWorkspace, project: &ProjectUi) -> Self {
+    pub(crate) fn new(
+        target: PickerTarget,
+        workspace: &SignalWorkspace,
+        project: &ProjectUi,
+    ) -> Self {
         let ecus = project_pages::searchable_ecus(project);
         let mut variables = VariableSearch::default();
         variables.set_ecu(ecus.first().map(|ecu| ecu.id.clone()));
         let has_dbc = !workspace.dbc_library().slots().is_empty();
-        let ecu_only = workspace.is_calibration(panel);
+        let ecu_only =
+            matches!(target, PickerTarget::Panel(panel) if workspace.is_calibration(panel));
         Self {
-            panel,
+            target,
             query: String::new(),
             source: if ecu_only || (!has_dbc && !ecus.is_empty()) {
                 Source::Ecu
@@ -77,7 +82,7 @@ impl SignalPicker {
         workspace: &mut SignalWorkspace,
         project: &ProjectUi,
     ) -> bool {
-        let Some((title, bound)) = workspace.graphics_bindings(self.panel) else {
+        let Some((title, bound)) = workspace.picker_target(self.target) else {
             return false;
         };
         if self.source == Source::Ecu {
@@ -88,7 +93,7 @@ impl SignalPicker {
         let mut add = None;
         let before = (self.source, self.query.clone());
         egui::Window::new(format!("Add signal to {title}"))
-            .id(egui::Id::unique(("signal-picker", self.panel)))
+            .id(egui::Id::unique("signal-picker"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -101,7 +106,7 @@ impl SignalPicker {
                     let field = ui.scope_id().with("search");
                     // Before the text field moves its cursor with them.
                     let keys = ListKeys::take(ui, field);
-                    self.controls(ui, project, field);
+                    self.controls(ui, workspace, project, field);
                     if let Some((kind, text)) = &self.notice {
                         ds::status(ui, *kind, text);
                     }
@@ -114,9 +119,13 @@ impl SignalPicker {
                         if ds::button(ui, ButtonKind::Secondary, "Close", true).clicked() {
                             close = true;
                         }
-                        ui.weak("↑ ↓ choose, Enter adds. Added signals are measured while the measurement runs.");
+                        ui.weak(match self.target {
+                            PickerTarget::Panel(_) => "↑ ↓ choose, Enter adds. Added signals are measured while the measurement runs.",
+                            PickerTarget::Formula => "↑ ↓ choose, Enter adds.",
+                        });
                     });
-                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    let escape = (egui::Modifiers::NONE, egui::Key::Escape);
+                    if ui.input_mut(|input| input.consume_key(escape.0, escape.1)) {
                         close = true;
                     }
                 });
@@ -126,11 +135,9 @@ impl SignalPicker {
             self.row = 0;
         }
         if let Some((name, binding)) = add {
-            let result = binding.and_then(|binding| {
-                workspace
-                    .add_project_bindings(self.panel, &[binding])
-                    .map_err(str::to_owned)
-            });
+            let result = binding.and_then(|binding| workspace.picker_add(self.target, binding));
+            // The next thing to do in a formula is to write an operator.
+            close |= result.is_ok() && self.target == PickerTarget::Formula;
             self.notice = Some(match result {
                 Ok(()) => (StatusKind::Success, format!("Added {name}")),
                 Err(error) => (StatusKind::Error, format!("{name} not added: {error}")),
@@ -139,7 +146,13 @@ impl SignalPicker {
         open && !close
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, project: &ProjectUi, field: egui::Id) {
+    fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &SignalWorkspace,
+        project: &ProjectUi,
+        field: egui::Id,
+    ) {
         let ecus = project_pages::searchable_ecus(project);
         if self.ecu_only && ecus.is_empty() {
             ds::note(
@@ -159,6 +172,15 @@ impl SignalPicker {
                 .clicked()
             {
                 self.source = Source::Ecu;
+                self.focus = true;
+            }
+            let enabled = !workspace.computed_candidates("").is_empty();
+            let selected = self.source == Source::Computed;
+            if ds::toggle_button(ui, selected, "Computed signals", enabled)
+                .on_disabled_hover_text("Create one in the Signal Explorer")
+                .clicked()
+            {
+                self.source = Source::Computed;
                 self.focus = true;
             }
         };
@@ -184,6 +206,7 @@ impl SignalPicker {
         let hint = match self.source {
             Source::Dbc => "Signal, message, ID or unit",
             Source::Ecu => "Variable name or path, e.g. speed or engine.rpm",
+            Source::Computed => "Name, unit or formula",
         };
         let response = ui.add(
             ds::line_edit(&mut self.query)
@@ -220,6 +243,28 @@ impl SignalPicker {
                         binding: Ok(candidate.binding),
                     })
                     .collect();
+                (choices, total, false)
+            }
+            Source::Computed => {
+                // A signal cannot be calculated from itself.
+                let own = match self.target {
+                    PickerTarget::Formula => workspace.edited_formula(),
+                    PickerTarget::Panel(_) => None,
+                };
+                let choices: Vec<_> = workspace
+                    .computed_candidates(&self.query)
+                    .into_iter()
+                    .filter(|entry| Some(entry.definition.id.as_str()) != own)
+                    .map(|entry| Choice {
+                        name: entry.definition.name.clone(),
+                        detail: match entry.definition.unit.as_str() {
+                            "" => entry.definition.formula.clone(),
+                            unit => format!("{} · {unit}", entry.definition.formula),
+                        },
+                        binding: Ok(entry.binding()),
+                    })
+                    .collect();
+                let total = choices.len();
                 (choices, total, false)
             }
             Source::Ecu => {
@@ -307,7 +352,7 @@ fn results(
             ui.label("Searching the firmware…");
         });
     }
-    if query.trim().is_empty() {
+    if query.trim().is_empty() && choices.is_empty() {
         ds::empty_state(ui, "Type to search.");
         return None;
     }
@@ -344,7 +389,7 @@ fn results(
                             }
                             Ok(binding) => {
                                 let button = ds::button(ui, ButtonKind::Secondary, "Add", true)
-                                    .on_hover_text("Add to this display");
+                                    .on_hover_text("Add this signal");
                                 if button.clicked() || (current && keys.enter) {
                                     chosen = Some((choice.name.clone(), Ok(binding.clone())));
                                 }

@@ -11,10 +11,11 @@ pub enum Kind {
     Calibration,
     Measurements,
     Triggers,
+    Computed,
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Pages,
         Self::Ecus,
         Self::Symbols,
@@ -22,6 +23,7 @@ impl Kind {
         Self::Calibration,
         Self::Measurements,
         Self::Triggers,
+        Self::Computed,
     ];
     pub fn key(self) -> &'static str {
         match self {
@@ -32,6 +34,7 @@ impl Kind {
             Self::Calibration => "calibration",
             Self::Measurements => "measurements",
             Self::Triggers => "triggers",
+            Self::Computed => "computed",
         }
     }
 }

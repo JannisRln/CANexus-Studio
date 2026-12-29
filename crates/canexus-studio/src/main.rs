@@ -11,6 +11,7 @@ mod canopen_sources;
 mod capture;
 mod channel_map_ui;
 mod command_palette;
+mod computed_signals;
 mod craft_next_host;
 mod dbc_library;
 mod dbc_observer;
@@ -7056,9 +7057,9 @@ impl App {
     /// Opens the "+ Signal" picker a plot or value display asked for and
     /// draws the open one.
     fn signal_picker_window(&mut self, ctx: &egui::Context) {
-        if let Some(panel) = self.signals.take_picker_request() {
+        if let Some(target) = self.signals.take_picker_request() {
             self.signal_picker = Some(signal_picker::SignalPicker::new(
-                panel,
+                target,
                 &self.signals,
                 &self.project,
             ));
@@ -7068,6 +7069,8 @@ impl App {
                 self.signal_picker = None;
             }
         }
+        // Later, so that Escape closes the picker first.
+        self.signals.show_computed_editor(ctx);
     }
 
     /// Keeps the PDO signals of all device descriptions assigned in the
@@ -7132,7 +7135,7 @@ impl App {
         let mut shown = Vec::new();
         let mut places = Vec::new();
         for (panel, preferences) in &live {
-            let signals = preferences.xcp_signals();
+            let signals = self.signals.measured_signals(preferences);
             shown.extend(signals.iter().cloned());
             if let Some((_, title, _)) = targets.iter().find(|(target, ..)| target == panel) {
                 let place = project_pages::SignalPlace {
@@ -7144,7 +7147,8 @@ impl App {
             }
         }
         if let Some(pages) = &self.project_pages {
-            for (place, mut signals) in pages.xcp_signals_outside(&panels) {
+            for (place, preferences) in pages.displays_outside(&panels) {
+                let mut signals = self.signals.measured_signals(&preferences);
                 for key in &mut signals {
                     if let Some(current) = routes.follow(key) {
                         *key = current;
@@ -10792,6 +10796,16 @@ impl eframe::App for App {
         for (id, table) in changes {
             let result = self.project.stage_trigger(&id, table);
             self.trigger.change_accepted(&id, result);
+        }
+        let changes = self.signals.follow_computed(
+            self.project
+                .open_project()
+                .and_then(|project| project.instance.project_file().parent()),
+            self.project.computed(),
+        );
+        for (id, table) in changes {
+            let result = self.project.stage_computed(&id, table);
+            self.signals.computed_accepted(&id, result);
         }
         // Trigger actions reach the worker and the recorder even while the
         // Send and Trigger tabs are hidden.

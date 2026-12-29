@@ -6,6 +6,7 @@
 
 pub mod external;
 pub mod external_wire;
+pub mod formula;
 pub mod frame_source;
 pub mod history;
 pub mod runtime;
@@ -55,6 +56,15 @@ pub enum MeasurementObjectKey {
     Canopen(frame_source::CanopenSignalKey),
     /// A separately versioned, host-qualified external provider object.
     External(external::ExternalSignalKey),
+    /// A signal computed from others by a formula of the project.
+    Computed(ComputedSignalKey),
+}
+
+/// Identity of a computed signal. Its name, unit and formula can change.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ComputedSignalKey {
+    /// Stable ID within the project.
+    pub id: String,
 }
 
 impl MeasurementObjectKey {
@@ -73,7 +83,7 @@ impl MeasurementObjectKey {
     pub fn as_dbc(&self) -> Option<&DbcSignalKey> {
         match self {
             Self::Dbc(key) => Some(key),
-            Self::Xcp(_) | Self::Canopen(_) | Self::External(_) => None,
+            Self::Xcp(_) | Self::Canopen(_) | Self::External(_) | Self::Computed(_) => None,
         }
     }
 
@@ -81,7 +91,7 @@ impl MeasurementObjectKey {
     #[must_use]
     pub fn as_xcp(&self) -> Option<&xcp::XcpSignalKey> {
         match self {
-            Self::Dbc(_) | Self::Canopen(_) | Self::External(_) => None,
+            Self::Dbc(_) | Self::Canopen(_) | Self::External(_) | Self::Computed(_) => None,
             Self::Xcp(key) => Some(key),
         }
     }
@@ -91,7 +101,16 @@ impl MeasurementObjectKey {
     pub fn as_canopen(&self) -> Option<&frame_source::CanopenSignalKey> {
         match self {
             Self::Canopen(key) => Some(key),
-            Self::Dbc(_) | Self::Xcp(_) | Self::External(_) => None,
+            Self::Dbc(_) | Self::Xcp(_) | Self::External(_) | Self::Computed(_) => None,
+        }
+    }
+
+    /// Returns the identity of a computed signal only for those.
+    #[must_use]
+    pub fn as_computed(&self) -> Option<&ComputedSignalKey> {
+        match self {
+            Self::Computed(key) => Some(key),
+            Self::Dbc(_) | Self::Xcp(_) | Self::Canopen(_) | Self::External(_) => None,
         }
     }
 
@@ -109,6 +128,7 @@ impl MeasurementObjectKey {
             Self::Xcp(key) => key.name(),
             Self::Canopen(key) => &key.signal().name,
             Self::External(key) => &key.object,
+            Self::Computed(key) => &key.id,
         }
     }
 
@@ -120,6 +140,7 @@ impl MeasurementObjectKey {
             Self::Xcp(key) => key.source_label(),
             Self::Canopen(key) => key.source_label(),
             Self::External(key) => format!("{} / {}", key.provider, key.resource),
+            Self::Computed(_) => "Computed".to_owned(),
         }
     }
 }
@@ -377,6 +398,15 @@ pub enum SampleProvenance {
         /// Declared provider uncertainty; not a verified cross-clock mapping.
         uncertainty_ns: Option<u64>,
     },
+    /// Result of a formula, with the origin of the input sample that caused it.
+    Computed {
+        /// Source of that sample.
+        source: SourceId,
+        /// Its logical channel.
+        channel: ChannelId,
+        /// Its captured event, if it came from the bus.
+        event_id: Option<RawEventId>,
+    },
 }
 
 impl SampleProvenance {
@@ -389,6 +419,7 @@ impl SampleProvenance {
             | Self::XcpDaq { event_id, .. }
             | Self::XcpPoll { event_id, .. } => Some(event_id),
             Self::External { .. } => None,
+            Self::Computed { event_id, .. } => event_id,
         }
     }
 }
@@ -532,6 +563,8 @@ impl<'a> MeasurementSample<'a> {
                     && channel == observed_source.channel
                     && object_id == object.wire_id
             }
+            // The inputs may come from several sources.
+            (MeasurementObjectKey::Computed(_), SampleProvenance::Computed { .. }) => true,
             _ => false,
         };
         matches.then_some(Self { key, observation })

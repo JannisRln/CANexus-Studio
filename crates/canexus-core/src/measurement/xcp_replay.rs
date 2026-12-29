@@ -923,6 +923,9 @@ impl XcpReplayDecoder {
         };
         if frame.direction == EventDirection::Tx {
             context.polls.request(sequence, bytes);
+            if polls::ends(bytes) {
+                context.acquisition.end_at(timeline_ns);
+            }
         } else if bytes[0] > 0xfb {
             if !context.respond(frame, sequence, timeline_ns) {
                 self.counters.rejected_packets += 1;
@@ -1435,6 +1438,30 @@ mod tests {
             replayed(&context, frames),
             [(0, Some(40.0)), (0, Some(50.0)), (0, None)]
         );
+    }
+
+    #[test]
+    fn a_recording_shows_where_the_measurement_ended() {
+        let ends: [(&[u8], bool); 6] = [
+            (&[0xf4, 2, 0, 0, 0, 0x10, 0, 0], false),
+            (&[0xde, 1, 0, 0], false),
+            (&[0xde, 0, 0, 0], true),
+            (&[0xdd, 0], true),
+            (&[0xfe], true),
+            (&[0xff, 0], true),
+        ];
+        for (command, ended) in ends {
+            let mut decoder = XcpReplayDecoder::new(vec![context(100, false)]).unwrap();
+            let (batch, _) = decoder.take_batches().remove(0);
+            // A command before the measurement, and the first of two after it.
+            for (sequence, time) in [(90, 5), (110, 7), (120, 9)] {
+                let frame = frame(sequence, 0x600, command, EventDirection::Tx);
+                decoder.offer(&frame, None, time);
+            }
+            let shown = batch.acquisition.ended_ns();
+            assert_eq!(shown, ended.then_some(7), "{command:x?}");
+            assert!(batch.acquisition.is_active());
+        }
     }
 
     #[test]

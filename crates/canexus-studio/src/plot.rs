@@ -438,6 +438,15 @@ pub(crate) enum SignalBinding {
     Dbc(DbcSignalBinding),
     Xcp(canexus_core::measurement::xcp::XcpSignalBinding),
     Canopen(CanopenSignal),
+    Computed(ComputedBinding),
+}
+
+/// A computed signal of the project.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ComputedBinding {
+    /// ID of its file.
+    pub(crate) computed: String,
 }
 
 impl SignalBinding {
@@ -446,6 +455,7 @@ impl SignalBinding {
             Self::Dbc(binding) => binding.valid(),
             Self::Xcp(binding) => binding.resolve().is_some(),
             Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
+            Self::Computed(signal) => canexus_project::valid_page_name(&signal.computed),
         }
     }
 
@@ -479,6 +489,7 @@ impl SignalBinding {
                 signal.subindex,
                 signal.name
             ),
+            Self::Computed(signal) => format!("Computed · {}", signal.computed),
         }
     }
 }
@@ -646,7 +657,9 @@ impl PlotPreferences {
             .iter()
             .filter_map(|binding| match binding {
                 SignalBinding::Xcp(binding) => binding.resolve(),
-                SignalBinding::Dbc(_) | SignalBinding::Canopen(_) => None,
+                SignalBinding::Dbc(_) | SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
+                    None
+                }
             })
             .collect()
     }

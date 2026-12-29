@@ -1964,8 +1964,8 @@ def verify_project_start(restart=False):
         "canexus", "canexus.toml", "firmware.c"]
     # Standard folders plus "eds", registered by the built-in CANopen plugin.
     assert sorted(p.name for p in (directory / "canexus").iterdir()) == [
-        "__init__.pyi", "calibration", "dbc", "ecus", "eds", "measurements", "metadata",
-        "pages", "scripts", "symbols", "tests", "triggers"]
+        "__init__.pyi", "calibration", "computed", "dbc", "ecus", "eds", "measurements",
+        "metadata", "pages", "scripts", "symbols", "tests", "triggers"]
     assert sorted(p.relative_to(directory).as_posix()
                   for p in (directory / "canexus").rglob("*") if p.is_file()) == [
         "canexus/__init__.pyi", "canexus/scripts/canexus.pyi"]

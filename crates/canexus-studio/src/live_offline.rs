@@ -14,7 +14,13 @@ use canexus_core::{
     event::{ChannelId, RawEventId},
     ingest::{BatchBudget, ResourceManager},
     measurement::{
-        runtime::Sample, xcp::XcpSignalDescriptor, xcp_replay::XcpDaqDecodeContext,
+        formula::Formula,
+        runtime::{
+            computed::{ComputedSet, ComputedSignal},
+            Sample,
+        },
+        xcp::XcpSignalDescriptor,
+        xcp_replay::XcpDaqDecodeContext,
         MeasurementReading, SampleProvenance,
     },
     recording::{
@@ -55,6 +61,7 @@ fn sent_by_daq(sample: &Sample) -> bool {
 struct Signals {
     slots: Arc<Vec<DbcSlot>>,
     metas: Vec<SeriesMeta>,
+    computed: Arc<ComputedSet>,
 }
 
 impl Signals {
@@ -94,13 +101,40 @@ impl Signals {
                 })
             })
             .collect();
-        Self { slots, metas }
+        Self {
+            slots,
+            metas,
+            ..Self::default()
+        }
+    }
+
+    /// Adds a computed signal over signals given by their names.
+    fn compute(&mut self, name: &str, formula: &str) {
+        let formula = Formula::parse(formula).unwrap();
+        let meta = crate::computed_signals::meta(name, "");
+        let input = |name: &String| {
+            let mut metas = self.metas.iter();
+            metas.find(|meta| meta.key.name() == name).unwrap().clone()
+        };
+        let signal = ComputedSignal {
+            meta: meta.clone(),
+            name: name.to_owned(),
+            inputs: formula.inputs().iter().map(input).collect(),
+            formula,
+        };
+        let mut signals: Vec<_> = self.computed.signals().cloned().collect();
+        signals.push(signal);
+        let (set, left) = ComputedSet::new(signals);
+        assert!(left.is_empty());
+        self.computed = Arc::new(set);
+        self.metas.push(meta);
     }
 
     fn hub(&self) -> SignalHub {
         let hub = SignalHub::with_capacity(1 << 16).unwrap();
         hub.with_state(|state| {
             state.set_dbc(Arc::clone(&self.slots));
+            state.set_computed(Arc::clone(&self.computed));
             for meta in &self.metas {
                 state.select(meta.clone()).unwrap();
             }
@@ -121,10 +155,16 @@ fn samples(hub: &SignalHub, number: &impl Fn((RawEventId, ChannelId)) -> u64) ->
                     "CAN {} {}.{}",
                     series.bus.channel, series.meta.message_name, dbc.signal
                 ),
+                _ if key.as_computed().is_some() => key.name().to_owned(),
                 _ => panic!("{key:?}"),
             };
             for sample in series.samples() {
-                let (SampleProvenance::XcpDaq {
+                let (SampleProvenance::Computed {
+                    event_id: Some(event_id),
+                    channel,
+                    ..
+                }
+                | SampleProvenance::XcpDaq {
                     event_id, channel, ..
                 }
                 | SampleProvenance::XcpPoll {
@@ -331,8 +371,23 @@ fn replay(run: &Path, temporary: &Path, hub: &SignalHub) -> (Vec<XcpDaqDecodeCon
 /// Every signal of the demo vehicle, with multiplexed ones and CAN FD.
 fn the_demo_vehicle_is_replayed_as_measured(format: RecordingFormat) {
     let mut recorded = Recorded::dbc(crate::vehicle_sim::DEMO_VEHICLE_DBC, format);
+    assert_eq!(recorded.signals.metas.len(), 30);
+    // From one message, from two of them, and from another computed signal.
+    let formulas = [
+        ("Power", "BatteryVoltage * BatteryCurrent"),
+        (
+            "Ratio",
+            "if(EngineSpeed > 0, VehicleSpeed / EngineSpeed, 0)",
+        ),
+        ("Slip", "max(WheelSpeedFL, WheelSpeedFR) - VehicleSpeed"),
+        ("Undefined", "1 / (Gear - Gear)"),
+        ("Both", "Power + Slip"),
+    ];
+    for (name, formula) in formulas {
+        recorded.signals.compute(name, formula);
+    }
+    recorded.live = recorded.signals.hub();
     let signals = recorded.signals.metas.len();
-    assert_eq!(signals, 30);
     let manager = ResourceManager::new(manual_profile(32).unwrap());
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let mut capture = Capture::start_with_source(
@@ -366,6 +421,12 @@ fn the_demo_vehicle_is_replayed_as_measured(format: RecordingFormat) {
     let mut measured = settled(&recorded.live, |frame| frame.0.sequence);
     assert!(measured.keys().any(|(_, sequence)| *sequence < first));
     measured.retain(|(_, sequence), _| (first..=last).contains(sequence));
+    // The measurement already knew values from before the recording.
+    for (name, _) in formulas {
+        let own = replayed.keys().filter(|(of, _)| of == name);
+        let first = own.map(|(_, sequence)| *sequence).min().unwrap();
+        measured.retain(|(of, sequence), _| of != name || *sequence >= first);
+    }
     assert_same(&measured, &replayed);
     let counters = recorded.live.counters();
     assert_eq!((counters.decode_errors, counters.out_of_order), (0, 0));
