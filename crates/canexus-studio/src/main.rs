@@ -6286,6 +6286,8 @@ impl App {
             app.project
                 .symbol_favorites_mut()
                 .keep_in(directory.join("symbol-favorites"));
+            app.canopen
+                .keep_favorites_in(directory.join("canopen-favorites"));
             let problem = app
                 .trace
                 .bookmarks
@@ -10750,6 +10752,7 @@ impl eframe::App for App {
         }
         self.trace_presets.follow(self.project.open_project());
         self.project.follow_symbol_favorites();
+        self.canopen.follow_favorites(self.project.open_project());
         self.signals.poll();
         self.signals.set_measuring(capture_running);
         self.update_canopen_sources();
