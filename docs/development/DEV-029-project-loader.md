@@ -45,3 +45,15 @@ Other tests: unknown keys, newer schema, structural errors, oversize, non-UTF-8,
 ## CLI: `canexus-cli project check <path>`
 
 Loads one `canexus.toml` and reports on stdout: one line per diagnostic (`severity code key_path: message`, sorted by key path, code and message), then one line per resolved resource (`kind expression -> absolute path [present|missing|not-a-file|unreadable]`), then a `summary:` line. Exit codes: 0 no Error diagnostics (warnings allowed), 1 Error diagnostics present (a missing resource is an Error in the loader), 2 load failure (I/O, syntax with line/column, schema) or usage error; stderr carries usage and load errors. The path argument may be relative: the CLI joins it with its current directory and canonicalizes the parent directory of the final component (OS-correct `..` and symlinked directories; the Windows `\\?\` prefix is stripped only for drive-letter paths), keeping the file name as typed so a symlinked project file is not followed. A nonexistent parent is a load error (exit 2). A closed stdout pipe is also exit 2. This is the only use of the process working directory; it completes the user's argument, and project resources are still resolved against the project file only. `--json` is not implemented. Tests: `crates/canexus-cli/tests/project_check.rs`.
+
+Since 2026-12-29 (REQ-GIT-016, REQ-GIT-022):
+
+- `personal-file-in-git` is an Error for each file below `canexus/local` in the index of Git. It can only get there with `git add --force`, and everybody who pulls would get this personal view. The check asks an installed Git (`ls-files`, read-only). Without Git, or outside a repository, nothing is reported.
+- `--strict` after the path returns 1 for a warning, too, such as a page whose widgets lost their neighbour in a merge.
+
+Example for `.git/hooks/pre-commit` or a CI step:
+
+```sh
+#!/bin/sh
+exec canexus-cli project check canexus.toml
+```

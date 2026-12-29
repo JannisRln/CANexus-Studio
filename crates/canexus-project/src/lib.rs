@@ -74,6 +74,7 @@ pub use parse::{
     NOMINAL_BITRATE_RANGE,
 };
 pub use personal::{PersonalChange, PersonalView, Provider};
+pub use personal_files::LOCAL as PERSONAL_FOLDER;
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,
