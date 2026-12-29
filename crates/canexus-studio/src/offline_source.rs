@@ -1620,6 +1620,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(triggers) = &mut self.triggers {
             triggers.prepare(played);
         }
+        if let Some(scripts) = &mut self.scripts {
+            scripts.prepare(played);
+        }
         if let Some(feed) = &self.signals {
             let first = self.first_ns;
             // Computed signals expect the XCP values before their frames.

@@ -2958,6 +2958,88 @@ canexus.run()
 
     #[test]
     #[ignore = "requires a local CPython"]
+    fn real_python_script_reads_the_computed_signals_of_a_fast_replay() {
+        use crate::dbc_library::{import_text, ChannelScope, DbcSlot};
+        use canexus_core::{
+            can::CanId,
+            measurement::{
+                formula::Formula,
+                runtime::{
+                    computed::{ComputedSet, ComputedSignal},
+                    SeriesMeta,
+                },
+            },
+        };
+        // Every message on Body carries the number of its frame.
+        let id = CanId::standard(0x100).unwrap();
+        let frames: Vec<_> = (0..20_000)
+            .map(|index| {
+                let mut frame = crate::recording_fixtures::frame(index);
+                if index % 2 == 0 {
+                    let flags = canexus_core::can::CanFrameFlags::CLASSIC;
+                    let data = u16::try_from(index).unwrap().to_le_bytes();
+                    frame.value = CanFrame::new(id, flags, 2, &data).unwrap();
+                }
+                frame
+            })
+            .collect();
+        let mut rig = ReplayRig::new(
+            r#"import canexus
+
+count = 0
+
+@canexus.on_value("Half")
+def half(sample):
+    global count
+    # One frame every millisecond, and every second one on Body.
+    wanted = (count * 2 * 1_000_000, count, "Body")
+    found = (sample["timestamp_ns"], sample["value"], sample["channel"])
+    if found != wanted:
+        canexus.write(f"{found} instead of {wanted}", level="error")
+    count += 1
+    if count == 10_000:
+        canexus.write("all values")
+        count = 0
+
+canexus.write("ready")
+canexus.run()
+"#,
+            &frames,
+            |_| {},
+        );
+        let dbc = "BO_ 256 M: 2 X\n SG_ Number : 0|16@1+ (1,0) [0|65535] \"\" X\n";
+        let source = canexus_core::dbc::DbcSourceId::new(1);
+        let entry = import_text(source, "m".into(), None, dbc, false).unwrap();
+        let slot = DbcSlot {
+            entry: Arc::new(entry),
+            enabled: true,
+            scope: ChannelScope::Channel(0),
+        };
+        let message = slot.entry.message(id).unwrap();
+        let number = &message.message.signals[0];
+        let half = ComputedSignal {
+            meta: crate::computed_signals::meta("half", ""),
+            name: "Half".into(),
+            formula: Some(Formula::parse("Number / 2").unwrap()),
+            inputs: vec![SeriesMeta::new(source.get(), id, &message.message, number)],
+        };
+        rig.hub
+            .set_active_origin(crate::signal_store::FeedOrigin::Replay);
+        rig.hub.with_state(|state| {
+            state.set_dbc(Arc::new(vec![slot.clone()]));
+            state.set_computed(Arc::new(ComputedSet::new(vec![half]).0));
+        });
+        // Twice, so that a value from before the start would be found.
+        rig.play("ready");
+        rig.wait_line("all values");
+        rig.seen.clear();
+        rig.replay.as_ref().unwrap().play();
+        rig.wait_line("all values");
+        rig.close();
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
     fn real_python_script_gets_the_controller_states_of_a_replay() {
         use canexus_core::can::bus_event::{CanBusEvent, CanBusState};
         let frames: Vec<_> = (0..20_000).map(crate::recording_fixtures::frame).collect();

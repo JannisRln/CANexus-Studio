@@ -3,6 +3,7 @@
 
 mod backlog;
 mod can_buffer;
+mod computed;
 mod cyclic;
 mod data_transport;
 mod load;

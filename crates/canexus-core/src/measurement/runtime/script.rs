@@ -5,8 +5,9 @@
 //! them; they keep the time the script gives them.
 
 use super::{
-    Bus, Chunk, FeedOrigin, Input, MeasurementObservation, MeasurementReading, MeasurementScalar,
-    PushOutcome, Sample, SampleProvenance, SignalFeed, SignalKey, StoreState, NO_LABEL,
+    computed::ComputedSet, Bus, Chunk, FeedOrigin, Input, MeasurementObservation,
+    MeasurementReading, MeasurementScalar, PushOutcome, Sample, SampleProvenance, SignalFeed,
+    SignalKey, StoreState, NO_LABEL,
 };
 use crate::{
     event::ChannelId,
@@ -14,7 +15,10 @@ use crate::{
     time::{EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// A script handles an event at most a little before the decoder stores it.
 /// Later times are a mistake and would hide all values up to then.
@@ -78,6 +82,12 @@ impl SignalFeed {
         }
         let key = signal.meta.key.as_computed();
         key.cloned().ok_or("unknown_signal")
+    }
+
+    /// The computed signals of the project.
+    #[must_use]
+    pub fn computed(&self) -> Arc<ComputedSet> {
+        Arc::clone(super::lock(&self.shared.state).computed())
     }
 
     /// Tells that no script sets these signals any more.
@@ -204,7 +214,7 @@ impl StoreState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::{
-        computed::{ComputedSet, ComputedSignal},
+        computed::ComputedSignal,
         test_support::{observed, SRC},
         Freshness, SeriesMeta, SignalHub,
     };
@@ -214,7 +224,6 @@ pub(crate) mod tests {
         event::Observed,
         measurement::formula::Formula,
     };
-    use std::sync::Arc;
 
     pub(crate) fn meta(id: &str, unit: &str) -> SeriesMeta {
         SeriesMeta {

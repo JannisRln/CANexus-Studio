@@ -795,10 +795,11 @@ def _measured_values(page):
 
 
 def values():
-    """List the values of the running XCP measurement with their newest reading.
+    """List the measured values and the computed signals, each with its newest reading.
 
-    The list is empty while no XCP measurement runs. Reading it does not start
-    one and causes no traffic.
+    Measured are those of the running XCP measurement. Reading the list does
+    not start one and causes no traffic. A computed signal has no value while
+    nobody needs it: no plot, no trigger and no script asks for it.
     """
     result, start = [], 0
     while start is not None:
@@ -809,10 +810,12 @@ def values():
 
 
 def value(name, *, ecu=None, file=None):
-    """Return the newest reading of one measured value.
+    """Return the newest reading of a measured value or a computed signal.
 
-    None if the running XCP measurement does not contain it. ecu and file
-    tell values of the same name apart.
+    None if the running XCP measurement does not contain it and no computed
+    signal has this name. ecu and file tell values of the same name apart.
+    The first call has a computed signal computed from then on, so its value
+    can still be None.
     """
     page = _call("list_values", {"start": 0, "only": _value_selector(name, ecu, file)})
     found = _measured_values(page)
