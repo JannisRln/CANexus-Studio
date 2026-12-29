@@ -208,36 +208,38 @@ impl StoreState {
         &self.computed
     }
 
-    /// Selects the inputs of the selected computed signals behind the visible
-    /// selection and drops the series that nothing needs any more.
+    /// Selects the watched signals and the inputs of the selected computed
+    /// signals behind the visible selection and drops the series that nothing needs any more.
     pub(super) fn settle_inputs(&mut self) {
         self.selection.truncate(self.visible);
         let mut known: HashSet<SignalKey> =
             self.selection.iter().map(|meta| meta.key.clone()).collect();
+        self.add_hidden(&mut known, self.watched());
         let mut at = 0;
         while let Some(meta) = self.selection.get(at) {
             at += 1;
             let Some(signal) = self.computed.get(&meta.key) else {
                 continue;
             };
-            let mut added = Vec::new();
-            for input in &signal.inputs {
-                if self.selection.len() + added.len() < self.visible + MAX_SERIES
-                    && known.insert(input.key.clone())
-                {
-                    added.push(input.clone());
-                }
-            }
-            for mut input in added {
-                // No visible signal loses its color to a hidden one.
-                input.color = MAX_SERIES + self.selection.len() - self.visible;
-                self.recolor(&input.key, input.color);
-                self.selection.push(input);
-            }
+            let inputs = signal.inputs.clone();
+            self.add_hidden(&mut known, inputs);
         }
         self.series
             .retain(|series| known.contains(&series.meta.key));
         self.computed_open = true;
+    }
+
+    fn add_hidden(&mut self, known: &mut HashSet<SignalKey>, signals: Vec<SeriesMeta>) {
+        for mut meta in signals {
+            if self.selection.len() >= self.visible + MAX_SERIES || !known.insert(meta.key.clone())
+            {
+                continue;
+            }
+            // No visible signal loses its color to a hidden one.
+            meta.color = MAX_SERIES + self.selection.len() - self.visible;
+            self.recolor(&meta.key, meta.color);
+            self.selection.push(meta);
+        }
     }
 
     /// Whether every input can currently have values.
@@ -344,7 +346,7 @@ impl StoreState {
 
     /// Until when an input has values: a recording shows where its XCP
     /// measurement stopped, and one that stopped live ends with its last value.
-    fn input_end(&self, key: &SignalKey, series: usize) -> f64 {
+    pub(super) fn input_end(&self, key: &SignalKey, series: usize) -> f64 {
         if !self.object_available(key) {
             let last = self.series[series].latest();
             return last.map_or(f64::NEG_INFINITY, |sample| sample.t);
@@ -538,7 +540,7 @@ fn result(cause: &Sample, reading: MeasurementReading, uncertainty_ns: Option<u6
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         catalog::{import_text, ChannelScope, DbcLibrary},
         test_support::{observed, SRC},
@@ -860,7 +862,7 @@ mod tests {
         assert_eq!(values, wanted);
     }
 
-    fn xcp() -> (Arc<XcpAcquisition>, SeriesMeta) {
+    pub(crate) fn xcp() -> (Arc<XcpAcquisition>, SeriesMeta) {
         let binding: XcpSignalBinding = serde_json::from_value(serde_json::json!({
             "artifact": "firmware", "ecu": "ecu1", "channel": 1,
             "master": 1536, "slave": 1537, "extended": false,

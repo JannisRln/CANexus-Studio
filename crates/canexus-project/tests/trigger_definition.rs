@@ -3,6 +3,7 @@
 use std::fs;
 
 use canexus_project::{
+    computed_definition::ComputedInput,
     discovery::Kind,
     generator_sequence::SignalReference,
     objects::{ObjectEdit, ObjectId},
@@ -135,6 +136,27 @@ fn a_bus_event_stores_a_window_only_if_it_is_counted() {
         bus(Some(""), 1, None),
     ] {
         assert!(table(invalid).unwrap_err().contains("condition 1"));
+    }
+}
+
+#[test]
+fn a_measured_value_needs_a_signal_and_a_number() {
+    let table = |id: &str, value| {
+        TriggerDefinition {
+            conditions: vec![ConditionConfig::Value {
+                signal: ComputedInput::Computed { id: id.into() },
+                test: SignalTest::Greater,
+                value,
+            }],
+            ..TriggerDefinition::new("a", "Trigger")
+        }
+        .table()
+    };
+    let text = toml::to_string(&table("power", -2.5).unwrap()).unwrap();
+    let again = TriggerDefinition::decode("a", &text).unwrap();
+    assert_eq!(again.table(), table("power", -2.5));
+    for (id, value) in [("Not Portable", 1.0), ("power", f64::NAN)] {
+        assert!(table(id, value).unwrap_err().contains("condition 1"));
     }
 }
 

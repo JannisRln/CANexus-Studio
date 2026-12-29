@@ -1611,6 +1611,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
             return;
         }
         self.dirty = true;
+        if let Some(triggers) = &mut self.triggers {
+            triggers.prepare(played);
+        }
         if let Some(feed) = &self.signals {
             let first = self.first_ns;
             // Computed signals expect the XCP values before their frames.
@@ -1869,6 +1872,7 @@ impl OfflineSession {
         let (mut replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         replay_triggers.set_bus(bus.clone());
+        replay_triggers.set_signals(signal_feed.as_ref(), player.first_ns);
         player.set_triggers(replay_triggers);
         let (mut replay_scripts, scripts, scripts_enabled) =
             crate::replay_scripts::ReplayScripts::new(script_channels(metadata.channels.as_ref()));
@@ -2538,6 +2542,110 @@ pub(super) mod tests {
             triggers.pump(true);
         }
         assert_eq!(link.status().bookmarks.len(), 1);
+    }
+
+    #[test]
+    fn measured_values_fire_the_triggers_of_a_replay_the_same_at_every_speed() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            recording_fixtures::record_frames,
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        use canexus_core::{
+            can::{CanFrame, CanFrameFlags, CanId},
+            trigger::{
+                Condition, FrameCondition, IdMatch, RearmPolicy, SignalTest, TriggerAction,
+                TriggerBuilder, TriggerId, ValueCondition,
+            },
+        };
+        // One message every millisecond that counts them.
+        let id = CanId::standard(0x100).unwrap();
+        let frames: Vec<_> = (0..200)
+            .map(|i| {
+                let mut event = frame(i);
+                event.channel = ChannelId::new(0);
+                event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 1, &[i as u8]).unwrap();
+                event
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let set = record_frames(dir.path(), &frames, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let dbc = "BO_ 256 M: 1 X\n SG_ V : 0|8@1+ (1,0) [0|255] \"\" X\n";
+        let mut library = DbcLibrary::default();
+        let entry = import_text(library.allocate_id(), "t".into(), None, dbc, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        let hub = SignalHub::with_capacity(1024).unwrap();
+        hub.set_active_origin(FeedOrigin::Replay);
+        let slots = library.snapshot();
+        let message = slots[0].entry.message(id).unwrap();
+        let signal = &message.message.signals[0];
+        let meta = SeriesMeta::new(slots[0].entry.id.get(), id, &message.message, signal);
+        // No display shows the signal.
+        hub.with_state(|state| state.set_dbc(Arc::clone(&slots)));
+        let feed = hub.feed(FeedOrigin::Replay);
+        player.set_signal_feed(Some(feed)).unwrap();
+
+        let (mut triggers, link, enabled) = crate::replay_triggers::ReplayTriggers::new();
+        triggers.set_signals(player.signals.as_ref(), player.first_ns);
+        player.set_triggers(triggers);
+        enabled.store(true, std::sync::atomic::Ordering::Release);
+        // The message 60 comes after the value 50 and before the value 100.
+        let rising = |value| ValueCondition::new(meta.clone(), SignalTest::Rising(value)).unwrap();
+        for (id, value) in [(1, 50.0), (2, 100.0)] {
+            link.send(crate::trigger_host::TriggerCommand::Add {
+                config: TriggerBuilder::new(TriggerId(id), Condition::value(rising(value)))
+                    .rearm(RearmPolicy::Every)
+                    .action(TriggerAction::bookmark("Value"))
+                    .build(),
+                enabled: true,
+            })
+            .unwrap();
+        }
+        link.send(crate::trigger_host::TriggerCommand::Add {
+            config: TriggerBuilder::new(
+                TriggerId(3),
+                Condition::frame(
+                    FrameCondition::any()
+                        .with_id(IdMatch::exact(id))
+                        .with_data(canexus_core::trigger::DataMatch::new(&[60], &[0xFF]).unwrap()),
+                ),
+            )
+            .rearm(RearmPolicy::Every)
+            .action(TriggerAction::bookmark("Frame"))
+            .build(),
+            enabled: true,
+        })
+        .unwrap();
+        player.pump_triggers();
+
+        let mut passes = 0;
+        let mut fired = |player: &mut OfflinePlayer<RecordingSource>| {
+            player.triggers.as_mut().unwrap().pump(true);
+            let bookmarks = link.status().bookmarks.clone();
+            let new: Vec<_> = bookmarks.iter().skip(passes).map(|b| b.sequence).collect();
+            passes = bookmarks.len();
+            new
+        };
+        let expected = [Some(50), Some(60), Some(100)];
+        drain(&mut player);
+        assert_eq!(fired(&mut player), expected);
+        // Again in real time, a few frames per step.
+        player.seek(Duration::ZERO, 0);
+        player.set_speed(Duration::ZERO, Speed::Milli(1_000));
+        player.play(Duration::ZERO);
+        for ms in (0..=210).step_by(7) {
+            player.poll(Duration::from_millis(ms));
+        }
+        assert_eq!(fired(&mut player), expected);
+        // The values before a jump target are only shown: nothing rises.
+        player.seek(Duration::ZERO, 80 * STEP_NS);
+        drain(&mut player);
+        assert_eq!(fired(&mut player), [Some(100)]);
+        player.seek(Duration::ZERO, 120 * STEP_NS);
+        drain(&mut player);
+        assert_eq!(fired(&mut player), []);
+        assert_eq!(link.status().values_lost, 0);
     }
 
     #[test]

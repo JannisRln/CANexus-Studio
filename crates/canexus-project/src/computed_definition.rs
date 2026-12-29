@@ -52,7 +52,7 @@ pub struct ComputedDefinition {
     pub inputs: BTreeMap<String, ComputedInput>,
 }
 
-/// A signal a formula uses.
+/// A signal a formula or a trigger uses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComputedInput {
@@ -81,7 +81,7 @@ pub struct DbcInput {
 }
 
 impl ComputedInput {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Dbc(dbc) => {
                 portable_path(&dbc.path)

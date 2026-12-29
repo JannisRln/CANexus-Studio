@@ -18,7 +18,10 @@ use crate::{
     },
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue, ScriptQueue},
-    trigger_host::{LoggingRequest, ScriptRequest, TriggerCommand, TriggerHost, TriggerStatus},
+    trigger_host::{
+        values::MeasuredValues, LoggingRequest, ScriptRequest, TriggerCommand, TriggerHost,
+        TriggerStatus,
+    },
     tx_service::{
         project_facts, DesktopProjectInfo, DesktopTraceProvider, DesktopTxAuthority, GateShared,
         ServiceStartGate, TraceView, TxGate,
@@ -1109,6 +1112,8 @@ struct TriggerRuntime<'a> {
     backlog: VecDeque<TriggerInput>,
     /// Bus events that wait for the frames received before them.
     bus_events: Vec<BusObservation>,
+    /// Values of signals that conditions name.
+    values: MeasuredValues,
 }
 
 /// One item of the trigger backlog.
@@ -1147,8 +1152,11 @@ impl TriggerRuntime<'_> {
                 break;
             }
         }
-        // Time conditions advance between frames only when no frame waits.
+        self.values.follow(&self.host, true);
+        // Values are decoded from frames that were queued here before, and
+        // time conditions advance between frames only when none waits.
         if self.backlog.is_empty() {
+            self.values.pump(&mut self.host, now);
             self.host.tick(now);
         }
     }
@@ -1220,6 +1228,7 @@ impl Drop for TriggerRuntime<'_> {
             input.evaluate(&mut self.host, Duration::ZERO);
         }
         self.host.feed_bus(&self.bus_events, Duration::ZERO);
+        self.values.pump(&mut self.host, Duration::ZERO);
         self.host.flush();
         *self
             .port
@@ -2897,6 +2906,7 @@ fn run(
         last_status: None,
         backlog: VecDeque::new(),
         bus_events: Vec::new(),
+        values: MeasuredValues::new(signals.and_then(SignalFeed::watch)),
     };
     trigger_runtime.publish(Duration::ZERO, true);
     // The virtual bus hosts one simulated XCP ECU; a hardware capture never.
@@ -4452,6 +4462,24 @@ mod tests {
             assert!(Instant::now() < deadline, "no frames");
             thread::sleep(Duration::from_millis(10));
         }
+        // A trigger takes its values from the same decoder.
+        let throttle = hub.with_state(|state| state.series()[0].meta.clone());
+        let test = canexus_core::trigger::SignalTest::Compare(CompareOp::Ge, 0.0);
+        let value = Condition::value(ValueCondition::new(throttle, test).unwrap());
+        let link = capture.triggers();
+        link.send(TriggerCommand::Add {
+            config: TriggerBuilder::new(TriggerId(1), value)
+                .rearm(RearmPolicy::Every)
+                .action(TriggerAction::bookmark("Throttle"))
+                .build(),
+            enabled: true,
+        })
+        .unwrap();
+        wait_until("a trigger on a measured value", || {
+            !link.status().bookmarks.is_empty()
+        });
+        let named = link.status().bookmarks[0].sequence.unwrap();
+        assert_eq!(named % 4, 0, "the message that carried the value");
         // Stall the decoder while frames keep arriving, then stop.
         hub.with_state(|_| thread::sleep(Duration::from_secs(1)));
         capture.stop();
@@ -5603,8 +5631,8 @@ mod tests {
 
     use crate::{trigger_model::TriggerDraft, trigger_panel::TriggerPanel};
     use canexus_core::trigger::{
-        CaptureConfig, Condition, FrameCondition, IdMatch, RearmPolicy, TriggerAction,
-        TriggerBuilder, TriggerId,
+        CaptureConfig, CompareOp, Condition, FrameCondition, IdMatch, RearmPolicy, TriggerAction,
+        TriggerBuilder, TriggerId, ValueCondition,
     };
 
     /// A frame trigger on the demo traffic identifier 0x123 (every 300 ms).
@@ -5642,6 +5670,7 @@ mod tests {
             last_status: None,
             backlog: VecDeque::new(),
             bus_events: Vec::new(),
+            values: MeasuredValues::default(),
         };
         runtime.host.apply(TriggerCommand::Add {
             config: on_error(1, RearmPolicy::Every).build(),

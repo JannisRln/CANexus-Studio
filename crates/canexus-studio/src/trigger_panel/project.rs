@@ -14,6 +14,7 @@ use canexus_core::{
     trigger::{BusEventMatch, CompareOp, TriggerId},
 };
 use canexus_project::{
+    computed_definition::ComputedInput,
     generator_sequence::SignalReference,
     trigger_definition::{
         ActionConfig, BusEvent, Combine as SavedCombine, ConditionConfig, Direction, FrameMatch,
@@ -28,7 +29,8 @@ use crate::{
     trigger_host::{TriggerCommand, MAX_DEFINITIONS},
     trigger_model::{
         bounded_text, BusDraft, Combine, DirectionFilter, FrameDraft, LeafDraft, RearmKind,
-        SignalDraft, SignalSource, SignalTestKind, TriggerDraft, TxActionDraft,
+        SignalDraft, SignalSource, SignalTestKind, TestDraft, TriggerDraft, TxActionDraft,
+        ValueDraft, ValueSignal,
     },
 };
 
@@ -36,6 +38,8 @@ use crate::{
 pub(crate) struct Names<'a> {
     pub(crate) project: Project<'a>,
     pub(crate) generators: &'a mut GeneratorHost,
+    /// Finds a signal of the measurement, or says why it cannot be used.
+    pub(crate) values: &'a dyn Fn(&ComputedInput) -> Result<ValueSignal, String>,
 }
 
 /// A change of a trigger file; `None` deletes it.
@@ -64,8 +68,8 @@ pub(super) enum Origin {
     Session(String),
 }
 
-fn test_config(test: SignalTestKind, op: CompareOp) -> SignalTest {
-    match (test, op) {
+fn test_config(test: &TestDraft) -> SignalTest {
+    match (test.kind, test.op) {
         (SignalTestKind::Rising, _) => SignalTest::Rising,
         (SignalTestKind::Falling, _) => SignalTest::Falling,
         (SignalTestKind::Crossing, _) => SignalTest::Crossing,
@@ -78,9 +82,9 @@ fn test_config(test: SignalTestKind, op: CompareOp) -> SignalTest {
     }
 }
 
-fn test_draft(test: SignalTest) -> (SignalTestKind, CompareOp) {
+fn test_draft(test: SignalTest, value: f64) -> TestDraft {
     let compare = |op| (SignalTestKind::Compare, op);
-    match test {
+    let (kind, op) = match test {
         SignalTest::Equal => compare(CompareOp::Eq),
         SignalTest::NotEqual => compare(CompareOp::Ne),
         SignalTest::Less => compare(CompareOp::Lt),
@@ -90,6 +94,11 @@ fn test_draft(test: SignalTest) -> (SignalTestKind, CompareOp) {
         SignalTest::Rising => (SignalTestKind::Rising, CompareOp::Gt),
         SignalTest::Falling => (SignalTestKind::Falling, CompareOp::Gt),
         SignalTest::Crossing => (SignalTestKind::Crossing, CompareOp::Gt),
+    };
+    TestDraft {
+        kind,
+        op,
+        value_text: value.to_string(),
     }
 }
 
@@ -166,8 +175,16 @@ impl Names<'_> {
                 LeafDraft::Frame(frame) => ConditionConfig::Frame(self.save_frame(frame)?),
                 LeafDraft::Signal(signal) => ConditionConfig::Signal {
                     signal: self.save_signal(signal)?,
-                    test: test_config(signal.test, signal.op),
-                    value: signal.value()?,
+                    test: test_config(&signal.test),
+                    value: signal.test.value()?,
+                },
+                LeafDraft::Value(value) => ConditionConfig::Value {
+                    signal: match &value.signal {
+                        Some(signal) => signal.input.clone(),
+                        None => return Err("no signal is chosen".into()),
+                    },
+                    test: test_config(&value.test),
+                    value: value.test.value()?,
                 },
                 LeafDraft::AfterStart { ms } => ConditionConfig::AfterStart { ms: *ms },
                 LeafDraft::Count {
@@ -299,16 +316,27 @@ impl Names<'_> {
                             None
                         }
                     };
-                    let (test, op) = test_draft(*test);
                     LeafDraft::Signal(SignalDraft {
                         source,
                         signal: signal.name.clone(),
                         channel,
-                        test,
-                        op,
-                        value_text: value.to_string(),
+                        test: test_draft(*test, *value),
                     })
                 }
+                ConditionConfig::Value {
+                    signal,
+                    test,
+                    value,
+                } => LeafDraft::Value(ValueDraft {
+                    signal: match (self.values)(signal) {
+                        Ok(signal) => Some(Box::new(signal)),
+                        Err(error) => {
+                            problem.get_or_insert(error);
+                            None
+                        }
+                    },
+                    test: test_draft(*test, *value),
+                }),
                 ConditionConfig::AfterStart { ms } => LeafDraft::AfterStart { ms: *ms },
                 ConditionConfig::Count {
                     frame,

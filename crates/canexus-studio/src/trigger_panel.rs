@@ -28,6 +28,7 @@ use std::{
 use canexus_core::{
     can::CanFrame,
     event::Observed,
+    measurement::MeasurementObjectKey as SignalKey,
     trigger::{SnapshotFlags, TriggerConfig, TriggerId, TriggerSnapshot},
 };
 use canexus_studio::design_system::{
@@ -49,8 +50,9 @@ use crate::{
     trigger_model::{
         buffer_bound, engine_buffer_limit, engine_slot_limit, BusDraft, Combine, DirectionFilter,
         FrameDraft, LeafDraft, LeafKind, RearmKind, ScriptRegistry, SignalDraft, SignalSource,
-        SignalTestKind, TriggerDraft, TxActionDraft, BUS_EVENTS, COMPARE_OPS, MAX_CAPTURE_FRAMES,
-        MAX_GROUP_LEAVES, MAX_TX_ACTIONS, MAX_WINDOW_MS,
+        SignalTestKind, TestDraft, TriggerDraft, TxActionDraft, ValueDraft, ValueSignal,
+        BUS_EVENTS, COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES, MAX_TX_ACTIONS,
+        MAX_WINDOW_MS,
     },
 };
 
@@ -94,6 +96,20 @@ struct Editor {
     draft: TriggerDraft,
     error: Option<String>,
     picker_filter: String,
+    /// The condition a signal is being chosen for.
+    picking: Option<usize>,
+}
+
+impl Editor {
+    fn new(target: Option<u64>, draft: TriggerDraft) -> Self {
+        Self {
+            target,
+            draft,
+            error: None,
+            picker_filter: String::new(),
+            picking: None,
+        }
+    }
 }
 
 /// State of the Trigger panel.
@@ -120,6 +136,8 @@ pub struct TriggerPanel {
     replay_enabled: bool,
     /// The link in use belongs to an offline replay, not a live capture.
     replay_source: bool,
+    /// The button that chooses a signal was pressed.
+    pick_request: bool,
 }
 
 impl Default for TriggerPanel {
@@ -149,6 +167,7 @@ impl TriggerPanel {
             project_scripts: Vec::new(),
             replay_enabled: false,
             replay_source: false,
+            pick_request: false,
         }
     }
 
@@ -165,6 +184,46 @@ impl TriggerPanel {
             .flat_map(|draft| &draft.tx_actions)
             .filter_map(|action| action.row)
             .collect()
+    }
+
+    /// Whether the user wants to choose a signal, once per request.
+    pub(crate) fn take_pick_request(&mut self) -> bool {
+        std::mem::take(&mut self.pick_request)
+    }
+
+    /// Whether the editor still waits for a signal.
+    pub(crate) fn is_picking(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.picking.is_some())
+    }
+
+    /// Puts the chosen signal into the condition it was requested for.
+    pub(crate) fn picked(&mut self, signal: ValueSignal) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let leaves = &mut editor.draft.leaves;
+        let leaf = editor
+            .picking
+            .take()
+            .and_then(|index| leaves.get_mut(index));
+        if let Some(LeafDraft::Value(value)) = leaf {
+            value.signal = Some(Box::new(signal));
+        }
+    }
+
+    /// Triggers that are on, with the signals whose values they need.
+    pub(crate) fn measured(&self) -> impl Iterator<Item = (&str, Vec<&SignalKey>)> {
+        let active = |def: &&Definition| def.enabled && def.problem.is_none();
+        self.defs.iter().filter(active).map(|def| {
+            let leaves = def.draft.leaves.iter();
+            let signals = leaves.filter_map(|leaf| match leaf {
+                LeafDraft::Value(value) => Some(&value.signal.as_ref()?.meta.key),
+                _ => None,
+            });
+            (def.draft.name.as_str(), signals.collect())
+        })
     }
 
     fn starts_tx(&self) -> bool {
@@ -528,8 +587,8 @@ impl TriggerPanel {
                             ui,
                             ToolbarIcon::Bolt,
                             "No triggers yet",
-                            "A trigger watches the measurement for a condition, such as a CAN ID \
-                             or a signal value, and then acts: bookmark, notify, keep the frames \
+                            "A trigger watches the measurement for a condition, such as a CAN ID, \
+                             a signal or an ECU variable, and then acts: bookmark, notify, keep the frames \
                              around it, send, record or run a script. Triggers are saved with \
                              the project.",
                         );
@@ -573,12 +632,8 @@ impl TriggerPanel {
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let can_add = self.defs.len() < MAX_DEFINITIONS && self.editor.is_none();
             if components::button(ui, ButtonKind::Primary, "Add trigger", can_add).clicked() {
-                self.editor = Some(Editor {
-                    target: None,
-                    draft: TriggerDraft::new(format!("Trigger {}", self.next_key)),
-                    error: None,
-                    picker_filter: String::new(),
-                });
+                let draft = TriggerDraft::new(format!("Trigger {}", self.next_key));
+                self.editor = Some(Editor::new(None, draft));
             }
             let text = if live && self.replay_source {
                 format!("Replay · {} frame(s) evaluated", self.status.engine.frames)
@@ -612,13 +667,17 @@ impl TriggerPanel {
                      recording's timestamps.",
             );
         });
-        if self.status.batches_shed > 0 || self.status.bus_events_shed > 0 {
+        let status = &self.status;
+        if status.batches_shed > 0 || status.bus_events_shed > 0 || status.values_lost > 0 {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "Trigger evaluation fell behind: {} batch(es), {} frame(s) and {} bus \
-                     event(s) were never evaluated in this session",
-                    self.status.batches_shed, self.status.frames_shed, self.status.bus_events_shed
+                    "Trigger evaluation fell behind: {} batch(es), {} frame(s), {} bus \
+                     event(s) and {} measured value(s) were never evaluated in this session",
+                    status.batches_shed,
+                    status.frames_shed,
+                    status.bus_events_shed,
+                    status.values_lost
                 ),
             );
         }
@@ -665,6 +724,11 @@ impl TriggerPanel {
              choose Resume Start TX or start the next measurement. Start logging and Run script apply on the next UI \
              frame; logging does not record earlier frames, and a script starts only if it \
              is enabled and its launch is approved in the Script Manager.",
+        );
+        ui.label(
+            "Measured values reach a trigger shortly after the messages that carried them: \
+             ECU variables and computed signals usually within a tenth of a second. The \
+             bookmark names the message and the time of the value.",
         );
         let (slots, frames) = self.budget(None);
         ui.label(format!(
@@ -765,12 +829,7 @@ impl TriggerPanel {
             }
             Some(Act::Edit(key)) => {
                 if let Some(def) = self.defs.iter().find(|def| def.key == key) {
-                    self.editor = Some(Editor {
-                        target: Some(key),
-                        draft: def.draft.clone(),
-                        error: None,
-                        picker_filter: String::new(),
-                    });
+                    self.editor = Some(Editor::new(Some(key), def.draft.clone()));
                 }
             }
             None => {}
@@ -839,10 +898,17 @@ impl TriggerPanel {
                     }
                 });
                 leaf_ui(ui, leaf, library, &self.channels, filter);
+                if let LeafDraft::Value(value) = leaf {
+                    if value_ui(ui, value) {
+                        editor.picking = Some(index);
+                        self.pick_request = true;
+                    }
+                }
             });
         }
         if let Some(index) = remove {
             editor.draft.remove_leaf(index);
+            editor.picking = None;
         }
         if editor.draft.combine != Combine::Single
             && ui
@@ -1398,6 +1464,8 @@ pub(crate) fn leaf_ui(
     match leaf {
         LeafDraft::Frame(frame) => frame_ui(ui, frame, channels),
         LeafDraft::Signal(signal) => signal_ui(ui, signal, library, channels, filter),
+        // Only a trigger can wait for one; see `value_ui`.
+        LeafDraft::Value(_) => {}
         LeafDraft::AfterStart { ms } => {
             ui.horizontal_wrapped(|ui| {
                 ui.label("After capture start");
@@ -1593,34 +1661,61 @@ fn signal_ui(
         }
         channel_ui(ui, &mut signal.channel, channels);
     });
+    ui.horizontal_wrapped(|ui| test_ui(ui, &mut signal.test));
+}
+
+/// Draws a condition on a measured value; returns whether the user wants to
+/// choose the signal.
+fn value_ui(ui: &mut egui::Ui, value: &mut ValueDraft) -> bool {
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("test")
-            .selected_text(signal.test.label())
+        let name = value.signal.as_ref().map(|signal| signal.name.as_str());
+        let choose = components::button(
+            ui,
+            ButtonKind::Secondary,
+            name.unwrap_or("Choose signal…"),
+            true,
+        )
+        .on_hover_text(
+            "An ECU variable, a computed signal or any other signal of the project. ECU \
+             variables are measured while the measurement runs.",
+        )
+        .clicked();
+        test_ui(ui, &mut value.test);
+        if let Some(signal) = &value.signal {
+            ui.label(&signal.meta.unit);
+        }
+        choose
+    })
+    .inner
+}
+
+fn test_ui(ui: &mut egui::Ui, test: &mut TestDraft) {
+    egui::ComboBox::from_id_salt("test")
+        .selected_text(test.kind.label())
+        .show_ui(ui, |ui| {
+            for kind in SignalTestKind::ALL {
+                ui.selectable_value(&mut test.kind, kind, kind.label());
+            }
+        });
+    if test.kind == SignalTestKind::Compare {
+        let text = COMPARE_OPS
+            .iter()
+            .find(|(op, _)| *op == test.op)
+            .map_or("?", |(_, text)| *text);
+        egui::ComboBox::from_id_salt("op")
+            .selected_text(text)
+            .width(60.0)
             .show_ui(ui, |ui| {
-                for kind in SignalTestKind::ALL {
-                    ui.selectable_value(&mut signal.test, kind, kind.label());
+                for (op, text) in COMPARE_OPS {
+                    ui.selectable_value(&mut test.op, op, text);
                 }
             });
-        if signal.test == SignalTestKind::Compare {
-            let text = COMPARE_OPS
-                .iter()
-                .find(|(op, _)| *op == signal.op)
-                .map_or("?", |(_, text)| *text);
-            egui::ComboBox::from_id_salt("op")
-                .selected_text(text)
-                .width(60.0)
-                .show_ui(ui, |ui| {
-                    for (op, text) in COMPARE_OPS {
-                        ui.selectable_value(&mut signal.op, op, text);
-                    }
-                });
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut signal.value_text)
-                .hint_text("value")
-                .desired_width(80.0),
-        );
-    });
+    }
+    ui.add(
+        egui::TextEdit::singleline(&mut test.value_text)
+            .hint_text("value")
+            .desired_width(80.0),
+    );
 }
 
 fn message_picker(ui: &mut egui::Ui, library: &DbcLibrary, filter: &str) -> Option<SignalSource> {

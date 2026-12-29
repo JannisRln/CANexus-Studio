@@ -13,13 +13,14 @@ use canexus_core::{
     can::{bus_event::CanBusState, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection},
+    measurement::runtime::SeriesMeta,
     trigger::{
         BusCondition, BusEventMatch, CaptureConfig, CompareOp, Condition, DataMatch, EngineLimits,
         FrameCondition, IdMatch, RearmPolicy, ScriptId, SignalCondition, SignalTest, TriggerAction,
-        TriggerBuilder, TriggerConfig, TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
+        TriggerBuilder, TriggerConfig, TriggerId, ValueCondition, MAX_COUNT, MAX_DATA_MATCH_BYTES,
     },
 };
-use canexus_project::trigger_definition;
+use canexus_project::{computed_definition::ComputedInput, trigger_definition};
 
 use crate::{
     diagnostics::parse_hex_bytes, send_engine::RowId, trigger_actions::job_ref_of,
@@ -277,6 +278,56 @@ pub const COMPARE_OPS: [(CompareOp, &str); 6] = [
     (CompareOp::Ge, ">="),
 ];
 
+/// How a signal or value is compared, as the form holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestDraft {
+    /// Test kind.
+    pub kind: SignalTestKind,
+    /// Operator of [`SignalTestKind::Compare`].
+    pub op: CompareOp,
+    /// Threshold or comparison value, physical units.
+    pub value_text: String,
+}
+
+impl Default for TestDraft {
+    fn default() -> Self {
+        Self {
+            kind: SignalTestKind::Compare,
+            op: CompareOp::Gt,
+            value_text: "0".to_owned(),
+        }
+    }
+}
+
+impl TestDraft {
+    /// Threshold or comparison value.
+    pub(crate) fn value(&self) -> Result<f64, String> {
+        parse_finite(&self.value_text)
+    }
+
+    fn build(&self) -> Result<SignalTest, String> {
+        let value = self.value()?;
+        Ok(match self.kind {
+            SignalTestKind::Compare => SignalTest::Compare(self.op, value),
+            SignalTestKind::Rising => SignalTest::Rising(value),
+            SignalTestKind::Falling => SignalTest::Falling(value),
+            SignalTestKind::Crossing => SignalTest::Crossing(value),
+        })
+    }
+
+    fn summary(&self, name: &str) -> String {
+        let op = COMPARE_OPS
+            .iter()
+            .find(|(op, _)| *op == self.op)
+            .map_or("?", |(_, text)| *text);
+        let value = self.value_text.trim();
+        match self.kind {
+            SignalTestKind::Compare => format!("{name} {op} {value}"),
+            other => format!("{name} {} {value}", other.label().to_lowercase()),
+        }
+    }
+}
+
 /// The DBC message a signal condition decodes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignalSource {
@@ -289,7 +340,7 @@ pub struct SignalSource {
 }
 
 /// Fields of a signal condition on a loaded DBC (REQ-TX-011).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SignalDraft {
     /// Chosen message, or `None` until one is picked.
     pub source: Option<SignalSource>,
@@ -297,33 +348,11 @@ pub struct SignalDraft {
     pub signal: String,
     /// Channel carrying the message.
     pub channel: u32,
-    /// Test kind.
-    pub test: SignalTestKind,
-    /// Operator of [`SignalTestKind::Compare`].
-    pub op: CompareOp,
-    /// Threshold or comparison value, physical units.
-    pub value_text: String,
-}
-
-impl Default for SignalDraft {
-    fn default() -> Self {
-        Self {
-            source: None,
-            signal: String::new(),
-            channel: 0,
-            test: SignalTestKind::Compare,
-            op: CompareOp::Gt,
-            value_text: "0".to_owned(),
-        }
-    }
+    /// The comparison.
+    pub test: TestDraft,
 }
 
 impl SignalDraft {
-    /// Threshold or comparison value.
-    pub(crate) fn value(&self) -> Result<f64, String> {
-        parse_finite(&self.value_text)
-    }
-
     fn condition(&self) -> Result<Condition, String> {
         let source = self
             .source
@@ -332,40 +361,60 @@ impl SignalDraft {
         if self.signal.is_empty() {
             return Err("Choose a signal".to_owned());
         }
-        let value = self.value()?;
-        let test = match self.test {
-            SignalTestKind::Compare => SignalTest::Compare(self.op, value),
-            SignalTestKind::Rising => SignalTest::Rising(value),
-            SignalTestKind::Falling => SignalTest::Falling(value),
-            SignalTestKind::Crossing => SignalTest::Crossing(value),
-        };
         SignalCondition::new_shared(
             ChannelId::new(self.channel),
             source.id,
             Arc::clone(&source.message),
             &self.signal,
-            test,
+            self.test.build()?,
         )
         .map(Condition::signal)
         .map_err(|error| format!("{error:?}"))
     }
 
     fn summary(&self) -> String {
-        let name = match &self.source {
+        self.test.summary(&match &self.source {
             Some(source) => format!("{}.{}", source.message.name, self.signal),
             None => "signal (none chosen)".to_owned(),
-        };
-        let op = COMPARE_OPS
-            .iter()
-            .find(|(op, _)| *op == self.op)
-            .map_or("?", |(_, text)| *text);
-        match self.test {
-            SignalTestKind::Compare => format!("{name} {op} {}", self.value_text.trim()),
-            other => format!(
-                "{name} {} {}",
-                other.label().to_lowercase(),
-                self.value_text.trim()
-            ),
+        })
+    }
+}
+
+/// A signal of the project whose values the measurement decodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueSignal {
+    /// The signal as the project saves it.
+    pub input: ComputedInput,
+    /// Name for the user.
+    pub name: String,
+    /// The signal in the store.
+    pub meta: SeriesMeta,
+}
+
+/// Fields of a condition on a measured value (REQ-TX-011).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ValueDraft {
+    /// Chosen signal, or `None` until one is picked.
+    pub signal: Option<Box<ValueSignal>>,
+    /// The comparison.
+    pub test: TestDraft,
+}
+
+impl ValueDraft {
+    fn condition(&self) -> Result<Condition, String> {
+        let signal = self.signal.as_ref().ok_or("Choose a signal")?;
+        ValueCondition::new(signal.meta.clone(), self.test.build()?)
+            .map(Condition::value)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let signal = self.signal.as_ref();
+        let name = signal.map_or("signal (none chosen)", |signal| &signal.name);
+        let text = self.test.summary(name);
+        match signal.map_or("", |signal| signal.meta.unit.as_str()) {
+            "" => text,
+            unit => format!("{text} {unit}"),
         }
     }
 }
@@ -463,6 +512,8 @@ pub enum LeafKind {
     Frame,
     /// A DBC signal.
     Signal,
+    /// An ECU variable, computed signal or other measured value.
+    Value,
     /// A time after capture start.
     AfterStart,
     /// N matching frames inside a window.
@@ -473,9 +524,10 @@ pub enum LeafKind {
 
 impl LeafKind {
     /// All kinds, in form order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Frame,
         Self::Signal,
+        Self::Value,
         Self::Bus,
         Self::AfterStart,
         Self::Count,
@@ -487,6 +539,7 @@ impl LeafKind {
         match self {
             Self::Frame => "Frame",
             Self::Signal => "Signal (DBC)",
+            Self::Value => "Measured value",
             Self::AfterStart => "Time after start",
             Self::Count => "Count in window",
             Self::Bus => "Bus error",
@@ -501,6 +554,8 @@ pub enum LeafDraft {
     Frame(FrameDraft),
     /// A DBC signal.
     Signal(SignalDraft),
+    /// A measured value.
+    Value(ValueDraft),
     /// Level: the given time passed since capture start.
     AfterStart {
         /// Delay in milliseconds.
@@ -526,6 +581,7 @@ impl LeafDraft {
         match kind {
             LeafKind::Frame => Self::Frame(FrameDraft::default()),
             LeafKind::Signal => Self::Signal(SignalDraft::default()),
+            LeafKind::Value => Self::Value(ValueDraft::default()),
             LeafKind::AfterStart => Self::AfterStart { ms: 1_000 },
             LeafKind::Count => Self::Count {
                 frame: FrameDraft::default(),
@@ -542,6 +598,7 @@ impl LeafDraft {
         match self {
             Self::Frame(_) => LeafKind::Frame,
             Self::Signal(_) => LeafKind::Signal,
+            Self::Value(_) => LeafKind::Value,
             Self::AfterStart { .. } => LeafKind::AfterStart,
             Self::Count { .. } => LeafKind::Count,
             Self::Bus(_) => LeafKind::Bus,
@@ -554,7 +611,9 @@ impl LeafDraft {
     pub fn is_event(&self) -> bool {
         match self {
             Self::Frame(_) | Self::Count { .. } | Self::Bus(_) => true,
-            Self::Signal(signal) => signal.test != SignalTestKind::Compare,
+            Self::Signal(SignalDraft { test, .. }) | Self::Value(ValueDraft { test, .. }) => {
+                test.kind != SignalTestKind::Compare
+            }
             Self::AfterStart { .. } => false,
         }
     }
@@ -564,6 +623,7 @@ impl LeafDraft {
         match self {
             Self::Frame(frame) => Ok(Condition::frame(frame.condition()?)),
             Self::Signal(signal) => signal.condition(),
+            Self::Value(value) => value.condition(),
             Self::AfterStart { ms } => {
                 if *ms > MAX_AFTER_START_MS {
                     return Err(format!(
@@ -585,6 +645,7 @@ impl LeafDraft {
         match self {
             Self::Frame(frame) => frame.summary(),
             Self::Signal(signal) => signal.summary(),
+            Self::Value(value) => value.summary(),
             Self::AfterStart { ms } => format!("{ms} ms after start"),
             Self::Count {
                 frame,
@@ -1127,12 +1188,12 @@ mod tests {
         draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
         assert!(draft.build(TriggerId(1)).is_ok());
         assert!(!draft.leaves[0].is_event());
-        leaf.test = SignalTestKind::Crossing;
+        leaf.test.kind = SignalTestKind::Crossing;
         assert!(LeafDraft::Signal(leaf.clone()).is_event());
-        leaf.value_text = "nan".to_owned();
+        leaf.test.value_text = "nan".to_owned();
         draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
         assert!(draft.build(TriggerId(1)).is_err());
-        leaf.value_text = "abc".to_owned();
+        leaf.test.value_text = "abc".to_owned();
         draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
         assert!(draft.build(TriggerId(1)).is_err());
         draft.leaves = vec![LeafDraft::Signal(SignalDraft::default())];
