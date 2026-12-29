@@ -2,12 +2,12 @@
 
 ## DEV-025 — Measured variables in their unit (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3cd878f4`; PR opened with this change. Owned scope: `project_pages/xcp/dynamic.rs`, `measure.rs`, `value_table.rs`, `xcp/metadata.rs`, `conversion_dialog.rs` (new), `demo-project-v14`. REQ-CAL-011 (partial), DEV-DEC-124.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3cd878f4`, merged with `881a2e01`; PR #647. Owned scope: `project_pages/xcp/dynamic.rs`, `measure.rs`, `value_table.rs`, `xcp/metadata.rs`, `conversion_dialog.rs` (new), `demo-project-v14`. REQ-CAL-011 (partial), DEV-DEC-124.
 - Implemented: plots, value displays and scripts get the physical value and the unit of a variable if the project has a conversion. The stored value stays available as raw value. Changing a conversion or unit restarts a running measurement like a change of the signals.
 - The Calibration Table still shows and writes stored values.
 - New dialog "Unit and conversion…" for one variable or array: in the row menus of the Calibration Table and the Numeric Display, in the menu of a plotted signal and in "View" of the XCP Array. It shows the result for the ECU value while typing.
 - The demo has units for engine speed, coolant temperature (stored in 0.1 °C) and vehicle speed. The demo project gets a new folder.
-- Evidence (Linux, local): Clippy; 3568 workspace tests passed, 81 ignored. Tried in the running app under Xvfb (dark theme) with the demo ECU: plot, Numeric Display, Calibration Table with a conversion, taking a conversion from an A2L file, and entering and removing one in the dialog while measuring. Not checked: scripts and a replay in the app, a real ECU, a real A2L file, native Windows use, light theme.
+- Evidence (Linux, local): Clippy; 3573 workspace tests passed, 82 ignored, with main at `881a2e01`. Tried in the running app under Xvfb (dark theme) with the demo ECU: plot, Numeric Display, Calibration Table with a conversion, taking a conversion from an A2L file, and entering and removing one in the dialog while measuring. Not checked: scripts and a replay in the app, a real ECU, a real A2L file, native Windows use, light theme.
 - Remaining: texts from A2L tables, conversions that are not linear.
 
 ## DEV-025 — Maps in their unit (2026-12-28)
