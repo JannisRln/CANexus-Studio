@@ -216,6 +216,11 @@ pub(super) fn of_ecu(ecu: &str) -> Vec<Measured> {
     })
 }
 
+/// `1 signal`, `2 signals`.
+pub(super) fn count(number: usize, noun: &str) -> String {
+    format!("{number} {noun}{}", if number == 1 { "" } else { "s" })
+}
+
 /// Takes a signal out of one open widget.
 pub(super) fn remove(panel: Panel, key: &XcpSignalKey) {
     REMOVE.with_borrow_mut(|queue| queue.push((panel, key.clone())));
@@ -379,9 +384,9 @@ pub(super) fn show(ui: &mut egui::Ui, project: &mut ProjectUi, ecu: &str) -> Opt
     rates.dedup();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "{} signals · {} rates{}",
-            signals.len(),
-            rates.iter().flatten().count(),
+            "{} · {}{}",
+            count(signals.len(), "signal"),
+            count(rates.iter().flatten().count(), "rate"),
             if polled > 0 {
                 format!(" · {polled} polled")
             } else {

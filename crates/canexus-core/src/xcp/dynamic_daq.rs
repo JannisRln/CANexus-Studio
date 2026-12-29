@@ -294,7 +294,7 @@ type Packed = (Vec<Vec<Entry>>, Vec<Vec<MappedScalar>>);
 fn measurable(bytes: usize, capacity: usize, resolution: ResolutionInfo) -> bool {
     bytes <= usize::from(resolution.max_entry_size)
         && bytes.is_multiple_of(usize::from(resolution.daq_granularity))
-        && 1 + bytes <= capacity
+        && bytes < capacity
 }
 
 /// Packs the targets of one list into as few ODTs as possible: the largest

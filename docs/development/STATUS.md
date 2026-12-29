@@ -241,9 +241,17 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-044 — As many XCP signals as the ECU takes (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: several measurement lists, no fixed limit; part 1 of 2); branch `claude/friendly-brahmagupta-b227f5`; follows PR #665. Owned scope: Core `xcp/{dynamic_daq,calibration,sim_ecu}.rs`, `xcp.rs`, `measurement/{runtime,xcp_replay}.rs`; Studio `send_engine/xcp.rs`, `project_pages/xcp/{dynamic,measure,signal_list}.rs`. REQ-XCP-UX-013, DEV-DEC-155.
+- Implemented: [no fixed number of signals or rates](xcp-dynamic-daq.md#as-many-signals-as-the-ecu-takes-2026-12-29), fuller packets, polling of what the ECU has no DAQ memory for, 8-byte values left out with their reason. A plot or value display holds 256 signals instead of 32.
+- Tests: packing, trimming and refused allocations in the Core; the whole path against the simulated ECU with DAQ memory for one packet and for none, live and replayed.
+- Evidence (Linux, local): fmt, clippy with `-D warnings`, project state and all workspace tests (3733 passed, 0 failed, 86 ignored). In the running app (Xvfb, demo project, simulated ECU): a whole map of 48 values dragged to a value display, 57 signals measured by DAQ without loss.
+- Remaining: measurement lists (part 2); real ECU, especially its answers to a refused allocation; native Windows by hand.
+
 ## DEV-029 / DEV-044 — The ECU file no longer depends on a build (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts; proposal approved, parts 3 and 4 of 4); branch `claude/friendly-brahmagupta-b227f5`; follows PR #664. Owned scope: Core `xcp/identity.rs`, `xcp/calibration.rs`; `canexus-project` `local_firmware.rs`, `xcp_ecu.rs`; Studio `project_pages/xcp/{dynamic,ecu_setup,measure}.rs`, `project_ui.rs`. REQ-GIT-012, REQ-GIT-016, DEV-DEC-145, DEV-DEC-146.
+- Merged in PR #665 (`fc3be0a6`), CI of main green; owner/session: Claude Code session (owner request: check XCP for conflicts; proposal approved, parts 3 and 4 of 4); branch `claude/friendly-brahmagupta-b227f5`; follows PR #664. Owned scope: Core `xcp/identity.rs`, `xcp/calibration.rs`; `canexus-project` `local_firmware.rs`, `xcp_ecu.rs`; Studio `project_pages/xcp/{dynamic,ecu_setup,measure}.rs`, `project_ui.rs`. REQ-GIT-012, REQ-GIT-016, DEV-DEC-145, DEV-DEC-146.
 - Implemented: without entries, the [RAM and the EPK address come from the ELF](../requirements/xcp-project-storage-contract.md#values-that-follow-the-firmware-2026-12-29-dev-dec-145), for measuring only. Each person can choose [their own place of the ELF](../requirements/xcp-project-storage-contract.md#firmware-path-of-one-computer-2026-12-29-dev-dec-146) without changing the project.
 - Safety: writing still needs an address range that a person entered and a matching identity. New reason `WriteBlock::MeasureOnly`, tested for single values, arrays and values behind pointers.
 - Tests: two clones with different builds in different folders (`builds_tests.rs`). Each checks the ECU for its own build, a rebuild leaves `git status` empty, and changes of both to the ECU merge.

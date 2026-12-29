@@ -1321,8 +1321,9 @@ mod tests {
 
     #[test]
     fn elf_ram_ranges_join_over_the_smallest_gaps() {
-        let mut found: Vec<(u64, u64)> =
-            (0..9).map(|i| (0x7000_0000 + i * 0x1000, 0x100)).collect();
+        let mut found: Vec<(u64, u64)> = (0..=xcp_ecu::MAX_DAQ_RANGES as u64)
+            .map(|i| (0x7000_0000 + i * 0x1000, 0x100))
+            .collect();
         found[4].0 += 0x800; // now 0x700 before range 5
         let ranges = ranges_from_elf(found);
         assert_eq!(ranges.len(), xcp_ecu::MAX_DAQ_RANGES);
@@ -1484,7 +1485,7 @@ mod tests {
                 },
             ]
         );
-        let many: Vec<_> = (0..40).map(|n| event(n, "e")).collect();
+        let many: Vec<_> = (0..300).map(|n| event(n, "e")).collect();
         let (rates, truncated) = rates_from_a2l(&many);
         assert!(truncated);
         assert_eq!(rates.len(), xcp_ecu::MAX_DAQ_EVENTS);

@@ -3286,7 +3286,7 @@ mod tests {
         assert!(has(&browse, "Measured (1)"), "{browse:?}");
         assert!(has(&browse, "10 ms"), "{browse:?}");
         let list = render(&mut view, &mut project, true);
-        assert!(has(&list, "1 of 32 signals · 1 of 8 rates"), "{list:?}");
+        assert!(has(&list, "1 signal · 1 rate"), "{list:?}");
         assert!(has(&list, "Plot"), "{list:?}");
 
         // Other views read their firmware just when the list asks again for
@@ -3381,7 +3381,7 @@ mod tests {
                 .id;
             let elements: Vec<String> = elements.iter().map(|e| (*e).to_owned()).collect();
             let generic = page.rows[id].concrete_path.is_some();
-            let result = page.index.values(id, generic, &elements, MAX_SELECTIONS);
+            let result = page.index.values(id, generic, &elements, 32);
             if let Ok(values) = &result {
                 // Every value is a complete, measurable selection.
                 for (&row, path) in values.rows.iter().zip(&values.paths) {
@@ -3429,10 +3429,7 @@ mod tests {
         assert!(values("big", "big", &["*"])
             .unwrap_err()
             .starts_with("More than 32 values"));
-        assert_eq!(
-            values("big", "big", &["68-99"]).unwrap().paths.len(),
-            MAX_SELECTIONS
-        );
+        assert_eq!(values("big", "big", &["68-99"]).unwrap().paths.len(), 32);
         for wrong in ["100", "3-1", "x", ",", "0-18446744073709551615"] {
             assert!(values("big", "big", &[wrong]).is_err(), "{wrong}");
         }
