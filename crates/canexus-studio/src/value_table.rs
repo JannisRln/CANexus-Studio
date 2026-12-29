@@ -33,7 +33,7 @@ use crate::{
     plot::{clock_text, reading_text, telling_end},
     project_pages::{
         calibration::{self, Entry},
-        from_a2l, is_unreadable, limits,
+        conversion_dialog, from_a2l, is_unreadable, limits,
     },
     send_engine::xcp::WriteState,
     signal_store::{Freshness, SignalHub, StoreState},
@@ -180,6 +180,20 @@ pub(crate) fn numeric_rows(
         }
     }
     rows
+}
+
+/// Removes units that do not belong to the stored values, which a Calibration
+/// Table shows. The converted value has its unit in a column of its own.
+fn stored_units(rows: &mut [NumericRow]) {
+    for row in rows {
+        if row
+            .key
+            .as_xcp()
+            .is_some_and(|key| limits::conversion_of(key).is_some())
+        {
+            row.unit.clear();
+        }
+    }
 }
 
 /// What the user did in a table; applied by the owner of the view.
@@ -374,10 +388,13 @@ pub(crate) fn show(
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
     let calibration = kind == DisplayKind::Calibration;
     design_system::native_scope(ui, |ui| {
-        let (generation, rows) = hub.with_state(|state| {
+        let (generation, mut rows) = hub.with_state(|state| {
             let digits = precision.filter(|_| !calibration);
             (state.data_generation(), numeric_rows(state, keys, digits))
         });
+        if calibration {
+            stored_units(&mut rows);
+        }
         let mut sets = calibration.then(|| Sets::new(ui, &rows, measuring));
         let limits_id = ui.scope_id().with("show-limits");
         let mut show_limits = calibration && ui.data(|data| data.get_temp(limits_id) == Some(true));
@@ -715,6 +732,15 @@ fn row_menu(
             ui.close();
         }
         ui.separator();
+    }
+    if let Some((key, ecu)) = row.key.as_xcp().and_then(|key| Some((key, key.ecu()?))) {
+        if ui
+            .add(icon_button(ToolbarIcon::Edit, "Unit and conversion…"))
+            .clicked()
+        {
+            conversion_dialog::open(ecu.as_str(), key.name(), current);
+            ui.close();
+        }
     }
     if ui
         .add_enabled(row.valid, icon_button(ToolbarIcon::Copy, "Copy value"))
@@ -1384,6 +1410,39 @@ mod tests {
         }
         // A missing database is a problem at any time.
         assert_eq!(pulse(&sample_row(), StatusKind::Error, false), Pulse::Bad);
+    }
+
+    #[test]
+    fn the_calibration_table_shows_no_unit_beside_a_stored_value() {
+        use canexus_core::measurement::xcp::XcpSignalKey;
+        let row = |name: &str| {
+            let key = XcpSignalKey::new(
+                "a.elf".into(),
+                Some(canexus_core::xcp::sessions::EcuKey::new("e").unwrap()),
+                canexus_core::event::ChannelId::new(0),
+                canexus_core::can::CanId::standard(1).unwrap(),
+                canexus_core::can::CanId::standard(2).unwrap(),
+                canexus_core::xcp::metadata::SymbolKey {
+                    root: name.into(),
+                    unit: Some("a.c".into()),
+                    scope: Some(Vec::new()),
+                    steps: Vec::new(),
+                },
+            );
+            NumericRow {
+                key: canexus_core::measurement::MeasurementObjectKey::Xcp(key.unwrap()),
+                unit: "V".into(),
+                ..sample_row()
+            }
+        };
+        limits::set_for_test("[metadata.\"scaled\"]\nfactor = 0.1\nunit = \"V\"\n", "e");
+        let mut rows = [row("scaled"), row("other"), sample_row()];
+        rows[2].unit = "rpm".into();
+        stored_units(&mut rows);
+        assert_eq!(
+            rows.each_ref().map(|row| row.unit.as_str()),
+            ["", "V", "rpm"]
+        );
     }
 
     #[test]

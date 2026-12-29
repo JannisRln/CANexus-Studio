@@ -457,6 +457,37 @@ impl Definitions {
         Ok(result)
     }
 
+    /// Definitions of an application that keeps its metadata elsewhere. The
+    /// record of an error is the position in `entries`.
+    pub fn from_metadata(
+        source: &str,
+        entries: impl IntoIterator<Item = (SymbolRef, Metadata)>,
+    ) -> Result<Self, LoadError> {
+        let mut result = Self::default();
+        for (record, (symbol, metadata)) in entries.into_iter().enumerate() {
+            let fits = metadata
+                .characteristic
+                .as_ref()
+                .is_none_or(|characteristic| characteristic.is_valid_for(&symbol));
+            if !symbol.is_valid() || !metadata.is_valid() || !fits {
+                return Err(error(source, Some(record), ErrorKind::InvalidMetadata));
+            }
+            let origin = Origin {
+                source: source.to_owned(),
+                record,
+            };
+            if let Some(previous) = result.metadata.get(&symbol) {
+                let previous = previous.origin.clone();
+                let kind = ErrorKind::DuplicateMetadata { previous };
+                return Err(error(source, Some(record), kind));
+            }
+            result
+                .metadata
+                .insert(symbol, Semantic { metadata, origin });
+        }
+        Ok(result)
+    }
+
     #[must_use]
     pub fn alias(&self, id: &str) -> Option<&Alias> {
         self.aliases.get(id)
@@ -583,4 +614,37 @@ fn consume(source: &str, remaining: &mut usize, entries: usize) -> Result<(), Lo
         .checked_sub(entries)
         .ok_or_else(|| error(source, None, ErrorKind::LimitExceeded))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_of_an_application_is_checked_like_a_file() {
+        let symbol = |root: &str| SymbolRef::Direct {
+            selector: SymbolKey {
+                root: root.into(),
+                unit: Some("a.c".into()),
+                scope: Some(Vec::new()),
+                steps: Vec::new(),
+            },
+        };
+        let linear = |scale| Metadata {
+            conversion: Conversion::Linear { scale, offset: 1.0 },
+            ..Metadata::default()
+        };
+        let load = |entries: Vec<_>| Definitions::from_metadata("project", entries);
+        let found = load(vec![(symbol("a"), linear(0.5))]).unwrap();
+        let metadata = &found.metadata(&symbol("a")).unwrap().metadata;
+        assert_eq!(metadata.physical(4.0), Ok(3.0));
+        assert!(found.metadata(&symbol("b")).is_none());
+        let unusable = load(vec![(symbol("a"), linear(0.5)), (symbol("b"), linear(0.0))]);
+        assert_eq!(unusable.unwrap_err().record, Some(1));
+        let twice = load(vec![(symbol("a"), linear(0.5)), (symbol("a"), linear(2.0))]);
+        assert!(matches!(
+            twice.unwrap_err().kind,
+            ErrorKind::DuplicateMetadata { .. }
+        ));
+    }
 }

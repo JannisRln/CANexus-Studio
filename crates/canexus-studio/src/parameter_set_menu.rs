@@ -463,7 +463,7 @@ impl Form {
     }
 }
 
-fn entered(ui: &egui::Ui, field: &egui::Response) -> bool {
+pub(crate) fn entered(ui: &egui::Ui, field: &egui::Response) -> bool {
     field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
@@ -757,7 +757,7 @@ fn content(set: &ParameterSet) -> String {
 
 /// Closes a dialog without a change. It has the keyboard focus if nothing else
 /// has: without any focus, Escape does not reach the dialog.
-fn safe_button(ui: &mut egui::Ui, label: &str) -> bool {
+pub(crate) fn safe_button(ui: &mut egui::Ui, label: &str) -> bool {
     let button = ds::button(ui, ButtonKind::Secondary, label, true);
     if ui.memory(|memory| memory.focused().is_none()) {
         button.request_focus();

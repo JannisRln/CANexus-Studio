@@ -108,6 +108,24 @@ impl ConversionTable {
         })
     }
 
+    /// Path of the entry that applies to `path`. Without one it is the whole
+    /// array, whose elements normally share a conversion.
+    #[must_use]
+    pub fn place<'a>(&self, ecu: &str, path: &'a str) -> &'a str {
+        let paths = self.0.get(ecu);
+        let mut place = path;
+        while !paths.is_some_and(|paths| paths.contains_key(place)) {
+            match place
+                .strip_suffix(']')
+                .and_then(|open| open.rsplit_once('['))
+            {
+                Some((array, _)) => place = array,
+                None => break,
+            }
+        }
+        place
+    }
+
     /// Conversion that applies to `path`: its own or that of the array it is
     /// in.
     #[must_use]
@@ -228,6 +246,14 @@ mod tests {
         assert_eq!(of("text"), Some(Err(Unreadable)));
         assert_eq!(of("limit"), None);
         assert_eq!(table.of("other", "map"), None);
+        for (path, place) in [
+            ("map[2]", "map"),
+            ("map[3][1]", "map[3]"),
+            ("new[3][1]", "new"),
+            ("list[1].code", "list[1].code"),
+        ] {
+            assert_eq!(table.place("motor", path), place);
+        }
     }
 
     #[test]
