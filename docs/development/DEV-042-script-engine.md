@@ -817,6 +817,8 @@ is off at every start of the application, and a measurement takes precedence.
 - Handlers get the same messages, signals, PDO values, UDS and CANopen events as
   in a measurement, with the times of the recording. Channels have their project
   names and DBCs. UDS requests are recognized on the usual identifiers only.
+- `canexus.set_signal` gives the values the times of the recording, at every
+  speed.
 - `on_value` gets the XCP values of a recording made by CANexus Studio, which
   contains the layout of the measurement.
 - Nothing is sent: `send`, `send_cyclic`, sequences and requests to ECUs fail

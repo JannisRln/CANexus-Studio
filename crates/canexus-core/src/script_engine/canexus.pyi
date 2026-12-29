@@ -385,6 +385,18 @@ def run(*, on_frame: Callable[[Frame], object] | None = None,
     handlers that name several channels get on_loss(channel, total).
     """
 
+# Computed signals
+
+def set_signal(name: str, value: float | None, *, timestamp_ns: int | None = None) -> None:
+    """Set the value of a signal this script computes.
+
+    Create the signal first in the Signal Explorer: New computed signal...,
+    set by a script. Plots and value displays then show it like any other.
+    In a handler the value gets the time of the event, else that of the newest
+    message; timestamp_ns is a timestamp_ns of an event. A value older than
+    the last one is dropped. nan and None mean that there is no valid value.
+    """
+
 # Sending and output
 
 def send(can_id: int, data: bytes | bytearray | memoryview | Sequence[int] = b"", *,

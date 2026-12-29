@@ -2774,6 +2774,17 @@ fn run(
         None => None,
     };
     let signals = bound_signals.as_ref();
+    let first_channel = match source {
+        CaptureSource::Hardware(request) => {
+            let mut channels = request.channels.iter();
+            channels.next().map(|channel| channel.desktop_channel)
+        }
+        _ => crate::send_engine::VIRTUAL_CHANNELS.first().copied(),
+    };
+    if let Some((feed, channel)) = signals.zip(first_channel) {
+        let (status, channel) = (&tx.scripts.status, ChannelId::new(channel));
+        status.set_signal_output(feed.clone(), SOURCE, channel, 0);
+    }
     let receiver = capture_runtime.subscribe()?;
     let mut service_worker = ServiceWorker::new(service_ends);
     let limits =

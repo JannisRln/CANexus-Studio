@@ -1531,7 +1531,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             return self.read_lead(now, lead);
         }
         if let Some(scripts) = &mut self.scripts {
-            if let Err(error) = scripts.sync() {
+            if let Err(error) = scripts.sync(self.signals.as_ref(), self.first_ns) {
                 self.error = Some(error);
                 self.dirty = true;
             }

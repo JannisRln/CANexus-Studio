@@ -120,7 +120,7 @@ impl Signals {
             meta: meta.clone(),
             name: name.to_owned(),
             inputs: formula.inputs().iter().map(input).collect(),
-            formula,
+            formula: Some(formula),
         };
         let mut signals: Vec<_> = self.computed.signals().cloned().collect();
         signals.push(signal);

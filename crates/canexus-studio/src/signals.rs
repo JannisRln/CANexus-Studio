@@ -1792,7 +1792,7 @@ impl SignalWorkspace {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ds::button(ui, ButtonKind::Secondary, "New computed signal…", true)
-                        .on_hover_text("Calculate a signal from others with a formula")
+                        .on_hover_text("Calculate a signal with a formula or a script")
                         .clicked()
                     {
                         open = Some(Editor::new());
@@ -1818,7 +1818,7 @@ impl SignalWorkspace {
                                 open = Some(Editor::open(own));
                             }
                             let hint = "Show this signal in the measurement widget";
-                            let detail = format!("= {}", own.formula.replace('\n', " "));
+                            let detail = entry.origin();
                             let row = catalog_row(
                                 ui,
                                 &own.name,

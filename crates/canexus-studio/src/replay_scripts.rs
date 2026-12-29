@@ -52,6 +52,7 @@ use crate::{
     script_modules::{uds_listener, CanopenEvents},
     script_tx::ScriptTxQueue,
     service_link::{LiveService, ScriptPort, SharedService},
+    signal_store::SignalFeed,
     uds_capture::{Collector, Completions},
 };
 
@@ -182,7 +183,14 @@ impl ReplayScripts {
     /// # Errors
     ///
     /// The session cannot be started; reported once per switch.
-    pub(crate) fn sync(&mut self) -> Result<(), String> {
+    ///
+    /// Signals that scripts set go to `signals`, which counts the time from
+    /// `first_ns` on.
+    pub(crate) fn sync(
+        &mut self,
+        signals: Option<&SignalFeed>,
+        first_ns: u64,
+    ) -> Result<(), String> {
         if !self.enabled.load(Ordering::Acquire) {
             self.failed = false;
             if self.runtime.is_some() {
@@ -196,6 +204,11 @@ impl ReplayScripts {
         }
         match Runtime::start(&self.channels) {
             Ok((runtime, live)) => {
+                if let Some((feed, &channel)) = signals.zip(self.channels.first()) {
+                    let channel = ChannelId::new(channel);
+                    let status = &runtime.status;
+                    status.set_signal_output(feed.clone(), SOURCE, channel, first_ns);
+                }
                 self.runtime = Some(runtime);
                 self.bus.restart();
                 self.publish(Some(live));
@@ -458,7 +471,7 @@ mod tests {
     fn enabled() -> (ReplayScripts, ReplayLive, Arc<AtomicBool>) {
         let (mut scripts, live, switch) = ReplayScripts::new(vec![0, 1]);
         switch.store(true, Ordering::Release);
-        scripts.sync().unwrap();
+        scripts.sync(None, 0).unwrap();
         (scripts, live, switch)
     }
 
@@ -480,12 +493,12 @@ mod tests {
     #[test]
     fn the_session_exists_only_while_switched_on_and_cannot_send() {
         let (mut scripts, live, switch) = ReplayScripts::new(vec![0, 1]);
-        scripts.sync().unwrap();
+        scripts.sync(None, 0).unwrap();
         scripts.feed(&frames(0, 3), &[]);
         assert!(live.lock().unwrap().is_none());
         assert!(scripts.ready(Instant::now()));
         switch.store(true, Ordering::Release);
-        scripts.sync().unwrap();
+        scripts.sync(None, 0).unwrap();
         let session = live.lock().unwrap().clone().unwrap();
         assert!(session.is_alive() && session.replay);
         assert_eq!(session.virtual_endpoint, None);
@@ -499,7 +512,7 @@ mod tests {
         assert!(access.can_channels.iter().all(|c| c.transmit.is_none()));
         drop(access);
         switch.store(false, Ordering::Release);
-        scripts.sync().unwrap();
+        scripts.sync(None, 0).unwrap();
         assert!(live.lock().unwrap().is_none());
         assert_eq!(session.with(|_| ()), Err(ErrorKind::StaleHandle));
     }

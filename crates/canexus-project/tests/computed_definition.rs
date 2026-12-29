@@ -57,9 +57,21 @@ fn every_kind_of_input_survives_the_file() {
 }
 
 #[test]
+fn a_signal_of_a_script_has_no_formula_in_its_file() {
+    let signal = ComputedDefinition {
+        script: true,
+        ..ComputedDefinition::new("power", "Engine power")
+    };
+    let text = toml::to_string(&signal.table().unwrap()).unwrap();
+    assert!(!text.contains("formula"), "{text}");
+    assert_eq!(ComputedDefinition::decode("power", &text).unwrap(), signal);
+}
+
+#[test]
 fn what_cannot_be_saved_is_named() {
     type Change = fn(&mut ComputedDefinition);
-    let cases: [(Change, &str); 7] = [
+    let cases: [(Change, &str); 8] = [
+        (|c| c.script = true, "script"),
         (|c| c.id = "Power".into(), "ID"),
         (|c| c.name = " ".into(), "name"),
         (|c| c.unit = "k\nW".into(), "unit"),

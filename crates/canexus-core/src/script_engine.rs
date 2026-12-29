@@ -3036,6 +3036,138 @@ Path("refused").touch()
 
     #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
+    fn script_values_reach_the_signal_store_with_the_time_of_the_event() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::measurement::runtime::{script::tests as store, FeedOrigin, SignalHub};
+        use crate::script_ipc::values::{test_acquisition, test_batch};
+        use crate::script_ipc::{ScriptCanChannel, ScriptStatus};
+        use crate::{event::ChannelId, session::provider::ProviderId, SourceId};
+        let fixture = Fixture::new();
+        fixture.write(
+            "power.py",
+            r#"import canexus
+from pathlib import Path
+
+def refused(code, *args, **more):
+    try:
+        canexus.set_signal(*args, **more)
+    except canexus.ScriptApiError as error:
+        assert error.code == code, error.code
+    else:
+        raise AssertionError(code)
+
+refused("unknown_signal", "Power", 1)
+refused("signal_has_formula", "Double", 1)
+canexus.set_signal("Battery power", 1.5, timestamp_ns=120_000_000)
+canexus.set_signal("Battery power", float("nan"), timestamp_ns=130_000_000)
+seen = []
+
+@canexus.on_value("speed")
+def speed(sample):
+    canexus.set_signal("Battery power", sample["raw"] * 2)
+    seen.append(sample)
+
+@canexus.on_timer(interval_ms=10)
+def listening():
+    if not seen:
+        Path("listening").touch()
+
+canexus.run(stop=lambda: len(seen) >= 1)
+canexus.set_signal("Battery power", 7)
+Path("done").touch()
+
+@canexus.on_timer(interval_ms=10)
+def wait():
+    pass
+
+canexus.run(stop=lambda: Path("end").exists())
+"#,
+        );
+        let service = service();
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            let provider = ProviderId::VirtualCan;
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(provider),
+            )
+            .unwrap();
+            let start = Command::StartCapture { project, provider };
+            let Reply::Started(session) = host.dispatch(owner, SERVICE_VERSION, start).unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, session)
+        };
+        let hub = SignalHub::with_capacity(100).unwrap();
+        store::define(&hub, "W");
+        hub.with_state(|state| state.select(store::meta("power", "W")).unwrap());
+        let feed = hub.feed(FeedOrigin::Live).bind_live(session).unwrap();
+        feed.submit(&[store::frame(100), store::frame(150)]);
+        let status = Arc::new(ScriptStatus::default());
+        status.set_signal_output(feed, source, ChannelId::new(1), 0);
+        let access = || {
+            let mut access = test_access(&service, project);
+            access.expires_at = expiry;
+            access.session = Some(session);
+            access.status = Some(Arc::clone(&status));
+            access.can_channels.push(ScriptCanChannel {
+                name: "Drive".into(),
+                source,
+                channel: ChannelId::new(1),
+                dbc: None,
+                transmit: None,
+            });
+            access
+        };
+        let mut engine = ScriptEngine::default();
+        let start = |engine: &mut ScriptEngine, id, file: &str| {
+            let approval = LaunchApproval::TrustedScript;
+            let root = fixture.project();
+            engine
+                .start_sdk(id, &root, file, &python(), approval, access())
+                .unwrap();
+        };
+        start(&mut engine, 1, "power.py");
+        wait_until(|| fixture.0.join("listening").exists());
+        let acquisition = test_acquisition(1, ChannelId::new(1), &[("speed", "Motor", "m.c")]);
+        // This sample has the timestamp 2 ns, before the measurement.
+        status.push_values(&test_batch(&acquisition, &[(0, 21)], 0));
+        wait_until(|| fixture.0.join("done").exists());
+        store::wait("three values", || store::values(&hub, "power").len() == 3);
+        let values = store::values(&hub, "power");
+        assert_eq!((values[0], values[2]), ((20, 1.5), (50, 7.0)));
+        assert!(values[1].1.is_nan());
+        assert_eq!(hub.counters().out_of_order, 1);
+        // Another script cannot set the signal until this one ended.
+        fixture.write(
+            "other.py",
+            "import canexus\ncanexus.set_signal('Battery power', 8)\n",
+        );
+        start(&mut engine, 2, "other.py");
+        wait_until(|| engine.poll(2).unwrap() != ScriptState::Running);
+        let mut errors = String::new();
+        while let Some(part) = engine.read_output(2, OutputStream::Stderr).unwrap() {
+            errors += &String::from_utf8_lossy(&part);
+        }
+        assert!(errors.contains("signal_in_use"), "{errors}");
+        std::fs::write(fixture.0.join("end"), "").unwrap();
+        finished(&mut engine, 1);
+        start(&mut engine, 3, "other.py");
+        finished(&mut engine, 3);
+        store::wait("the other script", || {
+            store::values(&hub, "power").last() == Some(&(50, 8.0))
+        });
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
     fn load_names_the_slow_handler_and_counts_only_wanted_channels() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
         use crate::can::{CanFrame, CanFrameFlags, CanId};
