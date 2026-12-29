@@ -25,11 +25,6 @@ impl RecordingUi {
             ui.strong(format!("Offline: {}", session.label()))
                 .on_hover_text(session.metadata().path.display().to_string());
             match status.state {
-                ReplayState::Finished => {
-                    if components::button(ui, ButtonKind::Primary, "Replay", true).clicked() {
-                        session.play();
-                    }
-                }
                 ReplayState::Playing => {
                     if components::button(ui, ButtonKind::Secondary, "Pause", true).clicked() {
                         session.pause();
@@ -43,6 +38,11 @@ impl RecordingUi {
                         "Play",
                         usable,
                     )
+                    .on_hover_text(if status.state == ReplayState::Finished {
+                        "Play from the start"
+                    } else {
+                        "Play from this position"
+                    })
                     .clicked()
                     {
                         session.play();

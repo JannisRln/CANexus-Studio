@@ -473,6 +473,8 @@ pub struct StoreState {
     last_frame: Option<Instant>,
     revision: u64,
     data_generation: u64,
+    /// Signals selected so far; unlike `revision` it ignores removed ones.
+    added: u64,
     artifact_revision: u64,
     session: Option<MeasurementSessionId>,
     xcp: Option<Arc<XcpAcquisition>>,
@@ -510,6 +512,7 @@ impl StoreState {
             last_frame: None,
             revision: 0,
             data_generation: 0,
+            added: 0,
             artifact_revision: 0,
             session: None,
             xcp: None,
@@ -870,6 +873,7 @@ impl StoreState {
             .find(|slot| self.selection.iter().all(|other| other.color != *slot))
             .unwrap_or(0);
         self.selection.push(meta);
+        self.added += 1;
         self.revision += 1;
         Ok(())
     }
@@ -2025,6 +2029,19 @@ impl SignalFeed {
             },
             count,
         );
+    }
+
+    /// Changes when samples of the selected signals are missing: after a
+    /// reset, a replaced catalog or a newly selected signal. A paused replay
+    /// then delivers its frames again. `None` if another origin or owner
+    /// feeds the store.
+    #[must_use]
+    pub fn missing_since(&self) -> Option<(u64, u64)> {
+        let producer = self.producer?;
+        let state = lock(&self.shared.state);
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        self.accepts_owner(producer, epoch)
+            .then_some((epoch, state.added))
     }
 
     /// Discards samples only if this acquisition owner is still active.

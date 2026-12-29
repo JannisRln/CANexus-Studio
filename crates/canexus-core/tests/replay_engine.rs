@@ -270,6 +270,41 @@ fn seek_before_start_after_end_and_exact_boundary() {
 }
 
 #[test]
+fn the_time_before_a_target_is_read_at_once_in_every_state() {
+    let mut e = engine(&[0, 10, 20, 30, 40, 50], 2);
+    let advance = |e: &mut ReplayEngine<VecSource>, now, end, position| {
+        let mut out = Vec::new();
+        let done = e.advance(now, end * MS, position * MS, &mut out).unwrap();
+        let times = out.iter().map(|f| f.timeline_ns / MS).collect::<Vec<_>>();
+        (times, done)
+    };
+    // Paused, in batches; a frame exactly at the target is not before it.
+    e.seek_from(at(0), 10 * MS, 40 * MS).unwrap();
+    assert_eq!(e.position(at(0)), 40 * MS);
+    assert_eq!(advance(&mut e, at(1), 40, 40), (vec![10, 20], false));
+    assert_eq!(advance(&mut e, at(2), 40, 40), (vec![30], true));
+    assert_eq!(e.state(), ReplayState::Paused);
+    assert_eq!(e.position(at(9)), 40 * MS);
+    e.play(at(10)).unwrap();
+    assert_eq!(poll(&mut e, at(10)), vec![4]);
+    // While playing, the time spent reading does not count.
+    e.seek_from(at(10), 0, 30 * MS).unwrap();
+    assert_eq!(advance(&mut e, at(500), 30, 30), (vec![0, 10], false));
+    assert_eq!(advance(&mut e, at(900), 30, 30), (vec![20], true));
+    assert_eq!(poll(&mut e, at(905)), vec![3]);
+    // The end belongs to it; the replay is then finished.
+    e.seek_from(at(1_000), 40 * MS, 50 * MS).unwrap();
+    assert_eq!(advance(&mut e, at(1_000), 50, 50), (vec![40, 50], false));
+    assert_eq!(advance(&mut e, at(1_000), 50, 50), (vec![], true));
+    assert_eq!(e.state(), ReplayState::Finished);
+    // The same with a range, which is not left.
+    e.set_range(at(1_000), Some((10 * MS, 30 * MS))).unwrap();
+    e.seek_from(at(1_000), 0, 30 * MS).unwrap();
+    assert_eq!(advance(&mut e, at(1_000), 30, 30), (vec![10, 20], false));
+    assert_eq!(advance(&mut e, at(1_000), 30, 30), (vec![30], true));
+}
+
+#[test]
 fn unknown_bounds_start_at_first_frame() {
     let mut source = VecSource::new(&[5_000, 5_010]);
     source.known_bounds = false;

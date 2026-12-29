@@ -430,8 +430,14 @@ fn replay_joins_frames_only_without_gaps_and_jumps() {
     let shown = dbc_message_name(&set, Some(&snapshot.transfers), &last);
     assert_eq!((passes, shown), (1, Some("EngineConfig")));
 
-    // Started in the middle of the transfer.
+    // Started in the middle of the transfer: the time before is read too.
+    let mut player = replay(recorded.clone(), 8);
+    player.seek(Duration::ZERO, STEP_NS);
+    play(&mut player, finished);
+    assert_eq!(name(&mut player).as_deref(), Some("EngineConfig"));
+    // Its start is too long ago.
     let mut player = replay(recorded, 8);
+    player.lead_ns = 0;
     player.seek(Duration::ZERO, STEP_NS);
     play(&mut player, finished);
     assert_eq!(name(&mut player), None);

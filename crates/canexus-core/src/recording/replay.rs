@@ -483,6 +483,58 @@ impl<S: FrameSource> ReplayEngine<S> {
         self.reposition(now, target)
     }
 
+    /// Like [`Self::seek`] to `target`, but the next frames are those from
+    /// `from` on. Read them with [`Self::advance`], so that views can show
+    /// what happened before `target`.
+    pub fn seek_from(&mut self, now: Duration, from: u64, target: u64) -> Result<(), ReplayError> {
+        self.seek(now, from.min(target))?;
+        self.base_position = target;
+        Ok(())
+    }
+
+    /// Appends the frames before `end` at once, whatever the speed and also
+    /// while paused, but at most the batch size. True once all of them were
+    /// appended. With `end` at or after the end of the data or range the
+    /// frames at that end are included. The position is held at `position`,
+    /// where playback continues. It never wraps, and [`Self::emitted`] does
+    /// not count these frames.
+    pub fn advance(
+        &mut self,
+        now: Duration,
+        end: u64,
+        position: u64,
+        out: &mut Vec<RecordedFrame>,
+    ) -> Result<bool, ReplayError> {
+        self.poll_gaps.clear();
+        self.poll_wrap = None;
+        if self.cancel.is_cancelled() || self.cancelled || self.failed {
+            return Ok(true);
+        }
+        self.positioned = true;
+        self.base_position = position;
+        self.base_wall = now;
+        let bounds = self.active_range().or(self.source.bounds());
+        let to_end = bounds.is_some_and(|(_, last)| end >= last);
+        let mut reads = 0;
+        for emitted in 0..self.max_batch {
+            self.fill(&mut reads)?;
+            let Some(frame) = self
+                .pending
+                .take_if(|frame| to_end || frame.timeline_ns < end)
+            else {
+                // The next one is later, or there is none; otherwise only the
+                // read budget is spent.
+                return Ok(self.pending.is_some() || self.exhausted);
+            };
+            if std::mem::take(&mut self.after_skip) {
+                self.poll_gaps.push(emitted);
+            }
+            out.push(frame);
+            self.iter_emitted += 1;
+        }
+        Ok(false)
+    }
+
     fn reposition(&mut self, now: Duration, target: u64) -> Result<(), ReplayError> {
         self.pending = None;
         self.after_skip = false;

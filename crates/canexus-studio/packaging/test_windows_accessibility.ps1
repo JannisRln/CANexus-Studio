@@ -1066,12 +1066,26 @@ function Get-AccessibleElementName {
     return ''
 }
 
+# What a check needs of the focused element, fetched together with it. Every
+# separate question to the application can wait for its next picture, which
+# takes a slow runner longer than the key press itself.
+$script:focusRequest = [System.Windows.Automation.CacheRequest]::new()
+$script:focusRequest.Add([System.Windows.Automation.AutomationElement]::ProcessIdProperty)
+$script:focusRequest.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$script:focusRequest.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+
 function Get-OwnedFocusedElement {
     param([System.Diagnostics.Process] $Process)
 
     try {
-        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -ne $focused -and $focused.Current.ProcessId -eq $Process.Id) {
+        $script:focusRequest.Push()
+        try {
+            $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+        }
+        finally {
+            $script:focusRequest.Pop()
+        }
+        if ($null -ne $focused -and $focused.Cached.ProcessId -eq $Process.Id) {
             return $focused
         }
     }
@@ -1080,8 +1094,24 @@ function Get-OwnedFocusedElement {
     return $null
 }
 
+function Get-FocusedElementName {
+    # For an element of Get-OwnedFocusedElement: its name as fetched with it.
+    param([System.Windows.Automation.AutomationElement] $Element)
+
+    $name = $Element.Cached.Name
+    if (-not [string]::IsNullOrWhiteSpace($name)) {
+        return $name
+    }
+    return Get-AccessibleElementName -Element $Element
+}
+
 function Assert-KeyboardTarget {
-    param([System.Diagnostics.Process] $Process)
+    param(
+        [System.Diagnostics.Process] $Process,
+        # The focused element, if the caller has just received it from
+        # Get-OwnedFocusedElement.
+        [System.Windows.Automation.AutomationElement] $Focused
+    )
 
     $Process.Refresh()
     if ($Process.HasExited -or $Process.MainWindowHandle -eq [IntPtr]::Zero) {
@@ -1091,7 +1121,7 @@ function Assert-KeyboardTarget {
     if ($foreground -ne $Process.MainWindowHandle) {
         throw 'Refusing to send a key because CANexus Studio is not the foreground window.'
     }
-    if ($null -eq (Get-OwnedFocusedElement -Process $Process)) {
+    if ($null -eq $Focused -and $null -eq (Get-OwnedFocusedElement -Process $Process)) {
         throw 'Refusing to send a key because UI Automation does not report focus inside CANexus Studio.'
     }
 }
@@ -1099,10 +1129,11 @@ function Assert-KeyboardTarget {
 function Send-TargetKey {
     param(
         [System.Diagnostics.Process] $Process,
-        [string] $Keys
+        [string] $Keys,
+        [System.Windows.Automation.AutomationElement] $Focused
     )
 
-    Assert-KeyboardTarget -Process $Process
+    Assert-KeyboardTarget -Process $Process -Focused $Focused
     [System.Windows.Forms.SendKeys]::SendWait($Keys)
     if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle) {
         throw 'CANexus Studio lost foreground ownership while sending keyboard input.'
@@ -1178,20 +1209,20 @@ function Focus-TargetByTab {
     $navigationTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $recentFocus = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
-        $current = $focused.Current
+        $focusedType = $focused.Cached.ControlType
         $focusId = [string]::Join(',', $focused.GetRuntimeId())
-        $focusName = Get-AccessibleElementName -Element $focused
-        $recentFocus.Add(('{0} | {1}' -f $current.ControlType.ProgrammaticName, $focusName))
+        $focusName = Get-FocusedElementName -Element $focused
+        $recentFocus.Add(('{0} | {1}' -f $focusedType.ProgrammaticName, $focusName))
         if ($recentFocus.Count -gt 12) { $recentFocus.RemoveAt(0) }
         if (-not $seen.Add($focusId)) {
             throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
-        if ($focusName -ceq $Name -and $current.ControlType -eq $ControlType) {
+        if ($focusName -ceq $Name -and $focusedType -eq $ControlType) {
             Write-Host ("Keyboard acceptance: Tab reached '{0}' after {1} focus transitions in {2:F1} seconds." -f $Name, $index, $navigationTimer.Elapsed.TotalSeconds)
             return $focused
         }
 
-        Send-TargetKey -Process $Process -Keys $key
+        Send-TargetKey -Process $Process -Keys $key -Focused $focused
         $previousId = $focusId
         $nextId = $previousId
         # UIA publishes focus asynchronously on hosted runners. Wait for the
@@ -1372,17 +1403,16 @@ function Focus-SequenceRowByTab {
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $focused = Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds
     for ($index = 0; $index -lt 400; $index++) {
-        $current = $focused.Current
         $focusId = [string]::Join(',', $focused.GetRuntimeId())
         if (-not $seen.Add($focusId)) {
             throw 'Keyboard Tab traversal repeated focus before reaching a visible sequence row.'
         }
-        $name = Get-AccessibleElementName -Element $focused
-        if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $name -match '^\d+$') {
+        $name = Get-FocusedElementName -Element $focused
+        if ($focused.Cached.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $name -match '^\d+$') {
             return [pscustomobject]@{ Element = $focused; Sequence = [int] $name }
         }
 
-        Send-TargetKey -Process $Process -Keys '{TAB}'
+        Send-TargetKey -Process $Process -Keys '{TAB}' -Focused $focused
         $previousId = $focusId
         $deadline = [DateTime]::UtcNow.AddSeconds(2)
         do {

@@ -337,6 +337,8 @@ impl RecordingUi {
                 self.open_job = None;
                 match OfflineSession::start_with_signals(opened, self.signals.clone()) {
                     Ok(session) => {
+                        // The views show the end of the recording at once.
+                        session.seek(u64::MAX);
                         self.offline = Some(session);
                         self.identity = identity;
                         self.open_message = None;
