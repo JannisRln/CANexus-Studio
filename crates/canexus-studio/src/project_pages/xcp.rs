@@ -584,6 +584,7 @@ struct Runtime {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct XcpView {
+    #[serde(with = "crate::channel_names")]
     channel: u32,
     request_id: String,
     response_id: String,

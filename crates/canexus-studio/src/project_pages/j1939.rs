@@ -82,7 +82,7 @@ impl ProjectPages {
                 continue;
             }
             // A widget with unreadable settings is left alone.
-            let Ok(View::J1939(widget)) = read_view(instance, &self.directory, None) else {
+            let Ok(View::J1939(widget)) = read_view(instance, &self.home, None) else {
                 continue;
             };
             let shown = open.is_shown_by(&widget.view);
@@ -107,12 +107,12 @@ impl ProjectPages {
             | WorkspaceCommand::AddWidgetBeside { widget, .. } = &mut command
             {
                 let view = View::J1939(Box::new(open.new_view().into()));
-                widget.configuration = encode_view(&view, &self.directory)?;
+                widget.configuration = encode_view(&view, &self.home)?;
             }
             return self.apply(command);
         };
         open.apply(&mut widget.view);
-        let configuration = encode_view(&View::J1939(widget), &self.directory)?;
+        let configuration = encode_view(&View::J1939(widget), &self.home)?;
         let mut model = self.model.clone();
         // Does nothing for a widget that is not minimized.
         model
@@ -185,7 +185,7 @@ mod tests {
                 .iter()
                 .filter(|instance| instance.kind == DIAGNOSTICS_KIND)
                 .map(
-                    |instance| match read_view(instance, &self.pages.directory, None) {
+                    |instance| match read_view(instance, &self.pages.home, None) {
                         Ok(View::J1939(widget)) => (instance.id.clone(), widget.view),
                         _ => panic!("invalid settings"),
                     },

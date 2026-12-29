@@ -195,6 +195,15 @@
 - Evidence (Linux, local): Clippy; 3504 workspace tests passed, 81 ignored. Tried in the running app under Xvfb with a small A2L file: limits taken, the reason for the other parameter, and the saved file. Not checked: an A2L file of a real ECU, native Windows use.
 - Remaining: physical values in the table; units from the A2L file.
 
+## DEV-029 / DEV-025 — Channels saved by name (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts; proposal approved, part 2 of 4); branch `claude/friendly-brahmagupta-b227f5`; follows PR #664. Owned scope: `canexus-project` `channel_ref.rs`, `computed_definition.rs`; Studio `channel_names.rs`, `project_pages.rs`, `project_pages/contracts.rs`, `trace_filter_files.rs`, `computed_signals.rs`. REQ-GIT-012, REQ-GIT-015, DEV-DEC-144.
+- Implemented: every setting in a project file names its channel ([rules](DEV-029-modular-page-storage.md#channels-by-name-2026-12-29)). A channel that is not in the project keeps its name and matches no frame. The shown widgets are read again when channels were added or removed in the application.
+- Corrected: after somebody added a channel that sorts first, a Trace filter for "CAN 1" silently applied to the new channel.
+- Tests: every widget with a channel, with another channel added before, without the channels and with a channel named "all"; a filter file and a project whose channels change.
+- Evidence (Linux, local): fmt, clippy with `-D warnings`, project state and all workspace tests (3694 passed, 0 failed, 83 ignored). Tried in the running app (Xvfb, demo project): a filter for the first channel, a channel added before it and saved; only `canexus.toml` changed, and the open filter followed its channel.
+- The demo project gets a new folder. Remaining: the application still labels channels "CAN 1"; frames of a finished measurement keep the numbers they had; native Windows by hand.
+
 ## DEV-029 / DEV-044 — ECU variables saved by name, independent of the build (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: check XCP for conflicts when the ELF changes; proposal approved); branch `claude/friendly-brahmagupta-b227f5`; base `4060547f`. Owned scope: `canexus-firmware-debug` `selector.rs`, Core `measurement/xcp.rs`, `canexus-project` `computed_definition.rs`, Studio `project_pages/xcp.rs`, `xcp/routes.rs`, `xcp/signal_list.rs`, `xcp/symbol_index.rs`, `signals.rs`. REQ-GIT-012, REQ-GIT-015, REQ-XCP-UX-014, DEV-DEC-143.

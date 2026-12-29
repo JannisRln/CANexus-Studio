@@ -3,12 +3,10 @@
 //! Personal is how somebody looks at the data. Which data is shown, and
 //! everything with an effect on a bus, a route or an ECU, is the project's.
 
-use std::path::Path;
-
 use canexus_project::contract::{Contract, Setting, Shape};
 use canexus_project::{Provider, WidgetInstance};
 
-use super::{encode_view, read_view, Panel, DIAGNOSTICS_KIND, GENERATOR_KIND, NETWORK_KIND};
+use super::{encode_view, read_view, Home, Panel, DIAGNOSTICS_KIND, GENERATOR_KIND, NETWORK_KIND};
 use crate::plugin_ui::NATIVE_WIDGET_KIND;
 
 const TRACE: &[Setting<'static>] = &[
@@ -137,8 +135,8 @@ const NATIVE: &[Setting<'static>] = &[
 
 /// Contracts and complete configurations of the widgets of this desktop.
 pub(crate) struct Contracts<'a> {
-    /// Project folder that saved paths are relative to.
-    pub(crate) directory: &'a Path,
+    /// Folder and channels of the project, which saved settings refer to.
+    pub(crate) home: &'a Home,
 }
 
 impl Provider for Contracts<'_> {
@@ -158,8 +156,8 @@ impl Provider for Contracts<'_> {
 
     fn complete(&self, widget: &WidgetInstance) -> Option<String> {
         // The slot is a placeholder: no renderer is opened here.
-        let view = read_view(widget, self.directory, Some(Panel::Canopen)).ok()?;
-        encode_view(&view, self.directory).ok()
+        let view = read_view(widget, self.home, Some(Panel::Canopen)).ok()?;
+        encode_view(&view, self.home).ok()
     }
 }
 

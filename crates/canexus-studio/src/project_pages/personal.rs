@@ -62,12 +62,9 @@ impl ProjectPages {
 
     /// The pages of a project as this person sees them.
     pub(super) fn personalized(&self, default: &WorkspaceDefinition) -> WorkspaceDefinition {
-        self.personal.view.apply(
-            default,
-            &Contracts {
-                directory: &self.directory,
-            },
-        )
+        self.personal
+            .view
+            .apply(default, &Contracts { home: &self.home })
     }
 
     /// Whether the project itself has unsaved changes. A personal view is none.
@@ -158,9 +155,7 @@ impl ProjectPages {
             division.saved.as_ref() == saved && division.shown == self.model
         });
         if !known {
-            let contracts = Contracts {
-                directory: &self.directory,
-            };
+            let contracts = Contracts { home: &self.home };
             let project =
                 match PersonalView::divide(saved, &self.model, &self.personal.view, &contracts) {
                     Ok((project, view)) => {

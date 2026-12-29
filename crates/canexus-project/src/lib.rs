@@ -8,6 +8,7 @@
 //! components at discovery and again immediately before opening.
 
 mod channel_map;
+pub mod channel_ref;
 pub mod computed_definition;
 pub mod contract;
 mod dbc_folder;

@@ -1280,7 +1280,7 @@ impl DescriptionWorkbench {
             }
             ui.end_row();
             for binding in bindings {
-                ui.label(format!("CAN {}", binding.channel + 1));
+                ui.label(crate::channel_names::label(binding.channel));
                 ui.label(binding.node.to_string());
                 ui.label(&binding.path);
                 ui.horizontal(|ui| {
@@ -1368,7 +1368,11 @@ impl DescriptionWorkbench {
             self.binding_channel = channel.get();
             self.node = node.get().to_string();
             components::form_row(ui, "Assign to", |ui, _| {
-                ui.label(format!("CAN {} · Node {}", channel.get() + 1, node.get()));
+                ui.label(format!(
+                    "{} · Node {}",
+                    crate::channel_names::label(channel.get()),
+                    node.get()
+                ));
             });
         } else {
             if project {

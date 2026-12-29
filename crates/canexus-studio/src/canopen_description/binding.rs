@@ -10,6 +10,7 @@ pub(crate) const MAX_PATH_BYTES: usize = 512;
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeviceBinding {
     /// Zero-based logical channel, never a physical adapter identifier.
+    #[serde(with = "crate::channel_names")]
     pub(crate) channel: u32,
     pub(crate) node: u8,
     /// Portable project-relative EDS/DCF reference.
@@ -19,7 +20,7 @@ pub(crate) struct DeviceBinding {
 impl DeviceBinding {
     pub(crate) fn valid(&self) -> bool {
         (1..=127).contains(&self.node)
-            && self.channel <= 255
+            && (self.channel <= 255 || crate::channel_names::is_missing(self.channel))
             && self.path.len() <= MAX_PATH_BYTES
             && !self.path.contains(['\\', ':', '$'])
             && !self.path.chars().any(char::is_control)

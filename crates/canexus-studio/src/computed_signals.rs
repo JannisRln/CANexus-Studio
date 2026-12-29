@@ -7,7 +7,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -15,11 +14,15 @@ use canexus_core::measurement::{
     runtime::computed::{ComputedSet, ComputedSignal},
     ComputedSignalKey, MeasurementObjectKey as SignalKey,
 };
-use canexus_project::computed_definition::{ComputedDefinition, ComputedInput, DbcInput};
+use canexus_project::{
+    channel_ref::CanopenReference,
+    computed_definition::{ComputedDefinition, ComputedInput, DbcInput},
+    LoadedProject,
+};
 
 use crate::{
     plot::{ComputedBinding, DbcSignalBinding, SignalBinding},
-    project_pages::portable_path,
+    project_pages::{portable_path, Home},
     signal_store::SeriesMeta,
 };
 
@@ -76,7 +79,7 @@ pub(crate) fn meta(id: &str, unit: &str) -> SeriesMeta {
 /// The computed signals of the open project and what the user changed.
 #[derive(Default)]
 pub(crate) struct ComputedSignals {
-    directory: PathBuf,
+    home: Home,
     /// Text of each file last taken over; `None` without a project.
     seen: Option<BTreeMap<String, String>>,
     /// Sorted by name.
@@ -97,6 +100,15 @@ impl ComputedSignals {
         &self.entries
     }
 
+    /// Folder and channels of the open project, for [`Self::take_over`].
+    pub(crate) fn home_of(&self, project: &LoadedProject) -> Home {
+        if self.home.is_of(project) {
+            self.home.clone()
+        } else {
+            Home::of(project)
+        }
+    }
+
     pub(crate) fn set(&self) -> &Arc<ComputedSet> {
         &self.set
     }
@@ -105,20 +117,25 @@ impl ComputedSignals {
     /// to be checked again.
     pub(crate) fn take_over<'a>(
         &mut self,
-        project: Option<&Path>,
+        project: Option<Home>,
         files: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> bool {
-        let Some(directory) = project else {
+        let Some(home) = project else {
             let open = self.seen.is_some();
             if open {
                 *self = Self::default();
             }
             return open;
         };
-        let moved = self.seen.is_none() || self.directory != directory;
+        let moved = self.seen.is_none() || self.home.directory != home.directory;
+        // The channels of the signals can have other numbers now.
+        let counted = !moved && self.home != home;
+        if counted {
+            self.home.clone_from(&home);
+        }
         if moved {
             *self = Self {
-                directory: directory.to_owned(),
+                home,
                 seen: Some(BTreeMap::new()),
                 ..Self::default()
             };
@@ -130,7 +147,7 @@ impl ComputedSignals {
                 .iter()
                 .all(|(id, text)| seen.get(*id).is_some_and(|seen| seen == text));
         if same {
-            return moved;
+            return moved || counted;
         }
         *seen = files
             .iter()
@@ -216,7 +233,7 @@ impl ComputedSignals {
     /// Checks every signal and prepares the usable ones for the decoder.
     pub(crate) fn check(&mut self, resolve: Resolve<'_>) {
         let definitions: Vec<_> = self.entries.iter().map(|e| &e.definition).collect();
-        let (set, checks) = check(&definitions, &self.directory, resolve);
+        let (set, checks) = check(&definitions, &self.home, resolve);
         self.set = Arc::new(set);
         for (entry, check) in self.entries.iter_mut().zip(checks) {
             entry.check = check;
@@ -232,13 +249,13 @@ impl ComputedSignals {
             .filter(|other| other.id != definition.id)
             .collect();
         definitions.push(definition);
-        let (_, checks) = check(&definitions, &self.directory, resolve);
+        let (_, checks) = check(&definitions, &self.home, resolve);
         checks.into_iter().next_back().unwrap_or_default()
     }
 
     /// The signal of an input as displays name it.
     pub(crate) fn binding_of(&self, input: &ComputedInput) -> SignalBinding {
-        binding_of(input, &self.directory)
+        binding_of(input, &self.home)
     }
 
     /// The input for a signal, or why a formula of the project cannot use it.
@@ -246,18 +263,23 @@ impl ComputedSignals {
         Ok(match binding {
             SignalBinding::Dbc(dbc) => {
                 let path = dbc.path.as_deref();
-                let path = path.and_then(|path| path.strip_prefix(&self.directory).ok());
+                let path = path.and_then(|path| path.strip_prefix(&self.home.directory).ok());
                 let path = path.ok_or("The DBC file is not part of the project")?;
                 ComputedInput::Dbc(DbcInput {
                     path: portable_path(path)?.to_string_lossy().into_owned(),
-                    channel: dbc.channel,
+                    channel: dbc
+                        .channel
+                        .map(|channel| self.home.channels.reference(channel)),
                     can_id: dbc.message,
                     extended: dbc.extended,
                     signal: dbc.signal.clone(),
                 })
             }
             SignalBinding::Xcp(xcp) => ComputedInput::Xcp(xcp.clone()),
-            SignalBinding::Canopen(signal) => ComputedInput::Canopen(signal.clone()),
+            SignalBinding::Canopen(signal) => ComputedInput::Canopen(CanopenReference::new(
+                signal,
+                self.home.channels.reference(signal.channel),
+            )),
             SignalBinding::Computed(computed) => ComputedInput::Computed {
                 id: computed.computed.clone(),
             },
@@ -284,17 +306,22 @@ impl ComputedSignals {
     }
 }
 
-fn binding_of(input: &ComputedInput, directory: &Path) -> SignalBinding {
+fn binding_of(input: &ComputedInput, home: &Home) -> SignalBinding {
     match input {
         ComputedInput::Dbc(dbc) => SignalBinding::Dbc(DbcSignalBinding {
-            path: Some(directory.join(&dbc.path)),
-            channel: dbc.channel,
+            path: Some(home.directory.join(&dbc.path)),
+            channel: dbc
+                .channel
+                .as_ref()
+                .map(|channel| home.channels.number(channel)),
             message: dbc.can_id,
             extended: dbc.extended,
             signal: dbc.signal.clone(),
         }),
         ComputedInput::Xcp(xcp) => SignalBinding::Xcp(xcp.clone()),
-        ComputedInput::Canopen(signal) => SignalBinding::Canopen(signal.clone()),
+        ComputedInput::Canopen(signal) => {
+            SignalBinding::Canopen(signal.on(home.channels.number(&signal.channel)))
+        }
         ComputedInput::Computed { id } => binding(id),
     }
 }
@@ -313,7 +340,7 @@ fn short_name(input: &ComputedInput) -> String {
 fn prepare(
     definition: &ComputedDefinition,
     units: &HashMap<&str, &str>,
-    directory: &Path,
+    home: &Home,
     resolve: Resolve<'_>,
 ) -> Result<(ComputedSignal, Option<String>), Check> {
     let wrong = |error: String| Check {
@@ -330,7 +357,7 @@ fn prepare(
         };
         let found = match input {
             ComputedInput::Computed { id } => units.get(id.as_str()).map(|unit| meta(id, unit)),
-            other => resolve(&binding_of(other, directory)),
+            other => resolve(&binding_of(other, home)),
         };
         inputs.push(found.ok_or_else(|| Check {
             error: Some(match input {
@@ -359,7 +386,7 @@ fn prepare(
 
 fn check(
     definitions: &[&ComputedDefinition],
-    directory: &Path,
+    home: &Home,
     resolve: Resolve<'_>,
 ) -> (ComputedSet, Vec<Check>) {
     let units = definitions
@@ -370,7 +397,7 @@ fn check(
     let mut checks: Vec<Check> = definitions
         .iter()
         .map(
-            |definition| match prepare(definition, &units, directory, resolve) {
+            |definition| match prepare(definition, &units, home, resolve) {
                 Ok((signal, warning)) => {
                     signals.push(signal);
                     Check {
@@ -491,7 +518,10 @@ mod tests {
         let SignalBinding::Dbc(dbc) = binding else {
             return None;
         };
-        assert_eq!(dbc.path.as_deref(), Some(Path::new("/p/dbc/engine.dbc")));
+        assert_eq!(
+            dbc.path.as_deref(),
+            Some(std::path::Path::new("/p/dbc/engine.dbc"))
+        );
         let unit = match dbc.signal.as_str() {
             "speed" => "km/h",
             "wheel" => "m/s",
@@ -513,7 +543,7 @@ mod tests {
             .map(|(id, formula)| definition(id, formula))
             .collect();
         let definitions: Vec<_> = definitions.iter().collect();
-        check(&definitions, Path::new("/p"), &resolve).1
+        check(&definitions, &"/p".into(), &resolve).1
     }
 
     #[test]
@@ -573,13 +603,13 @@ mod tests {
         let text = |definition: &ComputedDefinition| {
             toml::to_string(&definition.table().unwrap()).unwrap()
         };
-        let project = Some(Path::new("/p"));
+        let project = Some(Home::from("/p"));
         let first = text(&definition("first", "speed"));
         let files = [("first", first.as_str())];
         let mut signals = ComputedSignals::default();
         assert!(!signals.project_open());
-        assert!(signals.take_over(project, files.into_iter()));
-        assert!(!signals.take_over(project, files.into_iter()));
+        assert!(signals.take_over(project.clone(), files.into_iter()));
+        assert!(!signals.take_over(project.clone(), files.into_iter()));
         assert_eq!(signals.name("first"), Some("FIRST"));
         assert_eq!(signals.free_id("First"), "first-2");
         assert_eq!(signals.free_id("Öl"), "l");
@@ -592,13 +622,13 @@ mod tests {
         // Still the edited one, although the project has the old text.
         let other = text(&definition("second", "speed"));
         let files = [("first", first.as_str()), ("second", other.as_str())];
-        assert!(signals.take_over(project, files.into_iter()));
+        assert!(signals.take_over(project.clone(), files.into_iter()));
         assert_eq!(signals.entries()[0].definition, changed);
         assert_eq!(signals.changes().len(), 1);
         signals.accepted("first", Ok(()));
         assert!(signals.changes().is_empty() && signals.error.is_none());
         // The project discarded the edit before it was seen here.
-        assert!(signals.take_over(project, files.into_iter()));
+        assert!(signals.take_over(project.clone(), files.into_iter()));
         assert_eq!(signals.entries()[0].definition.formula, "speed");
 
         signals.delete("second");
@@ -611,7 +641,7 @@ mod tests {
     #[test]
     fn a_dbc_outside_the_project_cannot_be_used() {
         let mut signals = ComputedSignals::default();
-        signals.take_over(Some(Path::new("/p")), [].into_iter());
+        signals.take_over(Some("/p".into()), [].into_iter());
         let input = dbc("speed");
         let mut binding = signals.binding_of(&input);
         assert_eq!(signals.input_of(&binding), Ok(input));

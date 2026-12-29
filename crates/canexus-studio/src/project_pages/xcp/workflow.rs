@@ -83,7 +83,7 @@ pub(super) enum Next {
 
 /// CAN channels are shown 1-based like everywhere else on the desktop.
 pub(super) fn can_name(channel: u32) -> String {
-    format!("CAN {}", channel.saturating_add(1))
+    crate::channel_names::label(channel)
 }
 
 /// Derives the steps and the next action from the current facts.

@@ -1620,13 +1620,14 @@ impl SignalWorkspace {
     /// [`Self::computed_accepted`].
     pub(crate) fn follow_computed<'a>(
         &mut self,
-        project: Option<&Path>,
+        project: Option<&canexus_project::LoadedProject>,
         files: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Vec<computed_signals::Change> {
         if project.is_none() {
             self.computed_editor = None;
         }
-        let changed = self.computed.take_over(project, files);
+        let home = project.map(|project| self.computed.home_of(project));
+        let changed = self.computed.take_over(home, files);
         let units = |state: &crate::signal_store::StoreState| -> Vec<_> {
             let catalog = state.xcp_catalog().into_iter();
             catalog.map(|meta| (meta.key, meta.unit)).collect()
